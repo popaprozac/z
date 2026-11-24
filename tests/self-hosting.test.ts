@@ -11489,6 +11489,12 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "examples/language/basics/destructuring.zs",
     "examples/language/collections/map.zs",
     "examples/language/collections/set.zs",
+    // Structs, enums, Options, and collections written in templates and to
+    // the console.
+    "tests/fixtures/native-format-values.zs",
+    "examples/language/basics/static-methods.zs",
+    "examples/language/modules/main.zs",
+    "examples/language/ownership/owned-enums.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

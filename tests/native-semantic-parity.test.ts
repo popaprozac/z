@@ -486,22 +486,27 @@ test("keeps a view live through nested blocks when it is used after them", () =>
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("native console formats numbers, booleans, and Strings and marks other values as its tier boundary", () => {
+test("native console writes Z values and marks other values as its tier boundary", () => {
   const directory = mkdtempSync("/tmp/z-native-console-");
   try {
     const input = resolve(directory, "main.zs");
+    // A struct is written; a Map is not yet.
     const source = `import console from "std/console";
+      import { Map } from "std/collections";
       struct Point { x: i32; y: i32; }
       function main(): i32 {
         const point = Point({ x: 1, y: 2 });
         console.log("point", point);
+        let counts = Map<String, i32>();
+        counts.set("one", 1);
+        console.log("counts", counts);
         return 0;
       }`;
     writeFileSync(input, source);
     check(source, input);
     const resolved = native("self-host-resolve", input);
     assert.equal(resolved.status, 1, resolved.stdout);
-    assert.match(resolved.stderr, /error\[Z1000\]: console formatting of "Point" is not executable in the native compiler yet; numbers, booleans, and Strings are supported/);
+    assert.match(resolved.stderr, /main\.zs:9:31: error\[Z1000\]: console formatting of "Map<String, i32>" is not executable in the native compiler yet; numbers, booleans, Strings, and Z structs, enums, classes, Arrays, and Slices of them are supported/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 

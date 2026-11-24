@@ -259,6 +259,7 @@ import {
   typeContainsStoredView,
   typeContainsSlice,
   typeHasCleanup,
+  typeIsNativeFormattable,
   typeRequiresOwnedBinding,
   typeHasCustomConstructor,
   typeIsBorrowedForeignResource,
@@ -4695,11 +4696,28 @@ function requireNativeConsoleFormattable(
       1
     );
   }
+  // A struct, enum, class, or collection is written by a generated function
+  // that reads it in place; one that owns storage has to be in storage.
+  const formatVisiting = Array<String>();
+  if (typeIsNativeFormattable(modules, moduleIndex, valueType, formatVisiting)) {
+    const root = expressionStorageRootName(tree, argument);
+    const cleanupVisiting = Array<String>();
+    if (root.byteLength > 0 || !typeHasCleanup(modules, moduleIndex, valueType, cleanupVisiting)) return;
+    throw codedModuleResolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      "Z0402",
+      module.path,
+      "console formatting of a cleanup-bearing temporary requires stored ownership",
+      tree.nodes[argument].line,
+      tree.nodes[argument].column,
+      1
+    );
+  }
   throw codedModuleResolutionError(
     ModuleResolveErrorKind.typeMismatch,
     "Z1000",
     module.path,
-    `console formatting of "${argumentType}" is not executable in the native compiler yet; numbers, booleans, and Strings are supported`,
+    `console formatting of "${argumentType}" is not executable in the native compiler yet; numbers, booleans, Strings, and Z structs, enums, classes, Arrays, and Slices of them are supported`,
     tree.nodes[argument].line,
     tree.nodes[argument].column,
     1

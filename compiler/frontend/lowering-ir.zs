@@ -184,6 +184,8 @@ export struct LoweredStruct {
   needsDeinit: boolean;
   initializer: Option<LoweredFunction>;
   deinitializer: Option<LoweredFunction>;
+  // The type's name as source spells it (`Pair<i32>`), for written values.
+  displayName: String = "";
 }
 
 export struct LoweredArray {
@@ -239,6 +241,8 @@ export struct LoweredEnum {
   // is constructed and destroyed explicitly, built through factories.
   cxxPayloads: boolean = false;
   cxxMoveOnlyPayloads: boolean = false;
+  // The type's name as source spells it (`Option<i32>`), for written values.
+  displayName: String = "";
 }
 
 export struct LoweredVariant {
@@ -9641,6 +9645,38 @@ function parameterModeName(mode: ParameterMode): String {
   return "value";
 }
 
+// The label that asks C emission to write a value with its type's generated
+// formatter: `format:<lowered type name>` for a struct, enum, class, Array,
+// Slice, or fixed array, `format-view:` when the value is a view of one.
+// Empty for a value written directly (a number, boolean, or String).
+function formattedValueLabel(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in typeName: String
+): String throws String {
+  let valueType = copy typeName;
+  let viewed = false;
+  if (stringStartsWith(valueType, "view ") && valueType.byteLength > 5) {
+    valueType = valueType.copyBytes(5, valueType.byteLength);
+    viewed = true;
+  }
+  if (stringStartsWith(valueType, "readonly ")) valueType = valueType.copyBytes(9, valueType.byteLength);
+  valueType = resolvedLocalTypeAlias(program, valueType);
+  if (valueType.byteLength == 0 || valueType == "String" || valueType == "boolean" || valueType == "f32"
+    || valueType == "f64" || isIntegerTypeName(valueType)) return "";
+  const lowered = attempt lowerModuleTypeName(program, importedTypes, valueType);
+  return match (lowered) {
+    success(type) => {
+      const written = type.kind == LoweredTypeKind.structType || type.kind == LoweredTypeKind.classType
+        || type.kind == LoweredTypeKind.enumType || type.kind == LoweredTypeKind.arrayType
+        || type.kind == LoweredTypeKind.sliceType || type.kind == LoweredTypeKind.fixedArrayType;
+      const prefix = viewed ? "format-view:" : "format:";
+      select written ? `${prefix}${type.name}` : "";
+    }
+    failure(_) => "";
+  };
+}
+
 // The format of each console argument, by the type the resolver recorded
 // for it: a number, a boolean, or a String, which an untyped argument was
 // before console took other values.
@@ -9664,9 +9700,11 @@ function labelConsoleFormats(
       some(resolved) => valueType = move resolved;
       none => {}
     }
+    const formatted = try formattedValueLabel(program, importedTypes, valueType);
     if (stringStartsWith(valueType, "view ")) valueType = valueType.copyBytes(5, valueType.byteLength);
     valueType = resolvedLocalTypeAlias(program, valueType);
-    if (valueType == "boolean") output[callee].labels.push("boolean");
+    if (formatted.byteLength > 0) output[callee].labels.push(formatted);
+    else if (valueType == "boolean") output[callee].labels.push("boolean");
     else if (valueType == "f32" || valueType == "f64") output[callee].labels.push("float");
     else if (valueType == "u8" || valueType == "u16" || valueType == "u32" || valueType == "u64" || valueType == "usize") {
       output[callee].labels.push("unsigned");
@@ -13592,6 +13630,11 @@ function lowerExpressionNode(
           none => break;
         }
         aliasDepth = aliasDepth + 1;
+      }
+      const formatted = try formattedValueLabel(program, importedTypes, typeName);
+      if (formatted.byteLength > 0) {
+        labels.push(formatted);
+        continue;
       }
       if (
         typeName != "String"
@@ -17541,7 +17584,7 @@ function lowerExpressionNode(
             for (const variant of program.enums[declarationIndex].variants) {
               if (variant.name == tree.nodes[calleeInput].value) {
                 match (in variant.payload) {
-                  some(_) => {
+                  some(payloadSource) => {
                     if (tree.nodes[index].children.length != 2) {
                       throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                     }
@@ -17599,7 +17642,7 @@ function lowerExpressionNode(
             for (const variant of declaration.variants) {
               if (variant.name != tree.nodes[calleeInput].value) continue;
               match (in variant.payload) {
-                some(_) => {
+                some(payloadType) => {
                   if (tree.nodes[index].children.length != 2) {
                     throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                   }
@@ -34894,6 +34937,7 @@ function appendConcreteGenericStructs(
         needsDeinit,
         initializer: Option<LoweredFunction>.none,
         deinitializer: Option<LoweredFunction>.none,
+        displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
       }));
     }
     importedTypes.push(LoweredImportedType({
@@ -38047,6 +38091,7 @@ function appendLoweredProgramBody(
       variants,
       payloadBearing,
       needsDeinit,
+      displayName: copy declaration.name,
     }));
     importedTypes.push(LoweredImportedType({
       localName: declaration.name.copyBytes(
@@ -38205,6 +38250,7 @@ function appendLoweredProgramBody(
       needsDeinit,
       initializer,
       deinitializer,
+      displayName: copy aggregate.name,
     }));
   }
 

@@ -5017,7 +5017,13 @@ function appendConsoleCall(
     const format = view declaration.expressions[callee].labels[argument - 1];
     const borrowedView = declaration.expressions[index].labels.length >= argument
       && declaration.expressions[index].labels[argument - 1] == "view";
-    if (format == "string") {
+    const formatted = formatLabelTarget(format);
+    if (formatted.byteLength > 0) {
+      output.append(`{ Z_String z_console_value = { NULL, 0, 0 }; z_stage1_format_${formatted}(&z_console_value, `);
+      if (borrowedView || stringStartsWith(format, "format-view:")) try appendExpression(inout output, declaration, value);
+      else try appendAddressOf(inout output, declaration, value);
+      output.append(`); if (z_console_value.length > 0) fwrite(z_console_value.data, 1, z_console_value.length, ${stream}); Z_String_deinit(&z_console_value); } `);
+    } else if (format == "string") {
       output.append("{ const Z_String *z_console_text = ");
       if (borrowedView) try appendExpression(inout output, declaration, value);
       else try appendAddressOf(inout output, declaration, value);
@@ -5454,6 +5460,18 @@ function appendExpression(
     let part: usize = 0;
     while (part < declaration.expressions[index].children.length) {
       if (part > 0) output.append(", ");
+      const formatted = formatLabelTarget(declaration.expressions[index].labels[part]);
+      if (formatted.byteLength > 0) {
+        // Written in place by its type's formatter, through the value's address.
+        output.append(`{ .kind = Z_TEMPLATE_FORMAT, .value = { .format_value = { z_stage1_format_${formatted}, `);
+        const written = declaration.expressions[index].children[part];
+        if (stringStartsWith(declaration.expressions[index].labels[part], "format-view:")) {
+          try appendExpression(inout output, declaration, written);
+        } else try appendAddressOf(inout output, declaration, written);
+        output.append(" } } }");
+        part = part + 1;
+        continue;
+      }
       output.append("{ .kind = ");
       if (
         declaration.expressions[index].labels[part] == "text"
@@ -10078,6 +10096,274 @@ function appendThrowingMainWrapper(
     output.append("_deinit(&outcome);\n");
   }
   output.append("  return result;\n}\n\n");
+}
+
+// A template part or console argument that is a struct, an enum, a class, or
+// a collection is written by a generated function, one per type, as Stage 0
+// writes it: `Point { x: 1, y: 2 }`, `Shape.circle(3)`, `[1, 2]`,
+// `Counter@0x...`. Lowering asks for one with a `format:<type>` label, or
+// `format-view:<type>` when the value is a view.
+function formatLabelTarget(in label: String): String {
+  if (stringStartsWith(label, "format:")) return label.copyBytes(7, label.byteLength);
+  if (stringStartsWith(label, "format-view:")) return label.copyBytes(12, label.byteLength);
+  return "";
+}
+
+function formatTypeHasFormatter(in type: LoweredType): boolean {
+  return type.kind == LoweredTypeKind.structType || type.kind == LoweredTypeKind.classType
+    || type.kind == LoweredTypeKind.enumType || type.kind == LoweredTypeKind.arrayType
+    || type.kind == LoweredTypeKind.sliceType || type.kind == LoweredTypeKind.fixedArrayType;
+}
+
+function appendFormatDemand(in program: LoweredProgram, in name: String, inout demanded: Array<String>): void {
+  for (const existing of demanded) {
+    if (existing == name) return;
+  }
+  demanded.push(copy name);
+  for (const declaration of program.structs) {
+    if (declaration.name != name || declaration.referenceType) continue;
+    for (const field of declaration.fields) {
+      if (formatTypeHasFormatter(field.type)) appendFormatDemand(program, field.type.name, inout demanded);
+    }
+  }
+  for (const declaration of program.enums) {
+    if (declaration.name != name) continue;
+    for (const variant of declaration.variants) {
+      match (in variant.payload) {
+        some(payload) => {
+          if (formatTypeHasFormatter(payload)) appendFormatDemand(program, payload.name, inout demanded);
+        }
+        none => {}
+      }
+    }
+  }
+  for (const declaration of program.arrays) {
+    if (declaration.name == name && formatTypeHasFormatter(declaration.elementType)) {
+      appendFormatDemand(program, declaration.elementType.name, inout demanded);
+    }
+  }
+  for (const declaration of program.slices) {
+    if (declaration.name == name && formatTypeHasFormatter(declaration.elementType)) {
+      appendFormatDemand(program, declaration.elementType.name, inout demanded);
+    }
+  }
+  for (const declaration of program.fixedArrays) {
+    if (declaration.name == name && formatTypeHasFormatter(declaration.elementType)) {
+      appendFormatDemand(program, declaration.elementType.name, inout demanded);
+    }
+  }
+}
+
+function collectFunctionFormatDemands(
+  in program: LoweredProgram, in declaration: LoweredFunction, inout demanded: Array<String>
+): void {
+  for (const expression of declaration.expressions) {
+    if (expression.kind != LoweredExpressionKind.templateValue
+      && expression.kind != LoweredExpressionKind.localValue) continue;
+    for (const label of expression.labels) {
+      const target = formatLabelTarget(label);
+      if (target.byteLength > 0) appendFormatDemand(program, target, inout demanded);
+    }
+  }
+}
+
+// Every type some template or console call writes, with the types its
+// fields, payloads, and elements need.
+function programFormatDemands(in program: LoweredProgram): Array<String> {
+  let demanded = Array<String>();
+  for (const declaration of program.functions) {
+    collectFunctionFormatDemands(program, declaration, inout demanded);
+  }
+  for (const aggregate of program.structs) {
+    match (in aggregate.initializer) {
+      some(declaration) => collectFunctionFormatDemands(program, declaration, inout demanded);
+      none => {}
+    }
+    match (in aggregate.deinitializer) {
+      some(declaration) => collectFunctionFormatDemands(program, declaration, inout demanded);
+      none => {}
+    }
+  }
+  return demanded;
+}
+
+// The name a written value shows for its type: the source spelling when
+// lowering kept it, else the lowered name without its private-module or
+// Option wrapping.
+function formatDisplayName(in program: LoweredProgram, in name: String): String {
+  for (const declaration of program.structs) {
+    if (declaration.name == name && declaration.displayName.byteLength > 0) return copy declaration.displayName;
+  }
+  for (const declaration of program.enums) {
+    if (declaration.name == name && declaration.displayName.byteLength > 0) return copy declaration.displayName;
+  }
+  if (stringStartsWith(name, "__z_module_")) {
+    let position: usize = 11;
+    while (position < name.byteLength && name.byteAt(position) >= 48 && name.byteAt(position) <= 57) {
+      position = position + 1;
+    }
+    if (position + 1 < name.byteLength && name.byteAt(position) == 95) {
+      return name.copyBytes(position + 1, name.byteLength);
+    }
+  }
+  if (stringStartsWith(name, "__z_Option_") && name.byteLength > 11) {
+    const payload = name.copyBytes(11, name.byteLength);
+    const inner = formatDisplayName(program, payload);
+    return `Option<${inner}>`;
+  }
+  return copy name;
+}
+
+function appendFormatLiteral(inout output: TextBuffer, in text: String, depth: usize): void {
+  appendIndent(inout output, depth);
+  output.append("z_string_append_bytes(target, ");
+  appendCStringLiteral(inout output, text);
+  output.append(`, ${text.byteLength});\n`);
+}
+
+// Statements that append the value at the C expression `access` to `target`.
+function appendFormatValue(
+  inout output: TextBuffer, in type: LoweredType, in access: String, depth: usize
+): void throws String {
+  appendIndent(inout output, depth);
+  if (type.kind == LoweredTypeKind.booleanType) {
+    output.append(`z_string_append_bytes(target, (${access}) ? "true" : "false", (${access}) ? 4 : 5);\n`);
+    return;
+  }
+  if (type.kind == LoweredTypeKind.i8Type || type.kind == LoweredTypeKind.i16Type
+    || type.kind == LoweredTypeKind.i32Type || type.kind == LoweredTypeKind.i64Type
+    || type.kind == LoweredTypeKind.isizeType) {
+    output.append(`z_stage1_format_signed(target, (int64_t)(${access}));\n`);
+    return;
+  }
+  if (type.kind == LoweredTypeKind.u8Type || type.kind == LoweredTypeKind.u16Type
+    || type.kind == LoweredTypeKind.u32Type || type.kind == LoweredTypeKind.u64Type
+    || type.kind == LoweredTypeKind.usizeType) {
+    output.append(`z_string_append_unsigned_decimal(target, (uint64_t)(${access}));\n`);
+    return;
+  }
+  if (type.kind == LoweredTypeKind.f32Type || type.kind == LoweredTypeKind.f64Type) {
+    output.append(`z_stage1_format_float(target, (double)(${access}));\n`);
+    return;
+  }
+  if (type.kind == LoweredTypeKind.stringType) {
+    output.append(`z_string_append_bytes(target, (${access}).data != NULL ? (${access}).data : "", (${access}).length);\n`);
+    return;
+  }
+  if (formatTypeHasFormatter(type)) {
+    output.append(`z_stage1_format_${type.name}(target, &(${access}));\n`);
+    return;
+  }
+  throw `native C emission cannot write a value of type ${type.name} in a template or to the console`;
+}
+
+function appendFormatFunction(
+  inout output: TextBuffer, in program: LoweredProgram, in name: String
+): void throws String {
+  output.append(`static __attribute__((unused)) void z_stage1_format_${name}(Z_String *target, const void *opaque) {\n`);
+  const display = formatDisplayName(program, name);
+  for (const declaration of program.structs) {
+    if (declaration.name != name) continue;
+    if (declaration.referenceType) {
+      // A class is written by identity, as Stage 0 writes it.
+      output.append(`  char buffer[32];\n  const int length = snprintf(buffer, sizeof(buffer), "%p", (void *)*(Z_${name} *const *)opaque);\n  if (length < 0) abort();\n`);
+      appendFormatLiteral(inout output, `${display}@`, 1);
+      output.append("  z_string_append_bytes(target, buffer, (size_t)length);\n}\n\n");
+      return;
+    }
+    output.append(`  const Z_${name} *value = (const Z_${name} *)opaque;\n  (void)value;\n`);
+    appendFormatLiteral(inout output, `${display} { `, 1);
+    let position: usize = 0;
+    for (const field of declaration.fields) {
+      if (position > 0) appendFormatLiteral(inout output, ", ", 1);
+      appendFormatLiteral(inout output, `${field.name}: `, 1);
+      const member = cFieldName(field.name);
+      const access = field.borrowedView ? `(*value->${member})` : `value->${member}`;
+      try appendFormatValue(inout output, field.type, access, 1);
+      position = position + 1;
+    }
+    appendFormatLiteral(inout output, " }", 1);
+    output.append("}\n\n");
+    return;
+  }
+  for (const declaration of program.enums) {
+    if (declaration.name != name) continue;
+    if (declaration.nativeCName.byteLength > 0 || declaration.cxxPayloads || isNicheViewOption(name)) {
+      throw `native C emission cannot write a value of type ${display} in a template or to the console yet`;
+    }
+    if (!declaration.payloadBearing) {
+      output.append(`  switch (*(const Z_${name} *)opaque) {\n`);
+      for (const variant of declaration.variants) {
+        output.append(`    case Z_${name}_${variant.name}:\n`);
+        appendFormatLiteral(inout output, `${display}.${variant.name}`, 3);
+        output.append("      break;\n");
+      }
+      output.append("    default: abort();\n  }\n}\n\n");
+      return;
+    }
+    output.append(`  const Z_${name} *value = (const Z_${name} *)opaque;\n  switch (value->tag) {\n`);
+    for (const variant of declaration.variants) {
+      output.append(`    case Z_${name}Tag_${variant.name}:\n`);
+      appendFormatLiteral(inout output, `${display}.${variant.name}`, 3);
+      match (in variant.payload) {
+        some(payload) => {
+          appendFormatLiteral(inout output, "(", 3);
+          try appendFormatValue(inout output, payload, `value->payload.${variant.name}`, 3);
+          appendFormatLiteral(inout output, ")", 3);
+        }
+        none => {}
+      }
+      output.append("      break;\n");
+    }
+    output.append("    default: abort();\n  }\n}\n\n");
+    return;
+  }
+  let elementType = Option<LoweredType>.none;
+  let length = "value->length";
+  let fixed = false;
+  for (const declaration of program.arrays) {
+    if (declaration.name == name) elementType = Option.some(copy declaration.elementType);
+  }
+  for (const declaration of program.slices) {
+    if (declaration.name == name) elementType = Option.some(copy declaration.elementType);
+  }
+  for (const declaration of program.fixedArrays) {
+    if (declaration.name != name) continue;
+    elementType = Option.some(copy declaration.elementType);
+    length = `(${declaration.length})`;
+    fixed = true;
+  }
+  match (in elementType) {
+    some(element) => {
+      const storage = try cType(element);
+      output.append(`  const Z_${name} *value = (const Z_${name} *)opaque;\n  (void)value;\n`);
+      appendFormatLiteral(inout output, "[", 1);
+      output.append(`  for (size_t index = 0; index < ${length}; index += 1) {\n`);
+      output.append("    if (index > 0) z_string_append_bytes(target, \", \", 2);\n");
+      const access = fixed ? "value->data[index]" : `((${storage} const *)value->data)[index]`;
+      try appendFormatValue(inout output, element, access, 2);
+      output.append("  }\n");
+      appendFormatLiteral(inout output, "]", 1);
+      output.append("}\n\n");
+    }
+    none => throw `native C emission has no formatter for the type ${name}`;
+  }
+}
+
+// The formatters a program's templates and console calls ask for, after every
+// type they read is complete and before any body that calls one.
+function appendFormatRuntime(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+  const demanded = programFormatDemands(program);
+  if (demanded.length == 0) return;
+  output.append("static __attribute__((unused)) void z_stage1_format_signed(Z_String *target, int64_t value) {\n  if (value < 0) {\n    z_string_append_bytes(target, \"-\", 1);\n    z_string_append_unsigned_decimal(target, (uint64_t)(-(value + 1)) + 1u);\n  } else z_string_append_unsigned_decimal(target, (uint64_t)value);\n}\n\n");
+  output.append("static __attribute__((unused)) void z_stage1_format_float(Z_String *target, double value) {\n  char buffer[64];\n  const int length = snprintf(buffer, sizeof(buffer), \"%g\", value);\n  if (length < 0) abort();\n  z_string_append_bytes(target, buffer, (size_t)length);\n}\n\n");
+  for (const name of demanded) {
+    output.append(`static void z_stage1_format_${name}(Z_String *target, const void *opaque);\n`);
+  }
+  output.append("\n");
+  for (const name of demanded) {
+    try appendFormatFunction(inout output, program, name);
+  }
 }
 
 function programUsesDerivedJson(in program: LoweredProgram): boolean {
@@ -30093,7 +30379,11 @@ function emitLoweredC(
   output.append("  Z_TEMPLATE_U8,\n");
   output.append("  Z_TEMPLATE_U64,\n");
   output.append("  Z_TEMPLATE_USIZE,\n");
-  output.append("  Z_TEMPLATE_F64\n");
+  // A part written by its type's generated formatter (appendFormatRuntime).
+  const formatDemands = programFormatDemands(program);
+  const usesFormatters = formatDemands.length > 0;
+  if (usesFormatters) output.append("  Z_TEMPLATE_F64,\n  Z_TEMPLATE_FORMAT\n");
+  else output.append("  Z_TEMPLATE_F64\n");
   output.append("} Z_TemplatePartKind;\n\n");
   output.append("typedef struct Z_TemplatePart {\n");
   output.append("  Z_TemplatePartKind kind;\n");
@@ -30106,6 +30396,7 @@ function emitLoweredC(
   output.append("    uint64_t u64_value;\n");
   output.append("    size_t usize_value;\n");
   output.append("    double f64_value;\n");
+  if (usesFormatters) output.append("    struct { void (*format)(Z_String *, const void *); const void *value; } format_value;\n");
   output.append("  } value;\n");
   output.append("} Z_TemplatePart;\n\n");
   output.append("#define Z_STRING_LITERAL(value) ((Z_String){ .data = (value), .length = sizeof(value) - 1, .capacity = 0 })\n");
@@ -30340,6 +30631,7 @@ function emitLoweredC(
   output.append("      const int length = snprintf(buffer, sizeof(buffer), \"%.17g\", part.value.f64_value);\n");
   output.append("      if (length < 0) abort();\n");
   output.append("      z_string_append_bytes(&result, buffer, (size_t)length);\n");
+  if (usesFormatters) output.append("    } else if (part.kind == Z_TEMPLATE_FORMAT) {\n      part.value.format_value.format(&result, part.value.format_value.value);\n");
   output.append("    }\n");
   output.append("  }\n");
   output.append("  return result;\n");
@@ -30969,6 +31261,7 @@ function emitLoweredC(
   try appendArrayPopRuntime(inout output, program);
   try appendMapRuntime(inout output, program);
   try appendSetRuntime(inout output, program);
+  try appendFormatRuntime(inout output, program);
   appendAsyncCallableRuntime(inout output, program);
   appendTaskScopeRuntime(inout output, program);
   // Callable bodies can pass another closure to a native Objective-C block

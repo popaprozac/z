@@ -27,7 +27,7 @@ import {
   nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
-import { typeHasCleanup, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
+import { typeHasCleanup, typeIsNativeFormattable, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { typeHasMainExecutorLifecycle } from "./semantic-type-validation.zs";
 import { channelTypeKind } from "./channel-shapes.zs";
 import { transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
@@ -2449,6 +2449,34 @@ function validateNativeExpressionTree(
           );
         }
         const actualType = transparentTypeName(graph.modules, moduleIndex, interpolationType);
+        // A struct, enum, class, or collection is written by a generated
+        // function that reads it in place, so one that owns storage has to
+        // be in storage: a temporary would have no owner to release it.
+        // A number the template cannot hold yet (f32) keeps its own boundary.
+        const formatVisiting = Array<String>();
+        const scalar = isIntegerTypeName(actualType) || actualType == "f32" || actualType == "f64"
+          || actualType == "boolean";
+        if (!scalar && !nativeTemplateInterpolationTypeSupported(actualType)
+          && typeIsNativeFormattable(graph.modules, moduleIndex, interpolationType, formatVisiting)) {
+          let place = child;
+          while ((tree.nodes[place].kind == ExpressionKind.memberExpression && tree.nodes[place].children.length == 1)
+            || (tree.nodes[place].kind == ExpressionKind.indexExpression && tree.nodes[place].children.length > 0)) {
+            place = tree.nodes[place].children[0];
+          }
+          const cleanupVisiting = Array<String>();
+          if (tree.nodes[place].kind != ExpressionKind.identifierExpression
+            && typeHasCleanup(graph.modules, moduleIndex, interpolationType, cleanupVisiting)) {
+            throw loweringBoundary(
+              path,
+              "Z1000",
+              `template interpolation of a temporary "${interpolationType}" that owns storage is not executable in the native compiler yet; bind it with const first`,
+              tree.nodes[child].line,
+              tree.nodes[child].column,
+              1
+            );
+          }
+          continue;
+        }
         if (!nativeTemplateInterpolationTypeSupported(actualType)) {
           let length = tree.nodes[child].value.byteLength;
           if (length == 0) length = 1;

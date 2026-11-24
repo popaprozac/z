@@ -862,6 +862,96 @@ function typeHasCleanupInner(
   return false;
 }
 
+// Whether the native compiler writes a value of this type in a template or
+// to the console, as Stage 0 does: a number, boolean, or String; a Z class,
+// by identity; a Z struct or enum whose fields and payloads are written; an
+// Array, Slice, or fixed array of such values. Maps, Sets, callables, and
+// foreign values are not written natively yet.
+export function typeIsNativeFormattable(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String,
+  in visiting: Array<String>
+): boolean {
+  if (typeName.byteLength == 0 || visiting.length > 16) return false;
+  if (stringStartsWith(typeName, "view ") && typeName.byteLength > 5) {
+    const target = typeName.copyBytes(5, typeName.byteLength);
+    return typeIsNativeFormattable(modules, moduleIndex, target, visiting);
+  }
+  if (stringStartsWith(typeName, "readonly ")) {
+    const target = typeName.copyBytes(9, typeName.byteLength);
+    return typeIsNativeFormattable(modules, moduleIndex, target, visiting);
+  }
+  const transparent = transparentTypeName(modules, moduleIndex, typeName);
+  if (transparent != typeName) return typeIsNativeFormattable(modules, moduleIndex, transparent, visiting);
+  if (isNumericTypeName(typeName) || typeName == "boolean" || typeName == "String") return true;
+  match (fixedArrayShape(typeName)) {
+    some(array) => return typeIsNativeFormattable(modules, moduleIndex, array.elementType, visiting);
+    none => {}
+  }
+  let arguments = Array<String>();
+  match (genericTypeShape(typeName)) {
+    some(generic) => {
+      if ((generic.base == "Array" || generic.base == "Slice") && generic.arguments.length == 1) {
+        return typeIsNativeFormattable(modules, moduleIndex, generic.arguments[0], visiting);
+      }
+      if (generic.base == "Option" || generic.base == "Result") {
+        for (const argument of generic.arguments) {
+          if (argument != "void" && !typeIsNativeFormattable(modules, moduleIndex, argument, visiting)) return false;
+        }
+        return true;
+      }
+      if (
+        generic.base == "Map" || generic.base == "Set" || generic.base == "Task"
+        || generic.base == "Weak" || generic.base == "Mutex" || generic.base == "Once"
+        || generic.base == "OnceLifetime" || generic.base == "Sender" || generic.base == "Receiver"
+        || generic.base == "SyncSender" || generic.base == "SyncReceiver"
+        || generic.base == "Generator" || generic.base == "AsyncGenerator"
+      ) return false;
+      for (const argument of generic.arguments) {
+        arguments.push(copy argument);
+      }
+    }
+    none => {}
+  }
+  match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => {
+      const kind = modules[location.moduleIndex].symbols[location.symbolIndex].kind;
+      const identity = semanticTypeIdentity(modules, moduleIndex, typeName);
+      if (containsString(visiting, identity)) return true;
+      let nextVisiting = copyStrings(visiting);
+      nextVisiting.push(identity);
+      match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+        some(signature) => {
+          if (signature.foreignKind.byteLength > 0 || signature.foreignNativeName.byteLength > 0) return false;
+          if (kind == ModuleSymbolKind.classSymbol) return true;
+          if (kind != ModuleSymbolKind.structSymbol && kind != ModuleSymbolKind.enumSymbol) return false;
+          let substitutions = Array<NativeValueBinding>();
+          let typeIndex: usize = 0;
+          while (typeIndex < signature.typeParameters.length && typeIndex < arguments.length) {
+            const argument = rebaseTypeName(modules, moduleIndex, location.moduleIndex, arguments[typeIndex]);
+            addValueBinding(inout substitutions, signature.typeParameters[typeIndex], argument);
+            typeIndex = typeIndex + 1;
+          }
+          for (const field of signature.fields) {
+            const fieldType = substituteGenericType(field.typeName, substitutions);
+            if (!typeIsNativeFormattable(modules, location.moduleIndex, fieldType, nextVisiting)) return false;
+          }
+          for (const variant of signature.variants) {
+            if (variant.payloadType.byteLength == 0) continue;
+            const payloadType = substituteGenericType(variant.payloadType, substitutions);
+            if (!typeIsNativeFormattable(modules, location.moduleIndex, payloadType, nextVisiting)) return false;
+          }
+          return true;
+        }
+        none => {}
+      }
+    }
+    none => {}
+  }
+  return false;
+}
+
 // Partial extraction cannot zero transferred fields and then run an opaque
 // destructor on their former container. Ordinary owned storage (String, etc.)
 // is different: its compiler-generated cleanup understands moved-out fields.
