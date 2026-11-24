@@ -10419,6 +10419,10 @@ function collectCallableStatementUses(
       let nestedLocals = copy locals;
       if (statement.kind == LoweredStatementKind.forStatement) {
         nestedLocals.push(copy statement.name);
+        for (const label of statement.labels) {
+          const bound = forFieldBindingName(label);
+          if (bound.byteLength > 0) nestedLocals.push(move bound);
+        }
       }
       if (statement.kind == LoweredStatementKind.matchArmStatement) {
         for (const name of statement.labels) {
@@ -28276,6 +28280,35 @@ function collectScopeSelects(in arena: StatementArena, in statements: Array<usiz
   }
 }
 
+// A for loop's object pattern: one label per binding, after the loop's other
+// labels, naming the element's field and the binding that reads it.
+export function forFieldBindingLabel(in fieldName: String, in bindingName: String): String {
+  return `bind:${fieldName}=${bindingName}`;
+}
+
+function forFieldBindingSeparator(in label: String): usize {
+  if (!stringStartsWith(label, "bind:")) return label.byteLength;
+  let position: usize = 5;
+  while (position < label.byteLength && label.byteAt(position) != 61) {
+    position = position + 1;
+  }
+  return position;
+}
+
+// The field such a label reads, or "" for any other label.
+export function forFieldBindingField(in label: String): String {
+  const separator = forFieldBindingSeparator(label);
+  if (separator >= label.byteLength) return "";
+  return label.copyBytes(5, separator);
+}
+
+// The binding such a label declares, or "" for any other label.
+export function forFieldBindingName(in label: String): String {
+  const separator = forFieldBindingSeparator(label);
+  if (separator >= label.byteLength) return "";
+  return label.copyBytes(separator + 1, label.byteLength);
+}
+
 function emptyLoweredStatement(kind: LoweredStatementKind): LoweredStatement {
   return LoweredStatement({
     kind,
@@ -30169,9 +30202,15 @@ function lowerStatementCore(
     if (arena.nodes[index].mutableBinding) {
       throw "native lowering does not support `for (const value of inout values)` yet";
     }
+    // `for (const { key, value } of entries)`: the loop holds each element
+    // under a hidden name and the pattern's bindings read its fields.
+    const objectPattern = arena.nodes[index].name.byteLength == 0
+      && arena.nodes[index].objectBindings.length > 0
+      && arena.nodes[index].arrayBindings.length == 0
+      && arena.nodes[index].kind == StatementKind.forStatement;
     if (
-      arena.nodes[index].name.byteLength == 0
-      || arena.nodes[index].objectBindings.length > 0
+      !objectPattern
+      && (arena.nodes[index].name.byteLength == 0 || arena.nodes[index].objectBindings.length > 0)
     ) {
       throw "native lowering does not support destructuring for bindings yet";
     }
@@ -30864,9 +30903,10 @@ function lowerStatementCore(
             && iterableType.kind != LoweredTypeKind.fixedArrayType
             && iterableType.kind != LoweredTypeKind.sliceType
             && iterableType.kind != LoweredTypeKind.mapType
+            && iterableType.kind != LoweredTypeKind.setType
             && iterableType.kind != LoweredTypeKind.generatorType
           ) {
-            throw `native lowering only supports Array, fixed arrays, Slice, Map, and Generator for iteration, found ${typeName}`;
+            throw `native lowering only supports Array, fixed arrays, Slice, Map, Set, and Generator for iteration, found ${typeName}`;
           }
           if (iterableType.kind == LoweredTypeKind.generatorType) {
             // Each step advances the generator in place.
@@ -30904,8 +30944,8 @@ function lowerStatementCore(
             match (genericTypeShape(typeName)) {
               some(generic) => {
                 if (
-                  (generic.base == "Array" || generic.base == "Slice" || generic.base == "Generator"
-                    || generic.base == "AsyncGenerator")
+                  (generic.base == "Array" || generic.base == "Slice" || generic.base == "Set"
+                    || generic.base == "Generator" || generic.base == "AsyncGenerator")
                   && generic.arguments.length >= 1
                 ) {
                   const elementType = try lowerModuleTypeName(
@@ -30968,6 +31008,8 @@ function lowerStatementCore(
           if (iterableType.kind == LoweredTypeKind.mapType) {
             labels.push("map");
           }
+          // A Set keeps its elements densely, in insertion order.
+          if (iterableType.kind == LoweredTypeKind.setType) labels.push("set");
           if (iterableType.kind == LoweredTypeKind.generatorType) labels.push("generator");
           // `for await` steps an async generator; `try for await` propagates its error.
           if (asyncIteration != stringStartsWith(iterableType.name, "__z_AsyncGenerator_")) {
@@ -30976,6 +31018,14 @@ function lowerStatementCore(
           if (asyncIteration) labels.push("await");
           if (arena.nodes[index].kind == StatementKind.forTryAwaitStatement) labels.push("try");
           if (viewIterable) labels.push("view");
+          if (arena.nodes[index].objectBindings.length > 0) {
+            if (iterableType.kind == LoweredTypeKind.generatorType) {
+              throw "native lowering does not support destructuring a generator's values in a for loop yet";
+            }
+            for (const binding of arena.nodes[index].objectBindings) {
+              labels.push(forFieldBindingLabel(binding.fieldName, binding.bindingName));
+            }
+          }
         }
         none => throw "native lowering cannot iterate an opaque expression";
       }
@@ -30988,11 +31038,15 @@ function lowerStatementCore(
       none => throw `native lowering could not find the element type for ${arena.nodes[index].name}`;
     }
   }
+  let loweredName = copy arena.nodes[index].name;
+  if (kind == LoweredStatementKind.forStatement && arena.nodes[index].objectBindings.length > 0) {
+    loweredName = `_z_stage1_for_element_${arena.nodes[index].offset}`;
+  }
   const outputIndex = statements.length;
   statements.push(LoweredStatement({
     kind,
     mutableBinding: arena.nodes[index].mutableBinding,
-    name: arena.nodes[index].name.copyBytes(0, arena.nodes[index].name.byteLength),
+    name: move loweredName,
     type,
     expression,
     secondExpression,
