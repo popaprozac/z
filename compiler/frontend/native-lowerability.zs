@@ -3258,10 +3258,9 @@ function validateNativeBody(
           3
         );
       }
-      if (
-        statement.objectBindings.length > 0
-        || statement.arrayBindings.length > 0
-      ) {
+      // An object pattern reads each element's fields; a positional one
+      // has no lowering yet.
+      if (statement.arrayBindings.length > 0) {
         throw loweringBoundary(
           path,
           "Z1000",
@@ -3285,18 +3284,40 @@ function validateNativeBody(
               iterableType.byteLength > 0
               && !typeUsesGeneric(iterableType, "Array")
               && !typeUsesGeneric(iterableType, "Map")
-              && iterableType != "Slice<u8>"
+              && !typeUsesGeneric(iterableType, "Set")
+              && !typeUsesGeneric(iterableType, "Slice")
               && !stringStartsWith(iterableType, "Generator<")
               && !nativeFixedArrayTypeSupported(iterableType)
             ) {
               throw loweringBoundary(
                 path,
                 "Z1000",
-                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Map, and Slice<u8> are supported`,
+                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Slice, Map, Set, and Generator are supported`,
                 statement.line,
                 statement.column,
                 3
               );
+            }
+            // The loop binding would own each yielded value, and it has no
+            // point of release yet.
+            if (stringStartsWith(iterableType, "Generator<")) {
+              match (genericTypeShape(iterableType)) {
+                some(generator) => {
+                  const yieldedVisiting = Array<String>();
+                  if (generator.arguments.length > 0
+                    && typeHasCleanup(graph.modules, moduleIndex, generator.arguments[0], yieldedVisiting)) {
+                    throw loweringBoundary(
+                      path,
+                      "Z1000",
+                      `a for loop over a generator that yields owned "${generator.arguments[0]}" values is not executable in the native compiler yet; step it with next()`,
+                      statement.line,
+                      statement.column,
+                      3
+                    );
+                  }
+                }
+                none => {}
+              }
             }
           }
           none => {}

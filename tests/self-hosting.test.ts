@@ -821,7 +821,9 @@ test("keeps unsupported native optional-chain shapes explicit", () => {
 }, 40_000);
 
 test("reports evidence-dependent native iteration boundaries before lowering", () => {
-  const input = resolve(projectRoot, "examples/language/collections/set.zs");
+  // Whether a loop over a generator runs depends on the checked type of what
+  // it yields: an owned value has no point of release in the loop yet.
+  const input = resolve(projectRoot, "tests/fixtures/iteration-arc-borrows.zs");
   const emission = spawnSync(
     process.execPath,
     [cli, "self-host-emit", input],
@@ -830,9 +832,9 @@ test("reports evidence-dependent native iteration boundaries before lowering", (
   assert.equal(emission.status, 1);
   assert.match(
     emission.stderr,
-    /error\[Z1000\]: iteration over "Set<String>" is not executable in the native compiler yet; Array, fixed arrays, Map, and Slice<u8> are supported/,
+    /error\[Z1000\]: a for loop over a generator that yields owned "Document" values is not executable in the native compiler yet; step it with next\(\)/,
   );
-  assert.match(emission.stderr, /for \(const path of openDocuments\)/);
+  assert.match(emission.stderr, /for \(const yielded of stream\)/);
 }, 20_000);
 
 test("preserves local views through native lowering and C emission", () => {
@@ -11478,6 +11480,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A failed `try` cancels and joins a named scope's operations; a `return`
     // evaluates its value before the scope joins its children.
     "tests/fixtures/native-async-scope-failure.zs",
+    // `for` over any Slice and over a Set, and an object pattern over each
+    // element or Map entry.
+    "examples/language/control-flow/iteration.zs",
+    "examples/language/basics/array-destructuring.zs",
+    "examples/language/basics/destructuring.zs",
+    "examples/language/collections/map.zs",
+    "examples/language/collections/set.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12979,7 +12988,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
 
   const backendIceInput = resolve(
     projectRoot,
-    "examples/language/collections/set.zs",
+    "tests/fixtures/iteration-arc-borrows.zs",
   );
   const backendIce = spawnSync(
     driver,
@@ -12989,7 +12998,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
   assert.equal(backendIce.status, 1, backendIce.stderr);
   assert.match(
     backendIce.stderr,
-    /error\[Z1000\]: iteration over "Set<String>" is not executable in the native compiler yet; Array, fixed arrays, Map, and Slice<u8> are supported/,
+    /error\[Z1000\]: a for loop over a generator that yields owned "Document" values is not executable in the native compiler yet; step it with next\(\)/,
   );
 
   const runtimeCollisionProject = resolve(directory, "runtime-collision");

@@ -1,7 +1,7 @@
 // C-family text emission from the typed native lowering IR.
 
 import { TextBuffer } from "std/text";
-import {
+import { forFieldBindingField, forFieldBindingName,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
@@ -9719,10 +9719,16 @@ function appendStatement(
     return;
   }
   if (declaration.statements[index].kind == LoweredStatementKind.forStatement) {
+    // An object pattern adds one label per binding after the loop's own.
+    let loopLabels: usize = 0;
+    for (const label of declaration.statements[index].labels) {
+      const boundName = forFieldBindingName(label);
+      if (boundName.byteLength == 0) loopLabels = loopLabels + 1;
+    }
     if (
       declaration.statements[index].children.length != 1
-      || declaration.statements[index].labels.length < 1
-      || declaration.statements[index].labels.length > 4
+      || loopLabels < 1
+      || loopLabels > 4
     ) {
       throw "native C emission received a malformed for statement";
     }
@@ -9738,6 +9744,7 @@ function appendStatement(
       declaration.statements[index].labels,
       "map"
     );
+    const setIterable = labelsContain(declaration.statements[index].labels, "set");
     if (
       fixedIterable
       && declaration.statements[index].labels.length < 3
@@ -9782,7 +9789,7 @@ function appendStatement(
     output.append(elementType);
     output.append(" ");
     appendCBindingName(inout output, declaration.statements[index].name);
-    if (mapIterable) {
+    if (mapIterable || setIterable) {
       output.append(" = (");
       if (viewIterable) output.append("(*(");
       match (in declaration.statements[index].expression) {
@@ -9794,7 +9801,7 @@ function appendStatement(
         none => throw "native C emission received a for without an iterable";
       }
       if (viewIterable) output.append("))");
-      output.append(").entries[");
+      output.append(mapIterable ? ").entries[" : ").values[");
       output.append(position);
       output.append("];\n");
     } else {
@@ -9814,6 +9821,21 @@ function appendStatement(
       output.append("), ");
       output.append(position);
       output.append(");\n");
+    }
+    // An object pattern's bindings read the element's fields. Like the
+    // element, they borrow what the collection owns.
+    for (const label of declaration.statements[index].labels) {
+      const boundName = forFieldBindingName(label);
+      if (boundName.byteLength == 0) continue;
+      const boundField = forFieldBindingField(label);
+      appendIndent(inout output, depth + 1);
+      output.append("__attribute__((unused)) const __typeof__(");
+      appendCBindingName(inout output, declaration.statements[index].name);
+      output.append(`.${boundField}) `);
+      appendCBindingName(inout output, boundName);
+      output.append(" = ");
+      appendCBindingName(inout output, declaration.statements[index].name);
+      output.append(`.${boundField};\n`);
     }
     const body = declaration.statements[index].children[0];
     try appendBranch(inout output, declaration, body, depth + 1);
