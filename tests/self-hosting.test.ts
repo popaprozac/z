@@ -11480,6 +11480,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A failed `try` cancels and joins a named scope's operations; a `return`
     // evaluates its value before the scope joins its children.
     "tests/fixtures/native-async-scope-failure.zs",
+    // A class instance in an enum payload is shared with it, not moved.
+    "tests/fixtures/native-enum-class-payload.zs",
     // `for` over any Slice and over a Set, and an object pattern over each
     // element or Map entry.
     "examples/language/control-flow/iteration.zs",

@@ -17554,9 +17554,16 @@ function lowerExpressionNode(
                       payloadInput,
                       inout output
                     );
-                    payload = wrapImplicitOwnedTransfer(
+                    // The payload takes the value as any owner does: owned
+                    // storage moves in, and a shared reference (a class
+                    // handle) is retained, since its binding stays usable.
+                    const payloadType = try lowerModuleType(program, importedTypes, payloadSource);
+                    payload = wrapOwnedStorageType(
+                      program,
+                      importedTypes,
                       tree,
                       payloadInput,
+                      payloadType,
                       payload,
                       inout output
                     );
@@ -17605,9 +17612,12 @@ function lowerExpressionNode(
                     payloadInput,
                     inout output
                   );
-                  payload = wrapImplicitOwnedTransfer(
+                  payload = wrapOwnedStorageType(
+                    program,
+                    importedTypes,
                     tree,
                     payloadInput,
+                    payloadType,
                     payload,
                     inout output
                   );
