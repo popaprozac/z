@@ -103,6 +103,56 @@ function describe(in values: Array<i32>, strict: boolean): String {
   return text;
 }
 
+enum Failure { negative }
+
+function checked(value: i32): i32 throws Failure {
+  if (value < 0) throw Failure.negative;
+  return value * 2;
+}
+
+// A selected value may propagate a failure, and may hold one inside it. An
+// `else` block may return instead of giving a value.
+function firstChecked(in values: Array<i32>, floor: i32): i32 throws Failure {
+  const doubled: i32 = for (const value of values) {
+    if (value > floor) {
+      select try checked(value - 4);
+    }
+  } else {
+    return -1;
+  };
+  const padded = for (const value of values) {
+    if (value == floor) {
+      select 100 + (try checked(value));
+    }
+  } else {
+    select 1 + (try checked(floor));
+  };
+  return doubled + padded;
+}
+
+// Inside another loop, the `else` block may leave or continue that loop. It
+// releases what the outer pass declared, and what it declared itself.
+function scan(in rows: Array<i32>, in values: Array<i32>): i32 {
+  let total = 0;
+  for (const row of rows) {
+    const held = new Marker({ label: `row ${row}` });
+    const text = `row text ${row}`;
+    const found = for (const value of values) {
+      if (value == row) {
+        select value;
+      }
+    } else {
+      const spare = new Marker({ label: `spare ${row}` });
+      if (row == 2) continue;
+      if (row == 6) break;
+      select 0;
+    };
+    console.log(`${text} found ${found}`);
+    total = total + found;
+  }
+  return total;
+}
+
 function main(): i32 {
   let values = Array<i32>();
   values.push(1);
@@ -148,6 +198,30 @@ function main(): i32 {
   console.log(`total ${totalUntil(entries, "b")} ${totalUntil(entries, "z")}`);
   entries.push(Entry({ name: "d", count: -1 }));
   console.log(`total ${totalUntil(entries, "z")}`);
+
+  let rows = Array<i32>();
+  rows.push(1);
+  rows.push(2);
+  rows.push(5);
+  rows.push(6);
+  rows.push(4);
+  const scanned = scan(rows, values);
+  console.log(`scan ${scanned}`);
+
+  for (const floor of rows) {
+    const outcome = attempt firstChecked(values, floor);
+    match (outcome) {
+      success(value) => console.log(`checked ${floor}: ${value}`);
+      failure(_) => console.log(`checked ${floor}: failed`);
+    }
+  }
+  values.push(-9);
+  const late = attempt firstChecked(values, 9);
+  match (late) {
+    success(value) => console.log(`checked late: ${value}`);
+    failure(_) => console.log("checked late: failed");
+  }
+  values.pop();
 
   const described = describe(values, true);
   const loose = describe(values, false);

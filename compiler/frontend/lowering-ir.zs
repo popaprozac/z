@@ -6176,6 +6176,11 @@ struct CallableReturnContext {
   // Inside a value-producing loop instead: the label after its `else`, which
   // a `select` jumps to once it has stored the loop's value.
   scopeSelectExit: String = "";
+  // The `select` statements that end a value block (a loop value's `else`):
+  // each stores into the binding the block gives its value to and falls
+  // through, as a match arm's does.
+  valueSelects: Array<usize> = Array<usize>();
+  valueSelectBinding: String = "";
   // Whether that scope is attempted: its `select` then gives `success(value)`.
   scopeSelectAttempted: boolean = false;
   // Inside `attempt async scope`, however deep: the local a failing `try` or
@@ -7516,10 +7521,9 @@ function planCleanupStatement(
     appendStatementCleanupCopies(inout statements, loweredIndex, loopCleanups);
     return;
   }
-  // A local a loop value initializes. The loop is planned as the statement
-  // loop it is; the `else` block is one a `select` leaves, as it leaves the
-  // loop's body. The local holds nothing until one of them runs, so it is
-  // not among what a `return` inside releases.
+  // A local a loop value initializes. The loop and its `else` block are
+  // planned as the statements they are. The local holds nothing until one of
+  // them runs, so it is not among what a `return` inside releases.
   if (
     statements[loweredIndex].kind == LoweredStatementKind.localStatement
     && statements[loweredIndex].children.length == 1
@@ -7528,10 +7532,7 @@ function planCleanupStatement(
     const valueBlock = statements[loweredIndex].children[0];
     if (statements[valueBlock].children.length != 2) throw "native cleanup planning received a malformed loop value";
     const loweredLoop = statements[valueBlock].children[0];
-    let loweredElse = Array<usize>();
-    for (const child of statements[statements[valueBlock].children[1]].children) {
-      loweredElse.push(child);
-    }
+    const loweredElse = statements[valueBlock].children[1];
     let loopLive = Array<LoweredCleanup>();
     for (const cleanup of live) {
       if (cleanup.name != statements[loweredIndex].name) loopLive.push(copyCleanup(cleanup));
@@ -7540,15 +7541,12 @@ function planCleanupStatement(
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
           const extended = try loopValueArena(arena, tree);
-          const root = tree.root;
-          const exhausted = copy tree.nodes[tree.nodes[root].children[tree.nodes[root].children.length - 1]].statements;
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 1,
             loweredLoop, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
             insideLoop, loopCleanups);
-          const elseLeaves = Array<LoweredCleanup>();
-          const unusedAtBlockEnd = try planCleanupSequence(program, importedTypes, evidence, extended, ownerName,
-            exhausted, loweredElse, loopLive, expressions, moveIndex, inout statements, inout liveFlags,
-            forceMoveLiveGuards, true, elseLeaves);
+          try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 2,
+            loweredElse, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
+            insideLoop, loopCleanups);
         }
         none => throw "native cleanup planning lost a loop value's source";
       }
@@ -28844,8 +28842,9 @@ function expressionSubtreeSyntax(in tree: ExpressionTree, top: usize): Expressio
 // `const x = for (...) { ... } else { ... };` and the `while` form hold a
 // loop where a value goes. The loop itself is an ordinary statement loop over
 // the body's statements, so it is given a statement here and lowered,
-// planned, and emitted as one. The arena is the function's with two
-// statements added at the end: the body's block, then the loop.
+// planned, and emitted as one. The arena is the function's with three
+// statements added at the end: the body's block, the loop, and the `else`
+// block.
 // shortcut: copies the function's statements once per loop value, upgrade
 // when the parser gives a loop value its statement.
 function loopValueArena(in arena: StatementArena, in tree: ExpressionTree): StatementArena throws String {
@@ -28887,22 +28886,7 @@ function loopValueArena(in arena: StatementArena, in tree: ExpressionTree): Stat
   let extended = copy arena;
   let loopBody = Array<usize>();
   loopBody.push(extended.nodes.length);
-  extended.nodes.push(Statement({
-    kind: StatementKind.blockStatement,
-    mutableBinding: false,
-    name: "",
-    nameOffset: 0,
-    nameLine: 0,
-    nameColumn: 0,
-    typeAnnotation: Option<TypeReference>.none,
-    expression: Option<ExpressionSyntax>.none,
-    secondExpression: Option<ExpressionSyntax>.none,
-    objectBindings: Array<ObjectBinding>(),
-    children: copy tree.nodes[body].statements,
-    offset: tree.nodes[body].offset,
-    line: tree.nodes[body].line,
-    column: tree.nodes[body].column,
-  }));
+  extended.nodes.push(valueBlockStatement(tree, body));
   extended.nodes.push(Statement({
     kind: iterates ? StatementKind.forStatement : StatementKind.whileStatement,
     mutableBinding: iterates && tree.nodes[root].value == "inout",
@@ -28919,7 +28903,29 @@ function loopValueArena(in arena: StatementArena, in tree: ExpressionTree): Stat
     line: tree.nodes[root].line,
     column: tree.nodes[root].column,
   }));
+  const exhausted = tree.nodes[root].children[tree.nodes[root].children.length - 1];
+  extended.nodes.push(valueBlockStatement(tree, exhausted));
   return extended;
+}
+
+// A value block's statements as one block statement.
+function valueBlockStatement(in tree: ExpressionTree, block: usize): Statement {
+  return Statement({
+    kind: StatementKind.blockStatement,
+    mutableBinding: false,
+    name: "",
+    nameOffset: 0,
+    nameLine: 0,
+    nameColumn: 0,
+    typeAnnotation: Option<TypeReference>.none,
+    expression: Option<ExpressionSyntax>.none,
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings: Array<ObjectBinding>(),
+    children: copy tree.nodes[block].statements,
+    offset: tree.nodes[block].offset,
+    line: tree.nodes[block].line,
+    column: tree.nodes[block].column,
+  });
 }
 
 // The `select` statements that leave a loop value: the ones in its own
@@ -28950,8 +28956,9 @@ function collectLoopValueSelects(in arena: StatementArena, in statements: Array<
 }
 
 // The local a loop value initializes: declared without a value, then the
-// loop, then the `else` block. Every `select` stores into the local and jumps
-// past the `else`, so the block runs only when the loop ends by itself.
+// loop, then the `else` block. A `select` in the loop stores into the local
+// and jumps past the `else`, so that block runs only when the loop ends by
+// itself; its own `select` is its last statement and stores the same way.
 function lowerLoopValueLocal(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -28983,7 +28990,7 @@ function lowerLoopValueLocal(
   const type = try lowerBindingType(program, importedTypes, evidence, arena, ownerName, index);
   const extended = try loopValueArena(arena, tree);
   const loop = arena.nodes.length + 1;
-  const exhausted = copy tree.nodes[tree.nodes[root].children[tree.nodes[root].children.length - 1]].statements;
+  const exhausted = arena.nodes.length + 2;
   let childContext = copy context;
   childContext.scopeSelectName = copy arena.nodes[index].name;
   childContext.scopeSelectType = move typeName;
@@ -28992,22 +28999,21 @@ function lowerLoopValueLocal(
   childContext.scopeSelects = Array<usize>();
   const loopBody = copy extended.nodes[loop].children;
   collectLoopValueSelects(extended, loopBody, inout childContext.scopeSelects);
-  collectLoopValueSelects(extended, exhausted, inout childContext.scopeSelects);
+  childContext.valueSelects = Array<usize>();
+  childContext.valueSelectBinding = copy arena.nodes[index].name;
+  if (extended.nodes[exhausted].children.length > 0) {
+    const last = extended.nodes[exhausted].children[extended.nodes[exhausted].children.length - 1];
+    if (extended.nodes[last].kind == StatementKind.selectStatement) childContext.valueSelects.push(last);
+  }
   let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
   block.name = copy childContext.scopeSelectExit;
   block.labels.push("loop-value");
   const loweredLoop = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
     childContext, loop, inout expressions, inout statements);
   block.children.push(loweredLoop);
-  let elseBlock = emptyLoweredStatement(LoweredStatementKind.blockStatement);
-  for (const child of exhausted) {
-    const loweredChild = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
-      childContext, child, inout expressions, inout statements);
-    elseBlock.children.push(loweredChild);
-  }
-  const elseIndex = statements.length;
-  statements.push(move elseBlock);
-  block.children.push(elseIndex);
+  const loweredElse = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
+    childContext, exhausted, inout expressions, inout statements);
+  block.children.push(loweredElse);
   const blockIndex = statements.length;
   statements.push(move block);
   let local = emptyLoweredStatement(LoweredStatementKind.localStatement);
@@ -29031,6 +29037,26 @@ function lowerStatementWithResult(
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
+  for (const selected of context.valueSelects) {
+    if (selected == index) {
+      // What the value holds inside it runs first: a `try` under the root
+      // (the root's own is the destination's) and a `match` value.
+      let valuePreludes = Array<usize>();
+      match (in arena.nodes[index].expression) {
+        some(syntax) => {
+          try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
+            false, inout expressions, inout statements, inout valuePreludes);
+          try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
+            true, syntax, inout expressions, inout statements, inout valuePreludes);
+        }
+        none => {}
+      }
+      const loweredValue = try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
+        index, false, context.valueSelectBinding, inout expressions, inout statements);
+      if (valuePreludes.length == 0) return loweredValue;
+      return wrapStatementPreludes(expressions, inout statements, valuePreludes, loweredValue);
+    }
+  }
   for (const selected of context.scopeSelects) {
     if (selected == index) {
       // The selected value may itself come from a scope, which runs first.
@@ -29039,6 +29065,12 @@ function lowerStatementWithResult(
         some(syntax) => {
           try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context,
             index, false, syntax, inout expressions, inout statements, inout selectPreludes);
+          // A loop value's `select try f();` propagates as any `try` does:
+          // the call runs ahead, and a failure leaves the function.
+          if (context.scopeSelectExit.byteLength > 0) {
+            try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
+              true, inout expressions, inout statements, inout selectPreludes);
+          }
           try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
             false, syntax, inout expressions, inout statements, inout selectPreludes);
         }

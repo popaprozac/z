@@ -9612,7 +9612,7 @@ function inferExpressionNodeKind(
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
     }
-    return elseType;
+    return try loopValueType(module, tree, index, elseType, expectedType);
   }
   if (kind == ExpressionKind.forExpression && children.length == 4) {
     const iterableType = try inferExpressionNodeType(
@@ -9700,7 +9700,7 @@ function inferExpressionNodeKind(
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
     }
-    return elseType;
+    return try loopValueType(module, tree, index, elseType, expectedType);
   }
   if (kind == ExpressionKind.conditionalExpression && children.length == 3) {
     const condition = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
@@ -15860,6 +15860,24 @@ function decimalLabel(in text: String): usize {
     index = index + 1;
   }
   return value;
+}
+
+// The type a loop value gives: its `else` block's. An `else` block that only
+// returns or throws has none, so the binding's annotation says what the
+// loop's `select` statements give.
+function loopValueType(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in elseType: String,
+  in expectedType: String
+): String throws ModuleResolveError {
+  if (elseType != "__z_never") return copy elseType;
+  if (expectedType.byteLength > 0) return copy expectedType;
+  const exhausted = tree.nodes[index].children[tree.nodes[index].children.length - 1];
+  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    "a loop value whose `else` block never produces a value needs a type annotation on its binding",
+    tree.nodes[exhausted].line, tree.nodes[exhausted].column);
 }
 
 // A loop value's binding, recorded as a statement loop's is: lowering types
