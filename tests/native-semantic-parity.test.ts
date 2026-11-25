@@ -913,13 +913,41 @@ test("keeps an if value's rules and names where native cannot run one", () => {
   // No branch gives the binding a value: the same rule as Stage 0.
   rejects(`function main(): i32 { const flag = false; const v = if (flag) { return 4; } else { return 0; }; return v; }`,
     /cannot bind a value from an expression that never produces one/);
-  // A loop value whose `else` only returns says what it gives by annotation.
+  // Nor does a loop that never selects and whose `else` block only returns.
+  rejects(`function main(): i32 { let n = 0; const v = while (n < 1) { n = n + 1; } else { return 0; }; return v; }`,
+    /cannot bind a value from an expression that never produces one/);
   const directory = mkdtempSync("/tmp/z-native-if-position-");
   try {
     const input = resolve(directory, "main.zs");
+    // An `else` block that only leaves gives no value: the loop's type is
+    // the one its `select` statements give. Stage 0 checks this program and
+    // then emits C that does not compile, so the native output is recorded.
+    const searched = `import console from "std/console";
+      function label(in names: Array<String>): String {
+        const picked = for (const name of names) {
+          if (name.byteLength > 2) { select \`<\${name}>\`; }
+        } else {
+          return "none";
+        };
+        return picked;
+      }
+      function main(): i32 {
+        let names = Array<String>(); names.push("al"); names.push("carol");
+        let short = Array<String>(); short.push("x");
+        const picked = label(names);
+        const none = label(short);
+        console.log(\`\${picked} \${none}\`);
+        return 0;
+      }`;
+    writeFileSync(input, searched);
+    check(searched, input);
+    const searchedEmit = native("self-host-emit", input);
+    assert.equal(searchedEmit.status, 0, searchedEmit.stderr);
+    execute(searchedEmit.stdout, "<carol> none\n");
     const cases: [string, RegExp][] = [
-      [`function main(): i32 { let n = 0; const v = while (n < 1) { n = n + 1; } else { return 0; }; return v; }`,
-        /main\.zs:\d+:\d+: (error: )?a loop value whose `else` block never produces a value needs a type annotation on its binding/],
+      // Its selects must agree with each other.
+      [`function main(): i32 { let n = 0; const v = while (n < 3) { n = n + 1; if (n == 1) { select 1; } if (n == 2) { select "two"; } } else { return 0; }; return 0; }`,
+        /main\.zs:\d+:\d+: (error: )?expected i32, found String/],
       // Stage 0 runs these three. Native runs an if value as the whole
       // value of a binding or a return, in a synchronous function.
       [`function main(): i32 { let v = 0; v = if (v == 0) { select 1; } else { select 2; }; return v - 1; }`,

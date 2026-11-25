@@ -9629,10 +9629,7 @@ function inferExpressionNodeKind(
     try requireSettledExpressionType(module, tree, children[2], elseType);
     let bodyBindings = copyValueBindings(bindings);
     markRegionControlFlow(inout bodyBindings, "loop");
-    let selectedType = elseType.copyBytes(0, elseType.byteLength);
-    if (expectedType.byteLength > 0) {
-      selectedType = expectedType.copyBytes(0, expectedType.byteLength);
-    }
+    const selectedType = loopSelectExpectation(elseType, expectedType);
     const selectBinding = loopSelectTypeBindingName();
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[1]].statements);
@@ -9653,7 +9650,8 @@ function inferExpressionNodeKind(
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
     }
-    return try loopValueType(module, tree, index, elseType, expectedType);
+    return try loopValueType(module, modules, moduleIndex, arena, tree, index, elseType, expectedType,
+      bodyStatements, evidence);
   }
   if (kind == ExpressionKind.forExpression && children.length == 4) {
     const iterableType = try inferExpressionNodeType(
@@ -9720,10 +9718,7 @@ function inferExpressionNodeKind(
         }
       }
     }
-    let selectedType = elseType.copyBytes(0, elseType.byteLength);
-    if (expectedType.byteLength > 0) {
-      selectedType = expectedType.copyBytes(0, expectedType.byteLength);
-    }
+    const selectedType = loopSelectExpectation(elseType, expectedType);
     const selectBinding = loopSelectTypeBindingName();
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[2]].statements);
@@ -9744,7 +9739,8 @@ function inferExpressionNodeKind(
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
     }
-    return try loopValueType(module, tree, index, elseType, expectedType);
+    return try loopValueType(module, modules, moduleIndex, arena, tree, index, elseType, expectedType,
+      bodyStatements, evidence);
   }
   if (kind == ExpressionKind.conditionalExpression && children.length == 3) {
     const condition = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
@@ -16022,22 +16018,83 @@ function iteratorLoopElementType(
   return element;
 }
 
-// The type a loop value gives: its `else` block's. An `else` block that only
-// returns or throws has none, so the binding's annotation says what the
-// loop's `select` statements give.
+// What a loop value's `select` statements are checked against: the binding's
+// annotation, else the type its `else` block gives. An `else` block that only
+// returns or throws gives none, and then the body's own values decide.
+function loopSelectExpectation(in elseType: String, in expectedType: String): String {
+  if (expectedType.byteLength > 0) return copy expectedType;
+  if (elseType == "__z_never") return "";
+  return copy elseType;
+}
+
+// The type a loop value gives: all the values it can give agree on one type.
+// A path that leaves the function instead gives none, as for `if` and `match`
+// values. With no annotation and an `else` block that only leaves, the type
+// is the one the loop's `select` statements give.
 function loopValueType(
   in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
   in tree: ExpressionTree,
   index: usize,
   in elseType: String,
-  in expectedType: String
+  in expectedType: String,
+  in bodyStatements: Array<usize>,
+  in evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
   if (elseType != "__z_never") return copy elseType;
   if (expectedType.byteLength > 0) return copy expectedType;
-  const exhausted = tree.nodes[index].children[tree.nodes[index].children.length - 1];
-  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-    "a loop value whose `else` block never produces a value needs a type annotation on its binding",
-    tree.nodes[exhausted].line, tree.nodes[exhausted].column);
+  let selected = "";
+  try unifyLoopValueSelects(module, modules, moduleIndex, arena, bodyStatements, evidence, inout selected);
+  if (selected.byteLength == 0) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "cannot bind a value from an expression that never produces one",
+      tree.nodes[index].line, tree.nodes[index].column);
+  }
+  return selected;
+}
+
+// The one type a loop value's own `select` statements give: those in its
+// blocks and branches and in the arms of a `match` statement among them.
+function unifyLoopValueSelects(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  in evidence: ModuleSemanticEvidence,
+  inout selected: String
+): void throws ModuleResolveError {
+  for (const index of statements) {
+    const statement = view arena.nodes[index];
+    if (statement.kind == StatementKind.selectStatement) {
+      const stored = expressionResolutionIndex(evidence, statement.offset);
+      if (stored >= evidence.expressionResolutions.length) continue;
+      const actual = copy evidence.expressionResolutions[stored].typeName;
+      if (selected.byteLength == 0) selected = move actual;
+      else if (actual.byteLength > 0 && !equivalentTypes(modules, moduleIndex, selected, actual)) {
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `expected ${selected}, found ${actual}`, statement.line, statement.column);
+      }
+      continue;
+    }
+    if (statement.kind == StatementKind.matchStatement) {
+      match (in statement.expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => for (const arm of tree.nodes[tree.root].children) {
+            if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+            const armStatements = copyIndices(tree.nodes[arm].statements);
+            try unifyLoopValueSelects(module, modules, moduleIndex, arena, armStatements, evidence, inout selected);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
+    const children = copyIndices(statement.children);
+    try unifyLoopValueSelects(module, modules, moduleIndex, arena, children, evidence, inout selected);
+  }
 }
 
 // A loop value's binding, recorded as a statement loop's is: lowering types

@@ -111,9 +111,21 @@ function checked(value: i32): i32 throws Failure {
 }
 
 // A selected value may propagate a failure, and may hold one inside it. An
-// `else` block may return instead of giving a value.
+// `else` block may return or throw instead of giving a value; the loop's
+// type is then the one its `select` statements give.
+function firstAbove(in values: Array<i32>, floor: i32): i32 throws Failure {
+  const found = for (const value of values) {
+    if (value > floor) {
+      select value;
+    }
+  } else {
+    throw Failure.negative;
+  };
+  return found + 1000;
+}
+
 function firstChecked(in values: Array<i32>, floor: i32): i32 throws Failure {
-  const doubled: i32 = for (const value of values) {
+  const doubled = for (const value of values) {
     if (value > floor) {
       select try checked(value - 4);
     }
@@ -214,6 +226,16 @@ function main(): i32 {
       success(value) => console.log(`checked ${floor}: ${value}`);
       failure(_) => console.log(`checked ${floor}: failed`);
     }
+  }
+  const above = attempt firstAbove(values, 3);
+  const beyond = attempt firstAbove(values, 30);
+  match (above) {
+    success(value) => console.log(`above ${value}`);
+    failure(_) => console.log("above failed");
+  }
+  match (beyond) {
+    success(value) => console.log(`beyond ${value}`);
+    failure(_) => console.log("beyond failed");
   }
   values.push(-9);
   const late = attempt firstChecked(values, 9);
