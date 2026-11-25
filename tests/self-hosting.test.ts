@@ -11529,6 +11529,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // payload written as a bare object literal.
     "tests/fixtures/native-match-object-patterns.zs",
     "examples/language/control-flow/enum-patterns.zs",
+    // A class constructor that throws: what a failure releases, and in what
+    // order; a class field stored through `try`.
+    "tests/fixtures/native-throwing-constructors.zs",
+    "examples/language/basics/constructors.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11678,6 +11682,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "conjunction true false", "left", "left", "one", "disjunction true false", "outer",
     "inner", "two", "outer", "else", "inside 112 100", "text one",
     "text else", "ownedArm made one | made else", "two", "else", "suspendedArm 2 0", "",
+  ].join("\n"));
+  // A constructor that throws, called from an async function's frame.
+  const asyncConstructorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-throwing-constructor.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncConstructorRun.status, 0, asyncConstructorRun.stderr);
+  assert.equal(asyncConstructorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released after good", "released tag of good", "released before good", "opened 4",
+    "released tag of bad", "released before bad", "failed", "",
   ].join("\n"));
   // A `select` gives its value to the nearest value construct from anywhere
   // in that construct's own statements. Stage 0 rejects these or leaves an

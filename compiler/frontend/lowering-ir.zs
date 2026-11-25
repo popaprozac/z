@@ -573,6 +573,10 @@ export struct LoweredCleanup {
   name: String;
   type: LoweredType;
   guard: String;
+  // What only a failed class constructor releases: a field of the object it
+  // was building (`name` is the field), and that object's storage.
+  receiverField: boolean = false;
+  receiverStorage: boolean = false;
 }
 
 export struct LoweredLiveFlag {
@@ -6132,6 +6136,20 @@ function throwingFunctionResult(
       }
     }
   }
+  // A class constructor that throws gives the object or the error.
+  if (stringEndsWithBytes(ownerName, ".constructor")) {
+    for (const aggregate of program.aggregates) {
+      if (ownerName != `${aggregate.name}.constructor`) continue;
+      match (in aggregate.constructorDeclaration) {
+        some(initializer) => match (in initializer.errorType) {
+          some(errorType) => return try intrinsicResultDeclaration(program, importedTypes,
+            `Result<${aggregate.name}, ${errorType.name}>`);
+          none => return Option<LoweredEnum>.none;
+        }
+        none => return Option<LoweredEnum>.none;
+      }
+    }
+  }
   for (const aggregate of program.aggregates) {
     for (const declaration of aggregate.methods) {
       const qualifiedName = semanticMethodOwnerName(
@@ -6261,6 +6279,8 @@ function copyCleanup(in cleanup: LoweredCleanup): LoweredCleanup {
       name: cleanup.type.name.copyBytes(0, cleanup.type.name.byteLength),
     }),
     guard: cleanup.guard.copyBytes(0, cleanup.guard.byteLength),
+    receiverField: cleanup.receiverField,
+    receiverStorage: cleanup.receiverStorage,
   });
 }
 
@@ -21967,6 +21987,16 @@ function directThrowingCallResult(
     }
     return Option<LoweredEnum>.none;
   }
+  // `new Class(...)` through a constructor that throws.
+  if (tree.nodes[index].kind == ExpressionKind.newExpression) {
+    const construction = resolvedCallResolutionIndex(evidence, tree, index);
+    if (construction < evidence.callResolutions.length
+      && evidence.callResolutions[construction].errorType.byteLength > 0) {
+      return try intrinsicResultDeclaration(program, importedTypes,
+        `Result<${evidence.callResolutions[construction].returnType}, ${evidence.callResolutions[construction].errorType}>`);
+    }
+    return Option<LoweredEnum>.none;
+  }
   if (
     tree.nodes[index].kind != ExpressionKind.callExpression
     || tree.nodes[index].children.length == 0
@@ -34254,9 +34284,16 @@ function lowerConstructor(
   let initializedFields = Array<String>();
   let statementIndex: usize = 0;
   while (statementIndex < statements.length) {
-    if (statements[statementIndex].kind == LoweredStatementKind.assignmentStatement
-      && statements[statementIndex].cleanups.length == 1) {
-      const target = match (in statements[statementIndex].expression) {
+    // The same store written `this.field = try f();`: the `try` statement
+    // destroys the field's old value itself, under the same guard.
+    const storesThroughTry = statements[statementIndex].kind == LoweredStatementKind.tryStatement
+      && loweredStatementHasLabel(statements[statementIndex], "replace");
+    if ((statements[statementIndex].kind == LoweredStatementKind.assignmentStatement
+      && statements[statementIndex].cleanups.length == 1) || storesThroughTry) {
+      const stored = storesThroughTry
+        ? copy statements[statementIndex].secondExpression
+        : copy statements[statementIndex].expression;
+      const target = match (in stored) {
         some(value) => value;
         none => expressions.length;
       };
@@ -34267,7 +34304,8 @@ function lowerConstructor(
           if (expressions[receiver].kind == LoweredExpressionKind.receiverValue) {
             const field = copy expressions[target].value;
             const guard = `_z_stage1_field_initialized_${field}`;
-            statements[statementIndex].cleanups[0].guard = copy guard;
+            if (storesThroughTry) statements[statementIndex].liveFlag = copy guard;
+            else statements[statementIndex].cleanups[0].guard = copy guard;
             if (!containsName(initializedFields, field)) {
               initializedFields.push(copy field);
               liveFlags.push(LoweredLiveFlag({
@@ -34280,6 +34318,52 @@ function lowerConstructor(
       }
     }
     statementIndex = statementIndex + 1;
+  }
+  // A constructor that throws leaves no object behind. Each failing `try` and
+  // each `throw` releases what it always does (locals, then owned
+  // parameters), then the fields stored so far, last declared first, then
+  // the object's storage. The class's `deinit` does not run: nothing was
+  // built.
+  let returnType = LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
+  match (try throwingFunctionResult(program, importedTypes, ownerName)) {
+    some(result) => {
+      returnType = LoweredType({ kind: LoweredTypeKind.enumType, name: copy result.name });
+      let abandoned = Array<LoweredCleanup>();
+      abandoned.push(LoweredCleanup({
+        name: "",
+        type: LoweredType({ kind: LoweredTypeKind.classType, name: copy emittedOwnerName }),
+        guard: "",
+        receiverStorage: true,
+      }));
+      for (const aggregate of program.aggregates) {
+        if (aggregate.name != sourceOwnerName) continue;
+        for (const field of aggregate.fields) {
+          // The field's declared type says how it is released.
+          const fieldType = try lowerModuleType(program, importedTypes, field.type);
+          // ARC releases an Objective-C reference when its field is cleared,
+          // which only the finished object's release does so far.
+          if (fieldType.kind == LoweredTypeKind.foreignObjCType) {
+            throw `native lowering does not release Objective-C field "${field.name}" when a constructor that throws fails yet`;
+          }
+          if (!containsName(initializedFields, field.name)) continue;
+          abandoned.push(LoweredCleanup({
+            name: copy field.name,
+            type: move fieldType,
+            guard: `_z_stage1_field_initialized_${field.name}`,
+            receiverField: true,
+          }));
+        }
+      }
+      let failureExits = Array<usize>();
+      collectConstructorFailureExits(statements, roots, inout failureExits);
+      for (const exit of failureExits) {
+        let cleanups = Array<LoweredCleanup>();
+        appendCleanupCopies(inout cleanups, abandoned);
+        appendCleanupCopies(inout cleanups, statements[exit].cleanups);
+        statements[exit].cleanups = move cleanups;
+      }
+    }
+    none => {}
   }
   let fallthroughCleanups = Array<LoweredCleanup>();
   appendCleanupCopies(inout fallthroughCleanups, ownedParameters);
@@ -34306,10 +34390,7 @@ function lowerConstructor(
     })),
     receiverMode: LoweredParameterMode.inputOutput,
     parameters,
-    returnType: LoweredType({
-      kind: LoweredTypeKind.voidType,
-      name: "",
-    }),
+    returnType,
     fallthroughExpression: Option<usize>.none,
     expressions,
     statements,
@@ -34317,6 +34398,22 @@ function lowerConstructor(
     fallthroughCleanups,
     liveFlags,
   });
+}
+
+// The statements of a constructor's own body that leave it with a failure: a
+// `try` that propagates and a `throw`. A constructor has no `return`, and a
+// closure's statements are not among a statement's children.
+function collectConstructorFailureExits(
+  in statements: Array<LoweredStatement>,
+  in roots: Array<usize>,
+  inout exits: Array<usize>
+): void {
+  for (const root of roots) {
+    if (statements[root].kind == LoweredStatementKind.tryStatement
+      || statements[root].kind == LoweredStatementKind.returnStatement) exits.push(root);
+    const children = copy statements[root].children;
+    collectConstructorFailureExits(statements, children, inout exits);
+  }
 }
 
 function lowerGenericFieldDefault(

@@ -4247,15 +4247,21 @@ function validateNativeAggregate(
           11
         );
       }
+      // A native subclass is built by its Objective-C initializer, which
+      // has no failure path yet.
       match (in initializer.errorType) {
-        some(_) => throw loweringBoundary(
-          path,
-          "Z1000",
-          `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
-          initializer.line,
-          initializer.column,
-          11
-        );
+        some(_) => {
+          if (nativeSubclass) {
+            throw loweringBoundary(
+              path,
+              "Z1000",
+              `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
+              initializer.line,
+              initializer.column,
+              11
+            );
+          }
+        }
         none => {}
       }
       for (const statement of initializer.body.nodes) {

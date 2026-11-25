@@ -4498,9 +4498,24 @@ function appendClassAndOnceRuntime(
   output.append("\n");
   for (const aggregate of program.structs) {
     if (!aggregate.referenceType) continue;
+    // A constructor that throws returns its Result: the object, or the error.
+    let constructionResult = "";
+    match (in aggregate.initializer) {
+      some(initializer) => {
+        if (initializer.returnType.kind == LoweredTypeKind.enumType) {
+          constructionResult = copy initializer.returnType.name;
+        }
+      }
+      none => {}
+    }
     output.append("static __attribute__((unused)) Z_");
-    output.append(aggregate.name);
-    output.append(" *Z_");
+    if (constructionResult.byteLength > 0) {
+      output.append(constructionResult);
+      output.append(" Z_");
+    } else {
+      output.append(aggregate.name);
+      output.append(" *Z_");
+    }
     output.append(aggregate.name);
     output.append("_new(");
     let customConstructor = false;
@@ -4569,6 +4584,11 @@ function appendClassAndOnceRuntime(
             output.append(flag.constructorField ? " = false;\n" : " = true;\n");
           }
           try appendFunctionTail(inout output, initializer);
+          // The tail releases at its end only for a function that returns
+          // nothing; this one returns the object.
+          if (constructionResult.byteLength > 0) {
+            appendCleanups(inout output, initializer.fallthroughCleanups, 1);
+          }
         }
         none => {}
       }
@@ -4582,7 +4602,11 @@ function appendClassAndOnceRuntime(
         output.append(";\n");
       }
     }
-    output.append("  return self;\n}\n\n");
+    if (constructionResult.byteLength > 0) {
+      output.append(`  return (Z_${constructionResult}){ .tag = Z_${constructionResult}Tag_success, .payload = { .success = self } };\n}\n\n`);
+    } else {
+      output.append("  return self;\n}\n\n");
+    }
     output.append("static inline __attribute__((unused)) Z_");
     output.append(aggregate.name);
     output.append(" *Z_");
@@ -4832,6 +4856,12 @@ function appendCleanup(
   depth: usize
 ): void {
   appendIndent(inout output, depth);
+  // The object a failed constructor was building: nothing else holds it, and
+  // it was never complete, so its storage goes without its `deinit`.
+  if (cleanup.receiverStorage) {
+    output.append("free(self);\n");
+    return;
+  }
   if (cleanup.guard.byteLength > 0) {
     output.append("if (");
     output.append(cleanup.guard);
@@ -4841,15 +4871,26 @@ function appendCleanup(
     output.append("Z_");
     output.append(cleanup.type.name);
     output.append("_release(");
-    appendCBindingName(inout output, cleanup.name);
+    appendCleanupPlace(inout output, cleanup);
     output.append(");\n");
     return;
   }
   output.append("Z_");
   output.append(cleanup.type.name);
   output.append("_deinit(&");
-  appendCBindingName(inout output, cleanup.name);
+  appendCleanupPlace(inout output, cleanup);
   output.append(");\n");
+}
+
+// What a cleanup releases: a binding, or a field of the object a constructor
+// is building.
+function appendCleanupPlace(inout output: TextBuffer, in cleanup: LoweredCleanup): void {
+  if (cleanup.receiverField) {
+    output.append("self->");
+    appendCFieldName(inout output, cleanup.name);
+    return;
+  }
+  appendCBindingName(inout output, cleanup.name);
 }
 
 function appendCleanups(
@@ -8873,10 +8914,20 @@ function appendTryStatement(
       if (replacementName.byteLength == 0) {
         throw "native C emission lost an owned try replacement type";
       }
+      // A class value is released through its reference; anything else is
+      // destroyed in place.
+      const releasesReference = match (in declaration.statements[index].type) {
+        some(type) => type.kind == LoweredTypeKind.classType;
+        none => false;
+      };
       appendIndent(inout output, depth);
+      // A constructor's first store into a field finds nothing to destroy.
+      if (declaration.statements[index].liveFlag.byteLength > 0) {
+        output.append(`if (${declaration.statements[index].liveFlag}) `);
+      }
       output.append("Z_");
       output.append(replacementName);
-      output.append("_deinit(&");
+      output.append(releasesReference ? "_release(" : "_deinit(&");
       match (in declaration.statements[index].secondExpression) {
         some(target) => try appendExpression(
           inout output,
@@ -8921,6 +8972,10 @@ function appendTryStatement(
     output.append(".payload.success");
     if (tryObjectiveC) output.append(")");
     output.append(";\n");
+    if (declaration.statements[index].liveFlag.byteLength > 0) {
+      appendIndent(inout output, depth);
+      output.append(`${declaration.statements[index].liveFlag} = true;\n`);
+    }
   }
 }
 
