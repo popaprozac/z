@@ -1982,6 +1982,56 @@ function mutexResultBorrowsProtectedStorage(in typeName: String): boolean {
   return false;
 }
 
+// Braces hold statements, and a statement gives a block its value only
+// through `select`. A bare last expression is not the block's value: it would
+// become one, or stop being one, when a line is added after it. The concise
+// forms need no `select`: a ternary, and a match arm without braces. A last
+// expression that never returns (it leaves the program) gives no value and
+// needs none.
+function requireSelectedBlockValue(
+  in module: ParsedModule,
+  in arena: StatementArena,
+  last: usize,
+  in valueType: String
+): void throws ModuleResolveError {
+  if (arena.nodes[last].kind != StatementKind.expressionStatement || valueType == "__z_never") return;
+  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    "a block gives its value with `select`; write `select` before this expression",
+    arena.nodes[last].line, arena.nodes[last].column);
+}
+
+// The same rule for a match arm written as a block, when the match is used
+// as a value. A `match` statement's arms are statements and give nothing.
+function requireSelectedArmValue(
+  in module: ParsedModule,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  matchNode: usize,
+  armStatement: usize,
+  in armType: String
+): void throws ModuleResolveError {
+  if (arena.nodes[armStatement].kind != StatementKind.blockStatement
+    || arena.nodes[armStatement].children.length == 0) return;
+  const last = arena.nodes[armStatement].children[arena.nodes[armStatement].children.length - 1];
+  if (arena.nodes[last].kind != StatementKind.expressionStatement) return;
+  // Only now is it worth finding out which kind of match this is.
+  if (matchNode == tree.root) {
+    for (const statement of arena.nodes) {
+      if (statement.kind != StatementKind.matchStatement) continue;
+      match (in statement.expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(owned) => {
+            if (owned.nodes[owned.root].offset == tree.nodes[matchNode].offset) return;
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
+  }
+  try requireSelectedBlockValue(module, arena, last, armType);
+}
+
 function inferMatchArmStatementType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -3182,6 +3232,7 @@ function inferMatchExpressionNodeType(
         inout armBindings,
         inout evidence
       );
+      try requireSelectedArmValue(module, arena, tree, index, statements[0], armType);
     }
     if (optionalViewSubject && subjectRoot.byteLength > 0) {
       setValueBindingOwnership(
@@ -9279,6 +9330,7 @@ function inferExpressionNodeKind(
       inout blockBindings,
       inout evidence
     );
+    try requireSelectedBlockValue(module, arena, statements[statements.length - 1], result);
     const resultOwner = storedViewOwnerForStatement(
       arena,
       statements[statements.length - 1],

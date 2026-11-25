@@ -29206,12 +29206,11 @@ function collectIfValueSelects(in arena: StatementArena, index: usize, inout sel
 }
 
 // The statement that gives a value block its value: its last, when that is
-// a `select` or a bare expression. One that returns or throws gives none.
+// a `select`. One that returns, throws, or never returns gives none.
 function appendValueBlockResult(in arena: StatementArena, block: usize, inout selects: Array<usize>): void {
   if (arena.nodes[block].children.length == 0) return;
   const last = arena.nodes[block].children[arena.nodes[block].children.length - 1];
-  if (arena.nodes[last].kind == StatementKind.selectStatement
-    || arena.nodes[last].kind == StatementKind.expressionStatement) selects.push(last);
+  if (arena.nodes[last].kind == StatementKind.selectStatement) selects.push(last);
 }
 
 // An `if` value as the `if` statement it is, in a block the cleanup planner

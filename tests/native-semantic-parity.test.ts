@@ -1132,6 +1132,44 @@ test("names an object pattern native cannot run in an async function", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("requires select for the value of a block", () => {
+  // Braces hold statements, and a statement gives a block its value only
+  // through `select`. Stage 0 also takes a bare last expression; the native
+  // compiler does not. The concise forms need none: a ternary, and a match
+  // arm without braces.
+  const message = /main\.zs:\d+:\d+: (error: )?a block gives its value with `select`; write `select` before this expression/;
+  const directory = mkdtempSync("/tmp/z-native-block-value-");
+  try {
+    const input = resolve(directory, "main.zs");
+    for (const body of [
+      `const flag = true; const v = if (flag) { 1; } else { 2; }; return v - 1;`,
+      `const k = K.a; const v = match (k) { a => { const base = 1; base + 0; } b => 2; }; return v - 1;`,
+      `let n = 0; const v = while (n < 1) { n = n + 1; } else { 7; }; return v - 7;`,
+    ]) {
+      const source = `enum K { a, b }\nfunction main(): i32 { ${body} }`;
+      writeFileSync(input, source);
+      check(source, input);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${body}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, body);
+    }
+    // A match statement's arms are statements: a last call there is a call.
+    const statement = `enum K { a, b }
+      function bump(value: i32): i32 { return value + 1; }
+      function main(): i32 {
+        const k = K.a; let n = 0;
+        match (k) { a => { n = n + 1; bump(n); } b => {} }
+        const v = match (k) { a => 1; b => k == K.b ? 2 : 3; };
+        return n + v - 2;
+      }`;
+    writeFileSync(input, statement);
+    check(statement, input);
+    const accepted = native("self-host-emit", input);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    execute(accepted.stdout, "");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
 test("reports an explicit Map copy native cannot lower as Z1000", () => {
   const directory = mkdtempSync("/tmp/z-native-map-copy-");
   try {
