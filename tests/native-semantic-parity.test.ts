@@ -1032,6 +1032,56 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("lends an array to a Slice parameter without giving it away", () => {
+  const helpers = `function sum(values: Slice<i32>): i32 {
+      let index: usize = 0; let total = 0;
+      while (index < values.length) { total = total + values[index]; index = index + 1; }
+      return total;
+    }
+    function fill(inout values: Slice<i32>, value: i32): void {
+      let index: usize = 0;
+      while (index < values.length) { values[index] = value; index = index + 1; }
+    }`;
+  const directory = mkdtempSync("/tmp/z-native-slice-lend-");
+  try {
+    const input = resolve(directory, "main.zs");
+    // The caller still owns the array after either call: it is released at
+    // the end of main. An earlier native compiler counted it as moved and
+    // never released it.
+    const source = `${helpers}
+      function main(): i32 {
+        let grown = Array<i32>(); grown.push(1); grown.push(2);
+        fill(inout grown, 4);
+        const total = sum(grown);
+        grown.push(total);
+        return sum(grown) - 16;
+      }`;
+    writeFileSync(input, source);
+    check(source, input);
+    const emitted = native("self-host-emit", input);
+    assert.equal(emitted.status, 0, emitted.stderr);
+    assert.match(emitted.stdout, /Z___z_Array_i32_deinit\(&grown\)/);
+    execute(emitted.stdout, "");
+    // An async callee outlives the statement that would hold the Slice.
+    const lent = `import { delay } from "std/time";
+      async function later(inout values: Slice<i32>, value: i32): void { await delay(1); values[0] = value; }
+      async function main(): i32 {
+        let readings = [1, 2, 3];
+        async scope {
+          const pending = task later(inout readings, 7);
+          await pending;
+        }
+        return readings[0] - 7;
+      }`;
+    writeFileSync(input, lent);
+    check(lent, input);
+    const rejected = native("self-host-emit", input);
+    assert.equal(rejected.status, 1, rejected.stdout);
+    assert.match(rejected.stderr, /main\.zs:6:\d+: error\[Z0700\]: an array lent as an `inout` Slice to an async call is not executable in the native compiler yet/);
+    assert.doesNotMatch(rejected.stderr, /internal compiler error/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
 test("reports an explicit Map copy native cannot lower as Z1000", () => {
   const directory = mkdtempSync("/tmp/z-native-map-copy-");
   try {

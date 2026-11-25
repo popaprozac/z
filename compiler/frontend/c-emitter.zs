@@ -31083,6 +31083,14 @@ function emitLoweredC(
     if (objectiveCElements) output.append(" __strong *)self->data)[index];\n");
     else output.append(" *)self->data)[index];\n");
     output.append("}\n\n");
+    // An `inout` Slice writes its elements through the storage it borrows.
+    if (objectiveCElements) {
+      output.append(`static inline __attribute__((unused)) ${elementType} __strong *Z_${declaration.name}_at_mut(Z_${declaration.name} *self, size_t index) {\n`);
+      output.append(`  if (index >= self->length) abort();\n  return &((${elementType} __strong *)self->data)[index];\n}\n\n`);
+    } else {
+      output.append(`static inline __attribute__((unused)) ${elementType} *Z_${declaration.name}_at_mut(Z_${declaration.name} *self, size_t index) {\n`);
+      output.append(`  if (index >= self->length) abort();\n  return &((${elementType} *)self->data)[index];\n}\n\n`);
+    }
     appendAssumedAccessors(inout output, declaration.name, elementType, objectiveCElements, "self->length", true);
     output.append("static inline __attribute__((unused)) Z_");
     output.append(declaration.name);

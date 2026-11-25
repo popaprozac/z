@@ -11521,6 +11521,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "examples/language/ownership/copy-move.zs",
     // An `if` value as a match arm's value, across two modules.
     "examples/applications/project-index/smoke.zs",
+    // An array lent through `inout` to a Slice parameter.
+    "tests/fixtures/native-inout-slices.zs",
+    "examples/language/collections/slices.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

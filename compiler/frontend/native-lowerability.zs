@@ -2368,6 +2368,46 @@ function validateNativeObjCCall(
   );
 }
 
+// `fill(inout values, 7)` lends an array's storage as a Slice the caller
+// holds for the call. An async callee keeps running after the statement
+// that started it, and nothing holds the Slice for it yet.
+function validateLentSliceCall(
+  in path: String,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize
+): void throws ModuleResolveError {
+  if (moduleIndex >= graph.modules.length) return;
+  for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
+    if (resolution.offset != tree.nodes[index].offset || resolution.line != tree.nodes[index].line
+      || resolution.column != tree.nodes[index].column || !resolution.asynchronous) continue;
+    let argument: usize = 1;
+    while (argument < tree.nodes[index].children.length && argument <= resolution.parameterTypes.length
+      && argument <= resolution.parameterModes.length) {
+      const input = tree.nodes[index].children[argument];
+      const parameterType = transparentTypeName(graph.modules, moduleIndex, resolution.parameterTypes[argument - 1]);
+      if (resolution.parameterModes[argument - 1] == "inout" && typeUsesGeneric(parameterType, "Slice")
+        && tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
+        && tree.nodes[input].children.length == 1) {
+        const lent = tree.nodes[input].children[0];
+        let lentType = resolvedExpressionType(graph, moduleIndex, tree, lent);
+        if (lentType.byteLength == 0) {
+          const lentName = copy tree.nodes[lent].value;
+          lentType = resolvedLocalBindingType(graph, moduleIndex, lentName, tree.nodes[lent].offset);
+        }
+        const lentStorage = transparentTypeName(graph.modules, moduleIndex, lentType);
+        if (lentStorage.byteLength > 0 && !typeUsesGeneric(lentStorage, "Slice")) {
+          throw loweringBoundary(path, "Z0700",
+            "an array lent as an `inout` Slice to an async call is not executable in the native compiler yet; the callee outlives the statement that lends it",
+            tree.nodes[input].line, tree.nodes[input].column, 5);
+        }
+      }
+      argument = argument + 1;
+    }
+  }
+}
+
 // Whether a field pattern belongs to a loop value's binding
 // (`for (const { name } of entries) { ... } else { ... }`), not to a match.
 function isLoopPatternField(in tree: ExpressionTree, index: usize): boolean {
@@ -2588,6 +2628,7 @@ function validateNativeExpressionTree(
         );
       }
     }
+    if (node.kind == ExpressionKind.callExpression) try validateLentSliceCall(path, graph, moduleIndex, tree, index);
     // A loop value steps the collections a statement loop does, not yet an
     // Iterator<T>.
     if (node.kind == ExpressionKind.forExpression && node.children.length == 4) {

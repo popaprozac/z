@@ -6374,14 +6374,23 @@ function collectTreeMovedNames(
       tree,
       index
     );
+    const parameterTypes = resolvedCallParameterTypes(program, evidence, tree, index);
     let argumentPosition: usize = 1;
     while (
       argumentPosition < tree.nodes[index].children.length
       && argumentPosition - 1 < parameterModes.length
     ) {
       const argument = tree.nodes[index].children[argumentPosition];
+      // A Slice parameter borrows the array it is given; the array stays the
+      // caller's to release.
+      let borrowsAsSlice = false;
+      if (argumentPosition - 1 < parameterTypes.length) {
+        const parameterType = resolvedLocalTypeAlias(program, parameterTypes[argumentPosition - 1]);
+        borrowsAsSlice = stringStartsWith(parameterType, "Slice<");
+      }
       if (
         parameterModes[argumentPosition - 1] == "value"
+        && !borrowsAsSlice
         && tree.nodes[argument].kind == ExpressionKind.identifierExpression
         && !treeIsRetainedReference(program, importedTypes, evidence, tree, argument)
       ) movedNames.add(tree.nodes[argument].value.copyBytes(
@@ -6522,8 +6531,10 @@ function collectTreeMovedNames(
           && parameter + 1 < tree.nodes[index].children.length
         ) {
           const argument = tree.nodes[index].children[parameter + 1];
+          const declaredType = resolvedLocalTypeAlias(program, declaration.parameters[parameter].type.name);
           if (
             declaration.parameters[parameter].mode == ParameterMode.value
+            && !stringStartsWith(declaredType, "Slice<")
             && tree.nodes[argument].kind == ExpressionKind.identifierExpression
             && !treeIsRetainedReference(program, importedTypes, evidence, tree, argument)
           ) movedNames.add(tree.nodes[argument].value.copyBytes(
@@ -8376,6 +8387,31 @@ function lendTemporaryArgument(
     );
   }
   return value;
+}
+
+// `fill(inout values, 7)` where the parameter is a Slice and `values` an
+// array: the array's storage is lent as a Slice the caller holds for the
+// call, so the callee writes the array's own elements. Any other `inout`
+// argument is returned as it is.
+function lendInoutSlice(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  in parameterType: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (tree.nodes[argumentInput].kind != ExpressionKind.argumentReferenceExpression
+    || tree.nodes[argumentInput].children.length != 1) return value;
+  const lentInput = tree.nodes[argumentInput].children[0];
+  const sliceTypeName = resolvedLocalTypeAlias(program, parameterType);
+  const projected = try lowerSliceArgument(program, importedTypes, evidence, tree, lentInput,
+    sliceTypeName, value, inout output);
+  if (projected == value) return value;
+  const sliceType = try lowerModuleTypeName(program, importedTypes, sliceTypeName);
+  return lendCleanupFreeTemporary(sliceType.name, projected, inout output);
 }
 
 // The type a view looks at, or the name itself.
@@ -12364,7 +12400,9 @@ function evidenceResolvedExpressionTypeName(
     }
     none => {}
   }
-  if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
+  // The name under `inout name` or `in name` is a binding like any other.
+  if (tree.nodes[index].kind == ExpressionKind.identifierExpression
+    || tree.nodes[index].kind == ExpressionKind.argumentBindingExpression) {
     const name = tree.nodes[index].value.copyBytes(
       0,
       tree.nodes[index].value.byteLength
@@ -18916,6 +18954,11 @@ function lowerExpressionNode(
             || parameterModes[argument - 1] == "out"
           )
         ) markMutableStorage(inout output, value);
+        if (parameterModes.length >= argument && parameterTypes.length >= argument
+          && parameterModes[argument - 1] == "inout") {
+          value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+            parameterTypes[argument - 1], value, inout output);
+        }
         if (
           parameterModes.length >= argument
           && parameterModes[argument - 1] == "in"
@@ -19289,6 +19332,11 @@ function lowerExpressionNode(
           || parameterModes[argument - 1] == "out"
         )
       ) markMutableStorage(inout output, value);
+      if (parameterModes.length >= argument && parameterTypes.length >= argument
+        && parameterModes[argument - 1] == "inout") {
+        value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+          parameterTypes[argument - 1], value, inout output);
+      }
       if (
         parameterModes.length >= argument
         && parameterModes[argument - 1] == "in"
