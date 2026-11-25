@@ -25,7 +25,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     }], decoder, [resolve(projectRoot, "tests/fixtures")]).get("native")!;
     assert.match(stream, /^ZFDCL0000000000000010\n/);
     const emission = spawnSync(process.execPath, [cli, "self-host-emit", decoder], {
-      encoding: "utf8", timeout: 180_000, maxBuffer: 16 * 1024 * 1024,
+      encoding: "utf8", timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
     });
     assert.equal(emission.status, 0, emission.stderr);
     const executable = resolve(directory, "decoder");
