@@ -2358,6 +2358,18 @@ function validateNativeObjCCall(
   );
 }
 
+// Whether a field pattern belongs to a loop value's binding
+// (`for (const { name } of entries) { ... } else { ... }`), not to a match.
+function isLoopPatternField(in tree: ExpressionTree, index: usize): boolean {
+  for (const node of tree.nodes) {
+    if (node.kind != ExpressionKind.forBindingExpression) continue;
+    for (const child of node.children) {
+      if (child == index) return true;
+    }
+  }
+  return false;
+}
+
 function validateNativeExpressionTree(
   in path: String,
   moduleIndex: usize,
@@ -2566,20 +2578,6 @@ function validateNativeExpressionTree(
         );
       }
     }
-    if (
-      node.kind == ExpressionKind.forExpression
-      || node.kind == ExpressionKind.whileExpression
-    ) {
-      const subject = node.kind == ExpressionKind.forExpression ? "for" : "while";
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        `value-producing ${subject} expressions are not executable in the native compiler yet`,
-        node.line,
-        node.column,
-        subject.byteLength
-      );
-    }
     if (node.kind == ExpressionKind.ifExpression) {
       let boundaryIndex = index;
       if (tree.nodes[treeRoot].kind == ExpressionKind.ifExpression) {
@@ -2594,7 +2592,7 @@ function validateNativeExpressionTree(
         2
       );
     }
-    if (node.kind == ExpressionKind.matchObjectFieldExpression) {
+    if (node.kind == ExpressionKind.matchObjectFieldExpression && !isLoopPatternField(tree, index)) {
       let length = node.value.byteLength;
       if (length == 0) length = 1;
       throw loweringBoundary(
@@ -3076,6 +3074,48 @@ function matchValueHasPlace(
   return true;
 }
 
+// A loop value (`for ... else` or `while ... else` where a value goes) runs
+// as the whole value of a `const` or `let`, in a synchronous function: the
+// loop initializes that binding. Anywhere else it has no local to fill yet,
+// and an async function's frame does not run one (Stage 0 has the same rule).
+function validateLoopValuePosition(
+  in path: String,
+  in body: StatementArena,
+  index: usize,
+  second: boolean,
+  asynchronous: boolean
+): void throws ModuleResolveError {
+  const syntax = second ? copy body.nodes[index].secondExpression : copy body.nodes[index].expression;
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let node: usize = 0;
+        while (node < tree.nodes.length) {
+          const iterates = tree.nodes[node].kind == ExpressionKind.forExpression;
+          if (iterates || tree.nodes[node].kind == ExpressionKind.whileExpression) {
+            const subject = iterates ? "for" : "while";
+            if (asynchronous) {
+              throw loweringBoundary(path, "Z0700",
+                `value-producing ${subject} expressions are not executable in async functions yet`,
+                tree.nodes[node].line, tree.nodes[node].column, subject.byteLength);
+            }
+            const wholeValue = !second && node == tree.root
+              && body.nodes[index].kind == StatementKind.variableStatement;
+            if (!wholeValue) {
+              throw loweringBoundary(path, "Z1000",
+                `a value-producing ${subject} loop is not executable here in the native compiler yet; bind it with \`const\` or \`let\` first`,
+                tree.nodes[node].line, tree.nodes[node].column, subject.byteLength);
+            }
+          }
+          node = node + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
 function rejectValueScopePosition(
   in path: String,
   in syntax: ExpressionSyntax,
@@ -3161,6 +3201,8 @@ function validateNativeBody(
     }
     try validateValueScopePosition(path, body, statementIndex, false);
     try validateValueScopePosition(path, body, statementIndex, true);
+    try validateLoopValuePosition(path, body, statementIndex, false, asynchronous);
+    try validateLoopValuePosition(path, body, statementIndex, true, asynchronous);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, false, armValues[statementIndex]);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, true, armValues[statementIndex]);
     // An async generator's `yield` runs in the general frame only.
@@ -3894,6 +3936,16 @@ function validateNativeFunction(
       declaration.column,
       5
     );
+  }
+  // A loop value keeps an async function out of every frame shape. Name the
+  // loop, not the function, before the boundary below would.
+  if (declaration.asynchronous) {
+    let loopSite: usize = 0;
+    while (loopSite < declaration.body.nodes.length) {
+      try validateLoopValuePosition(path, declaration.body, loopSite, false, true);
+      try validateLoopValuePosition(path, declaration.body, loopSite, true, true);
+      loopSite = loopSite + 1;
+    }
   }
   if (
     declaration.asynchronous

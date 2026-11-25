@@ -9595,6 +9595,7 @@ function inferExpressionNodeKind(
     const selectBinding = loopSelectTypeBindingName();
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[1]].statements);
+    try validateLoopValueBody(module, arena, bodyStatements, false);
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     const bodyContinues = try inferStatementSequence(
       module,
@@ -9656,6 +9657,7 @@ function inferExpressionNodeKind(
         } else {
           addValueBinding(inout bodyBindings, tree.nodes[pattern].value, elementType);
         }
+        recordLoopPatternBinding(modules, moduleIndex, tree, pattern, elementType, inout evidence);
       } else if (tree.nodes[pattern].kind == ExpressionKind.matchObjectFieldExpression) {
         const fieldType = iterationObjectFieldType(
           modules,
@@ -9670,6 +9672,7 @@ function inferExpressionNodeKind(
           } else {
             addValueBinding(inout bodyBindings, tree.nodes[fieldChildren[0]].value, fieldType);
           }
+          recordLoopPatternBinding(modules, moduleIndex, tree, fieldChildren[0], fieldType, inout evidence);
         }
       }
     }
@@ -9680,6 +9683,7 @@ function inferExpressionNodeKind(
     const selectBinding = loopSelectTypeBindingName();
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[2]].statements);
+    try validateLoopValueBody(module, arena, bodyStatements, false);
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     const bodyContinues = try inferStatementSequence(
       module,
@@ -15856,6 +15860,61 @@ function decimalLabel(in text: String): usize {
     index = index + 1;
   }
   return value;
+}
+
+// A loop value's binding, recorded as a statement loop's is: lowering types
+// the loop's element from it.
+function recordLoopPatternBinding(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  node: usize,
+  in typeName: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  if (typeName.byteLength == 0) return;
+  const bindingName = copy tree.nodes[node].value;
+  recordBindingResolution(modules, moduleIndex, tree.nodes[node].offset, tree.nodes[node].line,
+    tree.nodes[node].column, bindingName, false, typeName, inout evidence);
+}
+
+// A loop value's body is left only with `select`: a `break` would leave the
+// loop without a value. A statement loop inside it is not the loop value, so
+// a `select` there has nothing to leave. Stage 0 has both rules.
+function validateLoopValueBody(
+  in module: ParsedModule,
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  nested: boolean
+): void throws ModuleResolveError {
+  for (const index of statements) {
+    const statement = view arena.nodes[index];
+    if (statement.kind == StatementKind.breakStatement && !nested) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "break cannot exit a value-producing loop without a value", statement.line, statement.column);
+    }
+    if (statement.kind == StatementKind.selectStatement && nested) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "select requires an enclosing value-producing block", statement.line, statement.column);
+    }
+    if (statement.kind == StatementKind.matchStatement) {
+      match (in statement.expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => for (const arm of tree.nodes[tree.root].children) {
+            if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+            const armStatements = copyIndices(tree.nodes[arm].statements);
+            try validateLoopValueBody(module, arena, armStatements, nested);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
+    const loops = statement.kind == StatementKind.whileStatement || statement.kind == StatementKind.forStatement
+      || statement.kind == StatementKind.forAwaitStatement || statement.kind == StatementKind.forTryAwaitStatement;
+    const children = copyIndices(statement.children);
+    try validateLoopValueBody(module, arena, children, nested || loops);
+  }
 }
 
 // The `select` statements that give a value-producing `async scope` its

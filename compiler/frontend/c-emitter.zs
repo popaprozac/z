@@ -9666,6 +9666,16 @@ function appendStatement(
       );
       return;
     }
+    // A loop value: the loop, then its `else` block, then the label every
+    // `select` jumps to once it has stored the value.
+    if (labelsContain(declaration.statements[index].labels, "loop-value")) {
+      for (const child of declaration.statements[index].children) {
+        try appendStatement(inout output, declaration, child, depth);
+      }
+      appendIndent(inout output, depth);
+      output.append(`${declaration.statements[index].name}: __attribute__((unused));\n`);
+      return;
+    }
     appendIndent(inout output, depth);
     output.append("{\n");
     for (const child of declaration.statements[index].children) {
@@ -9867,6 +9877,28 @@ function appendStatement(
     declaration.statements[index].kind == LoweredStatementKind.breakStatement
     || declaration.statements[index].kind == LoweredStatementKind.continueStatement
   ) {
+    // A loop value's `select` stores the value in the loop's local before it
+    // releases what the loop declared and leaves.
+    if (labelsContain(declaration.statements[index].labels, "loop-select")) {
+      const selected = match (in declaration.statements[index].expression) {
+        some(value) => value;
+        none => throw "native C emission received a loop `select` without a value";
+      };
+      if (declaration.statements[index].labels.length < 2) {
+        throw "native C emission received a loop `select` without its local";
+      }
+      appendIndent(inout output, depth);
+      output.append("{\n");
+      try appendBorrowedTemporaryInitializers(inout output, declaration, selected, depth + 1);
+      appendIndent(inout output, depth + 1);
+      appendCBindingName(inout output, declaration.statements[index].labels[1]);
+      output.append(" = ");
+      try appendExpression(inout output, declaration, selected);
+      output.append(";\n");
+      appendBorrowedTemporaryCleanups(inout output, declaration, selected, depth + 1);
+      appendIndent(inout output, depth);
+      output.append("}\n");
+    }
     if (declaration.asyncFrameBindings.length > 0) {
       appendFrameScopeExitCleanups(inout output, declaration, declaration.statements[index].cleanups, depth);
     } else appendCleanups(inout output, declaration.statements[index].cleanups, depth);

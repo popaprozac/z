@@ -11495,6 +11495,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "examples/language/basics/static-methods.zs",
     "examples/language/modules/main.zs",
     "examples/language/ownership/owned-enums.zs",
+    // `for ... else` and `while ... else` as the value of a binding.
+    "tests/fixtures/native-loop-values.zs",
+    "examples/language/control-flow/loop-expressions.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12843,16 +12846,15 @@ test("builds runtime exports and reports lowering boundaries through the standal
       source: [
         "function main(): i32 {",
         "  const values = Array<i32>(42);",
-        "  const selected = for (const value of values) { select value; } else { select 0; };",
-        "  return selected - 42;",
+        "  return for (const value of values) { select value - 42; } else { select 0; };",
         "}",
         "",
       ].join("\n"),
       line: 3,
-      column: 20,
+      column: 10,
       marker: "^^^",
       code: "Z1000",
-      summary: "value-producing for expressions are not executable in the native compiler yet",
+      summary: "a value-producing for loop is not executable here in the native compiler yet; bind it with `const` or `let` first",
     },
     {
       name: "if-expression",

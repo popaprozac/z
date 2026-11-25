@@ -873,6 +873,42 @@ test("reports a match value native cannot place as Z1000", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("keeps a loop value's rules and names where native cannot run one", () => {
+  const loop = (body: string) => `while (n < 3) { n = n + 1; ${body} } else { select 1; }`;
+  // The loop is left only with a value, and only by its own `select`.
+  rejects(`function main(): i32 { let n = 0; const v = ${loop("if (n == 2) break;")}; return v; }`,
+    /break cannot exit a value-producing loop without a value/);
+  rejects(`function main(): i32 {
+      let n = 0;
+      const v = ${loop("let m = 0; while (m < 2) { m = m + 1; if (m == 1) { select 5; } }")};
+      return v;
+    }`, /select requires an enclosing value-producing block/);
+  // An async function's frame does not run one: the same rule as Stage 0.
+  rejects(`import { delay } from "std/time";
+    async function pick(): i32 { let n = 0; await delay(1); const v = ${loop("if (n == 2) { select 7; }")}; return v; }
+    async function main(): i32 { return await pick(); }`,
+    /value-producing while expressions are not executable in async functions yet/,
+    /main\.zs:2:\d+: error\[Z0700\]: value-producing while expressions are not executable in async functions yet/,
+    ["self-host-emit"]);
+  // Native runs a loop value as the whole value of a binding. Stage 0 also
+  // takes one as an assignment's value or a call's direct statement value.
+  const directory = mkdtempSync("/tmp/z-native-loop-position-");
+  try {
+    const input = resolve(directory, "main.zs");
+    const value = loop("if (n == 2) { select 7; }");
+    for (const body of [`return ${value};`, `let v = 0; v = ${value}; return v;`, `return id(${value});`]) {
+      writeFileSync(input, `
+        function id(value: i32): i32 { return value; }
+        function main(): i32 { let n = 0; ${body} }
+      `);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${body}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, /main\.zs:\d+:\d+: error\[Z1000\]: a value-producing while loop is not executable here in the native compiler yet; bind it with `const` or `let` first/, body);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, body);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
 test("reports an explicit Map copy native cannot lower as Z1000", () => {
   const directory = mkdtempSync("/tmp/z-native-map-copy-");
   try {
