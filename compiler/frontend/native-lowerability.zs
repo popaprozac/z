@@ -2689,49 +2689,6 @@ function validateNativeExpressionTree(
       }
       if (
         callee.kind == ExpressionKind.memberExpression
-        && callee.children.length == 1
-        && (
-          callee.value == "saturatingAdd"
-          || callee.value == "saturatingSubtract"
-          || callee.value == "saturatingMultiply"
-        )
-      ) {
-        const receiver = callee.children[0];
-        let receiverType = resolvedExpressionType(
-          graph,
-          moduleIndex,
-          tree,
-          receiver
-        );
-        if (
-          receiverType.byteLength == 0
-          && tree.nodes[receiver].kind == ExpressionKind.identifierExpression
-        ) {
-          const receiverName = tree.nodes[receiver].value.copyBytes(
-            0,
-            tree.nodes[receiver].value.byteLength
-          );
-          const receiverOffset = tree.nodes[receiver].offset;
-          receiverType = resolvedLocalBindingType(
-            graph,
-            moduleIndex,
-            receiverName,
-            receiverOffset
-          );
-        }
-        if (isIntegerTypeName(receiverType)) {
-          throw loweringBoundary(
-            path,
-            "Z1000",
-            `saturating integer method "${callee.value}" is not executable in the native compiler yet; wrappingAdd, wrappingSubtract, and wrappingMultiply are supported`,
-            callee.line,
-            callee.column,
-            callee.value.byteLength
-          );
-        }
-      }
-      if (
-        callee.kind == ExpressionKind.memberExpression
         && callee.value == "spawn"
         && callee.children.length == 1
         && tree.nodes[callee.children[0]].kind == ExpressionKind.identifierExpression

@@ -6244,6 +6244,19 @@ function appendExpression(
     }
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.saturatingInteger) {
+    if (declaration.expressions[index].children.length != 2 || declaration.expressions[index].labels.length != 1) {
+      throw "native C emission received malformed saturating arithmetic";
+    }
+    output.append(`z_stage1_saturating_${declaration.expressions[index].labels[0]}_${declaration.expressions[index].value}(`);
+    const left = declaration.expressions[index].children[0];
+    const right = declaration.expressions[index].children[1];
+    try appendExpression(inout output, declaration, left);
+    output.append(", ");
+    try appendExpression(inout output, declaration, right);
+    output.append(")");
+    return;
+  }
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.wrappingAddInteger
@@ -29213,6 +29226,58 @@ static inline __attribute__((unused)) ${nativeType} z_stage1_checked_shift_right
 `);
 }
 
+// The integer types a program saturates, each once: their helpers are
+// written only for a program that uses them. With `wrapping`, the types it
+// wraps instead, beyond the five whose helpers every program has.
+function programSaturatingTypes(in program: LoweredProgram, wrapping: boolean): Array<String> {
+  let types = Array<String>();
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      const wraps = expression.kind == LoweredExpressionKind.wrappingAddInteger
+        || expression.kind == LoweredExpressionKind.wrappingSubtractInteger
+        || expression.kind == LoweredExpressionKind.wrappingMultiplyInteger;
+      if (wrapping) {
+        if (!wraps || expression.value == "i32" || expression.value == "u8" || expression.value == "u32"
+          || expression.value == "u64" || expression.value == "usize") continue;
+      } else if (expression.kind != LoweredExpressionKind.saturatingInteger) continue;
+      let seen = false;
+      for (const existing of types) {
+        if (existing == expression.value) seen = true;
+      }
+      if (!seen) types.push(copy expression.value);
+    }
+  }
+  return types;
+}
+
+// `saturatingAdd`, `saturatingSubtract`, and `saturatingMultiply` for one
+// integer type: the exact result, or the bound it passed. Stage 0 writes the
+// same three functions.
+function appendSaturatingIntegerRuntime(inout output: TextBuffer, in name: String): void throws String {
+  const nativeType = try integerCType(name);
+  let minimum = "0";
+  let maximum = "";
+  if (name == "i8") { minimum = "INT8_MIN"; maximum = "INT8_MAX"; }
+  else if (name == "i16") { minimum = "INT16_MIN"; maximum = "INT16_MAX"; }
+  else if (name == "i32") { minimum = "INT32_MIN"; maximum = "INT32_MAX"; }
+  else if (name == "i64") { minimum = "INT64_MIN"; maximum = "INT64_MAX"; }
+  else if (name == "isize") { minimum = "INTPTR_MIN"; maximum = "INTPTR_MAX"; }
+  else if (name == "u8") maximum = "UINT8_MAX";
+  else if (name == "u16") maximum = "UINT16_MAX";
+  else if (name == "u32") maximum = "UINT32_MAX";
+  else if (name == "u64") maximum = "UINT64_MAX";
+  else maximum = "SIZE_MAX";
+  const signedType = minimum != "0";
+  const head = `static inline __attribute__((unused)) ${nativeType} z_stage1_saturating_`;
+  const tail = `_${name}(${nativeType} left, ${nativeType} right) {\n  ${nativeType} result;\n`;
+  const added = signedType ? `(right > 0 ? ${maximum} : ${minimum})` : copy maximum;
+  const subtracted = signedType ? `(right > 0 ? ${minimum} : ${maximum})` : "0";
+  const multiplied = signedType ? `((left < 0) != (right < 0) ? ${minimum} : ${maximum})` : copy maximum;
+  output.append(`${head}add${tail}  if (__builtin_add_overflow(left, right, &result)) return ${added};\n  return result;\n}\n\n`);
+  output.append(`${head}subtract${tail}  if (__builtin_sub_overflow(left, right, &result)) return ${subtracted};\n  return result;\n}\n\n`);
+  output.append(`${head}multiply${tail}  if (__builtin_mul_overflow(left, right, &result)) return ${multiplied};\n  return result;\n}\n\n`);
+}
+
 function appendWrappingIntegerRuntime(
   inout output: TextBuffer,
   in name: String,
@@ -30461,6 +30526,14 @@ function emitLoweredC(
   appendWrappingIntegerRuntime(inout output, "u32", "uint32_t");
   appendWrappingIntegerRuntime(inout output, "u64", "uint64_t");
   appendWrappingIntegerRuntime(inout output, "usize", "size_t");
+  const wrappingTypes = programSaturatingTypes(program, true);
+  for (const wrapping of wrappingTypes) {
+    appendWrappingIntegerRuntime(inout output, wrapping, try integerCType(wrapping));
+  }
+  const saturatingTypes = programSaturatingTypes(program, false);
+  for (const saturating of saturatingTypes) {
+    try appendSaturatingIntegerRuntime(inout output, saturating);
+  }
   output.append("typedef struct Z_String {\n");
   output.append("  const char *data;\n");
   output.append("  size_t length;\n");

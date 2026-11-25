@@ -353,6 +353,9 @@ export function collectionMethodSignature(
       methodName == "wrappingAdd"
       || methodName == "wrappingSubtract"
       || methodName == "wrappingMultiply"
+      || methodName == "saturatingAdd"
+      || methodName == "saturatingSubtract"
+      || methodName == "saturatingMultiply"
       || methodName == "wrappingShiftLeft"
     )
   ) {

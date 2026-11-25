@@ -11508,6 +11508,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // `for` over a struct that implements `Iterator<T>`, stored and temporary.
     "tests/fixtures/native-iterator-loops.zs",
     "examples/language/control-flow/custom-iterator.zs",
+    // The saturating methods on every integer type at its bounds, and the
+    // wrapping methods on the widths the first tier left out.
+    "tests/fixtures/native-saturating-integers.zs",
+    "examples/language/basics/integer-safety.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12881,22 +12885,6 @@ test("builds runtime exports and reports lowering boundaries through the standal
       marker: "^^",
       code: "Z1000",
       summary: "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
-    },
-    {
-      name: "saturating-integer-method",
-      source: [
-        "function main(): i32 {",
-        "  const maximum: u8 = 255;",
-        "  const saturated = maximum.saturatingAdd(1);",
-        "  return i32(saturated) - 255;",
-        "}",
-        "",
-      ].join("\n"),
-      line: 3,
-      column: 29,
-      marker: "^^^^^^^^^^^^^",
-      code: "Z1000",
-      summary: 'saturating integer method "saturatingAdd" is not executable in the native compiler yet; wrappingAdd, wrappingSubtract, and wrappingMultiply are supported',
     },
     {
       name: "map-value-representation",

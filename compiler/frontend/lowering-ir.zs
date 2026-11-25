@@ -289,6 +289,9 @@ export enum LoweredExpressionKind {
   wrappingSubtractInteger,
   wrappingMultiplyInteger,
   wrappingShiftLeftInteger,
+  // `saturatingAdd`, `saturatingSubtract`, `saturatingMultiply`: the label
+  // says which, the value the integer type.
+  saturatingInteger,
   fsLockUnlock,
   moveValue,
   classOutputSlot,
@@ -16761,13 +16764,7 @@ function lowerExpressionNode(
         };
         const loweredReceiverType = try lowerModuleTypeName(program, importedTypes, receiverName);
         const receiverType = loweredTypeIdentity(loweredReceiverType);
-        if (
-          receiverType == "i32"
-          || receiverType == "u8"
-          || receiverType == "u32"
-          || receiverType == "u64"
-          || receiverType == "usize"
-        ) {
+        if (isIntegerTypeName(receiverType)) {
           const receiver = try lowerExpressionExpected(
             program,
             importedTypes,
@@ -16815,6 +16812,40 @@ function lowerExpressionNode(
             children,
             Array<String>()
           );
+        }
+      }
+      if (
+        tree.nodes[index].children.length == 2
+        && (
+          tree.nodes[calleeInput].value == "saturatingAdd"
+          || tree.nodes[calleeInput].value == "saturatingSubtract"
+          || tree.nodes[calleeInput].value == "saturatingMultiply"
+        )
+      ) {
+        const receiverName = match (
+          evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)
+        ) {
+          some(name) => name;
+          none => throw "native saturating arithmetic could not resolve its receiver type";
+        };
+        const loweredReceiverType = try lowerModuleTypeName(program, importedTypes, receiverName);
+        const receiverType = loweredTypeIdentity(loweredReceiverType);
+        if (isIntegerTypeName(receiverType)) {
+          const receiver = try lowerExpressionExpected(program, importedTypes, evidence, tree, receiverInput,
+            receiverType, inout output);
+          const argumentInput = tree.nodes[index].children[1];
+          const argument = try lowerExpressionExpected(program, importedTypes, evidence, tree, argumentInput,
+            receiverType, inout output);
+          let children = Array<usize>();
+          children.push(receiver);
+          children.push(argument);
+          let operation = "multiply";
+          if (tree.nodes[calleeInput].value == "saturatingAdd") operation = "add";
+          if (tree.nodes[calleeInput].value == "saturatingSubtract") operation = "subtract";
+          let labels = Array<String>();
+          labels.push(move operation);
+          return pushExpression(inout output, LoweredExpressionKind.saturatingInteger, receiverType, children,
+            labels);
         }
       }
       if (
