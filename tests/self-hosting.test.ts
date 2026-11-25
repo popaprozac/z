@@ -10399,7 +10399,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
   const contractEmission = spawnSync(
     process.execPath,
     [cli, "self-host-emit", contractFixture],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    // The fixture pulls in most of the frontend: its C passed 16 MiB.
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   assert.equal(contractEmission.status, 0, contractEmission.stderr);
   assert.match(contractEmission.stdout, /parseForeignContracts/);
@@ -15798,7 +15799,7 @@ test("lowers the complete native frontend graph to C", () => {
   const emission = spawnSync(
     process.execPath,
     [cli, "self-host-emit", frontend],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(emission.stdout, /void _z_function_\d+_appendCStringLiteral\(Z_String \*output, Z_String const \*value\);/);
