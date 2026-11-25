@@ -5436,6 +5436,11 @@ function appendExpression(
       throw "native C emission received a malformed cstring projection";
     }
     const projected = declaration.expressions[index].children[0];
+    // Already C text: a literal lowered where C text was expected.
+    if (declaration.expressions[projected].kind == LoweredExpressionKind.cstringProjection) {
+      try appendExpression(inout output, declaration, projected);
+      return;
+    }
     if (declaration.expressions[projected].kind == LoweredExpressionKind.stringValue) {
       // A literal is already NUL-terminated static storage, as in Stage 0.
       appendCStringLiteral(inout output, declaration.expressions[projected].value);
@@ -5479,6 +5484,9 @@ function appendExpression(
         || declaration.expressions[index].labels[part] == "view String"
       ) {
         output.append("Z_TEMPLATE_STRING, .value = { .string_value = ");
+      } else if (declaration.expressions[index].labels[part] == "cstring") {
+        // C text is written as the bytes up to its NUL, or `null`.
+        output.append("Z_TEMPLATE_STRING, .value = { .string_value = z_stage1_cstring_part(");
       } else if (
         declaration.expressions[index].labels[part] == "boolean"
       ) {
@@ -5515,6 +5523,7 @@ function appendExpression(
       if (viewString) output.append("(*(");
       try appendExpression(inout output, declaration, value);
       if (viewString) output.append("))");
+      if (declaration.expressions[index].labels[part] == "cstring") output.append(")");
       output.append(" } }");
       part = part + 1;
     }
@@ -30402,6 +30411,10 @@ function emitLoweredC(
   output.append("}\n\n");
   output.append("static inline __attribute__((unused)) const char *z_stage1_string_cstring(Z_String value) {\n");
   output.append("  return value.data != NULL ? value.data : \"\";\n");
+  output.append("}\n\n");
+  output.append("static inline __attribute__((unused)) Z_String z_stage1_cstring_part(const char *value) {\n");
+  output.append("  if (value == NULL) return (Z_String){ \"null\", 4, 0 };\n");
+  output.append("  return (Z_String){ value, strlen(value), 0 };\n");
   output.append("}\n\n");
   output.append("typedef enum Z_TemplatePartKind {\n");
   output.append("  Z_TEMPLATE_STRING,\n");

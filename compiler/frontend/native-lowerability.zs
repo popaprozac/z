@@ -155,6 +155,7 @@ function nativeOwnerExecutorAffinity(
 function nativeTemplateInterpolationTypeSupported(in name: String): boolean {
   return name == "String"
     || name == "view String"
+    || name == "cstring"
     || name == "boolean"
     || isIntegerTypeName(name)
     || name == "f64";
@@ -2495,7 +2496,7 @@ function validateNativeExpressionTree(
           throw loweringBoundary(
             path,
             "Z1000",
-            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), boolean, all integer types, and f64`,
+            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64`,
             tree.nodes[child].line,
             tree.nodes[child].column,
             length

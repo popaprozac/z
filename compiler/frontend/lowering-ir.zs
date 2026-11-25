@@ -8375,6 +8375,23 @@ function lendTemporaryArgument(
   return value;
 }
 
+// A String a call returns, passed where C text is expected: the caller owns
+// it, lends its bytes to the C call, and destroys it after the call.
+function lendReturnedText(
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (tree.nodes[argumentInput].kind != ExpressionKind.callExpression) return value;
+  if (output[value].kind == LoweredExpressionKind.borrowedTemporary
+    || output[value].kind == LoweredExpressionKind.cstringProjection) return value;
+  return pushExpression(
+    inout output, LoweredExpressionKind.borrowedTemporary,
+    "String", Array<usize>(value), Array<String>()
+  );
+}
+
 // A literal has no storage to borrow (in C++ a compound literal is a
 // temporary), so it is held in a named temporary with no cleanup.
 function lendCleanupFreeTemporary(
@@ -13719,6 +13736,7 @@ function lowerExpressionNode(
       if (
         typeName != "String"
         && typeName != "view String"
+        && typeName != "cstring"
         && typeName != "boolean"
         && !isIntegerTypeName(typeName)
         && typeName != "f64"
@@ -19289,6 +19307,7 @@ function lowerExpressionNode(
           none => {}
         }
         if (requiresProjection) {
+          value = lendReturnedText(tree, argumentInput, value, inout output);
           let projectionChildren = Array<usize>();
           projectionChildren.push(value);
           value = pushExpression(
@@ -19320,6 +19339,7 @@ function lowerExpressionNode(
         }
         if (lentText) {
           value = try lendTemporaryArgument(program, importedTypes, tree, argumentInput, value, inout output);
+          value = lendReturnedText(tree, argumentInput, value, inout output);
           value = pushExpression(
             inout output,
             LoweredExpressionKind.cstringProjection,
@@ -20396,6 +20416,16 @@ function lowerExpressionExpected(
       program, importedTypes, evidence, tree, index, target, inout output
     );
     none => {}
+  }
+  // A string literal where C text is expected is the literal's own static,
+  // NUL-terminated bytes, as when one is passed to a C parameter.
+  if (expectedTypeName == "cstring" && tree.nodes[index].kind == ExpressionKind.stringExpression) {
+    const literal = try lowerExpression(program, importedTypes, evidence, tree, index, inout output);
+    if (output[literal].kind != LoweredExpressionKind.stringValue) return literal;
+    let projected = Array<usize>();
+    projected.push(literal);
+    return pushExpression(inout output, LoweredExpressionKind.cstringProjection, "cstring", projected,
+      Array<String>());
   }
   if (isIntegerTypeName(expectedTypeName) || expectedTypeName == "f32"
     || expectedTypeName == "f64" || expectedTypeName == "boolean") {

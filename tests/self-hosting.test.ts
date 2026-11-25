@@ -11501,6 +11501,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // `if ... else` as the value of a binding or a return.
     "tests/fixtures/native-if-values.zs",
     "examples/language/control-flow/conditional-expressions.zs",
+    // C text: `cstring` template parts, a literal where C text is expected,
+    // a typed `String.from`, and a returned String lent to a C call.
+    "tests/fixtures/native-cstring-text.zs",
+    "examples/language/basics/strings.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12922,7 +12926,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
       column: 24,
       marker: "^^^^^",
       code: "Z1000",
-      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), boolean, all integer types, and f64',
+      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64',
     },
   ] as const;
   for (const boundary of nativeLoweringBoundaries) {

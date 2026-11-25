@@ -4665,6 +4665,31 @@ function standardCallShape(
   );
 }
 
+// `String.from(text)` copies C text into an owned String. The call had no
+// type here, so a binding it initialized was one nothing could print or
+// check. shortcut: the argument is not yet required to be C text, as it is
+// in Stage 0; upgrade with the foreign string-view rule.
+function inferStringFromCall(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in children: Array<usize>,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const arguments = callArgumentNodes(children);
+  if (arguments.length != 1) {
+    throw genericCallError(module, tree, calleeIndex, `String.from expects 1 argument, received ${arguments.length}`);
+  }
+  const argumentType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, arguments[0],
+    inout bindings, inout evidence);
+  try requireSettledExpressionType(module, tree, arguments[0], argumentType);
+  return "String";
+}
+
 // The values the native compiler formats for console: numbers, booleans,
 // and Strings, as Stage 0 prints them. Stage 0 also formats arrays,
 // records, classes, enums, and Options; those are not native yet. An
@@ -12030,6 +12055,10 @@ function inferExpressionNodeKind(
             }
           }
           none => {}
+        }
+        if (namespaceName == "String" && memberName == "from") {
+          return try inferStringFromCall(module, modules, moduleIndex, arena, tree, calleeIndex, children,
+            inout bindings, inout evidence);
         }
         const foreignNamespaceIndex = moduleSymbolIndex(
           modules[moduleIndex],
