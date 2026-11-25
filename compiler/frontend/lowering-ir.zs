@@ -87,7 +87,7 @@ import {
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, emptySemanticEvidence, operandTypeKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, emptySemanticEvidence, iteratorStepKey, operandTypeKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -30740,7 +30740,10 @@ function lowerStatementCore(
     || arena.nodes[index].kind == StatementKind.forAwaitStatement
     || arena.nodes[index].kind == StatementKind.forTryAwaitStatement
   ) {
-    if (arena.nodes[index].mutableBinding) {
+    // `inout` steps an Iterator<T> in place; nothing else takes it.
+    if (arena.nodes[index].mutableBinding
+      && evidenceResolutionAt(evidence, iteratorStepKey(arena.nodes[index].offset))
+        >= evidence.expressionResolutions.length) {
       throw "native lowering does not support `for (const value of inout values)` yet";
     }
     // `for (const { key, value } of entries)`: the loop holds each element
@@ -31439,8 +31442,14 @@ function lowerStatementCore(
             importedTypes,
             typeName
           );
+          // A struct that implements Iterator<T>: the checker left the
+          // type of its `next` under the loop's step key.
+          const stepped = evidenceResolutionAt(evidence, iteratorStepKey(arena.nodes[index].offset));
+          const steps = stepped < evidence.expressionResolutions.length
+            && iterableType.kind == LoweredTypeKind.structType;
           if (
-            iterableType.kind != LoweredTypeKind.arrayType
+            !steps
+            && iterableType.kind != LoweredTypeKind.arrayType
             && iterableType.kind != LoweredTypeKind.fixedArrayType
             && iterableType.kind != LoweredTypeKind.sliceType
             && iterableType.kind != LoweredTypeKind.mapType
@@ -31548,6 +31557,18 @@ function lowerStatementCore(
           }
           if (iterableType.kind == LoweredTypeKind.mapType) {
             labels.push("map");
+          }
+          if (steps) {
+            // Each pass calls `next` on the iterator where it is stored.
+            match (in expression) {
+              some(iterable) => markMutableStorage(inout expressions, iterable);
+              none => {}
+            }
+            const stepType = try lowerModuleTypeName(program, importedTypes,
+              evidence.expressionResolutions[stepped].typeName);
+            labels.push("iterator");
+            labels.push(copy stepType.name);
+            labels.push(userMethodTarget(iterableType.name, "next", ""));
           }
           // A Set keeps its elements densely, in insertion order.
           if (iterableType.kind == LoweredTypeKind.setType) labels.push("set");

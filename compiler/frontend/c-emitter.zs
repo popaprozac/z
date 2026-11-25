@@ -9755,6 +9755,12 @@ function appendStatement(
     try appendGeneratorForStatement(inout output, declaration, index, depth);
     return;
   }
+  if (declaration.statements[index].kind == LoweredStatementKind.forStatement
+    && declaration.statements[index].labels.length == 4
+    && declaration.statements[index].labels[1] == "iterator") {
+    try appendIteratorForStatement(inout output, declaration, index, depth);
+    return;
+  }
   if (declaration.statements[index].kind == LoweredStatementKind.forStatement) {
     // An object pattern adds one label per binding after the loop's own.
     let loopLabels: usize = 0;
@@ -10011,6 +10017,65 @@ function appendGeneratorForStatement(
     appendIndent(inout output, depth + 1);
     output.append(`Z_${handle}_deinit(&${generator}_owned);\n`);
   }
+  appendIndent(inout output, depth);
+  output.append("}\n");
+}
+
+// `for (const value of inout iterator)` over a struct that implements
+// Iterator<T>: each pass calls its `next`, and the loop ends on `none`. A
+// stored iterator is stepped where it is; a temporary one lives in the
+// loop's own block. Labels: the struct, "iterator", the Option `next` gives,
+// and the C name of `next`.
+function appendIteratorForStatement(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, depth: usize
+): void throws String {
+  const statement = view declaration.statements[index];
+  if (statement.children.length != 1) throw "native C emission received a malformed iterator loop";
+  const owner = view statement.labels[0];
+  const step = view statement.labels[2];
+  const next = view statement.labels[3];
+  const elementType = match (in statement.type) {
+    some(type) => copy type;
+    none => throw "native C emission received an untyped iterator loop binding";
+  };
+  const iterable = match (in statement.expression) {
+    some(value) => value;
+    none => throw "native C emission received an iterator loop without its iterator";
+  };
+  const kind = declaration.expressions[iterable].kind;
+  const place = kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
+    || kind == LoweredExpressionKind.fieldValue;
+  const body = statement.children[0];
+  const iterator = `_z_stage1_iterator_${index}`;
+  appendIndent(inout output, depth);
+  output.append("{\n");
+  appendIndent(inout output, depth + 1);
+  if (place) {
+    output.append(`Z_${owner} *${iterator} = `);
+    try appendAddressOf(inout output, declaration, iterable);
+    output.append(";\n");
+  } else {
+    output.append(`Z_${owner} ${iterator}_owned = `);
+    try appendExpression(inout output, declaration, iterable);
+    output.append(";\n");
+    appendIndent(inout output, depth + 1);
+    output.append(`Z_${owner} *${iterator} = &${iterator}_owned;\n`);
+  }
+  appendIndent(inout output, depth + 1);
+  output.append("for (;;) {\n");
+  appendIndent(inout output, depth + 2);
+  output.append(`Z_${step} ${iterator}_step = ${next}(${iterator});\n`);
+  appendIndent(inout output, depth + 2);
+  output.append(`if (${iterator}_step.tag != Z_${step}Tag_some) break;\n`);
+  appendIndent(inout output, depth + 2);
+  output.append(`__attribute__((unused)) const ${try cType(elementType)} `);
+  appendCBindingName(inout output, statement.name);
+  output.append(` = ${iterator}_step.payload.some;\n`);
+  try appendBranch(inout output, declaration, body, depth + 2);
+  appendIndent(inout output, depth + 1);
+  output.append("}\n");
+  appendIndent(inout output, depth + 1);
+  output.append(`_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
   appendIndent(inout output, depth);
   output.append("}\n");
 }

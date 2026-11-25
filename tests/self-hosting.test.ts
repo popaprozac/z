@@ -11505,6 +11505,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // a typed `String.from`, and a returned String lent to a C call.
     "tests/fixtures/native-cstring-text.zs",
     "examples/language/basics/strings.zs",
+    // `for` over a struct that implements `Iterator<T>`, stored and temporary.
+    "tests/fixtures/native-iterator-loops.zs",
+    "examples/language/control-flow/custom-iterator.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

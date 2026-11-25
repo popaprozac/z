@@ -952,6 +952,86 @@ test("keeps an if value's rules and names where native cannot run one", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("keeps Iterator loop rules and names where native cannot run one", () => {
+  const countdown = `import { Iterator } from "std/iteration";
+    struct Countdown implements Iterator<i32> {
+      current: i32;
+      function next(inout this): Option<i32> {
+        if (this.current == 0) { return Option.none; }
+        this.current = this.current - 1;
+        return Option.some(this.current + 1);
+      }
+    }`;
+  const loop = (storage: string, iterable: string) => `${countdown}
+    function main(): i32 { ${storage} let t = 0; for (const v of ${iterable}) { t = t + v; } return t; }`;
+  // Stage 0's rules for stepping an iterator, in its words.
+  rejects(loop("let c = Countdown({ current: 3 });", "c"),
+    /stored iterator "c" requires explicit inout iteration/);
+  rejects(loop("const c = Countdown({ current: 3 });", "inout c"),
+    /iterator "c" requires mutable let storage/);
+  rejects(loop("", "inout Countdown({ current: 3 })"),
+    /inout iteration requires named iterator storage/);
+  rejects(loop("let xs = Array<i32>(); xs.push(1);", "inout xs"),
+    /for\.\.\.of inout requires an Iterator<T>, found/);
+  // A collection is borrowed for the loop, so it has to be in storage.
+  rejects(`function numbers(): Array<i32> { let values = Array<i32>(); values.push(6); return values; }
+    function main(): i32 { let t = 0; for (const v of numbers()) { t = t + v; } return t; }`,
+    /for\.\.\.of requires stored collection storage in the initial iteration tier/);
+  // Stage 0 runs these four. Native steps a struct iterator whose values own
+  // nothing, in a statement loop.
+  const directory = mkdtempSync("/tmp/z-native-iterator-loop-");
+  try {
+    const input = resolve(directory, "main.zs");
+    // A propagated call runs ahead of the loop into a local, so native reads
+    // storage. Stage 0 has no place for it and reports the storage rule.
+    const propagated = `enum Failure { broken }
+      function numbers(): Array<i32> throws Failure { let values = Array<i32>(); values.push(6); return values; }
+      function sum(): i32 throws Failure { let t = 0; for (const v of try numbers()) { t = t + v; } return t; }
+      function main(): i32 { const total = attempt sum(); return match (total) { success(value) => value - 6; failure(_) => 1; }; }`;
+    writeFileSync(input, propagated);
+    assert.throws(() => check(propagated, input), /for\.\.\.of requires stored collection storage/);
+    const propagatedEmit = native("self-host-emit", input);
+    assert.equal(propagatedEmit.status, 0, propagatedEmit.stderr);
+    execute(propagatedEmit.stdout, "");
+    const implementor = (head: string, element: string, state: string, value: string) => `import { Iterator } from "std/iteration";
+      ${head} implements Iterator<${element}> {
+        ${state} left: i32;
+        function next(inout this): Option<${element}> {
+          if (this.left == 0) { return Option.none; }
+          this.left = this.left - 1;
+          return Option.some(${value});
+        }
+      }`;
+    const cases: [string, RegExp][] = [
+      [`${implementor("struct Names", "String", "", "`n${this.left}`")}
+        function main(): i32 { let n: usize = 0; for (const name of Names({ left: 2 })) { n = n + name.byteLength; } return n == 4 ? 0 : 1; }`,
+        /error\[Z1000\]: a for loop over an Iterator<T> that yields owned "String" values is not executable in the native compiler yet; step it with next\(\)/],
+      [`${implementor("class Counter", "i32", "", "this.left")}
+        function main(): i32 { const c = new Counter({ left: 3 }); let t = 0; for (const v of inout c) { t = t + v; } return t - 3; }`,
+        /error\[Z1000\]: a for loop over "Counter" is not executable in the native compiler yet: only a struct that implements Iterator<T> is/],
+      [`${implementor("struct Repeat<T>", "T", "value: T;", "this.value")}
+        function main(): i32 { let t = 0; for (const v of Repeat<i32>({ value: 7, left: 3 })) { t = t + v; } return t - 21; }`,
+        /error\[Z1000\]: iteration over "Repeat<i32>" is not executable in the native compiler yet/],
+      [`${countdown}
+        function main(): i32 { const found = for (const v of Countdown({ current: 5 })) { if (v == 2) { select v; } } else { select 0; }; return found - 2; }`,
+        /error\[Z1000\]: a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop/],
+      // Stage 0 has this rule too, in these words.
+      [`import { delay } from "std/time";
+        ${countdown}
+        async function sum(): i32 { await delay(1); let t = 0; for (const v of Countdown({ current: 3 })) { t = t + v; } return t; }
+        async function main(): i32 { const t = await sum(); return t - 6; }`,
+        /error\[Z0700\]: persistent async for\.\.\.of currently requires Array, fixed array, Slice, Map, or Set storage/],
+    ];
+    for (const [source, message] of cases) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, source);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
 test("reports an explicit Map copy native cannot lower as Z1000", () => {
   const directory = mkdtempSync("/tmp/z-native-map-copy-");
   try {

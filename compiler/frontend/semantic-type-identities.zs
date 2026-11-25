@@ -1013,6 +1013,67 @@ export function equivalentTypes(
     == semanticTypeIdentity(modules, moduleIndex, right);
 }
 
+// What a `for` loop reads from a type that implements `Iterator<T>` from
+// std/iteration: the element type T, or "" when the type does not declare it.
+// shortcut: a generic implementor (`struct Range<T> implements Iterator<T>`)
+// is not resolved here yet, upgrade with type-argument substitution.
+export function iteratorElementType(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): String {
+  const location = match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(found) => found;
+    none => return "";
+  };
+  return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+    some(signature) => {
+      let element = "";
+      if (signature.typeParameters.length == 0) {
+        for (const implemented of signature.implementedTraits) {
+          match (genericTypeShape(implemented)) {
+            some(generic) => {
+              if (generic.base == "Iterator" && generic.arguments.length == 1) element = copy generic.arguments[0];
+            }
+            none => {}
+          }
+        }
+      }
+      select element;
+    }
+    none => "";
+  };
+}
+
+// How such a type's `next` stands against the trait's
+// `next(inout this): Option<T>`: "" when it matches, "missing", or "mismatch".
+export function iteratorNextConformance(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String,
+  in element: String
+): String {
+  const location = match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(found) => found;
+    none => return "missing";
+  };
+  return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+    some(signature) => {
+      let status = "missing";
+      for (const method of signature.methods) {
+        if (method.name != "next" || method.staticMethod) continue;
+        const matches = method.receiverMode == "inout" && method.signature.parameterTypes.length == 0
+          && !method.signature.asynchronous && method.signature.errorType.byteLength == 0
+          && method.signature.typeParameters.length == 0
+          && method.signature.returnType == `Option<${element}>`;
+        status = matches ? "" : "mismatch";
+      }
+      select status;
+    }
+    none => "missing";
+  };
+}
+
 export function typeSatisfiesTrait(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,

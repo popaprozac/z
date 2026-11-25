@@ -65,6 +65,7 @@ import {
   asyncScopeErrorOffset,
   asyncScopeValueOffset,
   operandTypeKey,
+  iteratorStepKey,
   recordForeignValueResolution,
   valueSymbolTargetName,
   recordForeignCallFacts,
@@ -221,6 +222,8 @@ import {
   transparentTypeLocation,
   transparentTypeName,
   typeSatisfiesTrait,
+  iteratorElementType,
+  iteratorNextConformance,
   inferredTypeSymbolLocation,
   isUnresolvedExternalType,
   typeSymbolLocation,
@@ -9661,6 +9664,9 @@ function inferExpressionNodeKind(
       inout evidence
     );
     try requireSettledExpressionType(module, tree, children[1], iterableType);
+    // The iterable is not its expression's root here; lowering needs its type.
+    recordExpressionResolution(modules, moduleIndex, tree, children[1], iterableType, inout evidence);
+    try requireStoredCollection(module, tree, children[1], iterableType);
     const elementType = iterationElementType(iterableType);
     const expectedType = contextualExpectedType(bindings, tree, index);
     let elseBindings = copyValueBindings(bindings);
@@ -15707,6 +15713,11 @@ function inferStatement(
       }
       none => {}
     }
+    if (kind == StatementKind.forStatement) {
+      const stepped = try iteratorLoopElementType(module, modules, moduleIndex, arena, index, iterableType,
+        bindings, inout evidence);
+      if (stepped.byteLength > 0) elementType = move stepped;
+    }
     if (arena.nodes[index].name.byteLength > 0) {
       if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, elementType, false)) {
         addBorrowedValueBinding(inout loopBindings, arena.nodes[index].name, elementType, false);
@@ -15910,6 +15921,102 @@ function rejectNeverBinding(in module: ParsedModule, in arena: StatementArena, i
       "cannot bind a value from an expression that never produces one", expression.line, expression.column);
     none => {}
   }
+}
+
+// A `for` loop borrows the collection it reads for the whole loop, so the
+// collection has to be in storage: a binding, or a field or element of one.
+// Stage 0 has the same rule. Without it a collection a call returns reached
+// C as the address of a temporary.
+function requireStoredCollection(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  node: usize,
+  in iterableType: String
+): void throws ModuleResolveError {
+  if (!collectionHasLength(iterableType)) return;
+  const stored = expressionStorageRootName(tree, node);
+  if (stored.byteLength > 0) return;
+  // A `match` value or a propagated call runs ahead of the loop into a
+  // local of its own, so the loop reads storage (native runs these two;
+  // Stage 0 has no place for them).
+  if (tree.nodes[node].kind == ExpressionKind.matchExpression
+    || tree.nodes[node].kind == ExpressionKind.tryExpression) return;
+  throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0310", module.path,
+    "for...of requires stored collection storage in the initial iteration tier",
+    tree.nodes[node].line, tree.nodes[node].column, 1);
+}
+
+// A `for` loop over a value whose type implements `Iterator<T>` steps it with
+// `next(inout this): Option<T>` until `none`. Returns T, or "" for any other
+// iterable. The rules are Stage 0's: stored iterator storage is stepped only
+// through an explicit `inout`, a value iterator must be in `let` storage (a
+// class's state is behind its handle), and a temporary is not `inout`.
+function iteratorLoopElementType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  in iterableType: String,
+  in bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const element = iteratorElementType(modules, moduleIndex, iterableType);
+  match (in arena.nodes[index].expression) {
+    some(iterable) => match (in iterable.tree) {
+      some(tree) => {
+        const line = tree.nodes[tree.root].line;
+        const column = tree.nodes[tree.root].column;
+        if (element.byteLength == 0) {
+          if (arena.nodes[index].mutableBinding && iterableType.byteLength > 0) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              `for...of inout requires an Iterator<T>, found ${iterableType}`, line, column, 1);
+          }
+          try requireStoredCollection(module, tree, tree.root, iterableType);
+          return "";
+        }
+        const conformance = iteratorNextConformance(modules, moduleIndex, iterableType, element);
+        if (conformance == "missing") {
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `"${iterableType}" does not implement Iterator<${element}>.next`, line, column);
+        }
+        if (conformance == "mismatch") {
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `method ${iterableType}.next does not match trait requirement Iterator<${element}>.next`, line, column);
+        }
+        const stored = expressionStorageRootName(tree, tree.root);
+        if (stored.byteLength == 0) {
+          if (arena.nodes[index].mutableBinding) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              "inout iteration requires named iterator storage", line, column, 1);
+          }
+        } else {
+          if (!arena.nodes[index].mutableBinding) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              `stored iterator "${stored}" requires explicit inout iteration`, line, column, stored.byteLength);
+          }
+          let mutableStorage = false;
+          for (const binding of bindings) {
+            if (binding.name == stored) mutableStorage = binding.mutableBinding;
+          }
+          const classIterator = match (inferredTypeSymbolLocation(modules, moduleIndex, iterableType)) {
+            some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
+              == ModuleSymbolKind.classSymbol;
+            none => false;
+          };
+          if (!mutableStorage && !classIterator) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              `iterator "${stored}" requires mutable let storage`, line, column, stored.byteLength);
+          }
+        }
+        recordValueResolutionAt(modules, moduleIndex, iteratorStepKey(arena.nodes[index].offset),
+          arena.nodes[index].line, arena.nodes[index].column, `Option<${element}>`, inout evidence);
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return element;
 }
 
 // The type a loop value gives: its `else` block's. An `else` block that only

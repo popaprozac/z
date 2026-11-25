@@ -606,6 +606,14 @@ export function operandTypeKey(expressionOffset: usize, node: usize): usize {
   return 4611686018427387904 + expressionOffset * 65536 + node;
 }
 
+// Where a `for` loop over an `Iterator<T>` records the type its `next`
+// gives, `Option<T>`: the statement's offset, lifted above any source offset
+// and below the operand keys. Lowering takes its presence to mean the loop
+// steps an iterator.
+export function iteratorStepKey(offset: usize): usize {
+  return 2305843009213693952 + offset;
+}
+
 // Where `attempt async scope` records the error type the scope fails with.
 export function asyncScopeErrorOffset(offset: usize): usize {
   return offset + 2;
