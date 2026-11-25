@@ -11516,6 +11516,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A C scalar typedef is the number it names when an operator reads it.
     "tests/fixtures/native-scalar-typedef-operators.zs",
     "examples/interop/c/apple-groundwork.zs",
+    "examples/interop/c/foreign-types.zs",
     // `copy` of a view copies what the view looks at.
     "tests/fixtures/native-copy-through-view.zs",
     "examples/language/ownership/copy-move.zs",

@@ -260,7 +260,7 @@ export function unaryOperatorType(
 // target, and a native scalar typedef (`typedef double ZCoordinate;`) is the
 // number it names, as in Stage 0. A native flag enum keeps its own name: its
 // bit operators give the enum back.
-function operatorOperandType(
+export function operatorOperandType(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in source: String

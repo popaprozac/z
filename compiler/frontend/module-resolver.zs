@@ -211,6 +211,7 @@ import {
 } from "./semantic-pattern-validation.zs";
 import {
   binaryOperatorType,
+  operatorOperandType,
   unaryOperatorType,
 } from "./semantic-operators.zs";
 import {
@@ -7404,8 +7405,10 @@ function contextualizeNumericOperands(
 ): void throws ModuleResolveError {
   // Resolve aliases only when a literal needs a peer context. Ordinary
   // value/value operations already resolve their types in binaryOperatorType.
+  // The peer is read as the operator reads it, so a literal beside a C
+  // scalar typedef takes the number that typedef names.
   if (isContextualNumericOperand(tree, rightIndex)) {
-    const target = transparentTypeName(modules, moduleIndex, left);
+    const target = operatorOperandType(modules, moduleIndex, left);
     if (isNumericTypeName(target) || isActiveTypeParameter(bindings, left)) {
       try contextualizeNumericOperand(module, modules, moduleIndex, tree, rightIndex, target, inout evidence);
       right = copy target;
@@ -7413,7 +7416,7 @@ function contextualizeNumericOperands(
     }
   }
   if (isContextualNumericOperand(tree, leftIndex)) {
-    const target = transparentTypeName(modules, moduleIndex, right);
+    const target = operatorOperandType(modules, moduleIndex, right);
     if (isNumericTypeName(target) || isActiveTypeParameter(bindings, right)) {
       try contextualizeNumericOperand(module, modules, moduleIndex, tree, leftIndex, target, inout evidence);
       left = copy target;

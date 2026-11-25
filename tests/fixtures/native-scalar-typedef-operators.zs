@@ -31,8 +31,12 @@ function main(): i32 {
   const second: Identifier = 2;
   const same = first == second;
   const total = first + second;
+  // A literal beside a typedef takes the typedef's number, on either side.
+  const next = first + 1;
+  const twice = 2 * second;
+  const past = total > 41;
 
-  console.log(`${wide} ${half} ${doubled} ${sum} ${more} ${product} ${same} ${total}`);
+  console.log(`${wide} ${half} ${doubled} ${sum} ${more} ${product} ${same} ${total} ${next} ${twice} ${past}`);
   if (count < 4 && total != 0) return 0;
   return 1;
 }
