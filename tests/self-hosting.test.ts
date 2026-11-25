@@ -11703,7 +11703,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released turn", "released turn", "released turn", "total 102", "twice 200 2 4", "released early 7", "released job 7",
     "released early 0", "released job 0", "early 1007", "early -5", "early 3", "early failed", "released doubling",
     "released doubling", "released doubling", "doubled 9", "doubled 1", "doubled failed", "nested 11 12 18",
-    "either 1 first second", "",
+    "either 1 first second",
+    // Unsafe blocks.
+    "released picking 5", "released picking 0", "released picking 2", "pick -1 101 19",
+    "released middle", "released middle", "middle 7 0", "first 4 | large", "",
   ].join("\n"));
   // The Stage 0 parser stops at this form, so its rules are checked here,
   // through the driver, rather than through the Stage 0-hosted commands.

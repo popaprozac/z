@@ -2445,8 +2445,8 @@ value-producing loop because it would leave the expression without a value;
 tier is synchronous.
 
 `select` gives its value to the nearest enclosing value-producing construct and
-leaves it: an `if` branch, a `match` arm's block, a loop expression, or a
-value-producing `async scope`. It may sit anywhere in that construct's own
+leaves it: an `if` branch, a `match` arm's block, an `unsafe` expression, a
+loop expression, or a value-producing `async scope`. It may sit anywhere in that construct's own
 statements, so a guard clause can give the value early. A plain loop, an `if`
 statement, or a `match` statement in between is not a value and does not take
 the `select`:
@@ -4515,8 +4515,9 @@ validating the API's tag, `unsafe` may read a supported scalar or enum member.
 Imported-union construction and by-value pointer-bearing record use remain
 unavailable in this tier.
 
-An unsafe expression must finish with `select value;`. `select` supplies the
-local expression result; `return` continues to exit the enclosing function.
+An unsafe expression gives its value with `select value;`, under the rules of
+any value-producing block: a guard may `select` early, and every path ends in
+a `select` or leaves. `return` continues to exit the enclosing function.
 Representable scalars and independently owned Z copies may be selected.
 Opaque native identities and locally asserted borrowed `cstring` values may
 not. Copy borrowed text with `String.from(value)` before selecting it.

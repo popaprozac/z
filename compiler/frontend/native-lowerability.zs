@@ -3205,6 +3205,26 @@ function validateLoopValuePosition(
               "an object pattern in a match arm is not executable in an async function in the native compiler yet; bind the payload and read its fields",
               tree.nodes[node].line, tree.nodes[node].column, 1);
           }
+          // An `unsafe` block that is one `select` is the selected expression.
+          // One that runs statements first is a value block, like an `if`.
+          const unsafeBlock = tree.nodes[node].kind == ExpressionKind.unsafeExpression
+            && (tree.nodes[node].statements.length != 1
+              || body.nodes[tree.nodes[node].statements[0]].kind != StatementKind.selectStatement);
+          if (unsafeBlock) {
+            if (asynchronous) {
+              throw loweringBoundary(path, "Z1000",
+                "an unsafe block that runs statements before its `select` is not executable in an async function in the native compiler yet; move the statements into a synchronous function",
+                tree.nodes[node].line, tree.nodes[node].column, 6);
+            }
+            const wholeValue = !second && node == tree.root
+              && (body.nodes[index].kind == StatementKind.variableStatement
+                || body.nodes[index].kind == StatementKind.returnStatement);
+            if (!wholeValue) {
+              throw loweringBoundary(path, "Z1000",
+                "an unsafe block that runs statements before its `select` is not executable here in the native compiler yet; bind it with `const` or `let` first",
+                tree.nodes[node].line, tree.nodes[node].column, 6);
+            }
+          }
           if (tree.nodes[node].kind == ExpressionKind.ifExpression) {
             if (asynchronous) {
               throw loweringBoundary(path, "Z1000",

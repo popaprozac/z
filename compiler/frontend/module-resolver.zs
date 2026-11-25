@@ -9331,10 +9331,20 @@ function inferExpressionNodeKind(
     );
     return result;
   }
-  if (kind == ExpressionKind.valueBlockExpression) {
+  if (kind == ExpressionKind.valueBlockExpression || kind == ExpressionKind.unsafeExpression) {
     const statements = copyIndices(node.statements);
-    if (statements.length == 0) return "";
+    if (statements.length == 0) {
+      if (kind == ExpressionKind.valueBlockExpression) return "";
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "a value-producing block must `select` a value on every path", node.line, node.column);
+    }
     let blockBindings = copyValueBindings(bindings);
+    // An `unsafe` block is a value block whose statements may use the
+    // operations `unsafe` allows.
+    if (kind == ExpressionKind.unsafeExpression) {
+      addValueBinding(inout blockBindings, "__z_native_unsafe_union_access", "true");
+      addValueBinding(inout blockBindings, "__z_native_unsafe_context", "true");
+    }
     // A `select` anywhere in the block's own statements gives the block its
     // value and leaves it: the block is the nearest value construct.
     const expectedType = contextualExpectedType(bindings, tree, index);
@@ -9534,43 +9544,6 @@ function inferExpressionNodeKind(
       return pendingThrowingCallType(scopeValue, expectedError);
     }
     return scopeValue;
-  }
-  if (kind == ExpressionKind.unsafeExpression) {
-    const statements = copyIndices(node.statements);
-    if (
-      statements.length != 1
-      || arena.nodes[statements[0]].kind != StatementKind.selectStatement
-    ) {
-      throw resolutionError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        "the first native unsafe-expression tier requires exactly one `select value;`",
-        node.line,
-        node.column
-      );
-    }
-    let unsafeBindings = copyValueBindings(bindings);
-    addValueBinding(
-      inout unsafeBindings,
-      "__z_native_unsafe_union_access",
-      "true"
-    );
-    addValueBinding(inout unsafeBindings, "__z_native_unsafe_context", "true");
-    const unsafeBindingIndex = unsafeBindings.length;
-    const expectedType = contextualExpectedType(bindings, tree, index);
-    const result = try inferMatchArmStatementType(
-      module,
-      modules,
-      moduleIndex,
-      arena,
-      tree,
-      statements[0],
-      expectedType,
-      unsafeBindingIndex,
-      inout unsafeBindings,
-      inout evidence
-    );
-    return result;
   }
   if (kind == ExpressionKind.ifExpression && children.length == 3) {
     const condition = try inferExpressionNodeType(

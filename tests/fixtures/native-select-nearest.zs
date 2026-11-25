@@ -3,9 +3,9 @@ import console from "std/console";
 // `select` gives its value to the nearest enclosing value construct and
 // leaves it, from wherever it sits in that construct's own statements: a
 // guard in an `if` value's branch, a loop's `else` block, a plain loop
-// inside a loop value, or a guard in a match arm's block. What the construct
-// declared so far is released on the way out. Stage 0 rejects each of these,
-// so the output is recorded.
+// inside a loop value, or a guard in a match arm's block or an `unsafe` block.
+// What the construct declared so far is released on the way out. Stage 0
+// rejects each of these, so the output is recorded.
 
 class Marker {
   label: String;
@@ -436,6 +436,57 @@ function arms(): void {
   console.log(`either ${number} ${firstText} ${secondText}`);
 }
 
+// An `unsafe` block that runs statements is a value block too: a guard gives
+// the value early, and another may leave the function.
+function pick(in values: Array<i32>, index: usize): i32 {
+  const picked = unsafe {
+    const marker = new Marker({ label: `picking ${index}` });
+    if (index >= values.length) { return -1; }
+    if (index == 0) { select 100; }
+    const value = values.uncheckedAt(index);
+    select value * 2;
+  };
+  return picked + 1;
+}
+
+// The same as a returned value, and with a value that owns storage.
+function middle(in values: Array<i32>): i32 {
+  return unsafe {
+    const marker = new Marker({ label: "middle" });
+    if (values.length < 3) { select 0; }
+    select values.uncheckedAt(values.length / 2);
+  };
+}
+
+function first(in values: Array<i32>): String {
+  const text = unsafe {
+    const value = values.uncheckedAt(0);
+    if (value > 9) { select "large"; }
+    select `first ${value}`;
+  };
+  return text;
+}
+
+function unsafeBlocks(): void {
+  let values = Array<i32>();
+  values.push(4);
+  values.push(7);
+  values.push(9);
+  const outside = pick(values, 5);
+  const zero = pick(values, 0);
+  const two = pick(values, 2);
+  console.log(`pick ${outside} ${zero} ${two}`);
+  const mid = middle(values);
+  let pair = Array<i32>();
+  pair.push(40);
+  pair.push(41);
+  const none = middle(pair);
+  console.log(`middle ${mid} ${none}`);
+  const small = first(values);
+  const large = first(pair);
+  console.log(`${small} | ${large}`);
+}
+
 function main(): i32 {
   const admin = role(true, true, false);
   const owner = role(true, false, true);
@@ -470,5 +521,6 @@ function main(): i32 {
   const empty = firstOk(none);
   console.log(`firstOk ${empty}`);
   arms();
+  unsafeBlocks();
   return 0;
 }

@@ -7591,7 +7591,7 @@ function planCleanupStatement(
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
           let extended = copy arena;
-          const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+          const branch = try appendValueConstructStatement(inout extended, tree, tree.root);
           // The value construct begins here: nothing of it is declared yet.
           const enteredValue = Array<LoweredCleanup>();
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, branch,
@@ -29338,14 +29338,38 @@ function appendIfValueStatement(inout arena: StatementArena, in tree: Expression
   return index;
 }
 
-// The statement that ends each branch of an `if` value's statement.
+// Whether an `unsafe` expression runs statements before it gives its value.
+// One that is a single `select` is just the selected expression.
+function unsafeValueBlock(in arena: StatementArena, in tree: ExpressionTree, node: usize): boolean {
+  if (tree.nodes[node].kind != ExpressionKind.unsafeExpression) return false;
+  return tree.nodes[node].statements.length != 1
+    || arena.nodes[tree.nodes[node].statements[0]].kind != StatementKind.selectStatement;
+}
+
+// The statement a value construct runs as: an `if` value's `if` statement,
+// or an `unsafe` block's statements as the block they are.
+function appendValueConstructStatement(
+  inout arena: StatementArena,
+  in tree: ExpressionTree,
+  node: usize
+): usize throws String {
+  if (tree.nodes[node].kind != ExpressionKind.unsafeExpression) {
+    return try appendIfValueStatement(inout arena, tree, node);
+  }
+  const index = arena.nodes.length;
+  arena.nodes.push(valueBlockStatement(tree, node));
+  return index;
+}
+
+// The statement that ends each block of a value construct's statement: each
+// branch of an `if`, or the one block.
 function collectIfValueSelects(in arena: StatementArena, index: usize, inout selects: Array<usize>): void {
+  if (arena.nodes[index].kind != StatementKind.ifStatement) {
+    appendValueBlockResult(arena, index, inout selects);
+    return;
+  }
   for (const branch of arena.nodes[index].children) {
-    if (arena.nodes[branch].kind == StatementKind.ifStatement) {
-      collectIfValueSelects(arena, branch, inout selects);
-      continue;
-    }
-    appendValueBlockResult(arena, branch, inout selects);
+    collectIfValueSelects(arena, branch, inout selects);
   }
 }
 
@@ -29379,7 +29403,7 @@ function lowerIfValueBlock(
     throw "native value-producing if lowering is synchronous";
   }
   let extended = copy arena;
-  const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+  const branch = try appendValueConstructStatement(inout extended, tree, tree.root);
   let childContext = copy context;
   childContext.valueSelects = Array<usize>();
   collectIfValueSelects(extended, branch, inout childContext.valueSelects);
@@ -29424,21 +29448,21 @@ function collectIfValueEarlySelects(
   in last: Array<usize>,
   inout early: Array<usize>
 ): void {
-  for (const branch of arena.nodes[index].children) {
-    if (arena.nodes[branch].kind == StatementKind.ifStatement) {
+  if (arena.nodes[index].kind == StatementKind.ifStatement) {
+    for (const branch of arena.nodes[index].children) {
       collectIfValueEarlySelects(arena, branch, last, inout early);
-      continue;
     }
-    let found = Array<usize>();
-    const statements = copy arena.nodes[branch].children;
-    collectLoopValueSelects(arena, statements, inout found);
-    for (const selected of found) {
-      let ends = false;
-      for (const final of last) {
-        if (final == selected) ends = true;
-      }
-      if (!ends) early.push(selected);
+    return;
+  }
+  let found = Array<usize>();
+  const statements = copy arena.nodes[index].children;
+  collectLoopValueSelects(arena, statements, inout found);
+  for (const selected of found) {
+    let ends = false;
+    for (const final of last) {
+      if (final == selected) ends = true;
     }
+    if (!ends) early.push(selected);
   }
 }
 
@@ -29667,7 +29691,8 @@ function lowerStatementWithResult(
             return try lowerLoopValueLocal(program, importedTypes, evidence, arena, ownerName, context,
               index, tree, inout expressions, inout statements);
           }
-          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression) {
+          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression
+            || unsafeValueBlock(arena, tree, tree.root)) {
             return try lowerIfValue(program, importedTypes, evidence, arena, ownerName, context,
               index, tree, inout expressions, inout statements);
           }
@@ -29681,7 +29706,8 @@ function lowerStatementWithResult(
     match (in arena.nodes[index].expression) {
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
-          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression) {
+          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression
+            || unsafeValueBlock(arena, tree, tree.root)) {
             return try lowerIfValue(program, importedTypes, evidence, arena, ownerName, context,
               index, tree, inout expressions, inout statements);
           }

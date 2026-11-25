@@ -1000,6 +1000,38 @@ test("gives a select to the nearest value construct and keeps a value block's ru
     const searchedEmit = native("self-host-emit", input);
     assert.equal(searchedEmit.status, 0, searchedEmit.stderr);
     execute(searchedEmit.stdout, "found 3\n");
+    // An `unsafe` block that runs statements before its last `select` gives
+    // the same value in both compilers.
+    const unchecked = `import console from "std/console";
+      function ends(in values: Array<i32>): i32 {
+        const total = unsafe {
+          const first = values.uncheckedAt(0);
+          const last = values.uncheckedAt(values.length - 1);
+          select first + last;
+        };
+        return total;
+      }
+      function guarded(in values: Array<i32>): i32 {
+        return unsafe {
+          if (values.length == 0) return -1;
+          const first = values.uncheckedAt(0);
+          select first * 2;
+        };
+      }
+      function main(): i32 {
+        let values = Array<i32>(); values.push(4); values.push(7); values.push(9);
+        const none = Array<i32>();
+        const total = ends(values);
+        const doubled = guarded(values);
+        const missing = guarded(none);
+        console.log(\`unsafe \${total} \${doubled} \${missing}\`);
+        return 0;
+      }`;
+    writeFileSync(input, unchecked);
+    execute(compileToC(unchecked, input), "unsafe 13 8 -1\n");
+    const uncheckedEmit = native("self-host-emit", input);
+    assert.equal(uncheckedEmit.status, 0, uncheckedEmit.stderr);
+    execute(uncheckedEmit.stdout, "unsafe 13 8 -1\n");
     const loop = (rest: string) => `let n = 0; const v = while (n < 3) { n = n + 1; if (n == 2) { select 5; } } else { ${rest} };`;
     const cases: [string, RegExp][] = [
       // `select` leaves its block, so nothing in the block runs after it.
@@ -1029,6 +1061,15 @@ test("gives a select to the nearest value construct and keeps a value block's ru
         /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
       [`const v = match (kind) { one => { if (flag) { select "x"; } select 1; } two => 2; };`,
         /main\.zs:\d+:\d+: (error: )?expected i32, found String/],
+      // So is an `unsafe` block.
+      [`const v = unsafe { select 1; const x = 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [`const v = unsafe { if (flag) { select 1; } };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [`const v: i32 = unsafe { };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [`const v = unsafe { const x = 2; x + 1; };`,
+        /main\.zs:\d+:\d+: (error: )?a block gives its value with `select`; write `select` before this expression/],
     ];
     for (const [body, message] of cases) {
       writeFileSync(input, `enum Kind { one, two }
@@ -1039,6 +1080,23 @@ test("gives a select to the nearest value construct and keeps a value block's ru
         assert.match(result.stderr, message, body);
         assert.doesNotMatch(result.stderr, /internal compiler error/, body);
       }
+    }
+    // Native runs an `unsafe` block with statements as the whole value of a
+    // binding or a `return`, in a synchronous function, and names the rest.
+    const positions: [string, RegExp][] = [
+      [`function main(): i32 { let v = 0; v = unsafe { const x = 2; select x + 1; }; return v - 3; }`,
+        /main\.zs:1:\d+: error\[Z1000\]: an unsafe block that runs statements before its `select` is not executable here in the native compiler yet; bind it with `const` or `let` first/],
+      [`import { delay } from "std/time";
+        async function pick(): i32 { await delay(1); const v = unsafe { const x = 2; select x + 1; }; return v; }
+        async function main(): i32 { const v = await pick(); return v - 3; }`,
+        /main\.zs:2:\d+: error\[Z1000\]: an unsafe block that runs statements before its `select` is not executable in an async function in the native compiler yet; move the statements into a synchronous function/],
+    ];
+    for (const [source, message] of positions) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, source);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
