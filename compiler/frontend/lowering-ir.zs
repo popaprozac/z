@@ -87,7 +87,7 @@ import {
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, emptySemanticEvidence, operandTypeKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, emptySemanticEvidence, iteratorStepKey, operandTypeKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -184,6 +184,8 @@ export struct LoweredStruct {
   needsDeinit: boolean;
   initializer: Option<LoweredFunction>;
   deinitializer: Option<LoweredFunction>;
+  // The type's name as source spells it (`Pair<i32>`), for written values.
+  displayName: String = "";
 }
 
 export struct LoweredArray {
@@ -239,6 +241,8 @@ export struct LoweredEnum {
   // is constructed and destroyed explicitly, built through factories.
   cxxPayloads: boolean = false;
   cxxMoveOnlyPayloads: boolean = false;
+  // The type's name as source spells it (`Option<i32>`), for written values.
+  displayName: String = "";
 }
 
 export struct LoweredVariant {
@@ -285,6 +289,9 @@ export enum LoweredExpressionKind {
   wrappingSubtractInteger,
   wrappingMultiplyInteger,
   wrappingShiftLeftInteger,
+  // `saturatingAdd`, `saturatingSubtract`, `saturatingMultiply`: the label
+  // says which, the value the integer type.
+  saturatingInteger,
   fsLockUnlock,
   moveValue,
   classOutputSlot,
@@ -6169,6 +6176,15 @@ struct CallableReturnContext {
   scopeSelects: Array<usize> = Array<usize>();
   scopeSelectName: String = "";
   scopeSelectType: String = "";
+  // Inside a value-producing loop instead: the label after its `else`, which
+  // a `select` jumps to once it has stored the loop's value.
+  scopeSelectExit: String = "";
+  // The `select` statements that end a value block (a loop value's `else`,
+  // an `if` value's branch): each stores into the binding the block gives
+  // its value to and falls through, or returns it, as a match arm's does.
+  valueSelects: Array<usize> = Array<usize>();
+  valueSelectBinding: String = "";
+  valueSelectReturns: boolean = false;
   // Whether that scope is attempted: its `select` then gives `success(value)`.
   scopeSelectAttempted: boolean = false;
   // Inside `attempt async scope`, however deep: the local a failing `try` or
@@ -6358,14 +6374,23 @@ function collectTreeMovedNames(
       tree,
       index
     );
+    const parameterTypes = resolvedCallParameterTypes(program, evidence, tree, index);
     let argumentPosition: usize = 1;
     while (
       argumentPosition < tree.nodes[index].children.length
       && argumentPosition - 1 < parameterModes.length
     ) {
       const argument = tree.nodes[index].children[argumentPosition];
+      // A Slice parameter borrows the array it is given; the array stays the
+      // caller's to release.
+      let borrowsAsSlice = false;
+      if (argumentPosition - 1 < parameterTypes.length) {
+        const parameterType = resolvedLocalTypeAlias(program, parameterTypes[argumentPosition - 1]);
+        borrowsAsSlice = stringStartsWith(parameterType, "Slice<");
+      }
       if (
         parameterModes[argumentPosition - 1] == "value"
+        && !borrowsAsSlice
         && tree.nodes[argument].kind == ExpressionKind.identifierExpression
         && !treeIsRetainedReference(program, importedTypes, evidence, tree, argument)
       ) movedNames.add(tree.nodes[argument].value.copyBytes(
@@ -6506,8 +6531,10 @@ function collectTreeMovedNames(
           && parameter + 1 < tree.nodes[index].children.length
         ) {
           const argument = tree.nodes[index].children[parameter + 1];
+          const declaredType = resolvedLocalTypeAlias(program, declaration.parameters[parameter].type.name);
           if (
             declaration.parameters[parameter].mode == ParameterMode.value
+            && !stringStartsWith(declaredType, "Slice<")
             && tree.nodes[argument].kind == ExpressionKind.identifierExpression
             && !treeIsRetainedReference(program, importedTypes, evidence, tree, argument)
           ) movedNames.add(tree.nodes[argument].value.copyBytes(
@@ -7277,7 +7304,7 @@ function planMatchCleanup(
                 });
                 none => throw "native cleanup planning lost a match payload type";
               };
-              if (statements[loweredArm].labels.length != 1) {
+              if (statements[loweredArm].labels.length < 1) {
                 throw "native cleanup planning lost a match payload binding";
               }
               const bindingName = statements[loweredArm].labels[0]
@@ -7504,8 +7531,79 @@ function planCleanupStatement(
   }
   // A value scope's `select` leaves the scope: it releases what the scope
   // declared so far, once the scope has joined its children.
-  if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")) {
+  if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")
+    || loweredStatementHasLabel(statements[loweredIndex], "loop-select")) {
     appendStatementCleanupCopies(inout statements, loweredIndex, loopCleanups);
+    return;
+  }
+  // An `if` value: planned as the `if` statement it is. As a binding's value
+  // the local holds nothing until a branch stores into it; as a returned
+  // value every branch returns.
+  let ifValueBlock = statements.length;
+  if (
+    statements[loweredIndex].kind == LoweredStatementKind.blockStatement
+    && loweredStatementHasLabel(statements[loweredIndex], "if-value")
+  ) ifValueBlock = loweredIndex;
+  if (
+    statements[loweredIndex].kind == LoweredStatementKind.localStatement
+    && statements[loweredIndex].children.length == 1
+    && loweredStatementHasLabel(statements[statements[loweredIndex].children[0]], "if-value")
+  ) ifValueBlock = statements[loweredIndex].children[0];
+  if (ifValueBlock < statements.length) {
+    if (statements[ifValueBlock].children.length != 1) throw "native cleanup planning received a malformed if value";
+    const loweredIf = statements[ifValueBlock].children[0];
+    let ifLive = Array<LoweredCleanup>();
+    for (const cleanup of live) {
+      if (ifValueBlock == loweredIndex || cleanup.name != statements[loweredIndex].name) {
+        ifLive.push(copyCleanup(cleanup));
+      }
+    }
+    match (in arena.nodes[sourceIndex].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          let extended = copy arena;
+          const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+          try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, branch,
+            loweredIf, ifLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
+            insideLoop, loopCleanups);
+        }
+        none => throw "native cleanup planning lost an if value's source";
+      }
+      none => throw "native cleanup planning lost an if value's source";
+    }
+    return;
+  }
+  // A local a loop value initializes. The loop and its `else` block are
+  // planned as the statements they are. The local holds nothing until one of
+  // them runs, so it is not among what a `return` inside releases.
+  if (
+    statements[loweredIndex].kind == LoweredStatementKind.localStatement
+    && statements[loweredIndex].children.length == 1
+    && loweredStatementHasLabel(statements[statements[loweredIndex].children[0]], "loop-value")
+  ) {
+    const valueBlock = statements[loweredIndex].children[0];
+    if (statements[valueBlock].children.length != 2) throw "native cleanup planning received a malformed loop value";
+    const loweredLoop = statements[valueBlock].children[0];
+    const loweredElse = statements[valueBlock].children[1];
+    let loopLive = Array<LoweredCleanup>();
+    for (const cleanup of live) {
+      if (cleanup.name != statements[loweredIndex].name) loopLive.push(copyCleanup(cleanup));
+    }
+    match (in arena.nodes[sourceIndex].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          const extended = try loopValueArena(arena, tree);
+          try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 1,
+            loweredLoop, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
+            insideLoop, loopCleanups);
+          try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 2,
+            loweredElse, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
+            insideLoop, loopCleanups);
+        }
+        none => throw "native cleanup planning lost a loop value's source";
+      }
+      none => throw "native cleanup planning lost a loop value's source";
+    }
     return;
   }
   // A local a value-producing `async scope` initializes: the scope's body is
@@ -8289,6 +8387,91 @@ function lendTemporaryArgument(
     );
   }
   return value;
+}
+
+// `fill(inout values, 7)` where the parameter is a Slice and `values` an
+// array: the array's storage is lent as a Slice the caller holds for the
+// call, so the callee writes the array's own elements. Any other `inout`
+// argument is returned as it is.
+function lendInoutSlice(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  in parameterType: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (tree.nodes[argumentInput].kind != ExpressionKind.argumentReferenceExpression
+    || tree.nodes[argumentInput].children.length != 1) return value;
+  const lentInput = tree.nodes[argumentInput].children[0];
+  const sliceTypeName = resolvedLocalTypeAlias(program, parameterType);
+  const projected = try lowerSliceArgument(program, importedTypes, evidence, tree, lentInput,
+    sliceTypeName, value, inout output);
+  if (projected == value) return value;
+  const sliceType = try lowerModuleTypeName(program, importedTypes, sliceTypeName);
+  return lendCleanupFreeTemporary(sliceType.name, projected, inout output);
+}
+
+// An object literal where a struct is expected, as that struct's
+// construction: the same tree with `Name(literal)` added as its root, so the
+// literal lowers through the one construction path.
+function constructionOfLiteral(in tree: ExpressionTree, literal: usize, in typeName: String): ExpressionTree {
+  let construction = copy tree;
+  const callee = construction.nodes.length;
+  construction.nodes.push(ExpressionNode({
+    kind: ExpressionKind.identifierExpression,
+    value: copy typeName,
+    optionalAccess: false,
+    children: Array<usize>(),
+    statements: Array<usize>(),
+    labels: Array<String>(),
+    typeReferences: Array<TypeReference>(),
+    offset: tree.nodes[literal].offset,
+    line: tree.nodes[literal].line,
+    column: tree.nodes[literal].column,
+  }));
+  let children = Array<usize>();
+  children.push(callee);
+  children.push(literal);
+  construction.root = construction.nodes.length;
+  construction.nodes.push(ExpressionNode({
+    kind: ExpressionKind.callExpression,
+    value: "",
+    optionalAccess: false,
+    children,
+    statements: Array<usize>(),
+    labels: Array<String>(),
+    typeReferences: Array<TypeReference>(),
+    offset: tree.nodes[literal].offset,
+    line: tree.nodes[literal].line,
+    column: tree.nodes[literal].column,
+  }));
+  return construction;
+}
+
+// The type a view looks at, or the name itself.
+function viewedTypeName(in name: String): String {
+  if (stringStartsWith(name, "view ") && name.byteLength > 5) return name.copyBytes(5, name.byteLength);
+  return copy name;
+}
+
+// A String a call returns, passed where C text is expected: the caller owns
+// it, lends its bytes to the C call, and destroys it after the call.
+function lendReturnedText(
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (tree.nodes[argumentInput].kind != ExpressionKind.callExpression) return value;
+  if (output[value].kind == LoweredExpressionKind.borrowedTemporary
+    || output[value].kind == LoweredExpressionKind.cstringProjection) return value;
+  return pushExpression(
+    inout output, LoweredExpressionKind.borrowedTemporary,
+    "String", Array<usize>(value), Array<String>()
+  );
 }
 
 // A literal has no storage to borrow (in C++ a compound literal is a
@@ -9641,6 +9824,38 @@ function parameterModeName(mode: ParameterMode): String {
   return "value";
 }
 
+// The label that asks C emission to write a value with its type's generated
+// formatter: `format:<lowered type name>` for a struct, enum, class, Array,
+// Slice, or fixed array, `format-view:` when the value is a view of one.
+// Empty for a value written directly (a number, boolean, or String).
+function formattedValueLabel(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in typeName: String
+): String throws String {
+  let valueType = copy typeName;
+  let viewed = false;
+  if (stringStartsWith(valueType, "view ") && valueType.byteLength > 5) {
+    valueType = valueType.copyBytes(5, valueType.byteLength);
+    viewed = true;
+  }
+  if (stringStartsWith(valueType, "readonly ")) valueType = valueType.copyBytes(9, valueType.byteLength);
+  valueType = resolvedLocalTypeAlias(program, valueType);
+  if (valueType.byteLength == 0 || valueType == "String" || valueType == "boolean" || valueType == "f32"
+    || valueType == "f64" || isIntegerTypeName(valueType)) return "";
+  const lowered = attempt lowerModuleTypeName(program, importedTypes, valueType);
+  return match (lowered) {
+    success(type) => {
+      const written = type.kind == LoweredTypeKind.structType || type.kind == LoweredTypeKind.classType
+        || type.kind == LoweredTypeKind.enumType || type.kind == LoweredTypeKind.arrayType
+        || type.kind == LoweredTypeKind.sliceType || type.kind == LoweredTypeKind.fixedArrayType;
+      const prefix = viewed ? "format-view:" : "format:";
+      select written ? `${prefix}${type.name}` : "";
+    }
+    failure(_) => "";
+  };
+}
+
 // The format of each console argument, by the type the resolver recorded
 // for it: a number, a boolean, or a String, which an untyped argument was
 // before console took other values.
@@ -9664,9 +9879,11 @@ function labelConsoleFormats(
       some(resolved) => valueType = move resolved;
       none => {}
     }
+    const formatted = try formattedValueLabel(program, importedTypes, valueType);
     if (stringStartsWith(valueType, "view ")) valueType = valueType.copyBytes(5, valueType.byteLength);
     valueType = resolvedLocalTypeAlias(program, valueType);
-    if (valueType == "boolean") output[callee].labels.push("boolean");
+    if (formatted.byteLength > 0) output[callee].labels.push(formatted);
+    else if (valueType == "boolean") output[callee].labels.push("boolean");
     else if (valueType == "f32" || valueType == "f64") output[callee].labels.push("float");
     else if (valueType == "u8" || valueType == "u16" || valueType == "u32" || valueType == "u64" || valueType == "usize") {
       output[callee].labels.push("unsigned");
@@ -10017,7 +10234,7 @@ function collectMutexClosureCaptures(
       ) declaredInside = true;
       if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
         for (const binding of statements[scanStatement].labels) {
-          if (binding == captureName) declaredInside = true;
+          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
         }
       }
       scanStatement = scanStatement + 1;
@@ -10240,7 +10457,7 @@ function collectThreadClosureCaptures(
       ) declaredInside = true;
       if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
         for (const binding of statements[scanStatement].labels) {
-          if (binding == captureName) declaredInside = true;
+          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
         }
       }
       scanStatement = scanStatement + 1;
@@ -10426,7 +10643,9 @@ function collectCallableStatementUses(
       }
       if (statement.kind == LoweredStatementKind.matchArmStatement) {
         for (const name of statement.labels) {
-          nestedLocals.push(copy name);
+          const bound = forFieldBindingName(name);
+          if (bound.byteLength > 0) nestedLocals.push(move bound);
+          else nestedLocals.push(copy name);
         }
       }
       try collectCallableStatementUses(expressions, statements,
@@ -12220,7 +12439,9 @@ function evidenceResolvedExpressionTypeName(
     }
     none => {}
   }
-  if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
+  // The name under `inout name` or `in name` is a binding like any other.
+  if (tree.nodes[index].kind == ExpressionKind.identifierExpression
+    || tree.nodes[index].kind == ExpressionKind.argumentBindingExpression) {
     const name = tree.nodes[index].value.copyBytes(
       0,
       tree.nodes[index].value.byteLength
@@ -13593,9 +13814,15 @@ function lowerExpressionNode(
         }
         aliasDepth = aliasDepth + 1;
       }
+      const formatted = try formattedValueLabel(program, importedTypes, typeName);
+      if (formatted.byteLength > 0) {
+        labels.push(formatted);
+        continue;
+      }
       if (
         typeName != "String"
         && typeName != "view String"
+        && typeName != "cstring"
         && typeName != "boolean"
         && !isIntegerTypeName(typeName)
         && typeName != "f64"
@@ -13916,7 +14143,7 @@ function lowerExpressionNode(
           operandInput
         )
       ) {
-        some(name) => name;
+        some(name) => viewedTypeName(name);
         none => throw "native copy lowering could not resolve its operand type";
       };
       const operandType = try lowerModuleTypeName(
@@ -14027,12 +14254,17 @@ function lowerExpressionNode(
         some(name) => name;
         none => throw "native copy lowering lost its operand type";
       };
+      const copiedTypeName = viewedTypeName(operandTypeName);
       const operandType = try lowerModuleTypeName(
         program,
         importedTypes,
-        operandTypeName
+        copiedTypeName
       );
       operation = operandType.name.copyBytes(0, operandType.name.byteLength);
+      // A view is copied through: the copy reads what the view looks at.
+      if (stringStartsWith(operandTypeName, "view ")) {
+        return pushExpression(inout output, kind, operation, children, Array<String>("view"));
+      }
     }
     return pushExpression(
       inout output,
@@ -16620,13 +16852,7 @@ function lowerExpressionNode(
         };
         const loweredReceiverType = try lowerModuleTypeName(program, importedTypes, receiverName);
         const receiverType = loweredTypeIdentity(loweredReceiverType);
-        if (
-          receiverType == "i32"
-          || receiverType == "u8"
-          || receiverType == "u32"
-          || receiverType == "u64"
-          || receiverType == "usize"
-        ) {
+        if (isIntegerTypeName(receiverType)) {
           const receiver = try lowerExpressionExpected(
             program,
             importedTypes,
@@ -16674,6 +16900,40 @@ function lowerExpressionNode(
             children,
             Array<String>()
           );
+        }
+      }
+      if (
+        tree.nodes[index].children.length == 2
+        && (
+          tree.nodes[calleeInput].value == "saturatingAdd"
+          || tree.nodes[calleeInput].value == "saturatingSubtract"
+          || tree.nodes[calleeInput].value == "saturatingMultiply"
+        )
+      ) {
+        const receiverName = match (
+          evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)
+        ) {
+          some(name) => name;
+          none => throw "native saturating arithmetic could not resolve its receiver type";
+        };
+        const loweredReceiverType = try lowerModuleTypeName(program, importedTypes, receiverName);
+        const receiverType = loweredTypeIdentity(loweredReceiverType);
+        if (isIntegerTypeName(receiverType)) {
+          const receiver = try lowerExpressionExpected(program, importedTypes, evidence, tree, receiverInput,
+            receiverType, inout output);
+          const argumentInput = tree.nodes[index].children[1];
+          const argument = try lowerExpressionExpected(program, importedTypes, evidence, tree, argumentInput,
+            receiverType, inout output);
+          let children = Array<usize>();
+          children.push(receiver);
+          children.push(argument);
+          let operation = "multiply";
+          if (tree.nodes[calleeInput].value == "saturatingAdd") operation = "add";
+          if (tree.nodes[calleeInput].value == "saturatingSubtract") operation = "subtract";
+          let labels = Array<String>();
+          labels.push(move operation);
+          return pushExpression(inout output, LoweredExpressionKind.saturatingInteger, receiverType, children,
+            labels);
         }
       }
       if (
@@ -17541,22 +17801,39 @@ function lowerExpressionNode(
             for (const variant of program.enums[declarationIndex].variants) {
               if (variant.name == tree.nodes[calleeInput].value) {
                 match (in variant.payload) {
-                  some(_) => {
+                  some(payloadSource) => {
                     if (tree.nodes[index].children.length != 2) {
                       throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                     }
                     const payloadInput = tree.nodes[index].children[1];
-                    let payload = try lowerExpression(
+                    let payload: usize = 0;
+                    if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
+                      // `Shape.ready({ status: 200 })`: the literal is the
+                      // payload struct's own construction, spelled without
+                      // its name.
+                      const construction = constructionOfLiteral(tree, payloadInput, payloadSource.name);
+                      payload = try lowerExpression(program, importedTypes, evidence, construction,
+                        construction.root, inout output);
+                    } else {
+                      payload = try lowerExpression(
+                        program,
+                        importedTypes,
+                        evidence,
+                        tree,
+                        payloadInput,
+                        inout output
+                      );
+                    }
+                    // The payload takes the value as any owner does: owned
+                    // storage moves in, and a shared reference (a class
+                    // handle) is retained, since its binding stays usable.
+                    const payloadType = try lowerModuleType(program, importedTypes, payloadSource);
+                    payload = wrapOwnedStorageType(
                       program,
                       importedTypes,
-                      evidence,
                       tree,
                       payloadInput,
-                      inout output
-                    );
-                    payload = wrapImplicitOwnedTransfer(
-                      tree,
-                      payloadInput,
+                      payloadType,
                       payload,
                       inout output
                     );
@@ -17592,7 +17869,7 @@ function lowerExpressionNode(
             for (const variant of declaration.variants) {
               if (variant.name != tree.nodes[calleeInput].value) continue;
               match (in variant.payload) {
-                some(_) => {
+                some(payloadType) => {
                   if (tree.nodes[index].children.length != 2) {
                     throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                   }
@@ -17605,9 +17882,12 @@ function lowerExpressionNode(
                     payloadInput,
                     inout output
                   );
-                  payload = wrapImplicitOwnedTransfer(
+                  payload = wrapOwnedStorageType(
+                    program,
+                    importedTypes,
                     tree,
                     payloadInput,
+                    payloadType,
                     payload,
                     inout output
                   );
@@ -18723,6 +19003,11 @@ function lowerExpressionNode(
             || parameterModes[argument - 1] == "out"
           )
         ) markMutableStorage(inout output, value);
+        if (parameterModes.length >= argument && parameterTypes.length >= argument
+          && parameterModes[argument - 1] == "inout") {
+          value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+            parameterTypes[argument - 1], value, inout output);
+        }
         if (
           parameterModes.length >= argument
           && parameterModes[argument - 1] == "in"
@@ -19096,6 +19381,11 @@ function lowerExpressionNode(
           || parameterModes[argument - 1] == "out"
         )
       ) markMutableStorage(inout output, value);
+      if (parameterModes.length >= argument && parameterTypes.length >= argument
+        && parameterModes[argument - 1] == "inout") {
+        value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+          parameterTypes[argument - 1], value, inout output);
+      }
       if (
         parameterModes.length >= argument
         && parameterModes[argument - 1] == "in"
@@ -19156,6 +19446,7 @@ function lowerExpressionNode(
           none => {}
         }
         if (requiresProjection) {
+          value = lendReturnedText(tree, argumentInput, value, inout output);
           let projectionChildren = Array<usize>();
           projectionChildren.push(value);
           value = pushExpression(
@@ -19187,6 +19478,7 @@ function lowerExpressionNode(
         }
         if (lentText) {
           value = try lendTemporaryArgument(program, importedTypes, tree, argumentInput, value, inout output);
+          value = lendReturnedText(tree, argumentInput, value, inout output);
           value = pushExpression(
             inout output,
             LoweredExpressionKind.cstringProjection,
@@ -20263,6 +20555,16 @@ function lowerExpressionExpected(
       program, importedTypes, evidence, tree, index, target, inout output
     );
     none => {}
+  }
+  // A string literal where C text is expected is the literal's own static,
+  // NUL-terminated bytes, as when one is passed to a C parameter.
+  if (expectedTypeName == "cstring" && tree.nodes[index].kind == ExpressionKind.stringExpression) {
+    const literal = try lowerExpression(program, importedTypes, evidence, tree, index, inout output);
+    if (output[literal].kind != LoweredExpressionKind.stringValue) return literal;
+    let projected = Array<usize>();
+    projected.push(literal);
+    return pushExpression(inout output, LoweredExpressionKind.cstringProjection, "cstring", projected,
+      Array<String>());
   }
   if (isIntegerTypeName(expectedTypeName) || expectedTypeName == "f32"
     || expectedTypeName == "f64" || expectedTypeName == "boolean") {
@@ -22238,6 +22540,11 @@ function lowerValueDestination(
           inout statements
         );
       }
+      // An `if` value as an arm's value gives the arm's destination its value.
+      if (tree.nodes[root].kind == ExpressionKind.ifExpression) {
+        return try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
+          returnValue, valueBinding, inout expressions, inout statements);
+      }
       if (
         tree.nodes[root].kind == ExpressionKind.tryExpression
         && tree.nodes[root].children.length == 1
@@ -22849,19 +23156,33 @@ function lowerMatchTree(
     let labels = Array<String>();
     if (tree.nodes[arm].children.length > 0) {
       const binding = tree.nodes[arm].children[0];
-      if (tree.nodes[binding].kind != ExpressionKind.matchBindingExpression) {
-        throw "native match lowering only supports one direct payload binding yet";
-      }
-      sourcePayloadBinding = tree.nodes[binding].value.copyBytes(
-        0,
-        tree.nodes[binding].value.byteLength
-      );
       emittedPayloadBinding =
         `_z_stage1_match_payload_${armExpressionStart}_${armPosition}`;
       labels.push(emittedPayloadBinding.copyBytes(
         0,
         emittedPayloadBinding.byteLength
       ));
+      if (tree.nodes[binding].kind == ExpressionKind.matchBindingExpression) {
+        sourcePayloadBinding = tree.nodes[binding].value.copyBytes(
+          0,
+          tree.nodes[binding].value.byteLength
+        );
+      } else {
+        // `ready({ status, body: text })`: the payload is held under the
+        // hidden name, as for a direct binding, and each pattern name reads
+        // one of its fields in place. The payload stays the owner.
+        if (callableOwnerIsAsynchronous(program, ownerName)) {
+          throw "native object pattern lowering is synchronous";
+        }
+        for (const pattern of tree.nodes[arm].children) {
+          if (tree.nodes[pattern].kind != ExpressionKind.matchObjectFieldExpression
+            || tree.nodes[pattern].children.length != 1) {
+            throw "native match lowering received a malformed object pattern";
+          }
+          labels.push(forFieldBindingLabel(tree.nodes[pattern].value,
+            tree.nodes[tree.nodes[pattern].children[0]].value));
+        }
+      }
     }
     let children = Array<usize>();
     if (returnValueArms || valueBinding.byteLength > 0) {
@@ -28374,9 +28695,11 @@ function lowerScopeSelect(
         }
         lowered.type = Option.some(try lowerModuleTypeName(program, importedTypes, storedTypeName));
         lowered.expression = Option.some(value);
-        lowered.labels.push("scope-select");
+        const leavesLoop = !failure && context.scopeSelectExit.byteLength > 0;
+        lowered.labels.push(leavesLoop ? "loop-select" : "scope-select");
         lowered.labels.push(failure ? copy context.scopeFailureName : copy context.scopeSelectName);
         if (failure) lowered.labels.push("scope-failure");
+        if (leavesLoop) lowered.name = copy context.scopeSelectExit;
         const loweredIndex = statements.length;
         statements.push(move lowered);
         return loweredIndex;
@@ -28706,6 +29029,355 @@ function wrapStatementPreludes(
   return block;
 }
 
+// A node of one expression tree as an expression of its own: the nodes under
+// it, renumbered. Checked types are found by source offset, so they carry over.
+function expressionSubtreeSyntax(in tree: ExpressionTree, top: usize): ExpressionSyntax {
+  let order = Array<usize>();
+  order.push(top);
+  let cursor: usize = 0;
+  while (cursor < order.length) {
+    for (const child of tree.nodes[order[cursor]].children) {
+      order.push(child);
+    }
+    cursor = cursor + 1;
+  }
+  let nodes = Array<ExpressionNode>();
+  let position: usize = 0;
+  let nextChild: usize = 1;
+  while (position < order.length) {
+    let node = copy tree.nodes[order[position]];
+    let children = Array<usize>();
+    while (children.length < node.children.length) {
+      children.push(nextChild);
+      nextChild = nextChild + 1;
+    }
+    node.children = move children;
+    nodes.push(move node);
+    position = position + 1;
+  }
+  return ExpressionSyntax({
+    tokens: "",
+    assignment: false,
+    tree: Option.some(ExpressionTree({ nodes, root: 0 })),
+    offset: tree.nodes[top].offset,
+    line: tree.nodes[top].line,
+    column: tree.nodes[top].column,
+  });
+}
+
+// `const x = for (...) { ... } else { ... };` and the `while` form hold a
+// loop where a value goes. The loop itself is an ordinary statement loop over
+// the body's statements, so it is given a statement here and lowered,
+// planned, and emitted as one. The arena is the function's with three
+// statements added at the end: the body's block, the loop, and the `else`
+// block.
+// shortcut: copies the function's statements once per loop value, upgrade
+// when the parser gives a loop value its statement.
+function loopValueArena(in arena: StatementArena, in tree: ExpressionTree): StatementArena throws String {
+  const root = tree.root;
+  const iterates = tree.nodes[root].kind == ExpressionKind.forExpression;
+  if (tree.nodes[root].children.length != (iterates ? 4 : 3)) {
+    throw "native lowering received a malformed value-producing loop";
+  }
+  const header = tree.nodes[root].children[iterates ? 1 : 0];
+  const body = tree.nodes[root].children[iterates ? 2 : 1];
+  let name = "";
+  let nameOffset: usize = 0;
+  let nameLine: usize = 0;
+  let nameColumn: usize = 0;
+  let objectBindings = Array<ObjectBinding>();
+  if (iterates) {
+    for (const pattern of tree.nodes[tree.nodes[root].children[0]].children) {
+      const part = view tree.nodes[pattern];
+      if (part.kind == ExpressionKind.matchBindingExpression) {
+        name = copy part.value;
+        nameOffset = part.offset;
+        nameLine = part.line;
+        nameColumn = part.column;
+      } else if (part.kind == ExpressionKind.matchObjectFieldExpression && part.children.length == 1) {
+        const bound = view tree.nodes[tree.nodes[pattern].children[0]];
+        objectBindings.push(ObjectBinding({
+          fieldName: copy part.value,
+          bindingName: copy bound.value,
+          fieldOffset: part.offset,
+          fieldLine: part.line,
+          fieldColumn: part.column,
+          bindingOffset: bound.offset,
+          bindingLine: bound.line,
+          bindingColumn: bound.column,
+        }));
+      }
+    }
+  }
+  let extended = copy arena;
+  let loopBody = Array<usize>();
+  loopBody.push(extended.nodes.length);
+  extended.nodes.push(valueBlockStatement(tree, body));
+  extended.nodes.push(Statement({
+    kind: iterates ? StatementKind.forStatement : StatementKind.whileStatement,
+    mutableBinding: iterates && tree.nodes[root].value == "inout",
+    name,
+    nameOffset,
+    nameLine,
+    nameColumn,
+    typeAnnotation: Option<TypeReference>.none,
+    expression: Option.some(expressionSubtreeSyntax(tree, header)),
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings,
+    children: move loopBody,
+    offset: tree.nodes[root].offset,
+    line: tree.nodes[root].line,
+    column: tree.nodes[root].column,
+  }));
+  const exhausted = tree.nodes[root].children[tree.nodes[root].children.length - 1];
+  extended.nodes.push(valueBlockStatement(tree, exhausted));
+  return extended;
+}
+
+// A value block's statements as one block statement.
+function valueBlockStatement(in tree: ExpressionTree, block: usize): Statement {
+  return Statement({
+    kind: StatementKind.blockStatement,
+    mutableBinding: false,
+    name: "",
+    nameOffset: 0,
+    nameLine: 0,
+    nameColumn: 0,
+    typeAnnotation: Option<TypeReference>.none,
+    expression: Option<ExpressionSyntax>.none,
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings: Array<ObjectBinding>(),
+    children: copy tree.nodes[block].statements,
+    offset: tree.nodes[block].offset,
+    line: tree.nodes[block].line,
+    column: tree.nodes[block].column,
+  });
+}
+
+// `if (c) { ... select a; } else { ... select b; }` where a value goes is an
+// `if` statement whose branches end by giving the value. It is given that
+// statement here, as a loop value is given its loop: each branch a block of
+// the branch's statements, an `else if` the next `if` statement. Returns the
+// statement's index in the arena, which gains the statements at its end.
+function appendIfValueStatement(inout arena: StatementArena, in tree: ExpressionTree, node: usize): usize throws String {
+  if (tree.nodes[node].kind != ExpressionKind.ifExpression || tree.nodes[node].children.length != 3) {
+    throw "native lowering received a malformed value-producing if";
+  }
+  let branches = Array<usize>();
+  branches.push(arena.nodes.length);
+  arena.nodes.push(valueBlockStatement(tree, tree.nodes[node].children[1]));
+  const otherwise = tree.nodes[node].children[2];
+  if (tree.nodes[otherwise].kind == ExpressionKind.ifExpression) {
+    const nested = try appendIfValueStatement(inout arena, tree, otherwise);
+    branches.push(nested);
+  } else {
+    branches.push(arena.nodes.length);
+    arena.nodes.push(valueBlockStatement(tree, otherwise));
+  }
+  const index = arena.nodes.length;
+  arena.nodes.push(Statement({
+    kind: StatementKind.ifStatement,
+    mutableBinding: false,
+    name: "",
+    nameOffset: 0,
+    nameLine: 0,
+    nameColumn: 0,
+    typeAnnotation: Option<TypeReference>.none,
+    expression: Option.some(expressionSubtreeSyntax(tree, tree.nodes[node].children[0])),
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings: Array<ObjectBinding>(),
+    children: move branches,
+    offset: tree.nodes[node].offset,
+    line: tree.nodes[node].line,
+    column: tree.nodes[node].column,
+  }));
+  return index;
+}
+
+// The statement that ends each branch of an `if` value's statement.
+function collectIfValueSelects(in arena: StatementArena, index: usize, inout selects: Array<usize>): void {
+  for (const branch of arena.nodes[index].children) {
+    if (arena.nodes[branch].kind == StatementKind.ifStatement) {
+      collectIfValueSelects(arena, branch, inout selects);
+      continue;
+    }
+    appendValueBlockResult(arena, branch, inout selects);
+  }
+}
+
+// The statement that gives a value block its value: its last, when that is
+// a `select` or a bare expression. One that returns or throws gives none.
+function appendValueBlockResult(in arena: StatementArena, block: usize, inout selects: Array<usize>): void {
+  if (arena.nodes[block].children.length == 0) return;
+  const last = arena.nodes[block].children[arena.nodes[block].children.length - 1];
+  if (arena.nodes[last].kind == StatementKind.selectStatement
+    || arena.nodes[last].kind == StatementKind.expressionStatement) selects.push(last);
+}
+
+// An `if` value as the `if` statement it is, in a block the cleanup planner
+// recognizes. Each branch's last statement returns the value, or stores it
+// into the named binding.
+function lowerIfValueBlock(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in context: CallableReturnContext,
+  in tree: ExpressionTree,
+  returns: boolean,
+  in binding: String,
+  inout expressions: Array<LoweredExpression>,
+  inout statements: Array<LoweredStatement>
+): usize throws String {
+  // An async function keeps its locals in a frame; nothing there runs this yet.
+  if (callableOwnerIsAsynchronous(program, ownerName)) {
+    throw "native value-producing if lowering is synchronous";
+  }
+  let extended = copy arena;
+  const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+  let childContext = copy context;
+  childContext.valueSelects = Array<usize>();
+  collectIfValueSelects(extended, branch, inout childContext.valueSelects);
+  childContext.valueSelectReturns = returns;
+  childContext.valueSelectBinding = copy binding;
+  const loweredIf = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
+    childContext, branch, inout expressions, inout statements);
+  let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
+  block.labels.push("if-value");
+  block.children.push(loweredIf);
+  const blockIndex = statements.length;
+  statements.push(move block);
+  return blockIndex;
+}
+
+// `const x = if ...;` declares the binding without a value and runs the `if`
+// statement, whose branches store into it. `return if ...;` is the `if`
+// statement alone, whose branches return.
+function lowerIfValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in context: CallableReturnContext,
+  index: usize,
+  in tree: ExpressionTree,
+  inout expressions: Array<LoweredExpression>,
+  inout statements: Array<LoweredStatement>
+): usize throws String {
+  const returns = arena.nodes[index].kind == StatementKind.returnStatement;
+  const binding = returns ? "" : copy arena.nodes[index].name;
+  const blockIndex = try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
+    returns, binding, inout expressions, inout statements);
+  if (returns) return blockIndex;
+  const type = try lowerBindingType(program, importedTypes, evidence, arena, ownerName, index);
+  let local = emptyLoweredStatement(LoweredStatementKind.localStatement);
+  local.mutableBinding = arena.nodes[index].mutableBinding;
+  local.name = copy arena.nodes[index].name;
+  local.type = Option.some(type);
+  local.children.push(blockIndex);
+  const localIndex = statements.length;
+  statements.push(move local);
+  return localIndex;
+}
+
+// The `select` statements that leave a loop value: the ones in its own
+// blocks and branches and in the arms of a `match` statement among them. A
+// `select` that a nested value owns (a match value's arm) is that value's.
+function collectLoopValueSelects(in arena: StatementArena, in statements: Array<usize>, inout selects: Array<usize>): void {
+  for (const statement of statements) {
+    if (arena.nodes[statement].kind == StatementKind.selectStatement) {
+      selects.push(statement);
+      continue;
+    }
+    if (arena.nodes[statement].kind == StatementKind.matchStatement) {
+      match (in arena.nodes[statement].expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => for (const arm of tree.nodes[tree.root].children) {
+            if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+            const armStatements = copy tree.nodes[arm].statements;
+            collectLoopValueSelects(arena, armStatements, inout selects);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
+    const children = copy arena.nodes[statement].children;
+    collectLoopValueSelects(arena, children, inout selects);
+  }
+}
+
+// The local a loop value initializes: declared without a value, then the
+// loop, then the `else` block. A `select` in the loop stores into the local
+// and jumps past the `else`, so that block runs only when the loop ends by
+// itself; its own `select` is its last statement and stores the same way.
+function lowerLoopValueLocal(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in context: CallableReturnContext,
+  index: usize,
+  in tree: ExpressionTree,
+  inout expressions: Array<LoweredExpression>,
+  inout statements: Array<LoweredStatement>
+): usize throws String {
+  const root = tree.root;
+  // An async function keeps its locals in a frame; nothing there runs this yet.
+  if (callableOwnerIsAsynchronous(program, ownerName)) {
+    throw "native value-producing loop lowering is synchronous";
+  }
+  // The binding's checked type is the type every `select` gives.
+  let typeName = "";
+  match (in arena.nodes[index].typeAnnotation) {
+    some(annotation) => typeName = copy annotation.name;
+    none => {}
+  }
+  for (const binding of evidence.bindingResolutions) {
+    if (typeName.byteLength == 0 && binding.offset == arena.nodes[index].nameOffset
+      && binding.name == arena.nodes[index].name) typeName = copy binding.typeName;
+  }
+  if (typeName.byteLength == 0) throw "native value-producing loop lost its checked type";
+  const type = try lowerBindingType(program, importedTypes, evidence, arena, ownerName, index);
+  const extended = try loopValueArena(arena, tree);
+  const loop = arena.nodes.length + 1;
+  const exhausted = arena.nodes.length + 2;
+  let childContext = copy context;
+  childContext.scopeSelectName = copy arena.nodes[index].name;
+  childContext.scopeSelectType = move typeName;
+  childContext.scopeSelectAttempted = false;
+  childContext.scopeSelectExit = `_z_stage1_loop_value_${arena.nodes[index].offset}`;
+  childContext.scopeSelects = Array<usize>();
+  const loopBody = copy extended.nodes[loop].children;
+  collectLoopValueSelects(extended, loopBody, inout childContext.scopeSelects);
+  childContext.valueSelects = Array<usize>();
+  childContext.valueSelectBinding = copy arena.nodes[index].name;
+  childContext.valueSelectReturns = false;
+  appendValueBlockResult(extended, exhausted, inout childContext.valueSelects);
+  let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
+  block.name = copy childContext.scopeSelectExit;
+  block.labels.push("loop-value");
+  const loweredLoop = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
+    childContext, loop, inout expressions, inout statements);
+  block.children.push(loweredLoop);
+  const loweredElse = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
+    childContext, exhausted, inout expressions, inout statements);
+  block.children.push(loweredElse);
+  const blockIndex = statements.length;
+  statements.push(move block);
+  let local = emptyLoweredStatement(LoweredStatementKind.localStatement);
+  local.mutableBinding = arena.nodes[index].mutableBinding;
+  local.name = copy arena.nodes[index].name;
+  local.type = Option.some(type);
+  local.children.push(blockIndex);
+  const localIndex = statements.length;
+  statements.push(move local);
+  return localIndex;
+}
+
 function lowerStatementWithResult(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -28717,6 +29389,26 @@ function lowerStatementWithResult(
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
+  for (const selected of context.valueSelects) {
+    if (selected == index) {
+      // What the value holds inside it runs first: a `try` under the root
+      // (the root's own is the destination's) and a `match` value.
+      let valuePreludes = Array<usize>();
+      match (in arena.nodes[index].expression) {
+        some(syntax) => {
+          try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
+            false, inout expressions, inout statements, inout valuePreludes);
+          try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
+            true, syntax, inout expressions, inout statements, inout valuePreludes);
+        }
+        none => {}
+      }
+      const loweredValue = try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
+        index, context.valueSelectReturns, context.valueSelectBinding, inout expressions, inout statements);
+      if (valuePreludes.length == 0) return loweredValue;
+      return wrapStatementPreludes(expressions, inout statements, valuePreludes, loweredValue);
+    }
+  }
   for (const selected of context.scopeSelects) {
     if (selected == index) {
       // The selected value may itself come from a scope, which runs first.
@@ -28725,6 +29417,12 @@ function lowerStatementWithResult(
         some(syntax) => {
           try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context,
             index, false, syntax, inout expressions, inout statements, inout selectPreludes);
+          // A loop value's `select try f();` propagates as any `try` does:
+          // the call runs ahead, and a failure leaves the function.
+          if (context.scopeSelectExit.byteLength > 0) {
+            try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
+              true, inout expressions, inout statements, inout selectPreludes);
+          }
           try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
             false, syntax, inout expressions, inout statements, inout selectPreludes);
         }
@@ -28752,6 +29450,29 @@ function lowerStatementWithResult(
             return try lowerValueScopeLocal(program, importedTypes, evidence, arena, ownerName, context,
               tree, scopeRoot, arena.nodes[index].name, arena.nodes[index].mutableBinding, false,
               inout expressions, inout statements);
+          }
+          if (tree.nodes[tree.root].kind == ExpressionKind.forExpression
+            || tree.nodes[tree.root].kind == ExpressionKind.whileExpression) {
+            return try lowerLoopValueLocal(program, importedTypes, evidence, arena, ownerName, context,
+              index, tree, inout expressions, inout statements);
+          }
+          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression) {
+            return try lowerIfValue(program, importedTypes, evidence, arena, ownerName, context,
+              index, tree, inout expressions, inout statements);
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  if (arena.nodes[index].kind == StatementKind.returnStatement) {
+    match (in arena.nodes[index].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression) {
+            return try lowerIfValue(program, importedTypes, evidence, arena, ownerName, context,
+              index, tree, inout expressions, inout statements);
           }
         }
         none => {}
@@ -30199,7 +30920,10 @@ function lowerStatementCore(
     || arena.nodes[index].kind == StatementKind.forAwaitStatement
     || arena.nodes[index].kind == StatementKind.forTryAwaitStatement
   ) {
-    if (arena.nodes[index].mutableBinding) {
+    // `inout` steps an Iterator<T> in place; nothing else takes it.
+    if (arena.nodes[index].mutableBinding
+      && evidenceResolutionAt(evidence, iteratorStepKey(arena.nodes[index].offset))
+        >= evidence.expressionResolutions.length) {
       throw "native lowering does not support `for (const value of inout values)` yet";
     }
     // `for (const { key, value } of entries)`: the loop holds each element
@@ -30898,8 +31622,14 @@ function lowerStatementCore(
             importedTypes,
             typeName
           );
+          // A struct that implements Iterator<T>: the checker left the
+          // type of its `next` under the loop's step key.
+          const stepped = evidenceResolutionAt(evidence, iteratorStepKey(arena.nodes[index].offset));
+          const steps = stepped < evidence.expressionResolutions.length
+            && iterableType.kind == LoweredTypeKind.structType;
           if (
-            iterableType.kind != LoweredTypeKind.arrayType
+            !steps
+            && iterableType.kind != LoweredTypeKind.arrayType
             && iterableType.kind != LoweredTypeKind.fixedArrayType
             && iterableType.kind != LoweredTypeKind.sliceType
             && iterableType.kind != LoweredTypeKind.mapType
@@ -31008,6 +31738,18 @@ function lowerStatementCore(
           if (iterableType.kind == LoweredTypeKind.mapType) {
             labels.push("map");
           }
+          if (steps) {
+            // Each pass calls `next` on the iterator where it is stored.
+            match (in expression) {
+              some(iterable) => markMutableStorage(inout expressions, iterable);
+              none => {}
+            }
+            const stepType = try lowerModuleTypeName(program, importedTypes,
+              evidence.expressionResolutions[stepped].typeName);
+            labels.push("iterator");
+            labels.push(copy stepType.name);
+            labels.push(userMethodTarget(iterableType.name, "next", ""));
+          }
           // A Set keeps its elements densely, in insertion order.
           if (iterableType.kind == LoweredTypeKind.setType) labels.push("set");
           if (iterableType.kind == LoweredTypeKind.generatorType) labels.push("generator");
@@ -31073,7 +31815,7 @@ function bindLoopBreakTargets(
   const kind = statements[index].kind;
   if (kind == LoweredStatementKind.whileStatement || kind == LoweredStatementKind.forStatement) return;
   if (kind == LoweredStatementKind.breakStatement) {
-    statements[index].name = copy target;
+    if (!loweredStatementHasLabel(statements[index], "loop-select")) statements[index].name = copy target;
     return;
   }
   let childIndex: usize = 0;
@@ -34884,6 +35626,7 @@ function appendConcreteGenericStructs(
         needsDeinit,
         initializer: Option<LoweredFunction>.none,
         deinitializer: Option<LoweredFunction>.none,
+        displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
       }));
     }
     importedTypes.push(LoweredImportedType({
@@ -38037,6 +38780,7 @@ function appendLoweredProgramBody(
       variants,
       payloadBearing,
       needsDeinit,
+      displayName: copy declaration.name,
     }));
     importedTypes.push(LoweredImportedType({
       localName: declaration.name.copyBytes(
@@ -38195,6 +38939,7 @@ function appendLoweredProgramBody(
       needsDeinit,
       initializer,
       deinitializer,
+      displayName: copy aggregate.name,
     }));
   }
 

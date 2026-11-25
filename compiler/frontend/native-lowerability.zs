@@ -27,10 +27,10 @@ import {
   nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
-import { typeHasCleanup, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
+import { typeHasCleanup, typeIsNativeFormattable, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { typeHasMainExecutorLifecycle } from "./semantic-type-validation.zs";
 import { channelTypeKind } from "./channel-shapes.zs";
-import { transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
+import { iteratorElementType, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength } from "./semantic-intrinsics.zs";
@@ -155,6 +155,7 @@ function nativeOwnerExecutorAffinity(
 function nativeTemplateInterpolationTypeSupported(in name: String): boolean {
   return name == "String"
     || name == "view String"
+    || name == "cstring"
     || name == "boolean"
     || isIntegerTypeName(name)
     || name == "f64";
@@ -168,6 +169,15 @@ function nativeExplicitCopyTypeSupported(
   if (stringStartsWith(name, "readonly ")) {
     const target = name.copyBytes(9, name.byteLength);
     return nativeExplicitCopyTypeSupported(graph, moduleIndex, target);
+  }
+  // A view of a value that owns storage copies what it looks at. A view of a
+  // number or boolean has no copy lowering yet.
+  if (stringStartsWith(name, "view ") && name.byteLength > 5) {
+    const viewedSource = name.copyBytes(5, name.byteLength);
+    const viewed = transparentTypeName(graph.modules, moduleIndex, viewedSource);
+    if (viewed == "cstring" || viewed == "boolean" || viewed == "f32" || viewed == "f64"
+      || isIntegerTypeName(viewed)) return false;
+    return nativeExplicitCopyTypeSupported(graph, moduleIndex, viewed);
   }
   const actual = transparentTypeName(graph.modules, moduleIndex, name);
   if (actual != name) return nativeExplicitCopyTypeSupported(graph, moduleIndex, actual);
@@ -2358,6 +2368,58 @@ function validateNativeObjCCall(
   );
 }
 
+// `fill(inout values, 7)` lends an array's storage as a Slice the caller
+// holds for the call. An async callee keeps running after the statement
+// that started it, and nothing holds the Slice for it yet.
+function validateLentSliceCall(
+  in path: String,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize
+): void throws ModuleResolveError {
+  if (moduleIndex >= graph.modules.length) return;
+  for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
+    if (resolution.offset != tree.nodes[index].offset || resolution.line != tree.nodes[index].line
+      || resolution.column != tree.nodes[index].column || !resolution.asynchronous) continue;
+    let argument: usize = 1;
+    while (argument < tree.nodes[index].children.length && argument <= resolution.parameterTypes.length
+      && argument <= resolution.parameterModes.length) {
+      const input = tree.nodes[index].children[argument];
+      const parameterType = transparentTypeName(graph.modules, moduleIndex, resolution.parameterTypes[argument - 1]);
+      if (resolution.parameterModes[argument - 1] == "inout" && typeUsesGeneric(parameterType, "Slice")
+        && tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
+        && tree.nodes[input].children.length == 1) {
+        const lent = tree.nodes[input].children[0];
+        let lentType = resolvedExpressionType(graph, moduleIndex, tree, lent);
+        if (lentType.byteLength == 0) {
+          const lentName = copy tree.nodes[lent].value;
+          lentType = resolvedLocalBindingType(graph, moduleIndex, lentName, tree.nodes[lent].offset);
+        }
+        const lentStorage = transparentTypeName(graph.modules, moduleIndex, lentType);
+        if (lentStorage.byteLength > 0 && !typeUsesGeneric(lentStorage, "Slice")) {
+          throw loweringBoundary(path, "Z0700",
+            "an array lent as an `inout` Slice to an async call is not executable in the native compiler yet; the callee outlives the statement that lends it",
+            tree.nodes[input].line, tree.nodes[input].column, 5);
+        }
+      }
+      argument = argument + 1;
+    }
+  }
+}
+
+// Whether a field pattern belongs to a loop value's binding
+// (`for (const { name } of entries) { ... } else { ... }`), not to a match.
+function isLoopPatternField(in tree: ExpressionTree, index: usize): boolean {
+  for (const node of tree.nodes) {
+    if (node.kind != ExpressionKind.forBindingExpression) continue;
+    for (const child of node.children) {
+      if (child == index) return true;
+    }
+  }
+  return false;
+}
+
 function validateNativeExpressionTree(
   in path: String,
   moduleIndex: usize,
@@ -2449,13 +2511,41 @@ function validateNativeExpressionTree(
           );
         }
         const actualType = transparentTypeName(graph.modules, moduleIndex, interpolationType);
+        // A struct, enum, class, or collection is written by a generated
+        // function that reads it in place, so one that owns storage has to
+        // be in storage: a temporary would have no owner to release it.
+        // A number the template cannot hold yet (f32) keeps its own boundary.
+        const formatVisiting = Array<String>();
+        const scalar = isIntegerTypeName(actualType) || actualType == "f32" || actualType == "f64"
+          || actualType == "boolean";
+        if (!scalar && !nativeTemplateInterpolationTypeSupported(actualType)
+          && typeIsNativeFormattable(graph.modules, moduleIndex, interpolationType, formatVisiting)) {
+          let place = child;
+          while ((tree.nodes[place].kind == ExpressionKind.memberExpression && tree.nodes[place].children.length == 1)
+            || (tree.nodes[place].kind == ExpressionKind.indexExpression && tree.nodes[place].children.length > 0)) {
+            place = tree.nodes[place].children[0];
+          }
+          const cleanupVisiting = Array<String>();
+          if (tree.nodes[place].kind != ExpressionKind.identifierExpression
+            && typeHasCleanup(graph.modules, moduleIndex, interpolationType, cleanupVisiting)) {
+            throw loweringBoundary(
+              path,
+              "Z1000",
+              `template interpolation of a temporary "${interpolationType}" that owns storage is not executable in the native compiler yet; bind it with const first`,
+              tree.nodes[child].line,
+              tree.nodes[child].column,
+              1
+            );
+          }
+          continue;
+        }
         if (!nativeTemplateInterpolationTypeSupported(actualType)) {
           let length = tree.nodes[child].value.byteLength;
           if (length == 0) length = 1;
           throw loweringBoundary(
             path,
             "Z1000",
-            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), boolean, all integer types, and f64`,
+            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64`,
             tree.nodes[child].line,
             tree.nodes[child].column,
             length
@@ -2538,45 +2628,19 @@ function validateNativeExpressionTree(
         );
       }
     }
-    if (
-      node.kind == ExpressionKind.forExpression
-      || node.kind == ExpressionKind.whileExpression
-    ) {
-      const subject = node.kind == ExpressionKind.forExpression ? "for" : "while";
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        `value-producing ${subject} expressions are not executable in the native compiler yet`,
-        node.line,
-        node.column,
-        subject.byteLength
-      );
-    }
-    if (node.kind == ExpressionKind.ifExpression) {
-      let boundaryIndex = index;
-      if (tree.nodes[treeRoot].kind == ExpressionKind.ifExpression) {
-        boundaryIndex = treeRoot;
+    if (node.kind == ExpressionKind.callExpression) try validateLentSliceCall(path, graph, moduleIndex, tree, index);
+    // A loop value steps the collections a statement loop does, not yet an
+    // Iterator<T>.
+    if (node.kind == ExpressionKind.forExpression && node.children.length == 4) {
+      const steppedType = resolvedExpressionType(graph, moduleIndex, tree, node.children[1]);
+      const steppedElement = steppedType.byteLength > 0
+        ? iteratorElementType(graph.modules, moduleIndex, steppedType)
+        : "";
+      if (steppedElement.byteLength > 0) {
+        throw loweringBoundary(path, "Z1000",
+          "a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop",
+          node.line, node.column, 3);
       }
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        "value-producing if expressions are not executable in the native compiler yet",
-        tree.nodes[boundaryIndex].line,
-        tree.nodes[boundaryIndex].column,
-        2
-      );
-    }
-    if (node.kind == ExpressionKind.matchObjectFieldExpression) {
-      let length = node.value.byteLength;
-      if (length == 0) length = 1;
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        "object-destructuring match patterns are not executable in the native compiler yet",
-        node.line,
-        node.column,
-        length
-      );
     }
     if (
       node.kind == ExpressionKind.memberExpression
@@ -2658,49 +2722,6 @@ function validateNativeExpressionTree(
             sourceLine,
             sourceColumn,
             sourceLength
-          );
-        }
-      }
-      if (
-        callee.kind == ExpressionKind.memberExpression
-        && callee.children.length == 1
-        && (
-          callee.value == "saturatingAdd"
-          || callee.value == "saturatingSubtract"
-          || callee.value == "saturatingMultiply"
-        )
-      ) {
-        const receiver = callee.children[0];
-        let receiverType = resolvedExpressionType(
-          graph,
-          moduleIndex,
-          tree,
-          receiver
-        );
-        if (
-          receiverType.byteLength == 0
-          && tree.nodes[receiver].kind == ExpressionKind.identifierExpression
-        ) {
-          const receiverName = tree.nodes[receiver].value.copyBytes(
-            0,
-            tree.nodes[receiver].value.byteLength
-          );
-          const receiverOffset = tree.nodes[receiver].offset;
-          receiverType = resolvedLocalBindingType(
-            graph,
-            moduleIndex,
-            receiverName,
-            receiverOffset
-          );
-        }
-        if (isIntegerTypeName(receiverType)) {
-          throw loweringBoundary(
-            path,
-            "Z1000",
-            `saturating integer method "${callee.value}" is not executable in the native compiler yet; wrappingAdd, wrappingSubtract, and wrappingMultiply are supported`,
-            callee.line,
-            callee.column,
-            callee.value.byteLength
           );
         }
       }
@@ -3048,6 +3069,94 @@ function matchValueHasPlace(
   return true;
 }
 
+// The `if` that starts the chain an `else if` continues.
+function ifValueChainStart(in tree: ExpressionTree, node: usize): usize {
+  let first = node;
+  let parent: usize = 0;
+  while (parent < tree.nodes.length) {
+    if (tree.nodes[parent].kind == ExpressionKind.ifExpression && tree.nodes[parent].children.length == 3
+      && tree.nodes[parent].children[2] == first) {
+      first = parent;
+      parent = 0;
+      continue;
+    }
+    parent = parent + 1;
+  }
+  return first;
+}
+
+// A loop value (`for ... else` or `while ... else` where a value goes) runs
+// as the whole value of a `const` or `let`, in a synchronous function: the
+// loop initializes that binding. Anywhere else it has no local to fill yet,
+// and an async function's frame does not run one (Stage 0 has the same rule).
+//
+// An `if` value runs the same way, and also as the whole value of a
+// `return`, where each branch returns, and as the whole value of a match
+// arm, where it gives the match its value. An `else if` belongs to its `if`.
+function validateLoopValuePosition(
+  in path: String,
+  in body: StatementArena,
+  index: usize,
+  second: boolean,
+  asynchronous: boolean,
+  armValue: boolean
+): void throws ModuleResolveError {
+  const syntax = second ? copy body.nodes[index].secondExpression : copy body.nodes[index].expression;
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let node: usize = 0;
+        while (node < tree.nodes.length) {
+          const iterates = tree.nodes[node].kind == ExpressionKind.forExpression;
+          if (iterates || tree.nodes[node].kind == ExpressionKind.whileExpression) {
+            const subject = iterates ? "for" : "while";
+            if (asynchronous) {
+              throw loweringBoundary(path, "Z0700",
+                `value-producing ${subject} expressions are not executable in async functions yet`,
+                tree.nodes[node].line, tree.nodes[node].column, subject.byteLength);
+            }
+            const wholeValue = !second && node == tree.root
+              && body.nodes[index].kind == StatementKind.variableStatement;
+            if (!wholeValue) {
+              throw loweringBoundary(path, "Z1000",
+                `a value-producing ${subject} loop is not executable here in the native compiler yet; bind it with \`const\` or \`let\` first`,
+                tree.nodes[node].line, tree.nodes[node].column, subject.byteLength);
+            }
+          }
+          // An object pattern's names read a payload the arm holds in a local;
+          // a frame has no such local for them yet.
+          if (asynchronous && tree.nodes[node].kind == ExpressionKind.matchObjectFieldExpression
+            && !isLoopPatternField(tree, node)) {
+            throw loweringBoundary(path, "Z1000",
+              "an object pattern in a match arm is not executable in an async function in the native compiler yet; bind the payload and read its fields",
+              tree.nodes[node].line, tree.nodes[node].column, 1);
+          }
+          if (tree.nodes[node].kind == ExpressionKind.ifExpression) {
+            if (asynchronous) {
+              throw loweringBoundary(path, "Z1000",
+                "a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement",
+                tree.nodes[node].line, tree.nodes[node].column, 2);
+            }
+            const first = ifValueChainStart(tree, node);
+            const wholeValue = !second && first == tree.root
+              && (body.nodes[index].kind == StatementKind.variableStatement
+                || body.nodes[index].kind == StatementKind.returnStatement
+                || armValue);
+            if (!wholeValue) {
+              throw loweringBoundary(path, "Z1000",
+                "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
+                tree.nodes[node].line, tree.nodes[node].column, 2);
+            }
+          }
+          node = node + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
 function rejectValueScopePosition(
   in path: String,
   in syntax: ExpressionSyntax,
@@ -3081,6 +3190,77 @@ function repeatedFrameLocalName(in body: StatementArena, in parameters: Array<Pa
     index = index + 1;
   }
   return "";
+}
+
+// A `for` loop over a struct that implements `Iterator<T>` steps it with
+// `next` until `none`. Returns whether the statement is such a loop. The
+// tier native runs: a synchronous function, a value iterator, and elements
+// that own nothing, since the binding has no point of release yet (the same
+// limit a generator loop has).
+function validateIteratorLoop(
+  in path: String,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in body: StatementArena,
+  index: usize,
+  asynchronous: boolean
+): boolean throws ModuleResolveError {
+  let iterableType = "";
+  let temporary = true;
+  match (in body.nodes[index].expression) {
+    some(iterable) => match (in iterable.tree) {
+      some(tree) => {
+        iterableType = resolvedExpressionType(graph, moduleIndex, tree, tree.root);
+        let place = tree.root;
+        while ((tree.nodes[place].kind == ExpressionKind.memberExpression && tree.nodes[place].children.length == 1)
+          || (tree.nodes[place].kind == ExpressionKind.indexExpression && tree.nodes[place].children.length > 0)) {
+          place = tree.nodes[place].children[0];
+        }
+        temporary = tree.nodes[place].kind != ExpressionKind.identifierExpression;
+      }
+      none => {}
+    }
+    none => {}
+  }
+  if (iterableType.byteLength == 0) return false;
+  const element = iteratorElementType(graph.modules, moduleIndex, iterableType);
+  if (element.byteLength == 0) return false;
+  const line = body.nodes[index].line;
+  const column = body.nodes[index].column;
+  // Stage 0 has the same rule, in these words.
+  if (asynchronous) {
+    throw loweringBoundary(path, "Z0700",
+      "persistent async for...of currently requires Array, fixed array, Slice, Map, or Set storage",
+      line, column, 3);
+  }
+  const valueIterator = match (typeSymbolLocation(graph.modules, moduleIndex, iterableType)) {
+    some(location) => graph.modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      == ModuleSymbolKind.structSymbol;
+    none => false;
+  };
+  if (!valueIterator) {
+    throw loweringBoundary(path, "Z1000",
+      `a for loop over "${iterableType}" is not executable in the native compiler yet: only a struct that implements Iterator<T> is; step it with next()`,
+      line, column, 3);
+  }
+  if (body.nodes[index].objectBindings.length > 0 || body.nodes[index].arrayBindings.length > 0) {
+    throw loweringBoundary(path, "Z1000",
+      "destructuring for bindings over an Iterator<T> are not executable in the native compiler yet",
+      line, column, 3);
+  }
+  const elementVisiting = Array<String>();
+  if (stringStartsWith(element, "view ") || typeHasCleanup(graph.modules, moduleIndex, element, elementVisiting)) {
+    throw loweringBoundary(path, "Z1000",
+      `a for loop over an Iterator<T> that yields owned "${element}" values is not executable in the native compiler yet; step it with next()`,
+      line, column, 3);
+  }
+  const iteratorVisiting = Array<String>();
+  if (temporary && typeHasCleanup(graph.modules, moduleIndex, iterableType, iteratorVisiting)) {
+    throw loweringBoundary(path, "Z1000",
+      "a for loop over a temporary Iterator<T> that owns storage is not executable in the native compiler yet; bind it with `let` and iterate it `inout`",
+      line, column, 3);
+  }
+  return true;
 }
 
 function validateNativeBody(
@@ -3133,6 +3313,8 @@ function validateNativeBody(
     }
     try validateValueScopePosition(path, body, statementIndex, false);
     try validateValueScopePosition(path, body, statementIndex, true);
+    try validateLoopValuePosition(path, body, statementIndex, false, asynchronous, armValues[statementIndex]);
+    try validateLoopValuePosition(path, body, statementIndex, true, asynchronous, false);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, false, armValues[statementIndex]);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, true, armValues[statementIndex]);
     // An async generator's `yield` runs in the general frame only.
@@ -3248,7 +3430,8 @@ function validateNativeBody(
       }
     }
     if (statement.kind == StatementKind.forStatement) {
-      if (statement.mutableBinding) {
+      const stepped = try validateIteratorLoop(path, graph, moduleIndex, body, statementIndex, asynchronous);
+      if (statement.mutableBinding && !stepped) {
         throw loweringBoundary(
           path,
           "Z1000",
@@ -3282,6 +3465,7 @@ function validateNativeBody(
             );
             if (
               iterableType.byteLength > 0
+              && !stepped
               && !typeUsesGeneric(iterableType, "Array")
               && !typeUsesGeneric(iterableType, "Map")
               && !typeUsesGeneric(iterableType, "Set")
@@ -3292,7 +3476,7 @@ function validateNativeBody(
               throw loweringBoundary(
                 path,
                 "Z1000",
-                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Slice, Map, Set, and Generator are supported`,
+                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Slice, Map, Set, Generator, and a struct that implements Iterator<T> are supported`,
                 statement.line,
                 statement.column,
                 3
@@ -3866,6 +4050,19 @@ function validateNativeFunction(
       declaration.column,
       5
     );
+  }
+  // A loop value keeps an async function out of every frame shape. Name the
+  // loop, not the function, before the boundary below would.
+  if (declaration.asynchronous) {
+    let loopSite: usize = 0;
+    while (loopSite < declaration.body.nodes.length) {
+      try validateLoopValuePosition(path, declaration.body, loopSite, false, true, false);
+      try validateLoopValuePosition(path, declaration.body, loopSite, true, true, false);
+      if (declaration.body.nodes[loopSite].kind == StatementKind.forStatement) {
+        const stepsIterator = try validateIteratorLoop(path, graph, moduleIndex, declaration.body, loopSite, true);
+      }
+      loopSite = loopSite + 1;
+    }
   }
   if (
     declaration.asynchronous

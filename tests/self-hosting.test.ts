@@ -10399,7 +10399,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
   const contractEmission = spawnSync(
     process.execPath,
     [cli, "self-host-emit", contractFixture],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    // The fixture pulls in most of the frontend: its C passed 16 MiB.
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   assert.equal(contractEmission.status, 0, contractEmission.stderr);
   assert.match(contractEmission.stdout, /parseForeignContracts/);
@@ -11480,6 +11481,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A failed `try` cancels and joins a named scope's operations; a `return`
     // evaluates its value before the scope joins its children.
     "tests/fixtures/native-async-scope-failure.zs",
+    // A class instance in an enum payload is shared with it, not moved.
+    "tests/fixtures/native-enum-class-payload.zs",
     // `for` over any Slice and over a Set, and an object pattern over each
     // element or Map entry.
     "examples/language/control-flow/iteration.zs",
@@ -11487,6 +11490,45 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "examples/language/basics/destructuring.zs",
     "examples/language/collections/map.zs",
     "examples/language/collections/set.zs",
+    // Structs, enums, Options, and collections written in templates and to
+    // the console.
+    "tests/fixtures/native-format-values.zs",
+    "examples/language/basics/static-methods.zs",
+    "examples/language/modules/main.zs",
+    "examples/language/ownership/owned-enums.zs",
+    // `for ... else` and `while ... else` as the value of a binding.
+    "tests/fixtures/native-loop-values.zs",
+    "examples/language/control-flow/loop-expressions.zs",
+    // `if ... else` as the value of a binding or a return.
+    "tests/fixtures/native-if-values.zs",
+    "examples/language/control-flow/conditional-expressions.zs",
+    // C text: `cstring` template parts, a literal where C text is expected,
+    // a typed `String.from`, and a returned String lent to a C call.
+    "tests/fixtures/native-cstring-text.zs",
+    "examples/language/basics/strings.zs",
+    // `for` over a struct that implements `Iterator<T>`, stored and temporary.
+    "tests/fixtures/native-iterator-loops.zs",
+    "examples/language/control-flow/custom-iterator.zs",
+    // The saturating methods on every integer type at its bounds, and the
+    // wrapping methods on the widths the first tier left out.
+    "tests/fixtures/native-saturating-integers.zs",
+    "examples/language/basics/integer-safety.zs",
+    // A C scalar typedef is the number it names when an operator reads it.
+    "tests/fixtures/native-scalar-typedef-operators.zs",
+    "examples/interop/c/apple-groundwork.zs",
+    "examples/interop/c/foreign-types.zs",
+    // `copy` of a view copies what the view looks at.
+    "tests/fixtures/native-copy-through-view.zs",
+    "examples/language/ownership/copy-move.zs",
+    // An `if` value as a match arm's value, across two modules.
+    "examples/applications/project-index/smoke.zs",
+    // An array lent through `inout` to a Slice parameter.
+    "tests/fixtures/native-inout-slices.zs",
+    "examples/language/collections/slices.zs",
+    // Object patterns in match arms, borrowed and consuming, and a struct
+    // payload written as a bare object literal.
+    "tests/fixtures/native-match-object-patterns.zs",
+    "examples/language/control-flow/enum-patterns.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12835,47 +12877,31 @@ test("builds runtime exports and reports lowering boundaries through the standal
       source: [
         "function main(): i32 {",
         "  const values = Array<i32>(42);",
-        "  const selected = for (const value of values) { select value; } else { select 0; };",
-        "  return selected - 42;",
+        "  return for (const value of values) { select value - 42; } else { select 0; };",
         "}",
         "",
       ].join("\n"),
       line: 3,
-      column: 20,
+      column: 10,
       marker: "^^^",
       code: "Z1000",
-      summary: "value-producing for expressions are not executable in the native compiler yet",
+      summary: "a value-producing for loop is not executable here in the native compiler yet; bind it with `const` or `let` first",
     },
     {
       name: "if-expression",
       source: [
         "function main(): i32 {",
-        "  const selected = if (true) { select 42; } else { select 0; };",
+        "  let selected = 0;",
+        "  selected = if (true) { select 42; } else { select 0; };",
         "  return selected - 42;",
         "}",
         "",
       ].join("\n"),
-      line: 2,
-      column: 20,
+      line: 3,
+      column: 14,
       marker: "^^",
       code: "Z1000",
-      summary: "value-producing if expressions are not executable in the native compiler yet",
-    },
-    {
-      name: "saturating-integer-method",
-      source: [
-        "function main(): i32 {",
-        "  const maximum: u8 = 255;",
-        "  const saturated = maximum.saturatingAdd(1);",
-        "  return i32(saturated) - 255;",
-        "}",
-        "",
-      ].join("\n"),
-      line: 3,
-      column: 29,
-      marker: "^^^^^^^^^^^^^",
-      code: "Z1000",
-      summary: 'saturating integer method "saturatingAdd" is not executable in the native compiler yet; wrappingAdd, wrappingSubtract, and wrappingMultiply are supported',
+      summary: "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
     },
     {
       name: "map-value-representation",
@@ -12908,7 +12934,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
       column: 24,
       marker: "^^^^^",
       code: "Z1000",
-      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), boolean, all integer types, and f64',
+      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64',
     },
   ] as const;
   for (const boundary of nativeLoweringBoundaries) {
@@ -15781,7 +15807,7 @@ test("lowers the complete native frontend graph to C", () => {
   const emission = spawnSync(
     process.execPath,
     [cli, "self-host-emit", frontend],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(emission.stdout, /void _z_function_\d+_appendCStringLiteral\(Z_String \*output, Z_String const \*value\);/);

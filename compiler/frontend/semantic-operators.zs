@@ -5,7 +5,7 @@ import {
   typeSymbolLocation,
   transparentTypeName,
 } from "./semantic-type-identities.zs";
-import { nativeObjectiveCReferenceAssignable } from "./semantic-expression-types.zs";
+import { nativeObjectiveCReferenceAssignable, verifiedForeignNumericUnderlyingType } from "./semantic-expression-types.zs";
 import { validateConstantShift } from "./semantic-numeric-constants.zs";
 import {
   isIntegerTypeName,
@@ -256,6 +256,24 @@ export function unaryOperatorType(
   );
 }
 
+// The type an operand has for an operator: a transparent alias is its
+// target, and a native scalar typedef (`typedef double ZCoordinate;`) is the
+// number it names, as in Stage 0. A native flag enum keeps its own name: its
+// bit operators give the enum back.
+export function operatorOperandType(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in source: String
+): String {
+  const transparent = transparentTypeName(modules, moduleIndex, source);
+  if (transparent.byteLength == 0 || isNumericTypeName(transparent)) return transparent;
+  const flagUnderlying = flagEnumUnderlyingType(modules, moduleIndex, transparent);
+  if (flagUnderlying.byteLength > 0) return transparent;
+  const underlying = verifiedForeignNumericUnderlyingType(modules, moduleIndex, transparent);
+  if (underlying.byteLength > 0) return underlying;
+  return transparent;
+}
+
 export function binaryOperatorType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -268,8 +286,8 @@ export function binaryOperatorType(
 ): String throws ModuleResolveError {
   // Aliases do not create new arithmetic or comparison types. Preserve
   // nominal enums/native identities while expanding transparent Z aliases.
-  const left = transparentTypeName(modules, moduleIndex, leftSource);
-  const right = transparentTypeName(modules, moduleIndex, rightSource);
+  const left = operatorOperandType(modules, moduleIndex, leftSource);
+  const right = operatorOperandType(modules, moduleIndex, rightSource);
   if (left.byteLength == 0 || right.byteLength == 0) return "";
   // Known native enum identities still have a header namespace. Do not defer
   // their equality result as unresolved external semantics: inferred boolean

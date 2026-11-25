@@ -65,6 +65,7 @@ import {
   asyncScopeErrorOffset,
   asyncScopeValueOffset,
   operandTypeKey,
+  iteratorStepKey,
   recordForeignValueResolution,
   valueSymbolTargetName,
   recordForeignCallFacts,
@@ -210,6 +211,7 @@ import {
 } from "./semantic-pattern-validation.zs";
 import {
   binaryOperatorType,
+  operatorOperandType,
   unaryOperatorType,
 } from "./semantic-operators.zs";
 import {
@@ -221,6 +223,8 @@ import {
   transparentTypeLocation,
   transparentTypeName,
   typeSatisfiesTrait,
+  iteratorElementType,
+  iteratorNextConformance,
   inferredTypeSymbolLocation,
   isUnresolvedExternalType,
   typeSymbolLocation,
@@ -259,6 +263,7 @@ import {
   typeContainsStoredView,
   typeContainsSlice,
   typeHasCleanup,
+  typeIsNativeFormattable,
   typeRequiresOwnedBinding,
   typeHasCustomConstructor,
   typeIsBorrowedForeignResource,
@@ -1419,6 +1424,13 @@ function propagatedErrorType(
 // loop, placed block, or async scope around it is not one it can leave.
 function closedSelectTarget(): String {
   return "__z_native_no_select_target";
+}
+
+function closeSelectTarget(inout bindings: Array<NativeValueBinding>): void {
+  if (!selectHasTarget(bindings)) return;
+  const name = loopSelectTypeBindingName();
+  const closed = closedSelectTarget();
+  addValueBinding(inout bindings, name, closed);
 }
 
 function selectHasTarget(in bindings: Array<NativeValueBinding>): boolean {
@@ -4657,6 +4669,31 @@ function standardCallShape(
   );
 }
 
+// `String.from(text)` copies C text into an owned String. The call had no
+// type here, so a binding it initialized was one nothing could print or
+// check. shortcut: the argument is not yet required to be C text, as it is
+// in Stage 0; upgrade with the foreign string-view rule.
+function inferStringFromCall(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in children: Array<usize>,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const arguments = callArgumentNodes(children);
+  if (arguments.length != 1) {
+    throw genericCallError(module, tree, calleeIndex, `String.from expects 1 argument, received ${arguments.length}`);
+  }
+  const argumentType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, arguments[0],
+    inout bindings, inout evidence);
+  try requireSettledExpressionType(module, tree, arguments[0], argumentType);
+  return "String";
+}
+
 // The values the native compiler formats for console: numbers, booleans,
 // and Strings, as Stage 0 prints them. Stage 0 also formats arrays,
 // records, classes, enums, and Options; those are not native yet. An
@@ -4695,11 +4732,28 @@ function requireNativeConsoleFormattable(
       1
     );
   }
+  // A struct, enum, class, or collection is written by a generated function
+  // that reads it in place; one that owns storage has to be in storage.
+  const formatVisiting = Array<String>();
+  if (typeIsNativeFormattable(modules, moduleIndex, valueType, formatVisiting)) {
+    const root = expressionStorageRootName(tree, argument);
+    const cleanupVisiting = Array<String>();
+    if (root.byteLength > 0 || !typeHasCleanup(modules, moduleIndex, valueType, cleanupVisiting)) return;
+    throw codedModuleResolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      "Z0402",
+      module.path,
+      "console formatting of a cleanup-bearing temporary requires stored ownership",
+      tree.nodes[argument].line,
+      tree.nodes[argument].column,
+      1
+    );
+  }
   throw codedModuleResolutionError(
     ModuleResolveErrorKind.typeMismatch,
     "Z1000",
     module.path,
-    `console formatting of "${argumentType}" is not executable in the native compiler yet; numbers, booleans, and Strings are supported`,
+    `console formatting of "${argumentType}" is not executable in the native compiler yet; numbers, booleans, Strings, and Z structs, enums, classes, Arrays, and Slices of them are supported`,
     tree.nodes[argument].line,
     tree.nodes[argument].column,
     1
@@ -7351,8 +7405,10 @@ function contextualizeNumericOperands(
 ): void throws ModuleResolveError {
   // Resolve aliases only when a literal needs a peer context. Ordinary
   // value/value operations already resolve their types in binaryOperatorType.
+  // The peer is read as the operator reads it, so a literal beside a C
+  // scalar typedef takes the number that typedef names.
   if (isContextualNumericOperand(tree, rightIndex)) {
-    const target = transparentTypeName(modules, moduleIndex, left);
+    const target = operatorOperandType(modules, moduleIndex, left);
     if (isNumericTypeName(target) || isActiveTypeParameter(bindings, left)) {
       try contextualizeNumericOperand(module, modules, moduleIndex, tree, rightIndex, target, inout evidence);
       right = copy target;
@@ -7360,7 +7416,7 @@ function contextualizeNumericOperands(
     }
   }
   if (isContextualNumericOperand(tree, leftIndex)) {
-    const target = transparentTypeName(modules, moduleIndex, right);
+    const target = operatorOperandType(modules, moduleIndex, right);
     if (isNumericTypeName(target) || isActiveTypeParameter(bindings, right)) {
       try contextualizeNumericOperand(module, modules, moduleIndex, tree, leftIndex, target, inout evidence);
       left = copy target;
@@ -9176,6 +9232,9 @@ function inferExpressionNodeKind(
     const statements = copyIndices(node.statements);
     if (statements.length == 0) return "";
     let blockBindings = copyValueBindings(bindings);
+    // The block's value is its last statement. A `select` before that would
+    // leave a loop value from inside this one, which nothing runs.
+    closeSelectTarget(inout blockBindings);
     const blockBindingIndex = blockBindings.length;
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     let statementIndex: usize = 0;
@@ -9577,6 +9636,7 @@ function inferExpressionNodeKind(
     const selectBinding = loopSelectTypeBindingName();
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[1]].statements);
+    try validateLoopValueBody(module, arena, bodyStatements, false);
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     const bodyContinues = try inferStatementSequence(
       module,
@@ -9593,7 +9653,7 @@ function inferExpressionNodeKind(
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
     }
-    return elseType;
+    return try loopValueType(module, tree, index, elseType, expectedType);
   }
   if (kind == ExpressionKind.forExpression && children.length == 4) {
     const iterableType = try inferExpressionNodeType(
@@ -9607,6 +9667,9 @@ function inferExpressionNodeKind(
       inout evidence
     );
     try requireSettledExpressionType(module, tree, children[1], iterableType);
+    // The iterable is not its expression's root here; lowering needs its type.
+    recordExpressionResolution(modules, moduleIndex, tree, children[1], iterableType, inout evidence);
+    try requireStoredCollection(module, tree, children[1], iterableType);
     const elementType = iterationElementType(iterableType);
     const expectedType = contextualExpectedType(bindings, tree, index);
     let elseBindings = copyValueBindings(bindings);
@@ -9638,6 +9701,7 @@ function inferExpressionNodeKind(
         } else {
           addValueBinding(inout bodyBindings, tree.nodes[pattern].value, elementType);
         }
+        recordLoopPatternBinding(modules, moduleIndex, tree, pattern, elementType, inout evidence);
       } else if (tree.nodes[pattern].kind == ExpressionKind.matchObjectFieldExpression) {
         const fieldType = iterationObjectFieldType(
           modules,
@@ -9652,6 +9716,7 @@ function inferExpressionNodeKind(
           } else {
             addValueBinding(inout bodyBindings, tree.nodes[fieldChildren[0]].value, fieldType);
           }
+          recordLoopPatternBinding(modules, moduleIndex, tree, fieldChildren[0], fieldType, inout evidence);
         }
       }
     }
@@ -9662,6 +9727,7 @@ function inferExpressionNodeKind(
     const selectBinding = loopSelectTypeBindingName();
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[2]].statements);
+    try validateLoopValueBody(module, arena, bodyStatements, false);
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     const bodyContinues = try inferStatementSequence(
       module,
@@ -9678,7 +9744,7 @@ function inferExpressionNodeKind(
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
     }
-    return elseType;
+    return try loopValueType(module, tree, index, elseType, expectedType);
   }
   if (kind == ExpressionKind.conditionalExpression && children.length == 3) {
     const condition = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
@@ -11999,6 +12065,10 @@ function inferExpressionNodeKind(
           }
           none => {}
         }
+        if (namespaceName == "String" && memberName == "from") {
+          return try inferStringFromCall(module, modules, moduleIndex, arena, tree, calleeIndex, children,
+            inout bindings, inout evidence);
+        }
         const foreignNamespaceIndex = moduleSymbolIndex(
           modules[moduleIndex],
           namespaceName
@@ -14184,6 +14254,7 @@ function inferStatement(
       );
       none => try requireInitializedNativeStorage(module, modules, moduleIndex, arena, index);
     }
+    if (inferred == "__z_never") try rejectNeverBinding(module, arena, index);
     if (
       contextualExpected == "String"
       && qualifiedTypeMember(inferred) == "NSString"
@@ -15645,6 +15716,11 @@ function inferStatement(
       }
       none => {}
     }
+    if (kind == StatementKind.forStatement) {
+      const stepped = try iteratorLoopElementType(module, modules, moduleIndex, arena, index, iterableType,
+        bindings, inout evidence);
+      if (stepped.byteLength > 0) elementType = move stepped;
+    }
     if (arena.nodes[index].name.byteLength > 0) {
       if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, elementType, false)) {
         addBorrowedValueBinding(inout loopBindings, arena.nodes[index].name, elementType, false);
@@ -15838,6 +15914,185 @@ function decimalLabel(in text: String): usize {
     index = index + 1;
   }
   return value;
+}
+
+// `const v = if (c) { return 1; } else { return 2; };`: no path gives the
+// binding a value. Stage 0 has the same rule.
+function rejectNeverBinding(in module: ParsedModule, in arena: StatementArena, index: usize): void throws ModuleResolveError {
+  match (in arena.nodes[index].expression) {
+    some(expression) => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "cannot bind a value from an expression that never produces one", expression.line, expression.column);
+    none => {}
+  }
+}
+
+// A `for` loop borrows the collection it reads for the whole loop, so the
+// collection has to be in storage: a binding, or a field or element of one.
+// Stage 0 has the same rule. Without it a collection a call returns reached
+// C as the address of a temporary.
+function requireStoredCollection(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  node: usize,
+  in iterableType: String
+): void throws ModuleResolveError {
+  if (!collectionHasLength(iterableType)) return;
+  const stored = expressionStorageRootName(tree, node);
+  if (stored.byteLength > 0) return;
+  // A `match` value or a propagated call runs ahead of the loop into a
+  // local of its own, so the loop reads storage (native runs these two;
+  // Stage 0 has no place for them).
+  if (tree.nodes[node].kind == ExpressionKind.matchExpression
+    || tree.nodes[node].kind == ExpressionKind.tryExpression) return;
+  throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0310", module.path,
+    "for...of requires stored collection storage in the initial iteration tier",
+    tree.nodes[node].line, tree.nodes[node].column, 1);
+}
+
+// A `for` loop over a value whose type implements `Iterator<T>` steps it with
+// `next(inout this): Option<T>` until `none`. Returns T, or "" for any other
+// iterable. The rules are Stage 0's: stored iterator storage is stepped only
+// through an explicit `inout`, a value iterator must be in `let` storage (a
+// class's state is behind its handle), and a temporary is not `inout`.
+function iteratorLoopElementType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  in iterableType: String,
+  in bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const element = iteratorElementType(modules, moduleIndex, iterableType);
+  match (in arena.nodes[index].expression) {
+    some(iterable) => match (in iterable.tree) {
+      some(tree) => {
+        const line = tree.nodes[tree.root].line;
+        const column = tree.nodes[tree.root].column;
+        if (element.byteLength == 0) {
+          if (arena.nodes[index].mutableBinding && iterableType.byteLength > 0) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              `for...of inout requires an Iterator<T>, found ${iterableType}`, line, column, 1);
+          }
+          try requireStoredCollection(module, tree, tree.root, iterableType);
+          return "";
+        }
+        const conformance = iteratorNextConformance(modules, moduleIndex, iterableType, element);
+        if (conformance == "missing") {
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `"${iterableType}" does not implement Iterator<${element}>.next`, line, column);
+        }
+        if (conformance == "mismatch") {
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `method ${iterableType}.next does not match trait requirement Iterator<${element}>.next`, line, column);
+        }
+        const stored = expressionStorageRootName(tree, tree.root);
+        if (stored.byteLength == 0) {
+          if (arena.nodes[index].mutableBinding) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              "inout iteration requires named iterator storage", line, column, 1);
+          }
+        } else {
+          if (!arena.nodes[index].mutableBinding) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              `stored iterator "${stored}" requires explicit inout iteration`, line, column, stored.byteLength);
+          }
+          let mutableStorage = false;
+          for (const binding of bindings) {
+            if (binding.name == stored) mutableStorage = binding.mutableBinding;
+          }
+          const classIterator = match (inferredTypeSymbolLocation(modules, moduleIndex, iterableType)) {
+            some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
+              == ModuleSymbolKind.classSymbol;
+            none => false;
+          };
+          if (!mutableStorage && !classIterator) {
+            throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path,
+              `iterator "${stored}" requires mutable let storage`, line, column, stored.byteLength);
+          }
+        }
+        recordValueResolutionAt(modules, moduleIndex, iteratorStepKey(arena.nodes[index].offset),
+          arena.nodes[index].line, arena.nodes[index].column, `Option<${element}>`, inout evidence);
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return element;
+}
+
+// The type a loop value gives: its `else` block's. An `else` block that only
+// returns or throws has none, so the binding's annotation says what the
+// loop's `select` statements give.
+function loopValueType(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in elseType: String,
+  in expectedType: String
+): String throws ModuleResolveError {
+  if (elseType != "__z_never") return copy elseType;
+  if (expectedType.byteLength > 0) return copy expectedType;
+  const exhausted = tree.nodes[index].children[tree.nodes[index].children.length - 1];
+  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    "a loop value whose `else` block never produces a value needs a type annotation on its binding",
+    tree.nodes[exhausted].line, tree.nodes[exhausted].column);
+}
+
+// A loop value's binding, recorded as a statement loop's is: lowering types
+// the loop's element from it.
+function recordLoopPatternBinding(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  node: usize,
+  in typeName: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  if (typeName.byteLength == 0) return;
+  const bindingName = copy tree.nodes[node].value;
+  recordBindingResolution(modules, moduleIndex, tree.nodes[node].offset, tree.nodes[node].line,
+    tree.nodes[node].column, bindingName, false, typeName, inout evidence);
+}
+
+// A loop value's body is left only with `select`: a `break` would leave the
+// loop without a value. A statement loop inside it is not the loop value, so
+// a `select` there has nothing to leave. Stage 0 has both rules.
+function validateLoopValueBody(
+  in module: ParsedModule,
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  nested: boolean
+): void throws ModuleResolveError {
+  for (const index of statements) {
+    const statement = view arena.nodes[index];
+    if (statement.kind == StatementKind.breakStatement && !nested) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "break cannot exit a value-producing loop without a value", statement.line, statement.column);
+    }
+    if (statement.kind == StatementKind.selectStatement && nested) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "select requires an enclosing value-producing block", statement.line, statement.column);
+    }
+    if (statement.kind == StatementKind.matchStatement) {
+      match (in statement.expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => for (const arm of tree.nodes[tree.root].children) {
+            if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+            const armStatements = copyIndices(tree.nodes[arm].statements);
+            try validateLoopValueBody(module, arena, armStatements, nested);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
+    const loops = statement.kind == StatementKind.whileStatement || statement.kind == StatementKind.forStatement
+      || statement.kind == StatementKind.forAwaitStatement || statement.kind == StatementKind.forTryAwaitStatement;
+    const children = copyIndices(statement.children);
+    try validateLoopValueBody(module, arena, children, nested || loops);
+  }
 }
 
 // The `select` statements that give a value-producing `async scope` its

@@ -248,7 +248,12 @@ function isSliceTypeName(in name: String): boolean {
 // A local, or a field or element path rooted in one.
 function isNamedStorageNode(in tree: ExpressionTree, index: usize): boolean {
   const kind = tree.nodes[index].kind;
-  if (kind == ExpressionKind.identifierExpression) return true;
+  if (kind == ExpressionKind.identifierExpression || kind == ExpressionKind.argumentBindingExpression) return true;
+  // `inout values` and `in values` name the storage they lend.
+  if (kind == ExpressionKind.argumentReferenceExpression && tree.nodes[index].children.length == 1) {
+    const lent = tree.nodes[index].children[0];
+    return isNamedStorageNode(tree, lent);
+  }
   if (
     (kind == ExpressionKind.memberExpression || kind == ExpressionKind.indexExpression)
     && tree.nodes[index].children.length > 0

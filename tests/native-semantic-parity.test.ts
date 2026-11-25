@@ -486,22 +486,27 @@ test("keeps a view live through nested blocks when it is used after them", () =>
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("native console formats numbers, booleans, and Strings and marks other values as its tier boundary", () => {
+test("native console writes Z values and marks other values as its tier boundary", () => {
   const directory = mkdtempSync("/tmp/z-native-console-");
   try {
     const input = resolve(directory, "main.zs");
+    // A struct is written; a Map is not yet.
     const source = `import console from "std/console";
+      import { Map } from "std/collections";
       struct Point { x: i32; y: i32; }
       function main(): i32 {
         const point = Point({ x: 1, y: 2 });
         console.log("point", point);
+        let counts = Map<String, i32>();
+        counts.set("one", 1);
+        console.log("counts", counts);
         return 0;
       }`;
     writeFileSync(input, source);
     check(source, input);
     const resolved = native("self-host-resolve", input);
     assert.equal(resolved.status, 1, resolved.stdout);
-    assert.match(resolved.stderr, /error\[Z1000\]: console formatting of "Point" is not executable in the native compiler yet; numbers, booleans, and Strings are supported/);
+    assert.match(resolved.stderr, /main\.zs:9:31: error\[Z1000\]: console formatting of "Map<String, i32>" is not executable in the native compiler yet; numbers, booleans, Strings, and Z structs, enums, classes, Arrays, and Slices of them are supported/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
@@ -865,6 +870,237 @@ test("reports a match value native cannot place as Z1000", () => {
       assert.match(emitted.stderr, /main\.zs:\d+:\d+: error\[Z1000\]: a match value is not executable here in the native compiler yet; bind it with `const` or `let` first/, body);
       assert.doesNotMatch(emitted.stderr, /internal compiler error/, body);
     }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("keeps a loop value's rules and names where native cannot run one", () => {
+  const loop = (body: string) => `while (n < 3) { n = n + 1; ${body} } else { select 1; }`;
+  // The loop is left only with a value, and only by its own `select`.
+  rejects(`function main(): i32 { let n = 0; const v = ${loop("if (n == 2) break;")}; return v; }`,
+    /break cannot exit a value-producing loop without a value/);
+  rejects(`function main(): i32 {
+      let n = 0;
+      const v = ${loop("let m = 0; while (m < 2) { m = m + 1; if (m == 1) { select 5; } }")};
+      return v;
+    }`, /select requires an enclosing value-producing block/);
+  // An async function's frame does not run one: the same rule as Stage 0.
+  rejects(`import { delay } from "std/time";
+    async function pick(): i32 { let n = 0; await delay(1); const v = ${loop("if (n == 2) { select 7; }")}; return v; }
+    async function main(): i32 { return await pick(); }`,
+    /value-producing while expressions are not executable in async functions yet/,
+    /main\.zs:2:\d+: error\[Z0700\]: value-producing while expressions are not executable in async functions yet/,
+    ["self-host-emit"]);
+  // Native runs a loop value as the whole value of a binding. Stage 0 also
+  // takes one as an assignment's value or a call's direct statement value.
+  const directory = mkdtempSync("/tmp/z-native-loop-position-");
+  try {
+    const input = resolve(directory, "main.zs");
+    const value = loop("if (n == 2) { select 7; }");
+    for (const body of [`return ${value};`, `let v = 0; v = ${value}; return v;`, `return id(${value});`]) {
+      writeFileSync(input, `
+        function id(value: i32): i32 { return value; }
+        function main(): i32 { let n = 0; ${body} }
+      `);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${body}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, /main\.zs:\d+:\d+: error\[Z1000\]: a value-producing while loop is not executable here in the native compiler yet; bind it with `const` or `let` first/, body);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, body);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("keeps an if value's rules and names where native cannot run one", () => {
+  // No branch gives the binding a value: the same rule as Stage 0.
+  rejects(`function main(): i32 { const flag = false; const v = if (flag) { return 4; } else { return 0; }; return v; }`,
+    /cannot bind a value from an expression that never produces one/);
+  // A loop value whose `else` only returns says what it gives by annotation.
+  const directory = mkdtempSync("/tmp/z-native-if-position-");
+  try {
+    const input = resolve(directory, "main.zs");
+    const cases: [string, RegExp][] = [
+      [`function main(): i32 { let n = 0; const v = while (n < 1) { n = n + 1; } else { return 0; }; return v; }`,
+        /main\.zs:\d+:\d+: (error: )?a loop value whose `else` block never produces a value needs a type annotation on its binding/],
+      // Stage 0 runs these three. Native runs an if value as the whole
+      // value of a binding or a return, in a synchronous function.
+      [`function main(): i32 { let v = 0; v = if (v == 0) { select 1; } else { select 2; }; return v - 1; }`,
+        /error\[Z1000\]: a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first/],
+      [`function main(): i32 { const v = if (true) { select if (true) { select 1; } else { select 3; }; } else { select 2; }; return v - 1; }`,
+        /error\[Z1000\]: a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first/],
+      [`import { delay } from "std/time";
+        async function pick(flag: boolean): i32 { await delay(1); const v = if (flag) { select 1; } else { select 2; }; return v; }
+        async function main(): i32 { const v = await pick(true); return v - 1; }`,
+        /main\.zs:2:\d+: error\[Z1000\]: a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement/],
+      // A `select` before a branch's end would leave an enclosing loop
+      // value from inside the if value. Stage 0 runs it; native names it.
+      [`function main(): i32 {
+          let n = 0;
+          const v = while (n < 3) {
+            n = n + 1;
+            const w = if (n == 2) { if (n > 1) { select 9; } select 1; } else { select 2; };
+            if (w == 9) { select w; }
+          } else { select 0; };
+          return v;
+        }`, /main\.zs:5:\d+: (error: )?select requires an enclosing value-producing block/],
+    ];
+    for (const [source, message] of cases) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, source);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("keeps Iterator loop rules and names where native cannot run one", () => {
+  const countdown = `import { Iterator } from "std/iteration";
+    struct Countdown implements Iterator<i32> {
+      current: i32;
+      function next(inout this): Option<i32> {
+        if (this.current == 0) { return Option.none; }
+        this.current = this.current - 1;
+        return Option.some(this.current + 1);
+      }
+    }`;
+  const loop = (storage: string, iterable: string) => `${countdown}
+    function main(): i32 { ${storage} let t = 0; for (const v of ${iterable}) { t = t + v; } return t; }`;
+  // Stage 0's rules for stepping an iterator, in its words.
+  rejects(loop("let c = Countdown({ current: 3 });", "c"),
+    /stored iterator "c" requires explicit inout iteration/);
+  rejects(loop("const c = Countdown({ current: 3 });", "inout c"),
+    /iterator "c" requires mutable let storage/);
+  rejects(loop("", "inout Countdown({ current: 3 })"),
+    /inout iteration requires named iterator storage/);
+  rejects(loop("let xs = Array<i32>(); xs.push(1);", "inout xs"),
+    /for\.\.\.of inout requires an Iterator<T>, found/);
+  // A collection is borrowed for the loop, so it has to be in storage.
+  rejects(`function numbers(): Array<i32> { let values = Array<i32>(); values.push(6); return values; }
+    function main(): i32 { let t = 0; for (const v of numbers()) { t = t + v; } return t; }`,
+    /for\.\.\.of requires stored collection storage in the initial iteration tier/);
+  // Stage 0 runs these four. Native steps a struct iterator whose values own
+  // nothing, in a statement loop.
+  const directory = mkdtempSync("/tmp/z-native-iterator-loop-");
+  try {
+    const input = resolve(directory, "main.zs");
+    // A propagated call runs ahead of the loop into a local, so native reads
+    // storage. Stage 0 has no place for it and reports the storage rule.
+    const propagated = `enum Failure { broken }
+      function numbers(): Array<i32> throws Failure { let values = Array<i32>(); values.push(6); return values; }
+      function sum(): i32 throws Failure { let t = 0; for (const v of try numbers()) { t = t + v; } return t; }
+      function main(): i32 { const total = attempt sum(); return match (total) { success(value) => value - 6; failure(_) => 1; }; }`;
+    writeFileSync(input, propagated);
+    assert.throws(() => check(propagated, input), /for\.\.\.of requires stored collection storage/);
+    const propagatedEmit = native("self-host-emit", input);
+    assert.equal(propagatedEmit.status, 0, propagatedEmit.stderr);
+    execute(propagatedEmit.stdout, "");
+    const implementor = (head: string, element: string, state: string, value: string) => `import { Iterator } from "std/iteration";
+      ${head} implements Iterator<${element}> {
+        ${state} left: i32;
+        function next(inout this): Option<${element}> {
+          if (this.left == 0) { return Option.none; }
+          this.left = this.left - 1;
+          return Option.some(${value});
+        }
+      }`;
+    const cases: [string, RegExp][] = [
+      [`${implementor("struct Names", "String", "", "`n${this.left}`")}
+        function main(): i32 { let n: usize = 0; for (const name of Names({ left: 2 })) { n = n + name.byteLength; } return n == 4 ? 0 : 1; }`,
+        /error\[Z1000\]: a for loop over an Iterator<T> that yields owned "String" values is not executable in the native compiler yet; step it with next\(\)/],
+      [`${implementor("class Counter", "i32", "", "this.left")}
+        function main(): i32 { const c = new Counter({ left: 3 }); let t = 0; for (const v of inout c) { t = t + v; } return t - 3; }`,
+        /error\[Z1000\]: a for loop over "Counter" is not executable in the native compiler yet: only a struct that implements Iterator<T> is/],
+      [`${implementor("struct Repeat<T>", "T", "value: T;", "this.value")}
+        function main(): i32 { let t = 0; for (const v of Repeat<i32>({ value: 7, left: 3 })) { t = t + v; } return t - 21; }`,
+        /error\[Z1000\]: iteration over "Repeat<i32>" is not executable in the native compiler yet/],
+      [`${countdown}
+        function main(): i32 { const found = for (const v of Countdown({ current: 5 })) { if (v == 2) { select v; } } else { select 0; }; return found - 2; }`,
+        /error\[Z1000\]: a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop/],
+      // Stage 0 has this rule too, in these words.
+      [`import { delay } from "std/time";
+        ${countdown}
+        async function sum(): i32 { await delay(1); let t = 0; for (const v of Countdown({ current: 3 })) { t = t + v; } return t; }
+        async function main(): i32 { const t = await sum(); return t - 6; }`,
+        /error\[Z0700\]: persistent async for\.\.\.of currently requires Array, fixed array, Slice, Map, or Set storage/],
+    ];
+    for (const [source, message] of cases) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, source);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("lends an array to a Slice parameter without giving it away", () => {
+  const helpers = `function sum(values: Slice<i32>): i32 {
+      let index: usize = 0; let total = 0;
+      while (index < values.length) { total = total + values[index]; index = index + 1; }
+      return total;
+    }
+    function fill(inout values: Slice<i32>, value: i32): void {
+      let index: usize = 0;
+      while (index < values.length) { values[index] = value; index = index + 1; }
+    }`;
+  const directory = mkdtempSync("/tmp/z-native-slice-lend-");
+  try {
+    const input = resolve(directory, "main.zs");
+    // The caller still owns the array after either call: it is released at
+    // the end of main. An earlier native compiler counted it as moved and
+    // never released it.
+    const source = `${helpers}
+      function main(): i32 {
+        let grown = Array<i32>(); grown.push(1); grown.push(2);
+        fill(inout grown, 4);
+        const total = sum(grown);
+        grown.push(total);
+        return sum(grown) - 16;
+      }`;
+    writeFileSync(input, source);
+    check(source, input);
+    const emitted = native("self-host-emit", input);
+    assert.equal(emitted.status, 0, emitted.stderr);
+    assert.match(emitted.stdout, /Z___z_Array_i32_deinit\(&grown\)/);
+    execute(emitted.stdout, "");
+    // An async callee outlives the statement that would hold the Slice.
+    const lent = `import { delay } from "std/time";
+      async function later(inout values: Slice<i32>, value: i32): void { await delay(1); values[0] = value; }
+      async function main(): i32 {
+        let readings = [1, 2, 3];
+        async scope {
+          const pending = task later(inout readings, 7);
+          await pending;
+        }
+        return readings[0] - 7;
+      }`;
+    writeFileSync(input, lent);
+    check(lent, input);
+    const rejected = native("self-host-emit", input);
+    assert.equal(rejected.status, 1, rejected.stdout);
+    assert.match(rejected.stderr, /main\.zs:6:\d+: error\[Z0700\]: an array lent as an `inout` Slice to an async call is not executable in the native compiler yet/);
+    assert.doesNotMatch(rejected.stderr, /internal compiler error/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("names an object pattern native cannot run in an async function", () => {
+  // Stage 0 runs this. Native holds the payload in a local of the arm, and
+  // a frame has no such local for the pattern's names yet.
+  const directory = mkdtempSync("/tmp/z-native-object-pattern-");
+  try {
+    const input = resolve(directory, "main.zs");
+    const source = `import { delay } from "std/time";
+      struct Point { x: i32; y: i32; }
+      async function pick(point: Option<Point>): i32 {
+        await delay(1);
+        return match (point) { some({ x, y }) => x + y; none => 0; };
+      }
+      async function main(): i32 { const total = await pick(Option.some(Point({ x: 2, y: 3 }))); return total - 5; }`;
+    writeFileSync(input, source);
+    check(source, input);
+    const emitted = native("self-host-emit", input);
+    assert.equal(emitted.status, 1, emitted.stdout);
+    assert.match(emitted.stderr, /main\.zs:5:\d+: error\[Z1000\]: an object pattern in a match arm is not executable in an async function in the native compiler yet; bind the payload and read its fields/);
+    assert.doesNotMatch(emitted.stderr, /internal compiler error/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
