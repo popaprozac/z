@@ -11524,6 +11524,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // An array lent through `inout` to a Slice parameter.
     "tests/fixtures/native-inout-slices.zs",
     "examples/language/collections/slices.zs",
+    // Object patterns in match arms, borrowed and consuming, and a struct
+    // payload written as a bare object literal.
+    "tests/fixtures/native-match-object-patterns.zs",
+    "examples/language/control-flow/enum-patterns.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

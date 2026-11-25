@@ -7304,7 +7304,7 @@ function planMatchCleanup(
                 });
                 none => throw "native cleanup planning lost a match payload type";
               };
-              if (statements[loweredArm].labels.length != 1) {
+              if (statements[loweredArm].labels.length < 1) {
                 throw "native cleanup planning lost a match payload binding";
               }
               const bindingName = statements[loweredArm].labels[0]
@@ -8412,6 +8412,43 @@ function lendInoutSlice(
   if (projected == value) return value;
   const sliceType = try lowerModuleTypeName(program, importedTypes, sliceTypeName);
   return lendCleanupFreeTemporary(sliceType.name, projected, inout output);
+}
+
+// An object literal where a struct is expected, as that struct's
+// construction: the same tree with `Name(literal)` added as its root, so the
+// literal lowers through the one construction path.
+function constructionOfLiteral(in tree: ExpressionTree, literal: usize, in typeName: String): ExpressionTree {
+  let construction = copy tree;
+  const callee = construction.nodes.length;
+  construction.nodes.push(ExpressionNode({
+    kind: ExpressionKind.identifierExpression,
+    value: copy typeName,
+    optionalAccess: false,
+    children: Array<usize>(),
+    statements: Array<usize>(),
+    labels: Array<String>(),
+    typeReferences: Array<TypeReference>(),
+    offset: tree.nodes[literal].offset,
+    line: tree.nodes[literal].line,
+    column: tree.nodes[literal].column,
+  }));
+  let children = Array<usize>();
+  children.push(callee);
+  children.push(literal);
+  construction.root = construction.nodes.length;
+  construction.nodes.push(ExpressionNode({
+    kind: ExpressionKind.callExpression,
+    value: "",
+    optionalAccess: false,
+    children,
+    statements: Array<usize>(),
+    labels: Array<String>(),
+    typeReferences: Array<TypeReference>(),
+    offset: tree.nodes[literal].offset,
+    line: tree.nodes[literal].line,
+    column: tree.nodes[literal].column,
+  }));
+  return construction;
 }
 
 // The type a view looks at, or the name itself.
@@ -10197,7 +10234,7 @@ function collectMutexClosureCaptures(
       ) declaredInside = true;
       if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
         for (const binding of statements[scanStatement].labels) {
-          if (binding == captureName) declaredInside = true;
+          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
         }
       }
       scanStatement = scanStatement + 1;
@@ -10420,7 +10457,7 @@ function collectThreadClosureCaptures(
       ) declaredInside = true;
       if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
         for (const binding of statements[scanStatement].labels) {
-          if (binding == captureName) declaredInside = true;
+          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
         }
       }
       scanStatement = scanStatement + 1;
@@ -10606,7 +10643,9 @@ function collectCallableStatementUses(
       }
       if (statement.kind == LoweredStatementKind.matchArmStatement) {
         for (const name of statement.labels) {
-          nestedLocals.push(copy name);
+          const bound = forFieldBindingName(name);
+          if (bound.byteLength > 0) nestedLocals.push(move bound);
+          else nestedLocals.push(copy name);
         }
       }
       try collectCallableStatementUses(expressions, statements,
@@ -17767,14 +17806,24 @@ function lowerExpressionNode(
                       throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                     }
                     const payloadInput = tree.nodes[index].children[1];
-                    let payload = try lowerExpression(
-                      program,
-                      importedTypes,
-                      evidence,
-                      tree,
-                      payloadInput,
-                      inout output
-                    );
+                    let payload: usize = 0;
+                    if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
+                      // `Shape.ready({ status: 200 })`: the literal is the
+                      // payload struct's own construction, spelled without
+                      // its name.
+                      const construction = constructionOfLiteral(tree, payloadInput, payloadSource.name);
+                      payload = try lowerExpression(program, importedTypes, evidence, construction,
+                        construction.root, inout output);
+                    } else {
+                      payload = try lowerExpression(
+                        program,
+                        importedTypes,
+                        evidence,
+                        tree,
+                        payloadInput,
+                        inout output
+                      );
+                    }
                     // The payload takes the value as any owner does: owned
                     // storage moves in, and a shared reference (a class
                     // handle) is retained, since its binding stays usable.
@@ -23107,19 +23156,33 @@ function lowerMatchTree(
     let labels = Array<String>();
     if (tree.nodes[arm].children.length > 0) {
       const binding = tree.nodes[arm].children[0];
-      if (tree.nodes[binding].kind != ExpressionKind.matchBindingExpression) {
-        throw "native match lowering only supports one direct payload binding yet";
-      }
-      sourcePayloadBinding = tree.nodes[binding].value.copyBytes(
-        0,
-        tree.nodes[binding].value.byteLength
-      );
       emittedPayloadBinding =
         `_z_stage1_match_payload_${armExpressionStart}_${armPosition}`;
       labels.push(emittedPayloadBinding.copyBytes(
         0,
         emittedPayloadBinding.byteLength
       ));
+      if (tree.nodes[binding].kind == ExpressionKind.matchBindingExpression) {
+        sourcePayloadBinding = tree.nodes[binding].value.copyBytes(
+          0,
+          tree.nodes[binding].value.byteLength
+        );
+      } else {
+        // `ready({ status, body: text })`: the payload is held under the
+        // hidden name, as for a direct binding, and each pattern name reads
+        // one of its fields in place. The payload stays the owner.
+        if (callableOwnerIsAsynchronous(program, ownerName)) {
+          throw "native object pattern lowering is synchronous";
+        }
+        for (const pattern of tree.nodes[arm].children) {
+          if (tree.nodes[pattern].kind != ExpressionKind.matchObjectFieldExpression
+            || tree.nodes[pattern].children.length != 1) {
+            throw "native match lowering received a malformed object pattern";
+          }
+          labels.push(forFieldBindingLabel(tree.nodes[pattern].value,
+            tree.nodes[tree.nodes[pattern].children[0]].value));
+        }
+      }
     }
     let children = Array<usize>();
     if (returnValueArms || valueBinding.byteLength > 0) {

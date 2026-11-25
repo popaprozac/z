@@ -9156,7 +9156,7 @@ function appendEnumMatchArmStart(
   output.append(": {\n");
   match (in declaration.statements[arm].type) {
     some(type) => {
-      if (declaration.statements[arm].labels.length != 1) {
+      if (declaration.statements[arm].labels.length < 1) {
         throw "native C emission received a payload arm without one binding";
       }
       appendIndent(inout output, depth + 2);
@@ -9254,6 +9254,26 @@ function appendEnumMatchArmStart(
           declaration.statements[arm].liveFlag
         );
         output.append(" = true;\n");
+      }
+      // An object pattern's names read the payload's fields. Like a borrowed
+      // payload binding, they own nothing: the payload does.
+      const payloadIsPointer = type.kind == LoweredTypeKind.classType
+        || (nicheViewOption && !loadViewValue);
+      let bound: usize = 1;
+      while (bound < declaration.statements[arm].labels.length) {
+        const boundName = forFieldBindingName(declaration.statements[arm].labels[bound]);
+        const boundField = forFieldBindingField(declaration.statements[arm].labels[bound]);
+        if (boundName.byteLength == 0) throw "native C emission received a malformed object pattern";
+        const access = payloadIsPointer ? "->" : ".";
+        appendIndent(inout output, depth + 2);
+        output.append("__attribute__((unused)) const __typeof__(");
+        appendCBindingName(inout output, declaration.statements[arm].labels[0]);
+        output.append(`${access}${boundField}) `);
+        appendCBindingName(inout output, boundName);
+        output.append(" = ");
+        appendCBindingName(inout output, declaration.statements[arm].labels[0]);
+        output.append(`${access}${boundField};\n`);
+        bound = bound + 1;
       }
     }
     none => {}

@@ -1082,6 +1082,28 @@ test("lends an array to a Slice parameter without giving it away", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("names an object pattern native cannot run in an async function", () => {
+  // Stage 0 runs this. Native holds the payload in a local of the arm, and
+  // a frame has no such local for the pattern's names yet.
+  const directory = mkdtempSync("/tmp/z-native-object-pattern-");
+  try {
+    const input = resolve(directory, "main.zs");
+    const source = `import { delay } from "std/time";
+      struct Point { x: i32; y: i32; }
+      async function pick(point: Option<Point>): i32 {
+        await delay(1);
+        return match (point) { some({ x, y }) => x + y; none => 0; };
+      }
+      async function main(): i32 { const total = await pick(Option.some(Point({ x: 2, y: 3 }))); return total - 5; }`;
+    writeFileSync(input, source);
+    check(source, input);
+    const emitted = native("self-host-emit", input);
+    assert.equal(emitted.status, 1, emitted.stdout);
+    assert.match(emitted.stderr, /main\.zs:5:\d+: error\[Z1000\]: an object pattern in a match arm is not executable in an async function in the native compiler yet; bind the payload and read its fields/);
+    assert.doesNotMatch(emitted.stderr, /internal compiler error/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
 test("reports an explicit Map copy native cannot lower as Z1000", () => {
   const directory = mkdtempSync("/tmp/z-native-map-copy-");
   try {

@@ -2642,18 +2642,6 @@ function validateNativeExpressionTree(
           node.line, node.column, 3);
       }
     }
-    if (node.kind == ExpressionKind.matchObjectFieldExpression && !isLoopPatternField(tree, index)) {
-      let length = node.value.byteLength;
-      if (length == 0) length = 1;
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        "object-destructuring match patterns are not executable in the native compiler yet",
-        node.line,
-        node.column,
-        length
-      );
-    }
     if (
       node.kind == ExpressionKind.memberExpression
       && node.optionalAccess
@@ -3134,6 +3122,14 @@ function validateLoopValuePosition(
                 `a value-producing ${subject} loop is not executable here in the native compiler yet; bind it with \`const\` or \`let\` first`,
                 tree.nodes[node].line, tree.nodes[node].column, subject.byteLength);
             }
+          }
+          // An object pattern's names read a payload the arm holds in a local;
+          // a frame has no such local for them yet.
+          if (asynchronous && tree.nodes[node].kind == ExpressionKind.matchObjectFieldExpression
+            && !isLoopPatternField(tree, node)) {
+            throw loweringBoundary(path, "Z1000",
+              "an object pattern in a match arm is not executable in an async function in the native compiler yet; bind the payload and read its fields",
+              tree.nodes[node].line, tree.nodes[node].column, 1);
           }
           if (tree.nodes[node].kind == ExpressionKind.ifExpression) {
             if (asynchronous) {
