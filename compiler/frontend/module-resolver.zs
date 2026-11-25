@@ -1426,13 +1426,6 @@ function closedSelectTarget(): String {
   return "__z_native_no_select_target";
 }
 
-function closeSelectTarget(inout bindings: Array<NativeValueBinding>): void {
-  if (!selectHasTarget(bindings)) return;
-  const name = loopSelectTypeBindingName();
-  const closed = closedSelectTarget();
-  addValueBinding(inout bindings, name, closed);
-}
-
 function selectHasTarget(in bindings: Array<NativeValueBinding>): boolean {
   const name = loopSelectTypeBindingName();
   let index = bindings.length;
@@ -2015,21 +2008,67 @@ function requireSelectedArmValue(
   const last = arena.nodes[armStatement].children[arena.nodes[armStatement].children.length - 1];
   if (arena.nodes[last].kind != StatementKind.expressionStatement) return;
   // Only now is it worth finding out which kind of match this is.
-  if (matchNode == tree.root) {
-    for (const statement of arena.nodes) {
-      if (statement.kind != StatementKind.matchStatement) continue;
-      match (in statement.expression) {
-        some(syntax) => match (in syntax.tree) {
-          some(owned) => {
-            if (owned.nodes[owned.root].offset == tree.nodes[matchNode].offset) return;
-          }
-          none => {}
+  if (matchIsStatement(arena, tree, matchNode)) return;
+  try requireSelectedBlockValue(module, arena, last, armType);
+}
+
+// Whether a match is a `match` statement, whose arms are statements, and not
+// a value. The arena is searched for it, so ask only when an arm needs it.
+function matchIsStatement(in arena: StatementArena, in tree: ExpressionTree, matchNode: usize): boolean {
+  if (matchNode != tree.root) return false;
+  for (const statement of arena.nodes) {
+    if (statement.kind != StatementKind.matchStatement) continue;
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(owned) => {
+          if (owned.nodes[owned.root].offset == tree.nodes[matchNode].offset) return true;
         }
         none => {}
       }
+      none => {}
     }
   }
-  try requireSelectedBlockValue(module, arena, last, armType);
+  return false;
+}
+
+// Whether a statement holds a `select` of its own: in its blocks, branches,
+// and loops, or in the arms of a `match` statement among them.
+function statementHoldsSelect(in arena: StatementArena, index: usize): boolean {
+  if (arena.nodes[index].kind == StatementKind.selectStatement) return true;
+  if (arena.nodes[index].kind == StatementKind.matchStatement) {
+    match (in arena.nodes[index].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => for (const arm of tree.nodes[tree.root].children) {
+          if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+          for (const armStatement of tree.nodes[arm].statements) {
+            if (statementHoldsSelect(arena, armStatement)) return true;
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  for (const child of arena.nodes[index].children) {
+    if (statementHoldsSelect(arena, child)) return true;
+  }
+  return false;
+}
+
+// Whether a value match's arm, written as a block, has a `select` before
+// its last statement or inside it: the arm is then a value block that those
+// selects answer.
+function armSelectsEarly(in arena: StatementArena, armStatement: usize): boolean {
+  if (arena.nodes[armStatement].kind != StatementKind.blockStatement) return false;
+  const count = arena.nodes[armStatement].children.length;
+  let position: usize = 0;
+  while (position < count) {
+    const child = arena.nodes[armStatement].children[position];
+    const lastSelect = position + 1 == count && arena.nodes[child].kind == StatementKind.selectStatement;
+    if (!lastSelect && statementHoldsSelect(arena, child)) return true;
+    position = position + 1;
+  }
+  return false;
 }
 
 function inferMatchArmStatementType(
@@ -3219,6 +3258,14 @@ function inferMatchExpressionNodeType(
       );
     const statements = copyIndices(tree.nodes[armIndex].statements);
     let armType = "";
+    // A value match's arm written as a block is a value block: a `select`
+    // anywhere in it gives the arm its value.
+    const armIsValueBlock = statements.length == 1 && armSelectsEarly(arena, statements[0])
+      && !matchIsStatement(arena, tree, index);
+    if (armIsValueBlock) {
+      const armSelectBinding = loopSelectTypeBindingName();
+      addValueBinding(inout armBindings, armSelectBinding, expectedType);
+    }
     if (statements.length == 1) {
       armType = try inferMatchArmStatementType(
         module,
@@ -3233,6 +3280,11 @@ function inferMatchExpressionNodeType(
         inout evidence
       );
       try requireSelectedArmValue(module, arena, tree, index, statements[0], armType);
+      if (armIsValueBlock) {
+        const armBlock = copyIndices(arena.nodes[statements[0]].children);
+        armType = try valueBlockType(module, modules, moduleIndex, arena, armBlock, armType, expectedType,
+          evidence);
+      }
     }
     if (optionalViewSubject && subjectRoot.byteLength > 0) {
       setValueBindingOwnership(
@@ -9283,9 +9335,11 @@ function inferExpressionNodeKind(
     const statements = copyIndices(node.statements);
     if (statements.length == 0) return "";
     let blockBindings = copyValueBindings(bindings);
-    // The block's value is its last statement. A `select` before that would
-    // leave a loop value from inside this one, which nothing runs.
-    closeSelectTarget(inout blockBindings);
+    // A `select` anywhere in the block's own statements gives the block its
+    // value and leaves it: the block is the nearest value construct.
+    const expectedType = contextualExpectedType(bindings, tree, index);
+    const blockSelectBinding = loopSelectTypeBindingName();
+    addValueBinding(inout blockBindings, blockSelectBinding, expectedType);
     const blockBindingIndex = blockBindings.length;
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     let statementIndex: usize = 0;
@@ -9307,7 +9361,14 @@ function inferExpressionNodeKind(
         inout evidence,
         expectedReturn
       );
-      if (!continues) return "__z_never";
+      if (!continues) {
+        // Every path through this statement gave a value or left the
+        // function; what follows it in the block cannot run.
+        const leftValue = try valueBlockLeftEarly(module, modules, moduleIndex, arena, statements,
+          statementIndex, expectedType, evidence);
+        if (leftValue != "__z_never") copyBindingFlowStates(inout bindings, blockBindings);
+        return leftValue;
+      }
       statementIndex = statementIndex + 1;
     }
     releaseUnusedViewBindings(
@@ -9317,8 +9378,7 @@ function inferExpressionNodeKind(
       blockBindingIndex,
       inout blockBindings
     );
-    const expectedType = contextualExpectedType(bindings, tree, index);
-    const result = try inferMatchArmStatementType(
+    const lastValue = try inferMatchArmStatementType(
       module,
       modules,
       moduleIndex,
@@ -9330,7 +9390,9 @@ function inferExpressionNodeKind(
       inout blockBindings,
       inout evidence
     );
-    try requireSelectedBlockValue(module, arena, statements[statements.length - 1], result);
+    try requireSelectedBlockValue(module, arena, statements[statements.length - 1], lastValue);
+    const result = try valueBlockType(module, modules, moduleIndex, arena, statements, lastValue, expectedType,
+      evidence);
     const resultOwner = storedViewOwnerForStatement(
       arena,
       statements[statements.length - 1],
@@ -16079,6 +16141,103 @@ function loopSelectExpectation(in elseType: String, in expectedType: String): St
   return copy elseType;
 }
 
+// A value block whose statement at `position` never continues: a `select`
+// there ends the block with statements still after it, which is an error;
+// anything else (every branch selected, or returned) leaves the type to the
+// selects before it.
+function valueBlockLeftEarly(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  position: usize,
+  in expectedType: String,
+  in evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  if (arena.nodes[statements[position]].kind == StatementKind.selectStatement) {
+    const next = statements[position + 1];
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "nothing may follow `select` in its block: it leaves the block",
+      arena.nodes[next].line, arena.nodes[next].column);
+  }
+  let reached = Array<usize>();
+  let index: usize = 0;
+  while (index <= position) {
+    reached.push(statements[index]);
+    index = index + 1;
+  }
+  // No select among them: every path left the function.
+  let selected = "";
+  try unifyLoopValueSelects(module, modules, moduleIndex, arena, reached, evidence, inout selected);
+  if (selected.byteLength == 0) return "__z_never";
+  if (expectedType.byteLength > 0) return copy expectedType;
+  return selected;
+}
+
+// Whether control never runs past a statement: it selects, returns, throws,
+// breaks, or continues, or every branch of it does.
+function statementLeavesBlock(in arena: StatementArena, index: usize): boolean {
+  const kind = arena.nodes[index].kind;
+  if (kind == StatementKind.selectStatement || kind == StatementKind.returnStatement
+    || kind == StatementKind.throwStatement || kind == StatementKind.breakStatement
+    || kind == StatementKind.continueStatement) return true;
+  if (kind == StatementKind.blockStatement) {
+    if (arena.nodes[index].children.length == 0) return false;
+    return statementLeavesBlock(arena, arena.nodes[index].children[arena.nodes[index].children.length - 1]);
+  }
+  if (kind == StatementKind.ifStatement) {
+    if (arena.nodes[index].children.length < 2) return false;
+    return statementLeavesBlock(arena, arena.nodes[index].children[0])
+      && statementLeavesBlock(arena, arena.nodes[index].children[1]);
+  }
+  return false;
+}
+
+// The type a value block gives: the one type its last statement and the
+// `select` statements before it agree on. A last statement that returns or
+// throws gives none; one that just ends leaves a path with no value.
+function valueBlockType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  in lastValue: String,
+  in expectedType: String,
+  in evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const last = statements[statements.length - 1];
+  const lastKind = arena.nodes[last].kind;
+  const givesValue = lastKind == StatementKind.selectStatement
+    || lastKind == StatementKind.expressionStatement || lastKind == StatementKind.matchStatement;
+  // `break` and `continue` leave the block for the loop around it.
+  const leaves = lastValue == "__z_never" || (!givesValue && statementLeavesBlock(arena, last));
+  if (!givesValue && !leaves && lastKind != StatementKind.blockStatement) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "a value-producing block must `select` a value on every path",
+      arena.nodes[last].line, arena.nodes[last].column);
+  }
+  let earlier = Array<usize>();
+  let index: usize = 0;
+  while (index + 1 < statements.length) {
+    earlier.push(statements[index]);
+    index = index + 1;
+  }
+  // A last statement that is not itself the value may hold the selects.
+  if (!givesValue) earlier.push(last);
+  if (leaves || lastValue.byteLength == 0) {
+    let selected = "";
+    try unifyLoopValueSelects(module, modules, moduleIndex, arena, earlier, evidence, inout selected);
+    if (selected.byteLength == 0) return leaves ? "__z_never" : copy lastValue;
+    if (expectedType.byteLength > 0) return copy expectedType;
+    return selected;
+  }
+  let agreed = copy lastValue;
+  try unifyLoopValueSelects(module, modules, moduleIndex, arena, earlier, evidence, inout agreed);
+  return copy lastValue;
+}
+
 // The type a loop value gives: all the values it can give agree on one type.
 // A path that leaves the function instead gives none, as for `if` and `match`
 // values. With no annotation and an `else` block that only leaves, the type
@@ -16166,8 +16325,9 @@ function recordLoopPatternBinding(
 }
 
 // A loop value's body is left only with `select`: a `break` would leave the
-// loop without a value. A statement loop inside it is not the loop value, so
-// a `select` there has nothing to leave. Stage 0 has both rules.
+// loop without a value (Stage 0 has the same rule). A `break` in a statement
+// loop inside it leaves that loop, and a `select` there still answers the
+// loop value, which is the nearest value construct.
 function validateLoopValueBody(
   in module: ParsedModule,
   in arena: StatementArena,
@@ -16179,10 +16339,6 @@ function validateLoopValueBody(
     if (statement.kind == StatementKind.breakStatement && !nested) {
       throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
         "break cannot exit a value-producing loop without a value", statement.line, statement.column);
-    }
-    if (statement.kind == StatementKind.selectStatement && nested) {
-      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-        "select requires an enclosing value-producing block", statement.line, statement.column);
     }
     if (statement.kind == StatementKind.matchStatement) {
       match (in statement.expression) {

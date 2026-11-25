@@ -795,7 +795,8 @@ test("rejects a select with no value to give in both compilers", () => {
       return 0;
     }
   `, message, message, ["self-host-resolve"]);
-  // Only an arm block's final `select` is the arm's value.
+  // Stage 0 takes only an arm block's final `select`. Native gives an
+  // earlier one to the arm as well, and names that it cannot run it yet.
   rejects(`
     enum Kind { one, two }
     function main(): i32 {
@@ -811,7 +812,8 @@ test("rejects a select with no value to give in both compilers", () => {
       };
       return value;
     }
-  `, message, message, ["self-host-resolve"]);
+  `, message, /main\.zs:9:\d+: error\[Z1000\]: a `select` before the end of a match arm's block is not executable in the native compiler yet; make it the block's last statement/,
+    ["self-host-emit"]);
   // A statement-form scope has no value.
   rejects(`
     async function main(): i32 {
@@ -875,14 +877,9 @@ test("reports a match value native cannot place as Z1000", () => {
 
 test("keeps a loop value's rules and names where native cannot run one", () => {
   const loop = (body: string) => `while (n < 3) { n = n + 1; ${body} } else { select 1; }`;
-  // The loop is left only with a value, and only by its own `select`.
+  // The loop is left only with a value.
   rejects(`function main(): i32 { let n = 0; const v = ${loop("if (n == 2) break;")}; return v; }`,
     /break cannot exit a value-producing loop without a value/);
-  rejects(`function main(): i32 {
-      let n = 0;
-      const v = ${loop("let m = 0; while (m < 2) { m = m + 1; if (m == 1) { select 5; } }")};
-      return v;
-    }`, /select requires an enclosing value-producing block/);
   // An async function's frame does not run one: the same rule as Stage 0.
   rejects(`import { delay } from "std/time";
     async function pick(): i32 { let n = 0; await delay(1); const v = ${loop("if (n == 2) { select 7; }")}; return v; }
@@ -958,17 +955,6 @@ test("keeps an if value's rules and names where native cannot run one", () => {
         async function pick(flag: boolean): i32 { await delay(1); const v = if (flag) { select 1; } else { select 2; }; return v; }
         async function main(): i32 { const v = await pick(true); return v - 1; }`,
         /main\.zs:2:\d+: error\[Z1000\]: a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement/],
-      // A `select` before a branch's end would leave an enclosing loop
-      // value from inside the if value. Stage 0 runs it; native names it.
-      [`function main(): i32 {
-          let n = 0;
-          const v = while (n < 3) {
-            n = n + 1;
-            const w = if (n == 2) { if (n > 1) { select 9; } select 1; } else { select 2; };
-            if (w == 9) { select w; }
-          } else { select 0; };
-          return v;
-        }`, /main\.zs:5:\d+: (error: )?select requires an enclosing value-producing block/],
     ];
     for (const [source, message] of cases) {
       writeFileSync(input, source);
@@ -976,6 +962,65 @@ test("keeps an if value's rules and names where native cannot run one", () => {
       assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
       assert.match(emitted.stderr, message, source);
       assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("gives a select to the nearest value construct and keeps a value block's rules", () => {
+  const directory = mkdtempSync("/tmp/z-native-select-nearest-");
+  try {
+    const input = resolve(directory, "main.zs");
+    // An arm of a `match` statement is not a value: its `select` answers
+    // the loop around it, in both compilers.
+    const searched = `import console from "std/console";
+      enum Kind { one, two, three }
+      function pick(in kinds: Array<Kind>): i32 {
+        const found = for (const kind of kinds) {
+          match (kind) {
+            one => { continue; }
+            two => { select 2; }
+            three => { select 3; }
+          }
+        } else {
+          select 0;
+        };
+        return found;
+      }
+      function main(): i32 {
+        let kinds = Array<Kind>(); kinds.push(Kind.one); kinds.push(Kind.three); kinds.push(Kind.two);
+        const found = pick(kinds);
+        console.log(\`found \${found}\`);
+        return 0;
+      }`;
+    writeFileSync(input, searched);
+    execute(compileToC(searched, input), "found 3\n");
+    const searchedEmit = native("self-host-emit", input);
+    assert.equal(searchedEmit.status, 0, searchedEmit.stderr);
+    execute(searchedEmit.stdout, "found 3\n");
+    const loop = (rest: string) => `let n = 0; const v = while (n < 3) { n = n + 1; if (n == 2) { select 5; } } else { ${rest} };`;
+    const cases: [string, RegExp][] = [
+      // `select` leaves its block, so nothing in the block runs after it.
+      [`const v = if (flag) { select 1; const x = 2; } else { select 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [loop("select 1; n = 2;"),
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      // A guard's `select` does not cover the path that falls past it.
+      [`const v = if (flag) { if (flag) { select 1; } } else { select 2; };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [loop("if (n > 5) { select 1; }"),
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      // Every `select` of a construct gives the construct's type.
+      [`const v: String = if (flag) { if (flag) { select 1; } select "x"; } else { select "y"; };`,
+        /main\.zs:\d+:\d+: (error: )?expected String, found i32/],
+    ];
+    for (const [body, message] of cases) {
+      writeFileSync(input, `function main(): i32 { const flag = true; ${body} return 0; }`);
+      for (const command of ["self-host-resolve", "self-host-emit"] as const) {
+        const result = native(command, input);
+        assert.equal(result.status, 1, `${body}: ${result.stdout}`);
+        assert.match(result.stderr, message, body);
+        assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+      }
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);

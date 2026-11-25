@@ -9711,6 +9711,21 @@ function appendStatement(
       );
       return;
     }
+    // An `if` value with a `select` before a branch's end: the `if`, then
+    // the label that `select` jumps to once it has stored the value.
+    if (labelsContain(declaration.statements[index].labels, "if-value")
+      && declaration.statements[index].name.byteLength > 0) {
+      appendIndent(inout output, depth);
+      output.append("{\n");
+      for (const child of declaration.statements[index].children) {
+        try appendStatement(inout output, declaration, child, depth + 1);
+      }
+      appendIndent(inout output, depth);
+      output.append("}\n");
+      appendIndent(inout output, depth);
+      output.append(`${declaration.statements[index].name}: __attribute__((unused));\n`);
+      return;
+    }
     // A loop value: the loop, then its `else` block, then the label every
     // `select` jumps to once it has stored the value.
     if (labelsContain(declaration.statements[index].labels, "loop-value")) {

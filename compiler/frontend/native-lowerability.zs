@@ -3069,6 +3069,79 @@ function matchValueHasPlace(
   return true;
 }
 
+// The first `select` a statement holds of its own, or the node count.
+function heldSelect(in body: StatementArena, index: usize): usize {
+  if (body.nodes[index].kind == StatementKind.selectStatement) return index;
+  if (body.nodes[index].kind == StatementKind.matchStatement) {
+    match (in body.nodes[index].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => for (const arm of tree.nodes[tree.root].children) {
+          if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+          for (const armStatement of tree.nodes[arm].statements) {
+            const found = heldSelect(body, armStatement);
+            if (found < body.nodes.length) return found;
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  for (const child of body.nodes[index].children) {
+    const found = heldSelect(body, child);
+    if (found < body.nodes.length) return found;
+  }
+  return body.nodes.length;
+}
+
+// A value match's arm written as a block gives its value with its last
+// `select`. One before that, which would leave the arm early, has no
+// lowering yet; in an `if` value's branch it has.
+function validateArmEarlySelects(
+  in path: String,
+  in body: StatementArena,
+  index: usize,
+  second: boolean
+): void throws ModuleResolveError {
+  const syntax = second ? copy body.nodes[index].secondExpression : copy body.nodes[index].expression;
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let node: usize = 0;
+        while (node < tree.nodes.length) {
+          const armOfValue = tree.nodes[node].kind == ExpressionKind.matchExpression
+            && !(!second && body.nodes[index].kind == StatementKind.matchStatement && node == tree.root);
+          if (armOfValue) {
+            for (const arm of tree.nodes[node].children) {
+              if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+              for (const armBody of tree.nodes[arm].statements) {
+                if (body.nodes[armBody].kind != StatementKind.blockStatement) continue;
+                const count = body.nodes[armBody].children.length;
+                let position: usize = 0;
+                while (position < count) {
+                  const child = body.nodes[armBody].children[position];
+                  const lastSelect = position + 1 == count
+                    && body.nodes[child].kind == StatementKind.selectStatement;
+                  const early = lastSelect ? body.nodes.length : heldSelect(body, child);
+                  if (early < body.nodes.length) {
+                    throw loweringBoundary(path, "Z1000",
+                      "a `select` before the end of a match arm's block is not executable in the native compiler yet; make it the block's last statement",
+                      body.nodes[early].line, body.nodes[early].column, 6);
+                  }
+                  position = position + 1;
+                }
+              }
+            }
+          }
+          node = node + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
 // The `if` that starts the chain an `else if` continues.
 function ifValueChainStart(in tree: ExpressionTree, node: usize): usize {
   let first = node;
@@ -3313,6 +3386,8 @@ function validateNativeBody(
     }
     try validateValueScopePosition(path, body, statementIndex, false);
     try validateValueScopePosition(path, body, statementIndex, true);
+    try validateArmEarlySelects(path, body, statementIndex, false);
+    try validateArmEarlySelects(path, body, statementIndex, true);
     try validateLoopValuePosition(path, body, statementIndex, false, asynchronous, armValues[statementIndex]);
     try validateLoopValuePosition(path, body, statementIndex, true, asynchronous, false);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, false, armValues[statementIndex]);

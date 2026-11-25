@@ -7132,7 +7132,9 @@ function planNestedPreludeSequence(
   inout liveFlags: Array<LoweredLiveFlag>,
   forceMoveLiveGuards: boolean,
   insideLoop: boolean,
-  in loopCleanups: Array<LoweredCleanup>
+  in loopCleanups: Array<LoweredCleanup>,
+  insideValue: boolean,
+  in valueCleanups: Array<LoweredCleanup>
 ): Array<LoweredCleanup> throws String {
   let active = Array<LoweredCleanup>();
   appendCleanupCopies(inout active, inherited);
@@ -7186,7 +7188,9 @@ function planNestedPreludeSequence(
           branchRoots,
           active,
           expressions, moveIndex, inout statements, inout liveFlags,
-          forceMoveLiveGuards, insideLoop, loopCleanups
+          forceMoveLiveGuards, insideLoop, loopCleanups,
+          insideValue,
+          valueCleanups
         );
         appendStatementCleanupCopies(
           inout statements,
@@ -7199,13 +7203,13 @@ function planNestedPreludeSequence(
       try planCleanupStatement(program, importedTypes, evidence, arena,
         ownerName, sourceIndex, loweredMatch, active, expressions, moveIndex,
         inout statements, inout liveFlags, forceMoveLiveGuards, insideLoop,
-        loopCleanups);
+        loopCleanups, insideValue, valueCleanups);
     } else if (loweredStatementHasLabel(statements[local], "nested-scope")) {
       // The scope's body is planned with its local, as a whole initializer's is.
       try planCleanupStatement(program, importedTypes, evidence, arena,
         ownerName, sourceIndex, local, active, expressions, moveIndex,
         inout statements, inout liveFlags, forceMoveLiveGuards, insideLoop,
-        loopCleanups);
+        loopCleanups, insideValue, valueCleanups);
     } else if (loweredStatementHasLabel(statements[local], "nested-spill")) {
       // An operand run ahead of a match value: a local with its initializer.
     } else {
@@ -7255,7 +7259,9 @@ function planMatchCleanup(
   inout liveFlags: Array<LoweredLiveFlag>,
   forceMoveLiveGuards: boolean,
   insideLoop: boolean,
-  in loopCleanups: Array<LoweredCleanup>
+  in loopCleanups: Array<LoweredCleanup>,
+  insideValue: boolean,
+  in valueCleanups: Array<LoweredCleanup>
 ): void throws String {
   match (in source) {
     some(syntax) => {
@@ -7367,6 +7373,9 @@ function planMatchCleanup(
             let armLoopCleanups = Array<LoweredCleanup>();
             appendCleanupCopies(inout armLoopCleanups, loopCleanups);
             if (insideLoop) appendCleanupCopies(inout armLoopCleanups, patternCleanups);
+            let armValueCleanups = Array<LoweredCleanup>();
+            appendCleanupCopies(inout armValueCleanups, valueCleanups);
+            if (insideValue) appendCleanupCopies(inout armValueCleanups, patternCleanups);
             const introduced = try planCleanupSequence(
               program,
               importedTypes,
@@ -7382,7 +7391,9 @@ function planMatchCleanup(
               inout liveFlags,
               forceMoveLiveGuards,
               insideLoop,
-              armLoopCleanups
+              armLoopCleanups,
+              insideValue,
+              armValueCleanups
             );
             if (
               sequenceFallsThrough(arena, sourceRoots)
@@ -7423,7 +7434,9 @@ function planCleanupStatement(
   inout liveFlags: Array<LoweredLiveFlag>,
   forceMoveLiveGuards: boolean,
   insideLoop: boolean,
-  in loopCleanups: Array<LoweredCleanup>
+  in loopCleanups: Array<LoweredCleanup>,
+  insideValue: boolean,
+  in valueCleanups: Array<LoweredCleanup>
 ): void throws String {
   if (
     statements[loweredIndex].kind == LoweredStatementKind.blockStatement
@@ -7465,7 +7478,9 @@ function planCleanupStatement(
       normalizedRoots,
       preludeLive,
       expressions, moveIndex, inout statements, inout liveFlags,
-      forceMoveLiveGuards, insideLoop, loopCleanups
+      forceMoveLiveGuards, insideLoop, loopCleanups,
+      insideValue,
+      valueCleanups
     );
     let finalLive = Array<LoweredCleanup>();
     appendCleanupCopies(inout finalLive, live);
@@ -7488,7 +7503,9 @@ function planCleanupStatement(
       inout liveFlags,
       forceMoveLiveGuards,
       insideLoop,
-      loopCleanups
+      loopCleanups,
+      insideValue,
+      valueCleanups
     );
     if (loweredSequenceFallsThrough(
       statements,
@@ -7531,9 +7548,14 @@ function planCleanupStatement(
   }
   // A value scope's `select` leaves the scope: it releases what the scope
   // declared so far, once the scope has joined its children.
-  if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")
-    || loweredStatementHasLabel(statements[loweredIndex], "loop-select")) {
+  if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")) {
     appendStatementCleanupCopies(inout statements, loweredIndex, loopCleanups);
+    return;
+  }
+  // A `select` leaves its value construct: it releases what the construct
+  // declared so far, however many loops inside it the `select` sits in.
+  if (loweredStatementHasLabel(statements[loweredIndex], "loop-select")) {
+    appendStatementCleanupCopies(inout statements, loweredIndex, valueCleanups);
     return;
   }
   // An `if` value: planned as the `if` statement it is. As a binding's value
@@ -7563,9 +7585,11 @@ function planCleanupStatement(
         some(tree) => {
           let extended = copy arena;
           const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+          // The value construct begins here: nothing of it is declared yet.
+          const enteredValue = Array<LoweredCleanup>();
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, branch,
             loweredIf, ifLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
-            insideLoop, loopCleanups);
+            insideLoop, loopCleanups, true, enteredValue);
         }
         none => throw "native cleanup planning lost an if value's source";
       }
@@ -7593,12 +7617,13 @@ function planCleanupStatement(
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
           const extended = try loopValueArena(arena, tree);
+          const enteredValue = Array<LoweredCleanup>();
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 1,
             loweredLoop, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
-            insideLoop, loopCleanups);
+            insideLoop, loopCleanups, true, enteredValue);
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 2,
             loweredElse, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
-            insideLoop, loopCleanups);
+            insideLoop, loopCleanups, true, enteredValue);
         }
         none => throw "native cleanup planning lost a loop value's source";
       }
@@ -7629,7 +7654,9 @@ function planCleanupStatement(
     const scopeLeaves = Array<LoweredCleanup>();
     const unusedAtBlockEnd = try planCleanupSequence(
       program, importedTypes, evidence, arena, ownerName, scopeSource, scopeLowered, scopeLive,
-      expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards, true, scopeLeaves
+      expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards, true, scopeLeaves,
+      insideValue,
+      valueCleanups
     );
     return;
   }
@@ -7661,7 +7688,9 @@ function planCleanupStatement(
       inout liveFlags,
       forceMoveLiveGuards,
       insideLoop,
-      loopCleanups
+      loopCleanups,
+      insideValue,
+      valueCleanups
     );
     return;
   }
@@ -7670,12 +7699,12 @@ function planCleanupStatement(
       try planMatchCleanup(arena.nodes[sourceIndex].secondExpression,
         program, importedTypes, evidence, arena, ownerName, sourceIndex,
         loweredIndex, live, expressions, moveIndex, inout statements,
-        inout liveFlags, forceMoveLiveGuards, insideLoop, loopCleanups);
+        inout liveFlags, forceMoveLiveGuards, insideLoop, loopCleanups, insideValue, valueCleanups);
     } else {
       try planMatchCleanup(arena.nodes[sourceIndex].expression,
         program, importedTypes, evidence, arena, ownerName, sourceIndex,
         loweredIndex, live, expressions, moveIndex, inout statements,
-        inout liveFlags, forceMoveLiveGuards, insideLoop, loopCleanups);
+        inout liveFlags, forceMoveLiveGuards, insideLoop, loopCleanups, insideValue, valueCleanups);
     }
     return;
   }
@@ -7706,7 +7735,9 @@ function planCleanupStatement(
       inout liveFlags,
       forceMoveLiveGuards,
       insideLoop,
-      loopCleanups
+      loopCleanups,
+      insideValue,
+      valueCleanups
     );
     if (
       sequenceFallsThrough(arena, sourceChildren)
@@ -7753,7 +7784,9 @@ function planCleanupStatement(
         insideLoop
           || arena.nodes[sourceIndex].kind == StatementKind.whileStatement
           || arena.nodes[sourceIndex].kind == StatementKind.forStatement,
-        childLoopCleanups
+        childLoopCleanups,
+        insideValue,
+        valueCleanups
       );
       childIndex = childIndex + 1;
     }
@@ -7775,12 +7808,19 @@ function planCleanupSequence(
   inout liveFlags: Array<LoweredLiveFlag>,
   forceMoveLiveGuards: boolean,
   insideLoop: boolean,
-  in inheritedLoopCleanups: Array<LoweredCleanup>
+  in inheritedLoopCleanups: Array<LoweredCleanup>,
+  insideValue: boolean,
+  in inheritedValueCleanups: Array<LoweredCleanup>
 ): Array<LoweredCleanup> throws String {
   let live = Array<LoweredCleanup>();
   appendCleanupCopies(inout live, inherited);
   let loopCleanups = Array<LoweredCleanup>();
   appendCleanupCopies(inout loopCleanups, inheritedLoopCleanups);
+  // What a `select` releases when it leaves its value construct: everything
+  // declared since the construct began, across the loops inside it. A loop
+  // starts its own list for `break` and `continue`; this one keeps going.
+  let valueCleanups = Array<LoweredCleanup>();
+  appendCleanupCopies(inout valueCleanups, inheritedValueCleanups);
   let introduced = Array<LoweredCleanup>();
   let rootIndex: usize = 0;
   while (rootIndex < sourceRoots.length) {
@@ -7879,6 +7919,7 @@ function planCleanupSequence(
               });
               live.push(copyCleanup(cleanup));
               if (insideLoop) loopCleanups.push(copyCleanup(cleanup));
+              if (insideValue) valueCleanups.push(copyCleanup(cleanup));
               introduced.push(move cleanup);
             }
           }
@@ -7956,6 +7997,7 @@ function planCleanupSequence(
           });
           live.push(copyCleanup(cleanup));
           if (insideLoop) loopCleanups.push(copyCleanup(cleanup));
+          if (insideValue) valueCleanups.push(copyCleanup(cleanup));
           introduced.push(move cleanup);
         }
       }
@@ -7988,7 +8030,9 @@ function planCleanupSequence(
       inout liveFlags,
       forceMoveLiveGuards,
       insideLoop,
-      loopCleanups
+      loopCleanups,
+      insideValue,
+      valueCleanups
     );
     rootIndex = rootIndex + 1;
   }
@@ -22542,8 +22586,15 @@ function lowerValueDestination(
       }
       // An `if` value as an arm's value gives the arm's destination its value.
       if (tree.nodes[root].kind == ExpressionKind.ifExpression) {
+        let armTypeName = "";
+        if (!returnValue) {
+          match (namedValueTypeName(program, evidence, ownerName, valueBinding, expression.offset)) {
+            some(name) => armTypeName = move name;
+            none => {}
+          }
+        }
         return try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
-          returnValue, valueBinding, inout expressions, inout statements);
+          returnValue, valueBinding, armTypeName, inout expressions, inout statements);
       }
       if (
         tree.nodes[root].kind == ExpressionKind.tryExpression
@@ -25157,7 +25208,9 @@ function completeNativeClosureBlocks(
         program, importedTypes, evidence, arena, ownerName,
         sourceStatements, loweredStatements, inherited,
         expressions, closureMoveIndex, inout statements,
-        inout closureLiveFlags, false, false, loopCleanups
+        inout closureLiveFlags, false, false, loopCleanups,
+        false,
+        loopCleanups
       );
       attachMoveLiveFlagsRange(
         inout expressions, closureLiveFlags,
@@ -25573,6 +25626,8 @@ function completeNativeClosureBlocks(
         inout workerLiveFlags,
         false,
         false,
+        loopCleanups,
+        false,
         loopCleanups
       );
       if (
@@ -25725,6 +25780,8 @@ function completeNativeClosureBlocks(
         inout poolLiveFlags,
         false,
         false,
+        loopCleanups,
+        false,
         loopCleanups
       );
       attachMoveLiveFlagsRange(
@@ -25861,6 +25918,8 @@ function completeNativeClosureBlocks(
       inout statements,
       inout mutexLiveFlags,
       false,
+      false,
+      loopCleanups,
       false,
       loopCleanups
     );
@@ -29226,6 +29285,7 @@ function lowerIfValueBlock(
   in tree: ExpressionTree,
   returns: boolean,
   in binding: String,
+  in bindingTypeName: String,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
@@ -29240,14 +29300,76 @@ function lowerIfValueBlock(
   collectIfValueSelects(extended, branch, inout childContext.valueSelects);
   childContext.valueSelectReturns = returns;
   childContext.valueSelectBinding = copy binding;
+  // A `select` before a branch's end gives the `if` its value from where it
+  // is and leaves it: it stores and jumps past the `if`, or returns.
+  let early = Array<usize>();
+  collectIfValueEarlySelects(extended, branch, childContext.valueSelects, inout early);
+  childContext.scopeSelects = Array<usize>();
+  let exit = "";
+  if (early.length > 0 && returns) {
+    for (const selected of early) {
+      childContext.valueSelects.push(selected);
+    }
+  } else if (early.length > 0) {
+    if (bindingTypeName.byteLength == 0) throw "native value-producing if lost the type its early select gives";
+    exit = `_z_stage1_if_value_${tree.nodes[tree.root].offset}`;
+    childContext.scopeSelects = move early;
+    childContext.scopeSelectName = copy binding;
+    childContext.scopeSelectType = copy bindingTypeName;
+    childContext.scopeSelectAttempted = false;
+    childContext.scopeSelectExit = copy exit;
+  }
   const loweredIf = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
     childContext, branch, inout expressions, inout statements);
   let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
+  block.name = move exit;
   block.labels.push("if-value");
   block.children.push(loweredIf);
   const blockIndex = statements.length;
   statements.push(move block);
   return blockIndex;
+}
+
+// The `select` statements in an `if` value's branches that are not a
+// branch's last statement: in its nested blocks, branches, and loops, and in
+// the arms of a `match` statement among them.
+function collectIfValueEarlySelects(
+  in arena: StatementArena,
+  index: usize,
+  in last: Array<usize>,
+  inout early: Array<usize>
+): void {
+  for (const branch of arena.nodes[index].children) {
+    if (arena.nodes[branch].kind == StatementKind.ifStatement) {
+      collectIfValueEarlySelects(arena, branch, last, inout early);
+      continue;
+    }
+    let found = Array<usize>();
+    const statements = copy arena.nodes[branch].children;
+    collectLoopValueSelects(arena, statements, inout found);
+    for (const selected of found) {
+      let ends = false;
+      for (const final of last) {
+        if (final == selected) ends = true;
+      }
+      if (!ends) early.push(selected);
+    }
+  }
+}
+
+// The checked type of a binding a value construct initializes: its
+// annotation, or the type the checker recorded for it.
+function checkedBindingTypeName(in arena: StatementArena, in evidence: ModuleSemanticEvidence, index: usize): String {
+  let typeName = "";
+  match (in arena.nodes[index].typeAnnotation) {
+    some(annotation) => typeName = copy annotation.name;
+    none => {}
+  }
+  for (const binding of evidence.bindingResolutions) {
+    if (typeName.byteLength == 0 && binding.offset == arena.nodes[index].nameOffset
+      && binding.name == arena.nodes[index].name) typeName = copy binding.typeName;
+  }
+  return typeName;
 }
 
 // `const x = if ...;` declares the binding without a value and runs the `if`
@@ -29267,8 +29389,9 @@ function lowerIfValue(
 ): usize throws String {
   const returns = arena.nodes[index].kind == StatementKind.returnStatement;
   const binding = returns ? "" : copy arena.nodes[index].name;
+  const bindingTypeName = returns ? "" : checkedBindingTypeName(arena, evidence, index);
   const blockIndex = try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
-    returns, binding, inout expressions, inout statements);
+    returns, binding, bindingTypeName, inout expressions, inout statements);
   if (returns) return blockIndex;
   const type = try lowerBindingType(program, importedTypes, evidence, arena, ownerName, index);
   let local = emptyLoweredStatement(LoweredStatementKind.localStatement);
@@ -29330,15 +29453,7 @@ function lowerLoopValueLocal(
     throw "native value-producing loop lowering is synchronous";
   }
   // The binding's checked type is the type every `select` gives.
-  let typeName = "";
-  match (in arena.nodes[index].typeAnnotation) {
-    some(annotation) => typeName = copy annotation.name;
-    none => {}
-  }
-  for (const binding of evidence.bindingResolutions) {
-    if (typeName.byteLength == 0 && binding.offset == arena.nodes[index].nameOffset
-      && binding.name == arena.nodes[index].name) typeName = copy binding.typeName;
-  }
+  let typeName = checkedBindingTypeName(arena, evidence, index);
   if (typeName.byteLength == 0) throw "native value-producing loop lost its checked type";
   const type = try lowerBindingType(program, importedTypes, evidence, arena, ownerName, index);
   const extended = try loopValueArena(arena, tree);
@@ -29356,6 +29471,18 @@ function lowerLoopValueLocal(
   childContext.valueSelectBinding = copy arena.nodes[index].name;
   childContext.valueSelectReturns = false;
   appendValueBlockResult(extended, exhausted, inout childContext.valueSelects);
+  // A `select` before the `else` block's end leaves the loop value as one in
+  // the loop does.
+  let elseSelects = Array<usize>();
+  const elseStatements = copy extended.nodes[exhausted].children;
+  collectLoopValueSelects(extended, elseStatements, inout elseSelects);
+  for (const selected of elseSelects) {
+    let ends = false;
+    for (const final of childContext.valueSelects) {
+      if (final == selected) ends = true;
+    }
+    if (!ends) childContext.scopeSelects.push(selected);
+  }
   let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
   block.name = copy childContext.scopeSelectExit;
   block.labels.push("loop-value");
@@ -33580,6 +33707,8 @@ function lowerFunction(
     inout liveFlags,
     hasMainDelayMatch || hasMainDelayLoop,
     false,
+    rootLoopCleanups,
+    false,
     rootLoopCleanups
   );
   for (const segment of mainDelaySegments) {
@@ -33863,6 +33992,8 @@ function lowerDeinitializer(
     inout liveFlags,
     false,
     false,
+    loopCleanups,
+    false,
     loopCleanups
   );
   let fallthroughCleanups = Array<LoweredCleanup>();
@@ -34001,6 +34132,8 @@ function lowerConstructor(
     inout statements,
     inout liveFlags,
     false,
+    false,
+    loopCleanups,
     false,
     loopCleanups
   );

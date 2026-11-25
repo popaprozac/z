@@ -11679,6 +11679,21 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "inner", "two", "outer", "else", "inside 112 100", "text one",
     "text else", "ownedArm made one | made else", "two", "else", "suspendedArm 2 0", "",
   ].join("\n"));
+  // A `select` gives its value to the nearest value construct from anywhere
+  // in that construct's own statements. Stage 0 rejects these or leaves an
+  // outer loop instead, so the native output is recorded.
+  const selectNearestRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-select-nearest.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(selectNearestRun.status, 0, selectNearestRun.stderr);
+  assert.equal(selectNearestRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released admin", "released active", "released active", "released active",
+    "admin | owner of active | member | guest", "grade 3 2 1 0",
+    "released pass 1", "released pass 3", "released pass 4", "weights 4",
+    "released step 1", "released step 3", "released step 4", "released step 8", "sumUntil 401",
+    "released cell 1", "released cell 2", "released row", "released cell 3", "released cell 4", "released row", "firstOk 4",
+    "released spare", "firstOk -2", "",
+  ].join("\n"));
   // The Stage 0 parser stops at this form, so its rules are checked here,
   // through the driver, rather than through the Stage 0-hosted commands.
   const scopeValueProgram = (body: string, signature = "async function main(): i32") => `
