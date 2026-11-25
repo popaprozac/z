@@ -11512,6 +11512,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // wrapping methods on the widths the first tier left out.
     "tests/fixtures/native-saturating-integers.zs",
     "examples/language/basics/integer-safety.zs",
+    // A C scalar typedef is the number it names when an operator reads it.
+    "tests/fixtures/native-scalar-typedef-operators.zs",
+    "examples/interop/c/apple-groundwork.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
