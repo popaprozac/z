@@ -229,21 +229,24 @@ export function unaryOperatorType(
     }
     return operand.copyBytes(0, operand.byteLength);
   }
-  if (operator == "!" && operand == "boolean") return "boolean";
+  // The remaining operators take a value: a view of a number or boolean is
+  // read first.
+  const value = scalarViewValueType(operand);
+  if (operator == "!" && value == "boolean") return "boolean";
   if (
     (operator == "+" || operator == "-")
-    && isNumericTypeName(operand)
-  ) return operand.copyBytes(0, operand.byteLength);
+    && isNumericTypeName(value)
+  ) return value.copyBytes(0, value.byteLength);
   if (operator == "~") {
     const flagUnderlying = flagEnumUnderlyingType(
       modules,
       moduleIndex,
-      operand
+      value
     );
     if (
-      isIntegerTypeName(operand)
+      isIntegerTypeName(value)
       || flagUnderlying.byteLength > 0
-    ) return operand.copyBytes(0, operand.byteLength);
+    ) return value.copyBytes(0, value.byteLength);
   }
   const requirement = operator == "!"
     ? "a boolean operand"
@@ -256,16 +259,26 @@ export function unaryOperatorType(
   );
 }
 
+// A view of a number or boolean in a value context is the value it looks at:
+// one load from the storage the view refers to. Any other type is itself.
+export function scalarViewValueType(in source: String): String {
+  if (!stringStartsWith(source, "view ")) return copy source;
+  const viewed = source.copyBytes(5, source.byteLength);
+  if (viewed == "boolean" || isNumericTypeName(viewed)) return viewed;
+  return copy source;
+}
+
 // The type an operand has for an operator: a transparent alias is its
 // target, and a native scalar typedef (`typedef double ZCoordinate;`) is the
 // number it names, as in Stage 0. A native flag enum keeps its own name: its
-// bit operators give the enum back.
+// bit operators give the enum back. A view of a number or boolean is read.
 export function operatorOperandType(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in source: String
 ): String {
-  const transparent = transparentTypeName(modules, moduleIndex, source);
+  const read = scalarViewValueType(source);
+  const transparent = transparentTypeName(modules, moduleIndex, read);
   if (transparent.byteLength == 0 || isNumericTypeName(transparent)) return transparent;
   const flagUnderlying = flagEnumUnderlyingType(modules, moduleIndex, transparent);
   if (flagUnderlying.byteLength > 0) return transparent;

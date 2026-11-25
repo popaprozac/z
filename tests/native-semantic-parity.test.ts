@@ -787,6 +787,18 @@ test("names the parameter when an inout argument has no binding to name", () => 
     ["self-host-resolve"]);
 }, 240_000);
 
+test("reads a view of a number as its value without loosening operand types", () => {
+  // The view is read as an i32, so it still does not mix with an i64.
+  rejects(`
+    function wide(in values: Array<i32>): i64 {
+      const first = view values[0];
+      const other: i64 = 2;
+      return first * other;
+    }
+    function main(): i32 { return 0; }
+  `, /operator "\*" requires matching numeric operands/, /main\.zs:5:\d+: (error: )?operator \* requires matching numeric operands/);
+}, 240_000);
+
 test("rejects a select with no value to give in both compilers", () => {
   const message = /\.zs:\d+:\d+: (error: )?select requires an enclosing value-producing block/;
   rejects(`

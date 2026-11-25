@@ -12732,6 +12732,38 @@ function lowerPlacedDirectCall(
   );
 }
 
+// The number or boolean an operand reads when its type is a view of one, or
+// "": a value context loads the value the view looks at.
+function scalarViewRead(in typeName: Option<String>): String {
+  match (in typeName) {
+    some(name) => {
+      if (!stringStartsWith(name, "view ")) return "";
+      const viewed = name.copyBytes(5, name.byteLength);
+      if (viewed == "boolean" || isNumericTypeName(viewed)) return viewed;
+    }
+    none => {}
+  }
+  return "";
+}
+
+// An expression in a value context: one whose type is a view of a number or
+// boolean is read, giving the value it looks at.
+function lowerValueExpression(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const sourceType = loweringExpressionTypeName(program, evidence, tree, index);
+  const read = scalarViewRead(sourceType);
+  if (read.byteLength > 0) {
+    return try lowerExpressionExpected(program, importedTypes, evidence, tree, index, read, inout output);
+  }
+  return try lowerExpression(program, importedTypes, evidence, tree, index, inout output);
+}
+
 function lowerExpressionUsingNumericPeerType(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -13890,6 +13922,17 @@ function lowerExpressionNode(
         }
         aliasDepth = aliasDepth + 1;
       }
+      // A view of a number or boolean is written as the value it looks at.
+      if (stringStartsWith(typeName, "view ")) {
+        const viewed = typeName.copyBytes(5, typeName.byteLength);
+        if (viewed == "boolean" || isIntegerTypeName(viewed) || viewed == "f64") {
+          let loaded = Array<usize>();
+          loaded.push(child);
+          children[children.length - 1] = pushExpression(inout output, LoweredExpressionKind.unaryOperation, "*",
+            loaded, Array<String>("primitive-view-load"));
+          typeName = move viewed;
+        }
+      }
       const formatted = try formattedValueLabel(program, importedTypes, typeName);
       if (formatted.byteLength > 0) {
         labels.push(formatted);
@@ -14188,22 +14231,35 @@ function lowerExpressionNode(
       };
       return try lowerExpressionExpected(program, importedTypes, evidence, tree, index, typeName, inout output);
     }
-    const operand = try lowerExpression(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      operandInput,
-      inout output
-    );
+    // `-`, `+`, `!`, and `~` take a value: a view of a number or boolean is
+    // read first.
+    const operatesOnValue = tree.nodes[index].value == "-" || tree.nodes[index].value == "+"
+      || tree.nodes[index].value == "!" || tree.nodes[index].value == "~";
+    const operandSourceType = loweringExpressionTypeName(program, evidence, tree, operandInput);
+    const operandRead = operatesOnValue ? scalarViewRead(operandSourceType) : "";
+    let operand: usize = 0;
+    if (operandRead.byteLength > 0) {
+      operand = try lowerExpressionExpected(program, importedTypes, evidence, tree, operandInput, operandRead,
+        inout output);
+    } else {
+      operand = try lowerExpression(
+        program,
+        importedTypes,
+        evidence,
+        tree,
+        operandInput,
+        inout output
+      );
+    }
     let kind = LoweredExpressionKind.unaryOperation;
     if (tree.nodes[index].value == "-") {
-      const operandTypeName = match (
-        resolvedExpressionTypeName(evidence, tree, operandInput)
-      ) {
-        some(name) => name;
-        none => "";
-      };
+      let operandTypeName = copy operandRead;
+      if (operandTypeName.byteLength == 0) {
+        match (resolvedExpressionTypeName(evidence, tree, operandInput)) {
+          some(name) => operandTypeName = move name;
+          none => {}
+        }
+      }
       if (operandTypeName != "f32" && operandTypeName != "f64") {
         kind = LoweredExpressionKind.checkedNegateInteger;
       }
@@ -14390,36 +14446,52 @@ function lowerExpressionNode(
         Array<String>()
       );
     }
-    const leftType = loweringExpressionTypeName(
+    let leftType = loweringExpressionTypeName(
       program,
       evidence,
       tree,
       leftInput
     );
-    const rightType = loweringExpressionTypeName(
+    let rightType = loweringExpressionTypeName(
       program,
       evidence,
       tree,
       rightInput
     );
-    const left = try lowerExpressionUsingNumericPeerType(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      leftInput,
-      rightType,
-      inout output
-    );
-    const right = try lowerExpressionUsingNumericPeerType(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      rightInput,
-      leftType,
-      inout output
-    );
+    // An operand that is a view of a number or boolean is read first: the
+    // operation is on the two values, never on where they are stored.
+    const leftRead = scalarViewRead(leftType);
+    const rightRead = scalarViewRead(rightType);
+    if (leftRead.byteLength > 0) leftType = Option.some(copy leftRead);
+    if (rightRead.byteLength > 0) rightType = Option.some(copy rightRead);
+    let left: usize = 0;
+    if (leftRead.byteLength > 0) {
+      left = try lowerExpressionExpected(program, importedTypes, evidence, tree, leftInput, leftRead, inout output);
+    } else {
+      left = try lowerExpressionUsingNumericPeerType(
+        program,
+        importedTypes,
+        evidence,
+        tree,
+        leftInput,
+        rightType,
+        inout output
+      );
+    }
+    let right: usize = 0;
+    if (rightRead.byteLength > 0) {
+      right = try lowerExpressionExpected(program, importedTypes, evidence, tree, rightInput, rightRead, inout output);
+    } else {
+      right = try lowerExpressionUsingNumericPeerType(
+        program,
+        importedTypes,
+        evidence,
+        tree,
+        rightInput,
+        leftType,
+        inout output
+      );
+    }
     let kind = LoweredExpressionKind.binaryOperation;
     let comparesString = false;
     let usesFloatingPoint = false;
@@ -17192,7 +17264,7 @@ function lowerExpressionNode(
             children.push(receiver);
             if (tree.nodes[calleeInput].value != "clear") {
               const argumentInput = tree.nodes[index].children[1];
-              let argument = try lowerExpression(
+              let argument = try lowerValueExpression(
                 program,
                 importedTypes,
                 evidence,
@@ -17308,7 +17380,7 @@ function lowerExpressionNode(
             let argument: usize = 1;
             while (argument < tree.nodes[index].children.length) {
               const argumentInput = tree.nodes[index].children[argument];
-              let value = try lowerExpression(
+              let value = try lowerValueExpression(
                 program,
                 importedTypes,
                 evidence,
@@ -17615,7 +17687,7 @@ function lowerExpressionNode(
               return pushExpression(inout output, LoweredExpressionKind.arrayAppend,
                 receiverType.name, Array<usize>(receiver, slice), Array<String>());
             }
-            const argument = try lowerExpression(
+            const argument = try lowerValueExpression(
               program,
               importedTypes,
               evidence,

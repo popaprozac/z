@@ -212,6 +212,7 @@ import {
 import {
   binaryOperatorType,
   operatorOperandType,
+  scalarViewValueType,
   unaryOperatorType,
 } from "./semantic-operators.zs";
 import {
@@ -14344,6 +14345,12 @@ function inferStatement(
       contextualExpected == "String"
       && qualifiedTypeMember(inferred) == "NSString"
     ) inferred = "String";
+    // `const amount: i32 = someView;`: an owned number or boolean annotation
+    // loads the value the view looks at, so the binding holds no view.
+    if (contextualExpected.byteLength > 0 && stringStartsWith(inferred, "view ")
+      && scalarViewValueType(inferred) == transparentTypeName(modules, moduleIndex, contextualExpected)) {
+      inferred = copy contextualExpected;
+    }
     if (typeContainsSlice(modules, moduleIndex, inferred)
       || typeContainsSlice(modules, moduleIndex, contextualExpected)) {
       throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
