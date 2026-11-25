@@ -6431,7 +6431,10 @@ function appendExpression(
       output.append("(");
     }
     const operand = declaration.expressions[index].children[0];
+    const throughView = labelsContain(declaration.expressions[index].labels, "view");
+    if (throughView) output.append("*(");
     try appendExpression(inout output, declaration, operand);
+    if (throughView) output.append(")");
     output.append(")");
     return;
   }

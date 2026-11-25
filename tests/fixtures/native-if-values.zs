@@ -110,6 +110,34 @@ function firstLarge(in values: Array<i32>, size: Size): i32 {
   return found;
 }
 
+// As the value of a match arm: the arm gives the match what the branch
+// gives, to a binding or as the function's result.
+function graded(score: Option<i32>, in name: String): String {
+  const grade = match (score) {
+    some(points) => (if (points >= 90) {
+      const marker = new Marker({ label: `top ${name}` });
+      select `${name}: A`;
+    } else if (points >= 50) {
+      select `${name}: pass`;
+    } else {
+      select `${name}: retry`;
+    });
+    none => `${name}: absent`;
+  };
+  return grade;
+}
+
+function weight(size: Size, heavy: boolean): i32 {
+  return match (size) {
+    small => (if (heavy) {
+      select 5;
+    } else {
+      select 1;
+    });
+    large => 50;
+  };
+}
+
 function main(): i32 {
   const ten = describe(10);
   const large = describe(11);
@@ -148,6 +176,13 @@ function main(): i32 {
     success(value) => console.log(`halved ${value}`);
     failure(_) => console.log("halved failed");
   }
+
+  const top = graded(Option.some(95), "ada");
+  const pass = graded(Option.some(60), "bo");
+  const retry = graded(Option.some(10), "cy");
+  const absent = graded(Option.none, "di");
+  console.log(`${top}, ${pass}, ${retry}, ${absent}`);
+  console.log(`weight ${weight(Size.small, true)} ${weight(Size.small, false)} ${weight(Size.large, true)}`);
 
   let values = Array<i32>();
   values.push(1);

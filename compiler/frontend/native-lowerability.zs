@@ -170,6 +170,15 @@ function nativeExplicitCopyTypeSupported(
     const target = name.copyBytes(9, name.byteLength);
     return nativeExplicitCopyTypeSupported(graph, moduleIndex, target);
   }
+  // A view of a value that owns storage copies what it looks at. A view of a
+  // number or boolean has no copy lowering yet.
+  if (stringStartsWith(name, "view ") && name.byteLength > 5) {
+    const viewedSource = name.copyBytes(5, name.byteLength);
+    const viewed = transparentTypeName(graph.modules, moduleIndex, viewedSource);
+    if (viewed == "cstring" || viewed == "boolean" || viewed == "f32" || viewed == "f64"
+      || isIntegerTypeName(viewed)) return false;
+    return nativeExplicitCopyTypeSupported(graph, moduleIndex, viewed);
+  }
   const actual = transparentTypeName(graph.modules, moduleIndex, name);
   if (actual != name) return nativeExplicitCopyTypeSupported(graph, moduleIndex, actual);
   match (fixedArrayShape(name)) {
@@ -3053,13 +3062,15 @@ function ifValueChainStart(in tree: ExpressionTree, node: usize): usize {
 // and an async function's frame does not run one (Stage 0 has the same rule).
 //
 // An `if` value runs the same way, and also as the whole value of a
-// `return`, where each branch returns. An `else if` belongs to its `if`.
+// `return`, where each branch returns, and as the whole value of a match
+// arm, where it gives the match its value. An `else if` belongs to its `if`.
 function validateLoopValuePosition(
   in path: String,
   in body: StatementArena,
   index: usize,
   second: boolean,
-  asynchronous: boolean
+  asynchronous: boolean,
+  armValue: boolean
 ): void throws ModuleResolveError {
   const syntax = second ? copy body.nodes[index].secondExpression : copy body.nodes[index].expression;
   match (in syntax) {
@@ -3092,7 +3103,8 @@ function validateLoopValuePosition(
             const first = ifValueChainStart(tree, node);
             const wholeValue = !second && first == tree.root
               && (body.nodes[index].kind == StatementKind.variableStatement
-                || body.nodes[index].kind == StatementKind.returnStatement);
+                || body.nodes[index].kind == StatementKind.returnStatement
+                || armValue);
             if (!wholeValue) {
               throw loweringBoundary(path, "Z1000",
                 "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
@@ -3264,8 +3276,8 @@ function validateNativeBody(
     }
     try validateValueScopePosition(path, body, statementIndex, false);
     try validateValueScopePosition(path, body, statementIndex, true);
-    try validateLoopValuePosition(path, body, statementIndex, false, asynchronous);
-    try validateLoopValuePosition(path, body, statementIndex, true, asynchronous);
+    try validateLoopValuePosition(path, body, statementIndex, false, asynchronous, armValues[statementIndex]);
+    try validateLoopValuePosition(path, body, statementIndex, true, asynchronous, false);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, false, armValues[statementIndex]);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, true, armValues[statementIndex]);
     // An async generator's `yield` runs in the general frame only.
@@ -4007,8 +4019,8 @@ function validateNativeFunction(
   if (declaration.asynchronous) {
     let loopSite: usize = 0;
     while (loopSite < declaration.body.nodes.length) {
-      try validateLoopValuePosition(path, declaration.body, loopSite, false, true);
-      try validateLoopValuePosition(path, declaration.body, loopSite, true, true);
+      try validateLoopValuePosition(path, declaration.body, loopSite, false, true, false);
+      try validateLoopValuePosition(path, declaration.body, loopSite, true, true, false);
       if (declaration.body.nodes[loopSite].kind == StatementKind.forStatement) {
         const stepsIterator = try validateIteratorLoop(path, graph, moduleIndex, declaration.body, loopSite, true);
       }

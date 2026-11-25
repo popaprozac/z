@@ -8378,6 +8378,12 @@ function lendTemporaryArgument(
   return value;
 }
 
+// The type a view looks at, or the name itself.
+function viewedTypeName(in name: String): String {
+  if (stringStartsWith(name, "view ") && name.byteLength > 5) return name.copyBytes(5, name.byteLength);
+  return copy name;
+}
+
 // A String a call returns, passed where C text is expected: the caller owns
 // it, lends its bytes to the C call, and destroys it after the call.
 function lendReturnedText(
@@ -14060,7 +14066,7 @@ function lowerExpressionNode(
           operandInput
         )
       ) {
-        some(name) => name;
+        some(name) => viewedTypeName(name);
         none => throw "native copy lowering could not resolve its operand type";
       };
       const operandType = try lowerModuleTypeName(
@@ -14171,12 +14177,17 @@ function lowerExpressionNode(
         some(name) => name;
         none => throw "native copy lowering lost its operand type";
       };
+      const copiedTypeName = viewedTypeName(operandTypeName);
       const operandType = try lowerModuleTypeName(
         program,
         importedTypes,
-        operandTypeName
+        copiedTypeName
       );
       operation = operandType.name.copyBytes(0, operandType.name.byteLength);
+      // A view is copied through: the copy reads what the view looks at.
+      if (stringStartsWith(operandTypeName, "view ")) {
+        return pushExpression(inout output, kind, operation, children, Array<String>("view"));
+      }
     }
     return pushExpression(
       inout output,
@@ -22432,6 +22443,11 @@ function lowerValueDestination(
           inout statements
         );
       }
+      // An `if` value as an arm's value gives the arm's destination its value.
+      if (tree.nodes[root].kind == ExpressionKind.ifExpression) {
+        return try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
+          returnValue, valueBinding, inout expressions, inout statements);
+      }
       if (
         tree.nodes[root].kind == ExpressionKind.tryExpression
         && tree.nodes[root].children.length == 1
@@ -29087,6 +29103,43 @@ function appendValueBlockResult(in arena: StatementArena, block: usize, inout se
     || arena.nodes[last].kind == StatementKind.expressionStatement) selects.push(last);
 }
 
+// An `if` value as the `if` statement it is, in a block the cleanup planner
+// recognizes. Each branch's last statement returns the value, or stores it
+// into the named binding.
+function lowerIfValueBlock(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in context: CallableReturnContext,
+  in tree: ExpressionTree,
+  returns: boolean,
+  in binding: String,
+  inout expressions: Array<LoweredExpression>,
+  inout statements: Array<LoweredStatement>
+): usize throws String {
+  // An async function keeps its locals in a frame; nothing there runs this yet.
+  if (callableOwnerIsAsynchronous(program, ownerName)) {
+    throw "native value-producing if lowering is synchronous";
+  }
+  let extended = copy arena;
+  const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+  let childContext = copy context;
+  childContext.valueSelects = Array<usize>();
+  collectIfValueSelects(extended, branch, inout childContext.valueSelects);
+  childContext.valueSelectReturns = returns;
+  childContext.valueSelectBinding = copy binding;
+  const loweredIf = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
+    childContext, branch, inout expressions, inout statements);
+  let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
+  block.labels.push("if-value");
+  block.children.push(loweredIf);
+  const blockIndex = statements.length;
+  statements.push(move block);
+  return blockIndex;
+}
+
 // `const x = if ...;` declares the binding without a value and runs the `if`
 // statement, whose branches store into it. `return if ...;` is the `if`
 // statement alone, whose branches return.
@@ -29102,25 +29155,10 @@ function lowerIfValue(
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
-  // An async function keeps its locals in a frame; nothing there runs this yet.
-  if (callableOwnerIsAsynchronous(program, ownerName)) {
-    throw "native value-producing if lowering is synchronous";
-  }
-  let extended = copy arena;
-  const branch = try appendIfValueStatement(inout extended, tree, tree.root);
   const returns = arena.nodes[index].kind == StatementKind.returnStatement;
-  let childContext = copy context;
-  childContext.valueSelects = Array<usize>();
-  collectIfValueSelects(extended, branch, inout childContext.valueSelects);
-  childContext.valueSelectReturns = returns;
-  childContext.valueSelectBinding = returns ? "" : copy arena.nodes[index].name;
-  const loweredIf = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
-    childContext, branch, inout expressions, inout statements);
-  let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
-  block.labels.push("if-value");
-  block.children.push(loweredIf);
-  const blockIndex = statements.length;
-  statements.push(move block);
+  const binding = returns ? "" : copy arena.nodes[index].name;
+  const blockIndex = try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
+    returns, binding, inout expressions, inout statements);
   if (returns) return blockIndex;
   const type = try lowerBindingType(program, importedTypes, evidence, arena, ownerName, index);
   let local = emptyLoweredStatement(LoweredStatementKind.localStatement);
