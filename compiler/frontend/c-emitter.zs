@@ -4434,6 +4434,141 @@ function appendClassFinalizationBody(
   output.append("free(self);\n");
 }
 
+// A class's constructor as C: `Z_<Class>_new(parameters)`. One that throws
+// returns its Result, the object or the error; any other returns the object.
+function classConstructionResult(in aggregate: LoweredStruct): String {
+  match (in aggregate.initializer) {
+    some(initializer) => {
+      if (initializer.returnType.kind == LoweredTypeKind.enumType) return copy initializer.returnType.name;
+    }
+    none => {}
+  }
+  return "";
+}
+
+function appendClassConstructorSignature(
+  inout output: TextBuffer,
+  in aggregate: LoweredStruct
+): void throws String {
+  const constructionResult = classConstructionResult(aggregate);
+  output.append("static __attribute__((unused)) Z_");
+  if (constructionResult.byteLength > 0) {
+    output.append(constructionResult);
+    output.append(" Z_");
+  } else {
+    output.append(aggregate.name);
+    output.append(" *Z_");
+  }
+  output.append(aggregate.name);
+  output.append("_new(");
+  match (in aggregate.initializer) {
+    some(initializer) => {
+      let parameter: usize = 0;
+      while (parameter < initializer.parameters.length) {
+        if (parameter > 0) output.append(", ");
+        const parameterType = try cType(
+          initializer.parameters[parameter].type
+        );
+        output.append(parameterType);
+        if (
+          initializer.parameters[parameter].mode
+            == LoweredParameterMode.input
+        ) output.append(" const *");
+        else if (
+          initializer.parameters[parameter].mode
+            != LoweredParameterMode.value
+        ) output.append(" *");
+        else output.append(" ");
+        appendCBindingName(
+          inout output,
+          initializer.parameters[parameter].name
+        );
+        parameter = parameter + 1;
+      }
+      if (initializer.parameters.length == 0) output.append("void");
+    }
+    none => {
+      let field: usize = 0;
+      while (field < aggregate.fields.length) {
+        if (field > 0) output.append(", ");
+        const fieldType = try cType(aggregate.fields[field].type);
+        output.append(fieldType);
+        output.append(" ");
+        output.append("_z_init_");
+        output.append(aggregate.fields[field].name);
+        field = field + 1;
+      }
+      if (aggregate.fields.length == 0) output.append("void");
+    }
+  }
+  output.append(")");
+}
+
+// The constructors' bodies. They follow the collection and formatting
+// helpers, which a body may use; everything before that point calls a
+// constructor through its prototype.
+function appendClassConstructors(
+  inout output: TextBuffer,
+  in program: LoweredProgram
+): void throws String {
+  for (const aggregate of program.structs) {
+    if (!aggregate.referenceType) continue;
+    const constructionResult = classConstructionResult(aggregate);
+    const customConstructor = match (in aggregate.initializer) {
+      some(_) => true;
+      none => false;
+    };
+    try appendClassConstructorSignature(inout output, aggregate);
+    output.append(" {\n  Z_");
+    output.append(aggregate.name);
+    output.append(" *self = (Z_");
+    output.append(aggregate.name);
+    output.append(" *)calloc(1, sizeof(Z_");
+    output.append(aggregate.name);
+    output.append("));\n  if (self == NULL) abort();\n");
+    output.append("  self->_z_refcount = 1;\n");
+    output.append("  self->_z_weak = NULL;\n");
+    if (customConstructor) {
+      match (in aggregate.initializer) {
+        some(initializer) => {
+          for (const parameter of initializer.parameters) {
+            output.append("  (void)");
+            appendCBindingName(inout output, parameter.name);
+            output.append(";\n");
+          }
+          for (const flag of initializer.liveFlags) {
+            if (!flag.parameter && !flag.constructorField) continue;
+            output.append("  bool ");
+            appendCBindingName(inout output, flag.name);
+            output.append(flag.constructorField ? " = false;\n" : " = true;\n");
+          }
+          try appendFunctionTail(inout output, initializer);
+          // The tail releases at its end only for a function that returns
+          // nothing; this one returns the object.
+          if (constructionResult.byteLength > 0) {
+            appendCleanups(inout output, initializer.fallthroughCleanups, 1);
+          }
+        }
+        none => {}
+      }
+    } else {
+      for (const item of aggregate.fields) {
+        output.append("  self->");
+        appendCFieldName(inout output, item.name);
+        output.append(" = ");
+        output.append("_z_init_");
+        output.append(item.name);
+        output.append(";\n");
+      }
+    }
+    if (constructionResult.byteLength > 0) {
+      output.append(`  return (Z_${constructionResult}){ .tag = Z_${constructionResult}Tag_success, .payload = { .success = self } };\n}\n\n`);
+    } else {
+      output.append("  return self;\n}\n\n");
+    }
+  }
+}
+
 function appendClassAndOnceRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -4498,115 +4633,9 @@ function appendClassAndOnceRuntime(
   output.append("\n");
   for (const aggregate of program.structs) {
     if (!aggregate.referenceType) continue;
-    // A constructor that throws returns its Result: the object, or the error.
-    let constructionResult = "";
-    match (in aggregate.initializer) {
-      some(initializer) => {
-        if (initializer.returnType.kind == LoweredTypeKind.enumType) {
-          constructionResult = copy initializer.returnType.name;
-        }
-      }
-      none => {}
-    }
-    output.append("static __attribute__((unused)) Z_");
-    if (constructionResult.byteLength > 0) {
-      output.append(constructionResult);
-      output.append(" Z_");
-    } else {
-      output.append(aggregate.name);
-      output.append(" *Z_");
-    }
-    output.append(aggregate.name);
-    output.append("_new(");
-    let customConstructor = false;
-    match (in aggregate.initializer) {
-      some(initializer) => {
-        customConstructor = true;
-        let parameter: usize = 0;
-        while (parameter < initializer.parameters.length) {
-          if (parameter > 0) output.append(", ");
-          const parameterType = try cType(
-            initializer.parameters[parameter].type
-          );
-          output.append(parameterType);
-          if (
-            initializer.parameters[parameter].mode
-              == LoweredParameterMode.input
-          ) output.append(" const *");
-          else if (
-            initializer.parameters[parameter].mode
-              != LoweredParameterMode.value
-          ) output.append(" *");
-          else output.append(" ");
-          appendCBindingName(
-            inout output,
-            initializer.parameters[parameter].name
-          );
-          parameter = parameter + 1;
-        }
-        if (initializer.parameters.length == 0) output.append("void");
-      }
-      none => {
-        let field: usize = 0;
-        while (field < aggregate.fields.length) {
-          if (field > 0) output.append(", ");
-          const fieldType = try cType(aggregate.fields[field].type);
-          output.append(fieldType);
-          output.append(" ");
-          output.append("_z_init_");
-          output.append(aggregate.fields[field].name);
-          field = field + 1;
-        }
-        if (aggregate.fields.length == 0) output.append("void");
-      }
-    }
-    output.append(") {\n  Z_");
-    output.append(aggregate.name);
-    output.append(" *self = (Z_");
-    output.append(aggregate.name);
-    output.append(" *)calloc(1, sizeof(Z_");
-    output.append(aggregate.name);
-    output.append("));\n  if (self == NULL) abort();\n");
-    output.append("  self->_z_refcount = 1;\n");
-    output.append("  self->_z_weak = NULL;\n");
-    if (customConstructor) {
-      match (in aggregate.initializer) {
-        some(initializer) => {
-          for (const parameter of initializer.parameters) {
-            output.append("  (void)");
-            appendCBindingName(inout output, parameter.name);
-            output.append(";\n");
-          }
-          for (const flag of initializer.liveFlags) {
-            if (!flag.parameter && !flag.constructorField) continue;
-            output.append("  bool ");
-            appendCBindingName(inout output, flag.name);
-            output.append(flag.constructorField ? " = false;\n" : " = true;\n");
-          }
-          try appendFunctionTail(inout output, initializer);
-          // The tail releases at its end only for a function that returns
-          // nothing; this one returns the object.
-          if (constructionResult.byteLength > 0) {
-            appendCleanups(inout output, initializer.fallthroughCleanups, 1);
-          }
-        }
-        none => {}
-      }
-    } else {
-      for (const item of aggregate.fields) {
-        output.append("  self->");
-        appendCFieldName(inout output, item.name);
-        output.append(" = ");
-        output.append("_z_init_");
-        output.append(item.name);
-        output.append(";\n");
-      }
-    }
-    if (constructionResult.byteLength > 0) {
-      output.append(`  return (Z_${constructionResult}){ .tag = Z_${constructionResult}Tag_success, .payload = { .success = self } };\n}\n\n`);
-    } else {
-      output.append("  return self;\n}\n\n");
-    }
+    // The constructor's prototype; its body follows the helpers it may use.
+    try appendClassConstructorSignature(inout output, aggregate);
+    output.append(";\n\n");
     output.append("static inline __attribute__((unused)) Z_");
     output.append(aggregate.name);
     output.append(" *Z_");
@@ -31549,6 +31578,7 @@ function emitLoweredC(
   try appendMapRuntime(inout output, program);
   try appendSetRuntime(inout output, program);
   try appendFormatRuntime(inout output, program);
+  try appendClassConstructors(inout output, program);
   appendAsyncCallableRuntime(inout output, program);
   appendTaskScopeRuntime(inout output, program);
   // Callable bodies can pass another closure to a native Objective-C block

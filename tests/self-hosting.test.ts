@@ -11533,6 +11533,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // order; a class field stored through `try`.
     "tests/fixtures/native-throwing-constructors.zs",
     "examples/language/basics/constructors.zs",
+    // A constructor body that uses collection and formatting helpers and a
+    // class declared after it.
+    "tests/fixtures/native-constructor-helpers.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
