@@ -9748,6 +9748,7 @@ function inferExpressionNodeKind(
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[1]].statements);
     try validateLoopValueBody(module, arena, bodyStatements, false);
+    try validateSelectEndsBlock(module, arena, bodyStatements, true);
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     const bodyContinues = try inferStatementSequence(
       module,
@@ -9837,6 +9838,7 @@ function inferExpressionNodeKind(
     addValueBinding(inout bodyBindings, selectBinding, selectedType);
     const bodyStatements = copyIndices(tree.nodes[children[2]].statements);
     try validateLoopValueBody(module, arena, bodyStatements, false);
+    try validateSelectEndsBlock(module, arena, bodyStatements, true);
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     const bodyContinues = try inferStatementSequence(
       module,
@@ -16155,12 +16157,7 @@ function valueBlockLeftEarly(
   in expectedType: String,
   in evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
-  if (arena.nodes[statements[position]].kind == StatementKind.selectStatement) {
-    const next = statements[position + 1];
-    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-      "nothing may follow `select` in its block: it leaves the block",
-      arena.nodes[next].line, arena.nodes[next].column);
-  }
+  try validateSelectEndsBlock(module, arena, statements, true);
   let reached = Array<usize>();
   let index: usize = 0;
   while (index <= position) {
@@ -16207,6 +16204,7 @@ function valueBlockType(
   in expectedType: String,
   in evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
+  try validateSelectEndsBlock(module, arena, statements, true);
   const last = statements[statements.length - 1];
   const lastKind = arena.nodes[last].kind;
   const givesValue = lastKind == StatementKind.selectStatement
@@ -16322,6 +16320,47 @@ function recordLoopPatternBinding(
   const bindingName = copy tree.nodes[node].value;
   recordBindingResolution(modules, moduleIndex, tree.nodes[node].offset, tree.nodes[node].line,
     tree.nodes[node].column, bindingName, false, typeName, inout evidence);
+}
+
+// A `select` leaves its value construct, so nothing may follow one in its
+// block: in the construct's own blocks, branches, and loops, and in the arms
+// of a `match` statement among them. `sequence` says the statements are a
+// block's, which run one after another.
+function validateSelectEndsBlock(
+  in module: ParsedModule,
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  sequence: boolean
+): void throws ModuleResolveError {
+  let position: usize = 0;
+  while (position < statements.length) {
+    const statement = view arena.nodes[statements[position]];
+    position = position + 1;
+    if (statement.kind == StatementKind.selectStatement) {
+      if (sequence && position < statements.length) {
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          "nothing may follow `select` in its block: it leaves the block",
+          arena.nodes[statements[position]].line, arena.nodes[statements[position]].column);
+      }
+      continue;
+    }
+    if (statement.kind == StatementKind.matchStatement) {
+      match (in statement.expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => for (const arm of tree.nodes[tree.root].children) {
+            if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+            const armStatements = copyIndices(tree.nodes[arm].statements);
+            try validateSelectEndsBlock(module, arena, armStatements, true);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
+    const children = copyIndices(statement.children);
+    try validateSelectEndsBlock(module, arena, children,
+      statement.kind == StatementKind.blockStatement || statement.kind == StatementKind.unsafeStatement);
+  }
 }
 
 // A loop value's body is left only with `select`: a `break` would leave the

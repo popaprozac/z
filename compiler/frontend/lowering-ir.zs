@@ -7395,9 +7395,16 @@ function planMatchCleanup(
               insideValue,
               armValueCleanups
             );
+            // A `select` that left the arm's block early lands after the
+            // block, so the arm ends there whatever the block's last statement.
+            let landsAfterBlock = false;
+            for (const bodyIndex of loweredRoots) {
+              if (loweredStatementHasLabel(statements[bodyIndex], "value-block")) landsAfterBlock = true;
+            }
             if (
-              sequenceFallsThrough(arena, sourceRoots)
-              && loweredSequenceFallsThrough(statements, loweredRoots)
+              landsAfterBlock
+              || (sequenceFallsThrough(arena, sourceRoots)
+                && loweredSequenceFallsThrough(statements, loweredRoots))
             ) {
               for (const cleanup of patternCleanups) {
                 statements[loweredArm].cleanups.push(copyCleanup(cleanup));
@@ -7720,6 +7727,11 @@ function planCleanupStatement(
     for (const child of statements[loweredIndex].children) {
       loweredChildren.push(child);
     }
+    // A value match's arm block is a value construct: it begins here, so a
+    // `select` that leaves it releases only what the block declared.
+    const entersValue = loweredStatementHasLabel(statements[loweredIndex], "value-block");
+    let blockValueCleanups = Array<LoweredCleanup>();
+    if (!entersValue) appendCleanupCopies(inout blockValueCleanups, valueCleanups);
     const introduced = try planCleanupSequence(
       program,
       importedTypes,
@@ -7736,8 +7748,8 @@ function planCleanupStatement(
       forceMoveLiveGuards,
       insideLoop,
       loopCleanups,
-      insideValue,
-      valueCleanups
+      insideValue || entersValue,
+      blockValueCleanups
     );
     if (
       sequenceFallsThrough(arena, sourceChildren)
@@ -22550,6 +22562,32 @@ function matchEnumDeclaration(
   };
 }
 
+// The checked type of the binding a value construct stores into: a named
+// binding's, or the one recorded on a match value's prelude local.
+function valueBindingTypeName(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in ownerName: String,
+  in valueBinding: String,
+  useOffset: usize,
+  in expressions: Array<LoweredExpression>
+): String {
+  let typeName = "";
+  match (namedValueTypeName(program, evidence, ownerName, valueBinding, useOffset)) {
+    some(name) => typeName = move name;
+    none => {}
+  }
+  if (typeName.byteLength > 0) return typeName;
+  for (const lowered of expressions) {
+    if (lowered.kind == LoweredExpressionKind.localValue
+      && lowered.value == valueBinding
+      && expressionHasLabel(lowered, "nested-match-binding")) {
+      return copy lowered.labels[1];
+    }
+  }
+  return typeName;
+}
+
 function lowerValueDestination(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22586,13 +22624,8 @@ function lowerValueDestination(
       }
       // An `if` value as an arm's value gives the arm's destination its value.
       if (tree.nodes[root].kind == ExpressionKind.ifExpression) {
-        let armTypeName = "";
-        if (!returnValue) {
-          match (namedValueTypeName(program, evidence, ownerName, valueBinding, expression.offset)) {
-            some(name) => armTypeName = move name;
-            none => {}
-          }
-        }
+        const armTypeName = returnValue ? "" : valueBindingTypeName(program, evidence, ownerName, valueBinding,
+          expression.offset, expressions);
         return try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
           returnValue, valueBinding, armTypeName, inout expressions, inout statements);
       }
@@ -22714,26 +22747,8 @@ function lowerValueDestination(
       none => {}
     }
   } else if (valueBinding.byteLength > 0) {
-    match (namedValueTypeName(
-      program,
-      evidence,
-      ownerName,
-      valueBinding,
-      expression.offset
-    )) {
-      some(name) => expectedTypeName = move name;
-      none => {}
-    }
-    if (expectedTypeName.byteLength == 0) {
-      for (const lowered of expressions) {
-        if (lowered.kind == LoweredExpressionKind.localValue
-          && lowered.value == valueBinding
-          && expressionHasLabel(lowered, "nested-match-binding")) {
-          expectedTypeName = copy lowered.labels[1];
-          break;
-        }
-      }
-    }
+    expectedTypeName = valueBindingTypeName(program, evidence, ownerName, valueBinding, expression.offset,
+      expressions);
   }
   let value: usize = 0;
   const valueStart = expressions.length;
@@ -22967,14 +22982,22 @@ function lowerValueArmStatement(
     while (childIndex < arena.nodes[index].children.length) {
       const sourceChild = arena.nodes[index].children[childIndex];
       let loweredChild: usize = 0;
-      if (childIndex + 1 == arena.nodes[index].children.length) {
-        if (
-          arena.nodes[sourceChild].kind != StatementKind.selectStatement
-          && arena.nodes[sourceChild].kind != StatementKind.returnStatement
-          && arena.nodes[sourceChild].kind != StatementKind.throwStatement
-        ) {
+      const lastChild = childIndex + 1 == arena.nodes[index].children.length;
+      const endsArm = arena.nodes[sourceChild].kind == StatementKind.selectStatement
+        || arena.nodes[sourceChild].kind == StatementKind.returnStatement
+        || arena.nodes[sourceChild].kind == StatementKind.throwStatement;
+      if (lastChild && !endsArm) {
+        // Any other last statement gives the value through the selects it
+        // holds, which leave the block from inside it, or it never ends.
+        let lastStatement = Array<usize>();
+        lastStatement.push(sourceChild);
+        let held = Array<usize>();
+        collectLoopValueSelects(arena, lastStatement, inout held);
+        if (held.length == 0 && statementFallsThrough(arena, sourceChild)) {
           throw "native value-match lowering requires a final select in a block arm";
         }
+      }
+      if (lastChild && endsArm) {
         loweredChild = try lowerValueArmStatement(
           program,
           importedTypes,
@@ -23022,6 +23045,68 @@ function lowerValueArmStatement(
     return block;
   }
   throw "native value-match lowering requires a concise expression or selecting block arm yet";
+}
+
+// A value match's arm written as a block is a value construct of its own: a
+// `select` before the block's end gives the arm its value from where it is
+// and leaves the block. It returns the value, or stores it and jumps to the
+// label after the block, where the arm ends as it does after a last `select`.
+function lowerValueArmBody(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in context: CallableReturnContext,
+  bodyIndex: usize,
+  returnValue: boolean,
+  in valueBinding: String,
+  inout expressions: Array<LoweredExpression>,
+  inout statements: Array<LoweredStatement>
+): usize throws String {
+  let early = Array<usize>();
+  if (arena.nodes[bodyIndex].kind == StatementKind.blockStatement) {
+    const blockStatements = copy arena.nodes[bodyIndex].children;
+    let found = Array<usize>();
+    collectLoopValueSelects(arena, blockStatements, inout found);
+    for (const selected of found) {
+      if (selected != blockStatements[blockStatements.length - 1]) early.push(selected);
+    }
+  }
+  if (early.length == 0) {
+    return try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
+      bodyIndex, returnValue, valueBinding, inout expressions, inout statements);
+  }
+  // An async function keeps its locals in a frame; nothing there runs this yet.
+  if (callableOwnerIsAsynchronous(program, ownerName)) {
+    throw "native early arm select lowering is synchronous";
+  }
+  let childContext = copy context;
+  childContext.valueSelects = Array<usize>();
+  childContext.scopeSelects = Array<usize>();
+  let exit = "";
+  if (returnValue) {
+    childContext.valueSelects = move early;
+    childContext.valueSelectReturns = true;
+    childContext.valueSelectBinding = "";
+  } else {
+    const typeName = valueBindingTypeName(program, evidence, ownerName, valueBinding,
+      arena.nodes[bodyIndex].offset, expressions);
+    if (typeName.byteLength == 0) throw "native value-match lowering lost the type an early select gives";
+    exit = `_z_stage1_arm_value_${arena.nodes[bodyIndex].offset}`;
+    childContext.scopeSelects = move early;
+    childContext.scopeSelectName = copy valueBinding;
+    childContext.scopeSelectType = move typeName;
+    childContext.scopeSelectAttempted = false;
+    childContext.scopeSelectExit = copy exit;
+  }
+  const loweredBlock = try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, childContext,
+    bodyIndex, returnValue, valueBinding, inout expressions, inout statements);
+  if (exit.byteLength > 0) {
+    statements[loweredBlock].name = move exit;
+    statements[loweredBlock].labels.push("value-block");
+  }
+  return loweredBlock;
 }
 
 function rewriteLoweredMatchPayloadBinding(
@@ -23241,7 +23326,7 @@ function lowerMatchTree(
         throw "native value-match lowering requires one value-producing arm body";
       }
       const bodyIndex = tree.nodes[arm].statements[0];
-      const loweredBody = try lowerValueArmStatement(
+      const loweredBody = try lowerValueArmBody(
         program,
         importedTypes,
         evidence,

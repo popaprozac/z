@@ -11692,7 +11692,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released pass 1", "released pass 3", "released pass 4", "weights 4",
     "released step 1", "released step 3", "released step 4", "released step 8", "sumUntil 401",
     "released cell 1", "released cell 2", "released row", "released cell 3", "released cell 4", "released row", "firstOk 4",
-    "released spare", "firstOk -2", "",
+    "released spare", "firstOk -2",
+    // Match arms.
+    "released urgent", "released checking 95", "released job 95", "released checking 60", "released job 60",
+    "released checking 5", "released job 5", "urgent | soon 60 | later | ready | waiting | idle", "released costing 95",
+    "released job 95", "released costing 5", "released job 5", "cost 3 1 9 0 -1", "released first", "released second",
+    "released untitled", "released untitled", "short | a long body | held first | held | none | nothing", "peek 100 2 7",
+    "released scan 1", "released scan 3", "scan 3 20 3", "released weighing", "released weighing", "released weighing",
+    "released weighing", "released weighing", "firstHeavy 30", "released turn", "released turn", "released turn",
+    "released turn", "released turn", "released turn", "total 102", "twice 200 2 4", "released early 7", "released job 7",
+    "released early 0", "released job 0", "early 1007", "early -5", "early 3", "early failed", "released doubling",
+    "released doubling", "released doubling", "doubled 9", "doubled 1", "doubled failed", "nested 11 12 18",
+    "either 1 first second", "",
   ].join("\n"));
   // The Stage 0 parser stops at this form, so its rules are checked here,
   // through the driver, rather than through the Stage 0-hosted commands.

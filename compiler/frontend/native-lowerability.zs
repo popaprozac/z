@@ -3094,15 +3094,16 @@ function heldSelect(in body: StatementArena, index: usize): usize {
   return body.nodes.length;
 }
 
-// A value match's arm written as a block gives its value with its last
-// `select`. One before that, which would leave the arm early, has no
-// lowering yet; in an `if` value's branch it has.
+// A `select` before the end of a value match's arm block leaves the block
+// with the value. An async function's frame does not run that yet.
 function validateArmEarlySelects(
   in path: String,
   in body: StatementArena,
   index: usize,
-  second: boolean
+  second: boolean,
+  asynchronous: boolean
 ): void throws ModuleResolveError {
+  if (!asynchronous) return;
   const syntax = second ? copy body.nodes[index].secondExpression : copy body.nodes[index].expression;
   match (in syntax) {
     some(expression) => match (in expression.tree) {
@@ -3125,7 +3126,7 @@ function validateArmEarlySelects(
                   const early = lastSelect ? body.nodes.length : heldSelect(body, child);
                   if (early < body.nodes.length) {
                     throw loweringBoundary(path, "Z1000",
-                      "a `select` before the end of a match arm's block is not executable in the native compiler yet; make it the block's last statement",
+                      "a `select` before the end of a match arm's block is not executable in an async function in the native compiler yet; make it the block's last statement",
                       body.nodes[early].line, body.nodes[early].column, 6);
                   }
                   position = position + 1;
@@ -3386,8 +3387,8 @@ function validateNativeBody(
     }
     try validateValueScopePosition(path, body, statementIndex, false);
     try validateValueScopePosition(path, body, statementIndex, true);
-    try validateArmEarlySelects(path, body, statementIndex, false);
-    try validateArmEarlySelects(path, body, statementIndex, true);
+    try validateArmEarlySelects(path, body, statementIndex, false, asynchronous);
+    try validateArmEarlySelects(path, body, statementIndex, true, asynchronous);
     try validateLoopValuePosition(path, body, statementIndex, false, asynchronous, armValues[statementIndex]);
     try validateLoopValuePosition(path, body, statementIndex, true, asynchronous, false);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, false, armValues[statementIndex]);

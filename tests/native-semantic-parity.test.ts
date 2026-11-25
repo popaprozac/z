@@ -796,11 +796,13 @@ test("rejects a select with no value to give in both compilers", () => {
     }
   `, message, message, ["self-host-resolve"]);
   // Stage 0 takes only an arm block's final `select`. Native gives an
-  // earlier one to the arm as well, and names that it cannot run it yet.
+  // earlier one to the arm as well; an async function's frame cannot run
+  // that yet, which native names.
   rejects(`
+    import { delay } from "std/time";
     enum Kind { one, two }
-    function main(): i32 {
-      const kind = Kind.two;
+    async function pick(kind: Kind): i32 {
+      await delay(1);
       const value = match (kind) {
         one => 1;
         two => {
@@ -812,7 +814,8 @@ test("rejects a select with no value to give in both compilers", () => {
       };
       return value;
     }
-  `, message, /main\.zs:9:\d+: error\[Z1000\]: a `select` before the end of a match arm's block is not executable in the native compiler yet; make it the block's last statement/,
+    async function main(): i32 { return await pick(Kind.two); }
+  `, message, /main\.zs:10:\d+: error\[Z1000\]: a `select` before the end of a match arm's block is not executable in an async function in the native compiler yet; make it the block's last statement/,
     ["self-host-emit"]);
   // A statement-form scope has no value.
   rejects(`
@@ -1009,12 +1012,27 @@ test("gives a select to the nearest value construct and keeps a value block's ru
         /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
       [loop("if (n > 5) { select 1; }"),
         /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      // At any depth, and in a `match` statement's arm.
+      [`const v = if (flag) { if (flag) { select 1; return 3; } select 4; } else { select 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [loop("select 1;").replace("select 5;", "select 5; n = 9;"),
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [loop("select 1;").replace("if (n == 2) { select 5; }", "match (kind) { one => { select 5; n = 9; } two => {} }"),
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
       // Every `select` of a construct gives the construct's type.
       [`const v: String = if (flag) { if (flag) { select 1; } select "x"; } else { select "y"; };`,
         /main\.zs:\d+:\d+: (error: )?expected String, found i32/],
+      // A value match's arm block is held to the same rules.
+      [`const v = match (kind) { one => { select 1; const x = 2; } two => 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [`const v = match (kind) { one => { if (flag) { select 1; } } two => 2; };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [`const v = match (kind) { one => { if (flag) { select "x"; } select 1; } two => 2; };`,
+        /main\.zs:\d+:\d+: (error: )?expected i32, found String/],
     ];
     for (const [body, message] of cases) {
-      writeFileSync(input, `function main(): i32 { const flag = true; ${body} return 0; }`);
+      writeFileSync(input, `enum Kind { one, two }
+        function main(): i32 { const flag = true; const kind = Kind.one; ${body} return 0; }`);
       for (const command of ["self-host-resolve", "self-host-emit"] as const) {
         const result = native(command, input);
         assert.equal(result.status, 1, `${body}: ${result.stdout}`);

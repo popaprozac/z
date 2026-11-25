@@ -9711,15 +9711,18 @@ function appendStatement(
       );
       return;
     }
-    // An `if` value with a `select` before a branch's end: the `if`, then
-    // the label that `select` jumps to once it has stored the value.
-    if (labelsContain(declaration.statements[index].labels, "if-value")
+    // An `if` value or a match arm's block with a `select` before its end:
+    // the statements, then the label that `select` jumps to once it has
+    // stored the value.
+    if ((labelsContain(declaration.statements[index].labels, "if-value")
+      || labelsContain(declaration.statements[index].labels, "value-block"))
       && declaration.statements[index].name.byteLength > 0) {
       appendIndent(inout output, depth);
       output.append("{\n");
       for (const child of declaration.statements[index].children) {
         try appendStatement(inout output, declaration, child, depth + 1);
       }
+      appendCleanups(inout output, declaration.statements[index].cleanups, depth + 1);
       appendIndent(inout output, depth);
       output.append("}\n");
       appendIndent(inout output, depth);
