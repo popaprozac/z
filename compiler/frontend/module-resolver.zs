@@ -1422,6 +1422,13 @@ function closedSelectTarget(): String {
   return "__z_native_no_select_target";
 }
 
+function closeSelectTarget(inout bindings: Array<NativeValueBinding>): void {
+  if (!selectHasTarget(bindings)) return;
+  const name = loopSelectTypeBindingName();
+  const closed = closedSelectTarget();
+  addValueBinding(inout bindings, name, closed);
+}
+
 function selectHasTarget(in bindings: Array<NativeValueBinding>): boolean {
   const name = loopSelectTypeBindingName();
   let index = bindings.length;
@@ -9194,6 +9201,9 @@ function inferExpressionNodeKind(
     const statements = copyIndices(node.statements);
     if (statements.length == 0) return "";
     let blockBindings = copyValueBindings(bindings);
+    // The block's value is its last statement. A `select` before that would
+    // leave a loop value from inside this one, which nothing runs.
+    closeSelectTarget(inout blockBindings);
     const blockBindingIndex = blockBindings.length;
     const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
     let statementIndex: usize = 0;
@@ -14206,6 +14216,7 @@ function inferStatement(
       );
       none => try requireInitializedNativeStorage(module, modules, moduleIndex, arena, index);
     }
+    if (inferred == "__z_never") try rejectNeverBinding(module, arena, index);
     if (
       contextualExpected == "String"
       && qualifiedTypeMember(inferred) == "NSString"
@@ -15860,6 +15871,16 @@ function decimalLabel(in text: String): usize {
     index = index + 1;
   }
   return value;
+}
+
+// `const v = if (c) { return 1; } else { return 2; };`: no path gives the
+// binding a value. Stage 0 has the same rule.
+function rejectNeverBinding(in module: ParsedModule, in arena: StatementArena, index: usize): void throws ModuleResolveError {
+  match (in arena.nodes[index].expression) {
+    some(expression) => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "cannot bind a value from an expression that never produces one", expression.line, expression.column);
+    none => {}
+  }
 }
 
 // The type a loop value gives: its `else` block's. An `else` block that only

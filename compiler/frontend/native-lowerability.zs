@@ -2578,20 +2578,6 @@ function validateNativeExpressionTree(
         );
       }
     }
-    if (node.kind == ExpressionKind.ifExpression) {
-      let boundaryIndex = index;
-      if (tree.nodes[treeRoot].kind == ExpressionKind.ifExpression) {
-        boundaryIndex = treeRoot;
-      }
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        "value-producing if expressions are not executable in the native compiler yet",
-        tree.nodes[boundaryIndex].line,
-        tree.nodes[boundaryIndex].column,
-        2
-      );
-    }
     if (node.kind == ExpressionKind.matchObjectFieldExpression && !isLoopPatternField(tree, index)) {
       let length = node.value.byteLength;
       if (length == 0) length = 1;
@@ -3074,10 +3060,29 @@ function matchValueHasPlace(
   return true;
 }
 
+// The `if` that starts the chain an `else if` continues.
+function ifValueChainStart(in tree: ExpressionTree, node: usize): usize {
+  let first = node;
+  let parent: usize = 0;
+  while (parent < tree.nodes.length) {
+    if (tree.nodes[parent].kind == ExpressionKind.ifExpression && tree.nodes[parent].children.length == 3
+      && tree.nodes[parent].children[2] == first) {
+      first = parent;
+      parent = 0;
+      continue;
+    }
+    parent = parent + 1;
+  }
+  return first;
+}
+
 // A loop value (`for ... else` or `while ... else` where a value goes) runs
 // as the whole value of a `const` or `let`, in a synchronous function: the
 // loop initializes that binding. Anywhere else it has no local to fill yet,
 // and an async function's frame does not run one (Stage 0 has the same rule).
+//
+// An `if` value runs the same way, and also as the whole value of a
+// `return`, where each branch returns. An `else if` belongs to its `if`.
 function validateLoopValuePosition(
   in path: String,
   in body: StatementArena,
@@ -3105,6 +3110,22 @@ function validateLoopValuePosition(
               throw loweringBoundary(path, "Z1000",
                 `a value-producing ${subject} loop is not executable here in the native compiler yet; bind it with \`const\` or \`let\` first`,
                 tree.nodes[node].line, tree.nodes[node].column, subject.byteLength);
+            }
+          }
+          if (tree.nodes[node].kind == ExpressionKind.ifExpression) {
+            if (asynchronous) {
+              throw loweringBoundary(path, "Z1000",
+                "a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement",
+                tree.nodes[node].line, tree.nodes[node].column, 2);
+            }
+            const first = ifValueChainStart(tree, node);
+            const wholeValue = !second && first == tree.root
+              && (body.nodes[index].kind == StatementKind.variableStatement
+                || body.nodes[index].kind == StatementKind.returnStatement);
+            if (!wholeValue) {
+              throw loweringBoundary(path, "Z1000",
+                "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
+                tree.nodes[node].line, tree.nodes[node].column, 2);
             }
           }
           node = node + 1;

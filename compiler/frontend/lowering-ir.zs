@@ -6176,11 +6176,12 @@ struct CallableReturnContext {
   // Inside a value-producing loop instead: the label after its `else`, which
   // a `select` jumps to once it has stored the loop's value.
   scopeSelectExit: String = "";
-  // The `select` statements that end a value block (a loop value's `else`):
-  // each stores into the binding the block gives its value to and falls
-  // through, as a match arm's does.
+  // The `select` statements that end a value block (a loop value's `else`,
+  // an `if` value's branch): each stores into the binding the block gives
+  // its value to and falls through, or returns it, as a match arm's does.
   valueSelects: Array<usize> = Array<usize>();
   valueSelectBinding: String = "";
+  valueSelectReturns: boolean = false;
   // Whether that scope is attempted: its `select` then gives `success(value)`.
   scopeSelectAttempted: boolean = false;
   // Inside `attempt async scope`, however deep: the local a failing `try` or
@@ -7519,6 +7520,43 @@ function planCleanupStatement(
   if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")
     || loweredStatementHasLabel(statements[loweredIndex], "loop-select")) {
     appendStatementCleanupCopies(inout statements, loweredIndex, loopCleanups);
+    return;
+  }
+  // An `if` value: planned as the `if` statement it is. As a binding's value
+  // the local holds nothing until a branch stores into it; as a returned
+  // value every branch returns.
+  let ifValueBlock = statements.length;
+  if (
+    statements[loweredIndex].kind == LoweredStatementKind.blockStatement
+    && loweredStatementHasLabel(statements[loweredIndex], "if-value")
+  ) ifValueBlock = loweredIndex;
+  if (
+    statements[loweredIndex].kind == LoweredStatementKind.localStatement
+    && statements[loweredIndex].children.length == 1
+    && loweredStatementHasLabel(statements[statements[loweredIndex].children[0]], "if-value")
+  ) ifValueBlock = statements[loweredIndex].children[0];
+  if (ifValueBlock < statements.length) {
+    if (statements[ifValueBlock].children.length != 1) throw "native cleanup planning received a malformed if value";
+    const loweredIf = statements[ifValueBlock].children[0];
+    let ifLive = Array<LoweredCleanup>();
+    for (const cleanup of live) {
+      if (ifValueBlock == loweredIndex || cleanup.name != statements[loweredIndex].name) {
+        ifLive.push(copyCleanup(cleanup));
+      }
+    }
+    match (in arena.nodes[sourceIndex].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          let extended = copy arena;
+          const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+          try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, branch,
+            loweredIf, ifLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
+            insideLoop, loopCleanups);
+        }
+        none => throw "native cleanup planning lost an if value's source";
+      }
+      none => throw "native cleanup planning lost an if value's source";
+    }
     return;
   }
   // A local a loop value initializes. The loop and its `else` block are
@@ -28928,6 +28966,112 @@ function valueBlockStatement(in tree: ExpressionTree, block: usize): Statement {
   });
 }
 
+// `if (c) { ... select a; } else { ... select b; }` where a value goes is an
+// `if` statement whose branches end by giving the value. It is given that
+// statement here, as a loop value is given its loop: each branch a block of
+// the branch's statements, an `else if` the next `if` statement. Returns the
+// statement's index in the arena, which gains the statements at its end.
+function appendIfValueStatement(inout arena: StatementArena, in tree: ExpressionTree, node: usize): usize throws String {
+  if (tree.nodes[node].kind != ExpressionKind.ifExpression || tree.nodes[node].children.length != 3) {
+    throw "native lowering received a malformed value-producing if";
+  }
+  let branches = Array<usize>();
+  branches.push(arena.nodes.length);
+  arena.nodes.push(valueBlockStatement(tree, tree.nodes[node].children[1]));
+  const otherwise = tree.nodes[node].children[2];
+  if (tree.nodes[otherwise].kind == ExpressionKind.ifExpression) {
+    const nested = try appendIfValueStatement(inout arena, tree, otherwise);
+    branches.push(nested);
+  } else {
+    branches.push(arena.nodes.length);
+    arena.nodes.push(valueBlockStatement(tree, otherwise));
+  }
+  const index = arena.nodes.length;
+  arena.nodes.push(Statement({
+    kind: StatementKind.ifStatement,
+    mutableBinding: false,
+    name: "",
+    nameOffset: 0,
+    nameLine: 0,
+    nameColumn: 0,
+    typeAnnotation: Option<TypeReference>.none,
+    expression: Option.some(expressionSubtreeSyntax(tree, tree.nodes[node].children[0])),
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings: Array<ObjectBinding>(),
+    children: move branches,
+    offset: tree.nodes[node].offset,
+    line: tree.nodes[node].line,
+    column: tree.nodes[node].column,
+  }));
+  return index;
+}
+
+// The statement that ends each branch of an `if` value's statement.
+function collectIfValueSelects(in arena: StatementArena, index: usize, inout selects: Array<usize>): void {
+  for (const branch of arena.nodes[index].children) {
+    if (arena.nodes[branch].kind == StatementKind.ifStatement) {
+      collectIfValueSelects(arena, branch, inout selects);
+      continue;
+    }
+    appendValueBlockResult(arena, branch, inout selects);
+  }
+}
+
+// The statement that gives a value block its value: its last, when that is
+// a `select` or a bare expression. One that returns or throws gives none.
+function appendValueBlockResult(in arena: StatementArena, block: usize, inout selects: Array<usize>): void {
+  if (arena.nodes[block].children.length == 0) return;
+  const last = arena.nodes[block].children[arena.nodes[block].children.length - 1];
+  if (arena.nodes[last].kind == StatementKind.selectStatement
+    || arena.nodes[last].kind == StatementKind.expressionStatement) selects.push(last);
+}
+
+// `const x = if ...;` declares the binding without a value and runs the `if`
+// statement, whose branches store into it. `return if ...;` is the `if`
+// statement alone, whose branches return.
+function lowerIfValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in context: CallableReturnContext,
+  index: usize,
+  in tree: ExpressionTree,
+  inout expressions: Array<LoweredExpression>,
+  inout statements: Array<LoweredStatement>
+): usize throws String {
+  // An async function keeps its locals in a frame; nothing there runs this yet.
+  if (callableOwnerIsAsynchronous(program, ownerName)) {
+    throw "native value-producing if lowering is synchronous";
+  }
+  let extended = copy arena;
+  const branch = try appendIfValueStatement(inout extended, tree, tree.root);
+  const returns = arena.nodes[index].kind == StatementKind.returnStatement;
+  let childContext = copy context;
+  childContext.valueSelects = Array<usize>();
+  collectIfValueSelects(extended, branch, inout childContext.valueSelects);
+  childContext.valueSelectReturns = returns;
+  childContext.valueSelectBinding = returns ? "" : copy arena.nodes[index].name;
+  const loweredIf = try lowerStatementWithResult(program, importedTypes, evidence, extended, ownerName,
+    childContext, branch, inout expressions, inout statements);
+  let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
+  block.labels.push("if-value");
+  block.children.push(loweredIf);
+  const blockIndex = statements.length;
+  statements.push(move block);
+  if (returns) return blockIndex;
+  const type = try lowerBindingType(program, importedTypes, evidence, arena, ownerName, index);
+  let local = emptyLoweredStatement(LoweredStatementKind.localStatement);
+  local.mutableBinding = arena.nodes[index].mutableBinding;
+  local.name = copy arena.nodes[index].name;
+  local.type = Option.some(type);
+  local.children.push(blockIndex);
+  const localIndex = statements.length;
+  statements.push(move local);
+  return localIndex;
+}
+
 // The `select` statements that leave a loop value: the ones in its own
 // blocks and branches and in the arms of a `match` statement among them. A
 // `select` that a nested value owns (a match value's arm) is that value's.
@@ -29001,10 +29145,8 @@ function lowerLoopValueLocal(
   collectLoopValueSelects(extended, loopBody, inout childContext.scopeSelects);
   childContext.valueSelects = Array<usize>();
   childContext.valueSelectBinding = copy arena.nodes[index].name;
-  if (extended.nodes[exhausted].children.length > 0) {
-    const last = extended.nodes[exhausted].children[extended.nodes[exhausted].children.length - 1];
-    if (extended.nodes[last].kind == StatementKind.selectStatement) childContext.valueSelects.push(last);
-  }
+  childContext.valueSelectReturns = false;
+  appendValueBlockResult(extended, exhausted, inout childContext.valueSelects);
   let block = emptyLoweredStatement(LoweredStatementKind.blockStatement);
   block.name = copy childContext.scopeSelectExit;
   block.labels.push("loop-value");
@@ -29052,7 +29194,7 @@ function lowerStatementWithResult(
         none => {}
       }
       const loweredValue = try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
-        index, false, context.valueSelectBinding, inout expressions, inout statements);
+        index, context.valueSelectReturns, context.valueSelectBinding, inout expressions, inout statements);
       if (valuePreludes.length == 0) return loweredValue;
       return wrapStatementPreludes(expressions, inout statements, valuePreludes, loweredValue);
     }
@@ -29102,6 +29244,24 @@ function lowerStatementWithResult(
           if (tree.nodes[tree.root].kind == ExpressionKind.forExpression
             || tree.nodes[tree.root].kind == ExpressionKind.whileExpression) {
             return try lowerLoopValueLocal(program, importedTypes, evidence, arena, ownerName, context,
+              index, tree, inout expressions, inout statements);
+          }
+          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression) {
+            return try lowerIfValue(program, importedTypes, evidence, arena, ownerName, context,
+              index, tree, inout expressions, inout statements);
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  if (arena.nodes[index].kind == StatementKind.returnStatement) {
+    match (in arena.nodes[index].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          if (tree.nodes[tree.root].kind == ExpressionKind.ifExpression) {
+            return try lowerIfValue(program, importedTypes, evidence, arena, ownerName, context,
               index, tree, inout expressions, inout statements);
           }
         }

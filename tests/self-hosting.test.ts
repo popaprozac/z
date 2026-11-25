@@ -11498,6 +11498,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // `for ... else` and `while ... else` as the value of a binding.
     "tests/fixtures/native-loop-values.zs",
     "examples/language/control-flow/loop-expressions.zs",
+    // `if ... else` as the value of a binding or a return.
+    "tests/fixtures/native-if-values.zs",
+    "examples/language/control-flow/conditional-expressions.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12860,16 +12863,17 @@ test("builds runtime exports and reports lowering boundaries through the standal
       name: "if-expression",
       source: [
         "function main(): i32 {",
-        "  const selected = if (true) { select 42; } else { select 0; };",
+        "  let selected = 0;",
+        "  selected = if (true) { select 42; } else { select 0; };",
         "  return selected - 42;",
         "}",
         "",
       ].join("\n"),
-      line: 2,
-      column: 20,
+      line: 3,
+      column: 14,
       marker: "^^",
       code: "Z1000",
-      summary: "value-producing if expressions are not executable in the native compiler yet",
+      summary: "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
     },
     {
       name: "saturating-integer-method",

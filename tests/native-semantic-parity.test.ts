@@ -909,6 +909,49 @@ test("keeps a loop value's rules and names where native cannot run one", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("keeps an if value's rules and names where native cannot run one", () => {
+  // No branch gives the binding a value: the same rule as Stage 0.
+  rejects(`function main(): i32 { const flag = false; const v = if (flag) { return 4; } else { return 0; }; return v; }`,
+    /cannot bind a value from an expression that never produces one/);
+  // A loop value whose `else` only returns says what it gives by annotation.
+  const directory = mkdtempSync("/tmp/z-native-if-position-");
+  try {
+    const input = resolve(directory, "main.zs");
+    const cases: [string, RegExp][] = [
+      [`function main(): i32 { let n = 0; const v = while (n < 1) { n = n + 1; } else { return 0; }; return v; }`,
+        /main\.zs:\d+:\d+: (error: )?a loop value whose `else` block never produces a value needs a type annotation on its binding/],
+      // Stage 0 runs these three. Native runs an if value as the whole
+      // value of a binding or a return, in a synchronous function.
+      [`function main(): i32 { let v = 0; v = if (v == 0) { select 1; } else { select 2; }; return v - 1; }`,
+        /error\[Z1000\]: a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first/],
+      [`function main(): i32 { const v = if (true) { select if (true) { select 1; } else { select 3; }; } else { select 2; }; return v - 1; }`,
+        /error\[Z1000\]: a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first/],
+      [`import { delay } from "std/time";
+        async function pick(flag: boolean): i32 { await delay(1); const v = if (flag) { select 1; } else { select 2; }; return v; }
+        async function main(): i32 { const v = await pick(true); return v - 1; }`,
+        /main\.zs:2:\d+: error\[Z1000\]: a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement/],
+      // A `select` before a branch's end would leave an enclosing loop
+      // value from inside the if value. Stage 0 runs it; native names it.
+      [`function main(): i32 {
+          let n = 0;
+          const v = while (n < 3) {
+            n = n + 1;
+            const w = if (n == 2) { if (n > 1) { select 9; } select 1; } else { select 2; };
+            if (w == 9) { select w; }
+          } else { select 0; };
+          return v;
+        }`, /main\.zs:5:\d+: (error: )?select requires an enclosing value-producing block/],
+    ];
+    for (const [source, message] of cases) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, source);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
 test("reports an explicit Map copy native cannot lower as Z1000", () => {
   const directory = mkdtempSync("/tmp/z-native-map-copy-");
   try {
