@@ -27,7 +27,7 @@ import {
   nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
-import { typeHasCleanup, typeIsNativeFormattable, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
+import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { typeHasMainExecutorLifecycle } from "./semantic-type-validation.zs";
 import { channelTypeKind } from "./channel-shapes.zs";
 import { iteratorElementType, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
@@ -480,22 +480,14 @@ function validateNativeType(
 
 }
 
-function stableOptionalChainSource(
-  in tree: ExpressionTree,
-  index: usize
-): boolean {
-  if (
-    tree.nodes[index].kind == ExpressionKind.identifierExpression
-    || tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
-    || tree.nodes[index].kind == ExpressionKind.argumentReferenceExpression
-  ) return true;
-  if (
-    tree.nodes[index].kind != ExpressionKind.memberExpression
-    || tree.nodes[index].optionalAccess
-    || tree.nodes[index].children.length != 1
-  ) return false;
-  const receiver = tree.nodes[index].children[0];
-  return stableOptionalChainSource(tree, receiver);
+// Whether `index` awaits in its own expression, outside any closure.
+function expressionAwaits(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.awaitExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (expressionAwaits(tree, child)) return true;
+  }
+  return false;
 }
 
 function expressionSourceLength(
@@ -2646,42 +2638,19 @@ function validateNativeExpressionTree(
       node.kind == ExpressionKind.memberExpression
       && node.optionalAccess
       && node.children.length == 1
-      && !stableOptionalChainSource(tree, node.children[0])
     ) {
-      let length = node.value.byteLength;
-      if (length == 0) length = 1;
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        "temporary optional-chain receivers are not executable in the native compiler yet",
-        node.line,
-        node.column,
-        length
-      );
-    }
-    let optionalMemberType = "";
-    if (
-      node.kind == ExpressionKind.memberExpression
-      && node.optionalAccess
-    ) {
-      optionalMemberType = resolvedExpressionType(
-        graph,
-        moduleIndex,
-        tree,
-        index
-      );
-    }
-    if (stringContains(optionalMemberType, "view ")) {
-      let length = node.value.byteLength;
-      if (length == 0) length = 1;
-      throw loweringBoundary(
-        path,
-        "Z1000",
-        "cleanup-bearing optional-chain view projections are not executable in the native compiler yet",
-        node.line,
-        node.column,
-        length
-      );
+      const optionalReceiverType = resolvedExpressionType(graph, moduleIndex, tree, node.children[0]);
+      match (genericTypeShape(optionalReceiverType)) {
+        some(receiver) => {
+          if (receiver.base == "Option" && receiver.arguments.length == 1
+            && typeIsNativeObjCReference(graph.modules, moduleIndex, receiver.arguments[0])) {
+            throw loweringBoundary(path, "Z1000",
+              "optional chaining on an Objective-C reference is not executable in the native compiler yet; match on the receiver",
+              node.line, node.column, node.value.byteLength > 0 ? node.value.byteLength : usize(1));
+          }
+        }
+        none => {}
+      }
     }
     if (
       node.kind == ExpressionKind.callExpression
@@ -2754,21 +2723,18 @@ function validateNativeExpressionTree(
           );
         }
       }
-      if (
-        callee.kind == ExpressionKind.memberExpression
-        && callee.optionalAccess
-        && callee.value != "byteAt"
-      ) {
-        let length = callee.value.byteLength;
-        if (length == 0) length = 1;
-        throw loweringBoundary(
-          path,
-          "Z1000",
-          `optional-chain method "${callee.value}" is not executable in the native compiler yet`,
-          callee.line,
-          callee.column,
-          length
-        );
+      // A call through `?.` borrows the receiver's payload while its
+      // arguments run, and a borrow does not live across a suspension.
+      if (callee.kind == ExpressionKind.memberExpression && callee.optionalAccess) {
+        let optionalArgument: usize = 1;
+        while (optionalArgument < node.children.length) {
+          if (expressionAwaits(tree, node.children[optionalArgument])) {
+            throw loweringBoundary(path, "Z0704",
+              "cannot await in the arguments of a call through `?.`: its receiver is borrowed until the call returns; bind the awaited value first",
+              tree.nodes[node.children[optionalArgument]].line, tree.nodes[node.children[optionalArgument]].column, 1);
+          }
+          optionalArgument = optionalArgument + 1;
+        }
       }
     }
     index = index + 1;

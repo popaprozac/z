@@ -182,6 +182,9 @@ export struct ExpressionNode {
   line: usize;
   column: usize;
   syntheticPackageIdentity: String = "";
+  // Set on a node lowering makes or retypes: its type, where no checker
+  // evidence at its position says so.
+  syntheticType: String = "";
 }
 
 export struct ExpressionTree {

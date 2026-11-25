@@ -6697,45 +6697,8 @@ function appendExpression(
     output.append(")");
     return;
   }
-  if (
-    declaration.expressions[index].kind
-      == LoweredExpressionKind.optionalFieldValue
-  ) {
-    if (
-      declaration.expressions[index].children.length != 1
-      || declaration.expressions[index].labels.length != 3
-    ) {
-      throw "native C emission received a malformed optional field projection";
-    }
-    const optionalSource = declaration.expressions[index].children[0];
-    output.append("((");
-    try appendExpression(inout output, declaration, optionalSource);
-    output.append(").tag == Z_");
-    output.append(declaration.expressions[index].labels[0]);
-    output.append("Tag_some ? ");
-    if (declaration.expressions[index].labels[2] == "wrap") {
-      output.append("(Z_");
-      output.append(declaration.expressions[index].value);
-      output.append("){.tag = Z_");
-      output.append(declaration.expressions[index].value);
-      output.append("Tag_some, .payload = { .some = ");
-    } else if (
-      declaration.expressions[index].labels[2] != "flatten"
-    ) {
-      throw "native C emission received an unknown optional field mode";
-    }
-    output.append("(");
-    try appendExpression(inout output, declaration, optionalSource);
-    output.append(").payload.some.");
-    output.append(declaration.expressions[index].labels[1]);
-    if (declaration.expressions[index].labels[2] == "wrap") {
-      output.append("}}");
-    }
-    output.append(" : (Z_");
-    output.append(declaration.expressions[index].value);
-    output.append("){.tag = Z_");
-    output.append(declaration.expressions[index].value);
-    output.append("Tag_none})");
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+    try appendOptionalChain(inout output, declaration, index);
     return;
   }
   if (
@@ -6755,39 +6718,6 @@ function appendExpression(
       nullableValue
     );
     output.append(")");
-    return;
-  }
-  if (
-    declaration.expressions[index].kind
-      == LoweredExpressionKind.optionalCallValue
-  ) {
-    if (
-      declaration.expressions[index].children.length != 2
-      || declaration.expressions[index].labels.length != 3
-      || declaration.expressions[index].labels[1] != "String.byteAt"
-      || declaration.expressions[index].labels[2] != "wrap"
-    ) {
-      throw "native C emission received a malformed optional call";
-    }
-    const optionalCallSource = declaration.expressions[index].children[0];
-    const optionalCallArgument = declaration.expressions[index].children[1];
-    output.append("((");
-    try appendExpression(inout output, declaration, optionalCallSource);
-    output.append(").tag == Z_");
-    output.append(declaration.expressions[index].labels[0]);
-    output.append("Tag_some ? (Z_");
-    output.append(declaration.expressions[index].value);
-    output.append("){.tag = Z_");
-    output.append(declaration.expressions[index].value);
-    output.append("Tag_some, .payload = { .some = z_string_byte_at((");
-    try appendExpression(inout output, declaration, optionalCallSource);
-    output.append(").payload.some, ");
-    try appendExpression(inout output, declaration, optionalCallArgument);
-    output.append(")}} : (Z_");
-    output.append(declaration.expressions[index].value);
-    output.append("){.tag = Z_");
-    output.append(declaration.expressions[index].value);
-    output.append("Tag_none})");
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.stringEqual) {
@@ -8146,6 +8076,9 @@ function containsBorrowedTemporary(
     return closureBorrowsEnvironmentStorage(declaration, declaration.expressions[index].children[0]);
   }
   if (isLazyOperation(declaration, index)) return false;
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+    return containsBorrowedTemporary(declaration, declaration.expressions[index].children[0]);
+  }
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.closureValue
@@ -8171,6 +8104,10 @@ function appendBorrowedTemporaryInitializers(
     return;
   }
   if (isLazyOperation(declaration, index)) return;
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+    try appendBorrowedTemporaryInitializers(inout output, declaration, declaration.expressions[index].children[0], depth);
+    return;
+  }
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.closureValue
@@ -8233,6 +8170,10 @@ function appendBorrowedTemporaryCleanups(
 ): void {
   if (isInlineBorrowedCallableTemporary(declaration, index)) return;
   if (isLazyOperation(declaration, index)) return;
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+    appendBorrowedTemporaryCleanups(inout output, declaration, declaration.expressions[index].children[0], depth);
+    return;
+  }
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.closureValue
@@ -8264,6 +8205,123 @@ function appendBorrowedTemporaryCleanups(
       depth
     );
   }
+}
+
+// `target = value;`, or `value;` alone when `target` is empty, with the
+// value's borrowed temporaries made before it and destroyed after it.
+function appendScopedStore(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  value: usize,
+  in target: String
+): void throws String {
+  output.append("{\n");
+  try appendBorrowedTemporaryInitializers(inout output, declaration, value, 1);
+  if (target.byteLength > 0) output.append(`${target} = `);
+  try appendExpression(inout output, declaration, value);
+  output.append(";\n");
+  appendBorrowedTemporaryCleanups(inout output, declaration, value, 1);
+  output.append("} ");
+}
+
+// An absent receiver's result: none, which a view Option spells as NULL.
+function appendOptionalNone(
+  inout output: TextBuffer,
+  in target: String,
+  in optionType: String
+): void {
+  if (isNicheViewOption(optionType)) output.append(`${target} = NULL; `);
+  else output.append(`${target}.tag = Z_${optionType}Tag_none; `);
+}
+
+// `receiver?.member` or `receiver?.method(arguments)` (LoweredExpressionKind
+// .optionalChain names its children and labels). A statement expression
+// keeps the access lazy and gives the borrowed payload, and a receiver the
+// expression made, a scope of their own. The member's own borrowed
+// temporaries live only where it runs; the receiver's belong to the
+// enclosing statement, since the receiver is always evaluated.
+function appendOptionalChain(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): void throws String {
+  const expression = view declaration.expressions[index];
+  if (expression.children.length != 2 || expression.labels.length != 7) {
+    throw "native C emission received a malformed optional access";
+  }
+  const source = expression.children[0];
+  const member = expression.children[1];
+  const sourceType = view expression.labels[0];
+  const mode = view expression.labels[1];
+  const payloadName = view expression.labels[2];
+  const payloadForm = view expression.labels[3];
+  const sourceForm = view expression.labels[4];
+  const optionType = view expression.labels[5];
+  const rawResult = view expression.labels[6];
+  const resultType = view expression.value;
+  const nicheSource = isNicheViewOption(sourceType);
+  const sourceName = `_z_stage1_optional_source_${index}`;
+  const result = `_z_stage1_optional_result_${index}`;
+  const called = `_z_stage1_optional_call_${index}`;
+  const throwing = rawResult.byteLength > 0;
+  output.append("({ ");
+  if (nicheSource) {
+    output.append(`Z_${sourceType} const ${sourceName} = `);
+    try appendExpression(inout output, declaration, source);
+    output.append("; ");
+  } else if (sourceForm == "place") {
+    output.append(`Z_${sourceType} const * const ${sourceName} = `);
+    try appendAddressOf(inout output, declaration, source);
+    output.append("; ");
+  } else {
+    output.append(`Z_${sourceType} ${sourceName}_value = `);
+    try appendExpression(inout output, declaration, source);
+    output.append(`; Z_${sourceType} const * const ${sourceName} = &${sourceName}_value; `);
+  }
+  if (resultType.byteLength > 0) output.append(`Z_${resultType} ${result}; `);
+  if (nicheSource) output.append(`if (${sourceName} != NULL) { __typeof__(${sourceName}) `);
+  else if (payloadForm == "value") output.append(`if (${sourceName}->tag == Z_${sourceType}Tag_some) { __typeof__(${sourceName}->payload.some) `);
+  else output.append(`if (${sourceName}->tag == Z_${sourceType}Tag_some) { __typeof__(${sourceName}->payload.some) * const `);
+  appendCBindingName(inout output, payloadName);
+  if (nicheSource) output.append(` = ${sourceName}; `);
+  else if (payloadForm == "value") output.append(` = ${sourceName}->payload.some; `);
+  else output.append(` = &${sourceName}->payload.some; `);
+  if (throwing) {
+    output.append(`Z_${rawResult} ${called}; `);
+    try appendScopedStore(inout output, declaration, member, called);
+    if (rawResult == resultType) output.append(`${result} = ${called}; `);
+    else {
+      output.append(`if (${called}.tag == Z_${rawResult}Tag_failure) { ${result}.tag = Z_${resultType}Tag_failure; ${result}.payload.failure = ${called}.payload.failure; } else { ${result}.tag = Z_${resultType}Tag_success; `);
+      if (mode == "wrap") {
+        output.append(`${result}.payload.success.tag = Z_${optionType}Tag_some; ${result}.payload.success.payload.some = ${called}.payload.success; `);
+      } else if (mode != "void") output.append(`${result}.payload.success = ${called}.payload.success; `);
+      output.append("} ");
+    }
+  } else if (mode == "void") {
+    try appendScopedStore(inout output, declaration, member, "");
+  } else if (mode == "wrap") {
+    output.append(`${result}.tag = Z_${optionType}Tag_some; `);
+    try appendScopedStore(inout output, declaration, member, `${result}.payload.some`);
+  } else if (mode == "address") {
+    output.append(`${result} = `);
+    try appendAddressOf(inout output, declaration, member);
+    output.append("; ");
+  } else {
+    try appendScopedStore(inout output, declaration, member, result);
+  }
+  output.append("} ");
+  if (throwing) {
+    output.append(`else { ${result}.tag = Z_${resultType}Tag_success; `);
+    if (mode != "void") appendOptionalNone(inout output, `${result}.payload.success`, optionType);
+    output.append("} ");
+  } else if (mode != "void") {
+    output.append("else { ");
+    appendOptionalNone(inout output, result, optionType);
+    output.append("} ");
+  }
+  if (sourceForm == "owned-temporary") output.append(`Z_${sourceType}_deinit(&${sourceName}_value); `);
+  if (resultType.byteLength > 0) output.append(`${result}; `);
+  output.append("})");
 }
 
 function appendBranch(
@@ -9709,7 +9767,10 @@ function appendStatement(
     appendIndent(inout output, depth);
     match (in declaration.statements[index].expression) {
       some(expression) => {
-        if (declaration.expressions[expression].kind == LoweredExpressionKind.borrowedTemporary) output.append("(void)");
+        if (declaration.expressions[expression].kind == LoweredExpressionKind.borrowedTemporary
+          // An optional access whose value the statement does not use.
+          || (declaration.expressions[expression].kind == LoweredExpressionKind.optionalChain
+            && declaration.expressions[expression].value.byteLength > 0)) output.append("(void)");
         try appendExpression(inout output, declaration, expression);
       }
       none => throw "native C emission received an empty expression statement";

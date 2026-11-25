@@ -308,8 +308,18 @@ export enum LoweredExpressionKind {
   binaryOperation,
   referenceIdentity,
   conditionalValue,
-  optionalFieldValue,
-  optionalCallValue,
+  // `receiver?.member` or `receiver?.method(arguments)`. Children: the
+  // receiver, then the member read or call lowered on the borrowed payload.
+  // Value: the C type it gives ("" for a void call): the lifted Option, or
+  // the lifted Result when the call throws. Labels: the receiver's Option
+  // type; how the member's value becomes the result ("void", "flatten",
+  // "wrap", "address" of a stored field, or a "pointer" a view method
+  // returned); the payload's hidden name; whether that name holds the
+  // payload's "address" or its "value" (a class reference); whether the
+  // receiver is a "place", a "temporary", or an "owned-temporary" to destroy
+  // afterwards; the lifted Option type ("" for void); and the Result the call
+  // itself returns ("" unless it throws).
+  optionalChain,
   optionFromNullable,
   directCall,
   functionCall,
@@ -3763,24 +3773,6 @@ function sourceTypeIsOption(in name: String): boolean {
     none => return stringStartsWith(name, "__z_Option_")
       || stringStartsWith(name, "__z_NicheViewOption_");
   }
-}
-
-function stableOptionalChainSource(
-  in tree: ExpressionTree,
-  index: usize
-): boolean {
-  if (
-    tree.nodes[index].kind == ExpressionKind.identifierExpression
-    || tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
-    || tree.nodes[index].kind == ExpressionKind.argumentReferenceExpression
-  ) return true;
-  if (
-    tree.nodes[index].kind != ExpressionKind.memberExpression
-    || tree.nodes[index].optionalAccess
-    || tree.nodes[index].children.length != 1
-  ) return false;
-  const receiver = tree.nodes[index].children[0];
-  return stableOptionalChainSource(tree, receiver);
 }
 
 function lowerTypeName(
@@ -10668,6 +10660,17 @@ function collectCallableExpressionUses(
     uses.push(index);
     return;
   }
+  // The member after `?.` reads the payload under a name of its own.
+  if (expression.kind == LoweredExpressionKind.optionalChain
+    && expression.children.length == 2 && expression.labels.length > 2) {
+    try collectCallableExpressionUses(expressions, statements,
+      expression.children[0], locals, inout uses, walkStatements);
+    let memberLocals = copy locals;
+    memberLocals.push(copy expression.labels[2]);
+    try collectCallableExpressionUses(expressions, statements,
+      expression.children[1], memberLocals, inout uses, walkStatements);
+    return;
+  }
   let child: usize = 0;
   if (expression.kind == LoweredExpressionKind.directCall
     || (expression.kind == LoweredExpressionKind.closureValue
@@ -10969,6 +10972,9 @@ function resolvedExpressionTypeName(
   ) {
     const branch = tree.nodes[index].children[1];
     return resolvedExpressionTypeName(evidence, tree, branch);
+  }
+  if (tree.nodes[index].syntheticType.byteLength > 0) {
+    return Option.some(copy tree.nodes[index].syntheticType);
   }
   const resolutionIndex = resolvedExpressionResolutionIndex(
     evidence,
@@ -13415,6 +13421,209 @@ function lowerDirectAsyncFunctionCall(
   );
 }
 
+// Whether `index` is a member read or a call through `?.`.
+function isOptionalAccess(in tree: ExpressionTree, index: usize): boolean {
+  let member = index;
+  if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+    if (tree.nodes[index].children.length == 0) return false;
+    member = tree.nodes[index].children[0];
+  }
+  return tree.nodes[member].kind == ExpressionKind.memberExpression
+    && tree.nodes[member].optionalAccess
+    && tree.nodes[member].children.length == 1;
+}
+
+// What `receiver?.member` gives for a member of type `inner`: an Option of
+// it, flat when it is one already, and nothing for a void call.
+function optionalAccessValueTypeName(in inner: String): String {
+  if (inner == "void") return "void";
+  if (sourceTypeIsOption(inner)) return copy inner;
+  return `Option<${inner}>`;
+}
+
+// What the member or call after `?.` gives before lifting, as checked.
+function optionalAccessInnerTypeName(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): Option<String> {
+  for (const access of evidence.optionalAccessTypes) {
+    if (access.offset == tree.nodes[index].offset) return Option.some(copy access.typeName);
+  }
+  return Option<String>.none;
+}
+
+// Whether an optional access's receiver names storage that outlives the
+// access: a binding, or a field or element reached from one or through a
+// view. Anything else is a value the receiver expression made.
+function optionalReceiverIsPlace(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  let current = index;
+  while (
+    (tree.nodes[current].kind == ExpressionKind.memberExpression
+      && !tree.nodes[current].optionalAccess
+      && tree.nodes[current].children.length == 1)
+    || (tree.nodes[current].kind == ExpressionKind.indexExpression
+      && tree.nodes[current].children.length == 2)
+  ) {
+    current = tree.nodes[current].children[0];
+  }
+  if (
+    tree.nodes[current].kind == ExpressionKind.identifierExpression
+    || tree.nodes[current].kind == ExpressionKind.argumentBindingExpression
+    || tree.nodes[current].kind == ExpressionKind.argumentReferenceExpression
+  ) return true;
+  if (current == index) return false;
+  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, current)) {
+    some(rootType) => stringStartsWith(rootType, "view ");
+    none => false;
+  };
+}
+
+// `receiver?.member` and `receiver?.method(arguments)`. When the receiver
+// holds a payload, the member is read or the method called on it and the
+// result is lifted to Option; otherwise the result is none and nothing runs.
+// The payload is borrowed in place under a hidden name, as a borrowing match
+// arm holds it, so the part after `?.` lowers as an ordinary member read or
+// call on that name.
+function lowerOptionalAccess(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const call = tree.nodes[index].kind == ExpressionKind.callExpression;
+  const member = call ? tree.nodes[index].children[0] : index;
+  const receiverInput = tree.nodes[member].children[0];
+  const receiverTypeName = match (evidenceResolvedExpressionTypeName(
+    program, importedTypes, evidence, tree, receiverInput
+  )) {
+    some(name) => name;
+    none => throw "native optional access lowering could not resolve its receiver type";
+  };
+  const payloadTypeName = match (optionPayloadTypeName(receiverTypeName)) {
+    some(name) => name;
+    none => throw `native optional access lowering requires an Option<T> receiver, found ${receiverTypeName}`;
+  };
+  const innerTypeName = match (optionalAccessInnerTypeName(evidence, tree, index)) {
+    some(name) => name;
+    none => throw "native optional access lowering lost the checked type of its member";
+  };
+  const liftedTypeName = optionalAccessValueTypeName(innerTypeName);
+  const sourceType = try lowerModuleTypeName(program, importedTypes, receiverTypeName);
+  const viewPayload = stringStartsWith(payloadTypeName, "view ");
+  const payloadValueTypeName = viewPayload
+    ? payloadTypeName.copyBytes(5, payloadTypeName.byteLength)
+    : copy payloadTypeName;
+  const payloadType = try lowerModuleTypeName(program, importedTypes, payloadValueTypeName);
+  if (payloadType.kind == LoweredTypeKind.foreignObjCType) {
+    throw "native optional access on an Objective-C reference remains deferred";
+  }
+  const classPayload = payloadType.kind == LoweredTypeKind.classType;
+  let mode = "wrap";
+  if (innerTypeName == "void") mode = "void";
+  else if (sourceTypeIsOption(innerTypeName)) mode = "flatten";
+  else if (stringStartsWith(innerTypeName, "view ")) mode = call ? "pointer" : "address";
+
+  // The same tree with the receiver replaced by the payload's hidden name
+  // and the `?.` made a plain `.`: the member is typed as itself, not lifted.
+  let inner = copy tree;
+  const payloadNode = inner.nodes.length;
+  inner.nodes.push(ExpressionNode({
+    kind: ExpressionKind.identifierExpression,
+    value: "__z_optional_payload",
+    optionalAccess: false,
+    children: Array<usize>(),
+    statements: Array<usize>(),
+    labels: Array<String>(),
+    typeReferences: Array<TypeReference>(),
+    offset: tree.nodes[receiverInput].offset,
+    line: tree.nodes[receiverInput].line,
+    column: tree.nodes[receiverInput].column,
+    syntheticType: classPayload || viewPayload ? copy payloadTypeName : `view ${payloadTypeName}`,
+  }));
+  inner.nodes[member].children = Array<usize>(payloadNode);
+  inner.nodes[member].optionalAccess = false;
+  inner.nodes[index].syntheticType = mode == "address"
+    ? innerTypeName.copyBytes(5, innerTypeName.byteLength)
+    : copy innerTypeName;
+
+  const source = try lowerExpression(program, importedTypes, evidence, tree, receiverInput, inout output);
+  const innerStart = output.length;
+  const value = try lowerExpression(program, importedTypes, evidence, inner, index, inout output);
+  const payloadName = `_z_stage1_optional_payload_${innerStart}`;
+  const noStatements = Array<LoweredStatement>();
+  rewriteLoweredMatchPayloadBinding(
+    inout output, noStatements, innerStart, 0, "__z_optional_payload", payloadName, true
+  );
+
+  let sourceForm = "place";
+  if (stringStartsWith(sourceType.name, "__z_NicheViewOption_")) sourceForm = "temporary";
+  else if (!optionalReceiverIsPlace(program, importedTypes, evidence, tree, receiverInput)) {
+    if (mode == "address" || mode == "pointer") {
+      throw "native optional access lowering cannot return a view of a temporary receiver";
+    }
+    const made = tree.nodes[receiverInput].kind != ExpressionKind.memberExpression
+      && tree.nodes[receiverInput].kind != ExpressionKind.indexExpression;
+    if (moduleTypeNeedsCleanup(program, importedTypes, sourceType)) {
+      if (!made) throw "native optional access lowering cannot read through a member of a cleanup-bearing temporary";
+      sourceForm = "owned-temporary";
+    } else sourceForm = "temporary";
+  }
+
+  let optionTypeName = "";
+  if (mode != "void") {
+    const optionType = try lowerModuleTypeName(program, importedTypes, liftedTypeName);
+    optionTypeName = copy optionType.name;
+  }
+  let valueTypeName = copy optionTypeName;
+  let rawResultName = "";
+  if (call) {
+    const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, index);
+    if (resolutionIndex < evidence.callResolutions.length
+      && evidence.callResolutions[resolutionIndex].errorType.byteLength > 0) {
+      const resolution = view evidence.callResolutions[resolutionIndex];
+      const rawName = `Result<${resolution.returnType}, ${resolution.errorType}>`;
+      const liftedName = `Result<${liftedTypeName}, ${resolution.errorType}>`;
+      const rawResult = try intrinsicResultDeclaration(program, importedTypes, rawName);
+      match (in rawResult) {
+        some(declaration) => rawResultName = copy declaration.name;
+        none => throw "native optional access lowering could not name the Result its call returns";
+      }
+      const liftedResult = try intrinsicResultDeclaration(program, importedTypes, liftedName);
+      match (in liftedResult) {
+        some(declaration) => valueTypeName = copy declaration.name;
+        none => throw "native optional access lowering could not name its lifted Result";
+      }
+    }
+  }
+  let children = Array<usize>();
+  children.push(source);
+  children.push(value);
+  let labels = Array<String>();
+  labels.push(copy sourceType.name);
+  labels.push(move mode);
+  labels.push(move payloadName);
+  labels.push(classPayload ? "value" : "address");
+  labels.push(move sourceForm);
+  labels.push(move optionTypeName);
+  labels.push(move rawResultName);
+  return pushExpression(
+    inout output,
+    LoweredExpressionKind.optionalChain,
+    valueTypeName,
+    children,
+    labels
+  );
+}
+
 function lowerExpressionNode(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -13426,6 +13635,9 @@ function lowerExpressionNode(
 ): usize throws String {
   const spilled = spilledOperandValue(tree, index, output);
   if (spilled < output.length) return spilled;
+  if (isOptionalAccess(tree, index)) {
+    return try lowerOptionalAccess(program, importedTypes, evidence, tree, index, inout output);
+  }
   if (tree.nodes[index].kind == ExpressionKind.matchExpression) {
     const bindingName = `_z_stage1_nested_match_${tree.nodes[index].offset}`;
     let candidate = output.length;
@@ -16644,102 +16856,6 @@ function lowerExpressionNode(
         }
         none => {}
       }
-    }
-    if (
-      tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
-      && tree.nodes[calleeInput].optionalAccess
-    ) {
-      const receiverInput = tree.nodes[calleeInput].children[0];
-      if (!stableOptionalChainSource(tree, receiverInput)) {
-        throw "native optional-chain method-call emission currently requires a named stable receiver; temporary receiver lowering remains deferred";
-      }
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
-        some(name) => name;
-        none => throw "native optional-chain method-call lowering could not resolve its receiver type";
-      };
-      if (!sourceTypeIsOption(receiverTypeName)) {
-        throw `native optional-chain method-call lowering currently supports Option<T> receivers, found ${receiverTypeName}`;
-      }
-      let payloadTypeName = "";
-      match (genericTypeShape(receiverTypeName)) {
-        some(generic) => {
-          payloadTypeName = generic.arguments[0].copyBytes(
-            0,
-            generic.arguments[0].byteLength
-          );
-        }
-        none => match (intrinsicOptionPayloadName(receiverTypeName)) {
-          some(payload) => payloadTypeName = move payload;
-          none => {}
-        }
-      }
-      if (
-        payloadTypeName != "String"
-        || tree.nodes[calleeInput].value != "byteAt"
-        || tree.nodes[index].children.length != 2
-      ) {
-        throw "native optional-chain method-call lowering currently supports stable Option<String>?.byteAt(index); other methods remain Stage 0 authoritative";
-      }
-      const resultTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        index
-      )) {
-        some(name) => name;
-        none => throw "native optional-chain method-call lowering could not resolve its result type";
-      };
-      const sourceType = try lowerModuleTypeName(
-        program,
-        importedTypes,
-        receiverTypeName
-      );
-      const resultType = try lowerModuleTypeName(
-        program,
-        importedTypes,
-        resultTypeName
-      );
-      const receiver = try lowerExpression(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput,
-        inout output
-      );
-      const argumentInput = tree.nodes[index].children[1];
-      const argument = try lowerExpression(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        argumentInput,
-        inout output
-      );
-      let children = Array<usize>();
-      children.push(receiver);
-      children.push(argument);
-      let labels = Array<String>();
-      labels.push(sourceType.name.copyBytes(
-        0,
-        sourceType.name.byteLength
-      ));
-      labels.push("String.byteAt");
-      labels.push("wrap");
-      return pushExpression(
-        inout output,
-        LoweredExpressionKind.optionalCallValue,
-        resultType.name,
-        children,
-        labels
-      );
     }
     if (
       tree.nodes[calleeInput].kind == ExpressionKind.identifierExpression
@@ -20009,116 +20125,6 @@ function lowerExpressionNode(
       }
       none => {}
     }
-    if (tree.nodes[index].optionalAccess) {
-      if (!stableOptionalChainSource(tree, receiverInput)) {
-        throw "native optional-chain emission currently requires a named stable receiver; temporary receiver lowering remains deferred";
-      }
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
-        some(name) => name;
-        none => throw "native optional-chain lowering could not resolve its receiver type";
-      };
-      if (!sourceTypeIsOption(receiverTypeName)) {
-        throw `native optional-chain lowering currently supports Option<T> receivers, found ${receiverTypeName}`;
-      }
-      let payloadTypeName = "";
-      match (genericTypeShape(receiverTypeName)) {
-        some(generic) => {
-          payloadTypeName = generic.arguments[0].copyBytes(
-            0,
-            generic.arguments[0].byteLength
-          );
-        }
-        none => match (intrinsicOptionPayloadName(receiverTypeName)) {
-          some(payload) => payloadTypeName = move payload;
-          none => {}
-        }
-      }
-      if (payloadTypeName.byteLength == 0) {
-        throw `native optional-chain lowering could not resolve ${receiverTypeName}`;
-      }
-      match (objectiveCGetterForOwner(
-        importedTypes,
-        payloadTypeName,
-        tree.nodes[index].value
-      )) {
-        some(_) => throw "native optional Objective-C property access remains deferred";
-        none => {}
-      }
-      const fieldTypeName = match (fieldTypeNameForOwner(
-        program,
-        importedTypes,
-        payloadTypeName,
-        tree.nodes[index].value
-      )) {
-        some(name) => name;
-        none => throw `native optional-chain lowering could not resolve ${payloadTypeName}.${tree.nodes[index].value}`;
-      };
-      const resultTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        index
-      )) {
-        some(name) => name;
-        none => throw "native optional-chain lowering could not resolve its result type";
-      };
-      match (genericTypeShape(resultTypeName)) {
-        some(result) => {
-          if (
-            result.base == "Option"
-            && result.arguments.length == 1
-            && stringStartsWith(result.arguments[0], "view ")
-          ) {
-            throw "native optional-chain cleanup-bearing view projection remains deferred";
-          }
-        }
-        none => {}
-      }
-      const receiverType = try lowerModuleTypeName(
-        program,
-        importedTypes,
-        receiverTypeName
-      );
-      const resultType = try lowerModuleTypeName(
-        program,
-        importedTypes,
-        resultTypeName
-      );
-      const receiver = try lowerExpression(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput,
-        inout output
-      );
-      let children = Array<usize>();
-      children.push(receiver);
-      let labels = Array<String>();
-      labels.push(receiverType.name.copyBytes(
-        0,
-        receiverType.name.byteLength
-      ));
-      labels.push(tree.nodes[index].value.copyBytes(
-        0,
-        tree.nodes[index].value.byteLength
-      ));
-      labels.push(sourceTypeIsOption(fieldTypeName) ? "flatten" : "wrap");
-      return pushExpression(
-        inout output,
-        LoweredExpressionKind.optionalFieldValue,
-        resultType.name,
-        children,
-        labels
-      );
-    }
     match (evidenceResolvedExpressionTypeName(
       program,
       importedTypes,
@@ -21932,6 +21938,20 @@ function directThrowingCallResult(
   index: usize,
   in ownerName: String
 ): Option<LoweredEnum> throws String {
+  // A throwing method called through `?.` gives the lifted Result: an absent
+  // receiver is a successful none.
+  if (tree.nodes[index].kind == ExpressionKind.callExpression && isOptionalAccess(tree, index)) {
+    const optionalCall = resolvedCallResolutionIndex(evidence, tree, index);
+    if (optionalCall >= evidence.callResolutions.length
+      || evidence.callResolutions[optionalCall].errorType.byteLength == 0) return Option<LoweredEnum>.none;
+    const innerTypeName = match (optionalAccessInnerTypeName(evidence, tree, index)) {
+      some(name) => name;
+      none => throw "native optional access lowering lost the checked type of its call";
+    };
+    const liftedTypeName = optionalAccessValueTypeName(innerTypeName);
+    return try intrinsicResultDeclaration(program, importedTypes,
+      `Result<${liftedTypeName}, ${evidence.callResolutions[optionalCall].errorType}>`);
+  }
   if (tree.nodes[index].kind == ExpressionKind.callExpression && tree.nodes[index].children.length > 0) {
     const callee = tree.nodes[index].children[0];
     if (tree.nodes[callee].kind == ExpressionKind.memberExpression && tree.nodes[callee].value == "send"

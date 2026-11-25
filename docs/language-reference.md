@@ -1194,8 +1194,12 @@ The first tier is an immutable conditional borrow. Calling an `inout this` or
 mutation or ownership transfer must be visible. The receiver is evaluated once.
 Nullable native receivers keep their native null representation, and ordinary
 `Option<T>` uses its existing niche or tag-plus-payload representation.
-This first executable tier is synchronous. Async source is parsed and checked,
-but optional-chain execution inside Phase-1 async frames remains deferred.
+The receiver stays borrowed until the member is read or the call returns, so
+inside an async function a call's arguments cannot `await`; bind the awaited
+value first. An async method cannot be called through `?.`; match on the
+receiver and await the call in the `some` arm. The native compiler runs
+optional chains inside async functions; Stage 0's Phase-1 async frames check
+them and report that execution is deferred.
 
 `class` declares an ARC-managed reference type with identity. Construction uses
 `new`; copying a class reference shares the instance:

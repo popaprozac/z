@@ -287,6 +287,7 @@ import {
   ModuleForeignUnionMatchVariant,
   ModuleGraph,
   ModuleMatchSubjectType,
+  ModuleOptionalAccessType,
   ModuleClosureCaptures,
   ModuleObjCProtocolMethodResolution,
   ModuleObjCAdapterResolution,
@@ -4440,33 +4441,134 @@ function optionalValueType(in typeName: String): String {
   return `Option<${typeName}>`;
 }
 
+// What `receiver?.member` gives: `inner` lifted to Option, kept flat when it
+// is one already, while void stays void. `index` is the member read or the
+// call after `?.`; lowering reads it as `inner`.
+function liftOptionalAccess(
+  in tree: ExpressionTree,
+  index: usize,
+  in inner: String,
+  inout evidence: ModuleSemanticEvidence
+): String {
+  const offset = tree.nodes[index].offset;
+  let recorded: usize = 0;
+  while (recorded < evidence.optionalAccessTypes.length
+    && evidence.optionalAccessTypes[recorded].offset != offset) {
+    recorded = recorded + 1;
+  }
+  if (recorded < evidence.optionalAccessTypes.length) {
+    evidence.optionalAccessTypes[recorded].typeName = copy inner;
+  } else {
+    evidence.optionalAccessTypes.push(ModuleOptionalAccessType({ offset, typeName: copy inner }));
+  }
+  return optionalValueType(inner);
+}
+
+// The type a member read gives, lifted when it is read through `?.`.
+function memberAccessType(
+  in tree: ExpressionTree,
+  index: usize,
+  in inner: String,
+  inout evidence: ModuleSemanticEvidence
+): String {
+  if (!tree.nodes[index].optionalAccess) return copy inner;
+  return liftOptionalAccess(tree, index, inner, inout evidence);
+}
+
+// Whether a view returned by a call through `?.` has storage to point into:
+// the receiver is a binding or a place reached from one, or is itself an
+// Option of a view. A value the receiver expression made is destroyed when
+// the access ends.
+function optionalCallViewHasOwner(
+  in tree: ExpressionTree,
+  receiver: usize,
+  in evidence: ModuleSemanticEvidence
+): boolean {
+  const found = evidence.expressionResolutionIndices.get(tree.nodes[receiver].offset);
+  let resolutionIndex = evidence.expressionResolutions.length;
+  match (in found) {
+    some(index) => resolutionIndex = index;
+    none => {}
+  }
+  if (resolutionIndex < evidence.expressionResolutions.length) {
+    match (optionalReceiverPayloadType(evidence.expressionResolutions[resolutionIndex].typeName)) {
+      some(payload) => {
+        if (stringStartsWith(payload, "view ")) return true;
+      }
+      none => {}
+    }
+  }
+  let current = receiver;
+  while (
+    (tree.nodes[current].kind == ExpressionKind.memberExpression
+      && !tree.nodes[current].optionalAccess
+      && tree.nodes[current].children.length == 1)
+    || (tree.nodes[current].kind == ExpressionKind.indexExpression
+      && tree.nodes[current].children.length == 2)
+  ) {
+    current = tree.nodes[current].children[0];
+  }
+  return tree.nodes[current].kind == ExpressionKind.identifierExpression
+    || tree.nodes[current].kind == ExpressionKind.argumentBindingExpression
+    || tree.nodes[current].kind == ExpressionKind.argumentReferenceExpression;
+}
+
+function requireOptionalCallViewOwner(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in resultType: String,
+  in evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  let holdsView = stringStartsWith(resultType, "view ");
+  match (optionalReceiverPayloadType(resultType)) {
+    some(payload) => {
+      if (stringStartsWith(payload, "view ")) holdsView = true;
+    }
+    none => {}
+  }
+  if (!holdsView) return;
+  const receiver = tree.nodes[calleeIndex].children[0];
+  if (optionalCallViewHasOwner(tree, receiver, evidence)) return;
+  throw resolutionError(
+    ModuleResolveErrorKind.typeMismatch,
+    module.path,
+    "a view-returning optional method requires a named owner binding",
+    tree.nodes[receiver].line,
+    tree.nodes[receiver].column
+  );
+}
+
+// A call through `?.`. An absent receiver is a successful none, so a method
+// that throws keeps its error and lifts only what it returns.
 function optionalCallType(
   in module: ParsedModule,
   in tree: ExpressionTree,
-  index: usize,
-  in typeName: String
+  calleeIndex: usize,
+  callIndex: usize,
+  in typeName: String,
+  inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
-  match (pendingThrowingCallShape(typeName)) {
-    some(_) => throw resolutionError(
-      ModuleResolveErrorKind.typeMismatch,
-      module.path,
-      "native optional-call effect projection remains deferred; Stage 0 is authoritative",
-      tree.nodes[index].line,
-      tree.nodes[index].column
-    );
-    none => {}
-  }
   match (pendingAsyncCallShape(typeName)) {
     some(_) => throw resolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "native optional-call effect projection remains deferred; Stage 0 is authoritative",
-      tree.nodes[index].line,
-      tree.nodes[index].column
+      "an async method cannot be called through `?.` yet; match on the receiver and await the call in the `some` arm",
+      tree.nodes[calleeIndex].line,
+      tree.nodes[calleeIndex].column
     );
     none => {}
   }
-  return optionalValueType(typeName);
+  match (pendingThrowingCallShape(typeName)) {
+    some(shape) => {
+      try requireOptionalCallViewOwner(module, tree, calleeIndex, shape.successType, evidence);
+      const lifted = liftOptionalAccess(tree, callIndex, shape.successType, inout evidence);
+      return pendingThrowingCallType(lifted, shape.errorType);
+    }
+    none => {}
+  }
+  try requireOptionalCallViewOwner(module, tree, calleeIndex, typeName, evidence);
+  return liftOptionalAccess(tree, callIndex, typeName, inout evidence);
 }
 
 function inferExpressionNodeTypeExpected(
@@ -8845,54 +8947,24 @@ function inferExpressionNodeKind(
         }
       }
       if (fixedLength || (memberName == "length" ? collectionHasLength(lengthOwnerType) : collectionHasCapacity(lengthOwnerType))) {
-        recordExpressionResolution(
-          modules,
-          moduleIndex,
-          tree,
-          index,
-          "usize",
-          inout evidence
-        );
-        return "usize";
+        const lengthType = memberAccessType(tree, index, "usize", inout evidence);
+        recordExpressionResolution(modules, moduleIndex, tree, index, lengthType, inout evidence);
+        return lengthType;
       }
     }
     if (
       receiverValueType == "embed.StaticBytes"
       && memberName == "length"
     ) {
-      recordExpressionResolution(
-        modules,
-        moduleIndex,
-        tree,
-        index,
-        "usize",
-        inout evidence
-      );
-      return "usize";
+      const lengthType = memberAccessType(tree, index, "usize", inout evidence);
+      recordExpressionResolution(modules, moduleIndex, tree, index, lengthType, inout evidence);
+      return lengthType;
     }
-    if (receiverValueType == "String") {
-      if (memberName == "byteLength") {
-        recordExpressionResolution(
-          modules,
-          moduleIndex,
-          tree,
-          index,
-          "usize",
-          inout evidence
-        );
-        return "usize";
-      }
-      if (memberName == "isEmpty") {
-        recordExpressionResolution(
-          modules,
-          moduleIndex,
-          tree,
-          index,
-          "boolean",
-          inout evidence
-        );
-        return "boolean";
-      }
+    if (receiverValueType == "String" && (memberName == "byteLength" || memberName == "isEmpty")) {
+      const propertyValueType = memberName == "byteLength" ? "usize" : "boolean";
+      const propertyType = memberAccessType(tree, index, propertyValueType, inout evidence);
+      recordExpressionResolution(modules, moduleIndex, tree, index, propertyType, inout evidence);
+      return propertyType;
     }
     match (aggregateFieldShape(modules, moduleIndex, receiverValueType, memberName)) {
       some(field) => {
@@ -8900,9 +8972,19 @@ function inferExpressionNodeKind(
         const receiverRoot = expressionStorageRootName(tree, children[0]);
         if (receiverRoot.byteLength == 0 && !typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)
           && typeHasCleanup(modules, moduleIndex, receiverValueType, receiverCleanupVisiting)) {
-          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-            "a cleanup-bearing temporary must be bound before borrowing one of its members",
-            tree.nodes[children[0]].line, tree.nodes[children[0]].column);
+          // `temporary?.field` reads the field and then destroys the
+          // temporary, so the field must not need a view of it.
+          let temporaryFieldVisiting = Array<String>();
+          if (!node.optionalAccess) {
+            throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+              "a cleanup-bearing temporary must be bound before borrowing one of its members",
+              tree.nodes[children[0]].line, tree.nodes[children[0]].column);
+          }
+          if (typeHasCleanup(modules, moduleIndex, field.typeName, temporaryFieldVisiting)) {
+            throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+              "a cleanup-bearing optional field projection requires a named owner binding",
+              tree.nodes[children[0]].line, tree.nodes[children[0]].column);
+          }
         }
         const nativeSubclassContext = valueBindingType(bindings, "__z_native_objc_subclass_base");
         if (nativeSubclassContext.byteLength > 0) {
@@ -8994,8 +9076,31 @@ function inferExpressionNodeKind(
             moduleIndex,
             projectedType,
             visiting
-          )) projectedType = `view ${projectedType}`;
-          fieldType = optionalValueType(projectedType);
+          )) {
+            // A stored value with cleanup is borrowed, not copied. What that
+            // borrow is for an Option field or a reference has no rule yet.
+            const storedType = transparentTypeName(modules, moduleIndex, fieldType);
+            let unsettled = "";
+            match (optionalReceiverPayloadType(storedType)) {
+              some(_) => unsettled = "an Option";
+              none => {}
+            }
+            if (typeIsClassReference(module, modules, moduleIndex, storedType)) unsettled = "a class reference";
+            if (typeIsNativeObjCReference(modules, moduleIndex, storedType)) unsettled = "a native reference";
+            if (unsettled.byteLength > 0) {
+              throw codedModuleResolutionError(
+                ModuleResolveErrorKind.unsupportedLowering,
+                "Z1000",
+                module.path,
+                `field "${memberName}" holds ${unsettled} with cleanup, which optional chaining cannot read in the native compiler yet; match on the receiver`,
+                node.line,
+                node.column,
+                memberName.byteLength
+              );
+            }
+            projectedType = `view ${projectedType}`;
+          }
+          fieldType = liftOptionalAccess(tree, index, projectedType, inout evidence);
         }
         if (field.viewLifetime.byteLength > 0) {
           setExpressionViewOrigin(
@@ -13750,7 +13855,9 @@ function inferExpressionNodeKind(
                 module,
                 tree,
                 calleeIndex,
-                callType
+                index,
+                callType,
+                inout evidence
               );
             }
             return callType;
@@ -13830,7 +13937,9 @@ function inferExpressionNodeKind(
                       module,
                       tree,
                       calleeIndex,
-                      callType
+                      index,
+                      callType,
+                      inout evidence
                     );
                   }
                   return callType;
@@ -14177,7 +14286,9 @@ function inferExpressionNodeKind(
                 module,
                 tree,
                 calleeIndex,
-                callType
+                index,
+                callType,
+                inout evidence
               );
             }
             return callType;
@@ -14942,6 +15053,17 @@ function inferStatement(
         match (in target.tree) {
           some(tree) => {
             const root = tree.root;
+            let targetStep = root;
+            while (tree.nodes[targetStep].children.length > 0
+              && (tree.nodes[targetStep].kind == ExpressionKind.memberExpression
+                || tree.nodes[targetStep].kind == ExpressionKind.indexExpression)) {
+              if (tree.nodes[targetStep].optionalAccess) {
+                throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+                  "optional chaining is never an assignment target; match on the receiver to mutate it",
+                  tree.nodes[targetStep].line, tree.nodes[targetStep].column);
+              }
+              targetStep = tree.nodes[targetStep].children[0];
+            }
             const mutationRoot = expressionStorageRootName(tree, root);
             const mutationPath = expressionOwnedMutationPath(
               module, modules, moduleIndex, tree, root, bindings, false

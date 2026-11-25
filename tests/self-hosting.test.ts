@@ -738,9 +738,10 @@ test("parses, lowers, and runs stable optional field and intrinsic call projecti
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
+  // The receiver's payload is borrowed in place, and the member lifted.
   assert.match(
     emission.stdout,
-    /Tag_some \? \(Z___z_Option_i32\)\{\.tag = Z___z_Option_i32Tag_some/,
+    /->tag == Z___z_Option_ItemTag_some\) \{[^\n]*\.tag = Z___z_Option_i32Tag_some;/,
   );
   assert.match(emission.stdout, /z_string_byte_at/);
   const executable = resolve(directory, "program");
@@ -756,58 +757,42 @@ test("parses, lowers, and runs stable optional field and intrinsic call projecti
 }, 20_000);
 
 test("keeps unsupported native optional-chain shapes explicit", () => {
+  // A stored value with cleanup is borrowed through `?.`, not copied. What
+  // that borrow is for an Option field or a class reference has no rule yet.
   const directory = mkdtempSync("/tmp/z-native-optional-chain-boundaries-");
   const cases = [
     {
-      name: "temporary",
+      name: "optional-field",
       source: `
-        struct Item { value: i32; }
-        function find(): Option<Item> {
-          return Option<Item>.some(Item({ value: 42 }));
-        }
+        struct Account { label: String; }
+        struct Session { account?: Account; }
         function main(): i32 {
-          const selected = find()?.value;
-          return match (selected) { some(value) => value - 42; none => 1; };
+          const session = Option<Session>.some(Session({ account: Account({ label: "a" }) }));
+          const account = session?.account;
+          return match (in account) { some(_) => 0; none => 1; };
         }
       `,
-      expected: /error\[Z1000\]: temporary optional-chain receivers are not executable in the native compiler yet/,
+      expected: /main\.zs:6:36: error\[Z1000\]: field "account" holds an Option with cleanup, which optional chaining cannot read in the native compiler yet; match on the receiver/,
     },
     {
-      name: "view",
+      name: "class-field",
       source: `
-        struct Document { title: String; }
-        struct Library { document: Document; }
+        class Account { label: String; }
+        struct Session { account: Account; }
         function main(): i32 {
-          const library = Option<Library>.some(Library({
-            document: Document({ title: "draft" }),
-          }));
-          const document = library?.document;
-          return match (in document) {
-            some(value) => i32(value.title.byteLength) - 5;
-            none => 1;
-          };
+          const session = Option<Session>.some(Session({ account: new Account({ label: "a" }) }));
+          const account = session?.account;
+          return match (in account) { some(_) => 0; none => 1; };
         }
       `,
-      expected: /error\[Z1000\]: cleanup-bearing optional-chain view projections are not executable in the native compiler yet/,
-    },
-    {
-      name: "method",
-      source: `
-        function main(): i32 {
-          const text = Option<String>.some("z");
-          const selected = text?.copyBytes(0, 1);
-          return match (selected) {
-            some(value) => i32(value.byteLength) - 1;
-            none => 1;
-          };
-        }
-      `,
-      expected: /error\[Z1000\]: optional-chain method "copyBytes" is not executable in the native compiler yet/,
+      expected: /main\.zs:6:36: error\[Z1000\]: field "account" holds a class reference with cleanup, which optional chaining cannot read in the native compiler yet; match on the receiver/,
     },
   ] as const;
 
   for (const testCase of cases) {
-    const input = resolve(directory, `${testCase.name}.zs`);
+    const caseDirectory = resolve(directory, testCase.name);
+    mkdirSync(caseDirectory);
+    const input = resolve(caseDirectory, "main.zs");
     writeFileSync(input, testCase.source);
     const emission = spawnSync(
       process.execPath,
@@ -11536,6 +11521,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A constructor body that uses collection and formatting helpers and a
     // class declared after it.
     "tests/fixtures/native-constructor-helpers.zs",
+    // Optional chaining: members and methods of stored, borrowed, and made
+    // receivers, views of stored values, chains, and calls that throw.
+    "tests/fixtures/native-optional-chaining.zs",
+    "examples/language/basics/optional-chaining.zs",
     // A view of a number or boolean read as its value: operators, conditions,
     // templates, typed bindings, and collection elements.
     "tests/fixtures/native-scalar-view-values.zs",
@@ -11697,6 +11686,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(asyncConstructorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "released after good", "released tag of good", "released before good", "opened 4",
     "released tag of bad", "released before bad", "failed", "",
+  ].join("\n"));
+  // Optional chaining in async functions, which Stage 0's async frames do
+  // not run.
+  const asyncOptionalRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-optional-chaining.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncOptionalRun.status, 0, asyncOptionalRun.stderr);
+  assert.equal(asyncOptionalRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "before Ada (#42)", "after 44", "gone none", "picked Pat", "sum 15", "nobody none",
+    "step 2", "loaded Ada (#42)", "step 2", "failed 404", "step 2", "loaded none", "",
   ].join("\n"));
   // A `select` gives its value to the nearest value construct from anywhere
   // in that construct's own statements. Stage 0 rejects these or leaves an
