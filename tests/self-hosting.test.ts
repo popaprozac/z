@@ -11529,6 +11529,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // payload written as a bare object literal.
     "tests/fixtures/native-match-object-patterns.zs",
     "examples/language/control-flow/enum-patterns.zs",
+    // A class constructor that throws: what a failure releases, and in what
+    // order; a class field stored through `try`.
+    "tests/fixtures/native-throwing-constructors.zs",
+    "examples/language/basics/constructors.zs",
+    // A constructor body that uses collection and formatting helpers and a
+    // class declared after it.
+    "tests/fixtures/native-constructor-helpers.zs",
+    // A view of a number or boolean read as its value: operators, conditions,
+    // templates, typed bindings, and collection elements.
+    "tests/fixtures/native-scalar-view-values.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11678,6 +11688,44 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "conjunction true false", "left", "left", "one", "disjunction true false", "outer",
     "inner", "two", "outer", "else", "inside 112 100", "text one",
     "text else", "ownedArm made one | made else", "two", "else", "suspendedArm 2 0", "",
+  ].join("\n"));
+  // A constructor that throws, called from an async function's frame.
+  const asyncConstructorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-throwing-constructor.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncConstructorRun.status, 0, asyncConstructorRun.stderr);
+  assert.equal(asyncConstructorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released after good", "released tag of good", "released before good", "opened 4",
+    "released tag of bad", "released before bad", "failed", "",
+  ].join("\n"));
+  // A `select` gives its value to the nearest value construct from anywhere
+  // in that construct's own statements. Stage 0 rejects these or leaves an
+  // outer loop instead, so the native output is recorded.
+  const selectNearestRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-select-nearest.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(selectNearestRun.status, 0, selectNearestRun.stderr);
+  assert.equal(selectNearestRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released admin", "released active", "released active", "released active",
+    "admin | owner of active | member | guest", "grade 3 2 1 0",
+    "released pass 1", "released pass 3", "released pass 4", "weights 4",
+    "released step 1", "released step 3", "released step 4", "released step 8", "sumUntil 401",
+    "released cell 1", "released cell 2", "released row", "released cell 3", "released cell 4", "released row", "firstOk 4",
+    "released spare", "firstOk -2",
+    // Match arms.
+    "released urgent", "released checking 95", "released job 95", "released checking 60", "released job 60",
+    "released checking 5", "released job 5", "urgent | soon 60 | later | ready | waiting | idle", "released costing 95",
+    "released job 95", "released costing 5", "released job 5", "cost 3 1 9 0 -1", "released first", "released second",
+    "released untitled", "released untitled", "short | a long body | held first | held | none | nothing", "peek 100 2 7",
+    "released scan 1", "released scan 3", "scan 3 20 3", "released weighing", "released weighing", "released weighing",
+    "released weighing", "released weighing", "firstHeavy 30", "released turn", "released turn", "released turn",
+    "released turn", "released turn", "released turn", "total 102", "twice 200 2 4", "released early 7", "released job 7",
+    "released early 0", "released job 0", "early 1007", "early -5", "early 3", "early failed", "released doubling",
+    "released doubling", "released doubling", "doubled 9", "doubled 1", "doubled failed", "nested 11 12 18",
+    "either 1 first second",
+    // Unsafe blocks.
+    "released picking 5", "released picking 0", "released picking 2", "pick -1 101 19",
+    "released middle", "released middle", "middle 7 0", "first 4 | large", "",
   ].join("\n"));
   // The Stage 0 parser stops at this form, so its rules are checked here,
   // through the driver, rather than through the Stage 0-hosted commands.

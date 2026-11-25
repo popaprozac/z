@@ -2444,6 +2444,38 @@ value-producing loop because it would leave the expression without a value;
 `return` and `throw` still exit the enclosing function. This first executable
 tier is synchronous.
 
+`select` gives its value to the nearest enclosing value-producing construct and
+leaves it: an `if` branch, a `match` arm's block, an `unsafe` expression, a
+loop expression, or a value-producing `async scope`. It may sit anywhere in that construct's own
+statements, so a guard clause can give the value early. A plain loop, an `if`
+statement, or a `match` statement in between is not a value and does not take
+the `select`:
+
+```zs
+const label = if (user.active) {
+  if (user.admin) { select "admin"; }
+  select "member";
+} else {
+  select "guest";
+};
+
+const found = for (const row of rows) {
+  for (const cell of row) {
+    if (cell.ok) { select cell.id; }  // leaves the loop expression
+  }
+} else {
+  select -1;
+};
+```
+
+What the construct declared so far is released on the way out. Nothing may
+follow a `select` in its block, and every path through a value-producing block
+ends in a `select` or leaves with `return`, `throw`, `break`, or `continue`. A
+block gives a value only through `select`; a bare last expression is not the
+block's value. The native compiler implements these rules. Stage 0 predates
+them: it takes a `select` only as a block's last statement or inside a loop
+expression, and it accepts a bare last expression.
+
 Integer arithmetic is checked. Intentional overflow uses explicit wrapping or
 saturating operations.
 
@@ -4483,8 +4515,9 @@ validating the API's tag, `unsafe` may read a supported scalar or enum member.
 Imported-union construction and by-value pointer-bearing record use remain
 unavailable in this tier.
 
-An unsafe expression must finish with `select value;`. `select` supplies the
-local expression result; `return` continues to exit the enclosing function.
+An unsafe expression gives its value with `select value;`, under the rules of
+any value-producing block: a guard may `select` early, and every path ends in
+a `select` or leaves. `return` continues to exit the enclosing function.
 Representable scalars and independently owned Z copies may be selected.
 Opaque native identities and locally asserted borrowed `cstring` values may
 not. Copy borrowed text with `String.from(value)` before selecting it.

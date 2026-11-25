@@ -787,6 +787,18 @@ test("names the parameter when an inout argument has no binding to name", () => 
     ["self-host-resolve"]);
 }, 240_000);
 
+test("reads a view of a number as its value without loosening operand types", () => {
+  // The view is read as an i32, so it still does not mix with an i64.
+  rejects(`
+    function wide(in values: Array<i32>): i64 {
+      const first = view values[0];
+      const other: i64 = 2;
+      return first * other;
+    }
+    function main(): i32 { return 0; }
+  `, /operator "\*" requires matching numeric operands/, /main\.zs:5:\d+: (error: )?operator \* requires matching numeric operands/);
+}, 240_000);
+
 test("rejects a select with no value to give in both compilers", () => {
   const message = /\.zs:\d+:\d+: (error: )?select requires an enclosing value-producing block/;
   rejects(`
@@ -795,11 +807,14 @@ test("rejects a select with no value to give in both compilers", () => {
       return 0;
     }
   `, message, message, ["self-host-resolve"]);
-  // Only an arm block's final `select` is the arm's value.
+  // Stage 0 takes only an arm block's final `select`. Native gives an
+  // earlier one to the arm as well; an async function's frame cannot run
+  // that yet, which native names.
   rejects(`
+    import { delay } from "std/time";
     enum Kind { one, two }
-    function main(): i32 {
-      const kind = Kind.two;
+    async function pick(kind: Kind): i32 {
+      await delay(1);
       const value = match (kind) {
         one => 1;
         two => {
@@ -811,7 +826,9 @@ test("rejects a select with no value to give in both compilers", () => {
       };
       return value;
     }
-  `, message, message, ["self-host-resolve"]);
+    async function main(): i32 { return await pick(Kind.two); }
+  `, message, /main\.zs:10:\d+: error\[Z1000\]: a `select` before the end of a match arm's block is not executable in an async function in the native compiler yet; make it the block's last statement/,
+    ["self-host-emit"]);
   // A statement-form scope has no value.
   rejects(`
     async function main(): i32 {
@@ -875,14 +892,9 @@ test("reports a match value native cannot place as Z1000", () => {
 
 test("keeps a loop value's rules and names where native cannot run one", () => {
   const loop = (body: string) => `while (n < 3) { n = n + 1; ${body} } else { select 1; }`;
-  // The loop is left only with a value, and only by its own `select`.
+  // The loop is left only with a value.
   rejects(`function main(): i32 { let n = 0; const v = ${loop("if (n == 2) break;")}; return v; }`,
     /break cannot exit a value-producing loop without a value/);
-  rejects(`function main(): i32 {
-      let n = 0;
-      const v = ${loop("let m = 0; while (m < 2) { m = m + 1; if (m == 1) { select 5; } }")};
-      return v;
-    }`, /select requires an enclosing value-producing block/);
   // An async function's frame does not run one: the same rule as Stage 0.
   rejects(`import { delay } from "std/time";
     async function pick(): i32 { let n = 0; await delay(1); const v = ${loop("if (n == 2) { select 7; }")}; return v; }
@@ -913,13 +925,41 @@ test("keeps an if value's rules and names where native cannot run one", () => {
   // No branch gives the binding a value: the same rule as Stage 0.
   rejects(`function main(): i32 { const flag = false; const v = if (flag) { return 4; } else { return 0; }; return v; }`,
     /cannot bind a value from an expression that never produces one/);
-  // A loop value whose `else` only returns says what it gives by annotation.
+  // Nor does a loop that never selects and whose `else` block only returns.
+  rejects(`function main(): i32 { let n = 0; const v = while (n < 1) { n = n + 1; } else { return 0; }; return v; }`,
+    /cannot bind a value from an expression that never produces one/);
   const directory = mkdtempSync("/tmp/z-native-if-position-");
   try {
     const input = resolve(directory, "main.zs");
+    // An `else` block that only leaves gives no value: the loop's type is
+    // the one its `select` statements give. Stage 0 checks this program and
+    // then emits C that does not compile, so the native output is recorded.
+    const searched = `import console from "std/console";
+      function label(in names: Array<String>): String {
+        const picked = for (const name of names) {
+          if (name.byteLength > 2) { select \`<\${name}>\`; }
+        } else {
+          return "none";
+        };
+        return picked;
+      }
+      function main(): i32 {
+        let names = Array<String>(); names.push("al"); names.push("carol");
+        let short = Array<String>(); short.push("x");
+        const picked = label(names);
+        const none = label(short);
+        console.log(\`\${picked} \${none}\`);
+        return 0;
+      }`;
+    writeFileSync(input, searched);
+    check(searched, input);
+    const searchedEmit = native("self-host-emit", input);
+    assert.equal(searchedEmit.status, 0, searchedEmit.stderr);
+    execute(searchedEmit.stdout, "<carol> none\n");
     const cases: [string, RegExp][] = [
-      [`function main(): i32 { let n = 0; const v = while (n < 1) { n = n + 1; } else { return 0; }; return v; }`,
-        /main\.zs:\d+:\d+: (error: )?a loop value whose `else` block never produces a value needs a type annotation on its binding/],
+      // Its selects must agree with each other.
+      [`function main(): i32 { let n = 0; const v = while (n < 3) { n = n + 1; if (n == 1) { select 1; } if (n == 2) { select "two"; } } else { return 0; }; return 0; }`,
+        /main\.zs:\d+:\d+: (error: )?expected i32, found String/],
       // Stage 0 runs these three. Native runs an if value as the whole
       // value of a binding or a return, in a synchronous function.
       [`function main(): i32 { let v = 0; v = if (v == 0) { select 1; } else { select 2; }; return v - 1; }`,
@@ -930,19 +970,140 @@ test("keeps an if value's rules and names where native cannot run one", () => {
         async function pick(flag: boolean): i32 { await delay(1); const v = if (flag) { select 1; } else { select 2; }; return v; }
         async function main(): i32 { const v = await pick(true); return v - 1; }`,
         /main\.zs:2:\d+: error\[Z1000\]: a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement/],
-      // A `select` before a branch's end would leave an enclosing loop
-      // value from inside the if value. Stage 0 runs it; native names it.
-      [`function main(): i32 {
-          let n = 0;
-          const v = while (n < 3) {
-            n = n + 1;
-            const w = if (n == 2) { if (n > 1) { select 9; } select 1; } else { select 2; };
-            if (w == 9) { select w; }
-          } else { select 0; };
-          return v;
-        }`, /main\.zs:5:\d+: (error: )?select requires an enclosing value-producing block/],
     ];
     for (const [source, message] of cases) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, source);
+      assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("gives a select to the nearest value construct and keeps a value block's rules", () => {
+  const directory = mkdtempSync("/tmp/z-native-select-nearest-");
+  try {
+    const input = resolve(directory, "main.zs");
+    // An arm of a `match` statement is not a value: its `select` answers
+    // the loop around it, in both compilers.
+    const searched = `import console from "std/console";
+      enum Kind { one, two, three }
+      function pick(in kinds: Array<Kind>): i32 {
+        const found = for (const kind of kinds) {
+          match (kind) {
+            one => { continue; }
+            two => { select 2; }
+            three => { select 3; }
+          }
+        } else {
+          select 0;
+        };
+        return found;
+      }
+      function main(): i32 {
+        let kinds = Array<Kind>(); kinds.push(Kind.one); kinds.push(Kind.three); kinds.push(Kind.two);
+        const found = pick(kinds);
+        console.log(\`found \${found}\`);
+        return 0;
+      }`;
+    writeFileSync(input, searched);
+    execute(compileToC(searched, input), "found 3\n");
+    const searchedEmit = native("self-host-emit", input);
+    assert.equal(searchedEmit.status, 0, searchedEmit.stderr);
+    execute(searchedEmit.stdout, "found 3\n");
+    // An `unsafe` block that runs statements before its last `select` gives
+    // the same value in both compilers.
+    const unchecked = `import console from "std/console";
+      function ends(in values: Array<i32>): i32 {
+        const total = unsafe {
+          const first = values.uncheckedAt(0);
+          const last = values.uncheckedAt(values.length - 1);
+          select first + last;
+        };
+        return total;
+      }
+      function guarded(in values: Array<i32>): i32 {
+        return unsafe {
+          if (values.length == 0) return -1;
+          const first = values.uncheckedAt(0);
+          select first * 2;
+        };
+      }
+      function main(): i32 {
+        let values = Array<i32>(); values.push(4); values.push(7); values.push(9);
+        const none = Array<i32>();
+        const total = ends(values);
+        const doubled = guarded(values);
+        const missing = guarded(none);
+        console.log(\`unsafe \${total} \${doubled} \${missing}\`);
+        return 0;
+      }`;
+    writeFileSync(input, unchecked);
+    execute(compileToC(unchecked, input), "unsafe 13 8 -1\n");
+    const uncheckedEmit = native("self-host-emit", input);
+    assert.equal(uncheckedEmit.status, 0, uncheckedEmit.stderr);
+    execute(uncheckedEmit.stdout, "unsafe 13 8 -1\n");
+    const loop = (rest: string) => `let n = 0; const v = while (n < 3) { n = n + 1; if (n == 2) { select 5; } } else { ${rest} };`;
+    const cases: [string, RegExp][] = [
+      // `select` leaves its block, so nothing in the block runs after it.
+      [`const v = if (flag) { select 1; const x = 2; } else { select 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [loop("select 1; n = 2;"),
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      // A guard's `select` does not cover the path that falls past it.
+      [`const v = if (flag) { if (flag) { select 1; } } else { select 2; };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [loop("if (n > 5) { select 1; }"),
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      // At any depth, and in a `match` statement's arm.
+      [`const v = if (flag) { if (flag) { select 1; return 3; } select 4; } else { select 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [loop("select 1;").replace("select 5;", "select 5; n = 9;"),
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [loop("select 1;").replace("if (n == 2) { select 5; }", "match (kind) { one => { select 5; n = 9; } two => {} }"),
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      // Every `select` of a construct gives the construct's type.
+      [`const v: String = if (flag) { if (flag) { select 1; } select "x"; } else { select "y"; };`,
+        /main\.zs:\d+:\d+: (error: )?expected String, found i32/],
+      // A value match's arm block is held to the same rules.
+      [`const v = match (kind) { one => { select 1; const x = 2; } two => 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [`const v = match (kind) { one => { if (flag) { select 1; } } two => 2; };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [`const v = match (kind) { one => { if (flag) { select "x"; } select 1; } two => 2; };`,
+        /main\.zs:\d+:\d+: (error: )?expected i32, found String/],
+      // So is an `unsafe` block.
+      [`const v = unsafe { select 1; const x = 2; };`,
+        /main\.zs:\d+:\d+: (error: )?nothing may follow `select` in its block: it leaves the block/],
+      [`const v = unsafe { if (flag) { select 1; } };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [`const v: i32 = unsafe { };`,
+        /main\.zs:\d+:\d+: (error: )?a value-producing block must `select` a value on every path/],
+      [`const v = unsafe { const x = 2; x + 1; };`,
+        /main\.zs:\d+:\d+: (error: )?a block gives its value with `select`; write `select` before this expression/],
+    ];
+    for (const [body, message] of cases) {
+      writeFileSync(input, `enum Kind { one, two }
+        function main(): i32 { const flag = true; const kind = Kind.one; ${body} return 0; }`);
+      for (const command of ["self-host-resolve", "self-host-emit"] as const) {
+        const result = native(command, input);
+        assert.equal(result.status, 1, `${body}: ${result.stdout}`);
+        assert.match(result.stderr, message, body);
+        assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+      }
+    }
+    // Native runs an `unsafe` block with statements as the whole value of a
+    // binding or a `return`, in a synchronous function, and names the rest.
+    const positions: [string, RegExp][] = [
+      [`function main(): i32 { let v = 0; v = unsafe { const x = 2; select x + 1; }; return v - 3; }`,
+        /main\.zs:1:\d+: error\[Z1000\]: an unsafe block that runs statements before its `select` is not executable here in the native compiler yet; bind it with `const` or `let` first/],
+      [`import { delay } from "std/time";
+        async function pick(): i32 { await delay(1); const v = unsafe { const x = 2; select x + 1; }; return v; }
+        async function main(): i32 { const v = await pick(); return v - 3; }`,
+        /main\.zs:2:\d+: error\[Z1000\]: an unsafe block that runs statements before its `select` is not executable in an async function in the native compiler yet; move the statements into a synchronous function/],
+    ];
+    for (const [source, message] of positions) {
       writeFileSync(input, source);
       const emitted = native("self-host-emit", input);
       assert.equal(emitted.status, 1, `${source}: ${emitted.stdout}`);
@@ -1101,6 +1262,44 @@ test("names an object pattern native cannot run in an async function", () => {
     assert.equal(emitted.status, 1, emitted.stdout);
     assert.match(emitted.stderr, /main\.zs:5:\d+: error\[Z1000\]: an object pattern in a match arm is not executable in an async function in the native compiler yet; bind the payload and read its fields/);
     assert.doesNotMatch(emitted.stderr, /internal compiler error/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("requires select for the value of a block", () => {
+  // Braces hold statements, and a statement gives a block its value only
+  // through `select`. Stage 0 also takes a bare last expression; the native
+  // compiler does not. The concise forms need none: a ternary, and a match
+  // arm without braces.
+  const message = /main\.zs:\d+:\d+: (error: )?a block gives its value with `select`; write `select` before this expression/;
+  const directory = mkdtempSync("/tmp/z-native-block-value-");
+  try {
+    const input = resolve(directory, "main.zs");
+    for (const body of [
+      `const flag = true; const v = if (flag) { 1; } else { 2; }; return v - 1;`,
+      `const k = K.a; const v = match (k) { a => { const base = 1; base + 0; } b => 2; }; return v - 1;`,
+      `let n = 0; const v = while (n < 1) { n = n + 1; } else { 7; }; return v - 7;`,
+    ]) {
+      const source = `enum K { a, b }\nfunction main(): i32 { ${body} }`;
+      writeFileSync(input, source);
+      check(source, input);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 1, `${body}: ${emitted.stdout}`);
+      assert.match(emitted.stderr, message, body);
+    }
+    // A match statement's arms are statements: a last call there is a call.
+    const statement = `enum K { a, b }
+      function bump(value: i32): i32 { return value + 1; }
+      function main(): i32 {
+        const k = K.a; let n = 0;
+        match (k) { a => { n = n + 1; bump(n); } b => {} }
+        const v = match (k) { a => 1; b => k == K.b ? 2 : 3; };
+        return n + v - 2;
+      }`;
+    writeFileSync(input, statement);
+    check(statement, input);
+    const accepted = native("self-host-emit", input);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    execute(accepted.stdout, "");
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 

@@ -3069,6 +3069,80 @@ function matchValueHasPlace(
   return true;
 }
 
+// The first `select` a statement holds of its own, or the node count.
+function heldSelect(in body: StatementArena, index: usize): usize {
+  if (body.nodes[index].kind == StatementKind.selectStatement) return index;
+  if (body.nodes[index].kind == StatementKind.matchStatement) {
+    match (in body.nodes[index].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => for (const arm of tree.nodes[tree.root].children) {
+          if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+          for (const armStatement of tree.nodes[arm].statements) {
+            const found = heldSelect(body, armStatement);
+            if (found < body.nodes.length) return found;
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  for (const child of body.nodes[index].children) {
+    const found = heldSelect(body, child);
+    if (found < body.nodes.length) return found;
+  }
+  return body.nodes.length;
+}
+
+// A `select` before the end of a value match's arm block leaves the block
+// with the value. An async function's frame does not run that yet.
+function validateArmEarlySelects(
+  in path: String,
+  in body: StatementArena,
+  index: usize,
+  second: boolean,
+  asynchronous: boolean
+): void throws ModuleResolveError {
+  if (!asynchronous) return;
+  const syntax = second ? copy body.nodes[index].secondExpression : copy body.nodes[index].expression;
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let node: usize = 0;
+        while (node < tree.nodes.length) {
+          const armOfValue = tree.nodes[node].kind == ExpressionKind.matchExpression
+            && !(!second && body.nodes[index].kind == StatementKind.matchStatement && node == tree.root);
+          if (armOfValue) {
+            for (const arm of tree.nodes[node].children) {
+              if (tree.nodes[arm].kind != ExpressionKind.matchArmExpression) continue;
+              for (const armBody of tree.nodes[arm].statements) {
+                if (body.nodes[armBody].kind != StatementKind.blockStatement) continue;
+                const count = body.nodes[armBody].children.length;
+                let position: usize = 0;
+                while (position < count) {
+                  const child = body.nodes[armBody].children[position];
+                  const lastSelect = position + 1 == count
+                    && body.nodes[child].kind == StatementKind.selectStatement;
+                  const early = lastSelect ? body.nodes.length : heldSelect(body, child);
+                  if (early < body.nodes.length) {
+                    throw loweringBoundary(path, "Z1000",
+                      "a `select` before the end of a match arm's block is not executable in an async function in the native compiler yet; make it the block's last statement",
+                      body.nodes[early].line, body.nodes[early].column, 6);
+                  }
+                  position = position + 1;
+                }
+              }
+            }
+          }
+          node = node + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
 // The `if` that starts the chain an `else if` continues.
 function ifValueChainStart(in tree: ExpressionTree, node: usize): usize {
   let first = node;
@@ -3130,6 +3204,26 @@ function validateLoopValuePosition(
             throw loweringBoundary(path, "Z1000",
               "an object pattern in a match arm is not executable in an async function in the native compiler yet; bind the payload and read its fields",
               tree.nodes[node].line, tree.nodes[node].column, 1);
+          }
+          // An `unsafe` block that is one `select` is the selected expression.
+          // One that runs statements first is a value block, like an `if`.
+          const unsafeBlock = tree.nodes[node].kind == ExpressionKind.unsafeExpression
+            && (tree.nodes[node].statements.length != 1
+              || body.nodes[tree.nodes[node].statements[0]].kind != StatementKind.selectStatement);
+          if (unsafeBlock) {
+            if (asynchronous) {
+              throw loweringBoundary(path, "Z1000",
+                "an unsafe block that runs statements before its `select` is not executable in an async function in the native compiler yet; move the statements into a synchronous function",
+                tree.nodes[node].line, tree.nodes[node].column, 6);
+            }
+            const wholeValue = !second && node == tree.root
+              && (body.nodes[index].kind == StatementKind.variableStatement
+                || body.nodes[index].kind == StatementKind.returnStatement);
+            if (!wholeValue) {
+              throw loweringBoundary(path, "Z1000",
+                "an unsafe block that runs statements before its `select` is not executable here in the native compiler yet; bind it with `const` or `let` first",
+                tree.nodes[node].line, tree.nodes[node].column, 6);
+            }
           }
           if (tree.nodes[node].kind == ExpressionKind.ifExpression) {
             if (asynchronous) {
@@ -3313,6 +3407,8 @@ function validateNativeBody(
     }
     try validateValueScopePosition(path, body, statementIndex, false);
     try validateValueScopePosition(path, body, statementIndex, true);
+    try validateArmEarlySelects(path, body, statementIndex, false, asynchronous);
+    try validateArmEarlySelects(path, body, statementIndex, true, asynchronous);
     try validateLoopValuePosition(path, body, statementIndex, false, asynchronous, armValues[statementIndex]);
     try validateLoopValuePosition(path, body, statementIndex, true, asynchronous, false);
     try validateMatchValuePosition(path, graph, moduleIndex, body, statementIndex, false, armValues[statementIndex]);
@@ -4151,15 +4247,21 @@ function validateNativeAggregate(
           11
         );
       }
+      // A native subclass is built by its Objective-C initializer, which
+      // has no failure path yet.
       match (in initializer.errorType) {
-        some(_) => throw loweringBoundary(
-          path,
-          "Z1000",
-          `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
-          initializer.line,
-          initializer.column,
-          11
-        );
+        some(_) => {
+          if (nativeSubclass) {
+            throw loweringBoundary(
+              path,
+              "Z1000",
+              `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
+              initializer.line,
+              initializer.column,
+              11
+            );
+          }
+        }
         none => {}
       }
       for (const statement of initializer.body.nodes) {
