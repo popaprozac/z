@@ -8246,7 +8246,7 @@ function appendOptionalChain(
   index: usize
 ): void throws String {
   const expression = view declaration.expressions[index];
-  if (expression.children.length != 2 || expression.labels.length != 7) {
+  if (expression.children.length != 2 || expression.labels.length != 8) {
     throw "native C emission received a malformed optional access";
   }
   const source = expression.children[0];
@@ -8258,6 +8258,7 @@ function appendOptionalChain(
   const sourceForm = view expression.labels[4];
   const optionType = view expression.labels[5];
   const rawResult = view expression.labels[6];
+  const storedOption = view expression.labels[7];
   const resultType = view expression.value;
   const nicheSource = isNicheViewOption(sourceType);
   const sourceName = `_z_stage1_optional_source_${index}`;
@@ -8306,6 +8307,11 @@ function appendOptionalChain(
     output.append(`${result} = `);
     try appendAddressOf(inout output, declaration, member);
     output.append("; ");
+  } else if (mode == "lend") {
+    const stored = `_z_stage1_optional_stored_${index}`;
+    output.append(`Z_${storedOption} const * const ${stored} = `);
+    try appendAddressOf(inout output, declaration, member);
+    output.append(`; ${result} = ${stored}->tag == Z_${storedOption}Tag_some ? &${stored}->payload.some : NULL; `);
   } else {
     try appendScopedStore(inout output, declaration, member, result);
   }
