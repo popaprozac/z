@@ -97,6 +97,13 @@ export struct ModuleClosureCaptures {
   names: Array<String>;
 }
 
+// What the member or call after `?.` gives before it is lifted to Option, by
+// that node's offset. Lowering reads the member as this type.
+export struct ModuleOptionalAccessType {
+  offset: usize;
+  typeName: String;
+}
+
 export struct ModuleSemanticEvidence {
   callResolutions: Array<ModuleCallResolution>;
   // Derived lookup state; callResolutions remains the protocol truth.
@@ -110,6 +117,8 @@ export struct ModuleSemanticEvidence {
   // Borrowing is determined in the lexical scope, including closure parameters
   // and projected storage. Lowering must not reconstruct it from top-level names.
   borrowedMatchOffsets: Set<usize> = Set<usize>();
+  optionalAccessTypes: Array<ModuleOptionalAccessType> =
+    Array<ModuleOptionalAccessType>();
   foreignUnionMatches: Array<ModuleForeignUnionMatch> =
     Array<ModuleForeignUnionMatch>();
   objectiveCRegistrations: Array<ModuleObjCRegistrationResolution> =

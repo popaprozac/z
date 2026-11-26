@@ -799,6 +799,68 @@ test("reads a view of a number as its value without loosening operand types", ()
   `, /operator "\*" requires matching numeric operands/, /main\.zs:5:\d+: (error: )?operator \* requires matching numeric operands/);
 }, 240_000);
 
+test("keeps optional chaining an immutable borrow of its receiver in both compilers", () => {
+  const program = (body: string) => `
+    struct Display { name: String; }
+    struct Session {
+      userId: i32;
+      displayName: String;
+      screen: Display;
+      function shown(): view Display { return this.screen; }
+      function add(extra: i32): i32 { return this.userId + extra; }
+      function bump(inout this): void { this.userId = this.userId + 1; }
+    }
+    function pick(): Option<Session> {
+      return Option.some(Session({ userId: 1, displayName: "a", screen: Display({ name: "b" }) }));
+    }
+    async function next(value: i32): i32 { return value + 1; }
+    ${body}
+  `;
+  // Never an assignment target, at any depth of the path.
+  rejects(program(`
+    function main(): i32 {
+      let session = pick();
+      session?.userId = 4;
+      return 0;
+    }
+  `), /optional chaining is never an assignment target/,
+    /main\.zs:18:16: error(\[Z0206\])?: optional chaining is never an assignment target/);
+  // A method that mutates its receiver needs an explicit match.
+  rejects(program(`
+    function main(): i32 {
+      let session = pick();
+      session?.bump();
+      return 0;
+    }
+  `), /mutable method "bump" cannot be called through optional chaining/,
+    /main\.zs:18:16: (error: )?optional call cannot invoke inout receiver method "bump"; use an explicit match/);
+  // A view of a receiver the expression made would outlive it.
+  rejects(program(`
+    function main(): i32 {
+      const name = pick()?.displayName;
+      return 0;
+    }
+  `), /a cleanup-bearing optional field projection requires a named owner binding/,
+    /main\.zs:17:\d+: (error: )?a cleanup-bearing optional field projection requires a named owner binding/);
+  rejects(program(`
+    function main(): i32 {
+      const screen = pick()?.shown();
+      return 0;
+    }
+  `), /a view-returning optional method requires a named owner binding/,
+    /main\.zs:17:\d+: (error: )?a view-returning optional method requires a named owner binding/);
+  // The receiver stays borrowed while a call's arguments run.
+  rejects(program(`
+    async function main(): i32 {
+      const session = pick();
+      const sum = session?.add(await next(1));
+      return 0;
+    }
+  `), /cannot await while borrowed storage/,
+    /main\.zs:18:\d+: error\[Z0704\]: cannot await in the arguments of a call through `\?\.`: its receiver is borrowed until the call returns; bind the awaited value first/,
+    ["self-host-emit"]);
+}, 240_000);
+
 test("rejects a select with no value to give in both compilers", () => {
   const message = /\.zs:\d+:\d+: (error: )?select requires an enclosing value-producing block/;
   rejects(`
