@@ -313,12 +313,13 @@ export enum LoweredExpressionKind {
   // Value: the C type it gives ("" for a void call): the lifted Option, or
   // the lifted Result when the call throws. Labels: the receiver's Option
   // type; how the member's value becomes the result ("void", "flatten",
-  // "wrap", "address" of a stored field, or a "pointer" a view method
-  // returned); the payload's hidden name; whether that name holds the
-  // payload's "address" or its "value" (a class reference); whether the
-  // receiver is a "place", a "temporary", or an "owned-temporary" to destroy
-  // afterwards; the lifted Option type ("" for void); and the Result the call
-  // itself returns ("" unless it throws).
+  // "wrap", "address" of a stored field, "lend" the payload of a stored
+  // Option field, or a "pointer" a view method returned); the payload's
+  // hidden name; whether that name holds the payload's "address" or its
+  // "value" (a class reference); whether the receiver is a "place", a
+  // "temporary", or an "owned-temporary" to destroy afterwards; the lifted
+  // Option type ("" for void); the Result the call itself returns ("" unless
+  // it throws); and the stored Option type "lend" reads ("" otherwise).
   optionalChain,
   optionFromNullable,
   directCall,
@@ -13516,7 +13517,6 @@ function lowerOptionalAccess(
     some(name) => name;
     none => throw "native optional access lowering lost the checked type of its member";
   };
-  const liftedTypeName = optionalAccessValueTypeName(innerTypeName);
   const sourceType = try lowerModuleTypeName(program, importedTypes, receiverTypeName);
   const viewPayload = stringStartsWith(payloadTypeName, "view ");
   const payloadValueTypeName = viewPayload
@@ -13531,6 +13531,18 @@ function lowerOptionalAccess(
   if (innerTypeName == "void") mode = "void";
   else if (sourceTypeIsOption(innerTypeName)) mode = "flatten";
   else if (stringStartsWith(innerTypeName, "view ")) mode = call ? "pointer" : "address";
+  // A stored field read as a view of an Option lends that Option's payload.
+  const storedTypeName = mode == "address"
+    ? innerTypeName.copyBytes(5, innerTypeName.byteLength)
+    : "";
+  let liftedTypeName = optionalAccessValueTypeName(innerTypeName);
+  match (optionPayloadTypeName(storedTypeName)) {
+    some(lent) => {
+      mode = "lend";
+      liftedTypeName = `Option<view ${lent}>`;
+    }
+    none => {}
+  }
 
   // The same tree with the receiver replaced by the payload's hidden name
   // and the `?.` made a plain `.`: the member is typed as itself, not lifted.
@@ -13551,8 +13563,8 @@ function lowerOptionalAccess(
   }));
   inner.nodes[member].children = Array<usize>(payloadNode);
   inner.nodes[member].optionalAccess = false;
-  inner.nodes[index].syntheticType = mode == "address"
-    ? innerTypeName.copyBytes(5, innerTypeName.byteLength)
+  inner.nodes[index].syntheticType = storedTypeName.byteLength > 0
+    ? copy storedTypeName
     : copy innerTypeName;
 
   const source = try lowerExpression(program, importedTypes, evidence, tree, receiverInput, inout output);
@@ -13567,7 +13579,7 @@ function lowerOptionalAccess(
   let sourceForm = "place";
   if (stringStartsWith(sourceType.name, "__z_NicheViewOption_")) sourceForm = "temporary";
   else if (!optionalReceiverIsPlace(program, importedTypes, evidence, tree, receiverInput)) {
-    if (mode == "address" || mode == "pointer") {
+    if (mode == "address" || mode == "lend" || mode == "pointer") {
       throw "native optional access lowering cannot return a view of a temporary receiver";
     }
     const made = tree.nodes[receiverInput].kind != ExpressionKind.memberExpression
@@ -13582,6 +13594,14 @@ function lowerOptionalAccess(
   if (mode != "void") {
     const optionType = try lowerModuleTypeName(program, importedTypes, liftedTypeName);
     optionTypeName = copy optionType.name;
+  }
+  let storedOptionName = "";
+  if (mode == "lend") {
+    if (!stringStartsWith(optionTypeName, "__z_NicheViewOption_")) {
+      throw `native optional access lowering cannot lend the payload of ${storedTypeName}`;
+    }
+    const storedType = try lowerModuleTypeName(program, importedTypes, storedTypeName);
+    storedOptionName = copy storedType.name;
   }
   let valueTypeName = copy optionTypeName;
   let rawResultName = "";
@@ -13615,6 +13635,7 @@ function lowerOptionalAccess(
   labels.push(move sourceForm);
   labels.push(move optionTypeName);
   labels.push(move rawResultName);
+  labels.push(move storedOptionName);
   return pushExpression(
     inout output,
     LoweredExpressionKind.optionalChain,

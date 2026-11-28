@@ -1164,6 +1164,21 @@ const title = dashboard.activeSession?.displayName;  // Option<view String>
 const label = dashboard.activeSession?.summary();    // Option<String>
 ```
 
+A stored `Option<U>` field with cleanup lends its payload, so the result stays
+flat as `Option<view U>`: none when either the receiver or the field is
+absent. The native compiler runs this for struct, enum, `String`, and
+collection payloads; a class-reference payload, a class-reference field, and a
+nested `Option` are a located `Z1000` there. Stage 0 rejects binding such a
+field (`Z0204`):
+
+```zs
+const nickname = dashboard.activeSession?.nickname;  // nickname: Option<String>
+                                                     // gives Option<view String>
+```
+
+While such a view is live, its owner cannot be reassigned, mutated, or moved
+(`Z0205`).
+
 A method declared to return `view U` likewise produces `Option<view U>`, but
 the optional receiver must have a stable named owner. The view's provenance is
 tied to that binding:

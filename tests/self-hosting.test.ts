@@ -758,21 +758,21 @@ test("parses, lowers, and runs stable optional field and intrinsic call projecti
 
 test("keeps unsupported native optional-chain shapes explicit", () => {
   // A stored value with cleanup is borrowed through `?.`, not copied. What
-  // that borrow is for an Option field or a class reference has no rule yet.
+  // that borrow is for a class reference, stored or optional, has no rule yet.
   const directory = mkdtempSync("/tmp/z-native-optional-chain-boundaries-");
   const cases = [
     {
       name: "optional-field",
       source: `
-        struct Account { label: String; }
+        class Account { label: String; }
         struct Session { account?: Account; }
         function main(): i32 {
-          const session = Option<Session>.some(Session({ account: Account({ label: "a" }) }));
+          const session = Option<Session>.some(Session({ account: new Account({ label: "a" }) }));
           const account = session?.account;
           return match (in account) { some(_) => 0; none => 1; };
         }
       `,
-      expected: /main\.zs:6:36: error\[Z1000\]: field "account" holds an Option with cleanup, which optional chaining cannot read in the native compiler yet; match on the receiver/,
+      expected: /main\.zs:6:36: error\[Z1000\]: field "account" holds a class reference with cleanup, which optional chaining cannot read in the native compiler yet; match on the receiver/,
     },
     {
       name: "class-field",
@@ -11697,6 +11697,50 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "before Ada (#42)", "after 44", "gone none", "picked Pat", "sum 15", "nobody none",
     "step 2", "loaded Ada (#42)", "step 2", "failed 404", "step 2", "loaded none", "",
   ].join("\n"));
+  // A stored Option field with cleanup lends its payload through `?.`.
+  // Stage 0 has no rule for it (`Z0204`), so the native output is recorded.
+  const lendRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-chaining-lend.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(lendRun.status, 0, lendRun.stderr);
+  assert.equal(lendRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "nickname ada", "empty nickname none", "absent nickname none", "nickname bytes 3",
+    "account main#7", "label main", "account nickname acct", "described main#7", "empty label none",
+    "tags 2 yy", "tag count 2", "empty tag count none", "status busy compiling",
+    "tagged 3 present", "tagged id 3", "direct ada",
+    "borrowed nickname ada", "borrowed label main", "borrowed nickname none", "borrowed label none",
+    "nested acct", "own nickname 3", "done", "released dashboard", "released present", "",
+  ].join("\n"));
+  // A view that `?.` gives is tied to the receiver's owner, which then cannot
+  // change or leave while the view is live, nor be a value the access made.
+  const lendProgram = (field: string, value: string, body: string) => `
+    struct Session { nickname: ${field}; }
+    function make(): Option<Session> { return Option.some(Session({ nickname: ${value} })); }
+    function take(session: Option<Session>): void {}
+    function main(): i32 {
+      ${body}
+      return match (in nickname) { some(_) => 0; none => 1; };
+    }
+  `;
+  const lendRejects: [string, RegExp][] = [
+    ["let session = make(); const nickname = session?.nickname; session = Option<Session>.none;",
+      /cannot mutate "session" while view "nickname" is live/],
+    ["const session = make(); const nickname = session?.nickname; take(session);",
+      /cannot move "session" while view "nickname" is live/],
+    ["const nickname = make()?.nickname;",
+      /a cleanup-bearing optional field projection requires a named owner binding/],
+  ];
+  const lendReject = resolve(directory, "optional-lend-reject.zs");
+  for (const [field, value] of [["String", '"a"'], ["Option<String>", 'Option.some("a")']]) {
+    for (const [body, message] of lendRejects) {
+      writeFileSync(lendReject, lendProgram(field, value, body));
+      const result = spawnSync(driver, ["check", lendReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+      assert.equal(result.status, 1, `${field}: ${body}: ${result.stderr}`);
+      assert.match(result.stderr, message, `${field}: ${body}`);
+      assert.match(result.stderr, /optional-lend-reject\.zs:\d+:\d+:/, body);
+      assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+    }
+  }
   // A `select` gives its value to the nearest value construct from anywhere
   // in that construct's own statements. Stage 0 rejects these or leaves an
   // outer loop instead, so the native output is recorded.

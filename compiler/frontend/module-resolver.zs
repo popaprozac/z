@@ -9070,6 +9070,7 @@ function inferExpressionNodeKind(
         }
         if (node.optionalAccess) {
           let projectedType = fieldType.copyBytes(0, fieldType.byteLength);
+          let lentPayload = "";
           let visiting = Array<String>();
           if (typeHasCleanup(
             modules,
@@ -9077,16 +9078,27 @@ function inferExpressionNodeKind(
             projectedType,
             visiting
           )) {
-            // A stored value with cleanup is borrowed, not copied. What that
-            // borrow is for an Option field or a reference has no rule yet.
+            // A stored value with cleanup is borrowed, not copied. A stored
+            // Option lends its payload, so the result stays flat. What a
+            // borrow of a reference is has no rule yet.
             const storedType = transparentTypeName(modules, moduleIndex, fieldType);
             let unsettled = "";
+            let referenceType = copy storedType;
             match (optionalReceiverPayloadType(storedType)) {
-              some(_) => unsettled = "an Option";
+              some(payload) => {
+                referenceType = transparentTypeName(modules, moduleIndex, payload);
+                match (optionalReceiverPayloadType(referenceType)) {
+                  some(_) => unsettled = "a nested Option";
+                  none => {
+                    lentPayload = copy payload;
+                    projectedType = copy storedType;
+                  }
+                }
+              }
               none => {}
             }
-            if (typeIsClassReference(module, modules, moduleIndex, storedType)) unsettled = "a class reference";
-            if (typeIsNativeObjCReference(modules, moduleIndex, storedType)) unsettled = "a native reference";
+            if (typeIsClassReference(module, modules, moduleIndex, referenceType)) unsettled = "a class reference";
+            if (typeIsNativeObjCReference(modules, moduleIndex, referenceType)) unsettled = "a native reference";
             if (unsettled.byteLength > 0) {
               throw codedModuleResolutionError(
                 ModuleResolveErrorKind.unsupportedLowering,
@@ -9099,8 +9111,17 @@ function inferExpressionNodeKind(
               );
             }
             projectedType = `view ${projectedType}`;
+            // The view points into the receiver's storage: tie it to that
+            // owner, as `view` ties its operand.
+            let lender = expressionViewOrigin(bindings, tree.nodes[children[0]].offset);
+            if (lender.byteLength == 0) {
+              lender = valueBindingViewOwner(bindings, receiverRoot);
+              if (lender.byteLength == 0) lender = copy receiverRoot;
+            }
+            if (lender.byteLength > 0) setExpressionViewOrigin(inout bindings, node.offset, lender);
           }
           fieldType = liftOptionalAccess(tree, index, projectedType, inout evidence);
+          if (lentPayload.byteLength > 0) fieldType = `Option<view ${lentPayload}>`;
         }
         if (field.viewLifetime.byteLength > 0) {
           setExpressionViewOrigin(
