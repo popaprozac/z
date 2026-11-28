@@ -7439,6 +7439,11 @@ function planMatchCleanup(
   }
 }
 
+// The C local that holds a generator a `for` loop made for itself.
+export function generatorLoopTemporaryName(statement: usize): String {
+  return `_z_stage1_generator_${statement}_owned`;
+}
+
 function planCleanupStatement(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -7784,6 +7789,60 @@ function planCleanupStatement(
     || arena.nodes[sourceIndex].kind == StatementKind.whileStatement
     || arena.nodes[sourceIndex].kind == StatementKind.forStatement
   ) {
+    // A generator loop's binding owns each yielded value. It is released
+    // when the pass ends, however the pass ends, unless the body moved it.
+    let passLive = Array<LoweredCleanup>();
+    appendCleanupCopies(inout passLive, live);
+    let passValueCleanups = Array<LoweredCleanup>();
+    appendCleanupCopies(inout passValueCleanups, valueCleanups);
+    let passCleanups = Array<LoweredCleanup>();
+    // A generator the loop itself made is destroyed after the loop; a
+    // `return` or a propagated error inside the body leaves before that.
+    if (
+      loweredStatementHasLabel(statements[loweredIndex], "generator")
+      && !loweredStatementHasLabel(statements[loweredIndex], "await")
+    ) {
+      match (in statements[loweredIndex].expression) {
+        some(iterable) => {
+          const made = expressions[iterable].kind != LoweredExpressionKind.localValue
+            && expressions[iterable].kind != LoweredExpressionKind.parameterValue
+            && expressions[iterable].kind != LoweredExpressionKind.fieldValue;
+          if (made) passLive.push(LoweredCleanup({
+            name: generatorLoopTemporaryName(loweredIndex),
+            type: LoweredType({
+              kind: LoweredTypeKind.generatorType,
+              name: copy statements[loweredIndex].labels[0],
+            }),
+            guard: "",
+          }));
+        }
+        none => {}
+      }
+    }
+    if (loweredStatementHasLabel(statements[loweredIndex], "owned")) {
+      let yieldedType = Option<LoweredType>.none;
+      match (in statements[loweredIndex].type) {
+        some(type) => yieldedType = Option.some(LoweredType({ kind: type.kind, name: copy type.name }));
+        none => {}
+      }
+      match (yieldedType) {
+        some(type) => {
+          const bindingName = copy arena.nodes[sourceIndex].name;
+          const moved = cleanupIndexMovesBinding(moveIndex, bindingName, arena.nodes[sourceIndex].nameOffset);
+          let guard = "";
+          if (moved) {
+            guard = ownerLiveFlag(bindingName);
+            statements[loweredIndex].liveFlag = copy guard;
+            liveFlags.push(LoweredLiveFlag({ owner: copy bindingName, name: copy guard, parameter: false }));
+          }
+          const cleanup = LoweredCleanup({ name: copy bindingName, type: move type, guard: move guard });
+          passLive.push(copyCleanup(cleanup));
+          if (insideValue) passValueCleanups.push(copyCleanup(cleanup));
+          passCleanups.push(move cleanup);
+        }
+        none => throw "native cleanup planning received an untyped generator loop binding";
+      }
+    }
     let childIndex: usize = 0;
     while (childIndex < arena.nodes[sourceIndex].children.length) {
       const sourceChild = arena.nodes[sourceIndex].children[childIndex];
@@ -7792,6 +7851,7 @@ function planCleanupStatement(
       if (arena.nodes[sourceIndex].kind == StatementKind.ifStatement) {
         appendCleanupCopies(inout childLoopCleanups, loopCleanups);
       }
+      appendCleanupCopies(inout childLoopCleanups, passCleanups);
       try planCleanupStatement(
         program,
         importedTypes,
@@ -7800,7 +7860,7 @@ function planCleanupStatement(
         ownerName,
         sourceChild,
         loweredChild,
-        live,
+        passLive,
         expressions,
         moveIndex,
         inout statements,
@@ -7811,8 +7871,12 @@ function planCleanupStatement(
           || arena.nodes[sourceIndex].kind == StatementKind.forStatement,
         childLoopCleanups,
         insideValue,
-        valueCleanups
+        passValueCleanups
       );
+      // The end of a pass that runs off the end of the body.
+      if (statementFallsThrough(arena, sourceChild)) {
+        appendStatementCleanupCopies(inout statements, loweredIndex, passCleanups);
+      }
       childIndex = childIndex + 1;
     }
   }
@@ -32024,16 +32088,6 @@ function lowerStatementCore(
               some(iterable) => markMutableStorage(inout expressions, iterable);
               none => {}
             }
-            // shortcut: a yielded value the loop binding owns has no release
-            // point yet; loops over cleanup-free elements only.
-            match (in type) {
-              some(elementType) => {
-                if (moduleTypeNeedsCleanup(program, importedTypes, elementType)) {
-                  throw "native generator loops over owned yielded values remain a later tier";
-                }
-              }
-              none => {}
-            }
           }
           const missingElementType = match (in type) {
             some(_) => false;
@@ -32132,7 +32186,19 @@ function lowerStatementCore(
           }
           // A Set keeps its elements densely, in insertion order.
           if (iterableType.kind == LoweredTypeKind.setType) labels.push("set");
-          if (iterableType.kind == LoweredTypeKind.generatorType) labels.push("generator");
+          if (iterableType.kind == LoweredTypeKind.generatorType) {
+            labels.push("generator");
+            // The binding owns each yielded value and releases it when the
+            // pass ends (planCleanupStatement).
+            match (in type) {
+              some(elementType) => {
+                if (!asyncIteration && moduleTypeNeedsCleanup(program, importedTypes, elementType)) {
+                  labels.push("owned");
+                }
+              }
+              none => {}
+            }
+          }
           // `for await` steps an async generator; `try for await` propagates its error.
           if (asyncIteration != stringStartsWith(iterableType.name, "__z_AsyncGenerator_")) {
             throw "native lowering iterates async generators only with `for await`";
