@@ -805,23 +805,6 @@ test("keeps unsupported native optional-chain shapes explicit", () => {
   rmSync(directory, { recursive: true, force: true });
 }, 40_000);
 
-test("reports evidence-dependent native iteration boundaries before lowering", () => {
-  // Whether a loop over a generator runs depends on the checked type of what
-  // it yields: an owned value has no point of release in the loop yet.
-  const input = resolve(projectRoot, "tests/fixtures/iteration-arc-borrows.zs");
-  const emission = spawnSync(
-    process.execPath,
-    [cli, "self-host-emit", input],
-    { encoding: "utf8" },
-  );
-  assert.equal(emission.status, 1);
-  assert.match(
-    emission.stderr,
-    /error\[Z1000\]: a for loop over a generator that yields owned "Document" values is not executable in the native compiler yet; step it with next\(\)/,
-  );
-  assert.match(emission.stderr, /for \(const yielded of stream\)/);
-}, 20_000);
-
 test("preserves local views through native lowering and C emission", () => {
   const input = resolve(projectRoot, "tests/fixtures/native-local-view.zs");
   const parity = spawnSync(
@@ -11528,6 +11511,11 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A view of a number or boolean read as its value: operators, conditions,
     // templates, typed bindings, and collection elements.
     "tests/fixtures/native-scalar-view-values.zs",
+    // A `for` over a generator that yields owned values: the binding owns
+    // each value for one pass, however the pass ends, unless the body moved
+    // it; a generator the loop made is destroyed on an early exit.
+    "tests/fixtures/native-generator-owned-values.zs",
+    "tests/fixtures/iteration-arc-borrows.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -13171,21 +13159,6 @@ test("builds runtime exports and reports lowering boundaries through the standal
     assert.equal(rejected.status, 1, `${name}: ${rejected.stderr}`);
     assert.match(rejected.stderr, /borrowed|moved/);
   }
-
-  const backendIceInput = resolve(
-    projectRoot,
-    "tests/fixtures/iteration-arc-borrows.zs",
-  );
-  const backendIce = spawnSync(
-    driver,
-    ["check", backendIceInput],
-    { encoding: "utf8" },
-  );
-  assert.equal(backendIce.status, 1, backendIce.stderr);
-  assert.match(
-    backendIce.stderr,
-    /error\[Z1000\]: a for loop over a generator that yields owned "Document" values is not executable in the native compiler yet; step it with next\(\)/,
-  );
 
   const runtimeCollisionProject = resolve(directory, "runtime-collision");
   mkdirSync(runtimeCollisionProject);

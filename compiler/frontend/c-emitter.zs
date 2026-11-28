@@ -1,7 +1,7 @@
 // C-family text emission from the typed native lowering IR.
 
 import { TextBuffer } from "std/text";
-import { forFieldBindingField, forFieldBindingName,
+import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
@@ -10154,16 +10154,6 @@ function appendStatement(
   throw "native C emission does not support this lowered statement yet";
 }
 
-// Whether a statement or anything nested in it leaves the function.
-function statementTreeExits(in declaration: LoweredFunction, index: usize): boolean {
-  const kind = declaration.statements[index].kind;
-  if (kind == LoweredStatementKind.returnStatement || kind == LoweredStatementKind.tryStatement) return true;
-  for (const child of declaration.statements[index].children) {
-    if (statementTreeExits(declaration, child)) return true;
-  }
-  return false;
-}
-
 // `for (const x of generator)`: step it until it reports none. A named
 // generator advances in place; a fresh one belongs to the loop.
 function appendGeneratorForStatement(
@@ -10185,10 +10175,8 @@ function appendGeneratorForStatement(
   const place = kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
     || kind == LoweredExpressionKind.fieldValue;
   const body = statement.children[0];
-  if (!place && statementTreeExits(declaration, body)) {
-    throw "native C emission cannot leave a loop over a temporary generator early yet";
-  }
   const generator = `_z_stage1_generator_${index}`;
+  const made = generatorLoopTemporaryName(index);
   appendIndent(inout output, depth);
   output.append("{\n");
   appendIndent(inout output, depth + 1);
@@ -10197,11 +10185,11 @@ function appendGeneratorForStatement(
     try appendAddressOf(inout output, declaration, iterable);
     output.append(";\n");
   } else {
-    output.append(`Z_${handle} ${generator}_owned = `);
+    output.append(`Z_${handle} ${made} = `);
     try appendExpression(inout output, declaration, iterable);
     output.append(`;\n`);
     appendIndent(inout output, depth + 1);
-    output.append(`Z_${handle} *${generator} = &${generator}_owned;\n`);
+    output.append(`Z_${handle} *${generator} = &${made};\n`);
   }
   appendIndent(inout output, depth + 1);
   output.append("for (;;) {\n");
@@ -10210,17 +10198,27 @@ function appendGeneratorForStatement(
   appendIndent(inout output, depth + 2);
   output.append(`if (${generator}_step.tag != Z_${step}Tag_some) break;\n`);
   appendIndent(inout output, depth + 2);
-  output.append(`__attribute__((unused)) const ${try cType(elementType)} `);
+  // A binding that owns its value is released, so it is not const in C.
+  const owned = labelsContain(statement.labels, "owned");
+  output.append(`__attribute__((unused)) ${owned ? "" : "const "}${try cType(elementType)} `);
   appendCBindingName(inout output, statement.name);
   output.append(` = ${generator}_step.payload.some;\n`);
+  if (statement.liveFlag.byteLength > 0) {
+    appendIndent(inout output, depth + 2);
+    output.append("bool ");
+    appendCBindingName(inout output, statement.liveFlag);
+    output.append(" = true;\n");
+  }
   try appendBranch(inout output, declaration, body, depth + 2);
+  // The binding's release at the end of a pass (planCleanupStatement).
+  appendCleanups(inout output, statement.cleanups, depth + 2);
   appendIndent(inout output, depth + 1);
   output.append("}\n");
   appendIndent(inout output, depth + 1);
   output.append(`_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
   if (!place) {
     appendIndent(inout output, depth + 1);
-    output.append(`Z_${handle}_deinit(&${generator}_owned);\n`);
+    output.append(`Z_${handle}_deinit(&${made});\n`);
   }
   appendIndent(inout output, depth);
   output.append("}\n");

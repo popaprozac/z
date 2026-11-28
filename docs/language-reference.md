@@ -2945,6 +2945,11 @@ plain `of identifiers` rather than the `inout` required by a user-defined value
 iterator. Exhaustion, `return;`, and early handle destruction clean every live
 suspended local exactly once.
 
+A yielded value that owns storage is transferred to the loop: the `for...of`
+binding owns it for one pass and releases it when the pass ends, including on
+`break`, `continue`, `return`, and a propagated error, unless the body moved it
+away. A generator the loop itself made is destroyed when the loop is left.
+
 `yield` is what selects suspended-frame lowering. A function returning
 `Generator<T>` without `yield` remains an ordinary function and may return or
 forward an existing generator value.

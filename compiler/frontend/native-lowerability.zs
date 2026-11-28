@@ -3544,27 +3544,6 @@ function validateNativeBody(
                 3
               );
             }
-            // The loop binding would own each yielded value, and it has no
-            // point of release yet.
-            if (stringStartsWith(iterableType, "Generator<")) {
-              match (genericTypeShape(iterableType)) {
-                some(generator) => {
-                  const yieldedVisiting = Array<String>();
-                  if (generator.arguments.length > 0
-                    && typeHasCleanup(graph.modules, moduleIndex, generator.arguments[0], yieldedVisiting)) {
-                    throw loweringBoundary(
-                      path,
-                      "Z1000",
-                      `a for loop over a generator that yields owned "${generator.arguments[0]}" values is not executable in the native compiler yet; step it with next()`,
-                      statement.line,
-                      statement.column,
-                      3
-                    );
-                  }
-                }
-                none => {}
-              }
-            }
           }
           none => {}
         }
