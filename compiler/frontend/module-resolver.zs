@@ -1483,34 +1483,20 @@ function typeIsDirectViewResult(in typeName: String): boolean {
   };
 }
 
-// "some" or "none" when `index` builds an Option variant in place, else "".
-function optionVariantBuilt(in tree: ExpressionTree, index: usize): String {
+// Whether `index` is `Option.none`, however its type is spelled.
+function buildsOptionNone(in tree: ExpressionTree, index: usize): boolean {
   if (
-    tree.nodes[index].kind == ExpressionKind.variantExpression
-    && tree.nodes[index].value == "Option"
-    && tree.nodes[index].children.length > 0
-  ) {
-    const marker = tree.nodes[index].children[0];
-    return identifierLookupName(tree.nodes[marker].value);
-  }
-  let member = index;
-  if (
-    tree.nodes[index].kind == ExpressionKind.callExpression
-    && tree.nodes[index].children.length > 0
-  ) member = tree.nodes[index].children[0];
-  if (
-    tree.nodes[member].kind != ExpressionKind.memberExpression
-    || tree.nodes[member].children.length != 1
-  ) return "";
-  const receiver = tree.nodes[member].children[0];
-  if (typeExpressionName(tree, receiver) != "Option") return "";
-  const variant = identifierLookupName(tree.nodes[member].value);
-  if (variant == "some" || variant == "none") return variant;
-  return "";
+    tree.nodes[index].kind != ExpressionKind.memberExpression
+    || tree.nodes[index].children.length != 1
+  ) return false;
+  const receiver = tree.nodes[index].children[0];
+  return typeExpressionName(tree, receiver) == "Option"
+    && identifierLookupName(tree.nodes[index].value) == "none";
 }
 
 // Whether every owner a view is tied to is an immutable input of the
-// enclosing function, whose storage outlives the call.
+// enclosing function, its borrowed receiver included: storage that outlives
+// the call.
 function viewOwnersAreImmutableInputs(
   in bindings: Array<NativeValueBinding>,
   in owners: String
@@ -1523,8 +1509,7 @@ function viewOwnersAreImmutableInputs(
     }
     const owner = owners.copyBytes(start, end);
     if (
-      owner == "this"
-      || !valueBindingIsBorrowed(bindings, owner)
+      !valueBindingIsBorrowed(bindings, owner)
       || valueBindingIsMutable(bindings, owner)
       || valueBindingIsMatchBorrowed(bindings, owner)
     ) return false;
@@ -1536,20 +1521,18 @@ function viewOwnersAreImmutableInputs(
 }
 
 // An `Option<view T>` a function returns must point into storage that
-// outlives the call (Stage 0, Z0206): `Option.none`, `Option.some` of a
-// projection of `this` or of an immutable input, or a value tied to
-// immutable inputs. Anything else could carry a view of a local out.
+// outlives the call (Z0206): `Option.none`, or a value tied to the borrowed
+// receiver or to immutable inputs. Anything else could carry a view of a
+// local out. Stage 0 takes the receiver only through `Option.some`.
 function requireOptionalViewReturnProvenance(
   in module: ParsedModule,
   in tree: ExpressionTree,
   in bindings: Array<NativeValueBinding>
 ): void throws ModuleResolveError {
   const root = tree.root;
-  const built = optionVariantBuilt(tree, root);
-  if (built == "none") return;
+  if (buildsOptionNone(tree, root)) return;
   const owners = expressionViewOrigin(bindings, tree.nodes[root].offset);
   if (viewOwnerIsOwnerless(owners)) return;
-  if (built == "some" && owners == "this") return;
   if (viewOwnersAreImmutableInputs(bindings, owners)) return;
   throw codedModuleResolutionError(
     ModuleResolveErrorKind.typeMismatch,

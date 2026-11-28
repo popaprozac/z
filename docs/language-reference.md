@@ -1931,8 +1931,10 @@ expression made is rejected for the same reason; bind the value first.
 
 The native compiler also accepts a `view T` producer that returns another view
 method's `view T` result on its receiver's own storage or on an immutable input
-(`return this.session.shown();`). The result stays tied to the same owner.
-Stage 0 requires the direct projection there.
+(`return this.session.shown();`), and a method that returns an
+`Option<view T>` tied to its borrowed receiver by an optional chain or a view
+method (`return this.active?.screen;`). The result stays tied to the same
+owner. Stage 0 requires the direct projection, and `Option.some` of one, there.
 
 A synchronous non-throwing borrowed value-struct method or module function may
 retain several projections from one immutable owner in a named value struct:
