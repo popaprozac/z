@@ -1924,6 +1924,16 @@ rejected. Its owner cannot mutate or move before the view's last use. ARC class
 owners are excluded because another alias could invalidate growable projected
 storage. Parameter provenance remains direct and synchronous.
 
+Any other `Option<view T>` return, such as a lookup in a local collection, an
+optional chain on a local, or a forwarded view binding, is rejected (`Z0206`),
+because the view would outlive its owner. A view method called on a value the
+expression made is rejected for the same reason; bind the value first.
+
+The native compiler also accepts a `view T` producer that returns another view
+method's `view T` result on its receiver's own storage or on an immutable input
+(`return this.session.shown();`). The result stays tied to the same owner.
+Stage 0 requires the direct projection there.
+
 A synchronous non-throwing borrowed value-struct method or module function may
 retain several projections from one immutable owner in a named value struct:
 

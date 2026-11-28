@@ -11741,6 +11741,69 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.doesNotMatch(result.stderr, /internal compiler error/, body);
     }
   }
+  // A view that a method returns is tied to its receiver, and a function's
+  // own view results may be returned where their owner outlives the call.
+  // Stage 0 rejects a view method that forwards another's result, so the
+  // native output is recorded.
+  const viewTiesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-view-result-ties.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(viewTiesRun.status, 0, viewTiesRun.stderr);
+  assert.equal(viewTiesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "inner main 2", "outer side 3", "maybe side 3", "next next 4",
+    "chained opt 5", "chained none", "found one 1", "found none", "",
+  ].join("\n"));
+  // The owner of a live view cannot change or leave, a view needs an owner
+  // that has a name, and an `Option<view T>` leaves a function only when it
+  // points into storage that outlives the call (Stage 0: Z0205, Z0206).
+  const viewProgram = (declarations: string, body: string) => `
+    import { Map } from "std/collections";
+    struct Display { name: String; }
+    struct Session {
+      screen: Display;
+      function shown(): view Display { return this.screen; }
+      function maybeShown(): Option<view Display> { return Option.some(this.screen); }
+    }
+    function make(): Session { return Session({ screen: Display({ name: "a" }) }); }
+    function take(session: Session): void {}
+    ${declarations}
+    function main(): i32 {
+      ${body}
+    }
+  `;
+  const escapes = /error\[Z0206\]: an optional view return must preserve direct owner provenance/;
+  const viewRejects: [string, string, RegExp][] = [
+    ["", "let session = make(); const shown = session.shown(); session = make(); return shown.name.byteLength == 1 ? 0 : 1;",
+      /cannot mutate "session" while view "shown" is live/],
+    ["", "const session = make(); const shown = session.shown(); take(session); return shown.name.byteLength == 1 ? 0 : 1;",
+      /cannot move "session" while view "shown" is live/],
+    ["", "let session = make(); const shown = session.maybeShown(); session = make(); return match (in shown) { some(_) => 0; none => 1; };",
+      /cannot mutate "session" while view "shown" is live/],
+    ["", "let session = Option.some(make()); const shown = session?.shown(); session = Option<Session>.none; return match (in shown) { some(_) => 0; none => 1; };",
+      /cannot mutate "session" while view "shown" is live/],
+    ["", "const shown = make().shown(); return shown.name.byteLength == 1 ? 0 : 1;",
+      /a view-returning method requires a named owner binding/],
+    ["function pick(): Option<view Display> { const other = Option.some(make()); return other?.screen; }", "return 0;", escapes],
+    ["function pick(): Option<view Display> { let items = Map<i32, Display>(); items.set(1, Display({ name: \"a\" })); return items.get(1); }",
+      "return 0;", escapes],
+    ["function pick(in session: Option<Session>): Option<view Display> { const picked = session?.screen; return picked; }",
+      "return 0;", escapes],
+    ["function pick(in session: Option<Session>, first: boolean): Option<view Display> { const other = Option.some(make()); return first ? session?.screen : other?.screen; }",
+      "return 0;", escapes],
+    ["struct Dashboard { active: Option<Session>; function current(): Option<view Display> { return this.active?.screen; } }",
+      "return 0;", escapes],
+    ["function pick(in session: Option<Session>): Option<view String> { return session?.screen?.name; }", "return 0;",
+      /error\[Z0206\]: the first parameter-view tier requires a concrete Z struct or borrowed native handle target/],
+  ];
+  const viewReject = resolve(directory, "view-result-reject.zs");
+  for (const [declarations, body, message] of viewRejects) {
+    writeFileSync(viewReject, viewProgram(declarations, body));
+    const result = spawnSync(driver, ["check", viewReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations} ${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, `${declarations} ${body}`);
+    assert.match(result.stderr, /view-result-reject\.zs:\d+:\d+:/, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
   // A `select` gives its value to the nearest value construct from anywhere
   // in that construct's own statements. Stage 0 rejects these or leaves an
   // outer loop instead, so the native output is recorded.
