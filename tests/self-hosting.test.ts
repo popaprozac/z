@@ -11516,6 +11516,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // it; a generator the loop made is destroyed on an early exit.
     "tests/fixtures/native-generator-owned-values.zs",
     "tests/fixtures/iteration-arc-borrows.zs",
+    // The same for a struct that implements Iterator<T>.
+    "tests/fixtures/native-iterator-owned-values.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11789,6 +11791,48 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["function pick(in session: Option<Session>): Option<view String> { return session?.screen?.name; }", "return 0;",
       /error\[Z0206\]: the first parameter-view tier requires a concrete Z struct or borrowed native handle target/],
   ];
+  // A generator's frame outlives the call, so it holds no borrowed parameter
+  // (Stage 0: Z0206), and it has no place yet for a loop's cursor across a
+  // `yield`: Stage 0 keeps a collection's and rejects an iterator's.
+  const generatorProgram = (declarations: string) => `
+    import { Generator, Iterator } from "std/iteration";
+    struct Countdown implements Iterator<i32> {
+      current: i32;
+      function next(inout this): Option<i32> {
+        if (this.current == 0) { return Option.none; }
+        this.current = this.current - 1;
+        return Option.some(this.current);
+      }
+    }
+    function numbers(count: i32): Generator<i32> {
+      let index = 0;
+      while (index < count) { yield index; index = index + 1; }
+    }
+    ${declarations}
+    function main(): i32 { return 0; }
+  `;
+  const customLoopYield = /error\[Z1000\]: yield inside custom Iterator for\.\.\.of is deferred beyond the persistent collection-loop tier/;
+  const generatorRejects: [string, RegExp][] = [
+    ["function names(in prefix: String, count: i32): Generator<String> { let index = 0; while (index < count) { yield `${prefix}${index}`; index = index + 1; } }",
+      /error\[Z0206\]: a cold generator cannot retain borrowed parameter storage/],
+    ["function counted(inout total: i32, count: i32): Generator<i32> { let index = 0; while (index < count) { yield index; index = index + 1; } }",
+      /error\[Z0206\]: a cold generator cannot retain borrowed parameter storage/],
+    ["function doubled(count: i32): Generator<i32> { const stream = numbers(count); for (const number of stream) { yield number * 2; } }",
+      customLoopYield],
+    ["function doubled(): Generator<i32> { let countdown = Countdown({ current: 3 }); for (const value of inout countdown) { yield value * 2; } }",
+      customLoopYield],
+    ["function doubled(): Generator<i32> { let values = Array<i32>(); values.push(1); for (const value of values) { yield value * 2; } }",
+      /error\[Z1000\]: yield inside a for\.\.\.of loop is not executable in the native compiler yet; use a while loop/],
+  ];
+  const generatorReject = resolve(directory, "generator-reject.zs");
+  for (const [declarations, message] of generatorRejects) {
+    writeFileSync(generatorReject, generatorProgram(declarations));
+    const result = spawnSync(driver, ["check", generatorReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations}: ${result.stderr}`);
+    assert.match(result.stderr, message, declarations);
+    assert.match(result.stderr, /generator-reject\.zs:\d+:\d+:/, declarations);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, declarations);
+  }
   const viewReject = resolve(directory, "view-result-reject.zs");
   for (const [declarations, body, message] of viewRejects) {
     writeFileSync(viewReject, viewProgram(declarations, body));

@@ -12,6 +12,7 @@ import {
   ParameterMode,
   ReceiverMode,
   StatementArena,
+  StatementKind,
   TraitDeclaration,
   TypeParameter,
   TypeReference,
@@ -911,8 +912,21 @@ function validateFunctionTypes(
     inherited,
     declaration.typeParameters
   );
+  // A generator's frame outlives the call that made it, so it cannot hold a
+  // parameter the caller only lent (Stage 0, Z0206).
+  let yields = false;
+  if (!declaration.asynchronous && stringStartsWith(declaration.returnType.name, "Generator<")) {
+    for (const node of declaration.body.nodes) {
+      if (node.kind == StatementKind.yieldStatement) yields = true;
+    }
+  }
   for (const parameter of declaration.parameters) {
     try validateTypeReference(module, modules, moduleIndex, bindings, parameter.type);
+    if (yields && parameter.mode != ParameterMode.value) throw codedModuleResolutionError(
+      ModuleResolveErrorKind.typeMismatch, "Z0206", module.path,
+      "a cold generator cannot retain borrowed parameter storage",
+      parameter.line, parameter.column, 1
+    );
     if (
       parameter.mode == ParameterMode.output
       && typeContainsMoveOnlyNative(modules, moduleIndex, parameter.type.name, 0)

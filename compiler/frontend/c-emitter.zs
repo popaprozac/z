@@ -9961,7 +9961,8 @@ function appendStatement(
     return;
   }
   if (declaration.statements[index].kind == LoweredStatementKind.forStatement
-    && declaration.statements[index].labels.length == 4
+    && (declaration.statements[index].labels.length == 4
+      || (declaration.statements[index].labels.length == 5 && declaration.statements[index].labels[4] == "owned"))
     && declaration.statements[index].labels[1] == "iterator") {
     try appendIteratorForStatement(inout output, declaration, index, depth);
     return;
@@ -10154,6 +10155,34 @@ function appendStatement(
   throw "native C emission does not support this lowered statement yet";
 }
 
+// One pass of a loop that steps a generator or an iterator: the binding
+// takes the payload of `step`, and the body runs. A binding that owns its
+// value is released by the plan (planCleanupStatement): it is not const in
+// C, carries a live flag when the body may move it, and is released here
+// when the pass runs off the end of the body.
+function appendSteppedLoopPass(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in step: String, depth: usize
+): void throws String {
+  const statement = view declaration.statements[index];
+  const elementType = match (in statement.type) {
+    some(type) => copy type;
+    none => throw "native C emission received an untyped stepped loop binding";
+  };
+  const owned = labelsContain(statement.labels, "owned");
+  appendIndent(inout output, depth);
+  output.append(`__attribute__((unused)) ${owned ? "" : "const "}${try cType(elementType)} `);
+  appendCBindingName(inout output, statement.name);
+  output.append(` = ${step}.payload.some;\n`);
+  if (statement.liveFlag.byteLength > 0) {
+    appendIndent(inout output, depth);
+    output.append("bool ");
+    appendCBindingName(inout output, statement.liveFlag);
+    output.append(" = true;\n");
+  }
+  try appendBranch(inout output, declaration, statement.children[0], depth);
+  appendCleanups(inout output, statement.cleanups, depth);
+}
+
 // `for (const x of generator)`: step it until it reports none. A named
 // generator advances in place; a fresh one belongs to the loop.
 function appendGeneratorForStatement(
@@ -10163,10 +10192,6 @@ function appendGeneratorForStatement(
   if (statement.children.length != 1) throw "native C emission received a malformed generator loop";
   const handle = view statement.labels[0];
   const step = generatorStepName(handle);
-  const elementType = match (in statement.type) {
-    some(type) => copy type;
-    none => throw "native C emission received an untyped generator loop binding";
-  };
   const iterable = match (in statement.expression) {
     some(value) => value;
     none => throw "native C emission received a generator loop without its generator";
@@ -10174,7 +10199,6 @@ function appendGeneratorForStatement(
   const kind = declaration.expressions[iterable].kind;
   const place = kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
     || kind == LoweredExpressionKind.fieldValue;
-  const body = statement.children[0];
   const generator = `_z_stage1_generator_${index}`;
   const made = generatorLoopTemporaryName(index);
   appendIndent(inout output, depth);
@@ -10197,21 +10221,7 @@ function appendGeneratorForStatement(
   output.append(`Z_${step} ${generator}_step = Z_${handle}_next(${generator});\n`);
   appendIndent(inout output, depth + 2);
   output.append(`if (${generator}_step.tag != Z_${step}Tag_some) break;\n`);
-  appendIndent(inout output, depth + 2);
-  // A binding that owns its value is released, so it is not const in C.
-  const owned = labelsContain(statement.labels, "owned");
-  output.append(`__attribute__((unused)) ${owned ? "" : "const "}${try cType(elementType)} `);
-  appendCBindingName(inout output, statement.name);
-  output.append(` = ${generator}_step.payload.some;\n`);
-  if (statement.liveFlag.byteLength > 0) {
-    appendIndent(inout output, depth + 2);
-    output.append("bool ");
-    appendCBindingName(inout output, statement.liveFlag);
-    output.append(" = true;\n");
-  }
-  try appendBranch(inout output, declaration, body, depth + 2);
-  // The binding's release at the end of a pass (planCleanupStatement).
-  appendCleanups(inout output, statement.cleanups, depth + 2);
+  try appendSteppedLoopPass(inout output, declaration, index, `${generator}_step`, depth + 2);
   appendIndent(inout output, depth + 1);
   output.append("}\n");
   appendIndent(inout output, depth + 1);
@@ -10237,10 +10247,6 @@ function appendIteratorForStatement(
   const owner = view statement.labels[0];
   const step = view statement.labels[2];
   const next = view statement.labels[3];
-  const elementType = match (in statement.type) {
-    some(type) => copy type;
-    none => throw "native C emission received an untyped iterator loop binding";
-  };
   const iterable = match (in statement.expression) {
     some(value) => value;
     none => throw "native C emission received an iterator loop without its iterator";
@@ -10248,7 +10254,6 @@ function appendIteratorForStatement(
   const kind = declaration.expressions[iterable].kind;
   const place = kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
     || kind == LoweredExpressionKind.fieldValue;
-  const body = statement.children[0];
   const iterator = `_z_stage1_iterator_${index}`;
   appendIndent(inout output, depth);
   output.append("{\n");
@@ -10270,11 +10275,7 @@ function appendIteratorForStatement(
   output.append(`Z_${step} ${iterator}_step = ${next}(${iterator});\n`);
   appendIndent(inout output, depth + 2);
   output.append(`if (${iterator}_step.tag != Z_${step}Tag_some) break;\n`);
-  appendIndent(inout output, depth + 2);
-  output.append(`__attribute__((unused)) const ${try cType(elementType)} `);
-  appendCBindingName(inout output, statement.name);
-  output.append(` = ${iterator}_step.payload.some;\n`);
-  try appendBranch(inout output, declaration, body, depth + 2);
+  try appendSteppedLoopPass(inout output, declaration, index, `${iterator}_step`, depth + 2);
   appendIndent(inout output, depth + 1);
   output.append("}\n");
   appendIndent(inout output, depth + 1);

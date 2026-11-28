@@ -1200,8 +1200,8 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
   rejects(`function numbers(): Array<i32> { let values = Array<i32>(); values.push(6); return values; }
     function main(): i32 { let t = 0; for (const v of numbers()) { t = t + v; } return t; }`,
     /for\.\.\.of requires stored collection storage in the initial iteration tier/);
-  // Stage 0 runs these four. Native steps a struct iterator whose values own
-  // nothing, in a statement loop.
+  // Stage 0 runs these three. Native steps a struct iterator in a statement
+  // loop.
   const directory = mkdtempSync("/tmp/z-native-iterator-loop-");
   try {
     const input = resolve(directory, "main.zs");
@@ -1226,9 +1226,6 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
         }
       }`;
     const cases: [string, RegExp][] = [
-      [`${implementor("struct Names", "String", "", "`n${this.left}`")}
-        function main(): i32 { let n: usize = 0; for (const name of Names({ left: 2 })) { n = n + name.byteLength; } return n == 4 ? 0 : 1; }`,
-        /error\[Z1000\]: a for loop over an Iterator<T> that yields owned "String" values is not executable in the native compiler yet; step it with next\(\)/],
       [`${implementor("class Counter", "i32", "", "this.left")}
         function main(): i32 { const c = new Counter({ left: 3 }); let t = 0; for (const v of inout c) { t = t + v; } return t - 3; }`,
         /error\[Z1000\]: a for loop over "Counter" is not executable in the native compiler yet: only a struct that implements Iterator<T> is/],
