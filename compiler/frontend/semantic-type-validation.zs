@@ -788,11 +788,18 @@ function validateViewReturn(
   method: boolean,
   valueStructMethod: boolean
 ): void throws ModuleResolveError {
-  if (!stringStartsWith(declaration.returnType.name, "view ")) return;
-  const target = declaration.returnType.name.copyBytes(
-    5,
-    declaration.returnType.name.byteLength
-  );
+  // `Option<view T>` is a view result as well, under the same rules.
+  let returned = copy declaration.returnType.name;
+  match (genericTypeShape(returned)) {
+    some(generic) => {
+      if (generic.base == "Option" && generic.arguments.length == 1) {
+        returned = copy generic.arguments[0];
+      }
+    }
+    none => {}
+  }
+  if (!stringStartsWith(returned, "view ")) return;
+  const target = returned.copyBytes(5, returned.byteLength);
   let structTarget = false;
   let borrowedHandle = false;
   match (typeSymbolLocation(modules, moduleIndex, target)) {

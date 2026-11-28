@@ -1474,6 +1474,94 @@ function requireSettledRegionProvenance(
   }
 }
 
+// Whether a call result is a view, or an Option of one, in its own right.
+function typeIsDirectViewResult(in typeName: String): boolean {
+  if (stringStartsWith(typeName, "view ")) return true;
+  return match (optionalReceiverPayloadType(typeName)) {
+    some(payload) => stringStartsWith(payload, "view ");
+    none => false;
+  };
+}
+
+// "some" or "none" when `index` builds an Option variant in place, else "".
+function optionVariantBuilt(in tree: ExpressionTree, index: usize): String {
+  if (
+    tree.nodes[index].kind == ExpressionKind.variantExpression
+    && tree.nodes[index].value == "Option"
+    && tree.nodes[index].children.length > 0
+  ) {
+    const marker = tree.nodes[index].children[0];
+    return identifierLookupName(tree.nodes[marker].value);
+  }
+  let member = index;
+  if (
+    tree.nodes[index].kind == ExpressionKind.callExpression
+    && tree.nodes[index].children.length > 0
+  ) member = tree.nodes[index].children[0];
+  if (
+    tree.nodes[member].kind != ExpressionKind.memberExpression
+    || tree.nodes[member].children.length != 1
+  ) return "";
+  const receiver = tree.nodes[member].children[0];
+  if (typeExpressionName(tree, receiver) != "Option") return "";
+  const variant = identifierLookupName(tree.nodes[member].value);
+  if (variant == "some" || variant == "none") return variant;
+  return "";
+}
+
+// Whether every owner a view is tied to is an immutable input of the
+// enclosing function, whose storage outlives the call.
+function viewOwnersAreImmutableInputs(
+  in bindings: Array<NativeValueBinding>,
+  in owners: String
+): boolean {
+  let start: usize = 0;
+  while (start <= owners.byteLength) {
+    let end = start;
+    while (end < owners.byteLength && owners.byteAt(end) != 10) {
+      end = end + 1;
+    }
+    const owner = owners.copyBytes(start, end);
+    if (
+      owner == "this"
+      || !valueBindingIsBorrowed(bindings, owner)
+      || valueBindingIsMutable(bindings, owner)
+      || valueBindingIsMatchBorrowed(bindings, owner)
+    ) return false;
+    const inherited = valueBindingViewOwner(bindings, owner);
+    if (inherited.byteLength > 0) return false;
+    start = end + 1;
+  }
+  return true;
+}
+
+// An `Option<view T>` a function returns must point into storage that
+// outlives the call (Stage 0, Z0206): `Option.none`, `Option.some` of a
+// projection of `this` or of an immutable input, or a value tied to
+// immutable inputs. Anything else could carry a view of a local out.
+function requireOptionalViewReturnProvenance(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const root = tree.root;
+  const built = optionVariantBuilt(tree, root);
+  if (built == "none") return;
+  const owners = expressionViewOrigin(bindings, tree.nodes[root].offset);
+  if (viewOwnerIsOwnerless(owners)) return;
+  if (built == "some" && owners == "this") return;
+  if (viewOwnersAreImmutableInputs(bindings, owners)) return;
+  throw codedModuleResolutionError(
+    ModuleResolveErrorKind.typeMismatch,
+    "Z0206",
+    module.path,
+    "an optional view return must preserve direct owner provenance",
+    tree.nodes[root].line,
+    tree.nodes[root].column,
+    1
+  );
+}
+
 function storedViewOwnerForExpression(
   in bindings: Array<NativeValueBinding>,
   in tree: ExpressionTree,
@@ -14295,6 +14383,34 @@ function inferExpressionNodeKind(
                 resultOwner
               );
             }
+            // A `view T` or `Option<view T>` that a struct method returns
+            // points into its receiver: tie it to the receiver's owner.
+            if (
+              !method.staticMethod
+              && typeIsDirectViewResult(callType)
+              && modules[method.ownerModuleIndex].symbols[method.ownerSymbolIndex].kind
+                == ModuleSymbolKind.structSymbol
+            ) {
+              let resultOwner = expressionViewOrigin(bindings, tree.nodes[receiverIndex].offset);
+              if (resultOwner.byteLength == 0) {
+                const viewedReceiver = expressionStorageRootName(tree, receiverIndex);
+                // `?.` names its own missing owner (requireOptionalCallViewOwner).
+                if (viewedReceiver.byteLength == 0 && !optionalMethodCall) throw resolutionError(
+                  ModuleResolveErrorKind.typeMismatch,
+                  module.path,
+                  "a view-returning method requires a named owner binding",
+                  tree.nodes[receiverIndex].line,
+                  tree.nodes[receiverIndex].column
+                );
+                resultOwner = valueBindingViewOwner(bindings, viewedReceiver);
+                if (resultOwner.byteLength == 0) resultOwner = copy viewedReceiver;
+              }
+              if (resultOwner.byteLength > 0) setExpressionViewOrigin(
+                inout bindings,
+                tree.nodes[index].offset,
+                resultOwner
+              );
+            }
             if (receiverAccess == "move" && receiverRoot.byteLength > 0) {
               setValueBindingOwnership(
                 inout bindings,
@@ -15737,6 +15853,16 @@ function inferStatement(
                 }
                 none => {}
               }
+            }
+          }
+          if (
+            kind == StatementKind.returnStatement
+            && !stringStartsWith(contextualExpected, "view ")
+            && typeIsDirectViewResult(contextualExpected)
+          ) {
+            match (in expression.tree) {
+              some(tree) => try requireOptionalViewReturnProvenance(module, tree, bindings);
+              none => {}
             }
           }
           if (returningView && !acceptsBorrowedView) {
