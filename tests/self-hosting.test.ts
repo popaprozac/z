@@ -11743,15 +11743,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   }
   // A view that a method returns is tied to its receiver, and a function's
   // own view results may be returned where their owner outlives the call.
-  // Stage 0 rejects a view method that forwards another's result, so the
-  // native output is recorded.
+  // Stage 0 rejects a view method that forwards another's result or returns
+  // an optional chain on its receiver, so the native output is recorded.
   const viewTiesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-view-result-ties.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(viewTiesRun.status, 0, viewTiesRun.stderr);
   assert.equal(viewTiesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "inner main 2", "outer side 3", "maybe side 3", "next next 4",
-    "chained opt 5", "chained none", "found one 1", "found none", "",
+    "chained opt 5", "chained none", "found one 1", "found none",
+    "current dash 6", "backup dash backup 16", "shown dash 6", "current none", "backup none", "",
   ].join("\n"));
   // The owner of a live view cannot change or leave, a view needs an owner
   // that has a name, and an `Option<view T>` leaves a function only when it
@@ -11791,7 +11792,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["function pick(in session: Option<Session>, first: boolean): Option<view Display> { const other = Option.some(make()); return first ? session?.screen : other?.screen; }",
       "return 0;", escapes],
     ["struct Dashboard { active: Option<Session>; function current(): Option<view Display> { return this.active?.screen; } }",
+      "let dashboard = Dashboard({ active: Option.some(make()) }); const current = dashboard.current(); dashboard = Dashboard({ active: Option<Session>.none }); return match (in current) { some(_) => 0; none => 1; };",
+      /cannot mutate "dashboard" while view "current" is live/],
+    ["struct Dashboard { active: Option<Session>; function current(): Option<view Display> { const other = Option.some(make()); return other?.screen; } }",
       "return 0;", escapes],
+    ["struct Dashboard { active: Option<Session>; function current(inout this): Option<view Display> { return this.active?.screen; } }",
+      "return 0;", /error\[Z0206\]: a view return requires a synchronous, non-throwing borrowed instance method/],
     ["function pick(in session: Option<Session>): Option<view String> { return session?.screen?.name; }", "return 0;",
       /error\[Z0206\]: the first parameter-view tier requires a concrete Z struct or borrowed native handle target/],
   ];

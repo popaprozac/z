@@ -12,6 +12,7 @@ struct Display {
 
 struct Session {
   screen: Display;
+  backup: Option<Display>;
 
   function shown(): view Display {
     return this.screen;
@@ -31,8 +32,29 @@ struct Holder {
   }
 }
 
+// An optional chain on this receiver's own storage: a field, the lent
+// payload of a stored Option field, and a view method's result.
+struct Dashboard {
+  active: Option<Session>;
+
+  function current(): Option<view Display> {
+    return this.active?.screen;
+  }
+
+  function backup(): Option<view Display> {
+    return this.active?.backup;
+  }
+
+  function shown(): Option<view Display> {
+    return this.active?.maybeShown();
+  }
+}
+
 function make(in name: String, scale: i32): Session {
-  return Session({ screen: Display({ name: copy name, scale }) });
+  return Session({
+    screen: Display({ name: copy name, scale }),
+    backup: Option.some(Display({ name: `${name} backup`, scale: scale + 10 })),
+  });
 }
 
 // A view method's result on an immutable input.
@@ -88,5 +110,18 @@ function main(): i32 {
   show("found", first);
   const missing = found(items, 2);
   show("found", missing);
+
+  let dashboard = Dashboard({ active: Option.some(make("dash", 6)) });
+  const current = dashboard.current();
+  show("current", current);
+  const backup = dashboard.backup();
+  show("backup", backup);
+  const dashboardShown = dashboard.shown();
+  show("shown", dashboardShown);
+  dashboard = Dashboard({ active: Option<Session>.none });
+  const idle = dashboard.current();
+  show("current", idle);
+  const idleBackup = dashboard.backup();
+  show("backup", idleBackup);
   return 0;
 }
