@@ -564,6 +564,15 @@ function statementContainsSuspension(
   return false;
 }
 
+// Whether a statement or anything nested in its statements yields.
+function statementContainsYield(in arena: StatementArena, index: usize): boolean {
+  if (arena.nodes[index].kind == StatementKind.yieldStatement) return true;
+  for (const child of arena.nodes[index].children) {
+    if (statementContainsYield(arena, child)) return true;
+  }
+  return false;
+}
+
 function functionContainsSuspension(in declaration: FunctionDeclaration): boolean {
   for (const root of declaration.body.roots) {
     if (statementContainsSuspension(declaration.body, root)) return true;
@@ -3255,8 +3264,7 @@ function repeatedFrameLocalName(in body: StatementArena, in parameters: Array<Pa
 // A `for` loop over a struct that implements `Iterator<T>` steps it with
 // `next` until `none`. Returns whether the statement is such a loop. The
 // tier native runs: a synchronous function, a value iterator, and elements
-// that own nothing, since the binding has no point of release yet (the same
-// limit a generator loop has).
+// the binding can own.
 function validateIteratorLoop(
   in path: String,
   in graph: ModuleGraph,
@@ -3308,10 +3316,9 @@ function validateIteratorLoop(
       "destructuring for bindings over an Iterator<T> are not executable in the native compiler yet",
       line, column, 3);
   }
-  const elementVisiting = Array<String>();
-  if (stringStartsWith(element, "view ") || typeHasCleanup(graph.modules, moduleIndex, element, elementVisiting)) {
+  if (stringStartsWith(element, "view ")) {
     throw loweringBoundary(path, "Z1000",
-      `a for loop over an Iterator<T> that yields owned "${element}" values is not executable in the native compiler yet; step it with next()`,
+      `a for loop over an Iterator<T> that yields "${element}" is not executable in the native compiler yet; step it with next()`,
       line, column, 3);
   }
   const iteratorVisiting = Array<String>();
@@ -3543,6 +3550,16 @@ function validateNativeBody(
                 statement.column,
                 3
               );
+            }
+            // A generator's frame has no place yet for a loop's cursor
+            // across a `yield`. For an iterator and the value it last gave,
+            // Stage 0 has the same rule, in these words; it does keep a
+            // collection's cursor. An async generator names its own limit.
+            if (!asynchronous && statementContainsYield(body, statementIndex)) {
+              const reason = stepped || stringStartsWith(iterableType, "Generator<")
+                ? "yield inside custom Iterator for...of is deferred beyond the persistent collection-loop tier"
+                : "yield inside a for...of loop is not executable in the native compiler yet; use a while loop";
+              throw loweringBoundary(path, "Z1000", reason, statement.line, statement.column, 3);
             }
           }
           none => {}

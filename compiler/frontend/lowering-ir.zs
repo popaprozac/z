@@ -7789,8 +7789,9 @@ function planCleanupStatement(
     || arena.nodes[sourceIndex].kind == StatementKind.whileStatement
     || arena.nodes[sourceIndex].kind == StatementKind.forStatement
   ) {
-    // A generator loop's binding owns each yielded value. It is released
-    // when the pass ends, however the pass ends, unless the body moved it.
+    // The binding of a loop over a generator or an iterator owns each value
+    // it is given. It is released when the pass ends, however the pass ends,
+    // unless the body moved it.
     let passLive = Array<LoweredCleanup>();
     appendCleanupCopies(inout passLive, live);
     let passValueCleanups = Array<LoweredCleanup>();
@@ -7840,7 +7841,7 @@ function planCleanupStatement(
           if (insideValue) passValueCleanups.push(copyCleanup(cleanup));
           passCleanups.push(move cleanup);
         }
-        none => throw "native cleanup planning received an untyped generator loop binding";
+        none => throw "native cleanup planning received an untyped owning loop binding";
       }
     }
     let childIndex: usize = 0;
@@ -32183,6 +32184,13 @@ function lowerStatementCore(
             labels.push("iterator");
             labels.push(copy stepType.name);
             labels.push(userMethodTarget(iterableType.name, "next", ""));
+            // As for a generator loop: the binding owns what `next` gave.
+            match (in type) {
+              some(elementType) => {
+                if (moduleTypeNeedsCleanup(program, importedTypes, elementType)) labels.push("owned");
+              }
+              none => {}
+            }
           }
           // A Set keeps its elements densely, in insertion order.
           if (iterableType.kind == LoweredTypeKind.setType) labels.push("set");
