@@ -763,9 +763,11 @@ See [`async-model.md`](async-model.md) for the intended model and phase details.
    type uses now validate arity and nominal constraints recursively, including
    nested generics and function signatures, while preserving bare generic names
    at constructor-inference sites. Opaque expression spans, foreign namespace
-   member verification, value member lookup, duplicate local diagnostics, full
+   member verification, value member lookup, full
    type compatibility/conformance, and complete ownership coverage remain
-   stage-zero work.
+   stage-zero work. The native checker rejects a duplicate local (a variable,
+   destructuring, or `for` binding that repeats a parameter or a local still
+   in scope) and a duplicate parameter, with Stage 0's messages and positions.
    The first native expression-typing tier now carries declared parameter types
    into source-ordered scopes; infers scalar, template, fixed-array, identifier,
    and explicitly typed closure values; and propagates direct Z call results. It

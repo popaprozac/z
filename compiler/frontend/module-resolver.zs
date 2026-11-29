@@ -1442,6 +1442,22 @@ function regionControlFlowBindingName(): String {
   return "__z_native_region_control_flow";
 }
 
+// A new local may not repeat a parameter or a local still in view. A
+// closure starts its own names, so it may reuse one of its maker's.
+function requireFreshLocal(
+  in module: ParsedModule, in bindings: Array<NativeValueBinding>, in name: String, line: usize, column: usize
+): void throws ModuleResolveError {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == "__z_native_closure_scope") return;
+    if (bindings[index].name == name) {
+      throw moduleResolutionError(ModuleResolveErrorKind.duplicateBinding, module.path,
+        `duplicate local "${name}"`, line, column);
+    }
+  }
+}
+
 function markRegionControlFlow(
   inout bindings: Array<NativeValueBinding>,
   in kind: String
@@ -10291,6 +10307,7 @@ function inferExpressionNodeKind(
       );
     }
     let closureBindings = copyValueBindings(bindings);
+    addValueBinding(inout closureBindings, "__z_native_closure_scope", "");
     const closureRegionControlFlow = regionControlFlowBindingName();
     const inheritedRegionControlFlow = valueBindingType(
       closureBindings,
@@ -14552,6 +14569,7 @@ function inferStatement(
   const kind = arena.nodes[index].kind;
   const statementChildren = copyIndices(arena.nodes[index].children);
   if (kind == StatementKind.variableStatement) {
+    try requireFreshLocal(module, bindings, arena.nodes[index].name, arena.nodes[index].line, arena.nodes[index].column);
     let inferred = "";
     let contextualExpected = "";
     match (in arena.nodes[index].typeAnnotation) {
@@ -15093,6 +15111,7 @@ function inferStatement(
           0,
           binding.bindingName.byteLength
         );
+        try requireFreshLocal(module, bindings, bindingName, binding.bindingLine, binding.bindingColumn);
         recordBindingResolution(
           modules,
           moduleIndex,
@@ -15132,6 +15151,7 @@ function inferStatement(
         binding.bindingName.byteLength
       );
       const mutableBinding = arena.nodes[index].mutableBinding;
+      try requireFreshLocal(module, bindings, bindingName, bindingLine, bindingColumn);
       recordBindingResolution(
         modules,
         moduleIndex,
@@ -16066,6 +16086,8 @@ function inferStatement(
       if (stepped.byteLength > 0) elementType = move stepped;
     }
     if (arena.nodes[index].name.byteLength > 0) {
+      try requireFreshLocal(module, loopBindings, arena.nodes[index].name,
+        arena.nodes[index].nameLine, arena.nodes[index].nameColumn);
       if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, elementType, false)) {
         addBorrowedValueBinding(inout loopBindings, arena.nodes[index].name, elementType, false);
       } else {
@@ -16099,6 +16121,7 @@ function inferStatement(
         iterableType,
         binding.fieldName
       );
+      try requireFreshLocal(module, loopBindings, binding.bindingName, binding.bindingLine, binding.bindingColumn);
       if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, fieldType, true)) {
         addBorrowedValueBinding(inout loopBindings, binding.bindingName, fieldType, false);
       } else {

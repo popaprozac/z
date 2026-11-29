@@ -9,6 +9,7 @@ import {
   ExpressionSyntax,
   ExpressionTree,
   FunctionDeclaration,
+  Parameter,
   ParameterMode,
   ReceiverMode,
   StatementArena,
@@ -856,6 +857,24 @@ function validateViewReturn(
   );
 }
 
+// One function's parameters have distinct names.
+function requireDistinctParameters(
+  in module: ParsedModule, in parameters: Array<Parameter>
+): void throws ModuleResolveError {
+  let index: usize = 0;
+  while (index < parameters.length) {
+    let earlier: usize = 0;
+    while (earlier < index) {
+      if (parameters[earlier].name == parameters[index].name) throw validationError(
+        ModuleResolveErrorKind.duplicateBinding, module.path,
+        `duplicate parameter "${parameters[index].name}"`, parameters[index].line, parameters[index].column
+      );
+      earlier = earlier + 1;
+    }
+    index = index + 1;
+  }
+}
+
 function validateFunctionTypes(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -920,6 +939,7 @@ function validateFunctionTypes(
       if (node.kind == StatementKind.yieldStatement) yields = true;
     }
   }
+  try requireDistinctParameters(module, declaration.parameters);
   for (const parameter of declaration.parameters) {
     try validateTypeReference(module, modules, moduleIndex, bindings, parameter.type);
     if (yields && parameter.mode != ParameterMode.value) throw codedModuleResolutionError(
@@ -1084,6 +1104,7 @@ function validateConstructorTypes(
   in typeBindings: Array<NativeTypeParameterBinding>,
   in declaration: ConstructorDeclaration
 ): void throws ModuleResolveError {
+  try requireDistinctParameters(module, declaration.parameters);
   for (const parameter of declaration.parameters) {
     try validateTypeReference(module, modules, moduleIndex, typeBindings, parameter.type);
     let parameterViewVisiting = Array<String>();

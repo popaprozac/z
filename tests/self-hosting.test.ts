@@ -11835,6 +11835,59 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.match(result.stderr, /generator-reject\.zs:\d+:\d+:/, declarations);
     assert.doesNotMatch(result.stderr, /internal compiler error/, declarations);
   }
+  // A local may not repeat a parameter or a local still in view, and one
+  // function's parameters have distinct names (both as in Stage 0). A
+  // closure starts its own names; a match payload may reuse a local's.
+  const duplicateProgram = (declarations: string, body: string) => `
+    struct Pair { left: i32; right: i32; }
+    ${declarations}
+    function run(items: Array<i32>, pairs: Array<Pair>, count: i32): i32 {
+      ${body}
+    }
+    function main(): i32 { return 0; }
+  `;
+  const duplicateRejects: [string, string, RegExp][] = [
+    ["", "const x = 1; const x = 2; return x;", /duplicate local "x"/],
+    ["", "const count = 2; return count;", /duplicate local "count"/],
+    ["", "const x = 1; if (x > 0) { const x = 2; return x; } return x;", /duplicate local "x"/],
+    ["", "let x: i32; x = 1; let x: i32; x = 2; return x;", /duplicate local "x"/],
+    ["", "const item = 7; let t = 0; for (const item of items) { t = t + item; } return t + item;", /duplicate local "item"/],
+    ["", "let t = 0; for (const item of items) { for (const item of items) { t = t + item; } } return t;", /duplicate local "item"/],
+    ["", "const left = 1; let t = 0; for (const { left, right } of pairs) { t = t + left + right; } return t + left;",
+      /duplicate local "left"/],
+    ["", "const left = 1; const { left, right } = Pair({ left: 2, right: 3 }); return left + right;", /duplicate local "left"/],
+    ["", "const { left, right: left } = Pair({ left: 2, right: 3 }); return left;", /duplicate local "left"/],
+    ["", "const first = 1; const values = [1, 2]; const [first, second] = values; return first + second;",
+      /duplicate local "first"/],
+    ["", "const found = Option<i32>.some(2); match (found) { some(inner) => { const count = inner; return count; } none => return 0; }",
+      /duplicate local "count"/],
+    ["", "const f = (n: i32): i32 => { const n = 2; return n; }; return f(count);", /duplicate local "n"/],
+    ["function twice(value: i32, value: i32): i32 { return value; }", "return count;", /duplicate parameter "value"/],
+    ["struct Box { size: i32; function add(amount: i32, amount: i32): i32 { return this.size + amount; } }", "return count;",
+      /duplicate parameter "amount"/],
+    ["class Cell { size: i32; constructor(amount: i32, amount: i32) { this.size = amount; } }", "return count;",
+      /duplicate parameter "amount"/],
+  ];
+  const duplicateReject = resolve(directory, "duplicate-reject.zs");
+  for (const [declarations, body, message] of duplicateRejects) {
+    writeFileSync(duplicateReject, duplicateProgram(declarations, body));
+    const result = spawnSync(driver, ["check", duplicateReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations} ${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, `${declarations} ${body}`);
+    assert.match(result.stderr, /duplicate-reject\.zs:\d+:\d+:/, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
+  for (const body of [
+    "let t = 0; for (const item of items) { t = t + item; } const item = t; return item;",
+    "let t = 0; if (count > 0) { const x = 1; t = t + x; } if (count > 1) { const x = 2; t = t + x; } return t;",
+    "const value = 1; const found = Option<i32>.some(2); match (found) { some(value) => return value; none => return value; }",
+    "const value = 1; const twice = (value: i32): i32 => value * 2; return twice(value);",
+    "const value = 1; const twice = (n: i32): i32 => { const value = n * 2; return value; }; return twice(value);",
+  ]) {
+    writeFileSync(duplicateReject, duplicateProgram("", body));
+    const result = spawnSync(driver, ["check", duplicateReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 0, `${body}: ${result.stderr}`);
+  }
   const viewReject = resolve(directory, "view-result-reject.zs");
   for (const [declarations, body, message] of viewRejects) {
     writeFileSync(viewReject, viewProgram(declarations, body));
