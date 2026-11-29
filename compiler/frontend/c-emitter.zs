@@ -9955,6 +9955,20 @@ function appendStatement(
     if (threaded) output.append("#endif\n");
     return;
   }
+  if (declaration.statements[index].kind == LoweredStatementKind.forStatement) {
+    // This loop's bindings are C locals. Inside it their names mean them,
+    // not a frame local of the same name that the body declares elsewhere.
+    let frameBindings = Array<String>();
+    for (const binding of declaration.asyncFrameBindings) {
+      if (!forStatementBinds(declaration.statements[index], binding)) frameBindings.push(copy binding);
+    }
+    if (frameBindings.length != declaration.asyncFrameBindings.length) {
+      let scoped = copy declaration;
+      scoped.asyncFrameBindings = frameBindings;
+      try appendStatement(inout output, scoped, index, depth);
+      return;
+    }
+  }
   if (declaration.statements[index].kind == LoweredStatementKind.forStatement
     && labelsContain(declaration.statements[index].labels, "generator")) {
     try appendGeneratorForStatement(inout output, declaration, index, depth);
@@ -9981,25 +9995,6 @@ function appendStatement(
     ) {
       throw "native C emission received a malformed for statement";
     }
-    const viewIterable = labelsContain(
-      declaration.statements[index].labels,
-      "view"
-    );
-    const fixedIterable = labelsContain(
-      declaration.statements[index].labels,
-      "fixed"
-    );
-    const mapIterable = labelsContain(
-      declaration.statements[index].labels,
-      "map"
-    );
-    const setIterable = labelsContain(declaration.statements[index].labels, "set");
-    if (
-      fixedIterable
-      && declaration.statements[index].labels.length < 3
-    ) {
-      throw "native C emission received a fixed-array loop without its length";
-    }
     const elementType = match (in declaration.statements[index].type) {
       some(type) => try cType(type);
       none => throw "native C emission received an untyped for binding";
@@ -10011,24 +10006,7 @@ function appendStatement(
     output.append(" = 0; ");
     output.append(position);
     output.append(" < ");
-    if (fixedIterable) {
-      output.append("(");
-      output.append(declaration.statements[index].labels[2]);
-      output.append(")");
-    } else {
-      output.append("(");
-      if (viewIterable) output.append("(*(");
-      match (in declaration.statements[index].expression) {
-        some(iterable) => try appendExpression(
-          inout output,
-          declaration,
-          iterable
-        );
-        none => throw "native C emission received a for without an iterable";
-      }
-      if (viewIterable) output.append("))");
-      output.append(").length");
-    }
+    try appendCollectionLoopLength(inout output, declaration, index);
     output.append("; ");
     output.append(position);
     output.append(" += 1) {\n");
@@ -10038,39 +10016,9 @@ function appendStatement(
     output.append(elementType);
     output.append(" ");
     appendCBindingName(inout output, declaration.statements[index].name);
-    if (mapIterable || setIterable) {
-      output.append(" = (");
-      if (viewIterable) output.append("(*(");
-      match (in declaration.statements[index].expression) {
-        some(iterable) => try appendExpression(
-          inout output,
-          declaration,
-          iterable
-        );
-        none => throw "native C emission received a for without an iterable";
-      }
-      if (viewIterable) output.append("))");
-      output.append(mapIterable ? ").entries[" : ").values[");
-      output.append(position);
-      output.append("];\n");
-    } else {
-      output.append(" = *Z_");
-      output.append(declaration.statements[index].labels[0]);
-      output.append("_at(&(");
-      if (viewIterable) output.append("(*(");
-      match (in declaration.statements[index].expression) {
-        some(iterable) => try appendExpression(
-          inout output,
-          declaration,
-          iterable
-        );
-        none => throw "native C emission received a for without an iterable";
-      }
-      if (viewIterable) output.append("))");
-      output.append("), ");
-      output.append(position);
-      output.append(");\n");
-    }
+    output.append(" = ");
+    try appendCollectionLoopElement(inout output, declaration, index, position);
+    output.append(";\n");
     // An object pattern's bindings read the element's fields. Like the
     // element, they borrow what the collection owns.
     for (const label of declaration.statements[index].labels) {
@@ -10153,6 +10101,68 @@ function appendStatement(
     return;
   }
   throw "native C emission does not support this lowered statement yet";
+}
+
+// Whether a `for` declares `name`: its binding, or one of its pattern's.
+function forStatementBinds(in statement: LoweredStatement, in name: String): boolean {
+  if (statement.name == name) return true;
+  for (const label of statement.labels) {
+    if (forFieldBindingName(label) == name) return true;
+  }
+  return false;
+}
+
+// The collection a `for` reads, as the storage itself.
+function appendCollectionLoopIterable(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize
+): void throws String {
+  const statement = view declaration.statements[index];
+  const viewIterable = labelsContain(statement.labels, "view");
+  if (viewIterable) output.append("(*(");
+  match (in statement.expression) {
+    some(iterable) => try appendExpression(inout output, declaration, iterable);
+    none => throw "native C emission received a for without an iterable";
+  }
+  if (viewIterable) output.append("))");
+}
+
+// How many passes a `for` over a collection makes.
+function appendCollectionLoopLength(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize
+): void throws String {
+  const statement = view declaration.statements[index];
+  output.append("(");
+  if (labelsContain(statement.labels, "fixed")) {
+    if (statement.labels.length < 3) throw "native C emission received a fixed-array loop without its length";
+    output.append(statement.labels[2]);
+    output.append(")");
+    return;
+  }
+  try appendCollectionLoopIterable(inout output, declaration, index);
+  output.append(").length");
+}
+
+// The element a `for` over a collection reads at `position`.
+function appendCollectionLoopElement(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in position: String
+): void throws String {
+  const statement = view declaration.statements[index];
+  const mapIterable = labelsContain(statement.labels, "map");
+  if (mapIterable || labelsContain(statement.labels, "set")) {
+    output.append("(");
+    try appendCollectionLoopIterable(inout output, declaration, index);
+    output.append(mapIterable ? ").entries[" : ").values[");
+    output.append(position);
+    output.append("]");
+    return;
+  }
+  output.append("*Z_");
+  output.append(statement.labels[0]);
+  output.append("_at(&(");
+  try appendCollectionLoopIterable(inout output, declaration, index);
+  output.append("), ");
+  output.append(position);
+  output.append(")");
 }
 
 // One pass of a loop that steps a generator or an iterator: the binding
@@ -13651,6 +13661,10 @@ function appendYieldFrameStatement(
     }
     return;
   }
+  if (generatorFrameCollectionLoop(declaration, index)) {
+    try appendGeneratorCollectionLoop(inout output, program, declaration, index, depth);
+    return;
+  }
   if (statement.kind == LoweredStatementKind.ifStatement
     || statement.kind == LoweredStatementKind.whileStatement) {
     appendIndent(inout output, depth);
@@ -13742,6 +13756,69 @@ function appendAsyncGeneratorConstructor(
   output.append(` {\n  Z_AsyncInvocation invocation = ${name}_start(NULL`);
   appendYieldFrameArguments(inout output, program, declaration.parameters);
   output.append(`);\n  return (Z_${declaration.returnType.name}){ .context = invocation.task, .start_next = (void (*)(void))${name}_start_next, .destroy = ${name}_drop };\n}\n\n`);
+}
+
+// A generator's `for` over a collection that a `yield` in its body leaves
+// and re-enters.
+function generatorFrameCollectionLoop(in declaration: LoweredFunction, index: usize): boolean {
+  const statement = view declaration.statements[index];
+  if (statement.kind != LoweredStatementKind.forStatement || declaration.asynchronous) return false;
+  if (labelsContain(statement.labels, "generator") || labelsContain(statement.labels, "await")) return false;
+  if (statement.labels.length > 1 && statement.labels[1] == "iterator") return false;
+  let generator = false;
+  match (in declaration.generatorResult) {
+    some(_) => generator = true;
+    none => {}
+  }
+  return generator && yieldFrameStatementSuspends(declaration, index);
+}
+
+function generatorLoopBindingMacro(in name: String): String {
+  let macro = TextBuffer();
+  macro.append("_z_stage1_frame_binding_");
+  appendCBindingName(inout macro, name);
+  return macro.finish();
+}
+
+// The loop's position and its binding live in the frame, so a resume
+// continues the pass it left. The binding borrows the element, as in any
+// collection loop. Its name means this loop's field only inside the loop:
+// another loop or a local may use the same name elsewhere in the body.
+function appendGeneratorCollectionLoop(
+  inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
+  index: usize, depth: usize
+): void throws String {
+  const statement = view declaration.statements[index];
+  if (statement.children.length != 1) throw "native C emission received a malformed for statement";
+  const position = `frame->_z_stage1_for_${index}`;
+  let scoped = copy declaration;
+  let macros = Array<String>();
+  scoped.asyncFrameBindings.push(copy statement.name);
+  macros.push(generatorLoopBindingMacro(statement.name));
+  output.append(`#pragma push_macro("${macros[0]}")\n#undef ${macros[0]}\n#define ${macros[0]} (${position}_binding)\n`);
+  // An object pattern's bindings read the element's fields.
+  for (const label of statement.labels) {
+    const boundName = forFieldBindingName(label);
+    if (boundName.byteLength == 0) continue;
+    const macro = generatorLoopBindingMacro(boundName);
+    output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${position}_binding.${forFieldBindingField(label)})\n`);
+    scoped.asyncFrameBindings.push(boundName);
+    macros.push(macro);
+  }
+  appendIndent(inout output, depth);
+  output.append(`for (${position} = 0; ${position} < `);
+  try appendCollectionLoopLength(inout output, declaration, index);
+  output.append(`; ${position} += 1) {\n`);
+  appendIndent(inout output, depth + 1);
+  output.append(`${position}_binding = `);
+  try appendCollectionLoopElement(inout output, declaration, index, position);
+  output.append(";\n");
+  try appendYieldFrameStatement(inout output, program, scoped, statement.children[0], depth + 1);
+  appendIndent(inout output, depth);
+  output.append(`}\n_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
+  for (const macro of macros) {
+    output.append(`#pragma pop_macro("${macro}")\n`);
+  }
 }
 
 function generatorFrameName(in declaration: LoweredFunction): String {
@@ -13947,6 +14024,20 @@ function appendGeneratorHelpers(
       };
       output.append(`  ${try cType(type)} ${yieldFrameBindingField(statement.name)};\n`);
       if (statement.liveFlag.byteLength > 0) output.append(`  bool ${statement.liveFlag};\n`);
+    }
+    let loop: usize = 0;
+    while (loop < source.statements.length) {
+      if (generatorFrameCollectionLoop(source, loop)) {
+        const element = match (in source.statements[loop].type) {
+          some(type) => copy type;
+          none => throw "native generator lost a loop binding's type";
+        };
+        if (yieldFrameHoldsCxx(program, element) || typeContainsObjectiveCStrongSlot(program, element)) {
+          throw "native generators cannot yield inside a loop over C++ or Objective-C values yet";
+        }
+        output.append(`  size_t _z_stage1_for_${loop};\n  ${try cType(element)} _z_stage1_for_${loop}_binding;\n`);
+      }
+      loop = loop + 1;
     }
     output.append(`} ${name};\n`);
     for (const parameter of source.parameters) {

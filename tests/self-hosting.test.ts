@@ -11518,6 +11518,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/iteration-arc-borrows.zs",
     // The same for a struct that implements Iterator<T>.
     "tests/fixtures/native-iterator-owned-values.zs",
+    // A generator that yields inside a `for` over a collection: the loop's
+    // position and binding stay in its frame between `next()` calls.
+    "tests/fixtures/native-generator-collection-loops.zs",
+    "examples/applications/source-inspector/generator-smoke.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11821,8 +11825,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       customLoopYield],
     ["function doubled(): Generator<i32> { let countdown = Countdown({ current: 3 }); for (const value of inout countdown) { yield value * 2; } }",
       customLoopYield],
-    ["function doubled(): Generator<i32> { let values = Array<i32>(); values.push(1); for (const value of values) { yield value * 2; } }",
-      /error\[Z1000\]: yield inside a for\.\.\.of loop is not executable in the native compiler yet; use a while loop/],
   ];
   const generatorReject = resolve(directory, "generator-reject.zs");
   for (const [declarations, message] of generatorRejects) {
