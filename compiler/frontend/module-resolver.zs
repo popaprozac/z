@@ -1776,6 +1776,21 @@ function requireMainExecutorContext(
   );
 }
 
+// What a `return` must give where these bindings are in view. A generator
+// body returns its completion value, not its handle; a closure or a test
+// body inside one names its own return type after it.
+function returnBindingType(in bindings: Array<NativeValueBinding>): String {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == "__z_native_body_return_type"
+      || bindings[index].name == "__z_native_return_type") {
+      return copy bindings[index].typeName;
+    }
+  }
+  return "";
+}
+
 function requireNoLexicalBorrowAtSuspension(
   in module: ParsedModule,
   in tree: ExpressionTree,
@@ -2173,7 +2188,7 @@ function inferMatchArmStatementType(
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
   const kind = arena.nodes[statementIndex].kind;
-  const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
+  const expectedReturn = returnBindingType(bindings);
   if (
     kind == StatementKind.expressionStatement
     || kind == StatementKind.selectStatement
@@ -8317,10 +8332,7 @@ function inferExpressionNodeKind(
         useLine, useColumn, captured.byteLength
       );
     }
-    const expectedReturn = valueBindingType(
-      bindings,
-      "__z_native_return_type"
-    );
+    const expectedReturn = returnBindingType(bindings);
     try inferStatementSequence(
       module,
       modules,
@@ -9565,7 +9577,7 @@ function inferExpressionNodeKind(
     const blockSelectBinding = loopSelectTypeBindingName();
     addValueBinding(inout blockBindings, blockSelectBinding, expectedType);
     const blockBindingIndex = blockBindings.length;
-    const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
+    const expectedReturn = returnBindingType(bindings);
     let statementIndex: usize = 0;
     while (statementIndex + 1 < statements.length) {
       releaseUnusedViewBindings(
@@ -9701,7 +9713,7 @@ function inferExpressionNodeKind(
     }
     const selectBinding = loopSelectTypeBindingName();
     addValueBinding(inout scopeBindings, selectBinding, expectedValue);
-    const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
+    const expectedReturn = returnBindingType(bindings);
     const fallsThrough = try inferStatementSequence(
       module,
       modules,
@@ -9936,7 +9948,7 @@ function inferExpressionNodeKind(
     const bodyStatements = copyIndices(tree.nodes[children[1]].statements);
     try validateLoopValueBody(module, arena, bodyStatements, false);
     try validateSelectEndsBlock(module, arena, bodyStatements, true);
-    const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
+    const expectedReturn = returnBindingType(bindings);
     const bodyContinues = try inferStatementSequence(
       module,
       modules,
@@ -10026,7 +10038,7 @@ function inferExpressionNodeKind(
     const bodyStatements = copyIndices(tree.nodes[children[2]].statements);
     try validateLoopValueBody(module, arena, bodyStatements, false);
     try validateSelectEndsBlock(module, arena, bodyStatements, true);
-    const expectedReturn = valueBindingType(bindings, "__z_native_return_type");
+    const expectedReturn = returnBindingType(bindings);
     const bodyContinues = try inferStatementSequence(
       module,
       modules,

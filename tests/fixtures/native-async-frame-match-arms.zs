@@ -51,6 +51,33 @@ async function consume(lookup: Lookup): void {
   console.log("consume done");
 }
 
+function lookupAt(index: i32): Lookup {
+  if (index == 0) return Lookup.cached(Job({ id: 20 }));
+  if (index == 1) return Lookup.remote(21);
+  return Lookup.cached(Job({ id: 22 }));
+}
+
+// `continue` and `break` leave a suspending arm early: its payload is
+// released once, there and not again when the frame ends.
+async function scan(): void {
+  let index = 0;
+  while (index < 4) {
+    const current = index;
+    index = index + 1;
+    match (lookupAt(current)) {
+      cached(job) => {
+        await delay(1);
+        console.log(`scanned ${job.id}`);
+        if (current == 0) continue;
+        break;
+      }
+      remote(id) => console.log(`skipped ${id}`);
+      missing(code) => console.log(`missing ${code}`);
+    }
+  }
+  console.log("scan done");
+}
+
 async function main(): i32 {
   const cached = attempt await resolve(Lookup.cached(Job({ id: 1 })));
   const cachedId = match (cached) {
@@ -70,5 +97,6 @@ async function main(): i32 {
   console.log(`resolved ${cachedId} ${remoteId} ${missingId}`);
   await consume(Lookup.cached(Job({ id: 6 })));
   await consume(Lookup.missing(7));
+  await scan();
   return cachedId - 1 + remoteId - 2 + missingId + 3;
 }

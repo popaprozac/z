@@ -160,6 +160,11 @@ export function prepareFunctionBindings(
     "__z_native_return_type",
     declaration.returnType.name
   );
+  // A generator body returns its completion value, not the handle its
+  // declaration names (returnBindingType).
+  if (bodyReturnType != declaration.returnType.name) {
+    addValueBinding(inout bindings, "__z_native_body_return_type", bodyReturnType);
+  }
   addValueBinding(
     inout bindings,
     "__z_native_region_control_flow",

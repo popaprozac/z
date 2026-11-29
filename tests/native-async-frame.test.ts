@@ -215,7 +215,8 @@ test("keeps async scope locals in general native frames until the scope joins it
 test("keeps suspending match arm payloads in general native frames", () => {
   const fixture = resolve(projectRoot, "tests/fixtures/native-async-frame-match-arms.zs");
   const expected = "released job 1\nreleased job 2\nresolved 1 2 -3\nconsumed cached 6\nreleased job 6\n"
-    + "consume done\nconsumed missing 7\nconsume done\n";
+    + "consume done\nconsumed missing 7\nconsume done\n"
+    + "scanned 20\nreleased job 20\nskipped 21\nscanned 22\nreleased job 22\nscan done\n";
   execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
   const source = emit(fixture);
   assert.match(source, /_z_stage1_frame_binding__z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\./);
