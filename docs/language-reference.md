@@ -667,6 +667,11 @@ including inside template interpolation expressions.
 - `const` creates an immutable lexical binding.
 - `let` creates a mutable lexical binding.
 - Z has no `var` and no function-scoped declaration hoisting.
+- A new binding cannot repeat the name of a parameter or of a local that is
+  still in scope (`duplicate local`): blocks of one function do not shadow each
+  other, and one function's parameters have distinct names. Names may be reused
+  once the earlier binding's block has ended. A closure may reuse a name of the
+  function that makes it, and a `match` payload may reuse a local's name.
 - Assignment is a statement, not an expression.
 - A `const` value struct is deeply immutable through its fields.
 - A `const` class binding fixes the reference, not the shared instance.
