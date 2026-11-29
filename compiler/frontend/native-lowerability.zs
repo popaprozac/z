@@ -3551,15 +3551,15 @@ function validateNativeBody(
                 3
               );
             }
-            // A generator's frame has no place yet for a loop's cursor
-            // across a `yield`. For an iterator and the value it last gave,
-            // Stage 0 has the same rule, in these words; it does keep a
-            // collection's cursor. An async generator names its own limit.
-            if (!asynchronous && statementContainsYield(body, statementIndex)) {
-              const reason = stepped || stringStartsWith(iterableType, "Generator<")
-                ? "yield inside custom Iterator for...of is deferred beyond the persistent collection-loop tier"
-                : "yield inside a for...of loop is not executable in the native compiler yet; use a while loop";
-              throw loweringBoundary(path, "Z1000", reason, statement.line, statement.column, 3);
+            // A generator's frame keeps a collection loop's position across
+            // a `yield`. It has no place yet for an iterator and the value
+            // it last gave: Stage 0 has the same rule, in these words. An
+            // async generator names its own limit.
+            if (!asynchronous && (stepped || stringStartsWith(iterableType, "Generator<"))
+              && statementContainsYield(body, statementIndex)) {
+              throw loweringBoundary(path, "Z1000",
+                "yield inside custom Iterator for...of is deferred beyond the persistent collection-loop tier",
+                statement.line, statement.column, 3);
             }
           }
           none => {}
