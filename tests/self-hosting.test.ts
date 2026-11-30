@@ -11525,6 +11525,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A generator that yields inside a match arm: the arm's payload stays in
     // its frame and is released once, however the arm is left.
     "tests/fixtures/native-generator-match-arms.zs",
+    // `Option.some(value)` without type arguments takes its type from the
+    // enum payload, Array element, or Map value it is written into.
+    "tests/fixtures/native-option-storage-context.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11800,6 +11803,36 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ];
   // A generator's frame outlives the call, so it holds no borrowed parameter
   // (Stage 0: Z0206), and it has no place yet for a loop's cursor across a
+  // `Option.none` takes its type from an enum payload, an Array element, or
+  // a Map value. Stage 0 asks for a typed local first.
+  const noneStorage = resolve(directory, "option-none-storage.zs");
+  writeFileSync(noneStorage, `
+    import console from "std/console";
+    import { Map } from "std/collections";
+    enum Item { count Option<i32>, nothing }
+    function shown(value: Option<i32>): void {
+      match (value) { some(found) => console.log(\`some \${found}\`); none => console.log("none"); }
+    }
+    function main(): i32 {
+      match (Item.count(Option.none)) {
+        count(inner) => match (inner) { some(value) => console.log(\`count \${value}\`); none => console.log("no count"); }
+        nothing => console.log("nothing");
+      }
+      let values = Array<Option<i32>>();
+      values.push(Option.none);
+      for (const value of values) { shown(copy value); }
+      const built = Array<Option<i32>>(Option.none);
+      for (const value of built) { shown(copy value); }
+      let table = Map<String, Option<i32>>();
+      table.set("a", Option.none);
+      const found = table.get("a");
+      match (in found) { some(inner) => shown(copy inner); none => console.log("missing"); }
+      return 0;
+    }
+  `);
+  const noneStorageRun = spawnSync(driver, ["run", noneStorage], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(noneStorageRun.status, 0, noneStorageRun.stderr);
+  assert.equal(noneStorageRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "no count\nnone\nnone\nnone\n");
   // `yield`: Stage 0 keeps a collection's and rejects an iterator's.
   const generatorProgram = (declarations: string) => `
     import { Generator, Iterator } from "std/iteration";

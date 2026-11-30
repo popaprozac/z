@@ -11305,6 +11305,23 @@ function loweredIntegerSourceType(
   return Option<String>.none;
 }
 
+// `Option.some(value)` or `Option.none` written without type arguments. It
+// takes its type from the storage it is written into (an enum payload, a
+// collection element), as an argument takes its parameter's.
+function buildsBareOption(in tree: ExpressionTree, index: usize): boolean {
+  let member = index;
+  if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+    if (tree.nodes[index].children.length != 2) return false;
+    member = tree.nodes[index].children[0];
+    if (tree.nodes[member].value != "some") return false;
+  } else if (tree.nodes[index].value != "none") return false;
+  if (tree.nodes[member].kind != ExpressionKind.memberExpression
+    || tree.nodes[member].children.length != 1) return false;
+  const receiver = tree.nodes[member].children[0];
+  return tree.nodes[receiver].kind == ExpressionKind.identifierExpression
+    && tree.nodes[receiver].value == "Option";
+}
+
 function contextualIntrinsicTypeName(
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
@@ -17031,14 +17048,20 @@ function lowerExpressionNode(
             let argumentIndex: usize = 1;
             while (argumentIndex < tree.nodes[index].children.length) {
               const argumentInput = tree.nodes[index].children[argumentIndex];
-              const argument = try lowerExpression(
-                program,
-                importedTypes,
-                evidence,
-                tree,
-                argumentInput,
-                inout output
-              );
+              let argument: usize = 0;
+              if (buildsBareOption(tree, argumentInput)) {
+                argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
+                  argumentInput, generic.arguments[0], inout output);
+              } else {
+                argument = try lowerExpression(
+                  program,
+                  importedTypes,
+                  evidence,
+                  tree,
+                  argumentInput,
+                  inout output
+                );
+              }
               const storedValue = try wrapOwnedStorage(
                 program,
                 importedTypes,
@@ -17582,14 +17605,30 @@ function lowerExpressionNode(
             let argument: usize = 1;
             while (argument < tree.nodes[index].children.length) {
               const argumentInput = tree.nodes[index].children[argument];
-              let value = try lowerValueExpression(
-                program,
-                importedTypes,
-                evidence,
-                tree,
-                argumentInput,
-                inout output
-              );
+              // The value `set` stores takes the map's value type.
+              let storedType = "";
+              if (tree.nodes[calleeInput].value == "set" && argument == 2 && buildsBareOption(tree, argumentInput)) {
+                match (genericTypeShape(receiverValueTypeName)) {
+                  some(generic) => {
+                    if (generic.arguments.length == 2) storedType = copy generic.arguments[1];
+                  }
+                  none => {}
+                }
+              }
+              let value: usize = 0;
+              if (storedType.byteLength > 0) {
+                value = try lowerExpressionExpected(program, importedTypes, evidence, tree,
+                  argumentInput, storedType, inout output);
+              } else {
+                value = try lowerValueExpression(
+                  program,
+                  importedTypes,
+                  evidence,
+                  tree,
+                  argumentInput,
+                  inout output
+                );
+              }
               if (tree.nodes[calleeInput].value == "set") {
                 match (evidenceResolvedExpressionTypeName(
                   program,
@@ -17889,17 +17928,23 @@ function lowerExpressionNode(
               return pushExpression(inout output, LoweredExpressionKind.arrayAppend,
                 receiverType.name, Array<usize>(receiver, slice), Array<String>());
             }
-            const argument = try lowerValueExpression(
-              program,
-              importedTypes,
-              evidence,
-              tree,
-              argumentInput,
-              inout output
-            );
             // Storage transfer is type-directed: primitive elements must not
             // inherit a same-named owner's move flag from another scope.
             const elementTypeName = receiverType.name.copyBytes(10, receiverType.name.byteLength);
+            let argument: usize = 0;
+            if (buildsBareOption(tree, argumentInput)) {
+              argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
+                argumentInput, elementTypeName, inout output);
+            } else {
+              argument = try lowerValueExpression(
+                program,
+                importedTypes,
+                evidence,
+                tree,
+                argumentInput,
+                inout output
+              );
+            }
             const movedArgument = try wrapOwnedStorage(
               program, importedTypes, tree, argumentInput,
               elementTypeName, argument, inout output
@@ -18164,6 +18209,9 @@ function lowerExpressionNode(
                       const construction = constructionOfLiteral(tree, payloadInput, payloadSource.name);
                       payload = try lowerExpression(program, importedTypes, evidence, construction,
                         construction.root, inout output);
+                    } else if (buildsBareOption(tree, payloadInput)) {
+                      payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
+                        payloadInput, payloadSource.name, inout output);
                     } else {
                       payload = try lowerExpression(
                         program,
@@ -18224,14 +18272,20 @@ function lowerExpressionNode(
                     throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                   }
                   const payloadInput = tree.nodes[index].children[1];
-                  let payload = try lowerExpression(
-                    program,
-                    importedTypes,
-                    evidence,
-                    tree,
-                    payloadInput,
-                    inout output
-                  );
+                  let payload: usize = 0;
+                  if (buildsBareOption(tree, payloadInput)) {
+                    payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
+                      payloadInput, payloadType.name, inout output);
+                  } else {
+                    payload = try lowerExpression(
+                      program,
+                      importedTypes,
+                      evidence,
+                      tree,
+                      payloadInput,
+                      inout output
+                    );
+                  }
                   payload = wrapOwnedStorageType(
                     program,
                     importedTypes,
