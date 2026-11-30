@@ -3622,6 +3622,20 @@ function validateNativeBody(
                 3
               );
             }
+            // A pattern reads the fields of a collection's element; a value a
+            // generator gives is the loop's own, and has no lowering for one.
+            if (statement.objectBindings.length > 0 && stringStartsWith(iterableType, "Generator<")) {
+              throw loweringBoundary(path, "Z1000",
+                "destructuring for bindings over a Generator<T> are not executable in the native compiler yet",
+                statement.line, statement.column, 3);
+            }
+            // An async frame steps a collection only: it has no place for a
+            // generator's handle. Stage 0 has the same rule, in these words.
+            if (frameScopes && stringStartsWith(iterableType, "Generator<")) {
+              throw loweringBoundary(path, "Z0700",
+                "persistent async for...of currently requires Array, fixed array, Slice, Map, or Set storage",
+                tree.nodes[root].line, tree.nodes[root].column, 3);
+            }
             // A generator's frame keeps a collection loop's position across
             // a `yield`. It has no place yet for an iterator and the value
             // it last gave: Stage 0 has the same rule, in these words. An

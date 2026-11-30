@@ -3171,6 +3171,32 @@ hidden suspension slot without copying. Async generator methods, async patterns
 beyond value-struct object fields, and borrowed parameters/yields remain
 explicit follow-up layers.
 
+An async function that is not a generator may `await` inside a `for...of` over
+an `Array`, fixed array, `Slice`, or `Map` in the native compiler: the loop's
+position and its borrowed element stay in the task frame across the wait, and
+the collection stays borrowed for the whole loop, so the body cannot change
+it. Stage 0 allows a suspending collection loop in an async generator only and
+reports `Z0704` elsewhere.
+
+```zs
+async function upload(files: Array<File>): i32 {
+  let sent = 0;
+  for (const file of files) {
+    const size = await send(file);
+    sent = sent + size;
+  }
+  return sent;
+}
+```
+
+In either kind of async function the native compiler rejects a loop that
+suspends when its collection is reached through a class reference
+(`for (const item of cart.items) { await ...; }`, or `this.items` in a class
+method): another holder of the reference can change the collection during the
+wait. This is `Z0704`. A loop over such a collection that does not suspend is
+accepted. An async function's `for...of` steps a collection only; a
+`Generator<T>` or an `Iterator<T>` there is `Z0700`.
+
 `Map` and `Set` use open-addressed hashed buckets for amortized O(1) lookup and
 membership. Owned entries remain in compact storage, while rehashing moves only
 bucket indices; it does not copy or duplicate user-owned values. Built-in
