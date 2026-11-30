@@ -564,13 +564,84 @@ function statementContainsSuspension(
   return false;
 }
 
-// Whether a statement or anything nested in its statements yields.
+// Whether a statement yields, or anything nested in its statements or in
+// the statements its expressions hold (a match arm's body) does.
 function statementContainsYield(in arena: StatementArena, index: usize): boolean {
   if (arena.nodes[index].kind == StatementKind.yieldStatement) return true;
   for (const child of arena.nodes[index].children) {
     if (statementContainsYield(arena, child)) return true;
   }
+  return expressionHoldsYield(arena, arena.nodes[index].expression, false, false)
+    || expressionHoldsYield(arena, arena.nodes[index].secondExpression, false, false);
+}
+
+// Whether a statement the expression holds yields. `matchArmsOnly` looks
+// only in the arms of a match that produces a value; `statementMatch` says
+// the match at the root is a statement, which produces none.
+function expressionHoldsYield(
+  in arena: StatementArena, in syntax: Option<ExpressionSyntax>, matchArmsOnly: boolean, statementMatch: boolean
+): boolean {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let node: usize = 0;
+        while (node < tree.nodes.length) {
+          if (!matchArmsOnly) {
+            for (const held of tree.nodes[node].statements) {
+              if (statementContainsYield(arena, held)) return true;
+            }
+          } else if (tree.nodes[node].kind == ExpressionKind.matchExpression
+            && !(statementMatch && node == tree.root)) {
+            for (const arm of tree.nodes[node].children) {
+              for (const held of tree.nodes[arm].statements) {
+                if (statementContainsYield(arena, held)) return true;
+              }
+            }
+          }
+          node = node + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
   return false;
+}
+
+// A generator's frame stores one binding per name, and a `yield` resumes at
+// a statement, not inside a value. Stage 0 has both rules, in these words.
+function validateGeneratorFrameShape(
+  in path: String, in declaration: FunctionDeclaration
+): void throws ModuleResolveError {
+  let names = Array<String>();
+  for (const parameter of declaration.parameters) {
+    names.push(copy parameter.name);
+  }
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let index: usize = 0;
+  while (index < declaration.body.nodes.length) {
+    const statement = view declaration.body.nodes[index];
+    if (!closureOwned[index]) {
+      const statementMatch = statement.kind == StatementKind.matchStatement;
+      if (expressionHoldsYield(declaration.body, statement.expression, true, statementMatch)
+        || expressionHoldsYield(declaration.body, statement.secondExpression, true, false)) {
+        throw loweringBoundary(path, "Z1000",
+          "yield inside a value-producing match expression is deferred beyond the persistent match-statement tier",
+          statement.line, statement.column, 5);
+      }
+      if (statement.kind == StatementKind.variableStatement) {
+        for (const name of names) {
+          if (name == statement.name) {
+            throw loweringBoundary(path, "Z1000",
+              `generator frame binding "${name}" shadows another stored binding`,
+              statement.nameLine, statement.nameColumn, name.byteLength);
+          }
+        }
+        names.push(copy statement.name);
+      }
+    }
+    index = index + 1;
+  }
 }
 
 function functionContainsSuspension(in declaration: FunctionDeclaration): boolean {
@@ -4170,6 +4241,13 @@ function validateNativeFunction(
       declaration
     );
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
+  if (!asynchronous) {
+    let yields = false;
+    for (const root of declaration.body.roots) {
+      if (statementContainsYield(declaration.body, root)) yields = true;
+    }
+    if (yields) try validateGeneratorFrameShape(path, declaration);
+  }
   try validateNativeBody(
     path,
     moduleIndex,

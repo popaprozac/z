@@ -11522,6 +11522,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // position and binding stay in its frame between `next()` calls.
     "tests/fixtures/native-generator-collection-loops.zs",
     "examples/applications/source-inspector/generator-smoke.zs",
+    // A generator that yields inside a match arm: the arm's payload stays in
+    // its frame and is released once, however the arm is left.
+    "tests/fixtures/native-generator-match-arms.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11825,6 +11828,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       customLoopYield],
     ["function doubled(): Generator<i32> { let countdown = Countdown({ current: 3 }); for (const value of inout countdown) { yield value * 2; } }",
       customLoopYield],
+    // The `yield` may sit in a match arm of the loop's body.
+    ["function found(): Generator<i32> { let countdown = Countdown({ current: 3 }); for (const value of inout countdown) { match (Option<i32>.some(value)) { some(kept) => yield kept; none => {} } } }",
+      customLoopYield],
+    // A generator's frame stores one binding per name (as in Stage 0).
+    ["function parts(flag: boolean): Generator<i32> { if (flag) { const item = 4; yield item; } else { const item = 5; yield item + 1; } }",
+      /error\[Z1000\]: generator frame binding "item" shadows another stored binding/],
+    // A `yield` resumes at a statement, not inside a match that gives a value.
+    ["function picked(count: i32): Generator<i32> { const step = Option<i32>.some(count); const chosen = match (step) { some(value) => { yield value; select value + 1; } none => 0; }; yield chosen; }",
+      /error\[Z1000\]: yield inside a value-producing match expression is deferred beyond the persistent match-statement tier/],
   ];
   const generatorReject = resolve(directory, "generator-reject.zs");
   for (const [declarations, message] of generatorRejects) {

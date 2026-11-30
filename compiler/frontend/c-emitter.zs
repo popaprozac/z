@@ -13,6 +13,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   LoweredObjCProtocolMethod,
   LoweredObjCRegistration,
   LoweredCleanup,
+  LoweredLiveFlag,
   LoweredMainDelayLoop,
   LoweredMainDelaySegment,
   LoweredParameter,
@@ -9818,8 +9819,15 @@ function appendStatement(
     for (const arm of declaration.statements[index].children) {
       if (declaration.statements[arm].name == "_") hasWildcard = true;
       try appendEnumMatchArmStart(inout output, declaration, index, arm, depth);
-      for (const child of declaration.statements[arm].children) {
-        try appendStatement(inout output, declaration, child, depth + 2);
+      if (matchArmHidesFrameBindings(declaration, arm)) {
+        const scoped = withoutMatchArmBindings(declaration, arm);
+        for (const child of scoped.statements[arm].children) {
+          try appendStatement(inout output, scoped, child, depth + 2);
+        }
+      } else {
+        for (const child of declaration.statements[arm].children) {
+          try appendStatement(inout output, declaration, child, depth + 2);
+        }
       }
       appendCleanups(
         inout output,
@@ -12210,14 +12218,152 @@ function yieldFrameArmOwnsPayload(in program: LoweredProgram, in declaration: Lo
   };
 }
 
-// A match arm that suspends keeps its payload in the frame.
+// A match arm that suspends keeps its payload in the frame. An object
+// pattern's names read that payload's fields.
 function yieldFrameArmPayloadInFrame(in declaration: LoweredFunction, arm: usize): boolean {
   const statement = view declaration.statements[arm];
-  if (statement.kind != LoweredStatementKind.matchArmStatement || statement.labels.length != 1) return false;
+  if (statement.kind != LoweredStatementKind.matchArmStatement || statement.labels.length < 1) return false;
   return match (in statement.type) {
     some(_) => yieldFrameStatementSuspends(declaration, arm);
     none => false;
   };
+}
+
+// Whether a match arm's object pattern binds `name`.
+function matchArmPatternBinds(in statement: LoweredStatement, in name: String): boolean {
+  let bound: usize = 1;
+  while (bound < statement.labels.length) {
+    if (forFieldBindingName(statement.labels[bound]) == name) return true;
+    bound = bound + 1;
+  }
+  return false;
+}
+
+// An arm that does not suspend binds its pattern's names as C locals. Inside
+// it they mean those, not a frame binding of the same name that the body
+// declares elsewhere: the arm's statements see the frame without them.
+function matchArmHidesFrameBindings(in declaration: LoweredFunction, arm: usize): boolean {
+  for (const binding of declaration.asyncFrameBindings) {
+    if (matchArmPatternBinds(declaration.statements[arm], binding)) return true;
+  }
+  return false;
+}
+
+function withoutMatchArmBindings(in declaration: LoweredFunction, arm: usize): LoweredFunction {
+  let scoped = copy declaration;
+  let frameBindings = Array<String>();
+  for (const binding of declaration.asyncFrameBindings) {
+    if (!matchArmPatternBinds(declaration.statements[arm], binding)) frameBindings.push(copy binding);
+  }
+  scoped.asyncFrameBindings = frameBindings;
+  return scoped;
+}
+
+// Payloads of match arms that suspend live in the frame; an owned one has a
+// live flag that its moves clear and frame cleanup honors.
+struct YieldFramePayloads {
+  names: Array<String>;
+  // Where each binds, for cleanup order.
+  arms: Array<usize>;
+  types: Array<LoweredType>;
+  owned: Array<boolean>;
+}
+
+function collectYieldFramePayloads(
+  in program: LoweredProgram, in source: LoweredFunction, inout declaration: LoweredFunction
+): YieldFramePayloads throws String {
+  let payloads = YieldFramePayloads({
+    names: Array<String>(), arms: Array<usize>(), types: Array<LoweredType>(), owned: Array<boolean>(),
+  });
+  let payloadMatch: usize = 0;
+  while (payloadMatch < declaration.statements.length) {
+    if (declaration.statements[payloadMatch].kind == LoweredStatementKind.matchStatement) {
+      const plainMatch = !declaration.statements[payloadMatch].cppPayload
+        && !labelsContain(declaration.statements[payloadMatch].labels, "niche-view-option")
+        && declaration.statements[payloadMatch].foreignMatchDiscriminant.byteLength == 0;
+      for (const arm of source.statements[payloadMatch].children) {
+        if (!yieldFrameArmPayloadInFrame(declaration, arm)) continue;
+        if (!plainMatch) throw "native async frame cannot suspend in a C++, foreign, or view-Option match arm yet";
+        const payloadType = match (in declaration.statements[arm].type) {
+          some(type) => copy type;
+          none => throw "native async frame lost a match payload type";
+        };
+        if (payloadType.kind == LoweredTypeKind.foreignObjCType || typeContainsObjectiveCStrongSlot(program, payloadType)) {
+          throw "native async frame cannot keep an Objective-C match payload across a suspension yet";
+        }
+        const payloadName = copy declaration.statements[arm].labels[0];
+        if (asyncFrameBinds(declaration, payloadName)) throw "native yield frames cannot reuse a local binding name yet";
+        declaration.asyncFrameBindings.push(copy payloadName);
+        const ownsPayload = yieldFrameArmOwnsPayload(program, declaration, arm);
+        if (ownsPayload) {
+          // What leaves the arm early (`break`, `continue`) or consumes the
+          // payload finds its flag here.
+          declaration.liveFlags.push(LoweredLiveFlag({
+            owner: copy payloadName, name: `_z_stage1_live_${payloadName}`, parameter: false,
+          }));
+          let moveIndex: usize = 0;
+          while (moveIndex < declaration.expressions.length) {
+            let movesPayload = false;
+            if (declaration.expressions[moveIndex].kind == LoweredExpressionKind.moveValue
+              && declaration.expressions[moveIndex].value.byteLength == 0
+              && declaration.expressions[moveIndex].children.length == 1) {
+              const operand = declaration.expressions[moveIndex].children[0];
+              movesPayload = declaration.expressions[operand].kind == LoweredExpressionKind.localValue
+                && declaration.expressions[operand].value == payloadName;
+            }
+            if (movesPayload) declaration.expressions[moveIndex].value = `_z_stage1_live_${payloadName}`;
+            moveIndex = moveIndex + 1;
+          }
+        }
+        payloads.names.push(payloadName);
+        payloads.arms.push(yieldFrameEarliestStatement(declaration, arm));
+        payloads.types.push(payloadType);
+        payloads.owned.push(ownsPayload);
+      }
+    }
+    payloadMatch = payloadMatch + 1;
+  }
+  return payloads;
+}
+
+function appendYieldFramePayloadFields(inout output: TextBuffer, in payloads: YieldFramePayloads): void throws String {
+  let field: usize = 0;
+  while (field < payloads.names.length) {
+    output.append(`  ${try cType(payloads.types[field])} _z_binding_${payloads.names[field]};\n`);
+    if (payloads.owned[field]) output.append(`  bool _z_stage1_live_${payloads.names[field]};\n`);
+    field = field + 1;
+  }
+}
+
+// The names a frame's statements use for its payload fields, or their end.
+function appendYieldFramePayloadMacros(inout output: TextBuffer, in payloads: YieldFramePayloads, define: boolean): void {
+  let macro: usize = 0;
+  while (macro < payloads.names.length) {
+    const name = view payloads.names[macro];
+    if (define) output.append(`#define _z_stage1_frame_binding_${name} (frame->_z_binding_${name})\n`);
+    else output.append(`#undef _z_stage1_frame_binding_${name}\n`);
+    if (payloads.owned[macro]) {
+      if (define) output.append(`#define _z_stage1_live_${name} (frame->_z_stage1_live_${name})\n`);
+      else output.append(`#undef _z_stage1_live_${name}\n`);
+    }
+    macro = macro + 1;
+  }
+}
+
+// The owned payloads that bind at `statement`, as frame cleanups.
+function appendYieldFramePayloadCleanups(
+  inout cleanup: Array<LoweredCleanup>, in payloads: YieldFramePayloads, statement: usize
+): void {
+  let payload: usize = 0;
+  while (payload < payloads.names.length) {
+    if (payloads.arms[payload] == statement && payloads.owned[payload]) {
+      cleanup.push(LoweredCleanup({
+        name: copy payloads.names[payload], type: copy payloads.types[payload],
+        guard: `_z_stage1_live_${payloads.names[payload]}`,
+      }));
+    }
+    payload = payload + 1;
+  }
 }
 
 function yieldFrameHoistedState(in declaration: LoweredFunction, site: usize): usize {
@@ -13238,6 +13384,38 @@ function appendYieldFrameArmStart(
   }
 }
 
+// The statements of a suspending arm with an object pattern. The pattern's
+// names read the frame payload's fields, and mean that only inside the arm:
+// another arm or a local may use the same name elsewhere in the body.
+function appendYieldFramePatternArm(
+  inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
+  arm: usize, depth: usize
+): void throws String {
+  const statement = view declaration.statements[arm];
+  const access = match (in statement.type) {
+    some(type) => type.kind == LoweredTypeKind.classType ? "->" : ".";
+    none => throw "native async frame lost a match payload type";
+  };
+  let scoped = copy declaration;
+  let macros = Array<String>();
+  let bound: usize = 1;
+  while (bound < statement.labels.length) {
+    const boundName = forFieldBindingName(statement.labels[bound]);
+    if (boundName.byteLength == 0) throw "native C emission received a malformed object pattern";
+    const macro = frameBindingMacroName(boundName);
+    output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (_z_stage1_frame_binding_${statement.labels[0]}${access}${forFieldBindingField(statement.labels[bound])})\n`);
+    if (!asyncFrameBinds(scoped, boundName)) scoped.asyncFrameBindings.push(boundName);
+    macros.push(macro);
+    bound = bound + 1;
+  }
+  for (const child of statement.children) {
+    try appendYieldFrameStatement(inout output, program, scoped, child, depth);
+  }
+  for (const macro of macros) {
+    output.append(`#pragma pop_macro("${macro}")\n`);
+  }
+}
+
 function appendYieldFrameMatch(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   index: usize, depth: usize
@@ -13257,8 +13435,17 @@ function appendYieldFrameMatch(
     const framePayload = yieldFrameArmPayloadInFrame(declaration, arm);
     if (framePayload) try appendYieldFrameArmStart(inout output, program, declaration, index, arm, depth + 1);
     else try appendEnumMatchArmStart(inout output, declaration, index, arm, depth + 1);
-    for (const child of declaration.statements[arm].children) {
-      try appendYieldFrameStatement(inout output, program, declaration, child, depth + 3);
+    if (framePayload && declaration.statements[arm].labels.length > 1) {
+      try appendYieldFramePatternArm(inout output, program, declaration, arm, depth + 3);
+    } else if (!framePayload && matchArmHidesFrameBindings(declaration, arm)) {
+      const scoped = withoutMatchArmBindings(declaration, arm);
+      for (const child of scoped.statements[arm].children) {
+        try appendYieldFrameStatement(inout output, program, scoped, child, depth + 3);
+      }
+    } else {
+      for (const child of declaration.statements[arm].children) {
+        try appendYieldFrameStatement(inout output, program, declaration, child, depth + 3);
+      }
     }
     if (framePayload) {
       // The frame payload's release is guarded by its live flag: a move
@@ -13773,7 +13960,7 @@ function generatorFrameCollectionLoop(in declaration: LoweredFunction, index: us
   return generator && yieldFrameStatementSuspends(declaration, index);
 }
 
-function generatorLoopBindingMacro(in name: String): String {
+function frameBindingMacroName(in name: String): String {
   let macro = TextBuffer();
   macro.append("_z_stage1_frame_binding_");
   appendCBindingName(inout macro, name);
@@ -13794,13 +13981,13 @@ function appendGeneratorCollectionLoop(
   let scoped = copy declaration;
   let macros = Array<String>();
   scoped.asyncFrameBindings.push(copy statement.name);
-  macros.push(generatorLoopBindingMacro(statement.name));
+  macros.push(frameBindingMacroName(statement.name));
   output.append(`#pragma push_macro("${macros[0]}")\n#undef ${macros[0]}\n#define ${macros[0]} (${position}_binding)\n`);
   // An object pattern's bindings read the element's fields.
   for (const label of statement.labels) {
     const boundName = forFieldBindingName(label);
     if (boundName.byteLength == 0) continue;
-    const macro = generatorLoopBindingMacro(boundName);
+    const macro = frameBindingMacroName(boundName);
     output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${position}_binding.${forFieldBindingField(label)})\n`);
     scoped.asyncFrameBindings.push(boundName);
     macros.push(macro);
@@ -13996,7 +14183,6 @@ function appendGeneratorHelpers(
       }
       declaration.asyncFrameBindings.push(copy parameter.name);
     }
-    let localIndex: usize = 0;
     for (const statement of source.statements) {
       if (statement.kind == LoweredStatementKind.localStatement) {
         if (asyncFrameBinds(declaration, statement.name)) {
@@ -14004,12 +14190,10 @@ function appendGeneratorHelpers(
         }
         declaration.asyncFrameBindings.push(copy statement.name);
       }
-      if (statement.kind == LoweredStatementKind.matchArmStatement && yieldFrameStatementSuspends(source, localIndex)) {
-        throw "native generators cannot yield inside a match arm yet";
-      }
-      localIndex = localIndex + 1;
     }
+    const payloads = try collectYieldFramePayloads(program, source, inout declaration);
     output.append(`typedef struct ${name} {\n  uint32_t state;\n`);
+    try appendYieldFramePayloadFields(inout output, payloads);
     if (completion.kind != LoweredTypeKind.voidType) output.append(`  ${try cType(completion)} result;\n`);
     for (const parameter of source.parameters) {
       output.append(`  ${try cType(parameter.type)} ${yieldFrameBindingField(parameter.name)};\n`);
@@ -14054,14 +14238,19 @@ function appendGeneratorHelpers(
       output.append(` (frame->${yieldFrameBindingField(statement.name)})\n`);
       if (statement.liveFlag.byteLength > 0) output.append(`#define ${statement.liveFlag} (frame->${statement.liveFlag})\n`);
     }
-    // Owners still live when the body completes or the handle is dropped.
+    appendYieldFramePayloadMacros(inout output, payloads, true);
+    // Owners still live when the body completes or the handle is dropped,
+    // in binding order: an arm's payload binds before anything in the arm.
     output.append(`static void ${name}_cleanup(${name} *frame) {\n  (void)frame;\n`);
     let cleanup = Array<LoweredCleanup>();
     for (const parameter of source.parameters) {
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) cleanup.push(LoweredCleanup({ name: copy parameter.name, type: copy parameter.type, guard }));
     }
+    let cleanupStatement: usize = 0;
     for (const statement of source.statements) {
+      appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
+      cleanupStatement = cleanupStatement + 1;
       if (statement.kind != LoweredStatementKind.localStatement || statement.liveFlag.byteLength == 0) continue;
       match (in statement.type) {
         some(type) => cleanup.push(LoweredCleanup({ name: copy statement.name, type: copy type, guard: copy statement.liveFlag }));
@@ -14125,6 +14314,7 @@ function appendGeneratorHelpers(
       output.append("\n");
       if (statement.liveFlag.byteLength > 0) output.append(`#undef ${statement.liveFlag}\n`);
     }
+    appendYieldFramePayloadMacros(inout output, payloads, false);
     output.append("\n");
   }
 }
@@ -14305,68 +14495,13 @@ function appendYieldFrameHelpers(
       }
       hoistStatement = hoistStatement + 1;
     }
-    // Payloads of match arms that suspend live in the frame; an owned one has
-    // a live flag that its moves clear and frame cleanup honors.
-    let payloadNames = Array<String>();
-    let payloadArms = Array<usize>();
-    let payloadTypes = Array<LoweredType>();
-    let payloadOwned = Array<boolean>();
-    let payloadMatch: usize = 0;
-    while (payloadMatch < declaration.statements.length) {
-      if (declaration.statements[payloadMatch].kind == LoweredStatementKind.matchStatement) {
-        const plainMatch = !declaration.statements[payloadMatch].cppPayload
-          && !labelsContain(declaration.statements[payloadMatch].labels, "niche-view-option")
-          && declaration.statements[payloadMatch].foreignMatchDiscriminant.byteLength == 0;
-        for (const arm of source.statements[payloadMatch].children) {
-          if (!yieldFrameArmPayloadInFrame(declaration, arm)) continue;
-          if (!plainMatch) throw "native async frame cannot suspend in a C++, foreign, or view-Option match arm yet";
-          const payloadType = match (in declaration.statements[arm].type) {
-            some(type) => copy type;
-            none => throw "native async frame lost a match payload type";
-          };
-          if (payloadType.kind == LoweredTypeKind.foreignObjCType || typeContainsObjectiveCStrongSlot(program, payloadType)) {
-            throw "native async frame cannot keep an Objective-C match payload across a suspension yet";
-          }
-          const payloadName = copy declaration.statements[arm].labels[0];
-          if (asyncFrameBinds(declaration, payloadName)) throw "native yield frames cannot reuse a local binding name yet";
-          declaration.asyncFrameBindings.push(copy payloadName);
-          const ownsPayload = yieldFrameArmOwnsPayload(program, declaration, arm);
-          if (ownsPayload) {
-            let moveIndex: usize = 0;
-            while (moveIndex < declaration.expressions.length) {
-              let movesPayload = false;
-              if (declaration.expressions[moveIndex].kind == LoweredExpressionKind.moveValue
-                && declaration.expressions[moveIndex].value.byteLength == 0
-                && declaration.expressions[moveIndex].children.length == 1) {
-                const operand = declaration.expressions[moveIndex].children[0];
-                movesPayload = declaration.expressions[operand].kind == LoweredExpressionKind.localValue
-                  && declaration.expressions[operand].value == payloadName;
-              }
-              if (movesPayload) declaration.expressions[moveIndex].value = `_z_stage1_live_${payloadName}`;
-              moveIndex = moveIndex + 1;
-            }
-          }
-          payloadNames.push(payloadName);
-          payloadArms.push(yieldFrameEarliestStatement(declaration, arm));
-          payloadTypes.push(payloadType);
-          payloadOwned.push(ownsPayload);
-        }
-      }
-      payloadMatch = payloadMatch + 1;
-    }
+    const payloads = try collectYieldFramePayloads(program, source, inout declaration);
     output.append(`typedef struct ${name} {\n  Z_AsyncTask task;\n  uint32_t state;\n`);
     if (streamStep.byteLength > 0) {
       output.append(`  bool generator_active;\n  bool generator_finished;\n  Z_${streamStep} generator_step;\n`);
     }
     if (hasChild) output.append("  Z_AsyncInvocation child;\n");
-    let payloadField: usize = 0;
-    while (payloadField < payloadNames.length) {
-      output.append(`  ${try cType(payloadTypes[payloadField])} _z_binding_${payloadNames[payloadField]};\n`);
-      if (payloadOwned[payloadField]) {
-        output.append(`  bool _z_stage1_live_${payloadNames[payloadField]};\n`);
-      }
-      payloadField = payloadField + 1;
-    }
+    try appendYieldFramePayloadFields(inout output, payloads);
     let hoistedField: usize = 0;
     while (hoistedField < hoistedSites.length) {
       if (hoistedTypes[hoistedField].kind != LoweredTypeKind.voidType) {
@@ -14540,15 +14675,7 @@ function appendYieldFrameHelpers(
         `_z_stage1_frame_binding__z_await_value_${site}`, `_z_binding__z_await_value_${site}`);
       hoistedMacro = hoistedMacro + 1;
     }
-    let payloadMacro: usize = 0;
-    while (payloadMacro < payloadNames.length) {
-      const payloadName = view payloadNames[payloadMacro];
-      output.append(`#define _z_stage1_frame_binding_${payloadName} (frame->_z_binding_${payloadName})\n`);
-      if (payloadOwned[payloadMacro]) {
-        output.append(`#define _z_stage1_live_${payloadName} (frame->_z_stage1_live_${payloadName})\n`);
-      }
-      payloadMacro = payloadMacro + 1;
-    }
+    appendYieldFramePayloadMacros(inout output, payloads, true);
     let borrowMacro: usize = 0;
     while (borrowMacro < borrowNames.length) {
       appendYieldFrameMacro(inout output, program, borrowTypes[borrowMacro],
@@ -14601,16 +14728,7 @@ function appendYieldFrameHelpers(
     // so cleanup runs newest first, as at a scope's end.
     let cleanupStatement: usize = 0;
     for (const statement of source.statements) {
-      let payloadCleanup: usize = 0;
-      while (payloadCleanup < payloadNames.length) {
-        if (payloadArms[payloadCleanup] == cleanupStatement && payloadOwned[payloadCleanup]) {
-          cleanup.push(LoweredCleanup({
-            name: copy payloadNames[payloadCleanup], type: copy payloadTypes[payloadCleanup],
-            guard: `_z_stage1_live_${payloadNames[payloadCleanup]}`,
-          }));
-        }
-        payloadCleanup = payloadCleanup + 1;
-      }
+      appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
       const spawnLocal = yieldFrameSpawnExpression(source, cleanupStatement) < source.expressions.length;
       cleanupStatement = cleanupStatement + 1;
       if (statement.kind != LoweredStatementKind.localStatement || spawnLocal) continue;
@@ -14868,14 +14986,7 @@ function appendYieldFrameHelpers(
     for (const site of hoistedSites) {
       output.append(`#undef _z_stage1_frame_binding__z_await_value_${site}\n`);
     }
-    let payloadUndef: usize = 0;
-    while (payloadUndef < payloadNames.length) {
-      output.append(`#undef _z_stage1_frame_binding_${payloadNames[payloadUndef]}\n`);
-      if (payloadOwned[payloadUndef]) {
-        output.append(`#undef _z_stage1_live_${payloadNames[payloadUndef]}\n`);
-      }
-      payloadUndef = payloadUndef + 1;
-    }
+    appendYieldFramePayloadMacros(inout output, payloads, false);
     let borrowUndef: usize = 0;
     while (borrowUndef < borrowNames.length) {
       output.append(`#undef _z_stage1_frame_binding_${borrowNames[borrowUndef]}\n`);

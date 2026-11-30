@@ -3039,7 +3039,10 @@ The synchronous lowering supports ordinary statements, `if`, `while`, multiple
 `Array`, fixed arrays, `Slice`, `Map`, or `Set` may suspend: its cursor and
 borrowed element projection are stored in the generator frame. Statement
 `match` may also suspend; payload bindings remain live in the frame and retain
-their normal exact-once cleanup semantics. Suspending custom-iterator loops,
+their normal exact-once cleanup semantics. A generator body declares each
+local name once: its frame stores one binding per name, so a second `const` or
+`let` with a name already used in the body is rejected even in a separate
+block. Suspending custom-iterator loops,
 value-producing match expressions, generator methods, borrowed parameters or
 yielded views, and bidirectional sent values are deferred.
 
