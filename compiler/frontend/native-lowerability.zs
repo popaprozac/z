@@ -33,7 +33,7 @@ import { channelTypeKind } from "./channel-shapes.zs";
 import { iteratorElementType, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
-import { collectionHasLength } from "./semantic-intrinsics.zs";
+import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
 import {
   ModuleGraph,
   ModuleResolveError,
@@ -3622,12 +3622,17 @@ function validateNativeBody(
                 3
               );
             }
-            // A pattern reads the fields of a collection's element; a value a
-            // generator gives is the loop's own, and has no lowering for one.
+            // A value a generator gives is the loop's own. A pattern takes
+            // its fields only when they own nothing: Stage 0 has the same
+            // rule, in these words.
             if (statement.objectBindings.length > 0 && stringStartsWith(iterableType, "Generator<")) {
-              throw loweringBoundary(path, "Z1000",
-                "destructuring for bindings over a Generator<T> are not executable in the native compiler yet",
-                statement.line, statement.column, 3);
+              const yielded = iterationElementType(iterableType);
+              const yieldedVisiting = Array<String>();
+              if (typeHasCleanup(graph.modules, moduleIndex, yielded, yieldedVisiting)) {
+                throw loweringBoundary(path, "Z0311",
+                  "destructuring ownership-bearing Iterator elements is deferred in the synchronous iterator tier",
+                  statement.line, statement.column, 3);
+              }
             }
             // An async frame steps a collection only: it has no place for a
             // generator's handle. Stage 0 has the same rule, in these words.

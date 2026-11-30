@@ -370,6 +370,29 @@ function typeIsClassReference(
   };
 }
 
+// A struct or a class, by its own name or as a generic's base.
+function typeIsAggregate(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): boolean {
+  let name = copy typeName;
+  match (genericTypeShape(typeName)) {
+    some(generic) => name = copy generic.base;
+    none => {}
+  }
+  for (const aggregate of module.program.aggregates) {
+    if (aggregate.name == name) return true;
+  }
+  const location = inferredTypeSymbolLocation(modules, moduleIndex, name);
+  return match (in location) {
+    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.structSymbol
+      || modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.classSymbol;
+    none => false;
+  };
+}
+
 function aggregateClassAliasFieldBindingName(
   in owner: String,
   in field: String
@@ -16168,10 +16191,14 @@ function inferStatement(
       }
       none => {}
     }
+    let steppedLoop = false;
     if (kind == StatementKind.forStatement) {
       const stepped = try iteratorLoopElementType(module, modules, moduleIndex, arena, index, iterableType,
         bindings, inout evidence);
-      if (stepped.byteLength > 0) elementType = move stepped;
+      if (stepped.byteLength > 0) {
+        elementType = move stepped;
+        steppedLoop = true;
+      }
     }
     if (arena.nodes[index].name.byteLength > 0) {
       try requireFreshLocal(module, loopBindings, arena.nodes[index].name,
@@ -16209,6 +16236,19 @@ function inferStatement(
         iterableType,
         binding.fieldName
       );
+      // A pattern names fields of a struct element. Stage 0 has both rules,
+      // in these words.
+      if (kind == StatementKind.forStatement && !steppedLoop && fieldType.byteLength == 0
+        && elementType.byteLength > 0) {
+        if (!typeIsAggregate(module, modules, moduleIndex, elementType)) {
+          throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+            `object iteration pattern requires struct elements, found ${elementType}`,
+            arena.nodes[index].line, arena.nodes[index].column, 3);
+        }
+        throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+          `${elementType} has no field "${binding.fieldName}"`,
+          binding.fieldLine, binding.fieldColumn, binding.fieldName.byteLength);
+      }
       try requireFreshLocal(module, loopBindings, binding.bindingName, binding.bindingLine, binding.bindingColumn);
       if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, fieldType, true)) {
         addBorrowedValueBinding(inout loopBindings, binding.bindingName, fieldType, false);

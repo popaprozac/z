@@ -11533,6 +11533,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // an `await`.
     "tests/fixtures/native-async-collection-loops.zs",
     "examples/language/control-flow/async-event-stream.zs",
+    // An object pattern over a generator's values, and patterns that read
+    // fields named like C keywords.
+    "tests/fixtures/native-generator-value-patterns.zs",
+    "tests/fixtures/field-hygiene-async.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11856,7 +11860,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ].join("\n"));
   // The loop may not suspend when its collection is reached through a class
   // reference: another holder can change it meanwhile. An async frame steps
-  // a collection only, and a pattern reads a collection's elements only.
+  // a collection only.
   const asyncLoopProgram = (declarations: string) => `
     import { AsyncGenerator, Generator } from "std/iteration";
     import { delay } from "std/time";
@@ -11891,8 +11895,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       persistentLoop],
     ["async function total(): i32 { await delay(1); let sum = 0; for (const value of numbers()) { sum = sum + value; } return sum; }",
       persistentLoop],
-    ["function total(): i32 { let sum = 0; for (const { left: a, right: b } of pairs()) { sum = sum + a + b; } return sum; }",
-      /error\[Z1000\]: destructuring for bindings over a Generator<T> are not executable in the native compiler yet/],
+    // A pattern takes a generator's values only when they own nothing, and
+    // names fields of a struct element (all three as in Stage 0).
+    ["struct Named { name: String; count: i32; } function named(): Generator<Named> { yield Named({ name: \"a\", count: 1 }); } function total(): i32 { let sum = 0; for (const { count } of named()) { sum = sum + count; } return sum; }",
+      /error\[Z0311\]: destructuring ownership-bearing Iterator elements is deferred in the synchronous iterator tier/],
+    ["function total(): i32 { let sum = 0; for (const { value } of numbers()) { sum = sum + value; } return sum; }",
+      /error\[Z0220\]: object iteration pattern requires struct elements, found i32/],
+    ["function total(rows: Array<i32>): i32 { let sum = 0; for (const { value } of rows) { sum = sum + value; } return sum; }",
+      /error\[Z0220\]: object iteration pattern requires struct elements, found i32/],
+    ["function total(): i32 { let sum = 0; for (const { left: a, missing } of pairs()) { sum = sum + a + missing; } return sum; }",
+      /error\[Z0220\]: Pair has no field "missing"/],
   ];
   const asyncLoopReject = resolve(directory, "async-loop-reject.zs");
   for (const [declarations, message] of asyncLoopRejects) {
