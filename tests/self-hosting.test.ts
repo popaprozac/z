@@ -11528,6 +11528,11 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // `Option.some(value)` without type arguments takes its type from the
     // enum payload, Array element, or Map value it is written into.
     "tests/fixtures/native-option-storage-context.zs",
+    // A `for` over a collection in an async function: an async generator
+    // awaits and yields inside one, and one that does not suspend follows
+    // an `await`.
+    "tests/fixtures/native-async-collection-loops.zs",
+    "examples/language/control-flow/async-event-stream.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11833,6 +11838,71 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   const noneStorageRun = spawnSync(driver, ["run", noneStorage], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(noneStorageRun.status, 0, noneStorageRun.stderr);
   assert.equal(noneStorageRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "no count\nnone\nnone\nnone\n");
+  // An async function awaits inside a `for` over a collection it owns or
+  // borrows. Stage 0 allows that in an async generator only (Z0704).
+  const loopAwaitsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-loop-awaits.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(loopAwaitsRun.status, 0, loopAwaitsRun.stderr);
+  assert.equal(loopAwaitsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "show a 0", "end made a", "released made a", "show skip 31", "released made skip", "show stop 32",
+    "released made stop", "released stop", "released skip", "released a", "total 63",
+    "released probe a", "released probe b", "released bad", "released b", "released a", "b: 2",
+    "released probe a", "released probe b", "released probe bad", "released bad", "released b", "released a",
+    "zzz: failed 3", "name x", "name y", "counted 7", "seen 6", "products 1040",
+    "got 5", "after a", "released tag a", "released tag skip", "got 5", "after b", "released tag b",
+    "released b", "released skip", "released a",
+    "cancelling", "released held a", "released c", "released b", "released a", "cancelled", "",
+  ].join("\n"));
+  // The loop may not suspend when its collection is reached through a class
+  // reference: another holder can change it meanwhile. An async frame steps
+  // a collection only, and a pattern reads a collection's elements only.
+  const asyncLoopProgram = (declarations: string) => `
+    import { AsyncGenerator, Generator } from "std/iteration";
+    import { delay } from "std/time";
+    struct Pair { left: i32; right: i32; }
+    class Box {
+      items: Array<String>;
+      ${declarations.startsWith("method:") ? declarations.slice(7) : ""}
+    }
+    struct Holder { box: Box; plain: Array<String>; }
+    function numbers(): Generator<i32> { yield 1; yield 2; }
+    function pairs(): Generator<Pair> { yield Pair({ left: 1, right: 2 }); }
+    ${declarations.startsWith("method:") ? "" : declarations}
+    function main(): i32 { return 0; }
+  `;
+  const sharedLoop = (action: string, root: string) => new RegExp(
+    `error\\[Z0704\\]: cannot ${action} while borrowed storage "${root}" is live; this for\\.\\.\\.of reaches its collection through a class reference`);
+  const persistentLoop = /error\[Z0700\]: persistent async for\.\.\.of currently requires Array, fixed array, Slice, Map, or Set storage/;
+  const asyncLoopRejects: [string, RegExp][] = [
+    ["async function each(box: Box): i32 { let count = 0; for (const item of box.items) { await delay(1); count = count + 1; } return count; }",
+      sharedLoop("await", "box")],
+    ["async function each(box: Box): AsyncGenerator<String> { for (const item of box.items) { yield copy item; } }",
+      sharedLoop("yield", "box")],
+    ["method:async function each(): i32 { let count = 0; for (const item of this.items) { await delay(1); count = count + 1; } return count; }",
+      sharedLoop("await", "this")],
+    // The reference may sit anywhere on the way to the collection.
+    ["async function each(holder: Holder): i32 { let count = 0; for (const item of holder.plain) { await delay(1); count = count + 1; } for (const item of holder.box.items) { await delay(1); count = count + 1; } return count; }",
+      sharedLoop("await", "holder")],
+    // The wait may be in a loop inside the one that borrows.
+    ["async function each(box: Box, rounds: Array<i32>): i32 { let count = 0; for (const item of box.items) { for (const round of rounds) { await delay(1); count = count + round; } } return count; }",
+      sharedLoop("await", "box")],
+    ["async function total(): i32 { let sum = 0; for (const value of numbers()) { await delay(1); sum = sum + value; } return sum; }",
+      persistentLoop],
+    ["async function total(): i32 { await delay(1); let sum = 0; for (const value of numbers()) { sum = sum + value; } return sum; }",
+      persistentLoop],
+    ["function total(): i32 { let sum = 0; for (const { left: a, right: b } of pairs()) { sum = sum + a + b; } return sum; }",
+      /error\[Z1000\]: destructuring for bindings over a Generator<T> are not executable in the native compiler yet/],
+  ];
+  const asyncLoopReject = resolve(directory, "async-loop-reject.zs");
+  for (const [declarations, message] of asyncLoopRejects) {
+    writeFileSync(asyncLoopReject, asyncLoopProgram(declarations));
+    const result = spawnSync(driver, ["check", asyncLoopReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations}: ${result.stderr}`);
+    assert.match(result.stderr, message, declarations);
+    assert.match(result.stderr, /async-loop-reject\.zs:\d+:\d+:/, declarations);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, declarations);
+  }
   // `yield`: Stage 0 keeps a collection's and rejects an iterator's.
   const generatorProgram = (declarations: string) => `
     import { Generator, Iterator } from "std/iteration";

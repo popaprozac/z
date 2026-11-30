@@ -10003,10 +10003,6 @@ function appendStatement(
     ) {
       throw "native C emission received a malformed for statement";
     }
-    const elementType = match (in declaration.statements[index].type) {
-      some(type) => try cType(type);
-      none => throw "native C emission received an untyped for binding";
-    };
     const position = `_z_stage1_for_${index}`;
     appendIndent(inout output, depth);
     output.append("for (size_t ");
@@ -10019,29 +10015,7 @@ function appendStatement(
     output.append(position);
     output.append(" += 1) {\n");
     appendIndent(inout output, depth + 1);
-    // A loop may count elements without reading its binding.
-    output.append("__attribute__((unused)) const ");
-    output.append(elementType);
-    output.append(" ");
-    appendCBindingName(inout output, declaration.statements[index].name);
-    output.append(" = ");
-    try appendCollectionLoopElement(inout output, declaration, index, position);
-    output.append(";\n");
-    // An object pattern's bindings read the element's fields. Like the
-    // element, they borrow what the collection owns.
-    for (const label of declaration.statements[index].labels) {
-      const boundName = forFieldBindingName(label);
-      if (boundName.byteLength == 0) continue;
-      const boundField = forFieldBindingField(label);
-      appendIndent(inout output, depth + 1);
-      output.append("__attribute__((unused)) const __typeof__(");
-      appendCBindingName(inout output, declaration.statements[index].name);
-      output.append(`.${boundField}) `);
-      appendCBindingName(inout output, boundName);
-      output.append(" = ");
-      appendCBindingName(inout output, declaration.statements[index].name);
-      output.append(`.${boundField};\n`);
-    }
+    try appendCollectionLoopBindings(inout output, declaration, index, position, depth + 1);
     const body = declaration.statements[index].children[0];
     try appendBranch(inout output, declaration, body, depth + 1);
     appendIndent(inout output, depth);
@@ -10109,6 +10083,40 @@ function appendStatement(
     return;
   }
   throw "native C emission does not support this lowered statement yet";
+}
+
+// A collection loop's binding and its pattern's, as C locals of one pass.
+function appendCollectionLoopBindings(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in position: String, depth: usize
+): void throws String {
+  const statement = view declaration.statements[index];
+  const elementType = match (in statement.type) {
+    some(type) => try cType(type);
+    none => throw "native C emission received an untyped for binding";
+  };
+  // A loop may count elements without reading its binding.
+  output.append("__attribute__((unused)) const ");
+  output.append(elementType);
+  output.append(" ");
+  appendCBindingName(inout output, statement.name);
+  output.append(" = ");
+  try appendCollectionLoopElement(inout output, declaration, index, position);
+  output.append(";\n");
+  // An object pattern's bindings read the element's fields. Like the
+  // element, they borrow what the collection owns.
+  for (const label of statement.labels) {
+    const boundName = forFieldBindingName(label);
+    if (boundName.byteLength == 0) continue;
+    const boundField = forFieldBindingField(label);
+    appendIndent(inout output, depth);
+    output.append("__attribute__((unused)) const __typeof__(");
+    appendCBindingName(inout output, statement.name);
+    output.append(`.${boundField}) `);
+    appendCBindingName(inout output, boundName);
+    output.append(" = ");
+    appendCBindingName(inout output, statement.name);
+    output.append(`.${boundField};\n`);
+  }
 }
 
 // Whether a `for` declares `name`: its binding, or one of its pattern's.
@@ -13848,8 +13856,8 @@ function appendYieldFrameStatement(
     }
     return;
   }
-  if (generatorFrameCollectionLoop(declaration, index)) {
-    try appendGeneratorCollectionLoop(inout output, program, declaration, index, depth);
+  if (frameCollectionLoop(declaration, index)) {
+    try appendFrameCollectionLoop(inout output, program, declaration, index, depth);
     return;
   }
   if (statement.kind == LoweredStatementKind.ifStatement
@@ -13945,19 +13953,34 @@ function appendAsyncGeneratorConstructor(
   output.append(`);\n  return (Z_${declaration.returnType.name}){ .context = invocation.task, .start_next = (void (*)(void))${name}_start_next, .destroy = ${name}_drop };\n}\n\n`);
 }
 
-// A generator's `for` over a collection that a `yield` in its body leaves
-// and re-enters.
-function generatorFrameCollectionLoop(in declaration: LoweredFunction, index: usize): boolean {
+// A frame's `for` over a collection. Its body is made of frame statements:
+// a local in it is frame storage, and a `return` in it completes the frame.
+function frameCollectionLoop(in declaration: LoweredFunction, index: usize): boolean {
   const statement = view declaration.statements[index];
-  if (statement.kind != LoweredStatementKind.forStatement || declaration.asynchronous) return false;
+  if (statement.kind != LoweredStatementKind.forStatement) return false;
   if (labelsContain(statement.labels, "generator") || labelsContain(statement.labels, "await")) return false;
-  if (statement.labels.length > 1 && statement.labels[1] == "iterator") return false;
-  let generator = false;
-  match (in declaration.generatorResult) {
-    some(_) => generator = true;
-    none => {}
+  return !(statement.labels.length > 1 && statement.labels[1] == "iterator");
+}
+
+// Frame fields of the loops a suspension leaves and re-enters: where each
+// is, and the element it is on.
+function appendFrameCollectionLoopFields(
+  inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction
+): void throws String {
+  let loop: usize = 0;
+  while (loop < declaration.statements.length) {
+    if (frameCollectionLoop(declaration, loop) && yieldFrameStatementSuspends(declaration, loop)) {
+      const element = match (in declaration.statements[loop].type) {
+        some(type) => copy type;
+        none => throw "native frame lost a loop binding's type";
+      };
+      if (yieldFrameHoldsCxx(program, element) || typeContainsObjectiveCStrongSlot(program, element)) {
+        throw "native frames cannot suspend inside a loop over C++ or Objective-C values yet";
+      }
+      output.append(`  size_t _z_stage1_for_${loop};\n  ${try cType(element)} _z_stage1_for_${loop}_binding;\n`);
+    }
+    loop = loop + 1;
   }
-  return generator && yieldFrameStatementSuspends(declaration, index);
 }
 
 function frameBindingMacroName(in name: String): String {
@@ -13967,39 +13990,52 @@ function frameBindingMacroName(in name: String): String {
   return macro.finish();
 }
 
-// The loop's position and its binding live in the frame, so a resume
-// continues the pass it left. The binding borrows the element, as in any
-// collection loop. Its name means this loop's field only inside the loop:
-// another loop or a local may use the same name elsewhere in the body.
-function appendGeneratorCollectionLoop(
+// A loop that suspends keeps its position and its binding in the frame, so
+// a resume continues the pass it left; any other loop keeps them as C
+// locals. The binding borrows the element, as in any collection loop. Its
+// name means this loop's binding only inside the loop: another loop or a
+// local may use the same name elsewhere in the body.
+function appendFrameCollectionLoop(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   index: usize, depth: usize
 ): void throws String {
   const statement = view declaration.statements[index];
   if (statement.children.length != 1) throw "native C emission received a malformed for statement";
-  const position = `frame->_z_stage1_for_${index}`;
+  const persists = yieldFrameStatementSuspends(declaration, index);
+  const position = persists ? `frame->_z_stage1_for_${index}` : `_z_stage1_for_${index}`;
   let scoped = copy declaration;
   let macros = Array<String>();
-  scoped.asyncFrameBindings.push(copy statement.name);
-  macros.push(frameBindingMacroName(statement.name));
-  output.append(`#pragma push_macro("${macros[0]}")\n#undef ${macros[0]}\n#define ${macros[0]} (${position}_binding)\n`);
-  // An object pattern's bindings read the element's fields.
-  for (const label of statement.labels) {
-    const boundName = forFieldBindingName(label);
-    if (boundName.byteLength == 0) continue;
-    const macro = frameBindingMacroName(boundName);
-    output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${position}_binding.${forFieldBindingField(label)})\n`);
-    scoped.asyncFrameBindings.push(boundName);
-    macros.push(macro);
+  if (persists) {
+    scoped.asyncFrameBindings.push(copy statement.name);
+    macros.push(frameBindingMacroName(statement.name));
+    output.append(`#pragma push_macro("${macros[0]}")\n#undef ${macros[0]}\n#define ${macros[0]} (${position}_binding)\n`);
+    // An object pattern's bindings read the element's fields.
+    for (const label of statement.labels) {
+      const boundName = forFieldBindingName(label);
+      if (boundName.byteLength == 0) continue;
+      const macro = frameBindingMacroName(boundName);
+      output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${position}_binding.${forFieldBindingField(label)})\n`);
+      scoped.asyncFrameBindings.push(boundName);
+      macros.push(macro);
+    }
+  } else {
+    let frameBindings = Array<String>();
+    for (const binding of declaration.asyncFrameBindings) {
+      if (!forStatementBinds(statement, binding)) frameBindings.push(copy binding);
+    }
+    scoped.asyncFrameBindings = frameBindings;
   }
   appendIndent(inout output, depth);
-  output.append(`for (${position} = 0; ${position} < `);
+  output.append(persists ? `for (${position} = 0; ` : `for (size_t ${position} = 0; `);
+  output.append(`${position} < `);
   try appendCollectionLoopLength(inout output, declaration, index);
   output.append(`; ${position} += 1) {\n`);
   appendIndent(inout output, depth + 1);
-  output.append(`${position}_binding = `);
-  try appendCollectionLoopElement(inout output, declaration, index, position);
-  output.append(";\n");
+  if (persists) {
+    output.append(`${position}_binding = `);
+    try appendCollectionLoopElement(inout output, declaration, index, position);
+    output.append(";\n");
+  } else try appendCollectionLoopBindings(inout output, declaration, index, position, depth + 1);
   try appendYieldFrameStatement(inout output, program, scoped, statement.children[0], depth + 1);
   appendIndent(inout output, depth);
   output.append(`}\n_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
@@ -14209,20 +14245,7 @@ function appendGeneratorHelpers(
       output.append(`  ${try cType(type)} ${yieldFrameBindingField(statement.name)};\n`);
       if (statement.liveFlag.byteLength > 0) output.append(`  bool ${statement.liveFlag};\n`);
     }
-    let loop: usize = 0;
-    while (loop < source.statements.length) {
-      if (generatorFrameCollectionLoop(source, loop)) {
-        const element = match (in source.statements[loop].type) {
-          some(type) => copy type;
-          none => throw "native generator lost a loop binding's type";
-        };
-        if (yieldFrameHoldsCxx(program, element) || typeContainsObjectiveCStrongSlot(program, element)) {
-          throw "native generators cannot yield inside a loop over C++ or Objective-C values yet";
-        }
-        output.append(`  size_t _z_stage1_for_${loop};\n  ${try cType(element)} _z_stage1_for_${loop}_binding;\n`);
-      }
-      loop = loop + 1;
-    }
+    try appendFrameCollectionLoopFields(inout output, program, source);
     output.append(`} ${name};\n`);
     for (const parameter of source.parameters) {
       output.append("#define _z_stage1_frame_binding_");
@@ -14550,6 +14573,7 @@ function appendYieldFrameHelpers(
       output.append(classReceiver ? `  Z_${receiverTypeName} *_z_receiver;\n` : `  Z_${receiverTypeName} _z_receiver;\n`);
       if (receiverGuard.byteLength > 0) output.append(`  bool ${receiverGuard};\n`);
     }
+    try appendFrameCollectionLoopFields(inout output, program, declaration);
     if (ownsChildren) output.append("  bool cancel_children;\n  bool unwinding;\n");
     if (yieldFrameLeavesScopes(source)) output.append("  uint32_t scope_leave;\n");
     for (const handleName of scopeHandleNames) {

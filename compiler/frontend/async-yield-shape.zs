@@ -1266,9 +1266,14 @@ function frameStatementIsSupported(
     && kind != StatementKind.assignmentStatement
     && kind != StatementKind.ifStatement
     && kind != StatementKind.whileStatement
+    && kind != StatementKind.forStatement
     && kind != StatementKind.blockStatement
     && kind != StatementKind.breakStatement
     && kind != StatementKind.continueStatement) return false;
+  // A collection loop's pattern reads the element's fields; a positional
+  // pattern and `inout` elements have no frame lowering.
+  if (kind == StatementKind.forStatement
+    && (arena.nodes[index].arrayBindings.length != 0 || arena.nodes[index].mutableBinding)) return false;
   match (in arena.nodes[index].expression) {
     some(syntax) => match (in syntax.tree) {
       some(tree) => {
@@ -1279,8 +1284,9 @@ function frameStatementIsSupported(
             || tree.nodes[root].kind == ExpressionKind.attemptExpression)
             && tree.nodes[root].children.length == 1) expression = tree.nodes[root].children[0];
           if (!frameExpressionIsSynchronous(tree, expression)) return false;
-        } else if (kind == StatementKind.whileStatement) {
+        } else if (kind == StatementKind.whileStatement || kind == StatementKind.forStatement) {
           // A loop condition re-runs each iteration: it cannot hoist an await.
+          // A collection loop reads its collection each pass too.
           if (!frameExpressionIsSynchronous(tree, root)) return false;
         } else if (kind == StatementKind.ifStatement || kind == StatementKind.throwStatement) {
           if (!frameExpressionHoistsAwaits(tree, root)) return false;

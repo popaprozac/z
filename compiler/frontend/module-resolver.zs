@@ -1791,12 +1791,81 @@ function returnBindingType(in bindings: Array<NativeValueBinding>): String {
   return "";
 }
 
+// The type a place has, from its root binding out, and whether the way to it
+// goes through a class reference: another holder of the reference reaches
+// the same storage.
+function storagePlaceType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  inout shared: boolean
+): String {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.identifierExpression || kind == ExpressionKind.argumentBindingExpression) {
+    const name = identifierLookupName(tree.nodes[index].value);
+    return valueBindingType(bindings, name);
+  }
+  if ((kind != ExpressionKind.memberExpression && kind != ExpressionKind.indexExpression)
+    || tree.nodes[index].children.length == 0) return "";
+  let receiverType = storagePlaceType(module, modules, moduleIndex, tree, tree.nodes[index].children[0],
+    bindings, inout shared);
+  if (stringStartsWith(receiverType, "view ")) receiverType = receiverType.copyBytes(5, receiverType.byteLength);
+  if (stringStartsWith(receiverType, "readonly ")) receiverType = receiverType.copyBytes(9, receiverType.byteLength);
+  if (typeIsClassReference(module, modules, moduleIndex, receiverType)) shared = true;
+  if (kind == ExpressionKind.memberExpression) {
+    return match (aggregateFieldShape(modules, moduleIndex, receiverType, tree.nodes[index].value)) {
+      some(field) => copy field.typeName;
+      none => "";
+    };
+  }
+  match (fixedArrayShape(receiverType)) {
+    some(shape) => return copy shape.elementType;
+    none => {}
+  }
+  match (genericTypeShape(receiverType)) {
+    some(generic) => {
+      if (generic.base == "Map" && generic.arguments.length == 2) return copy generic.arguments[1];
+    }
+    none => {}
+  }
+  return iterationElementType(receiverType);
+}
+
+// A collection loop in an async function over storage reached through a
+// class reference: the loop cannot suspend, because another holder of the
+// reference can change the collection while this function waits.
+const sharedLoopRootBinding = "__z_native_shared_loop_root";
+
+function requireNoSharedLoopAtSuspension(
+  in module: ParsedModule,
+  in bindings: Array<NativeValueBinding>,
+  in action: String,
+  line: usize,
+  column: usize
+): void throws ModuleResolveError {
+  const root = valueBindingType(bindings, sharedLoopRootBinding);
+  if (root.byteLength == 0) return;
+  throw codedModuleResolutionError(
+    ModuleResolveErrorKind.typeMismatch,
+    "Z0704",
+    module.path,
+    `cannot ${action} while borrowed storage "${root}" is live; this for...of reaches its collection through a class reference, which another holder can change meanwhile`,
+    line,
+    column,
+    5
+  );
+}
+
 function requireNoLexicalBorrowAtSuspension(
   in module: ParsedModule,
   in tree: ExpressionTree,
   index: usize,
   in bindings: Array<NativeValueBinding>
 ): void throws ModuleResolveError {
+  try requireNoSharedLoopAtSuspension(module, bindings, "await", tree.nodes[index].line, tree.nodes[index].column);
   const returnType = valueBindingType(bindings, "__z_native_return_type");
   match (genericTypeShape(returnType)) {
     some(shape) => {
@@ -15640,6 +15709,7 @@ function inferStatement(
     return false;
   }
   if (kind == StatementKind.yieldStatement) {
+    try requireNoSharedLoopAtSuspension(module, bindings, "yield", arena.nodes[index].line, arena.nodes[index].column);
     const expectedYield = valueBindingType(bindings, "__z_native_yield_type");
     match (in arena.nodes[index].expression) {
       some(expression) => {
@@ -16085,6 +16155,12 @@ function inferStatement(
               const rootIndex = tree.root;
               const root = expressionStorageRootName(tree, rootIndex);
               if (root.byteLength > 0) borrowValueBindingInPlace(inout loopBindings, root);
+              let shared = false;
+              const placeType = storagePlaceType(module, modules, moduleIndex, tree, rootIndex, bindings, inout shared);
+              const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+              if (shared && root.byteLength > 0 && asyncContext.byteLength > 0) {
+                addValueBinding(inout loopBindings, sharedLoopRootBinding, root);
+              }
             }
             none => {}
           }
