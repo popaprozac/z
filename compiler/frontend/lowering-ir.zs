@@ -30406,10 +30406,9 @@ function lowerStatementCore(
         none => throw "native array destructuring requires a source expression";
       }
     }
-    if (
-      arena.nodes[index].objectBindings.length == 0
-      || arena.nodes[index].mutableBinding
-    ) throw "native lowering currently supports immutable object destructuring only";
+    if (arena.nodes[index].objectBindings.length == 0) {
+      throw "native lowering received a destructuring statement without bindings";
+    }
     match (in arena.nodes[index].expression) {
       some(source) => return match (in source.tree) {
         some(tree) => {
@@ -30533,7 +30532,7 @@ function lowerStatementCore(
           const local = statements.length;
           statements.push(LoweredStatement({
             kind: LoweredStatementKind.localStatement,
-            mutableBinding: false,
+            mutableBinding: arena.nodes[index].mutableBinding,
             name: objectBinding.bindingName.copyBytes(
               0,
               objectBinding.bindingName.byteLength
@@ -33506,8 +33505,23 @@ function lowerFunction(
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
       || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0
       || functionRunsMatchPrelude(declaration);
-    const firstTierSchedulerYield = !cxxFrame && executorAffinity != "thread.main"
+    let firstTierSchedulerYield = !cxxFrame && executorAffinity != "thread.main"
       && functionUsesFirstTierSchedulerYield(program, declaration);
+    // The first tier carries cleanup-free values and no error, as the
+    // lowerability pass requires; any other function takes a frame.
+    if (firstTierSchedulerYield && receiverName.byteLength == 0) {
+      match (in declaration.errorType) {
+        some(_) => firstTierSchedulerYield = false;
+        none => {}
+      }
+      const yieldedResult = try lowerModuleType(program, importedTypes, declaration.returnType);
+      if (moduleTypeNeedsCleanup(program, importedTypes, yieldedResult)) firstTierSchedulerYield = false;
+      for (const parameter of declaration.parameters) {
+        const parameterType = try lowerModuleType(program, importedTypes, parameter.type);
+        if (parameter.mode != ParameterMode.value
+          || moduleTypeNeedsCleanup(program, importedTypes, parameterType)) firstTierSchedulerYield = false;
+      }
+    }
     const firstTierDoubleAwait = functionUsesFirstTierDoubleAwait(
       declaration
     );

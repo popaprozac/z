@@ -11537,6 +11537,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // fields named like C keywords.
     "tests/fixtures/native-generator-value-patterns.zs",
     "tests/fixtures/field-hygiene-async.zs",
+    // An async function that yields to the scheduler with an owned result,
+    // owned parameters, or a typed error; `let` object destructuring.
+    "tests/fixtures/native-async-yield-owned-values.zs",
+    "tests/fixtures/async-owned-destructure.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
