@@ -11541,6 +11541,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // owned parameters, or a typed error; `let` object destructuring.
     "tests/fixtures/native-async-yield-owned-values.zs",
     "tests/fixtures/async-owned-destructure.zs",
+    // A value-producing `if` in an async function: awaited conditions and
+    // branches, owned values, and one declared inside a loop or a branch.
+    "tests/fixtures/native-async-value-if.zs",
+    "examples/async/async-branch-expressions.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11909,6 +11913,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       /error\[Z0220\]: object iteration pattern requires struct elements, found i32/],
     ["function total(): i32 { let sum = 0; for (const { left: a, missing } of pairs()) { sum = sum + a + missing; } return sum; }",
       /error\[Z0220\]: Pair has no field "missing"/],
+    // In a frame each branch of a value-producing `if` gives its value last.
+    ["async function early(kind: i32): i32 { await delay(1); const value = if (kind == 0) { if (kind == 0) { select 1; } select 2; } else { select 3; }; return value; }",
+      /error\[Z1000\]: a `select` before the end of a value-producing if's branch is not executable in a generator or a suspending async function/],
+    ["function early(kind: i32): Generator<i32> { const value = if (kind == 0) { if (kind == 0) { select 1; } select 2; } else { select 3; }; yield value; }",
+      /error\[Z1000\]: a `select` before the end of a value-producing if's branch is not executable in a generator or a suspending async function/],
   ];
   const asyncLoopReject = resolve(directory, "async-loop-reject.zs");
   for (const [declarations, message] of asyncLoopRejects) {

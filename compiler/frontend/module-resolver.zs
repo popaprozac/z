@@ -9885,6 +9885,9 @@ function inferExpressionNodeKind(
         "boolean",
         condition
       );
+      // An awaited condition runs ahead of the `if` into a frame slot of
+      // this type.
+      recordExpressionResolution(modules, moduleIndex, tree, children[0], condition, inout evidence);
     }
     const expectedType = contextualExpectedType(bindings, tree, index);
     let thenBindings = copyValueBindings(bindings);

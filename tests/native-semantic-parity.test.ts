@@ -1022,16 +1022,17 @@ test("keeps an if value's rules and names where native cannot run one", () => {
       // Its selects must agree with each other.
       [`function main(): i32 { let n = 0; const v = while (n < 3) { n = n + 1; if (n == 1) { select 1; } if (n == 2) { select "two"; } } else { return 0; }; return 0; }`,
         /main\.zs:\d+:\d+: (error: )?expected i32, found String/],
-      // Stage 0 runs these three. Native runs an if value as the whole
-      // value of a binding or a return, in a synchronous function.
+      // Stage 0 runs these two. Native runs an if value as the whole
+      // value of a binding or a return.
       [`function main(): i32 { let v = 0; v = if (v == 0) { select 1; } else { select 2; }; return v - 1; }`,
         /error\[Z1000\]: a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first/],
       [`function main(): i32 { const v = if (true) { select if (true) { select 1; } else { select 3; }; } else { select 2; }; return v - 1; }`,
         /error\[Z1000\]: a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first/],
+      // In a function that suspends, each branch gives its value last.
       [`import { delay } from "std/time";
-        async function pick(flag: boolean): i32 { await delay(1); const v = if (flag) { select 1; } else { select 2; }; return v; }
+        async function pick(flag: boolean): i32 { await delay(1); const v = if (flag) { if (flag) { select 1; } select 3; } else { select 2; }; return v; }
         async function main(): i32 { const v = await pick(true); return v - 1; }`,
-        /main\.zs:2:\d+: error\[Z1000\]: a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement/],
+        /main\.zs:2:\d+: error\[Z1000\]: a `select` before the end of a value-producing if's branch is not executable in a generator or a suspending async function in the native compiler yet; make it the branch's last statement/],
     ];
     for (const [source, message] of cases) {
       writeFileSync(input, source);
