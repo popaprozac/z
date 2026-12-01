@@ -558,6 +558,17 @@ function cFieldName(in name: String): String {
   return output.finish();
 }
 
+// The C name of the field an object pattern's label reads from the value
+// `statement` binds: an imported struct keeps its header's spelling.
+function patternFieldName(in statement: LoweredStatement, in label: String): String {
+  const field = forFieldBindingField(label);
+  const imported = match (in statement.type) {
+    some(type) => type.kind == LoweredTypeKind.foreignStructType;
+    none => false;
+  };
+  return imported ? field : cFieldName(field);
+}
+
 function appendMutexWithLockHelperName(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
@@ -9411,7 +9422,7 @@ function appendEnumMatchArmStart(
       let bound: usize = 1;
       while (bound < declaration.statements[arm].labels.length) {
         const boundName = forFieldBindingName(declaration.statements[arm].labels[bound]);
-        const boundField = forFieldBindingField(declaration.statements[arm].labels[bound]);
+        const boundField = patternFieldName(declaration.statements[arm], declaration.statements[arm].labels[bound]);
         if (boundName.byteLength == 0) throw "native C emission received a malformed object pattern";
         const access = payloadIsPointer ? "->" : ".";
         appendIndent(inout output, depth + 2);
@@ -10102,12 +10113,17 @@ function appendCollectionLoopBindings(
   output.append(" = ");
   try appendCollectionLoopElement(inout output, declaration, index, position);
   output.append(";\n");
-  // An object pattern's bindings read the element's fields. Like the
-  // element, they borrow what the collection owns.
+  appendLoopPatternBindings(inout output, statement, depth);
+}
+
+// An object pattern's bindings read the fields of the loop's element. Like
+// the element, they borrow what a collection owns; a generator's pattern
+// takes values that own nothing.
+function appendLoopPatternBindings(inout output: TextBuffer, in statement: LoweredStatement, depth: usize): void {
   for (const label of statement.labels) {
     const boundName = forFieldBindingName(label);
     if (boundName.byteLength == 0) continue;
-    const boundField = forFieldBindingField(label);
+    const boundField = patternFieldName(statement, label);
     appendIndent(inout output, depth);
     output.append("__attribute__((unused)) const __typeof__(");
     appendCBindingName(inout output, statement.name);
@@ -10199,6 +10215,7 @@ function appendSteppedLoopPass(
   output.append(`__attribute__((unused)) ${owned ? "" : "const "}${try cType(elementType)} `);
   appendCBindingName(inout output, statement.name);
   output.append(` = ${step}.payload.some;\n`);
+  appendLoopPatternBindings(inout output, statement, depth);
   if (statement.liveFlag.byteLength > 0) {
     appendIndent(inout output, depth);
     output.append("bool ");
@@ -13411,7 +13428,7 @@ function appendYieldFramePatternArm(
     const boundName = forFieldBindingName(statement.labels[bound]);
     if (boundName.byteLength == 0) throw "native C emission received a malformed object pattern";
     const macro = frameBindingMacroName(boundName);
-    output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (_z_stage1_frame_binding_${statement.labels[0]}${access}${forFieldBindingField(statement.labels[bound])})\n`);
+    output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (_z_stage1_frame_binding_${statement.labels[0]}${access}${patternFieldName(statement, statement.labels[bound])})\n`);
     if (!asyncFrameBinds(scoped, boundName)) scoped.asyncFrameBindings.push(boundName);
     macros.push(macro);
     bound = bound + 1;
@@ -14014,7 +14031,7 @@ function appendFrameCollectionLoop(
       const boundName = forFieldBindingName(label);
       if (boundName.byteLength == 0) continue;
       const macro = frameBindingMacroName(boundName);
-      output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${position}_binding.${forFieldBindingField(label)})\n`);
+      output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${position}_binding.${patternFieldName(statement, label)})\n`);
       scoped.asyncFrameBindings.push(boundName);
       macros.push(macro);
     }

@@ -32269,9 +32269,6 @@ function lowerStatementCore(
           if (arena.nodes[index].kind == StatementKind.forTryAwaitStatement) labels.push("try");
           if (viewIterable) labels.push("view");
           if (arena.nodes[index].objectBindings.length > 0) {
-            if (iterableType.kind == LoweredTypeKind.generatorType) {
-              throw "native lowering does not support destructuring a generator's values in a for loop yet";
-            }
             for (const binding of arena.nodes[index].objectBindings) {
               labels.push(forFieldBindingLabel(binding.fieldName, binding.bindingName));
             }
