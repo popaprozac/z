@@ -948,9 +948,18 @@ function parseFunction(
         try expectText(inout cursor, ";");
       }
       try expectText(inout cursor, "}");
+      // A method's callback is an Objective-C block, which carries its own
+      // captured state: only a C function's callback needs a context.
+      let method = false;
+      let nameByte: usize = 0;
+      while (nameByte < name.byteLength) {
+        if (name.byteAt(nameByte) == 46) method = true;
+        nameByte = nameByte + 1;
+      }
       for (const callback of callbacks) {
         if (
-          callback.context.byteLength == 0
+          !method
+          && callback.context.byteLength == 0
           && callback.parameter != asyncCallback
           && callback.target.byteLength == 0
         ) {

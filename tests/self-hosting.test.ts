@@ -11966,6 +11966,29 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(directCallbackRun.status, 0, directCallbackRun.stderr);
+  // An Objective-C method's callback is a block, which carries its own
+  // captured state: its `.zd` contract names no context parameter.
+  if (process.platform === "darwin") {
+    for (const [fixture, expected] of [
+      ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
+      ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
+      ["tests/fixtures/objc-block-runtime-entry.zs", ""],
+    ]) {
+      const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(blockRun.status, 0, `${fixture}: ${blockRun.stderr}`);
+      assert.equal(blockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, fixture);
+    }
+    // A completion handler projected as an awaited value: an Objective-C
+    // object has no owner across the frames in between yet.
+    const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(completionCheck.status, 1, completionCheck.stderr);
+    assert.match(completionCheck.stderr,
+      /objc-object-completion\.zs:4:\d+: error\[Z1000\]: an awaited completion that gives an Objective-C object \("native\.NSString"\) is not executable in the native compiler yet/);
+  }
   // `yield`: Stage 0 keeps a collection's and rejects an iterator's.
   const generatorProgram = (declarations: string) => `
     import { Generator, Iterator } from "std/iteration";

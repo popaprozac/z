@@ -3284,6 +3284,34 @@ function validateContextFreeCallbacks(
   }
 }
 
+// `await Class.method()` where the method's completion handler is projected
+// as the awaited value: a number or boolean crosses over as it is. An
+// Objective-C object would have to be owned across the threads and frames in
+// between, which the native helper frame does not do yet.
+function validateObjectiveCCompletionValues(
+  in path: String, in graph: ModuleGraph, moduleIndex: usize, in tree: ExpressionTree
+): void throws ModuleResolveError {
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+      for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
+        if (resolution.offset != tree.nodes[index].offset || resolution.line != tree.nodes[index].line
+          || resolution.column != tree.nodes[index].column) continue;
+        const projected = match (resolution.objectiveCAsyncCallbackParameter) {
+          some(_) => true;
+          none => false;
+        };
+        if (projected && typeIsNativeObjCReference(graph.modules, moduleIndex, resolution.returnType)) {
+          throw loweringBoundary(path, "Z1000",
+            `an awaited completion that gives an Objective-C object ("${resolution.returnType}") is not executable in the native compiler yet`,
+            tree.nodes[index].line, tree.nodes[index].column, 1);
+        }
+      }
+    }
+    index = index + 1;
+  }
+}
+
 // A frame runs a value-producing `if` whose branches give the value last.
 // A `select` earlier in a branch stores the value and jumps past the `if`,
 // which only a plain function's lowering does.
@@ -3599,14 +3627,20 @@ function validateNativeBody(
     if (moduleIndex < graph.modules.length) {
       match (in statement.expression) {
         some(syntax) => match (in syntax.tree) {
-          some(tree) => try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
+          some(tree) => {
+            try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
+            try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+          }
           none => {}
         }
         none => {}
       }
       match (in statement.secondExpression) {
         some(syntax) => match (in syntax.tree) {
-          some(tree) => try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
+          some(tree) => {
+            try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
+            try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+          }
           none => {}
         }
         none => {}
