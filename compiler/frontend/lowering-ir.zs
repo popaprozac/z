@@ -19938,7 +19938,14 @@ function lowerExpressionNode(
             nativeArgument.value
           );
           let callbackChildren = Array<usize>();
-          if (
+          const callbackInput = tree.nodes[index].children[nativeArgument.source + 1];
+          if (nativeArgument.kind == "callbackDirect"
+            && tree.nodes[callbackInput].kind == ExpressionKind.identifierExpression) {
+            // A function named where the callback goes is a function value of
+            // the callback's type, as it is when bound to a `const` first.
+            callbackChildren.push(try lowerExpressionExpected(program, importedTypes, evidence, tree,
+              callbackInput, nativeArgument.value, inout output));
+          } else if (
             nativeArgument.kind == "callbackContext"
             || nativeArgument.kind == "callbackDirect"
           ) callbackChildren.push(

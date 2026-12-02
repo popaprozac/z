@@ -11548,6 +11548,11 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // An array lent as an `inout` Slice to an awaited or spawned callee.
     "tests/fixtures/native-async-lent-slices.zs",
     "examples/async/async-slices.zs",
+    // C callbacks: a plain function pointer for a callback with no context
+    // parameter, and a stored function value lent as a call-scoped context.
+    "tests/fixtures/callbacks-inline.zs",
+    "tests/fixtures/callbacks-main.zs",
+    "examples/interop/c/callbacks.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11931,6 +11936,36 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.match(result.stderr, /async-loop-reject\.zs:\d+:\d+:/, declarations);
     assert.doesNotMatch(result.stderr, /internal compiler error/, declarations);
   }
+  // A C callback with no context parameter cannot carry an environment: a
+  // function value that may hold one is refused where it is passed (as in
+  // Stage 0), and a local bound to a named function is not one.
+  const callbackHeader = resolve(projectRoot, "tests/fixtures/callbacks.h");
+  const directCallbackProgram = (body: string) => `
+    import callbacks from "${callbackHeader}";
+    function multiply(left: i32, right: i32): i32 { return left * right; }
+    ${body}
+  `;
+  const environmentCallback = /error\[Z0213\]: this function value carries or may carry an environment; this C callback has no context parameter/;
+  const directCallback = resolve(directory, "direct-callback.zs");
+  for (const body of [
+    "function run(operation: (left: i32, right: i32) => i32): i32 { return callbacks.z_apply_i32(6, 7, operation); }\n    function main(): i32 { return run(multiply) - 42; }",
+    "function main(): i32 { const first = multiply; const second = first; return callbacks.z_apply_i32(6, 7, second) - 42; }",
+    "function main(): i32 { let operation = multiply; operation = multiply; return callbacks.z_apply_i32(6, 7, operation) - 42; }",
+  ]) {
+    writeFileSync(directCallback, directCallbackProgram(body));
+    const result = spawnSync(driver, ["check", directCallback], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, environmentCallback, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
+  writeFileSync(directCallback, directCallbackProgram(
+    "function main(): i32 { let operation = multiply; return callbacks.z_apply_i32(6, 7, operation) + callbacks.z_apply_i32(6, 7, multiply) - 84; }"));
+  const directCallbackRun = spawnSync(driver, ["run", directCallback], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(directCallbackRun.status, 0, directCallbackRun.stderr);
   // `yield`: Stage 0 keeps a collection's and rejects an iterator's.
   const generatorProgram = (declarations: string) => `
     import { Generator, Iterator } from "std/iteration";
@@ -12812,7 +12847,7 @@ function main(): i32 {
     assert.equal(refusedRun.status, 1, name);
     assert.match(
       refusedRun.stderr,
-      /call-scoped callback context only for a closure written at the call without move yet/,
+      /call-scoped callback context only for a closure written at the call without move, or a stored function value, yet/,
       name,
     );
   }
