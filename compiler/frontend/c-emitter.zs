@@ -602,6 +602,51 @@ function appendCallableHelperName(
   output.append(`${expressionIndex}`);
 }
 
+// The plain C function a context-free callback site passes.
+function appendDirectCallbackHelperName(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  expressionIndex: usize
+): void {
+  output.append("z_stage1_c_direct_");
+  appendCBindingName(inout output, declaration.name);
+  output.append("_");
+  output.append(`${expressionIndex}`);
+}
+
+// The function value a context-free C callback names: the value itself, or
+// the one a `const` it is given through holds. It has no environment, which
+// the lowerability pass checked, so its helper never reads a context.
+function directCallbackTarget(in declaration: LoweredFunction, index: usize): usize throws String {
+  let value = index;
+  let steps: usize = 0;
+  while (steps < 8) {
+    steps = steps + 1;
+    const node = view declaration.expressions[value];
+    if (node.kind == LoweredExpressionKind.directFunctionValue) return value;
+    if (node.kind == LoweredExpressionKind.closureValue) {
+      if (node.captureTypes.length != 0) throw "native C callback without a context received a closure that captures";
+      return value;
+    }
+    if (node.kind == LoweredExpressionKind.localValue) {
+      let initializer = declaration.expressions.length;
+      for (const statement of declaration.statements) {
+        if (statement.kind != LoweredStatementKind.localStatement || statement.name != node.value) continue;
+        match (in statement.expression) {
+          some(found) => initializer = found;
+          none => {}
+        }
+      }
+      if (initializer >= declaration.expressions.length) break;
+      value = initializer;
+      continue;
+    }
+    if (node.children.length != 1) break;
+    value = node.children[0];
+  }
+  throw "native C callback without a context lost its function";
+}
+
 function appendObjCBlockArgumentHelperName(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
@@ -5329,15 +5374,35 @@ function appendExpression(
       // is not `move`. C is lent the address of its function value, which
       // lives in the caller's storage for the call; the adapter reads it
       // back and calls it, and nothing is boxed, retained, or released.
-      if (!isInlineBorrowedCallableTemporary(declaration, callbackValue)) {
-        throw "native fixed-point C emission executes a call-scoped callback context only for a closure written at the call without move yet";
+      if (isInlineBorrowedCallableTemporary(declaration, callbackValue)) {
+        output.append("(void *)");
+        try appendAddressOf(inout output, declaration, callbackValue);
+        return;
+      }
+      // A stored function value is lent the same way: its own storage
+      // outlives the call.
+      let stored = callbackValue;
+      if (declaration.expressions[stored].kind == LoweredExpressionKind.retainValue
+        && declaration.expressions[stored].children.length == 1) stored = declaration.expressions[stored].children[0];
+      // A function's own name is not storage: only a declared local or a
+      // parameter holds a function value to lend.
+      let storage = declaration.expressions[stored].kind == LoweredExpressionKind.parameterValue;
+      if (declaration.expressions[stored].kind == LoweredExpressionKind.localValue) {
+        for (const statement of declaration.statements) {
+          if (statement.kind == LoweredStatementKind.localStatement
+            && statement.name == declaration.expressions[stored].value) storage = true;
+        }
+      }
+      if (!storage) {
+        throw "native fixed-point C emission executes a call-scoped callback context only for a closure written at the call without move, or a stored function value, yet";
       }
       output.append("(void *)");
-      try appendAddressOf(inout output, declaration, callbackValue);
+      try appendAddressOf(inout output, declaration, stored);
       return;
     }
     if (role == "callbackDirect") {
-      throw "native fixed-point C emission does not execute context-free callbacks yet";
+      appendDirectCallbackHelperName(inout output, declaration, index);
+      return;
     }
     throw `native C callback lowering has unknown ABI role "${role}"`;
   }
@@ -16427,16 +16492,82 @@ function appendCallableHelpers(
 ): void throws String {
   for (const owner of program.functions) {
     try appendCallableOwnerHelpers(inout output, program, owner);
+    try appendDirectCallbackHelpers(inout output, program, owner);
   }
   for (const aggregate of program.structs) {
     match (in aggregate.initializer) {
-      some(owner) => try appendCallableOwnerHelpers(inout output, program, owner);
+      some(owner) => {
+        try appendCallableOwnerHelpers(inout output, program, owner);
+        try appendDirectCallbackHelpers(inout output, program, owner);
+      }
       none => {}
     }
     match (in aggregate.deinitializer) {
-      some(owner) => try appendCallableOwnerHelpers(inout output, program, owner);
+      some(owner) => {
+        try appendCallableOwnerHelpers(inout output, program, owner);
+        try appendDirectCallbackHelpers(inout output, program, owner);
+      }
       none => {}
     }
+  }
+}
+
+// A context-free C callback is a plain function, one per site: it calls the
+// helper of the named function or capture-free closure given there.
+function appendDirectCallbackHelpers(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in owner: LoweredFunction
+): void throws String {
+  let index: usize = 0;
+  while (index < owner.expressions.length) {
+    const callback = view owner.expressions[index];
+    if (callback.kind != LoweredExpressionKind.foreignCallbackValue || callback.labels.length == 0
+      || callback.labels[0] != "callbackDirect") {
+      index = index + 1;
+      continue;
+    }
+    if (callback.children.length != 1) throw "native C callback without a context lost its function";
+    const target = try directCallbackTarget(owner, callback.children[0]);
+    if (owner.expressions[target].labels.length == 0) throw "native C callback without a context lost its function type";
+    let functionTypeIndex = program.functionTypes.length;
+    let candidate: usize = 0;
+    while (candidate < program.functionTypes.length) {
+      if (program.functionTypes[candidate].name == owner.expressions[target].labels[0]) functionTypeIndex = candidate;
+      candidate = candidate + 1;
+    }
+    if (functionTypeIndex >= program.functionTypes.length) {
+      throw "native C callback without a context could not resolve its function type";
+    }
+    const functionType = view program.functionTypes[functionTypeIndex];
+    output.append("static __attribute__((unused)) ");
+    output.append(try cType(functionType.returnType));
+    output.append(" ");
+    appendDirectCallbackHelperName(inout output, owner, index);
+    output.append("(");
+    let parameterIndex: usize = 0;
+    while (parameterIndex < functionType.parameters.length) {
+      if (parameterIndex > 0) output.append(", ");
+      try appendCallableParameterDeclaration(inout output, functionType.parameters[parameterIndex],
+        functionType.parameters[parameterIndex].name);
+      parameterIndex = parameterIndex + 1;
+    }
+    if (parameterIndex == 0) output.append("void");
+    output.append(") {\n  ");
+    appendAsyncNativeEntry(inout output, program);
+    // The function value itself is not read here; name it so C counts it used.
+    output.append("(void)");
+    appendCallableHelperName(inout output, owner, target);
+    output.append("_value;\n  ");
+    if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("return ");
+    appendCallableHelperName(inout output, owner, target);
+    output.append("_call(NULL");
+    for (const parameter of functionType.parameters) {
+      output.append(", ");
+      appendCBindingName(inout output, parameter.name);
+    }
+    output.append(");\n}\n\n");
+    index = index + 1;
   }
 }
 

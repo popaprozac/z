@@ -3183,6 +3183,135 @@ function heldSelect(in body: StatementArena, index: usize): usize {
 
 // A `select` before the end of a value match's arm block leaves the block
 // with the value. An async function's frame does not run that yet.
+// Whether `name` is a function declared in this module or imported as one.
+function nameIsModuleFunction(in graph: ModuleGraph, moduleIndex: usize, in name: String): boolean {
+  for (const symbol of graph.modules[moduleIndex].symbols) {
+    if (symbol.name == name && (symbol.kind == ModuleSymbolKind.functionSymbol
+      || symbol.kind == ModuleSymbolKind.importedSymbol)) return true;
+  }
+  return false;
+}
+
+// Whether a closure at `offset` captures nothing, as the checker recorded.
+function closureCapturesNothing(in graph: ModuleGraph, moduleIndex: usize, offset: usize): boolean {
+  for (const entry of graph.modules[moduleIndex].semanticEvidence.closureCaptures) {
+    if (entry.offset == offset) return entry.names.length == 0;
+  }
+  return false;
+}
+
+// Whether an assignment in the body stores into the local `name`.
+function localIsAssigned(in body: StatementArena, in name: String): boolean {
+  for (const statement of body.nodes) {
+    if (statement.kind != StatementKind.assignmentStatement) continue;
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(target) => {
+          if (target.nodes[target.root].kind == ExpressionKind.identifierExpression
+            && target.nodes[target.root].value == name) return true;
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
+// A function value with no environment, written where it is used: a named
+// function or a closure that captures nothing.
+function expressionIsEnvironmentFreeFunction(
+  in graph: ModuleGraph, moduleIndex: usize, in body: StatementArena,
+  in parameters: Array<Parameter>, in tree: ExpressionTree, index: usize, throughLocals: boolean
+): boolean {
+  let node = index;
+  if (tree.nodes[node].kind == ExpressionKind.argumentReferenceExpression && tree.nodes[node].children.length == 1) {
+    node = tree.nodes[node].children[0];
+  }
+  if (tree.nodes[node].kind == ExpressionKind.closureExpression) {
+    return closureCapturesNothing(graph, moduleIndex, tree.nodes[node].offset);
+  }
+  if (tree.nodes[node].kind != ExpressionKind.identifierExpression) return false;
+  const name = view tree.nodes[node].value;
+  for (const parameter of parameters) {
+    if (parameter.name == name) return false;
+  }
+  let declared = false;
+  let direct = false;
+  for (const statement of body.nodes) {
+    if (statement.kind != StatementKind.variableStatement || statement.name != name) continue;
+    declared = true;
+    if (!throughLocals || localIsAssigned(body, name)) continue;
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(initializer) => direct = expressionIsEnvironmentFreeFunction(graph, moduleIndex, body, parameters,
+          initializer, initializer.root, false);
+        none => {}
+      }
+      none => {}
+    }
+  }
+  if (declared) return direct;
+  return nameIsModuleFunction(graph, moduleIndex, name);
+}
+
+// A C callback with no context parameter has nowhere to carry an
+// environment: its function is a named one or a closure that captures
+// nothing, given directly or through a local bound to one and never
+// assigned again. Stage 0 has the same rule, in these words.
+function validateContextFreeCallbacks(
+  in path: String, in graph: ModuleGraph, moduleIndex: usize, in body: StatementArena,
+  in parameters: Array<Parameter>, in tree: ExpressionTree
+): void throws ModuleResolveError {
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+      for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
+        if (resolution.offset != tree.nodes[index].offset || resolution.line != tree.nodes[index].line
+          || resolution.column != tree.nodes[index].column || resolution.kind != "foreign") continue;
+        for (const argument of resolution.foreignArguments) {
+          if (argument.kind != "callbackDirect" || argument.source + 1 >= tree.nodes[index].children.length) continue;
+          const input = tree.nodes[index].children[argument.source + 1];
+          if (!expressionIsEnvironmentFreeFunction(graph, moduleIndex, body, parameters, tree, input, true)) {
+            throw loweringBoundary(path, "Z0213",
+              "this function value carries or may carry an environment; this C callback has no context parameter",
+              tree.nodes[input].line, tree.nodes[input].column, 1);
+          }
+        }
+      }
+    }
+    index = index + 1;
+  }
+}
+
+// `await Class.method()` where the method's completion handler is projected
+// as the awaited value: a number or boolean crosses over as it is. An
+// Objective-C object would have to be owned across the threads and frames in
+// between, which the native helper frame does not do yet.
+function validateObjectiveCCompletionValues(
+  in path: String, in graph: ModuleGraph, moduleIndex: usize, in tree: ExpressionTree
+): void throws ModuleResolveError {
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+      for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
+        if (resolution.offset != tree.nodes[index].offset || resolution.line != tree.nodes[index].line
+          || resolution.column != tree.nodes[index].column) continue;
+        const projected = match (resolution.objectiveCAsyncCallbackParameter) {
+          some(_) => true;
+          none => false;
+        };
+        if (projected && typeIsNativeObjCReference(graph.modules, moduleIndex, resolution.returnType)) {
+          throw loweringBoundary(path, "Z1000",
+            `an awaited completion that gives an Objective-C object ("${resolution.returnType}") is not executable in the native compiler yet`,
+            tree.nodes[index].line, tree.nodes[index].column, 1);
+        }
+      }
+    }
+    index = index + 1;
+  }
+}
+
 // A frame runs a value-producing `if` whose branches give the value last.
 // A `select` earlier in a branch stores the value and jumps past the `if`,
 // which only a plain function's lowering does.
@@ -3494,6 +3623,28 @@ function validateNativeBody(
     match (in statement.typeAnnotation) {
       some(type) => try validateNativeType(path, type);
       none => {}
+    }
+    if (moduleIndex < graph.modules.length) {
+      match (in statement.expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => {
+            try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
+            try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+          }
+          none => {}
+        }
+        none => {}
+      }
+      match (in statement.secondExpression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => {
+            try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
+            try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+          }
+          none => {}
+        }
+        none => {}
+      }
     }
     match (in statement.expression) {
       some(expression) => try validateNativeExpression(
