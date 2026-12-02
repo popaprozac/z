@@ -2312,7 +2312,14 @@ function collectGenericStructUses(
         none => {}
       }
     }
+    // A binding or expression inside a generic body names its aggregate with
+    // the enclosing declaration's type parameter (Cell<U>, Cell<Cell<T>>).
+    // That spelling is not a concrete use and has no instance to emit.
     for (const resolution of evidence.bindingResolutions) {
+      if (typeContainsGenericParameter(
+        resolution.typeName,
+        unsettledTypeParameters
+      )) continue;
       collectGenericStructUseFromType(
         graph,
         moduleIndex,
@@ -2324,6 +2331,10 @@ function collectGenericStructUses(
       );
     }
     for (const resolution of evidence.expressionResolutions) {
+      if (typeContainsGenericParameter(
+        resolution.typeName,
+        unsettledTypeParameters
+      )) continue;
       collectGenericStructUseFromType(
         graph,
         moduleIndex,
@@ -14462,15 +14473,29 @@ function lowerExpressionNode(
         0,
         tree.nodes[objectInput].labels[field].byteLength
       );
-      const fieldType = match (fieldTypeNameForOwner(
+      // A generic body spells the class with its type parameter (Cell<T>);
+      // only the resolved name identifies the specialization being built.
+      let fieldType = "";
+      match (fieldTypeNameForOwner(
         program,
         importedTypes,
         tree.nodes[index].value,
         fieldName
       )) {
-        some(name) => name;
-        none => throw `native class lowering could not resolve ${className}.${fieldName}`;
-      };
+        some(name) => fieldType = move name;
+        none => {}
+      }
+      if (fieldType.byteLength == 0) {
+        match (fieldTypeNameForOwner(
+          program,
+          importedTypes,
+          className,
+          fieldName
+        )) {
+          some(name) => fieldType = move name;
+          none => throw `native class lowering could not resolve ${className}.${fieldName}`;
+        }
+      }
       const valueInput = tree.nodes[objectInput].children[field];
       let value = try lowerExpressionExpected(
         program,
