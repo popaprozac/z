@@ -1435,7 +1435,14 @@ frame so its body waits for the executor. This general frame also takes
 `in`/`inout`/`out` and `Slice` parameters: they point into the suspended
 caller's storage, a caller passes the address of its own frame storage, and a
 fresh `in` argument of an awaited call lives in the caller's frame until the
-child completes. `let x: T;` locals are zeroed frame storage that is not yet
+child completes. An `Array` or fixed array passed `inout` where the callee
+takes a `Slice` is lent the same way: the caller's frame holds the Slice for
+an awaited callee and, for a `task`, until the child is joined, while the
+checker keeps the array from the caller until then (`Z0704`, as in Stage 0);
+`main` without a frame holds it in the statement that drives the callee. A
+caller that takes one of the smaller async tiers (`return await f(inout
+array)` as its whole suspension) still reports `Z0700` for the lend. `let x:
+T;` locals are zeroed frame storage that is not yet
 live. An unnamed `async scope`'s own locals, task locals included, live in the
 frame too (local names must be unique in the function): the scope joins its
 children first, then releases its locals newest first, and a frame cancelled

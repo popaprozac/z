@@ -13477,6 +13477,12 @@ function lowerDirectAsyncFunctionCall(
     const sliceTypeName = resolvedLocalTypeAlias(program, resolution.parameterTypes[argument]);
     value = try lowerSliceArgument(program, importedTypes, evidence, tree,
       argumentInput, sliceTypeName, value, inout output);
+    // An array lent as an `inout` Slice, as in a plain call. The caller
+    // holds the view for the child: in its frame, or in `main`'s statement.
+    if (resolution.parameterModes[argument] == "inout") {
+      value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+        resolution.parameterTypes[argument], value, inout output);
+    }
     if (resolution.parameterModes[argument] == "value") {
       value = try wrapOwnedStorage(
         program,

@@ -12772,7 +12772,7 @@ function appendYieldFrameHoistedAwait(
 }
 
 function appendYieldFrameSpawn(
-  inout output: TextBuffer, in declaration: LoweredFunction,
+  inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   statementIndex: usize, expression: usize, depth: usize
 ): void throws String {
   const spawned = view declaration.expressions[expression];
@@ -12782,6 +12782,9 @@ function appendYieldFrameSpawn(
   try appendBorrowedTemporaryInitializers(inout output, declaration, expression, depth);
   appendIndent(inout output, depth);
   output.append(`if (${slot}.task != NULL) abort();\n`);
+  if (!(spawned.labels.length > 0 && spawned.labels[0] == "method")) {
+    try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth, false);
+  }
   appendIndent(inout output, depth);
   if (spawned.labels.length > 0 && spawned.labels[0] == "method") {
     // A method child starts through its spawn-site helper.
@@ -13031,6 +13034,15 @@ function yieldFrameBorrowTemporaryName(statementIndex: usize, argument: usize): 
   return `_z_await_borrow_${statementIndex}_${argument}`;
 }
 
+// An array lent as a Slice is such a value for any borrow, and for a spawned
+// child too: the view owns nothing, so the frame keeps it without a release,
+// and the checker holds the array for the child until it is joined.
+function yieldFrameLendsSlice(in declaration: LoweredFunction, index: usize): boolean {
+  const lent = view declaration.expressions[index];
+  return lent.kind == LoweredExpressionKind.borrowedTemporary && lent.children.length == 1
+    && declaration.expressions[lent.children[0]].kind == LoweredExpressionKind.arraySlice;
+}
+
 function appendYieldFrameChildArguments(
   inout output: TextBuffer, in declaration: LoweredFunction,
   statementIndex: usize, expression: usize, spawn: boolean
@@ -13044,7 +13056,7 @@ function appendYieldFrameChildArguments(
       try appendExpression(inout output, declaration, value);
     } else if (yieldFrameBorrowPlace(declaration, value)) {
       try appendAddressOf(inout output, declaration, value);
-    } else if (spawn || call.labels[argument - 1] != "in") {
+    } else if ((spawn || call.labels[argument - 1] != "in") && !yieldFrameLendsSlice(declaration, value)) {
       throw "native async frame borrows of temporaries are executable only for `in` arguments of awaited calls";
     } else {
       output.append("&");
@@ -13565,7 +13577,7 @@ function appendYieldFrameStatement(
   }
   const spawned = yieldFrameSpawnExpression(declaration, index);
   if (spawned < declaration.expressions.length) {
-    try appendYieldFrameSpawn(inout output, declaration, index, spawned, depth);
+    try appendYieldFrameSpawn(inout output, program, declaration, index, spawned, depth);
     return;
   }
   const cancelled = yieldFrameCancelExpression(declaration, index);
@@ -14627,6 +14639,25 @@ function appendYieldFrameHelpers(
         }
       }
       borrowStatement = borrowStatement + 1;
+    }
+    // The Slices a spawn site lends its child live there too.
+    for (const site of spawnSites) {
+      const spawned = yieldFrameSpawnExpression(source, site);
+      if (source.expressions[spawned].labels.length > 0 && source.expressions[spawned].labels[0] == "method") continue;
+      let argument: usize = 1;
+      while (argument < source.expressions[spawned].children.length) {
+        if (yieldFrameArgumentBorrowed(source.expressions[spawned], argument)
+          && yieldFrameLendsSlice(source, source.expressions[spawned].children[argument])) {
+          const childType = try yieldFrameChildFunctionType(program, source, spawned);
+          const borrowName = yieldFrameBorrowTemporaryName(site, argument);
+          const borrowType = copy childType.parameters[argument - 1].type;
+          try appendYieldFrameField(inout output, program, borrowType, `_z_binding_${borrowName}`);
+          declaration.asyncFrameBindings.push(copy borrowName);
+          borrowNames.push(borrowName);
+          borrowTypes.push(borrowType);
+        }
+        argument = argument + 1;
+      }
     }
     for (const site of hoistedSites) {
       const moved = declaration.expressions[site].hoistedAwait - 1;

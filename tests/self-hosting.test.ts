@@ -11545,6 +11545,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // branches, owned values, and one declared inside a loop or a branch.
     "tests/fixtures/native-async-value-if.zs",
     "examples/async/async-branch-expressions.zs",
+    // An array lent as an `inout` Slice to an awaited or spawned callee.
+    "tests/fixtures/native-async-lent-slices.zs",
+    "examples/async/async-slices.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
