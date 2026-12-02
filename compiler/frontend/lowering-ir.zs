@@ -29660,10 +29660,6 @@ function lowerIfValueBlock(
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
-  // An async function keeps its locals in a frame; nothing there runs this yet.
-  if (callableOwnerIsAsynchronous(program, ownerName)) {
-    throw "native value-producing if lowering is synchronous";
-  }
   let extended = copy arena;
   const branch = try appendValueConstructStatement(inout extended, tree, tree.root);
   let childContext = copy context;

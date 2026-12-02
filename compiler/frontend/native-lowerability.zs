@@ -3142,6 +3142,42 @@ function heldSelect(in body: StatementArena, index: usize): usize {
 
 // A `select` before the end of a value match's arm block leaves the block
 // with the value. An async function's frame does not run that yet.
+// A frame runs a value-producing `if` whose branches give the value last.
+// A `select` earlier in a branch stores the value and jumps past the `if`,
+// which only a plain function's lowering does.
+function validateFrameIfValueSelects(in path: String, in body: StatementArena): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    match (in statement.expression) {
+      some(expression) => match (in expression.tree) {
+        some(tree) => {
+          for (const node of tree.nodes) {
+            if (node.kind != ExpressionKind.ifExpression || node.children.length != 3) continue;
+            let branches = Array<usize>(node.children[1]);
+            if (tree.nodes[node.children[2]].kind != ExpressionKind.ifExpression) branches.push(node.children[2]);
+            for (const branch of branches) {
+              const count = tree.nodes[branch].statements.length;
+              let position: usize = 0;
+              while (position < count) {
+                const child = tree.nodes[branch].statements[position];
+                const lastSelect = position + 1 == count && body.nodes[child].kind == StatementKind.selectStatement;
+                const early = lastSelect ? body.nodes.length : heldSelect(body, child);
+                if (early < body.nodes.length) {
+                  throw loweringBoundary(path, "Z1000",
+                    "a `select` before the end of a value-producing if's branch is not executable in a generator or a suspending async function in the native compiler yet; make it the branch's last statement",
+                    body.nodes[early].line, body.nodes[early].column, 6);
+                }
+                position = position + 1;
+              }
+            }
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+}
+
 function validateArmEarlySelects(
   in path: String,
   in body: StatementArena,
@@ -3272,11 +3308,6 @@ function validateLoopValuePosition(
             }
           }
           if (tree.nodes[node].kind == ExpressionKind.ifExpression) {
-            if (asynchronous) {
-              throw loweringBoundary(path, "Z1000",
-                "a value-producing if is not executable in an async function in the native compiler yet; declare the binding and assign it in an `if` statement",
-                tree.nodes[node].line, tree.nodes[node].column, 2);
-            }
             const first = ifValueChainStart(tree, node);
             const wholeValue = !second && first == tree.root
               && (body.nodes[index].kind == StatementKind.variableStatement
@@ -4265,8 +4296,12 @@ function validateNativeFunction(
     for (const root of declaration.body.roots) {
       if (statementContainsYield(declaration.body, root)) yields = true;
     }
-    if (yields) try validateGeneratorFrameShape(path, declaration);
+    if (yields) {
+      try validateGeneratorFrameShape(path, declaration);
+      try validateFrameIfValueSelects(path, declaration.body);
+    }
   }
+  if (yieldFrame || generalFrame || generalMain) try validateFrameIfValueSelects(path, declaration.body);
   try validateNativeBody(
     path,
     moduleIndex,

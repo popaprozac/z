@@ -1118,6 +1118,30 @@ function frameExpressionIsSupported(in tree: ExpressionTree, index: usize): bool
   return true;
 }
 
+// An `if` that gives a value: each condition's awaits run before its test,
+// as an `if` statement's do, and each branch's statements are frame
+// statements. An `else if` is the next `if` in the chain.
+function frameIfValueIsSupported(
+  in program: Program, in arena: StatementArena, in tree: ExpressionTree, index: usize, synchronousOnly: boolean
+): boolean {
+  if (tree.nodes[index].kind != ExpressionKind.ifExpression || tree.nodes[index].children.length != 3) return false;
+  const condition = tree.nodes[index].children[0];
+  if (synchronousOnly) {
+    if (!frameExpressionIsSynchronous(tree, condition)) return false;
+  } else if (!frameExpressionHoistsAwaits(tree, condition)) return false;
+  for (const child of tree.nodes[tree.nodes[index].children[1]].statements) {
+    if (!frameStatementIsSupported(program, arena, child, true, synchronousOnly)) return false;
+  }
+  const otherwise = tree.nodes[index].children[2];
+  if (tree.nodes[otherwise].kind == ExpressionKind.ifExpression) {
+    return frameIfValueIsSupported(program, arena, tree, otherwise, synchronousOnly);
+  }
+  for (const child of tree.nodes[otherwise].statements) {
+    if (!frameStatementIsSupported(program, arena, child, true, synchronousOnly)) return false;
+  }
+  return true;
+}
+
 function frameStatementIsSupported(
   in program: Program, in arena: StatementArena, index: usize,
   nested: boolean, synchronousOnly: boolean
@@ -1166,6 +1190,19 @@ function frameStatementIsSupported(
       }
       none => {}
     }
+  }
+  // `const x = if (c) { ... select a; } else { ... select b; };` and
+  // `return if ...;` are the `if` statement their lowering makes of them.
+  if (kind == StatementKind.variableStatement || kind == StatementKind.returnStatement) {
+    const ifValue = match (in arena.nodes[index].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => tree.nodes[tree.root].kind == ExpressionKind.ifExpression
+          ? (frameIfValueIsSupported(program, arena, tree, tree.root, synchronousOnly) ? 1 : 2) : 0;
+        none => 0;
+      }
+      none => 0;
+    };
+    if (ifValue != 0) return ifValue == 1;
   }
   if (kind == StatementKind.matchStatement || matchInitializer) {
     return match (in arena.nodes[index].expression) {
