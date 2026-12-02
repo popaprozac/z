@@ -1283,7 +1283,8 @@ test("lends an array to a Slice parameter without giving it away", () => {
     assert.equal(emitted.status, 0, emitted.stderr);
     assert.match(emitted.stdout, /Z___z_Array_i32_deinit\(&grown\)/);
     execute(emitted.stdout, "");
-    // An async callee outlives the statement that would hold the Slice.
+    // An async callee outlives the statement that lends: the caller's
+    // frame holds the Slice until the callee is joined.
     const lent = `import { delay } from "std/time";
       async function later(inout values: Slice<i32>, value: i32): void { await delay(1); values[0] = value; }
       async function main(): i32 {
@@ -1296,9 +1297,19 @@ test("lends an array to a Slice parameter without giving it away", () => {
       }`;
     writeFileSync(input, lent);
     check(lent, input);
+    const lentEmit = native("self-host-emit", input);
+    assert.equal(lentEmit.status, 0, lentEmit.stderr);
+    execute(lentEmit.stdout, "");
+    // A caller that takes no frame of its own has no place for it yet.
+    const relayed = `import { delay } from "std/time";
+      async function later(inout values: Slice<i32>, value: i32): i32 { await delay(1); values[0] = value; return value; }
+      async function relay(): i32 { let readings = [1, 2, 3]; return await later(inout readings, 7); }
+      async function main(): i32 { const value = await relay(); return value - 7; }`;
+    writeFileSync(input, relayed);
+    check(relayed, input);
     const rejected = native("self-host-emit", input);
     assert.equal(rejected.status, 1, rejected.stdout);
-    assert.match(rejected.stderr, /main\.zs:6:\d+: error\[Z0700\]: an array lent as an `inout` Slice to an async call is not executable in the native compiler yet/);
+    assert.match(rejected.stderr, /main\.zs:3:\d+: error\[Z0700\]: an array lent as an `inout` Slice to an async call is not executable in the native compiler yet/);
     assert.doesNotMatch(rejected.stderr, /internal compiler error/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);

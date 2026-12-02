@@ -2442,7 +2442,49 @@ function validateNativeObjCCall(
 
 // `fill(inout values, 7)` lends an array's storage as a Slice the caller
 // holds for the call. An async callee keeps running after the statement
-// that started it, and nothing holds the Slice for it yet.
+// that started it: a caller that runs as a frame holds the Slice there, and
+// `main` without one drives the callee to its end inside the statement. No
+// other caller has a place for it yet.
+function validateLentSliceCalls(
+  in path: String,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in body: StatementArena
+): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          let index: usize = 0;
+          while (index < tree.nodes.length) {
+            if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+              try validateLentSliceCall(path, graph, moduleIndex, tree, index);
+            }
+            index = index + 1;
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+    match (in statement.secondExpression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          let index: usize = 0;
+          while (index < tree.nodes.length) {
+            if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+              try validateLentSliceCall(path, graph, moduleIndex, tree, index);
+            }
+            index = index + 1;
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+}
+
 function validateLentSliceCall(
   in path: String,
   in graph: ModuleGraph,
@@ -2700,7 +2742,6 @@ function validateNativeExpressionTree(
         );
       }
     }
-    if (node.kind == ExpressionKind.callExpression) try validateLentSliceCall(path, graph, moduleIndex, tree, index);
     // A loop value steps the collections a statement loop does, not yet an
     // Iterator<T>.
     if (node.kind == ExpressionKind.forExpression && node.children.length == 4) {
@@ -4302,6 +4343,9 @@ function validateNativeFunction(
     }
   }
   if (yieldFrame || generalFrame || generalMain) try validateFrameIfValueSelects(path, declaration.body);
+  else if (!(owner.byteLength == 0 && declaration.name == "main")) {
+    try validateLentSliceCalls(path, graph, moduleIndex, declaration.body);
+  }
   try validateNativeBody(
     path,
     moduleIndex,
