@@ -4432,7 +4432,7 @@ test("keeps native test expectations in parser and semantic parity", () => {
   );
   assert.match(
     result.stdout,
-    /uses 9 expression native-authoritative contracts/,
+    /uses 10 expression native-authoritative contracts/,
   );
 });
 
@@ -11933,7 +11933,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["test \"t\" {\n  expect(1).toEqual(1, 2);\n}", "3:20", "toEqual expects 1 value, received 2"],
     ["test \"t\" {\n  fail();\n}", "3:7", "fail expects 1 message, received 0"],
     ["test \"t\" {\n  fail(\"a\", \"b\");\n}", "3:7", "fail expects 1 message, received 2"],
+    // Neither import is a value: one bound or passed on had no type, an
+    // internal compiler error in lowering.
+    ["test \"t\" {\n  const e = expect;\n}", "3:13", "expect must be called and completed with a matcher"],
+    ["test \"t\" {\n  const f = fail;\n}", "3:13", "fail must be called with a failure message"],
+    ["function take(value: i32): void {}\ntest \"t\" {\n  take(expect);\n}", "4:8", "expect must be called and completed with a matcher"],
     ["test \"t\" {\n  const steps = [1, 2];\n  for (const step of steps) { if (step == 2) { expect(step).toEqual(2); } }\n  while (steps.length > 2) { fail(\"long\"); }\n}", "", ""],
+    ["test \"t\" {\n  const reason = \"named\";\n  if (reason.byteLength > 9) fail(reason);\n  if (reason.byteLength > 8) fail(in reason);\n  if (reason.byteLength > 7) fail(`long ${reason}`);\n}", "", ""],
   ] as const) {
     writeFileSync(testUseVariant, `import { expect, fail } from "std/test";\n${body}\n`);
     const check = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -11942,6 +11948,11 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${testUseVariant}:${position}: error[Z0901]: ${message}`,
     ), `${body}: ${check.stderr}`);
   }
+  // `fail`'s message is a String; a number used to reach clang as one.
+  writeFileSync(testUseVariant, "import { fail } from \"std/test\";\ntest \"t\" {\n  fail(3);\n}\n");
+  const failMessageCheck = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(failMessageCheck.status, 1, failMessageCheck.stderr);
+  assert.ok(failMessageCheck.stderr.includes(`${testUseVariant}:3:8: error: expected String, found i32`), failMessageCheck.stderr);
   // Every value type has a closed method surface. An unknown method on an
   // Option, a Result, an enum, a number, a boolean, a fixed array, or a
   // function value is refused at check, as on a struct, a String, and an

@@ -8301,6 +8301,12 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
+    // `const e = expect;`: a std/test import is called where it is named,
+    // and is not a value.
+    if (namesTestImport(module, tree, index, bindings, "expect")) throw testUseError(module, tree, index,
+      "expect must be called and completed with a matcher");
+    if (namesTestImport(module, tree, index, bindings, "fail")) throw testUseError(module, tree, index,
+      "fail must be called with a failure message");
     try requireInitializedBinding(module, tree, index, bindings, lookup);
     return "";
   }
@@ -10935,6 +10941,16 @@ function inferExpressionNodeKind(
       try requireTestBody(module, tree, index, bindings);
       if (children.length != 2) throw testUseError(module, tree, index,
         `fail expects 1 message, received ${children.length - 1}`);
+      // The message is a String, as in Stage 0; lowering borrows it.
+      let messageInput = children[1];
+      if (tree.nodes[messageInput].kind == ExpressionKind.argumentReferenceExpression
+        && tree.nodes[messageInput].value == "in" && tree.nodes[messageInput].children.length == 1) {
+        messageInput = tree.nodes[messageInput].children[0];
+      }
+      const messageType = try inferExpressionNodeType(module, modules, moduleIndex, arena,
+        tree, messageInput, inout bindings, inout evidence);
+      try requireExpressionType(module, modules, moduleIndex, tree, messageInput, "String", messageType);
+      return "void";
     }
     // The matcher call below reads `expect(value)` itself, so one inferred
     // here has no matcher.
