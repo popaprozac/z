@@ -1987,6 +1987,26 @@ function importedStandardType(
   return false;
 }
 
+// Whether an Objective-C parameter's native spelling is a block whose own
+// declarator is nullable: `void (^ _Nullable)(int)`.
+function nativeTypeIsNullableObjCBlock(in nativeType: String): boolean {
+  let index: usize = 0;
+  while (index + 1 < nativeType.byteLength) {
+    if (nativeType.byteAt(index) == 40 && nativeType.byteAt(index + 1) == 94) {
+      // The declarator ends at its `)`.
+      let position = index + 2;
+      while (position + 9 <= nativeType.byteLength && nativeType.byteAt(position) != 41) {
+        const word = nativeType.copyBytes(position, position + 9);
+        if (word == "_Nullable") return true;
+        position = position + 1;
+      }
+      return false;
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
 // A misuse of the std/test imports `expect` and `fail`.
 function testUseError(
   in module: ParsedModule,
@@ -14603,8 +14623,22 @@ function inferExpressionNodeKind(
               requiredAffinity,
               `method "${method.ownerName}.${method.name}"`
             );
-            const callableSignature = methodCallableSignature(method);
+            let callableSignature = methodCallableSignature(method);
             const argumentNodes = callArgumentNodes(children);
+            // A block parameter the header declares `_Nullable` takes the
+            // literal `null`. A function type has no null, so that argument
+            // is checked as a nullable object, and lowering passes `nil`.
+            if (callableSignature.parameterTypes.length == method.objectiveCParameterNativeTypes.length) {
+              let blockParameter: usize = 0;
+              while (blockParameter < argumentNodes.length
+                && blockParameter < callableSignature.parameterTypes.length) {
+                if (
+                  tree.nodes[argumentNodes[blockParameter]].kind == ExpressionKind.nullExpression
+                  && nativeTypeIsNullableObjCBlock(method.objectiveCParameterNativeTypes[blockParameter])
+                ) callableSignature.parameterTypes[blockParameter] = `${nativeObjCObjectTypeName} | null`;
+                blockParameter = blockParameter + 1;
+              }
+            }
             let callKind = staticMethod ? "staticMethod" : "method";
             const nativeBase = valueBindingType(bindings, "__z_native_objc_subclass_base");
             if (nativeBase.byteLength > 0 && method.objectiveCSelector.byteLength == 0) {

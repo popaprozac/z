@@ -12463,6 +12463,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "named 20 item 19 20", "named pop item 19 20", "after named 0",
         "nested 10 9 10", "after nested 0", "",
       ].join("\n")],
+      // `null` for a block parameter the header declares `_Nullable`, also
+      // behind an attribute macro; Stage 0 requires an inline closure.
+      ["tests/fixtures/native-objc-null-block-arguments.zs", "0 5\ngot 4\n1\ngot 7\n8\ngot 9\n2\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -12470,6 +12473,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.equal(blockRun.status, 0, `${fixture}: ${blockRun.stderr}`);
       assert.equal(blockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, fixture);
     }
+    // A block parameter the header does not declare `_Nullable` still takes
+    // no `null`.
+    const requiredBlock = resolve(directory, "required-block.zs");
+    writeFileSync(requiredBlock, [
+      `import native from "${resolve(projectRoot, "tests/fixtures/native-objc-null-block-arguments.h")}";`,
+      "function main(): i32 {",
+      "  const taker = native.ZBlockTaker.alloc().init();",
+      "  return taker.required(null);",
+      "}",
+      "",
+    ].join("\n"));
+    const requiredBlockCheck = spawnSync(driver, ["check", requiredBlock], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(requiredBlockCheck.status, 1, requiredBlockCheck.stderr);
+    assert.ok(requiredBlockCheck.stderr.includes(
+      `${requiredBlock}:4:25: error: expected (value0: i32) => void, found null`,
+    ), requiredBlockCheck.stderr);
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {

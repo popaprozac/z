@@ -2057,7 +2057,16 @@ function mapObjCType(
   ) ?? (type.desugaredQualType && type.desugaredQualType !== qualified
     ? mapObjCBlockType(type.desugaredQualType, receiverClass, namedTypes, typeNames, objectType)
     : null);
-  if (block) return block;
+  if (block) {
+    // Clang spells an attribute macro before the block
+    // (`MACRO void (^ _Nullable)(...)`); that does not parse as a block, and
+    // the desugared spelling used instead drops the block's own nullability.
+    const declarator = /\(\s*\^([^()]*)\)/.exec(qualified)?.[1] ?? "";
+    return /\b_Nullable\b/.test(declarator) && !/\(\s*\^[^()]*\b_Nullable\b/.test(block.cName)
+      // The desugared declarator may carry ARC's `__strong`: `(^__strong)`.
+      ? { ...block, cName: block.cName.replace(/\(\s*\^\s*([^()]*)\)/, (_, rest: string) => rest ? `(^ _Nullable ${rest})` : "(^ _Nullable)") }
+      : block;
+  }
   const objectSpellings = [qualified, type.desugaredQualType]
     .filter((candidate): candidate is string => Boolean(candidate));
   for (const spelling of objectSpellings) {

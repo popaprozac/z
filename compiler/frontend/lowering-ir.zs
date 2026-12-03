@@ -9537,6 +9537,8 @@ function lowerObjectiveCMessageCall(
       && nativeTypeIsObjectiveCBlock(
         parameterNativeTypes[argument - 1]
       )
+      // `null` for a nullable block is passed as nil, not wrapped.
+      && tree.nodes[argumentInput].kind != ExpressionKind.nullExpression
     ) {
       const parameterType = try lowerModuleTypeName(
         program,
@@ -19299,6 +19301,7 @@ function lowerExpressionNode(
           && nativeTypeIsObjectiveCBlock(
             parameterNativeTypes[argument - 1]
           )
+          && tree.nodes[argumentInput].kind != ExpressionKind.nullExpression
         ) {
           const parameterType = try lowerModuleTypeName(
             program,
