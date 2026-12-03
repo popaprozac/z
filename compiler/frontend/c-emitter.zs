@@ -29071,6 +29071,17 @@ function appendCheckedFloatingConversion(
     output.append(")value;\n}\n\n");
     return;
   }
+  if (isFloatingTypeName(source) && isFloatingTypeName(target)) {
+    // Narrowing keeps a value only when the target holds it exactly.
+    output.append("  const ");
+    output.append(targetType);
+    output.append(" converted = (");
+    output.append(targetType);
+    output.append(")value;\n  if ((");
+    output.append(sourceType);
+    output.append(")converted != value) abort();\n  return converted;\n}\n\n");
+    return;
+  }
   if (!isFloatingTypeName(source) && isFloatingTypeName(target)) {
     const minimum = try integerMinimumLiteral(source);
     const upperExclusive = try integerUpperExclusiveLiteral(source);

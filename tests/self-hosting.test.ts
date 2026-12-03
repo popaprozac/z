@@ -11584,6 +11584,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Three modules each declare a private class Node, a private generic
     // class Pair, and a private struct Point, and build them by name.
     "tests/fixtures/native-private-type-collisions/main.zs",
+    // f32(x) of an f64 the narrower type holds exactly.
+    "tests/fixtures/native-float-narrowing.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11655,6 +11657,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
     ), `${visibility}: ${rejection.stderr}`);
   }
+  // f32(x) stops the program when f32 cannot hold the f64 exactly.
+  const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
+  assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));
+  const narrowingVariant = resolve(directory, "float-narrowing-variant.zs");
+  writeFileSync(narrowingVariant, narrowingSource.replace("const half: f64 = 1.5;", "const half: f64 = 0.1;"));
+  const narrowingRun = spawnSync(driver, ["run", narrowingVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(narrowingRun.status, 134, narrowingRun.stderr);
+  assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
 }, 600_000);
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
