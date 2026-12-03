@@ -80,9 +80,11 @@ import {
   typeIsThreadTransferable,
 } from "./semantic-type-ownership.zs";
 import {
+  ModuleSymbolLocation,
   collectTypeIdentities,
   rebaseTypeName,
   semanticTypeIdentity,
+  sourceTypeDisplayName,
   transparentTypeName,
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
@@ -1081,6 +1083,10 @@ struct LoweredGenericFunctionUse {
   typeArgumentIdentities: Array<String>;
   typeArgumentModules: Array<usize>;
   typeArgumentSymbols: Array<usize>;
+  // The first call that asked for this instance.
+  requestModuleIndex: usize;
+  requestLine: usize;
+  requestColumn: usize;
 }
 
 // What each demanded instance's own check recorded, aligned with the demand
@@ -2630,6 +2636,7 @@ function bodyContainsCallResolution(
 function appendGenericFunctionUse(
   in graph: ModuleGraph,
   consumerModuleIndex: usize,
+  requestModuleIndex: usize,
   in resolution: ModuleCallResolution,
   in sourceArguments: Array<String>,
   inout uses: Array<LoweredGenericFunctionUse>
@@ -2696,6 +2703,9 @@ function appendGenericFunctionUse(
         typeArgumentIdentities: move identities,
         typeArgumentModules: move argumentModules,
         typeArgumentSymbols: move argumentSymbols,
+        requestModuleIndex,
+        requestLine: resolution.line,
+        requestColumn: resolution.column,
       }));
     }
     none => throw "native generic-function demand has no signature";
@@ -2741,6 +2751,7 @@ function collectGenericFunctionUses(
       if (unsettled) continue;
       try appendGenericFunctionUse(
         graph,
+        consumerModuleIndex,
         consumerModuleIndex,
         resolution,
         resolution.typeArguments,
@@ -2836,6 +2847,7 @@ function collectGenericFunctionUses(
       try appendGenericFunctionUse(
         graph,
         methodUse.consumerModuleIndex,
+        methodOwnerModuleIndex,
         resolution,
         concreteArguments,
         inout uses
@@ -2910,6 +2922,7 @@ function collectGenericFunctionUses(
       try appendGenericFunctionUse(
         graph,
         demandConsumerModuleIndex,
+        ownerModuleIndex,
         resolution,
         concreteArguments,
         inout uses
@@ -41179,6 +41192,141 @@ function genericInstanceOwnerType(in name: String, in arguments: Array<String>):
   return owner.finish();
 }
 
+// The declaration behind a type a derived JSON codec can cover: a value
+// struct written in Z.
+function derivedJsonStructLocation(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph, moduleIndex: usize, in typeName: String
+): Option<ModuleSymbolLocation> {
+  match (typeSymbolLocation(graph.modules, moduleIndex, typeName)) {
+    some(location) => {
+      if (location.moduleIndex >= parsed.length) return Option<ModuleSymbolLocation>.none;
+      const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+      if (symbol.kind != ModuleSymbolKind.structSymbol) return Option<ModuleSymbolLocation>.none;
+      for (const aggregate of parsed[location.moduleIndex].program.aggregates) {
+        if (aggregate.name == symbol.name) return Option.some(location);
+      }
+    }
+    none => {}
+  }
+  return Option<ModuleSymbolLocation>.none;
+}
+
+// A field's type as its codec sees it: aliases resolved, and `readonly`
+// dropped, since a codec only reads the value or builds a new one.
+function derivedJsonValueType(in graph: ModuleGraph, moduleIndex: usize, in typeName: String): String {
+  const transparent = transparentTypeName(graph.modules, moduleIndex, typeName);
+  if (!stringStartsWith(transparent, "readonly ")) return transparent;
+  const target = transparent.copyBytes(9, transparent.byteLength);
+  return derivedJsonValueType(graph, moduleIndex, target);
+}
+
+function isDerivedJsonScalar(in typeName: String): boolean {
+  return typeName == "String" || typeName == "boolean" || typeName == "f64"
+    || typeName == "i8" || typeName == "i16" || typeName == "i32" || typeName == "i64" || typeName == "isize"
+    || typeName == "u8" || typeName == "u16" || typeName == "u32" || typeName == "u64" || typeName == "usize";
+}
+
+// Why a struct has no derived JSON codec, or "" when it has one. The type is
+// spelled in `moduleIndex`; its fields are judged where it is declared.
+function derivedJsonStructProblem(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph, moduleIndex: usize, in typeName: String,
+  in location: ModuleSymbolLocation, inout visited: Array<String>
+): String {
+  const identity = semanticTypeIdentity(graph.modules, moduleIndex, typeName);
+  if (containsString(visited, identity)) return "";
+  visited.push(copy identity);
+  const display = sourceTypeDisplayName(graph.modules, moduleIndex, typeName);
+  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  for (const aggregate of parsed[location.moduleIndex].program.aggregates) {
+    if (aggregate.name != symbol.name) continue;
+    match (in aggregate.constructorDeclaration) {
+      some(_) => return `cannot derive JSON for "${display}" because it defines a constructor`;
+      none => {}
+    }
+    match (in aggregate.deinitializer) {
+      some(_) => return `cannot derive JSON for "${display}" because it defines deinit`;
+      none => {}
+    }
+    let substitutions = Array<NativeValueBinding>();
+    match (genericTypeShape(typeName)) {
+      some(generic) => {
+        let index: usize = 0;
+        while (index < aggregate.typeParameters.length && index < generic.arguments.length) {
+          const argument = rebaseTypeName(graph.modules, moduleIndex, location.moduleIndex, generic.arguments[index]);
+          addValueBinding(inout substitutions, aggregate.typeParameters[index].name, argument);
+          index = index + 1;
+        }
+      }
+      none => {}
+    }
+    for (const field of aggregate.fields) {
+      if (field.optionalField) {
+        return `cannot derive JSON for "${display}" because optional field "${field.name}" is not supported yet`;
+      }
+      if (field.visibility == Visibility.privateVisibility) {
+        return `cannot derive JSON for "${display}" because field "${field.name}" is private`;
+      }
+      const declared = substituteGenericType(field.type.name, substitutions);
+      let valueType = derivedJsonValueType(graph, location.moduleIndex, declared);
+      match (genericTypeShape(valueType)) {
+        some(generic) => if (generic.base == "Option" && generic.arguments.length == 1) {
+          valueType = derivedJsonValueType(graph, location.moduleIndex, generic.arguments[0]);
+        }
+        none => {}
+      }
+      match (genericTypeShape(valueType)) {
+        some(generic) => {
+          if (generic.base == "Option" && generic.arguments.length == 1) {
+            return `cannot derive JSON for "${display}" because field "${field.name}" contains nested Option values: JSON null cannot distinguish none from some(none)`;
+          }
+          if (generic.base == "Array" && generic.arguments.length == 1) {
+            valueType = derivedJsonValueType(graph, location.moduleIndex, generic.arguments[0]);
+            if (valueType == "String") continue;
+          } else if (isDerivedJsonScalar(valueType)) continue;
+        }
+        none => if (isDerivedJsonScalar(valueType)) continue;
+      }
+      match (derivedJsonStructLocation(parsed, graph, location.moduleIndex, valueType)) {
+        some(nested) => {
+          const problem = derivedJsonStructProblem(parsed, graph, location.moduleIndex, valueType, nested, inout visited);
+          if (problem.byteLength > 0) return problem;
+        }
+        none => {
+          const fieldType = sourceTypeDisplayName(graph.modules, location.moduleIndex, declared);
+          return `cannot derive JSON for "${display}" because field "${field.name}" has unsupported type "${fieldType}"`;
+        }
+      }
+    }
+  }
+  return "";
+}
+
+// json.encode and json.decode derive their codec from the type they are
+// asked for; a type with none is reported at the call that asked.
+function requireDerivedJsonTarget(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph, in use: LoweredGenericFunctionUse
+): void throws ModuleResolveError {
+  if (use.ownerModuleIndex >= parsed.length || use.typeArguments.length != 1) return;
+  const kind = jsonCompilerIntrinsicKind(parsed[use.ownerModuleIndex].path, use.name);
+  if (kind.byteLength == 0) return;
+  const target = transparentTypeName(graph.modules, use.ownerModuleIndex, use.typeArguments[0]);
+  let problem = "";
+  match (derivedJsonStructLocation(parsed, graph, use.ownerModuleIndex, target)) {
+    some(location) => {
+      let visited = Array<String>();
+      problem = derivedJsonStructProblem(parsed, graph, use.ownerModuleIndex, target, location, inout visited);
+    }
+    none => {
+      const api = kind == "jsonDecode" ? "decode" : "encode";
+      const display = sourceTypeDisplayName(graph.modules, use.ownerModuleIndex, target);
+      problem = `json.${api} requires an ordinary value struct, received "${display}"`;
+    }
+  }
+  if (problem.byteLength == 0) return;
+  const path = use.requestModuleIndex < parsed.length ? copy parsed[use.requestModuleIndex].path : "";
+  throw moduleResolutionError(ModuleResolveErrorKind.typeMismatch, path, problem, use.requestLine, use.requestColumn);
+}
+
 function validateGenericDemandExpressions(
   in parsed: Array<ParsedModule>, in graph: ModuleGraph, in demands: LoweredGenericDemands,
   inout instances: LoweredGenericInstanceEvidence
@@ -41263,6 +41411,7 @@ function validateGenericDemandExpressions(
     instances.structs.push(move structEvidence);
   }
   for (const use of demands.functions) {
+    try requireDerivedJsonTarget(parsed, graph, use);
     let checkedEvidence = emptySemanticEvidence();
     let checkedTypes = LoweredInstanceTypes({ names: Array<String>() });
     for (const declaration of parsed[use.ownerModuleIndex].program.functions) {

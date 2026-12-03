@@ -4552,8 +4552,8 @@ test("rejects ambiguous and unsupported Option JSON codecs natively", () => {
   try {
     for (const [type, message] of [
       ["Option<Option<String>>", /JSON null cannot distinguish none from some\(none\)/],
-      ["Option<f32>", /does not support field type f32/],
-      ["Array<Option<String>>", /does not support Array element type/],
+      ["Option<f32>", /4:102: error: cannot derive JSON for "Value" because field "value" has unsupported type "Option<f32>"/],
+      ["Array<Option<String>>", /field "value" has unsupported type "Array<Option<String>>"/],
     ] as const) {
       writeFileSync(input, `
         import json from "std/json";
@@ -11578,6 +11578,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // An instance of a generic aggregate (Wire<String>) as the type argument
     // of a generic function or method in another module, json.encode included.
     "tests/fixtures/native-generic-instance-arguments/main.zs",
+    // json.encode from a generic body and json.decode of a named struct; the
+    // rejection loop below swaps in the types that have no derived codec.
+    "tests/fixtures/native-json-derivation-targets.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11604,6 +11607,24 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     const rejection = spawnSync(driver, ["check", fieldDefaultVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${fieldDefaultVariant}:${message}`), `${to}: ${rejection.stderr}`);
+  }
+  // A type with no derived JSON codec is reported at the call that asked for
+  // it, as Stage 0 reports it when it emits; it was a C emission failure.
+  const jsonTargetSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-json-derivation-targets.zs"), "utf8");
+  const jsonTargetVariant = resolve(directory, "json-target-variant.zs");
+  for (const [from, to, message] of [
+    ["encodeOf(themed)", "encodeOf(styled)", '29:37: error: cannot derive JSON for "Styled" because field "mode" has unsupported type "Mode"'],
+    ["encodeOf(themed)", "encodeOf(held)", '29:37: error: json.encode requires an ordinary value struct, received "Held"'],
+    ["encodeOf(themed)", "encodeOf(guarded)", '29:37: error: cannot derive JSON for "Guarded" because it defines deinit'],
+    ["encodeOf(themed)", "encodeOf(list)", '29:37: error: json.encode requires an ordinary value struct, received "Array<Themed>"'],
+    ["json.decode<Themed>", "json.decode<Styled>", '50:43: error: cannot derive JSON for "Styled" because field "mode" has unsupported type "Mode"'],
+    ["json.decode<Themed>", "json.decode<String>", '50:43: error: json.decode requires an ordinary value struct, received "String"'],
+  ]) {
+    assert.ok(jsonTargetSource.includes(from), from);
+    writeFileSync(jsonTargetVariant, jsonTargetSource.replace(from, to));
+    const rejection = spawnSync(driver, ["check", jsonTargetVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${jsonTargetVariant}:${message}`), `${to}: ${rejection.stderr}`);
   }
 }, 600_000);
 
