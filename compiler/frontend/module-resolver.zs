@@ -9238,6 +9238,31 @@ function inferExpressionNodeKind(
         }
         none => {}
       }
+      // `native.Z_UNDEFINED`: a header namespace's member that its contract
+      // does not have (a float macro, say) is not a value. A type, a
+      // function, or a C++ namespace below the import still reads on.
+      if (tree.nodes[children[0]].kind == ExpressionKind.identifierExpression) {
+        const namespaceIndex = moduleSymbolIndex(modules[moduleIndex], tree.nodes[children[0]].value);
+        if (
+          namespaceIndex < modules[moduleIndex].symbols.length
+          && modules[moduleIndex].symbols[namespaceIndex].kind == ModuleSymbolKind.namespaceSymbol
+          && modules[moduleIndex].symbols[namespaceIndex].foreignHeader.byteLength > 0
+        ) {
+          const qualified = `${tree.nodes[children[0]].value}.${memberName}`;
+          const below = `${qualified}.`;
+          let known = moduleSymbolIndex(modules[moduleIndex], qualified) < modules[moduleIndex].symbols.length;
+          for (const symbol of modules[moduleIndex].symbols) {
+            if (!known && stringStartsWith(symbol.name, below)) known = true;
+          }
+          if (!known) throw resolutionError(
+            ModuleResolveErrorKind.missingExport,
+            module.path,
+            `native contract for "${modules[moduleIndex].symbols[namespaceIndex].foreignHeader}" has no checked value "${memberName}"`,
+            node.line,
+            node.column
+          );
+        }
+      }
       return "";
     }
     let receiverValueType = receiverType.copyBytes(0, receiverType.byteLength);
@@ -14782,6 +14807,46 @@ function inferExpressionNodeKind(
                 ModuleResolveErrorKind.unknownMember,
                 module.path,
                 `String has no method "${methodName}"`,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
+            }
+            // So does every other value the checker knows in full: an
+            // Option, a Result, a Z enum, a number, a boolean, a fixed array,
+            // a function value. Any other receiver is left to the lowering:
+            // a foreign type's members may be absent here (the Stage 0 CLI
+            // runs this frontend without foreign contracts).
+            let closedSurface = isNumericTypeName(ownerType) || ownerType == "boolean";
+            match (genericTypeShape(ownerType)) {
+              some(shape) => {
+                if (shape.base == "Option" || shape.base == "Result") closedSurface = true;
+              }
+              none => {}
+            }
+            match (fixedArrayShape(ownerType)) {
+              some(_) => closedSurface = true;
+              none => {}
+            }
+            match (nativeFunctionSignature(ownerType)) {
+              some(_) => closedSurface = true;
+              none => {}
+            }
+            match (inferredTypeSymbolLocation(modules, moduleIndex, ownerType)) {
+              some(location) => {
+                if (
+                  modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.enumSymbol
+                  && modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader.byteLength == 0
+                ) closedSurface = true;
+              }
+              none => {}
+            }
+            if (!staticMethod && closedSurface) {
+              let shownType = nativeFunctionDisplayType(ownerType);
+              if (shownType.byteLength == 0) shownType = copy ownerType;
+              throw resolutionError(
+                ModuleResolveErrorKind.unknownMember,
+                module.path,
+                `type ${shownType} has no method ${methodName}`,
                 tree.nodes[calleeIndex].line,
                 tree.nodes[calleeIndex].column
               );

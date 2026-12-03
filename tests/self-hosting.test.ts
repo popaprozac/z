@@ -11930,6 +11930,34 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${testUseVariant}:${position}: error[Z0901]: ${message}`,
     ), `${body}: ${check.stderr}`);
   }
+  // Every value type has a closed method surface. An unknown method on an
+  // Option, a Result, an enum, a number, a boolean, a fixed array, or a
+  // function value is refused at check, as on a struct, a String, and an
+  // Array; it used to reach the lowering or clang untyped.
+  const methodSurfaceVariant = resolve(directory, "method-surface-variant.zs");
+  const methodSurfaceTypes = [
+    "enum Level { low, high }",
+    "function risky(value: i32): i32 throws String { if (value > 1) throw \"big\"; return value; }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column, message] of [
+    ["const got = Option.some(1).expect(\"x\");", 30, "type Option<i32> has no method expect"],
+    ["const maybe = Option.some(\"s\"); maybe.nope();", 41, "type Option<String> has no method nope"],
+    ["const result = attempt risky(1); const got = result.nope();", 55, "type Result<i32, String> has no method nope"],
+    ["const level = Level.high; const got = level.nope();", 47, "type Level has no method nope"],
+    ["const count: i32 = 3; const got = count.nope();", 43, "type i32 has no method nope"],
+    ["const flag = true; flag.nope();", 27, "type boolean has no method nope"],
+    ["const pair: i32[2] = [1, 2]; const got = pair.nope();", 49, "type i32[2] has no method nope"],
+    ["const twice = (value: i32): i32 => value * 2; twice.nope();", 55, "type (value: i32) => i32 has no method nope"],
+    ["const level = Level.high; if (level == Level.low) return 1;", 0, ""],
+  ] as const) {
+    writeFileSync(methodSurfaceVariant, `${methodSurfaceTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", methodSurfaceVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${methodSurfaceVariant}:4:${column}: error: ${message}`,
+    ), `${statement}: ${check.stderr}`);
+  }
   // The same call on a computed value that owns nothing holds the receiver
   // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
   // native output is recorded.
@@ -14164,6 +14192,40 @@ test("builds and caches a foreign-header project through the standalone native d
   assert.equal(foreignProjectCheck.status, 0, foreignProjectCheck.stderr);
   assert.match(foreignProjectCheck.stdout, /checked 1 Z modules/);
   assert.equal(existsSync(`${foreignProjectContract}.zfdcl`), false);
+  // A member of a header namespace that the header's contract does not have
+  // (a float macro) is refused at check instead of being emitted as written.
+  // An integer macro is a value. Its own directory: the cache checks below
+  // count this project's contracts.
+  const macroProject = resolve(directory, "foreign-macro-project");
+  mkdirSync(macroProject);
+  writeFileSync(
+    resolve(macroProject, "macros.h"),
+    "#include <math.h>\n#define Z_UNDEFINED NAN\n#define Z_LIMIT 7\nstatic inline float z_identity(float value) { return value; }\n",
+  );
+  const macroSource = resolve(macroProject, "macros.zs");
+  writeFileSync(macroSource, [
+    'import native from "macros.h";',
+    "function main(): i32 {",
+    "  const value = native.z_identity(native.Z_UNDEFINED);",
+    "  if (value == value) return 1;",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const floatMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(floatMacroCheck.status, 1, floatMacroCheck.stderr);
+  assert.ok(floatMacroCheck.stderr.includes(
+    `${macroSource}:3:42: error: native contract for "macros.h" has no checked value "Z_UNDEFINED"`,
+  ), floatMacroCheck.stderr);
+  writeFileSync(macroSource, [
+    'import native from "macros.h";',
+    "function main(): i32 {",
+    "  return native.Z_LIMIT - 7;",
+    "}",
+    "",
+  ].join("\n"));
+  const integerMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(integerMacroCheck.status, 0, integerMacroCheck.stderr);
 
   const externalProject = resolve(directory, "external-foreign-project");
   const externalShared = resolve(directory, "external-foreign-shared");
