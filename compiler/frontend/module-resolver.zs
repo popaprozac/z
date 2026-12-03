@@ -5006,8 +5006,47 @@ function inferStandardCallType(
   return result;
 }
 
-// The checked shape of a standard-library call. math.trunc takes its
-// parameter type from its argument; console methods take any number of
+// A call through a namespace import names something its module has: a
+// symbol of a Z module, or one of the calls the compiler provides for fs,
+// process, embed, math, and console.
+function requireNamespaceMember(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in namespaceName: String,
+  in memberName: String
+): void throws ModuleResolveError {
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
+  if (symbolIndex >= modules[moduleIndex].symbols.length) return;
+  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  if (symbol.kind != ModuleSymbolKind.namespaceSymbol || symbol.foreignHeader.byteLength > 0) return;
+  match (in symbol.targetModule) {
+    some(target) => {
+      if (moduleSymbolIndex(modules[target], memberName) < modules[target].symbols.length) return;
+      throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
+        `module "${namespaceName}" has no export "${memberName}"`,
+        tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+    }
+    none => {}
+  }
+  let standardModule = "";
+  if (symbol.importedName == "std/fs") standardModule = "fs";
+  if (symbol.importedName == "std/process") standardModule = "process";
+  if (symbol.importedName == "std/embed") standardModule = "embed";
+  if (symbol.importedName == "std/math") standardModule = "math";
+  if (symbol.importedName == "std/console") standardModule = "console";
+  if (standardModule.byteLength == 0) return;
+  // One f64 argument fits every name these modules have.
+  match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
+    some(_) => {}
+    none => throw genericCallError(module, tree, calleeIndex, `${standardModule} has no method "${memberName}"`);
+  }
+}
+
+// The checked shape of a standard-library call. math.trunc and math.floor
+// take their parameter type from their argument; console methods take any number of
 // arguments, each borrowed for the call with its own type.
 function standardCallShape(
   in module: ParsedModule,
@@ -5024,7 +5063,7 @@ function standardCallShape(
 ): Option<NativeStandardCallShape> throws ModuleResolveError {
   let standardArgumentType = "";
   if (
-    memberName == "trunc"
+    (memberName == "trunc" || memberName == "floor")
     && importedStandardNamespace(
       module,
       namespaceName,
@@ -5037,7 +5076,7 @@ function standardCallShape(
         module,
         tree,
         calleeIndex,
-        `math.trunc expects 1 argument, received ${mathArguments.length}`
+        `math.${memberName} expects 1 argument, received ${mathArguments.length}`
       );
     }
     standardArgumentType = try inferExpressionNodeType(
@@ -5057,7 +5096,7 @@ function standardCallShape(
       module,
       tree,
       mathArguments[0],
-      `math.trunc requires f32 or f64, found ${standardArgumentType}`
+      `math.${memberName} requires f32 or f64, found ${standardArgumentType}`
     );
   }
   return nativeStandardCall(
@@ -12471,6 +12510,10 @@ function inferExpressionNodeKind(
             }
           }
           none => {}
+        }
+        const shadowingBinding = valueBindingType(bindings, namespaceName);
+        if (shadowingBinding.byteLength == 0) {
+          try requireNamespaceMember(module, modules, moduleIndex, tree, calleeIndex, namespaceName, memberName);
         }
         if (namespaceName == "String" && memberName == "from") {
           return try inferStringFromCall(module, modules, moduleIndex, arena, tree, calleeIndex, children,

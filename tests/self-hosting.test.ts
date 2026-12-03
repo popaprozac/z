@@ -11626,6 +11626,22 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${jsonTargetVariant}:${message}`), `${to}: ${rejection.stderr}`);
   }
+  // A call through a namespace import names a member the module has; it
+  // passed the check and failed in lowering, or was emitted as written.
+  const namespaceMemberVariant = resolve(directory, "namespace-member-variant.zs");
+  for (const [header, call, message] of [
+    ["std/math", "const x = math.nope(2.5);", '4:18: error: math has no method "nope"'],
+    ["std/fs", 'const x = fs.nope("a");', '4:16: error: fs has no method "nope"'],
+    ["std/console", 'console.nope("a");', '4:11: error: console has no method "nope"'],
+    ["std/json", 'const x = json.nope("a");', '4:18: error[Z0602]: module "json" has no export "nope"'],
+    ["std/math", "const x = math.floor(2);", "4:24: error: math.floor requires f32 or f64, found i32"],
+  ]) {
+    const name = header.slice(4);
+    writeFileSync(namespaceMemberVariant, `import ${name} from "${header}";\n\nfunction main(): i32 {\n  ${call}\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", namespaceMemberVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${call}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${namespaceMemberVariant}:${message}`), `${call}: ${rejection.stderr}`);
+  }
   // A class field other code cannot name has to be set by a constructor.
   const hiddenFieldVariant = resolve(directory, "hidden-field-variant.zs");
   for (const [visibility, column] of [["private", 11], ["internal", 12]] as const) {
@@ -11646,6 +11662,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(voidClosureRun.status, 0, voidClosureRun.stderr);
   assert.equal(voidClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "applied\nannounced\n");
+  // math.floor rounds toward negative infinity: Stage 0 is frozen without it.
+  const mathFloorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-floor.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
+  assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
   // Owned captures and parameters of a reusable async closure: Stage 0 stops
   // at its own limits here (it emits invalid C for an owned capture, and
   // rejects `push` on a captured `let` collection).

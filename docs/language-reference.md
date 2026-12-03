@@ -2562,8 +2562,9 @@ the value would change. Float-to-integer construction rejects fractional,
 infinite, NaN, and out-of-range values. Integer-to-float construction rejects
 precision loss. Integer literals remain contextually typed and receive a
 compile-time diagnostic when they do not fit. `math.trunc` from `std/math`
-rounds an `f32` or `f64` toward zero while preserving its floating type; it can
-be composed with checked construction when deliberate rounding is desired.
+rounds an `f32` or `f64` toward zero while preserving its floating type, and
+`math.floor` rounds one toward negative infinity (native compiler only); either
+can be composed with checked construction when deliberate rounding is desired.
 Boolean conversion and implicit widening remain unavailable.
 
 ## Collections and views

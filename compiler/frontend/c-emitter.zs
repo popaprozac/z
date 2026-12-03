@@ -7343,6 +7343,16 @@ function appendExpression(
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "math.floor.f32"
+    ) output.append("__builtin_floorf");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "math.floor.f64"
+    ) output.append("__builtin_floor");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "console.log"
     ) output.append("z_stage1_console_log");
     else if (

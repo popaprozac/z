@@ -295,7 +295,7 @@ function mathCall(
   argumentCount: usize
 ): Option<NativeStandardCallShape> {
   if (
-    memberName != "trunc"
+    (memberName != "trunc" && memberName != "floor")
     || argumentCount != 1
     || (argumentType != "f32" && argumentType != "f64")
   ) return Option<NativeStandardCallShape>.none;
@@ -304,7 +304,7 @@ function mathCall(
   parameterModes.push("value");
   parameterTypes.push(argumentType.copyBytes(0, argumentType.byteLength));
   return Option.some(NativeStandardCallShape({
-    name: argumentType == "f32" ? "math.trunc.f32" : "math.trunc.f64",
+    name: `math.${memberName}.${argumentType}`,
     signature: standardSignature(
       move parameterModes,
       move parameterTypes,

@@ -19561,6 +19561,8 @@ function lowerExpressionNode(
           || target == "process.run"
           || target == "math.trunc.f32"
           || target == "math.trunc.f64"
+          || target == "math.floor.f32"
+          || target == "math.floor.f64"
           || target == "console.log"
           || target == "console.write"
           || target == "console.error"
