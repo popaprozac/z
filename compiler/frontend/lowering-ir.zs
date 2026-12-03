@@ -11991,6 +11991,7 @@ function reorderClassConstructionFields(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in ownerName: String,
+  in sourceName: String,
   inout children: Array<usize>,
   inout labels: Array<String>
 ): void throws String {
@@ -11998,7 +11999,9 @@ function reorderClassConstructionFields(
   let orderedLabels = Array<String>();
   let foundOwner = false;
   for (const aggregate of program.aggregates) {
-    if (aggregate.name != ownerName) continue;
+    // A class another module also names is emitted under a private name;
+    // its own module declares it under the name the source spells.
+    if (aggregate.name != ownerName && aggregate.name != sourceName) continue;
     foundOwner = true;
     for (const declaredField of aggregate.fields) {
       let source: usize = 0;
@@ -14548,6 +14551,7 @@ function lowerExpressionNode(
       program,
       importedTypes,
       className,
+      tree.nodes[index].value,
       inout children,
       inout labels
     );

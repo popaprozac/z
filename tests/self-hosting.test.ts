@@ -11581,6 +11581,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // json.encode from a generic body and json.decode of a named struct; the
     // rejection loop below swaps in the types that have no derived codec.
     "tests/fixtures/native-json-derivation-targets.zs",
+    // Three modules each declare a private class Node, a private generic
+    // class Pair, and a private struct Point, and build them by name.
+    "tests/fixtures/native-private-type-collisions/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
