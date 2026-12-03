@@ -17172,6 +17172,8 @@ function lowerExpressionNode(
                 buildsBareOption(tree, argumentInput)
                 || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                   argumentInput, generic.arguments[0])
+                // A closure literal is built from the element's function type.
+                || tree.nodes[argumentInput].kind == ExpressionKind.closureExpression
               ) {
                 argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                   argumentInput, generic.arguments[0], inout output);

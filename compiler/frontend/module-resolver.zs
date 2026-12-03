@@ -11463,6 +11463,26 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
+    if (tree.nodes[calleeIndex].kind == ExpressionKind.indexExpression) {
+      // An element of a closure array, called where it stands (`items[0]()`).
+      const elementType = try inferExpressionNodeType(
+        module, modules, moduleIndex, arena, tree, calleeIndex, inout bindings, inout evidence
+      );
+      const callableElementType = transparentTypeName(modules, moduleIndex, elementType);
+      match (nativeFunctionSignature(callableElementType)) {
+        some(signature) => {
+          recordExpressionResolution(modules, moduleIndex, tree, calleeIndex, callableElementType, inout evidence);
+          const substitutions = Array<NativeValueBinding>();
+          const arguments = callArgumentNodes(children);
+          try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, arguments, signature, "element");
+          return try inferSignatureCallType(
+            module, modules, moduleIndex, arena, tree, calleeIndex, index, arguments, inout bindings,
+            "", "", "element", signature, substitutions, 0, 0, "value", inout evidence
+          );
+        }
+        none => {}
+      }
+    }
     if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression) {
       const callee = tree.nodes[calleeIndex].value.copyBytes(
         0,

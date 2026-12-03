@@ -11998,6 +11998,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
   assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
+  // An element of an Array of function values called where it stands
+  // (`items[0]()`), and a closure literal given to the Array constructor:
+  // Stage 0 says "this expression is not callable".
+  const indexedCallRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-indexed-function-calls.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(indexedCallRun.status, 0, indexedCallRun.stderr);
+  assert.equal(indexedCallRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "got 1\n10 17\n21\npushed\n");
+  // Its argument is checked as any call's: a literal is not a borrowed one
+  // (an internal compiler error before).
+  const indexedCallVariant = resolve(directory, "indexed-call-variant.zs");
+  writeFileSync(indexedCallVariant, readFileSync(resolve(projectRoot, "tests/fixtures/native-indexed-function-calls.zs"), "utf8")
+    .replace("    const one = 1;\n    this.items[0](in one);", "    this.items[0](in 1);"));
+  const indexedCallCheck = spawnSync(driver, ["check", indexedCallVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(indexedCallCheck.status, 1, indexedCallCheck.stderr);
+  assert.ok(indexedCallCheck.stderr.includes(
+    `${indexedCallVariant}:9:19: error: borrowed argument to "element" must be stored or a struct literal`,
+  ), indexedCallCheck.stderr);
   // A closure literal as a struct field, an enum payload field, or a class
   // field of a type another module declares, and pushed straight into an
   // array: Stage 0 keeps closures to direct const bindings.
