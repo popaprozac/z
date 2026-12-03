@@ -2030,6 +2030,12 @@ function mapObjCType(
   typeNames: ReadonlyMap<string, string>,
   objectType: (className: string | null, nullable: boolean) => ForeignObjectType,
 ): ForeignType {
+  // A completion handler's `_Nullable_result` is `_Nullable` to an
+  // Objective-C caller; only Swift's async import tells them apart.
+  type = {
+    qualType: type.qualType?.replace(/\b_Nullable_result\b/g, "_Nullable"),
+    desugaredQualType: type.desugaredQualType?.replace(/\b_Nullable_result\b/g, "_Nullable"),
+  };
   const qualified = type.qualType ?? "";
   const normalizedQualified = qualified
     .replace(/\b(?:const|volatile|__strong|__weak|__unsafe_unretained|__autoreleasing|_(?:Nullable|Nonnull|Null_unspecified))\b/g, "")

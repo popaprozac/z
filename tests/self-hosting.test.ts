@@ -14226,6 +14226,32 @@ test("builds and caches a foreign-header project through the standalone native d
   ].join("\n"));
   const integerMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
   assert.equal(integerMacroCheck.status, 0, integerMacroCheck.stderr);
+  // A completion handler's `_Nullable_result` (WebKit's WK_NULLABLE_RESULT)
+  // may be nil. It used to be imported as a non-null object.
+  const nullableResultProject = resolve(directory, "foreign-nullable-result-project");
+  mkdirSync(nullableResultProject);
+  writeFileSync(
+    resolve(nullableResultProject, "result.h"),
+    "@interface ZResultOwner\n- (void)fetch:(void (^ _Nonnull)(id _Nullable_result value))completionHandler;\n@end\n",
+  );
+  const nullableResultSource = resolve(nullableResultProject, "main.zs");
+  for (const [kept, message] of [
+    ["objc.Object | null", ""],
+    ["objc.Object", ":4:60: error: expected objc.Object, found objc.Object | null"],
+  ] as const) {
+    writeFileSync(nullableResultSource, [
+      'import native from "result.h";',
+      'import objc from "std/objc";',
+      "function use(owner: native.ZResultOwner): void {",
+      `  owner.fetch((value): void => { const kept: ${kept} = value; });`,
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", nullableResultSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+    assert.equal(check.status, message === "" ? 0 : 1, `${kept}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${nullableResultSource}${message}`), `${kept}: ${check.stderr}`);
+  }
 
   const externalProject = resolve(directory, "external-foreign-project");
   const externalShared = resolve(directory, "external-foreign-shared");
