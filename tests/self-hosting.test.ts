@@ -11560,6 +11560,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A class local pushed into an array is shared, not moved: its binding
     // still releases it, so each object's deinit runs exactly once.
     "tests/fixtures/native-array-push-class-release.zs",
+    // A function type spelled with a type parameter inside a generic function
+    // or method: no module names its concrete form, the instance does.
+    "tests/fixtures/native-generic-function-type-arguments.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
