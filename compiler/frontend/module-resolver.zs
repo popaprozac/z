@@ -7449,9 +7449,23 @@ function inferSignatureCallType(
     }
     argumentIndex = argumentIndex + 1;
   }
+  let argumentTypesKnown = true;
+  for (const argumentType of argumentTypes) {
+    if (argumentType.byteLength == 0) argumentTypesKnown = false;
+  }
   for (const typeParameter of signature.typeParameters) {
     const substituted = valueBindingType(substitutions, typeParameter);
-    if (substituted.byteLength == 0) return "";
+    if (substituted.byteLength == 0) {
+      // An argument native cannot type yet leaves the call untyped; a later
+      // check reports that argument.
+      if (!argumentTypesKnown) return "";
+      throw genericCallError(
+        module,
+        tree,
+        calleeIndex,
+        `cannot infer type parameter "${typeParameter}" for "${functionName}"; specify explicit type arguments`
+      );
+    }
   }
   try requireGenericConstraints(
     module,

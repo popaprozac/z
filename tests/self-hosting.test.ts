@@ -11747,6 +11747,37 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${fieldDefaultVariant}:${message}`), `${to}: ${rejection.stderr}`);
   }
+  // A type parameter that only a function-typed argument could bind is not
+  // inferred, in either compiler; native gave the call no type and emitted
+  // its source as written, or stopped with an internal compiler error.
+  const uninferred = resolve(directory, "uninferred-type-parameter.zs");
+  for (const [call, message] of [
+    ["sync(\"save\", save)", '13:15: error: cannot infer type parameter "I" for "sync"; specify explicit type arguments'],
+    ["Holder.sync(\"save\", save)", '13:22: error: cannot infer type parameter "I" for "Holder.sync"; specify explicit type arguments'],
+    ["runIt(in note, save)", '13:15: error: cannot infer type parameter "O" for "runIt"; specify explicit type arguments'],
+  ]) {
+    writeFileSync(uninferred, [
+      "struct Note { title: String; }",
+      "function save(in note: Note): i32 { return 7; }",
+      "function sync<I, O>(name: String, handler: (in input: I) => O): String { return name; }",
+      "function runIt<I, O>(in input: I, handler: (in input: I) => O): boolean { return true; }",
+      "class Holder {",
+      "  static function sync<I, O>(name: String, handler: (in input: I) => O): String { return name; }",
+      "}",
+      "",
+      "",
+      "",
+      "function main(): i32 {",
+      "  const note = Note({ title: \"a\" });",
+      `  const got = ${call};`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const rejection = spawnSync(driver, ["check", uninferred], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${call}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${uninferred}:${message}`), `${call}: ${rejection.stderr}`);
+  }
   // A type with no derived JSON codec is reported at the call that asked for
   // it, as Stage 0 reports it when it emits; it was a C emission failure.
   const jsonTargetSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-json-derivation-targets.zs"), "utf8");
