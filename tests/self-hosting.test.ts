@@ -11772,6 +11772,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${temporaryReceiverVariant}:14:${column}: error: a cleanup-bearing temporary must be bound before borrowing it for a method call`,
     ), `${statement}: ${check.stderr}`);
   }
+  // The same call on a computed value that owns nothing holds the receiver
+  // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
+  // native output is recorded.
+  const computedReceiversRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-computed-receivers.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(computedReceiversRun.status, 0, computedReceiversRun.stderr);
+  assert.equal(computedReceiversRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "made 1", "3 20 2 3", "skipped 8", "made 9", "ran 9", "made 0", "made 1", "made 2",
+    "made 11", "made 12", "made 13", "made 5", "2 698 11 6", "made 20", "14 10 5 -1 41", "",
+  ].join("\n"));
   // f32(x) stops the program when f32 cannot hold the f64 exactly.
   const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
   assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));
