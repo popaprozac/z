@@ -11228,13 +11228,14 @@ function annotatedBindingTypeInArena(
   return Option<String>.none;
 }
 
-function annotatedLocalBindingTypeName(
-  in program: Program,
-  in name: String,
-  useOffset: usize
-): Option<String> {
+// Where the function, constructor, deinitializer, or method holding a source
+// offset starts: the latest one declared at or before it. A lifted frame (a
+// worker or an `on thread.main` block) starts inside the declaration it was
+// lifted from; `liftedFrames` says whether it counts as a declaration.
+function enclosingDeclarationOffset(in program: Program, useOffset: usize, liftedFrames: boolean): usize {
   let ownerOffset: usize = 0;
   for (const declaration of program.functions) {
+    if (!liftedFrames && declaration.liftedFromOffset != 0) continue;
     if (
       declaration.offset <= useOffset
       && declaration.offset >= ownerOffset
@@ -11259,6 +11260,15 @@ function annotatedLocalBindingTypeName(
       }
     }
   }
+  return ownerOffset;
+}
+
+function annotatedLocalBindingTypeName(
+  in program: Program,
+  in name: String,
+  useOffset: usize
+): Option<String> {
+  const ownerOffset = enclosingDeclarationOffset(program, useOffset, true);
   for (const declaration of program.functions) {
     if (declaration.offset != ownerOffset) continue;
     return annotatedBindingTypeInArena(
@@ -11813,12 +11823,17 @@ function namedValueTypeName(
     some(typeName) => return Option.some(move typeName);
     none => {}
   }
+  // A binding of this name in an earlier declaration is another variable.
+  // A lifted frame's use still sees the bindings of the declaration it was
+  // lifted from.
+  const ownerOffset = enclosingDeclarationOffset(program, useOffset, false);
   let resolved = "";
   let resolvedOffset: usize = 0;
   for (const binding of evidence.bindingResolutions) {
     if (
       binding.name == name
       && binding.offset <= useOffset
+      && binding.offset >= ownerOffset
       && (
         resolved.byteLength == 0
         || binding.offset >= resolvedOffset

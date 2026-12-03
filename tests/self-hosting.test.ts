@@ -11605,6 +11605,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Two modules export a class, a struct, a payload enum, and a generic
     // struct under the same four names; a third exports one as an enum.
     "tests/fixtures/native-exported-type-collisions/main.zs",
+    // A local in one declaration named like a function, a constant, or a
+    // differently typed local that a later declaration uses.
+    "tests/fixtures/native-binding-names-across-declarations.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
