@@ -11611,6 +11611,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A class holding an Option of itself, an enum payload that is the
     // class holding the enum, and a struct held by the class it holds.
     "tests/fixtures/native-class-optional-self.zs",
+    // Class references stored by fixed array literals: each is retained,
+    // where the array's cleanup used to release the source's own reference.
+    "tests/fixtures/native-fixed-array-class-elements.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

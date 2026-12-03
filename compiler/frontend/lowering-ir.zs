@@ -14392,7 +14392,9 @@ function lowerExpressionNode(
         shape.elementType,
         inout output
       );
-      children.push(child);
+      // The array owns each element, as a struct owns a field.
+      children.push(try wrapOwnedStorage(program, importedTypes, tree, childInput,
+        shape.elementType, child, inout output));
     }
     return pushExpression(
       inout output,
@@ -21197,7 +21199,9 @@ function lowerExpressionExpected(
             shape.elementType,
             inout output
           );
-          children.push(child);
+          // The array owns each element, as a struct owns a field.
+          children.push(try wrapOwnedStorage(program, importedTypes, tree, childInput,
+            shape.elementType, child, inout output));
         }
         return pushExpression(
           inout output,
