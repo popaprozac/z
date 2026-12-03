@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { pruneStage1Libraries } from "./stage1-library-cache";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -1867,6 +1868,7 @@ function prepareStage1ParserLibrary(projectRoot: string, bridgePath: string): Pr
   const outputStem = `stage1-${basename(bridgePath, ".zs")}-${fingerprint.slice(0, 20)}`;
   const libraryPath = join(projectRoot, ".z-cache", `${outputStem}${nativeLibraryExtension()}`);
   if (existsSync(libraryPath)) {
+    utimesSync(libraryPath, new Date(), new Date());
     return { libraryPath, cacheHit: true, prepareMilliseconds: performance.now() - started };
   }
 
@@ -1874,6 +1876,7 @@ function prepareStage1ParserLibrary(projectRoot: string, bridgePath: string): Pr
   const artifact = compileToNative(bridgeSource, bridgePath);
   for (const warning of artifact.warnings) console.error(formatDiagnostic(warning, bridgeSource));
   const builtPath = buildNativeLibrary(bridgePath, artifact, outputStem);
+  pruneStage1Libraries(join(projectRoot, ".z-cache"), `stage1-${basename(bridgePath, ".zs")}-`);
   return { libraryPath: builtPath, cacheHit: false, prepareMilliseconds: performance.now() - started };
 }
 
@@ -1886,6 +1889,7 @@ function prepareSelfHostedStage1StringLibrary(
   const outputStem = `stage1-self-hosted-strings-${fingerprint.slice(0, 20)}`;
   const libraryPath = join(projectRoot, ".z-cache", `${outputStem}${nativeLibraryExtension()}`);
   if (existsSync(libraryPath)) {
+    utimesSync(libraryPath, new Date(), new Date());
     return { libraryPath, cacheHit: true, prepareMilliseconds: performance.now() - started };
   }
 
@@ -1925,6 +1929,7 @@ function prepareSelfHostedStage1StringLibrary(
       + `first differing byte ${mismatch}`,
     );
   }
+  pruneStage1Libraries(join(projectRoot, ".z-cache"), "stage1-self-hosted-strings-");
   return { libraryPath: builtPath, cacheHit: false, prepareMilliseconds: performance.now() - started };
 }
 

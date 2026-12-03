@@ -41,6 +41,7 @@ export const testTiers: Readonly<Record<string, TestTier>> = {
       "tests/native-checked-indexing.test.ts",
       "tests/program-metadata.test.ts",
       "tests/test-tiers.test.ts",
+      "tests/stage1-library-cache.test.ts",
     ],
   },
   "native-interop": {
