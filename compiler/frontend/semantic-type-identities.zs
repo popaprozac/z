@@ -586,7 +586,12 @@ function localTypeSpelling(
       match (in modules[moduleIndex].symbols[symbolIndex].targetModule) {
         some(target) => {
           if (target == location.moduleIndex) {
-            return `${modules[moduleIndex].symbols[symbolIndex].name}.${targetName}`;
+            // A name the namespace does not show (a private trait in a
+            // public signature) keeps its hidden identity below.
+            match (visibleTypeLocation(modules, location.moduleIndex, moduleIndex, targetName)) {
+              some(_) => return `${modules[moduleIndex].symbols[symbolIndex].name}.${targetName}`;
+              none => {}
+            }
           }
         }
         none => {}

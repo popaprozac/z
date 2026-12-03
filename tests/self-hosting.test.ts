@@ -11660,6 +11660,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A payload-free variant of an enum named through a namespace import,
     // beside a field that shares the enum's name.
     "tests/fixtures/native-namespace-enum-variants/main.zs",
+    // Types a module keeps private (a struct, an enum, a trait) reached
+    // through its exported functions, with a namespace import of it too.
+    "tests/fixtures/native-private-namespace-types/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
