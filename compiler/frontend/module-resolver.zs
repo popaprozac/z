@@ -1987,6 +1987,26 @@ function importedStandardType(
   return false;
 }
 
+// Whether an Objective-C parameter's native spelling is a block whose own
+// declarator is nullable: `void (^ _Nullable)(int)`.
+function nativeTypeIsNullableObjCBlock(in nativeType: String): boolean {
+  let index: usize = 0;
+  while (index + 1 < nativeType.byteLength) {
+    if (nativeType.byteAt(index) == 40 && nativeType.byteAt(index + 1) == 94) {
+      // The declarator ends at its `)`.
+      let position = index + 2;
+      while (position + 9 <= nativeType.byteLength && nativeType.byteAt(position) != 41) {
+        const word = nativeType.copyBytes(position, position + 9);
+        if (word == "_Nullable") return true;
+        position = position + 1;
+      }
+      return false;
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
 // A misuse of the std/test imports `expect` and `fail`.
 function testUseError(
   in module: ParsedModule,
@@ -8281,6 +8301,12 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
+    // `const e = expect;`: a std/test import is called where it is named,
+    // and is not a value.
+    if (namesTestImport(module, tree, index, bindings, "expect")) throw testUseError(module, tree, index,
+      "expect must be called and completed with a matcher");
+    if (namesTestImport(module, tree, index, bindings, "fail")) throw testUseError(module, tree, index,
+      "fail must be called with a failure message");
     try requireInitializedBinding(module, tree, index, bindings, lookup);
     return "";
   }
@@ -10915,6 +10941,16 @@ function inferExpressionNodeKind(
       try requireTestBody(module, tree, index, bindings);
       if (children.length != 2) throw testUseError(module, tree, index,
         `fail expects 1 message, received ${children.length - 1}`);
+      // The message is a String, as in Stage 0; lowering borrows it.
+      let messageInput = children[1];
+      if (tree.nodes[messageInput].kind == ExpressionKind.argumentReferenceExpression
+        && tree.nodes[messageInput].value == "in" && tree.nodes[messageInput].children.length == 1) {
+        messageInput = tree.nodes[messageInput].children[0];
+      }
+      const messageType = try inferExpressionNodeType(module, modules, moduleIndex, arena,
+        tree, messageInput, inout bindings, inout evidence);
+      try requireExpressionType(module, modules, moduleIndex, tree, messageInput, "String", messageType);
+      return "void";
     }
     // The matcher call below reads `expect(value)` itself, so one inferred
     // here has no matcher.
@@ -11462,6 +11498,26 @@ function inferExpressionNodeKind(
         }
       }
       none => {}
+    }
+    if (tree.nodes[calleeIndex].kind == ExpressionKind.indexExpression) {
+      // An element of a closure array, called where it stands (`items[0]()`).
+      const elementType = try inferExpressionNodeType(
+        module, modules, moduleIndex, arena, tree, calleeIndex, inout bindings, inout evidence
+      );
+      const callableElementType = transparentTypeName(modules, moduleIndex, elementType);
+      match (nativeFunctionSignature(callableElementType)) {
+        some(signature) => {
+          recordExpressionResolution(modules, moduleIndex, tree, calleeIndex, callableElementType, inout evidence);
+          const substitutions = Array<NativeValueBinding>();
+          const arguments = callArgumentNodes(children);
+          try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, arguments, signature, "element");
+          return try inferSignatureCallType(
+            module, modules, moduleIndex, arena, tree, calleeIndex, index, arguments, inout bindings,
+            "", "", "element", signature, substitutions, 0, 0, "value", inout evidence
+          );
+        }
+        none => {}
+      }
     }
     if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression) {
       const callee = tree.nodes[calleeIndex].value.copyBytes(
@@ -14583,8 +14639,22 @@ function inferExpressionNodeKind(
               requiredAffinity,
               `method "${method.ownerName}.${method.name}"`
             );
-            const callableSignature = methodCallableSignature(method);
+            let callableSignature = methodCallableSignature(method);
             const argumentNodes = callArgumentNodes(children);
+            // A block parameter the header declares `_Nullable` takes the
+            // literal `null`. A function type has no null, so that argument
+            // is checked as a nullable object, and lowering passes `nil`.
+            if (callableSignature.parameterTypes.length == method.objectiveCParameterNativeTypes.length) {
+              let blockParameter: usize = 0;
+              while (blockParameter < argumentNodes.length
+                && blockParameter < callableSignature.parameterTypes.length) {
+                if (
+                  tree.nodes[argumentNodes[blockParameter]].kind == ExpressionKind.nullExpression
+                  && nativeTypeIsNullableObjCBlock(method.objectiveCParameterNativeTypes[blockParameter])
+                ) callableSignature.parameterTypes[blockParameter] = `${nativeObjCObjectTypeName} | null`;
+                blockParameter = blockParameter + 1;
+              }
+            }
             let callKind = staticMethod ? "staticMethod" : "method";
             const nativeBase = valueBindingType(bindings, "__z_native_objc_subclass_base");
             if (nativeBase.byteLength > 0 && method.objectiveCSelector.byteLength == 0) {

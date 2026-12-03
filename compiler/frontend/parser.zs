@@ -181,6 +181,8 @@ export struct ExpressionNode {
   offset: usize;
   line: usize;
   column: usize;
+  // A call or `new` expression: the offset just past its closing `)`.
+  endOffset: usize = 0;
   syntheticPackageIdentity: String = "";
   // Set on a node lowering makes or retypes: its type, where no checker
   // evidence at its position says so.
@@ -1742,11 +1744,12 @@ function parsePrimaryTree(
         if (!takeIf(tokens, inout current, TokenKind.comma)) break;
       }
     }
+    const newClose = tokens[current].offset;
     try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after a class initializer");
     const typeName = type.name.copyBytes(0, type.name.byteLength);
     let typeReferences = Array<TypeReference>();
     typeReferences.push(type);
-    return pushExpressionNodeWithTypes(
+    const created = pushExpressionNodeWithTypes(
       inout nodes,
       ExpressionKind.newExpression,
       typeName,
@@ -1755,6 +1758,8 @@ function parsePrimaryTree(
       typeReferences,
       start
     );
+    nodes[created].endOffset = newClose + 1;
+    return created;
   }
   if (
     start.kind == TokenKind.weakKeyword
@@ -2164,6 +2169,7 @@ function parsePostfixTree(
           if (!takeIf(tokens, inout current, TokenKind.comma)) break;
         }
       }
+      const callClose = tokens[current].offset;
       try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after call arguments");
       root = pushExpressionNode(
         inout nodes,
@@ -2173,6 +2179,7 @@ function parsePostfixTree(
         labels,
         call
       );
+      nodes[root].endOffset = callClose + 1;
       continue;
     }
     if (tokens[current].kind == TokenKind.leftBracket) {
@@ -3479,6 +3486,18 @@ function parseTestDeclaration(
   if (start.text != "test") throw fail(start, "expected a test declaration");
   const displayName = try expect(tokens, inout current, TokenKind.string, "a test name string after `test`");
   if (displayName.text.byteLength == 0) throw fail(displayName, "a test name cannot be empty");
+  // `on thread.main` lets the body call main-thread code; the runner already
+  // calls every test on the process main thread.
+  let executorAffinity = "";
+  if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
+    const executor = try expect(tokens, inout current, TokenKind.identifier, "`thread` after `on`");
+    try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
+    const member = try expect(tokens, inout current, TokenKind.identifier, "`main` after `thread.`");
+    if (executor.text != "thread" || member.text != "main") {
+      throw fail(executor, "a test can only run `on thread.main`");
+    }
+    executorAffinity = "thread.main";
+  }
   let bodyNodes = Array<Statement>();
   const bodyRoots = try parseProjectedBlock(
     tokens,
@@ -3511,7 +3530,7 @@ function parseTestDeclaration(
       line: start.line,
       column: start.column,
     })),
-    executorAffinity: "",
+    executorAffinity,
     threadContract: "",
     body: StatementArena({ nodes: bodyNodes, roots: bodyRoots }),
     offset: start.offset,

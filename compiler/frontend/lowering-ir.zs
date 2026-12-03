@@ -2741,6 +2741,26 @@ function appendGenericFunctionUse(
   }
 }
 
+// The type arguments of a call in a generic body, once the body's instance
+// has its own: substituted, then spelled as the module that asked for the
+// instance spells them. The body names `Wire<T>` in its own module, where
+// `Wire` may be a name the asking module does not have, or has for another
+// type.
+function consumerSpelledArguments(
+  in graph: ModuleGraph,
+  bodyModuleIndex: usize,
+  consumerModuleIndex: usize,
+  in arguments: Array<String>,
+  in substitutions: Array<NativeValueBinding>
+): Array<String> {
+  let spelled = Array<String>();
+  for (const argument of arguments) {
+    const substituted = substituteGenericType(argument, substitutions);
+    spelled.push(rebaseTypeName(graph.modules, bodyModuleIndex, consumerModuleIndex, substituted));
+  }
+  return spelled;
+}
+
 function collectGenericFunctionUses(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph,
@@ -2866,13 +2886,9 @@ function collectGenericFunctionUses(
         || resolution.callableTypeParameterCount == 0
         || !bodyContainsCallResolution(method.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, methodOwnerModuleIndex, methodUse.consumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericFunctionUse(
         graph,
         methodUse.consumerModuleIndex,
@@ -2941,13 +2957,9 @@ function collectGenericFunctionUses(
         || resolution.callableTypeParameterCount == 0
         || !bodyContainsCallResolution(declaration.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, ownerModuleIndex, demandConsumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericFunctionUse(
         graph,
         demandConsumerModuleIndex,
@@ -3201,13 +3213,9 @@ function closeGenericMethodDemandGraph(
         )
         || !bodyContainsCallResolution(declaration.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, ownerModuleIndex, functionUse.consumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericMethodUseForResolution(
         graph,
         functionUse.consumerModuleIndex,
@@ -3306,13 +3314,9 @@ function closeGenericMethodDemandGraph(
         )
         || !bodyContainsCallResolution(method.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, ownerModuleIndex, methodConsumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericMethodUseForResolution(
         graph,
         methodConsumerModuleIndex,
@@ -9533,6 +9537,8 @@ function lowerObjectiveCMessageCall(
       && nativeTypeIsObjectiveCBlock(
         parameterNativeTypes[argument - 1]
       )
+      // `null` for a nullable block is passed as nil, not wrapped.
+      && tree.nodes[argumentInput].kind != ExpressionKind.nullExpression
     ) {
       const parameterType = try lowerModuleTypeName(
         program,
@@ -17168,6 +17174,8 @@ function lowerExpressionNode(
                 buildsBareOption(tree, argumentInput)
                 || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                   argumentInput, generic.arguments[0])
+                // A closure literal is built from the element's function type.
+                || tree.nodes[argumentInput].kind == ExpressionKind.closureExpression
               ) {
                 argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                   argumentInput, generic.arguments[0], inout output);
@@ -19293,6 +19301,7 @@ function lowerExpressionNode(
           && nativeTypeIsObjectiveCBlock(
             parameterNativeTypes[argument - 1]
           )
+          && tree.nodes[argumentInput].kind != ExpressionKind.nullExpression
         ) {
           const parameterType = try lowerModuleTypeName(
             program,
@@ -21654,6 +21663,19 @@ function lowerExpressionExpected(
           const enclosingParameter = try enclosingClosureParameterCapture(
             program, importedTypes, evidence, tree, index, candidate
           );
+          // An imported class or namespace (`AppKit.NSApplication`) names no
+          // binding: it is not a lexical capture, as in resolveCallableCaptures.
+          let namesBinding = true;
+          match (in enclosingParameter) {
+            some(_) => {}
+            none => if (output[scan].labels.length == 0 || output[scan].labels[0].byteLength == 0) {
+              match (namedValueTypeName(program, evidence, "", candidate, closureOffset)) {
+                some(_) => {}
+                none => namesBinding = false;
+              }
+            }
+          }
+          if (!namesBinding) continue;
           const captureType = match (enclosingParameter) {
             some(parameterCapture) => {
               captureSourceModes.push(parameterCapture.mutableBinding ? "inout" : "in");
@@ -39964,6 +39986,9 @@ function appendLoweredProgramBody(
     }
   }
 
+  // An instance's layout names its fields' types, so a function-typed field
+  // needs its type declared even when this program never builds one.
+  const instanceAliasTargets = collectModuleCallableAliasTargets(program, importedTypes);
   for (const use of genericStructUses) {
     if (use.consumerModuleIndex != moduleIndex) continue;
     for (const field of use.fields) {
@@ -39978,6 +40003,13 @@ function appendLoweredProgramBody(
         inout sets,
         inout enums,
         inout structs
+      );
+      try collectProgramFunctionTypeName(
+        program,
+        importedTypes,
+        instanceAliasTargets,
+        field.typeName,
+        inout functionTypes
       );
     }
   }

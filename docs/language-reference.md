@@ -641,6 +641,10 @@ cleanup and end only the current test; the runner continues with later tests.
 Cleanup-bearing expression results must be bound before they are checked, and
 tests do not gain an implicit source-level `throws` channel.
 
+`test "name" on thread.main { ... }` makes the body main-thread code, so it may
+use main-thread classes, functions, and callables. `on thread.main` is the only
+executor a test accepts, and only the native compiler parses it.
+
 Ordinary builds exclude test declarations and their helper machinery
 completely. `z test <file.zs>` discovers the tests in that module and its
 project-owned import graph, emits a native runner, and executes it. The first

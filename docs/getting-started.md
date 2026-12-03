@@ -321,7 +321,10 @@ materializes demanded generic ARC classes with synthesized allocation,
 specialized instance methods, atomic retain/release, custom cleanup, and
 ownership-bearing fields. Native failures are held
 until stage zero succeeds, so enabling the hybrid does not displace the existing
-diagnostic.
+diagnostic. The hybrid loads the native frontend as a shared library that it
+builds under `.z-cache/stage1-*`, named by a fingerprint of `compiler/src` and
+`compiler/frontend`; after building a new one it keeps the three most recently
+used builds of each kind and removes the rest.
 
 ## Source modules
 

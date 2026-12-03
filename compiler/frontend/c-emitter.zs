@@ -824,6 +824,32 @@ function objectiveCBlockNativeParameterTypes(
   return types;
 }
 
+// The result a block's native spelling names: `NSComparisonResult` in
+// `NSComparisonResult (^ _Nonnull)(id, id)`; "" when there is none.
+function objectiveCBlockNativeResultType(in nativeType: String): String {
+  let caret: usize = 0;
+  while (
+    caret + 1 < nativeType.byteLength
+    && (nativeType.byteAt(caret) != 40 || nativeType.byteAt(caret + 1) != 94)
+  ) {
+    caret = caret + 1;
+  }
+  if (caret + 1 >= nativeType.byteLength) return "";
+  return trimmedNativeTypeSlice(nativeType, 0, caret);
+}
+
+// A boolean or a number: passed by value, with a C spelling that may differ
+// from the header's for the same width.
+function loweredTypeIsCScalar(in type: LoweredType): boolean {
+  return type.kind == LoweredTypeKind.booleanType
+    || type.kind == LoweredTypeKind.i8Type || type.kind == LoweredTypeKind.i16Type
+    || type.kind == LoweredTypeKind.i32Type || type.kind == LoweredTypeKind.i64Type
+    || type.kind == LoweredTypeKind.u8Type || type.kind == LoweredTypeKind.u16Type
+    || type.kind == LoweredTypeKind.u32Type || type.kind == LoweredTypeKind.u64Type
+    || type.kind == LoweredTypeKind.isizeType || type.kind == LoweredTypeKind.usizeType
+    || type.kind == LoweredTypeKind.f32Type || type.kind == LoweredTypeKind.f64Type;
+}
+
 function callableCaptureLiveFlag(in name: String): String {
   return `_z_stage1_live_${name}`;
 }
@@ -844,7 +870,11 @@ function callableCaptureCType(
       expression.closureCaptureModes[index] == "in"
       || expression.closureCaptureModes[index] == "view"
     ) return `${type} const *`;
-    if (expression.closureCaptureModes[index] == "inout") return `${type} *`;
+    // ARC needs the ownership of an assigned Objective-C slot spelled out.
+    if (expression.closureCaptureModes[index] == "inout") {
+      return expression.captureTypes[index].kind == LoweredTypeKind.foreignObjCType
+        ? `${type} __strong *` : `${type} *`;
+    }
   }
   return type;
 }
@@ -5322,19 +5352,28 @@ function programUsesCxxMoves(in program: LoweredProgram): boolean {
   return false;
 }
 
-// A binding read by name. One that `instanceof` narrowed is cast to the
-// proved class: the binding's storage keeps its declared type.
+// A read that `instanceof` narrowed is cast to the proved class: the
+// binding's storage, and a closure's capture of it, keeps its declared type.
+// Opens the cast; the caller closes it with ")" after the read.
+function appendNarrowedReadCast(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): boolean {
+  if (declaration.expressions[index].objectiveCNarrowedClass.byteLength == 0) return false;
+  output.append("((");
+  output.append(declaration.expressions[index].objectiveCNarrowedClass);
+  output.append(" *)");
+  return true;
+}
+
+// A binding read by name.
 function appendBindingRead(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   index: usize
 ): void {
-  const narrowed = declaration.expressions[index].objectiveCNarrowedClass.byteLength > 0;
-  if (narrowed) {
-    output.append("((");
-    output.append(declaration.expressions[index].objectiveCNarrowedClass);
-    output.append(" *)");
-  }
+  const narrowed = appendNarrowedReadCast(inout output, declaration, index);
   appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
   if (narrowed) output.append(")");
 }
@@ -5464,6 +5503,7 @@ function appendExpression(
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.closureCaptureValue) {
+    const narrowed = appendNarrowedReadCast(inout output, declaration, index);
     output.append("(");
     if (
       declaration.expressions[index].labels[0] != "value"
@@ -5472,6 +5512,7 @@ function appendExpression(
     output.append("_z_stage1_callable_environment->");
     appendCBindingName(inout output, declaration.expressions[index].value);
     output.append(")");
+    if (narrowed) output.append(")");
     return;
   }
   if (
@@ -5523,6 +5564,14 @@ function appendExpression(
         const pointer = modeIndex < declaration.expressions[index].closureCaptureModes.length
           && declaration.expressions[index].closureCaptureModes[modeIndex] != "value"
           && declaration.expressions[index].closureCaptureModes[modeIndex] != "view";
+        // An Objective-C capture is typed by its first use, which is the
+        // proved class when `instanceof` narrowed it: the binding's storage,
+        // of its declared class, is passed as that class.
+        if (declaration.expressions[index].captureTypes[modeIndex].kind == LoweredTypeKind.foreignObjCType) {
+          output.append("(");
+          output.append(try callableCaptureCType(declaration.expressions[index], modeIndex));
+          output.append(")");
+        }
         if (pointer) output.append("&(");
         try appendExpression(inout output, declaration, value);
         if (pointer) output.append(")");
@@ -5575,9 +5624,11 @@ function appendExpression(
       appendBindingRead(inout output, declaration, index);
       return;
     }
+    const narrowed = appendNarrowedReadCast(inout output, declaration, index);
     output.append("(*");
     appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
     output.append(")");
+    if (narrowed) output.append(")");
     return;
   }
   if (
@@ -16445,13 +16496,31 @@ function appendObjCBlockArgumentHelpers(
       output.append("(Z_");
       output.append(functionType.name);
       output.append(" value) {\n  ZStage1ObjCClosureBox *box = [[ZStage1ObjCClosureBox alloc] initConsumingContext:value.context releaseFunction:value.release];\n  return ^");
-      const returnType = try cType(functionType.returnType);
-      output.append(returnType);
+      // A scalar is spelled as the header spells it: the block's type must
+      // match the parameter's exactly, and `NSModalResponse` (a `long`) is
+      // not Z's i64 (`int64_t`, a `long long`).
+      const nativeParameters = try objectiveCBlockNativeParameterTypes(
+        expression.objectiveCBlockNativeType
+      );
+      const nativeResult = objectiveCBlockNativeResultType(
+        expression.objectiveCBlockNativeType
+      );
+      if (loweredTypeIsCScalar(functionType.returnType) && nativeResult.byteLength > 0) {
+        output.append(nativeResult);
+      } else output.append(try cType(functionType.returnType));
       output.append("(");
       let parameter: usize = 0;
       while (parameter < functionType.parameters.length) {
         if (parameter > 0) output.append(", ");
-        try appendCallableParameterDeclaration(
+        if (
+          functionType.parameters[parameter].mode == LoweredParameterMode.value
+          && loweredTypeIsCScalar(functionType.parameters[parameter].type)
+          && nativeParameters.length == functionType.parameters.length
+        ) {
+          output.append(nativeParameters[parameter]);
+          output.append(" ");
+          appendCBindingName(inout output, `argument${parameter}`);
+        } else try appendCallableParameterDeclaration(
           inout output,
           functionType.parameters[parameter],
           `argument${parameter}`

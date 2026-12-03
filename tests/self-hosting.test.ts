@@ -4432,7 +4432,7 @@ test("keeps native test expectations in parser and semantic parity", () => {
   );
   assert.match(
     result.stdout,
-    /uses 9 expression native-authoritative contracts/,
+    /uses 10 expression native-authoritative contracts/,
   );
 });
 
@@ -9291,7 +9291,11 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     { encoding: "utf8" },
   );
   assert.equal(stage0Metadata.status, 0, stage0Metadata.stderr);
-  assert.deepEqual(decodedMetadata, JSON.parse(stage0Metadata.stdout));
+  // A call entry's `end` (just past its closing parenthesis) is native only:
+  // Stage 0 is frozen. Everything else matches.
+  const withoutEnds = (document: unknown) =>
+    JSON.parse(JSON.stringify(document, (key, value) => key === "end" ? undefined : value));
+  assert.deepEqual(withoutEnds(decodedMetadata), JSON.parse(stage0Metadata.stdout));
   const registerMetadata = decodedMetadata.modules[0].calls.find(
     (call: { target: { name: string } }) => call.target.name === "register",
   );
@@ -9299,6 +9303,8 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     { kind: "string", type: "String", value: "notes" },
     { kind: "other", type: "MetadataService" },
   ]);
+  const metadataFixtureSource = readFileSync(resolve(projectRoot, "tests/fixtures/self-host-program-metadata.zs"), "utf8");
+  assert.equal(metadataFixtureSource.slice(registerMetadata.offset, registerMetadata.end), '("notes", MetadataService())');
 
   const constructorFixture = resolve(
     projectRoot,
@@ -9336,9 +9342,10 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     stage0ConstructorMetadata.stderr,
   );
   assert.deepEqual(
-    decodedConstructorMetadata,
+    withoutEnds(decodedConstructorMetadata),
     JSON.parse(stage0ConstructorMetadata.stdout),
   );
+  assert.equal(readFileSync(constructorFixture, "utf8").slice(constructorCall.offset, constructorCall.end), 'new Application("Notes")');
 
   const aliasConstructorFixture = resolve(
     projectRoot,
@@ -9371,7 +9378,7 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     stage0AliasConstructorMetadata.stderr,
   );
   assert.deepEqual(
-    decodedAliasConstructorMetadata,
+    withoutEnds(decodedAliasConstructorMetadata),
     JSON.parse(stage0AliasConstructorMetadata.stdout),
   );
 
@@ -9639,6 +9646,47 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     "test an operand that lends a template ... ok",
     "test result: FAILED. 6 passed; 1 failed", "",
   ].join("\n"));
+
+  // `test "name" on thread.main` is main-thread code, so it may use
+  // main-thread classes, functions, and callables; a test without it may
+  // not. Stage 0 is frozen and does not parse it.
+  const mainThreadTests = spawnSync(
+    executable,
+    ["test", resolve(projectRoot, "tests/fixtures/native-main-thread-tests.zs")],
+    { encoding: "utf8" },
+  );
+  assert.equal(mainThreadTests.status, 1, mainThreadTests.stderr);
+  assert.equal(mainThreadTests.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "").replace(/^.*(?=native-main-thread-tests\.zs:)/m, ""), [
+    "running 3 tests",
+    "test a main-thread class in a test ... ok",
+    "test an ordinary test beside it ... ok",
+    "test a failing main-thread test ... FAILED",
+    "native-main-thread-tests.zs:28:3: expected main to equal other",
+    "test result: FAILED. 2 passed; 1 failed", "",
+  ].join("\n"));
+  const mainThreadTestFile = resolve(directory, "main-thread-test.zs");
+  for (const [executor, message] of [
+    ["", "9:20: error[Z0711]: function \"hello\" requires thread.main executor context"],
+    [" on thread.any", "8:16: error: a test can only run `on thread.main`"],
+  ]) {
+    writeFileSync(mainThreadTestFile, [
+      "import { expect } from \"std/test\";",
+      "",
+      "function hello(): String on thread.main {",
+      "  return \"main\";",
+      "}",
+      "",
+      "",
+      `test "main"${executor} {`,
+      "  const got = hello();",
+      "  expect(got).toEqual(\"main\");",
+      "}",
+      "",
+    ].join("\n"));
+    const result = spawnSync(executable, ["test", mainThreadTestFile], { encoding: "utf8", timeout: 30_000 });
+    assert.equal(result.status, 1, executor);
+    assert.ok(result.stderr.includes(`${mainThreadTestFile}:${message}`), result.stderr);
+  }
 
   const noNativeTests = spawnSync(
     executable,
@@ -11663,6 +11711,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Types a module keeps private (a struct, an enum, a trait) reached
     // through its exported functions, with a namespace import of it too.
     "tests/fixtures/native-private-namespace-types/main.zs",
+    // A generic function or method of another module asks the derived JSON
+    // codecs for its own generic struct (`Wire<T>`); the inner demand was
+    // spelled as if in the asking module, which may have its own `Wire`.
+    "tests/fixtures/native-generic-json-across-modules/main.zs",
+    "tests/fixtures/native-generic-json-across-modules/nested.zs",
+    // A generic class instance named only in a signature, whose field has a
+    // function type: the instance's layout used that type undeclared.
+    "tests/fixtures/native-generic-function-fields/main.zs",
+    "tests/fixtures/native-generic-function-fields/local.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11921,7 +11978,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["test \"t\" {\n  expect(1).toEqual(1, 2);\n}", "3:20", "toEqual expects 1 value, received 2"],
     ["test \"t\" {\n  fail();\n}", "3:7", "fail expects 1 message, received 0"],
     ["test \"t\" {\n  fail(\"a\", \"b\");\n}", "3:7", "fail expects 1 message, received 2"],
+    // Neither import is a value: one bound or passed on had no type, an
+    // internal compiler error in lowering.
+    ["test \"t\" {\n  const e = expect;\n}", "3:13", "expect must be called and completed with a matcher"],
+    ["test \"t\" {\n  const f = fail;\n}", "3:13", "fail must be called with a failure message"],
+    ["function take(value: i32): void {}\ntest \"t\" {\n  take(expect);\n}", "4:8", "expect must be called and completed with a matcher"],
     ["test \"t\" {\n  const steps = [1, 2];\n  for (const step of steps) { if (step == 2) { expect(step).toEqual(2); } }\n  while (steps.length > 2) { fail(\"long\"); }\n}", "", ""],
+    ["test \"t\" {\n  const reason = \"named\";\n  if (reason.byteLength > 9) fail(reason);\n  if (reason.byteLength > 8) fail(in reason);\n  if (reason.byteLength > 7) fail(`long ${reason}`);\n}", "", ""],
   ] as const) {
     writeFileSync(testUseVariant, `import { expect, fail } from "std/test";\n${body}\n`);
     const check = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -11930,6 +11993,11 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${testUseVariant}:${position}: error[Z0901]: ${message}`,
     ), `${body}: ${check.stderr}`);
   }
+  // `fail`'s message is a String; a number used to reach clang as one.
+  writeFileSync(testUseVariant, "import { fail } from \"std/test\";\ntest \"t\" {\n  fail(3);\n}\n");
+  const failMessageCheck = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(failMessageCheck.status, 1, failMessageCheck.stderr);
+  assert.ok(failMessageCheck.stderr.includes(`${testUseVariant}:3:8: error: expected String, found i32`), failMessageCheck.stderr);
   // Every value type has a closed method surface. An unknown method on an
   // Option, a Result, an enum, a number, a boolean, a fixed array, or a
   // function value is refused at check, as on a struct, a String, and an
@@ -11993,6 +12061,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
   assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
+  // An element of an Array of function values called where it stands
+  // (`items[0]()`), and a closure literal given to the Array constructor:
+  // Stage 0 says "this expression is not callable".
+  const indexedCallRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-indexed-function-calls.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(indexedCallRun.status, 0, indexedCallRun.stderr);
+  assert.equal(indexedCallRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "got 1\n10 17\n21\npushed\n");
+  // Its argument is checked as any call's: a literal is not a borrowed one
+  // (an internal compiler error before).
+  const indexedCallVariant = resolve(directory, "indexed-call-variant.zs");
+  writeFileSync(indexedCallVariant, readFileSync(resolve(projectRoot, "tests/fixtures/native-indexed-function-calls.zs"), "utf8")
+    .replace("    const one = 1;\n    this.items[0](in one);", "    this.items[0](in 1);"));
+  const indexedCallCheck = spawnSync(driver, ["check", indexedCallVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(indexedCallCheck.status, 1, indexedCallCheck.stderr);
+  assert.ok(indexedCallCheck.stderr.includes(
+    `${indexedCallVariant}:9:19: error: borrowed argument to "element" must be stored or a struct literal`,
+  ), indexedCallCheck.stderr);
   // A closure literal as a struct field, an enum payload field, or a class
   // field of a type another module declares, and pushed straight into an
   // array: Stage 0 keeps closures to direct const bindings.
@@ -12424,6 +12510,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `instanceof` narrows a local stored as a typed superclass. Stage 0
       // emits the read uncast, which clang rejects.
       ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // The same narrowing through a closure's capture, and a captured `let`
+      // a closure assigns. The capture was passed as the storage's class
+      // where the closure took the proved one, a narrowed read through it
+      // was not cast, and the assigned slot had no ownership: clang refused
+      // all three. The last line counts the tracked objects alive.
+      ["tests/fixtures/native-objc-closure-captures.zs", [
+        "5 6 7 8 9 10 11 12", "-1 -1 -1 -1 -1 -1 -1 -1", "7 57 -1 5 7", "94 3", "",
+      ].join("\n")],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
@@ -12440,6 +12534,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "named 20 item 19 20", "named pop item 19 20", "after named 0",
         "nested 10 9 10", "after nested 0", "",
       ].join("\n")],
+      // `null` for a block parameter the header declares `_Nullable`, also
+      // behind an attribute macro; Stage 0 requires an inline closure.
+      ["tests/fixtures/native-objc-null-block-arguments.zs", "0 5\ngot 4\n1\ngot 7\n8\ngot 9\n2\n"],
+      // Block parameters and results spelled through scalar typedefs such as
+      // NSInteger; the block literal used Z's own C types, which clang
+      // refuses as a different block type.
+      ["tests/fixtures/native-objc-block-scalar-typedefs.zs", "asked\nended 7\nasker done\nscore 42\ncheck true\n"],
+      // An expression-bodied closure naming an imported class; the class
+      // name was taken for a captured local.
+      ["tests/fixtures/native-objc-closure-class-references.zs", "42\ntrue\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -12447,6 +12551,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.equal(blockRun.status, 0, `${fixture}: ${blockRun.stderr}`);
       assert.equal(blockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, fixture);
     }
+    // A block parameter the header does not declare `_Nullable` still takes
+    // no `null`.
+    const requiredBlock = resolve(directory, "required-block.zs");
+    writeFileSync(requiredBlock, [
+      `import native from "${resolve(projectRoot, "tests/fixtures/native-objc-null-block-arguments.h")}";`,
+      "function main(): i32 {",
+      "  const taker = native.ZBlockTaker.alloc().init();",
+      "  return taker.required(null);",
+      "}",
+      "",
+    ].join("\n"));
+    const requiredBlockCheck = spawnSync(driver, ["check", requiredBlock], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(requiredBlockCheck.status, 1, requiredBlockCheck.stderr);
+    assert.ok(requiredBlockCheck.stderr.includes(
+      `${requiredBlock}:4:25: error: expected (value0: i32) => void, found null`,
+    ), requiredBlockCheck.stderr);
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
