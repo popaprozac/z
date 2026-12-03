@@ -835,7 +835,6 @@ function collectObjectiveCProtocolAdapter(
     ownerSymbolIndex
   ].name;
   const ownerEmittedName = privateTypeNeedsMangle(
-    parsed[ownerModuleIndex].program,
     privateTypeCollisionNames,
     ownerSourceName
   )
@@ -897,7 +896,6 @@ function collectObjectiveCRegistrations(
       plan.ownerSymbolIndex
     ].name;
     const ownerEmittedName = privateTypeNeedsMangle(
-      parsed[plan.ownerModuleIndex].program,
       privateTypeCollisionNames,
       ownerSourceName
     )
@@ -973,7 +971,6 @@ function collectObjectiveCRegistrations(
       plan.ownerSymbolIndex
     ].name;
     const ownerEmittedName = privateTypeNeedsMangle(
-      parsed[plan.ownerModuleIndex].program,
       privateTypeCollisionNames,
       ownerSourceName
     )
@@ -34964,23 +34961,6 @@ function emittedNativeCExportImplementationName(
   return `__z_c_impl_${moduleIndex}_${name}`;
 }
 
-function typeIsExported(
-  in program: Program,
-  in name: String
-): boolean {
-  for (const declaration of program.declarations) {
-    if (
-      (
-        declaration.kind == DeclarationKind.structDeclaration
-        || declaration.kind == DeclarationKind.classDeclaration
-        || declaration.kind == DeclarationKind.enumDeclaration
-      )
-      && declaration.name == name
-    ) return declaration.exported;
-  }
-  return false;
-}
-
 function programTypeCount(in program: Program, in name: String): usize {
   let count: usize = 0;
   for (const aggregate of program.aggregates) {
@@ -34992,6 +34972,9 @@ function programTypeCount(in program: Program, in name: String): usize {
   return count;
 }
 
+// The type names more than one module declares. Each such type is emitted
+// under its module's name, exported or not: were one of them to keep the bare
+// name, that emitted name would read as another module's source name.
 function collisionSafePrivateTypeNames(
   in parsed: Array<ParsedModule>
 ): Array<String> {
@@ -35005,18 +34988,13 @@ function collisionSafePrivateTypeNames(
       ) continue;
       if (containsName(names, declaration.name)) continue;
       let count: usize = 0;
-      let exportedCount: usize = 0;
       for (const candidateModule of parsed) {
         count = count + programTypeCount(
           candidateModule.program,
           declaration.name
         );
-        if (typeIsExported(
-          candidateModule.program,
-          declaration.name
-        )) exportedCount = exportedCount + 1;
       }
-      if (count > 1 && exportedCount <= 1) {
+      if (count > 1) {
         names.push(declaration.name.copyBytes(
           0,
           declaration.name.byteLength
@@ -35028,12 +35006,10 @@ function collisionSafePrivateTypeNames(
 }
 
 function privateTypeNeedsMangle(
-  in program: Program,
   in collisionNames: Array<String>,
   in name: String
 ): boolean {
-  return containsName(collisionNames, name)
-    && !typeIsExported(program, name);
+  return containsName(collisionNames, name);
 }
 
 function emittedPrivateTypeName(
@@ -36828,7 +36804,7 @@ function appendReachableTypeDefinitions(
       none => {}
     }
     if (availableLocals.has(identity)) continue;
-    const emitted = !symbol.exported && containsName(privateTypeCollisionNames, symbol.name)
+    const emitted = containsName(privateTypeCollisionNames, symbol.name)
       ? emittedPrivateTypeName(owner, symbol.name) : copy symbol.name;
     const structIndex = indexedImportedType(structIndices, emitted, structs.length);
     const enumIndex = indexedImportedType(enumIndices, emitted, enums.length);
@@ -37452,12 +37428,12 @@ function importedTypesForModule(
       || graph.modules[targetModule].symbols[targetSymbol].kind
         == ModuleSymbolKind.classSymbol
     ) {
-      const targetName = graph.modules[targetModule].symbols[
-        targetSymbol
-      ].name.copyBytes(
-        0,
-        graph.modules[targetModule].symbols[targetSymbol].name.byteLength
-      );
+      const targetName = privateTypeNeedsMangle(
+        privateTypeCollisionNames,
+        graph.modules[targetModule].symbols[targetSymbol].name
+      )
+        ? emittedPrivateTypeName(targetModule, graph.modules[targetModule].symbols[targetSymbol].name)
+        : copy graph.modules[targetModule].symbols[targetSymbol].name;
       match (loweredStructCleanup(structs, targetName)) {
         some(needsDeinit) => {
           const fields = loweredStructFields(structs, targetName);
@@ -37495,12 +37471,12 @@ function importedTypesForModule(
       graph.modules[targetModule].symbols[targetSymbol].kind
         == ModuleSymbolKind.enumSymbol
     ) {
-      const targetName = graph.modules[targetModule].symbols[
-        targetSymbol
-      ].name.copyBytes(
-        0,
-        graph.modules[targetModule].symbols[targetSymbol].name.byteLength
-      );
+      const targetName = privateTypeNeedsMangle(
+        privateTypeCollisionNames,
+        graph.modules[targetModule].symbols[targetSymbol].name
+      )
+        ? emittedPrivateTypeName(targetModule, graph.modules[targetModule].symbols[targetSymbol].name)
+        : copy graph.modules[targetModule].symbols[targetSymbol].name;
       match (loweredEnumCopy(enums, targetName)) {
         some(declaration) => {
           let variants = Array<LoweredVariant>();
@@ -37569,7 +37545,10 @@ function importedTypesForModule(
       type.targetName.byteLength
     ));
   }
+  let visibleModuleIndex: usize = 0;
   for (const candidateModule of graph.modules) {
+    const visibleOwner = visibleModuleIndex;
+    visibleModuleIndex = visibleModuleIndex + 1;
     for (const symbol of candidateModule.symbols) {
       if (
         !symbol.exported
@@ -37580,32 +37559,34 @@ function importedTypesForModule(
             == graph.modules[moduleIndex].packageIdentity
         )
       ) continue;
-      if (availableTypeNames.has(symbol.name)) continue;
+      const visibleName = privateTypeNeedsMangle(privateTypeCollisionNames, symbol.name)
+        ? emittedPrivateTypeName(visibleOwner, symbol.name) : copy symbol.name;
+      if (availableTypeNames.has(visibleName)) continue;
       if (
         symbol.kind == ModuleSymbolKind.structSymbol
         || symbol.kind == ModuleSymbolKind.classSymbol
       ) {
-        match (loweredStructCleanup(structs, symbol.name)) {
+        match (loweredStructCleanup(structs, visibleName)) {
           some(needsDeinit) => {
-            const fields = loweredStructFields(structs, symbol.name);
+            const fields = loweredStructFields(structs, visibleName);
             types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: symbol.name.copyBytes(0, symbol.name.byteLength),
+              localName: copy visibleName,
+              targetName: copy visibleName,
               nativeTypeName: "",
-              kind: loweredStructIsReference(structs, symbol.name)
+              kind: loweredStructIsReference(structs, visibleName)
                 ? LoweredTypeKind.classType
                 : LoweredTypeKind.structType,
               executorBound: loweredStructExecutorBound(
                 structs,
-                symbol.name
+                visibleName
               ),
               threadShareable: loweredStructThreadShareable(
                 structs,
-                symbol.name
+                visibleName
               ),
               workerDestructible: loweredStructWorkerDestructible(
                 structs,
-                symbol.name
+                visibleName
               ),
               needsDeinit,
               resourceRelease: "",
@@ -37614,23 +37595,20 @@ function importedTypesForModule(
               payloadBearing: false,
               underlyingType: "",
             }));
-            availableTypeNames.add(symbol.name.copyBytes(
-              0,
-              symbol.name.byteLength
-            ));
+            availableTypeNames.add(copy visibleName);
           }
           none => {}
         }
       } else if (symbol.kind == ModuleSymbolKind.enumSymbol) {
-        match (loweredEnumCopy(enums, symbol.name)) {
+        match (loweredEnumCopy(enums, visibleName)) {
           some(declaration) => {
             let variants = Array<LoweredVariant>();
             for (const variant of declaration.variants) {
               variants.push(copyLoweredVariant(variant));
             }
             types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: symbol.name.copyBytes(0, symbol.name.byteLength),
+              localName: copy visibleName,
+              targetName: copy visibleName,
               nativeTypeName: "",
               kind: LoweredTypeKind.enumType,
               executorBound: false,
@@ -37643,10 +37621,7 @@ function importedTypesForModule(
               payloadBearing: declaration.payloadBearing,
               underlyingType: "",
             }));
-            availableTypeNames.add(symbol.name.copyBytes(
-              0,
-              symbol.name.byteLength
-            ));
+            availableTypeNames.add(copy visibleName);
           }
           none => {}
         }
@@ -38382,7 +38357,6 @@ function appendGenericDemandArgumentTypes(
       continue;
     }
     const targetName = privateTypeNeedsMangle(
-      parsed[targetModuleIndex].program,
       privateTypeCollisionNames,
       symbol.name
     )
@@ -39143,7 +39117,6 @@ function appendPrivateTypeAliases(
 ): void {
   for (const declaration of program.enums) {
     if (!privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       declaration.name
     )) continue;
@@ -39178,7 +39151,6 @@ function appendPrivateTypeAliases(
         && aggregate.kind != DeclarationKind.classDeclaration
       )
       || !privateTypeNeedsMangle(
-        program,
         privateTypeCollisionNames,
         aggregate.name
       )
@@ -39438,7 +39410,6 @@ function appendLoweredProgramBody(
   appendIntrinsicEnumImportedTypes(enums, inout importedTypes);
   for (const declaration of program.enums) {
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       declaration.name
     )
@@ -39525,7 +39496,6 @@ function appendLoweredProgramBody(
     if (aggregate.typeParameters.length > 0) continue;
     match (in aggregate.nativeBase) { some(_) => continue; none => {} }
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -39665,7 +39635,6 @@ function appendLoweredProgramBody(
   for (const aggregate of program.aggregates) {
     if (aggregate.typeParameters.length > 0) continue;
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -40024,7 +39993,6 @@ function appendLoweredProgramBody(
   for (const aggregate of program.aggregates) {
     if (aggregate.typeParameters.length > 0) continue;
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -40062,7 +40030,7 @@ function appendLoweredProgramBody(
     for (const plan of evidence.objectiveCSubclasses) {
       if (plan.sourceName == aggregate.name) nativePlan = Option.some(copy plan);
     }
-    let emittedName = privateTypeNeedsMangle(program, privateTypeCollisionNames, aggregate.name)
+    let emittedName = privateTypeNeedsMangle(privateTypeCollisionNames, aggregate.name)
       ? emittedPrivateTypeName(moduleIndex, aggregate.name) : copy aggregate.name;
     let receiverKind = aggregate.kind == DeclarationKind.classDeclaration
       ? LoweredTypeKind.classType : LoweredTypeKind.structType;
@@ -40191,7 +40159,6 @@ function appendLoweredProgramBody(
     }
     const aggregate = view program.aggregates[aggregateIndex];
     let ownerEmittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -40512,7 +40479,6 @@ function appendDeferredGenericMethod(
   }
   const aggregate = view program.aggregates[aggregateIndex];
   let ownerEmittedName = privateTypeNeedsMangle(
-    program,
     privateTypeCollisionNames,
     aggregate.name
   )
