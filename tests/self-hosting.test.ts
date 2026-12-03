@@ -12183,6 +12183,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
+      // A fixed array of Objective-C objects; its accessors returned a
+      // pointer with no ownership, which ARC rejects.
+      ["tests/fixtures/native-objc-fixed-array-elements.zs", "8 10 8 5 3\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
