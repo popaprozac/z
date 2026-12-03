@@ -11557,6 +11557,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // static method: its own type parameter name, another name, nested, and
     // named only in the body (never in the signature or at the call site).
     "tests/fixtures/native-generic-aggregate-construction.zs",
+    // A class local pushed into an array is shared, not moved: its binding
+    // still releases it, so each object's deinit runs exactly once.
+    "tests/fixtures/native-array-push-class-release.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

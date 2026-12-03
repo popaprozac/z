@@ -6503,8 +6503,11 @@ function collectTreeMovedNames(
       && tree.nodes[index].children.length == 2
     ) {
       const argument = tree.nodes[index].children[1];
+      // A class reference is shared with the array (retained on the way in),
+      // so its binding still owns one reference and releases it at scope end.
       if (
         tree.nodes[argument].kind == ExpressionKind.identifierExpression
+        && !treeIsRetainedReference(program, importedTypes, evidence, tree, argument)
       ) movedNames.add(tree.nodes[argument].value.copyBytes(
         0,
         tree.nodes[argument].value.byteLength
