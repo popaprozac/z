@@ -38270,6 +38270,8 @@ function appendOwnedStructArgumentTypes(
       structs,
       enums,
       privateTypeCollisionNames,
+      genericStructUses,
+      moduleIndex,
       use.typeArguments,
       use.typeArgumentModules,
       use.typeArgumentSymbols,
@@ -38284,6 +38286,8 @@ function appendGenericDemandArgumentTypes(
   in structs: Array<LoweredStruct>,
   in enums: Array<LoweredEnum>,
   in privateTypeCollisionNames: Array<String>,
+  in genericStructUses: Array<LoweredGenericStructUse>,
+  moduleIndex: usize,
   in typeArguments: Array<String>,
   in typeArgumentModules: Array<usize>,
   in typeArgumentSymbols: Array<usize>,
@@ -38320,6 +38324,34 @@ function appendGenericDemandArgumentTypes(
       0,
       typeArguments[argumentIndex].byteLength
     );
+    // An instance of a generic aggregate (Wire<String>) is emitted under its
+    // own name, which the declaring module may never have spelled.
+    let instanceName = "";
+    match (genericTypeShape(sourceName)) {
+      some(_) => {
+        let identities = Array<ModuleTypeIdentity>();
+        collectTypeIdentities(graph.modules, moduleIndex, sourceName, "", inout identities);
+        const canonical = canonicalGenericTypeIdentity(sourceName, identities, "");
+        instanceName = encodedGenericStructName(targetModuleIndex, targetSymbolIndex, canonical);
+      }
+      none => {}
+    }
+    if (instanceName.byteLength > 0) {
+      // This module's own instances are declared and named by its own lowering.
+      let known = containsGenericStructUse(genericStructUses, moduleIndex, sourceName);
+      for (const type of types) {
+        if (type.localName == sourceName && type.targetName == instanceName) known = true;
+      }
+      for (const use of genericStructUses) {
+        if (known) break;
+        if (use.emittedName != instanceName) continue;
+        known = appendDeferredGenericAliasType(sourceName, use.sourceName, use.consumerModuleIndex,
+          genericStructUses, structs, inout types);
+      }
+      if (!known) throw `native generic demand lost aggregate instance ${sourceName}`;
+      argumentIndex = argumentIndex + 1;
+      continue;
+    }
     const targetName = privateTypeNeedsMangle(
       parsed[targetModuleIndex].program,
       privateTypeCollisionNames,
@@ -41497,6 +41529,8 @@ function lowerModulesIncludingTests(
         structs,
         enums,
         privateTypeCollisionNames,
+        genericStructUses,
+        moduleIndex,
         consumerArguments,
         argumentModules,
         argumentSymbols,
@@ -41624,6 +41658,8 @@ function lowerModulesIncludingTests(
         structs,
         enums,
         privateTypeCollisionNames,
+        genericStructUses,
+        genericOwnerModuleIndex,
         use.allTypeArguments,
         use.typeArgumentModules,
         use.typeArgumentSymbols,
@@ -41709,6 +41745,8 @@ function lowerModulesIncludingTests(
         structs,
         enums,
         privateTypeCollisionNames,
+        genericStructUses,
+        genericOwnerModuleIndex,
         use.typeArguments,
         use.typeArgumentModules,
         use.typeArgumentSymbols,

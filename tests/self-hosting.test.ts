@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   ApiNoteConflictError,
@@ -11163,6 +11163,8 @@ function buildStandaloneDriver() {
     { encoding: "utf8", input: driverEmission.stdout },
   );
   assert.equal(driverCompilation.status, 0, driverCompilation.stderr);
+  // An installed z has its standard library beside it; std/json is source.
+  cpSync(resolve(projectRoot, "stdlib"), resolve(directory, "stdlib"), { recursive: true });
   const foreignAdapterEnvironment = {
     ...process.env,
     PATH: `${resolve(projectRoot, "compiler/bin")}${delimiter}${process.env.PATH ?? ""}`,
@@ -11573,6 +11575,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // build another struct; in a generic struct; and in an imported struct.
     "tests/fixtures/native-field-default-calls.zs",
     "tests/fixtures/native-field-default-imports/main.zs",
+    // An instance of a generic aggregate (Wire<String>) as the type argument
+    // of a generic function or method in another module, json.encode included.
+    "tests/fixtures/native-generic-instance-arguments/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
