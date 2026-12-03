@@ -256,7 +256,8 @@ boundary**, not a claim that every bridge operation is free:
 | Logging an `NSString` | Reads its UTF-8 bytes for the duration of the console call; no Z `String` allocation |
 | Z ARC class reference | Retain/release traffic; proven cross-thread shareable or affine classes use atomic strong counts, while ordinary thread-local classes avoid atomic traffic. ORC/cycle collection remains later work |
 
-An eventual explicit foreign contract uses an ambient module declaration:
+An explicit foreign contract is an ambient module declaration, written in a Z
+declaration file beside the header (`vendor.h.zd` for `vendor.h`):
 
 ```z
 declare module "vendor.h" {
@@ -270,10 +271,11 @@ For an available header, the declaration augments the raw Clang interface and
 must agree with every verifiable ABI fact. A future binary-only declaration may
 carry explicit ABI and library metadata. Supplying a declaration is distinct
 from accepting an unverified memory-safety obligation: unsafe functions and raw
-operations still require a separate `unsafe` boundary. Inline declarations,
-adjacent `<header>.zd` Z declaration files, and built-in toolchain contracts
-feed the same normalizer and FIIR. `.zd` is the sole project-authored foreign
-contract format. An empty `.zd` is not required: declarations and plain
+operations still require a separate `unsafe` boundary. Adjacent
+`<header>.zd` Z declaration files and built-in toolchain contracts feed the
+same normalizer and FIIR. `.zd` is the sole project-authored foreign contract
+format: a `.zs` source file does not accept `declare module`. An empty `.zd`
+is not required: declarations and plain
 value-ABI functions derived safely from the real header remain visible, while
 a C function requiring pointer, ownership, error, or other semantic facts is
 rejected when source attempts to use it.
