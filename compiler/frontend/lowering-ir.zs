@@ -36213,6 +36213,27 @@ function appendConcreteGenericStructs(
     let threadShareable = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
     let workerDestructible = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
     let executorBound = use.executorBound;
+    // The instance can name itself in a field (`next: Option<Cell<T>>`):
+    // its name resolves while its fields are lowered, and the entry is
+    // completed below.
+    const registered = importedTypes.length;
+    importedTypes.push(LoweredImportedType({
+      localName: use.sourceName.copyBytes(0, use.sourceName.byteLength),
+      targetName: use.emittedName.copyBytes(0, use.emittedName.byteLength),
+      nativeTypeName: "",
+      kind: use.referenceType
+        ? LoweredTypeKind.classType
+        : LoweredTypeKind.structType,
+      executorBound,
+      threadShareable,
+      workerDestructible,
+      needsDeinit,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    }));
     if (
       use.consumerModuleIndex != use.ownerModuleIndex
       && containsLoweredStruct(structs, use.emittedName)
@@ -36310,7 +36331,7 @@ function appendConcreteGenericStructs(
         displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
       }));
     }
-    importedTypes.push(LoweredImportedType({
+    importedTypes[registered] = LoweredImportedType({
       localName: use.sourceName.copyBytes(0, use.sourceName.byteLength),
       targetName: use.emittedName.copyBytes(0, use.emittedName.byteLength),
       nativeTypeName: "",
@@ -36326,7 +36347,7 @@ function appendConcreteGenericStructs(
       variants: Array<LoweredVariant>(),
       payloadBearing: false,
       underlyingType: "",
-    }));
+    });
   }
 }
 
