@@ -835,7 +835,6 @@ function collectObjectiveCProtocolAdapter(
     ownerSymbolIndex
   ].name;
   const ownerEmittedName = privateTypeNeedsMangle(
-    parsed[ownerModuleIndex].program,
     privateTypeCollisionNames,
     ownerSourceName
   )
@@ -897,7 +896,6 @@ function collectObjectiveCRegistrations(
       plan.ownerSymbolIndex
     ].name;
     const ownerEmittedName = privateTypeNeedsMangle(
-      parsed[plan.ownerModuleIndex].program,
       privateTypeCollisionNames,
       ownerSourceName
     )
@@ -973,7 +971,6 @@ function collectObjectiveCRegistrations(
       plan.ownerSymbolIndex
     ].name;
     const ownerEmittedName = privateTypeNeedsMangle(
-      parsed[plan.ownerModuleIndex].program,
       privateTypeCollisionNames,
       ownerSourceName
     )
@@ -34964,23 +34961,6 @@ function emittedNativeCExportImplementationName(
   return `__z_c_impl_${moduleIndex}_${name}`;
 }
 
-function typeIsExported(
-  in program: Program,
-  in name: String
-): boolean {
-  for (const declaration of program.declarations) {
-    if (
-      (
-        declaration.kind == DeclarationKind.structDeclaration
-        || declaration.kind == DeclarationKind.classDeclaration
-        || declaration.kind == DeclarationKind.enumDeclaration
-      )
-      && declaration.name == name
-    ) return declaration.exported;
-  }
-  return false;
-}
-
 function programTypeCount(in program: Program, in name: String): usize {
   let count: usize = 0;
   for (const aggregate of program.aggregates) {
@@ -34992,6 +34972,9 @@ function programTypeCount(in program: Program, in name: String): usize {
   return count;
 }
 
+// The type names more than one module declares. Each such type is emitted
+// under its module's name, exported or not: were one of them to keep the bare
+// name, that emitted name would read as another module's source name.
 function collisionSafePrivateTypeNames(
   in parsed: Array<ParsedModule>
 ): Array<String> {
@@ -35005,18 +34988,13 @@ function collisionSafePrivateTypeNames(
       ) continue;
       if (containsName(names, declaration.name)) continue;
       let count: usize = 0;
-      let exportedCount: usize = 0;
       for (const candidateModule of parsed) {
         count = count + programTypeCount(
           candidateModule.program,
           declaration.name
         );
-        if (typeIsExported(
-          candidateModule.program,
-          declaration.name
-        )) exportedCount = exportedCount + 1;
       }
-      if (count > 1 && exportedCount <= 1) {
+      if (count > 1) {
         names.push(declaration.name.copyBytes(
           0,
           declaration.name.byteLength
@@ -35028,12 +35006,10 @@ function collisionSafePrivateTypeNames(
 }
 
 function privateTypeNeedsMangle(
-  in program: Program,
   in collisionNames: Array<String>,
   in name: String
 ): boolean {
-  return containsName(collisionNames, name)
-    && !typeIsExported(program, name);
+  return containsName(collisionNames, name);
 }
 
 function emittedPrivateTypeName(
@@ -36828,7 +36804,7 @@ function appendReachableTypeDefinitions(
       none => {}
     }
     if (availableLocals.has(identity)) continue;
-    const emitted = !symbol.exported && containsName(privateTypeCollisionNames, symbol.name)
+    const emitted = containsName(privateTypeCollisionNames, symbol.name)
       ? emittedPrivateTypeName(owner, symbol.name) : copy symbol.name;
     const structIndex = indexedImportedType(structIndices, emitted, structs.length);
     const enumIndex = indexedImportedType(enumIndices, emitted, enums.length);
@@ -37452,12 +37428,12 @@ function importedTypesForModule(
       || graph.modules[targetModule].symbols[targetSymbol].kind
         == ModuleSymbolKind.classSymbol
     ) {
-      const targetName = graph.modules[targetModule].symbols[
-        targetSymbol
-      ].name.copyBytes(
-        0,
-        graph.modules[targetModule].symbols[targetSymbol].name.byteLength
-      );
+      const targetName = privateTypeNeedsMangle(
+        privateTypeCollisionNames,
+        graph.modules[targetModule].symbols[targetSymbol].name
+      )
+        ? emittedPrivateTypeName(targetModule, graph.modules[targetModule].symbols[targetSymbol].name)
+        : copy graph.modules[targetModule].symbols[targetSymbol].name;
       match (loweredStructCleanup(structs, targetName)) {
         some(needsDeinit) => {
           const fields = loweredStructFields(structs, targetName);
@@ -37495,12 +37471,12 @@ function importedTypesForModule(
       graph.modules[targetModule].symbols[targetSymbol].kind
         == ModuleSymbolKind.enumSymbol
     ) {
-      const targetName = graph.modules[targetModule].symbols[
-        targetSymbol
-      ].name.copyBytes(
-        0,
-        graph.modules[targetModule].symbols[targetSymbol].name.byteLength
-      );
+      const targetName = privateTypeNeedsMangle(
+        privateTypeCollisionNames,
+        graph.modules[targetModule].symbols[targetSymbol].name
+      )
+        ? emittedPrivateTypeName(targetModule, graph.modules[targetModule].symbols[targetSymbol].name)
+        : copy graph.modules[targetModule].symbols[targetSymbol].name;
       match (loweredEnumCopy(enums, targetName)) {
         some(declaration) => {
           let variants = Array<LoweredVariant>();
@@ -37569,7 +37545,10 @@ function importedTypesForModule(
       type.targetName.byteLength
     ));
   }
+  let visibleModuleIndex: usize = 0;
   for (const candidateModule of graph.modules) {
+    const visibleOwner = visibleModuleIndex;
+    visibleModuleIndex = visibleModuleIndex + 1;
     for (const symbol of candidateModule.symbols) {
       if (
         !symbol.exported
@@ -37580,32 +37559,34 @@ function importedTypesForModule(
             == graph.modules[moduleIndex].packageIdentity
         )
       ) continue;
-      if (availableTypeNames.has(symbol.name)) continue;
+      const visibleName = privateTypeNeedsMangle(privateTypeCollisionNames, symbol.name)
+        ? emittedPrivateTypeName(visibleOwner, symbol.name) : copy symbol.name;
+      if (availableTypeNames.has(visibleName)) continue;
       if (
         symbol.kind == ModuleSymbolKind.structSymbol
         || symbol.kind == ModuleSymbolKind.classSymbol
       ) {
-        match (loweredStructCleanup(structs, symbol.name)) {
+        match (loweredStructCleanup(structs, visibleName)) {
           some(needsDeinit) => {
-            const fields = loweredStructFields(structs, symbol.name);
+            const fields = loweredStructFields(structs, visibleName);
             types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: symbol.name.copyBytes(0, symbol.name.byteLength),
+              localName: copy visibleName,
+              targetName: copy visibleName,
               nativeTypeName: "",
-              kind: loweredStructIsReference(structs, symbol.name)
+              kind: loweredStructIsReference(structs, visibleName)
                 ? LoweredTypeKind.classType
                 : LoweredTypeKind.structType,
               executorBound: loweredStructExecutorBound(
                 structs,
-                symbol.name
+                visibleName
               ),
               threadShareable: loweredStructThreadShareable(
                 structs,
-                symbol.name
+                visibleName
               ),
               workerDestructible: loweredStructWorkerDestructible(
                 structs,
-                symbol.name
+                visibleName
               ),
               needsDeinit,
               resourceRelease: "",
@@ -37614,23 +37595,20 @@ function importedTypesForModule(
               payloadBearing: false,
               underlyingType: "",
             }));
-            availableTypeNames.add(symbol.name.copyBytes(
-              0,
-              symbol.name.byteLength
-            ));
+            availableTypeNames.add(copy visibleName);
           }
           none => {}
         }
       } else if (symbol.kind == ModuleSymbolKind.enumSymbol) {
-        match (loweredEnumCopy(enums, symbol.name)) {
+        match (loweredEnumCopy(enums, visibleName)) {
           some(declaration) => {
             let variants = Array<LoweredVariant>();
             for (const variant of declaration.variants) {
               variants.push(copyLoweredVariant(variant));
             }
             types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: symbol.name.copyBytes(0, symbol.name.byteLength),
+              localName: copy visibleName,
+              targetName: copy visibleName,
               nativeTypeName: "",
               kind: LoweredTypeKind.enumType,
               executorBound: false,
@@ -37643,10 +37621,7 @@ function importedTypesForModule(
               payloadBearing: declaration.payloadBearing,
               underlyingType: "",
             }));
-            availableTypeNames.add(symbol.name.copyBytes(
-              0,
-              symbol.name.byteLength
-            ));
+            availableTypeNames.add(copy visibleName);
           }
           none => {}
         }
@@ -38382,7 +38357,6 @@ function appendGenericDemandArgumentTypes(
       continue;
     }
     const targetName = privateTypeNeedsMangle(
-      parsed[targetModuleIndex].program,
       privateTypeCollisionNames,
       symbol.name
     )
@@ -39131,6 +39105,87 @@ function lowerInstanceMethod(
     receiverName, receiverKind, receiverSourceMode);
 }
 
+// A module's own type that another module also names is emitted under a
+// private name. Every type table built for the module maps the source name to
+// it: the module's own lowering, and each later pass over its generic
+// functions and methods.
+function appendPrivateTypeAliases(
+  in program: Program,
+  in privateTypeCollisionNames: Array<String>,
+  moduleIndex: usize,
+  inout importedTypes: Array<LoweredImportedType>
+): void {
+  for (const declaration of program.enums) {
+    if (!privateTypeNeedsMangle(
+      privateTypeCollisionNames,
+      declaration.name
+    )) continue;
+    const targetName = emittedPrivateTypeName(
+      moduleIndex,
+      declaration.name
+    );
+    importedTypes.push(LoweredImportedType({
+      localName: declaration.name.copyBytes(
+        0,
+        declaration.name.byteLength
+      ),
+      targetName,
+      nativeTypeName: "",
+      kind: LoweredTypeKind.enumType,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: false,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    }));
+  }
+  for (const aggregate of program.aggregates) {
+    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
+    if (
+      (
+        aggregate.kind != DeclarationKind.structDeclaration
+        && aggregate.kind != DeclarationKind.classDeclaration
+      )
+      || !privateTypeNeedsMangle(
+        privateTypeCollisionNames,
+        aggregate.name
+      )
+    ) continue;
+    const targetName = emittedPrivateTypeName(moduleIndex, aggregate.name);
+    let executorBound = false;
+    if (aggregate.kind == DeclarationKind.classDeclaration) {
+      const visiting = Array<String>();
+      executorBound = moduleTypeHasExecutorAffinity(
+        program,
+        importedTypes,
+        aggregate.name,
+        visiting
+      );
+    }
+    importedTypes.push(LoweredImportedType({
+      localName: aggregate.name.copyBytes(0, aggregate.name.byteLength),
+      targetName,
+      nativeTypeName: "",
+      kind: aggregate.kind == DeclarationKind.classDeclaration
+        ? LoweredTypeKind.classType
+        : LoweredTypeKind.structType,
+      executorBound,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: false,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    }));
+  }
+}
+
 function appendLoweredProgram(
   in program: Program,
   in sourcePath: String,
@@ -39315,77 +39370,7 @@ function appendLoweredProgramBody(
     constants.push(move loweredConstant);
   }
 
-  for (const declaration of program.enums) {
-    if (!privateTypeNeedsMangle(
-      program,
-      privateTypeCollisionNames,
-      declaration.name
-    )) continue;
-    const targetName = emittedPrivateTypeName(
-      moduleIndex,
-      declaration.name
-    );
-    importedTypes.push(LoweredImportedType({
-      localName: declaration.name.copyBytes(
-        0,
-        declaration.name.byteLength
-      ),
-      targetName,
-      nativeTypeName: "",
-      kind: LoweredTypeKind.enumType,
-      executorBound: false,
-      threadShareable: false,
-      workerDestructible: false,
-      needsDeinit: false,
-      resourceRelease: "",
-      fields: Array<LoweredField>(),
-      variants: Array<LoweredVariant>(),
-      payloadBearing: false,
-      underlyingType: "",
-    }));
-  }
-  for (const aggregate of program.aggregates) {
-    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
-    if (
-      (
-        aggregate.kind != DeclarationKind.structDeclaration
-        && aggregate.kind != DeclarationKind.classDeclaration
-      )
-      || !privateTypeNeedsMangle(
-        program,
-        privateTypeCollisionNames,
-        aggregate.name
-      )
-    ) continue;
-    const targetName = emittedPrivateTypeName(moduleIndex, aggregate.name);
-    let executorBound = false;
-    if (aggregate.kind == DeclarationKind.classDeclaration) {
-      const visiting = Array<String>();
-      executorBound = moduleTypeHasExecutorAffinity(
-        program,
-        importedTypes,
-        aggregate.name,
-        visiting
-      );
-    }
-    importedTypes.push(LoweredImportedType({
-      localName: aggregate.name.copyBytes(0, aggregate.name.byteLength),
-      targetName,
-      nativeTypeName: "",
-      kind: aggregate.kind == DeclarationKind.classDeclaration
-        ? LoweredTypeKind.classType
-        : LoweredTypeKind.structType,
-      executorBound,
-      threadShareable: false,
-      workerDestructible: false,
-      needsDeinit: false,
-      resourceRelease: "",
-      fields: Array<LoweredField>(),
-      variants: Array<LoweredVariant>(),
-      payloadBearing: false,
-      underlyingType: "",
-    }));
-  }
+  appendPrivateTypeAliases(program, privateTypeCollisionNames, moduleIndex, inout importedTypes);
 
   // Register concrete generic aggregate identities before lowering function
   // signatures and intrinsic wrappers such as Weak<Cell<i32>>. The concrete
@@ -39425,7 +39410,6 @@ function appendLoweredProgramBody(
   appendIntrinsicEnumImportedTypes(enums, inout importedTypes);
   for (const declaration of program.enums) {
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       declaration.name
     )
@@ -39512,7 +39496,6 @@ function appendLoweredProgramBody(
     if (aggregate.typeParameters.length > 0) continue;
     match (in aggregate.nativeBase) { some(_) => continue; none => {} }
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -39652,7 +39635,6 @@ function appendLoweredProgramBody(
   for (const aggregate of program.aggregates) {
     if (aggregate.typeParameters.length > 0) continue;
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -40011,7 +39993,6 @@ function appendLoweredProgramBody(
   for (const aggregate of program.aggregates) {
     if (aggregate.typeParameters.length > 0) continue;
     const emittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -40049,7 +40030,7 @@ function appendLoweredProgramBody(
     for (const plan of evidence.objectiveCSubclasses) {
       if (plan.sourceName == aggregate.name) nativePlan = Option.some(copy plan);
     }
-    let emittedName = privateTypeNeedsMangle(program, privateTypeCollisionNames, aggregate.name)
+    let emittedName = privateTypeNeedsMangle(privateTypeCollisionNames, aggregate.name)
       ? emittedPrivateTypeName(moduleIndex, aggregate.name) : copy aggregate.name;
     let receiverKind = aggregate.kind == DeclarationKind.classDeclaration
       ? LoweredTypeKind.classType : LoweredTypeKind.structType;
@@ -40178,7 +40159,6 @@ function appendLoweredProgramBody(
     }
     const aggregate = view program.aggregates[aggregateIndex];
     let ownerEmittedName = privateTypeNeedsMangle(
-      program,
       privateTypeCollisionNames,
       aggregate.name
     )
@@ -40499,7 +40479,6 @@ function appendDeferredGenericMethod(
   }
   const aggregate = view program.aggregates[aggregateIndex];
   let ownerEmittedName = privateTypeNeedsMangle(
-    program,
     privateTypeCollisionNames,
     aggregate.name
   )
@@ -41809,6 +41788,8 @@ function lowerModulesIncludingTests(
     };
     try appendOwnedStructArgumentTypes(parsed, graph, structs, enums, privateTypeCollisionNames,
       genericStructUses, genericOwnerModuleIndex, inout importedTypes);
+    appendPrivateTypeAliases(parsed[genericOwnerModuleIndex].program, privateTypeCollisionNames,
+      genericOwnerModuleIndex, inout importedTypes);
     let methodUseIndex: usize = 0;
     while (methodUseIndex < genericMethodUses.length) {
       const use = view genericMethodUses[methodUseIndex];
@@ -41896,6 +41877,8 @@ function lowerModulesIncludingTests(
     };
     try appendOwnedStructArgumentTypes(parsed, graph, structs, enums, privateTypeCollisionNames,
       genericStructUses, genericOwnerModuleIndex, inout importedTypes);
+    appendPrivateTypeAliases(parsed[genericOwnerModuleIndex].program, privateTypeCollisionNames,
+      genericOwnerModuleIndex, inout importedTypes);
     let functionUseIndex: usize = 0;
     while (functionUseIndex < genericFunctionUses.length) {
       const use = view genericFunctionUses[functionUseIndex];

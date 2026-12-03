@@ -4972,18 +4972,28 @@ test("emits and runs the first program directly from the native Z AST", () => {
     exportedTypeCollisionMain,
     "import { Shared as First } from \"./exported-type-collision-a.zs\";\n"
       + "import { Shared as Second } from \"./exported-type-collision-b.zs\";\n"
-      + "function main(): i32 { return 0; }\n",
+      + "function main(): i32 {\n"
+      + "  const first = First({ value: 40 });\n"
+      + "  const second = Second({ value: 2 });\n"
+      + "  return first.value + second.value;\n"
+      + "}\n",
   );
+  // Each module's `Shared` is emitted under its module's name.
   const exportedTypeCollisionEmission = spawnSync(
     process.execPath,
     [cli, "self-host-emit", exportedTypeCollisionMain],
     { encoding: "utf8" },
   );
-  assert.notEqual(exportedTypeCollisionEmission.status, 0);
-  assert.match(
-    exportedTypeCollisionEmission.stderr,
-    /native module emission requires collision-safe type identity for Shared/,
-  );
+  assert.equal(exportedTypeCollisionEmission.status, 0, exportedTypeCollisionEmission.stderr);
+  const exportedTypeCollisionExecutable = resolve(directory, "exported-type-collision");
+  const exportedTypeCollisionCompilation = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-", "-o", exportedTypeCollisionExecutable,
+  ], { encoding: "utf8", input: exportedTypeCollisionEmission.stdout, timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(exportedTypeCollisionCompilation.status, 0, exportedTypeCollisionCompilation.stderr);
+  const exportedTypeCollisionExecution = spawnSync(exportedTypeCollisionExecutable, [], {
+    encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL",
+  });
+  assert.equal(exportedTypeCollisionExecution.status, 42, exportedTypeCollisionExecution.stderr);
 
   const controlFlowInput = resolve(projectRoot, "tests/fixtures/self-host-emit-control-flow.zs");
   const controlFlowEmission = spawnSync(
@@ -11588,6 +11598,12 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/native-float-narrowing.zs",
     // An object literal as the payload of an enum another module declares.
     "tests/fixtures/native-imported-enum-payload-literals/main.zs",
+    // A module's private types, also named by another module, in the bodies
+    // of its generic methods, generic class, and generic function.
+    "tests/fixtures/native-private-types-in-generic-bodies/main.zs",
+    // Two modules export a class, a struct, a payload enum, and a generic
+    // struct under the same four names; a third exports one as an enum.
+    "tests/fixtures/native-exported-type-collisions/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11708,6 +11724,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "11 14 5 100",
     "",
   ].join("\n"));
+  // Type arguments named like the generic's own private types: Stage 0
+  // reports `unknown type "Node"` in the generic's module.
+  const sameNamedArgumentsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-private-types-in-generic-bodies/same-named-arguments.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sameNamedArgumentsRun.status, 0, sameNamedArgumentsRun.stderr);
+  assert.equal(sameNamedArgumentsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "6 true xyz 6\n30 8 q 5\n");
   // Owned captures and parameters of a reusable async closure: Stage 0 stops
   // at its own limits here (it emits invalid C for an owned capture, and
   // rejects `push` on a captured `let` collection).
