@@ -20735,15 +20735,25 @@ function lowerExpressionNode(
         }
         none => {}
       }
+    }
+    // An imported enum is named by an identifier, or through a namespace
+    // import (`three.Level.high`).
+    let importedEnumName = "";
+    if (tree.nodes[receiverInput].kind == ExpressionKind.identifierExpression) {
+      importedEnumName = copy tree.nodes[receiverInput].value;
+    } else if (namesNamespaceMember(program, evidence, tree, receiverInput)) {
+      importedEnumName = typeExpressionName(tree, receiverInput);
+    }
+    if (importedEnumName.byteLength > 0) {
       match (importedEnumDeclaration(
         importedTypes,
-        tree.nodes[receiverInput].value
+        importedEnumName
       )) {
         some(declaration) => {
           for (const variant of declaration.variants) {
             if (variant.name != tree.nodes[index].value) continue;
             match (in variant.payload) {
-              some(_) => throw `native lowering does not support payload enum variant ${tree.nodes[receiverInput].value}.${variant.name} without a value`;
+              some(_) => throw `native lowering does not support payload enum variant ${importedEnumName}.${variant.name} without a value`;
               none => {}
             }
             let labels = Array<String>();
@@ -21030,6 +21040,37 @@ function expressionProducesZString(
     );
   }
   return false;
+}
+
+// `three.Level`: a member of a namespace import's name. A value of the same
+// name shadows the import, and `this.Level` or `holder.Level` is a field.
+function namesNamespaceMember(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize
+): boolean {
+  if (
+    tree.nodes[input].kind != ExpressionKind.memberExpression
+    || tree.nodes[input].children.length != 1
+  ) return false;
+  const root = tree.nodes[input].children[0];
+  if (tree.nodes[root].kind != ExpressionKind.identifierExpression) return false;
+  let imported = false;
+  for (const declaration of program.imports) {
+    if (!declaration.selective && declaration.moduleName == tree.nodes[root].value) imported = true;
+  }
+  if (!imported) return false;
+  match (namedValueTypeName(
+    program,
+    evidence,
+    "",
+    tree.nodes[root].value,
+    tree.nodes[root].offset
+  )) {
+    some(_) => return false;
+    none => return true;
+  }
 }
 
 // An identifier that names a function, not a value, stored where a function

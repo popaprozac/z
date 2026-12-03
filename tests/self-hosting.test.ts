@@ -11657,6 +11657,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A function named by an identifier stored as a function value: pushed,
     // given to an Array constructor, set in a Map, or made a payload.
     "tests/fixtures/native-named-function-values/main.zs",
+    // A payload-free variant of an enum named through a namespace import,
+    // beside a field that shares the enum's name.
+    "tests/fixtures/native-namespace-enum-variants/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
