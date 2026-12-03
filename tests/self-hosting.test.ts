@@ -11705,6 +11705,21 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(check.status, message === "" ? 0 : 1, `${declarations}: ${check.stderr}`);
     assert.ok(check.stderr.includes(message === "" ? "" : `${recursiveLayoutVariant}:${message}`), `${declarations}: ${check.stderr}`);
   }
+  // A bare `{ ... }` takes its type from a payload or an argument, not from
+  // the field it initializes.
+  const nestedLiteralVariant = resolve(directory, "nested-literal-variant.zs");
+  for (const [statement, column] of [
+    ["const direct = Column({ style: { gap: 8 } });", 34],
+    ["const tree = View.column({ style: { gap: 8 } });", 37],
+  ] as const) {
+    writeFileSync(nestedLiteralVariant,
+      `struct Style { gap: f32 = 0; }\nstruct Column { style: Style = Style(); }\nenum View { column Column, spacer, }\nfunction main(): i32 {\n  ${statement}\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", nestedLiteralVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${statement}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(
+      `${nestedLiteralVariant}:5:${column}: error: cannot infer an object literal type here; use a named struct literal`,
+    ), `${statement}: ${rejection.stderr}`);
+  }
   // f32(x) stops the program when f32 cannot hold the f64 exactly.
   const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
   assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));

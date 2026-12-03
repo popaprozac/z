@@ -2944,6 +2944,13 @@ function inferContextualObjectExpressionNode(
             inout evidence
           );
         } else {
+          // A bare `{ ... }` takes its type from a payload or an argument,
+          // not from the field it initializes.
+          if (tree.nodes[children[childIndex]].kind == ExpressionKind.objectExpression) {
+            throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+              "cannot infer an object literal type here; use a named struct literal",
+              tree.nodes[children[childIndex]].line, tree.nodes[children[childIndex]].column);
+          }
           actual = try inferExpressionNodeTypeExpected(
             module,
             modules,
