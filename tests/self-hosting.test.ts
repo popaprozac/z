@@ -11657,6 +11657,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
     ), `${visibility}: ${rejection.stderr}`);
   }
+  // String has byteAt and copyBytes; any other method was emitted as written.
+  const stringMethodVariant = resolve(directory, "string-method-variant.zs");
+  writeFileSync(stringMethodVariant, 'function main(): i32 {\n  const text = "done";\n  return text.endsWith("e") ? 0 : 1;\n}\n');
+  const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(stringMethodRejection.status, 1, stringMethodRejection.stderr);
+  assert.ok(stringMethodRejection.stderr.includes(
+    `${stringMethodVariant}:3:15: error: String has no method "endsWith"`,
+  ), stringMethodRejection.stderr);
   // f32(x) stops the program when f32 cannot hold the f64 exactly.
   const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
   assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));

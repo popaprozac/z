@@ -14608,6 +14608,16 @@ function inferExpressionNodeKind(
                 tree.nodes[calleeIndex].column
               );
             }
+            // String has a closed method surface, as Array does.
+            if (!staticMethod && arrayOwnerType == "String") {
+              throw resolutionError(
+                ModuleResolveErrorKind.unknownMember,
+                module.path,
+                `String has no method "${methodName}"`,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
+            }
           }
         }
       }
