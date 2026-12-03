@@ -623,6 +623,16 @@ export function narrowedReadKey(offset: usize): usize {
   return 4503599627370496 + offset;
 }
 
+// Where an object literal that builds a generic instance records the
+// instance: the literal's offset, lifted above any source offset and below
+// the narrowed-read keys, and exact for the Stage 0 bridge as they are. A
+// literal can be the only place a module names the instance, so this
+// record is what makes the module generate it, and it carries the type
+// arguments a literal took from its destination.
+export function constructedTypeKey(offset: usize): usize {
+  return 2251799813685248 + offset;
+}
+
 // Where `attempt async scope` records the error type the scope fails with.
 export function asyncScopeErrorOffset(offset: usize): usize {
   return offset + 2;

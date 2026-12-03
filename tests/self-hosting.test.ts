@@ -11618,6 +11618,12 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/native-generic-self-reference/main.zs",
     // Generic instances named only by a field or payload type.
     "tests/fixtures/native-generic-declared-instances/main.zs",
+    // Generic instances named only by a literal nested in a literal of an
+    // imported type: named, bare, `new`, and with inferred type arguments.
+    "tests/fixtures/native-generic-nested-literals/main.zs",
+    // Fixed array literals filling fields of imported structs, whose types
+    // reach lowering as emitted identities.
+    "tests/fixtures/native-fixed-array-imported-fields/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
