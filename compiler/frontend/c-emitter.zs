@@ -870,7 +870,11 @@ function callableCaptureCType(
       expression.closureCaptureModes[index] == "in"
       || expression.closureCaptureModes[index] == "view"
     ) return `${type} const *`;
-    if (expression.closureCaptureModes[index] == "inout") return `${type} *`;
+    // ARC needs the ownership of an assigned Objective-C slot spelled out.
+    if (expression.closureCaptureModes[index] == "inout") {
+      return expression.captureTypes[index].kind == LoweredTypeKind.foreignObjCType
+        ? `${type} __strong *` : `${type} *`;
+    }
   }
   return type;
 }
@@ -5348,19 +5352,28 @@ function programUsesCxxMoves(in program: LoweredProgram): boolean {
   return false;
 }
 
-// A binding read by name. One that `instanceof` narrowed is cast to the
-// proved class: the binding's storage keeps its declared type.
+// A read that `instanceof` narrowed is cast to the proved class: the
+// binding's storage, and a closure's capture of it, keeps its declared type.
+// Opens the cast; the caller closes it with ")" after the read.
+function appendNarrowedReadCast(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): boolean {
+  if (declaration.expressions[index].objectiveCNarrowedClass.byteLength == 0) return false;
+  output.append("((");
+  output.append(declaration.expressions[index].objectiveCNarrowedClass);
+  output.append(" *)");
+  return true;
+}
+
+// A binding read by name.
 function appendBindingRead(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   index: usize
 ): void {
-  const narrowed = declaration.expressions[index].objectiveCNarrowedClass.byteLength > 0;
-  if (narrowed) {
-    output.append("((");
-    output.append(declaration.expressions[index].objectiveCNarrowedClass);
-    output.append(" *)");
-  }
+  const narrowed = appendNarrowedReadCast(inout output, declaration, index);
   appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
   if (narrowed) output.append(")");
 }
@@ -5490,6 +5503,7 @@ function appendExpression(
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.closureCaptureValue) {
+    const narrowed = appendNarrowedReadCast(inout output, declaration, index);
     output.append("(");
     if (
       declaration.expressions[index].labels[0] != "value"
@@ -5498,6 +5512,7 @@ function appendExpression(
     output.append("_z_stage1_callable_environment->");
     appendCBindingName(inout output, declaration.expressions[index].value);
     output.append(")");
+    if (narrowed) output.append(")");
     return;
   }
   if (
@@ -5549,6 +5564,14 @@ function appendExpression(
         const pointer = modeIndex < declaration.expressions[index].closureCaptureModes.length
           && declaration.expressions[index].closureCaptureModes[modeIndex] != "value"
           && declaration.expressions[index].closureCaptureModes[modeIndex] != "view";
+        // An Objective-C capture is typed by its first use, which is the
+        // proved class when `instanceof` narrowed it: the binding's storage,
+        // of its declared class, is passed as that class.
+        if (declaration.expressions[index].captureTypes[modeIndex].kind == LoweredTypeKind.foreignObjCType) {
+          output.append("(");
+          output.append(try callableCaptureCType(declaration.expressions[index], modeIndex));
+          output.append(")");
+        }
         if (pointer) output.append("&(");
         try appendExpression(inout output, declaration, value);
         if (pointer) output.append(")");
@@ -5601,9 +5624,11 @@ function appendExpression(
       appendBindingRead(inout output, declaration, index);
       return;
     }
+    const narrowed = appendNarrowedReadCast(inout output, declaration, index);
     output.append("(*");
     appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
     output.append(")");
+    if (narrowed) output.append(")");
     return;
   }
   if (

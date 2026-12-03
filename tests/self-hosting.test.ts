@@ -12454,6 +12454,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `instanceof` narrows a local stored as a typed superclass. Stage 0
       // emits the read uncast, which clang rejects.
       ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // The same narrowing through a closure's capture, and a captured `let`
+      // a closure assigns. The capture was passed as the storage's class
+      // where the closure took the proved one, a narrowed read through it
+      // was not cast, and the assigned slot had no ownership: clang refused
+      // all three. The last line counts the tracked objects alive.
+      ["tests/fixtures/native-objc-closure-captures.zs", [
+        "5 6 7 8 9 10 11 12", "-1 -1 -1 -1 -1 -1 -1 -1", "7 57 -1 5 7", "94 3", "",
+      ].join("\n")],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
