@@ -14216,6 +14216,23 @@ function inferExpressionNodeKind(
               );
               match (nativeFunctionSignature(callableFieldType)) {
                 some(signature) => {
+                  // A function value may own an environment, so its owner
+                  // needs cleanup, and unbound it has nothing to destroy it.
+                  const fieldOwnerRoot = expressionStorageRootName(tree, receiverIndex);
+                  if (
+                    fieldOwnerRoot.byteLength == 0
+                    && !receiverIsView
+                    && !optionalMethodCall
+                    && !typeIsNativeObjCReference(modules, moduleIndex, ownerType)
+                  ) {
+                    throw resolutionError(
+                      ModuleResolveErrorKind.typeMismatch,
+                      module.path,
+                      "a cleanup-bearing temporary must be bound before calling one of its function fields",
+                      tree.nodes[receiverIndex].line,
+                      tree.nodes[receiverIndex].column
+                    );
+                  }
                   recordExpressionResolution(modules, moduleIndex, tree, calleeIndex, callableFieldType, inout evidence);
                   const substitutions = Array<NativeValueBinding>();
                   const argumentNodes = callArgumentNodes(children);

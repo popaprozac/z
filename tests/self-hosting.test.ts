@@ -11772,6 +11772,40 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${temporaryReceiverVariant}:14:${column}: error: a cleanup-bearing temporary must be bound before borrowing it for a method call`,
     ), `${statement}: ${check.stderr}`);
   }
+  // A function field is called through its owner, and a function value may
+  // own an environment: an unbound owner has nothing to destroy it.
+  const functionFieldVariant = resolve(directory, "function-field-variant.zs");
+  const functionFieldTypes = [
+    "function double(value: i32): i32 { return value * 2; }",
+    "struct Runner {",
+    "  name: String;",
+    "  run: (value: i32) => i32;",
+    "}",
+    "struct Plain {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "class Holder {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "function build(seed: i32): Runner { return Runner({ name: `runner-${seed}`, run: double }); }",
+    "function plain(): Plain { return Plain({ run: double }); }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column] of [
+    ["const got = build(1).run(4);", 20],
+    ["const got = new Holder({ run: double }).run(4);", 15],
+    ["const got = plain().run(4);", 20],
+    ["const got = Runner({ name: \"n\", run: double }).run(4);", 21],
+    ["build(7).run(4);", 8],
+    ["const runner = build(2); const got = runner.run(4);", 0],
+  ] as const) {
+    writeFileSync(functionFieldVariant, `${functionFieldTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", functionFieldVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${functionFieldVariant}:15:${column}: error: a cleanup-bearing temporary must be bound before calling one of its function fields`,
+    ), `${statement}: ${check.stderr}`);
+  }
   // The same call on a computed value that owns nothing holds the receiver
   // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
   // native output is recorded.
