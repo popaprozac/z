@@ -19384,10 +19384,12 @@ function lowerExpressionNode(
                 type.kind == LoweredTypeKind.structType
                 || type.kind == LoweredTypeKind.classType
               ) {
+                // A viewed owner's fields are the fields of what it views.
+                const inferredOwnerName = viewedTypeName(inferredReceiverName);
                 match (fieldTypeNameForOwner(
                   program,
                   importedTypes,
-                  inferredReceiverName,
+                  inferredOwnerName,
                   tree.nodes[calleeInput].value
                 )) {
                   some(_) => {}

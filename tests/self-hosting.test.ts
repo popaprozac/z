@@ -11624,6 +11624,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Fixed array literals filling fields of imported structs, whose types
     // reach lowering as emitted identities.
     "tests/fixtures/native-fixed-array-imported-fields/main.zs",
+    // A function field called through a viewed owner: a view-returning
+    // method's result, and the payload `?.` borrows.
+    "tests/fixtures/native-function-field-viewed-owners.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
