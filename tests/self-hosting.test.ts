@@ -11608,6 +11608,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A local in one declaration named like a function, a constant, or a
     // differently typed local that a later declaration uses.
     "tests/fixtures/native-binding-names-across-declarations.zs",
+    // A class holding an Option of itself, an enum payload that is the
+    // class holding the enum, and a struct held by the class it holds.
+    "tests/fixtures/native-class-optional-self.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

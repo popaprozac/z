@@ -27130,14 +27130,17 @@ function appendFixedArrayDefinition(
     none => {}
   }
   match (loweredStructIndex(program, elementType.name)) {
-    some(dependency) => try appendStructDefinition(
-      inout output,
-      program,
-      dependency,
-      inout fixedArrayStates,
-      inout structStates,
-      inout enumStates
-    );
+    some(dependency) => {
+      // A class is held by pointer: its forward declaration is enough.
+      if (elementType.kind != LoweredTypeKind.classType) try appendStructDefinition(
+        inout output,
+        program,
+        dependency,
+        inout fixedArrayStates,
+        inout structStates,
+        inout enumStates
+      );
+    }
     none => {}
   }
   match (loweredEnumIndex(program, elementType.name)) {
@@ -27255,14 +27258,17 @@ function appendEnumDefinition(
     match (in item.payload) {
       some(type) => {
         match (loweredStructIndex(program, type.name)) {
-          some(dependency) => try appendStructDefinition(
-            inout output,
-            program,
-            dependency,
-            inout fixedArrayStates,
-            inout structStates,
-            inout enumStates
-          );
+          some(dependency) => {
+            // A class is held by pointer: its forward declaration is enough.
+            if (type.kind != LoweredTypeKind.classType) try appendStructDefinition(
+              inout output,
+              program,
+              dependency,
+              inout fixedArrayStates,
+              inout structStates,
+              inout enumStates
+            );
+          }
           none => {}
         }
         match (loweredEnumIndex(program, type.name)) {
@@ -27416,14 +27422,17 @@ function appendStructDefinition(
   structStates[index] = 1;
   for (const field of program.structs[index].fields) {
     match (loweredStructIndex(program, field.type.name)) {
-      some(dependency) => try appendStructDefinition(
-        inout output,
-        program,
-        dependency,
-        inout fixedArrayStates,
-        inout structStates,
-        inout enumStates
-      );
+      some(dependency) => {
+        // A class is held by pointer: its forward declaration is enough.
+        if (field.type.kind != LoweredTypeKind.classType) try appendStructDefinition(
+          inout output,
+          program,
+          dependency,
+          inout fixedArrayStates,
+          inout structStates,
+          inout enumStates
+        );
+      }
       none => {}
     }
     match (loweredEnumIndex(program, field.type.name)) {
