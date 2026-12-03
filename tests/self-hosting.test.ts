@@ -11566,6 +11566,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A generic function, method, or static method calling a generic function
     // whose type parameter has a different name.
     "tests/fixtures/native-generic-relay-calls.zs",
+    // An optional field given an Option that is already built (a parameter,
+    // a local, a field, a call result) or a plain value to lift.
+    "tests/fixtures/native-optional-field-option-values.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
