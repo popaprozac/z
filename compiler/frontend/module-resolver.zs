@@ -67,6 +67,7 @@ import {
   operandTypeKey,
   iteratorStepKey,
   narrowedReadKey,
+  constructedTypeKey,
   recordForeignValueResolution,
   valueSymbolTargetName,
   recordForeignCallFacts,
@@ -3178,10 +3179,19 @@ function inferContextualObjectExpressionNode(
       storedViewOwner
     );
   }
-  if (genericParameters.length == 0) {
-    return expectedType.copyBytes(0, expectedType.byteLength);
+  const constructed = genericParameters.length == 0
+    ? expectedType.copyBytes(0, expectedType.byteLength)
+    : parameterizedTypeName(expectedType, arguments);
+  // A generic instance may be named by this literal alone, as inside a
+  // literal of a type another module declares. Record it under the
+  // literal's own key so this module still generates the instance.
+  match (genericTypeShape(constructed)) {
+    some(_) => recordValueResolutionAt(modules, moduleIndex,
+      constructedTypeKey(tree.nodes[index].offset), tree.nodes[index].line,
+      tree.nodes[index].column, constructed, inout evidence);
+    none => {}
   }
-  return parameterizedTypeName(expectedType, arguments);
+  return constructed;
 }
 
 function inferMatchExpressionNodeType(

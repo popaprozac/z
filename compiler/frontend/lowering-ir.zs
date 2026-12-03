@@ -89,7 +89,7 @@ import {
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -18492,6 +18492,28 @@ function lowerExpressionNode(
         none => {}
       }
       none => {}
+    }
+    // A literal that took its type arguments from its destination names
+    // only the generic (`Box({ ... })`); the checker recorded the instance.
+    if (tree.nodes[index].children.length == 2) {
+      const constructed = evidenceResolutionAt(
+        evidence,
+        constructedTypeKey(tree.nodes[tree.nodes[index].children[1]].offset)
+      );
+      if (constructed < evidence.expressionResolutions.length) {
+        const constructedType = view evidence.expressionResolutions[constructed].typeName;
+        match (genericTypeShape(constructedType)) {
+          some(generic) => {
+            if (generic.base == constructorTypeName) {
+              match (importedStructTarget(importedTypes, constructedType)) {
+                some(_) => constructorTypeName = copy constructedType;
+                none => {}
+              }
+            }
+          }
+          none => {}
+        }
+      }
     }
     // A C++ value's constructor is a resolved foreign call, not a literal.
     if (
