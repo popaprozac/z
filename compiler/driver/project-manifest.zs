@@ -903,7 +903,10 @@ function configuredPath(
   in path: String
 ): String {
   if (isAbsolutePath(path)) return normalizedModulePath(path);
-  return normalizedModulePath(`${directory}/${path}`);
+  const resolved = normalizedModulePath(`${directory}/${path}`);
+  // "." from the directory "." normalizes to nothing: name the directory.
+  if (resolved.byteLength == 0) return ".";
+  return resolved;
 }
 
 function containsString(

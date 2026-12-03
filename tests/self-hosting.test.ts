@@ -11660,6 +11660,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A payload-free variant of an enum named through a namespace import,
     // beside a field that shares the enum's name.
     "tests/fixtures/native-namespace-enum-variants/main.zs",
+    // Types a module keeps private (a struct, an enum, a trait) reached
+    // through its exported functions, with a namespace import of it too.
+    "tests/fixtures/native-private-namespace-types/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11899,6 +11902,61 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(check.status, message === "" ? 0 : 1, `${statement}: ${check.stderr}`);
     assert.ok(check.stderr.includes(message === "" ? "" : `${blockCopyVariant}:9:`), `${statement}: ${check.stderr}`);
     assert.ok(check.stderr.includes(message === "" ? "" : `: error: ${message}`), `${statement}: ${check.stderr}`);
+  }
+  // std/test: `expect` and `fail` end the test that holds them, so they are
+  // valid only in a test's own body, and only as `expect(a).toEqual(b)` and
+  // `fail(message)`. Every other use is refused at check, as in Stage 0.
+  const testUseVariant = resolve(directory, "test-use-variant.zs");
+  const outsideTest = "std/test expectations are only available inside a test declaration";
+  for (const [body, position, message] of [
+    ["function check(value: i32): void { expect(value).toEqual(1); }\ntest \"t\" { check(1); }", "2:57", outsideTest],
+    ["function check(value: i32): void { if (value != 1) fail(\"not one\"); }\ntest \"t\" { check(1); }", "2:56", outsideTest],
+    ["test \"t\" {\n  const check = (value: i32): void => { expect(value).toEqual(1); };\n  check(1);\n}", "3:62", outsideTest],
+    ["struct Probe {\n  value: i32;\n  function check(): void { expect(this.value).toEqual(1); }\n}\ntest \"t\" { const probe = Probe({ value: 1 }); probe.check(); }", "4:54", outsideTest],
+    ["test \"t\" {\n  expect(1).toBe(1);\n}", "3:13", "expect has no matcher \"toBe\""],
+    ["test \"t\" {\n  expect(1);\n}", "3:9", "expect must be completed with a matcher"],
+    ["test \"t\" {\n  expect().toEqual(1);\n}", "3:9", "expect expects 1 value, received 0"],
+    ["test \"t\" {\n  expect(1, 2).toEqual(1);\n}", "3:9", "expect expects 1 value, received 2"],
+    ["test \"t\" {\n  expect(1).toEqual();\n}", "3:20", "toEqual expects 1 value, received 0"],
+    ["test \"t\" {\n  expect(1).toEqual(1, 2);\n}", "3:20", "toEqual expects 1 value, received 2"],
+    ["test \"t\" {\n  fail();\n}", "3:7", "fail expects 1 message, received 0"],
+    ["test \"t\" {\n  fail(\"a\", \"b\");\n}", "3:7", "fail expects 1 message, received 2"],
+    ["test \"t\" {\n  const steps = [1, 2];\n  for (const step of steps) { if (step == 2) { expect(step).toEqual(2); } }\n  while (steps.length > 2) { fail(\"long\"); }\n}", "", ""],
+  ] as const) {
+    writeFileSync(testUseVariant, `import { expect, fail } from "std/test";\n${body}\n`);
+    const check = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, position === "" ? 0 : 1, `${body}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(position === "" ? "" :
+      `${testUseVariant}:${position}: error[Z0901]: ${message}`,
+    ), `${body}: ${check.stderr}`);
+  }
+  // Every value type has a closed method surface. An unknown method on an
+  // Option, a Result, an enum, a number, a boolean, a fixed array, or a
+  // function value is refused at check, as on a struct, a String, and an
+  // Array; it used to reach the lowering or clang untyped.
+  const methodSurfaceVariant = resolve(directory, "method-surface-variant.zs");
+  const methodSurfaceTypes = [
+    "enum Level { low, high }",
+    "function risky(value: i32): i32 throws String { if (value > 1) throw \"big\"; return value; }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column, message] of [
+    ["const got = Option.some(1).expect(\"x\");", 30, "type Option<i32> has no method expect"],
+    ["const maybe = Option.some(\"s\"); maybe.nope();", 41, "type Option<String> has no method nope"],
+    ["const result = attempt risky(1); const got = result.nope();", 55, "type Result<i32, String> has no method nope"],
+    ["const level = Level.high; const got = level.nope();", 47, "type Level has no method nope"],
+    ["const count: i32 = 3; const got = count.nope();", 43, "type i32 has no method nope"],
+    ["const flag = true; flag.nope();", 27, "type boolean has no method nope"],
+    ["const pair: i32[2] = [1, 2]; const got = pair.nope();", 49, "type i32[2] has no method nope"],
+    ["const twice = (value: i32): i32 => value * 2; twice.nope();", 55, "type (value: i32) => i32 has no method nope"],
+    ["const level = Level.high; if (level == Level.low) return 1;", 0, ""],
+  ] as const) {
+    writeFileSync(methodSurfaceVariant, `${methodSurfaceTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", methodSurfaceVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${methodSurfaceVariant}:4:${column}: error: ${message}`,
+    ), `${statement}: ${check.stderr}`);
   }
   // The same call on a computed value that owns nothing holds the receiver
   // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
@@ -14134,6 +14192,66 @@ test("builds and caches a foreign-header project through the standalone native d
   assert.equal(foreignProjectCheck.status, 0, foreignProjectCheck.stderr);
   assert.match(foreignProjectCheck.stdout, /checked 1 Z modules/);
   assert.equal(existsSync(`${foreignProjectContract}.zfdcl`), false);
+  // A member of a header namespace that the header's contract does not have
+  // (a float macro) is refused at check instead of being emitted as written.
+  // An integer macro is a value. Its own directory: the cache checks below
+  // count this project's contracts.
+  const macroProject = resolve(directory, "foreign-macro-project");
+  mkdirSync(macroProject);
+  writeFileSync(
+    resolve(macroProject, "macros.h"),
+    "#include <math.h>\n#define Z_UNDEFINED NAN\n#define Z_LIMIT 7\nstatic inline float z_identity(float value) { return value; }\n",
+  );
+  const macroSource = resolve(macroProject, "macros.zs");
+  writeFileSync(macroSource, [
+    'import native from "macros.h";',
+    "function main(): i32 {",
+    "  const value = native.z_identity(native.Z_UNDEFINED);",
+    "  if (value == value) return 1;",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const floatMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(floatMacroCheck.status, 1, floatMacroCheck.stderr);
+  assert.ok(floatMacroCheck.stderr.includes(
+    `${macroSource}:3:42: error: native contract for "macros.h" has no checked value "Z_UNDEFINED"`,
+  ), floatMacroCheck.stderr);
+  writeFileSync(macroSource, [
+    'import native from "macros.h";',
+    "function main(): i32 {",
+    "  return native.Z_LIMIT - 7;",
+    "}",
+    "",
+  ].join("\n"));
+  const integerMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(integerMacroCheck.status, 0, integerMacroCheck.stderr);
+  // A completion handler's `_Nullable_result` (WebKit's WK_NULLABLE_RESULT)
+  // may be nil. It used to be imported as a non-null object.
+  const nullableResultProject = resolve(directory, "foreign-nullable-result-project");
+  mkdirSync(nullableResultProject);
+  writeFileSync(
+    resolve(nullableResultProject, "result.h"),
+    "@interface ZResultOwner\n- (void)fetch:(void (^ _Nonnull)(id _Nullable_result value))completionHandler;\n@end\n",
+  );
+  const nullableResultSource = resolve(nullableResultProject, "main.zs");
+  for (const [kept, message] of [
+    ["objc.Object | null", ""],
+    ["objc.Object", ":4:60: error: expected objc.Object, found objc.Object | null"],
+  ] as const) {
+    writeFileSync(nullableResultSource, [
+      'import native from "result.h";',
+      'import objc from "std/objc";',
+      "function use(owner: native.ZResultOwner): void {",
+      `  owner.fetch((value): void => { const kept: ${kept} = value; });`,
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", nullableResultSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+    assert.equal(check.status, message === "" ? 0 : 1, `${kept}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${nullableResultSource}${message}`), `${kept}: ${check.stderr}`);
+  }
 
   const externalProject = resolve(directory, "external-foreign-project");
   const externalShared = resolve(directory, "external-foreign-shared");
@@ -15907,6 +16025,17 @@ test("builds manifest and package projects through the standalone native driver"
     0,
     defaultManifestProjectCheck.stderr,
   );
+  // A manifest path that names the project directory itself: "." from the
+  // directory the compiler runs in used to normalize to an empty path.
+  const selfIncludeProject = resolve(directory, "self-include-project");
+  mkdirSync(selfIncludeProject);
+  writeFileSync(resolve(selfIncludeProject, "main.zs"), "function main(): i32 { return 0; }\n");
+  writeFileSync(
+    resolve(selfIncludeProject, "z.json"),
+    `${JSON.stringify({ target: { name: "self-include", entry: "main.zs", includeDirectories: ["."] } })}\n`,
+  );
+  const selfIncludeCheck = spawnSync(driver, ["check"], { cwd: selfIncludeProject, encoding: "utf8" });
+  assert.equal(selfIncludeCheck.status, 0, selfIncludeCheck.stderr);
   const manifestFileCheck = spawnSync(
     driver,
     ["check", resolve(manifestProject, "value.zs")],
