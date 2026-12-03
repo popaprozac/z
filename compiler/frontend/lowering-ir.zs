@@ -2472,6 +2472,11 @@ function collectGenericStructUses(
             symbol.name,
             ownerArguments
           );
+          // A call inside a generic body has a receiver that is still open.
+          if (typeContainsGenericParameter(
+            ownerType,
+            unsettledTypeParameters
+          )) continue;
           collectGenericStructUseFromType(
             graph,
             moduleIndex,
@@ -40815,8 +40820,219 @@ export function lowerModules(
   return try lowerCheckedModules(parsed, graph, false);
 }
 
+// The last source position a body records evidence at.
+function bodyLastOffset(in body: StatementArena): usize {
+  let last: usize = 0;
+  for (const statement of body.nodes) {
+    if (statement.offset > last) last = statement.offset;
+    if (statement.nameOffset > last) last = statement.nameOffset;
+    match (in statement.expression) {
+      some(expression) => last = expressionLastOffset(expression, last);
+      none => {}
+    }
+    match (in statement.secondExpression) {
+      some(expression) => last = expressionLastOffset(expression, last);
+      none => {}
+    }
+  }
+  return last;
+}
+
+function expressionLastOffset(in expression: ExpressionSyntax, floor: usize): usize {
+  let last = floor;
+  if (expression.offset > last) last = expression.offset;
+  match (in expression.tree) {
+    some(tree) => for (const node of tree.nodes) {
+      if (node.offset > last) last = node.offset;
+    }
+    none => {}
+  }
+  return last;
+}
+
+// Demands one type a generic body recorded, with an instance's arguments in
+// place of its type parameters.
+function collectSubstitutedGenericStructUse(
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in typeName: String,
+  in typeParameters: Array<String>,
+  in substitutions: Array<NativeValueBinding>,
+  in typeArgumentModules: Array<usize>,
+  in typeArgumentSymbols: Array<usize>,
+  in otherParameters: Array<String>,
+  inout seen: Array<String>,
+  inout uses: Array<LoweredGenericStructUse>
+): void {
+  if (
+    !typeContainsGenericParameter(typeName, typeParameters)
+    || typeContainsGenericParameter(typeName, otherParameters)
+  ) return;
+  const concrete = substituteGenericType(typeName, substitutions);
+  let identities = Array<ModuleTypeIdentity>();
+  collectTypeIdentities(graph.modules, moduleIndex, concrete, "", inout identities);
+  appendSubstitutedTypeArgumentIdentities(
+    typeName,
+    "",
+    typeParameters,
+    typeArgumentModules,
+    typeArgumentSymbols,
+    graph.modules.length,
+    inout identities
+  );
+  collectGenericStructUseFromType(graph, moduleIndex, concrete, identities, "", inout seen, inout uses);
+}
+
+// A demanded instance's body can build a generic aggregate that neither its
+// signature nor its caller names, such as a local Cell<U>. Every type recorded
+// between two source positions of the body's module is demanded with the
+// instance's arguments, under the module the body is lowered in.
+function collectGenericBodyStructUses(
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  firstOffset: usize,
+  lastOffset: usize,
+  in typeParameters: Array<String>,
+  in typeArguments: Array<String>,
+  in typeArgumentModules: Array<usize>,
+  in typeArgumentSymbols: Array<usize>,
+  in otherParameters: Array<String>,
+  inout seen: Array<String>,
+  inout uses: Array<LoweredGenericStructUse>
+): void {
+  let substitutions = Array<NativeValueBinding>();
+  let parameterIndex: usize = 0;
+  while (
+    parameterIndex < typeParameters.length
+    && parameterIndex < typeArguments.length
+  ) {
+    addValueBinding(
+      inout substitutions,
+      typeParameters[parameterIndex],
+      typeArguments[parameterIndex]
+    );
+    parameterIndex = parameterIndex + 1;
+  }
+  const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  for (const resolution of evidence.bindingResolutions) {
+    if (resolution.offset < firstOffset || resolution.offset > lastOffset) continue;
+    collectSubstitutedGenericStructUse(graph, moduleIndex, resolution.typeName, typeParameters,
+      substitutions, typeArgumentModules, typeArgumentSymbols, otherParameters, inout seen, inout uses);
+  }
+  for (const resolution of evidence.expressionResolutions) {
+    if (resolution.offset < firstOffset || resolution.offset > lastOffset) continue;
+    collectSubstitutedGenericStructUse(graph, moduleIndex, resolution.typeName, typeParameters,
+      substitutions, typeArgumentModules, typeArgumentSymbols, otherParameters, inout seen, inout uses);
+  }
+}
+
+// How deeply a type name nests generic arguments: 2 for Cell<Cell<i32>>.
+function genericNestingDepth(in name: String): usize {
+  let depth: usize = 0;
+  let deepest: usize = 0;
+  let index: usize = 0;
+  while (index < name.byteLength) {
+    const byte = name.byteAt(index);
+    if (byte == 60) {
+      depth = depth + 1;
+      if (depth > deepest) deepest = depth;
+    }
+    // The `>` of a function type's `=>` closes nothing.
+    if (byte == 62 && depth > 0 && name.byteAt(index - 1) != 61) depth = depth - 1;
+    index = index + 1;
+  }
+  return deepest;
+}
+
+// Closes aggregate demand over every demanded generic body: functions,
+// methods, and the methods each aggregate instance carries. An instance
+// added here has methods of its own, so the last loop runs until none is new.
+function closeGenericBodyStructDemands(
+  in parsed: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  in functions: Array<LoweredGenericFunctionUse>,
+  in methods: Array<LoweredGenericMethodUse>,
+  inout structs: Array<LoweredGenericStructUse>
+): void throws String {
+  let seen = Array<String>();
+  const noOtherParameters = Array<String>();
+  for (const use of functions) {
+    if (use.ownerModuleIndex >= parsed.length) continue;
+    const arguments = ownerSpelledArguments(graph, use.consumerModuleIndex, use.ownerModuleIndex, use.typeArguments);
+    for (const declaration of parsed[use.ownerModuleIndex].program.functions) {
+      if (declaration.name != use.name || declaration.typeParameters.length == 0) continue;
+      collectGenericBodyStructUses(graph, use.ownerModuleIndex, declaration.offset,
+        bodyLastOffset(declaration.body), use.typeParameters, arguments,
+        use.typeArgumentModules, use.typeArgumentSymbols, noOtherParameters, inout seen, inout structs);
+    }
+  }
+  for (const use of methods) {
+    if (use.ownerModuleIndex >= parsed.length) continue;
+    const arguments = ownerSpelledArguments(graph, use.consumerModuleIndex, use.ownerModuleIndex, use.allTypeArguments);
+    for (const aggregate of parsed[use.ownerModuleIndex].program.aggregates) {
+      if (aggregate.name != use.ownerName) continue;
+      for (const method of aggregate.methods) {
+        if (method.name != use.methodName) continue;
+        let parameters = Array<String>();
+        for (const parameter of aggregate.typeParameters) { parameters.push(copy parameter.name); }
+        for (const parameter of method.typeParameters) { parameters.push(copy parameter.name); }
+        collectGenericBodyStructUses(graph, use.ownerModuleIndex, method.offset,
+          bodyLastOffset(method.body), parameters, arguments,
+          use.typeArgumentModules, use.typeArgumentSymbols, noOtherParameters, inout seen, inout structs);
+      }
+    }
+  }
+  let useIndex: usize = 0;
+  while (useIndex < structs.length) {
+    // A method that builds its own aggregate around its type parameter
+    // (Node<Cell<T>> inside Node<T>) asks for a deeper instance each round.
+    // shortcut: a depth limit reported as a specialization failure, upgrade
+    // to a located diagnostic at the construction when one is wanted.
+    if (genericNestingDepth(structs[useIndex].sourceName) > 64) {
+      throw `generic aggregate ${structs[useIndex].ownerName} never finishes specializing: one of its methods builds ${structs[useIndex].ownerName} around its own type parameter`;
+    }
+    const ownerModuleIndex = structs[useIndex].ownerModuleIndex;
+    const ownerName = copy structs[useIndex].ownerName;
+    const typeParameters = copyStrings(structs[useIndex].typeParameters);
+    const arguments = ownerSpelledArguments(graph, structs[useIndex].consumerModuleIndex,
+      ownerModuleIndex, structs[useIndex].typeArguments);
+    const argumentModules = copyUsizes(structs[useIndex].typeArgumentModules);
+    const argumentSymbols = copyUsizes(structs[useIndex].typeArgumentSymbols);
+    useIndex = useIndex + 1;
+    if (ownerModuleIndex >= parsed.length) continue;
+    for (const aggregate of parsed[ownerModuleIndex].program.aggregates) {
+      if (aggregate.name != ownerName) continue;
+      // A generic method's own parameters stay open here; its demand closes them.
+      let methodParameters = Array<String>();
+      let last = aggregate.offset;
+      for (const method of aggregate.methods) {
+        for (const parameter of method.typeParameters) { methodParameters.push(copy parameter.name); }
+        const methodLast = bodyLastOffset(method.body);
+        if (methodLast > last) last = methodLast;
+      }
+      match (in aggregate.constructorDeclaration) {
+        some(declaration) => {
+          const constructorLast = bodyLastOffset(declaration.body);
+          if (constructorLast > last) last = constructorLast;
+        }
+        none => {}
+      }
+      match (in aggregate.deinitializer) {
+        some(declaration) => {
+          const deinitLast = bodyLastOffset(declaration.body);
+          if (deinitLast > last) last = deinitLast;
+        }
+        none => {}
+      }
+      collectGenericBodyStructUses(graph, ownerModuleIndex, aggregate.offset, last,
+        typeParameters, arguments, argumentModules, argumentSymbols, methodParameters,
+        inout seen, inout structs);
+    }
+  }
+}
+
 function collectGenericDemands(in parsed: Array<ParsedModule>, in graph: ModuleGraph): LoweredGenericDemands throws String {
-  const structs = collectGenericStructUses(parsed, graph);
+  let structs = collectGenericStructUses(parsed, graph);
   let methods = try collectGenericMethodUses(parsed, graph);
   let functions = try collectGenericFunctionUses(parsed, graph, methods);
   let changed = true;
@@ -40827,6 +41043,7 @@ function collectGenericDemands(in parsed: Array<ParsedModule>, in graph: ModuleG
     functions = try collectGenericFunctionUses(parsed, graph, methods);
     changed = methods.length != methodCount || functions.length != functionCount;
   }
+  try closeGenericBodyStructDemands(parsed, graph, functions, methods, inout structs);
   return LoweredGenericDemands({ structs, methods, functions });
 }
 

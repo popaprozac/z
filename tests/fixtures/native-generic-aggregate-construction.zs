@@ -16,6 +16,15 @@ struct Pair<A, B> {
 class Registry {
   made: i32;
 
+  // The aggregate appears only in the body, never in the signature.
+  function count<U>(inout this, value: U): usize {
+    this.made = this.made + 1;
+    const held = new Cell<U>({ value: value });
+    let list = Array<Box<Cell<U>>>();
+    list.push(Box<Cell<U>>({ value: held }));
+    return list.length;
+  }
+
   function wrap<T>(inout this, value: T): Cell<T> {
     this.made = this.made + 1;
     return new Cell<T>({ value: value });
@@ -25,6 +34,40 @@ class Registry {
     const both = Pair<L, R>({ first: left, second: right });
     return new Cell<Pair<L, R>>({ value: both });
   }
+}
+
+class Labeled<T> {
+  value: T;
+  label: String;
+
+  function describe(): String {
+    return `labeled ${this.label}`;
+  }
+}
+
+// A non-generic method of a generic class builds another generic aggregate.
+class Outer<T> {
+  seed: T;
+
+  function boxes(): usize {
+    const held = new Cell<T>({ value: copy this.seed });
+    let list = Array<Box<Cell<T>>>();
+    list.push(Box<Cell<T>>({ value: held }));
+    return list.length;
+  }
+}
+
+function measure<U>(value: U): usize {
+  const held = new Cell<U>({ value: value });
+  const boxed = Box<Cell<U>>({ value: held });
+  let list = Array<Box<Cell<U>>>();
+  list.push(boxed);
+  return list.length;
+}
+
+function describe<U>(value: U, label: String): String {
+  const held = new Labeled<U>({ value: value, label: label });
+  return held.describe();
 }
 
 function makeCell<T>(value: T): Cell<T> {
@@ -70,5 +113,15 @@ function main(): i32 {
   const deep = nest("deep");
   const deepBox = nestBox(3);
   console.log(`${deep.value.value} ${deepBox.value.value}`);
+
+  const textCount = measure("text");
+  const numberCount = measure(2.5);
+  const methodCount = registry.count("method");
+  console.log(`${textCount} ${numberCount} ${methodCount} ${registry.made}`);
+  const outer = new Outer<String>({ seed: "seed" });
+  const outerCount = outer.boxes();
+  const first = describe("text", "first");
+  const second = describe(7, "second");
+  console.log(`${outerCount} ${first} ${second}`);
   return 0;
 }
