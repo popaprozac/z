@@ -17667,6 +17667,17 @@ function validateExpressionTypesAndLocals(
           none => {}
         }
       }
+      // A field other code cannot name has to be set by code the class owns.
+      match (in aggregate.constructorDeclaration) {
+        some(_) => {}
+        none => for (const field of aggregate.fields) {
+          if (field.visibility == Visibility.publicVisibility) continue;
+          const visibility = field.visibility == Visibility.privateVisibility ? "private" : "internal";
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `class "${aggregate.name}" needs a constructor to initialize ${visibility} field "${field.name}"`,
+            field.line, field.column);
+        }
+      }
     }
   }
   for (const aggregate of module.program.aggregates) {

@@ -11626,6 +11626,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${jsonTargetVariant}:${message}`), `${to}: ${rejection.stderr}`);
   }
+  // A class field other code cannot name has to be set by a constructor.
+  const hiddenFieldVariant = resolve(directory, "hidden-field-variant.zs");
+  for (const [visibility, column] of [["private", 11], ["internal", 12]] as const) {
+    writeFileSync(hiddenFieldVariant, `class Counter {\n  ${visibility} count: i32;\n}\n\nfunction main(): i32 {\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", hiddenFieldVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${visibility}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(
+      `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
+    ), `${visibility}: ${rejection.stderr}`);
+  }
 }, 600_000);
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
@@ -16791,6 +16801,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
       + "export struct Frozen {\n  readonly value: i32;\n}\n"
       + "export class Secret {\n"
       + "  private value: i32;\n"
+      + "  constructor(value: i32) { this.value = value; }\n"
       + "  function same(other: Secret): boolean { return other.value == this.value; }\n"
       + "}\n"
       + "export class Constructed {\n"
