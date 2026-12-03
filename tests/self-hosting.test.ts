@@ -11318,7 +11318,7 @@ test("builds a library and plain fixtures through the standalone native driver",
 }, 300_000);
 
 test("runs the parity fixtures identically through Stage 0 and the standalone native driver", () => {
-  const { driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const parityRuns = [
     "tests/fixtures/native-ownership-lifetimes.zs",
     "tests/fixtures/native-view-results.zs",
@@ -11563,6 +11563,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A function type spelled with a type parameter inside a generic function
     // or method: no module names its concrete form, the instance does.
     "tests/fixtures/native-generic-function-type-arguments.zs",
+    // A generic function, method, or static method calling a generic function
+    // whose type parameter has a different name.
+    "tests/fixtures/native-generic-relay-calls.zs",
+    // An optional field given an Option that is already built (a parameter,
+    // a local, a field, a call result) or a plain value to lift.
+    "tests/fixtures/native-optional-field-option-values.zs",
+    // Struct field defaults that call a static method, build a class, or
+    // build another struct; in a generic struct; and in an imported struct.
+    "tests/fixtures/native-field-default-calls.zs",
+    "tests/fixtures/native-field-default-imports/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11573,6 +11583,22 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     });
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
+  }
+  // A field default is checked where it is declared, with no locals in
+  // scope, as Stage 0 checks it.
+  const fieldDefaultSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-field-default-calls.zs"), "utf8");
+  const fieldDefaultVariant = resolve(directory, "field-default-variant.zs");
+  for (const [from, to, message] of [
+    ["low: i32 = 1;", 'low: i32 = "one";', "20:14: error: expected i32, found String"],
+    ["high: i32 = Limits.ceiling();", "high: i32 = low + 1;", "21:15: error: unknown name low"],
+    ["high: i32 = Limits.ceiling();", "high: i32 = missing();", "21:15: error: unknown name missing"],
+    ["count: i32 = seed() + 1;", 'count: i32 = "three";', "39:16: error: expected i32, found String"],
+  ]) {
+    assert.ok(fieldDefaultSource.includes(from), from);
+    writeFileSync(fieldDefaultVariant, fieldDefaultSource.replace(from, to));
+    const rejection = spawnSync(driver, ["check", fieldDefaultVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${fieldDefaultVariant}:${message}`), `${to}: ${rejection.stderr}`);
   }
 }, 600_000);
 

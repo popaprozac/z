@@ -2724,7 +2724,11 @@ function collectGenericFunctionUses(
       ) throw "native generic-function demand has an invalid target";
       const symbol = view graph.modules[resolution.targetModuleIndex]
         .symbols[resolution.targetSymbolIndex];
-      let unsettled = false;
+      // A call inside a generic body names the enclosing declaration's type
+      // parameter (relay<U> calling identity<T> passes U). It is not a
+      // concrete use; the loops below demand it once the body has arguments.
+      let unsettled = consumerModuleIndex < parsed.length
+        && resolutionHasUnsettledTypeArguments(parsed[consumerModuleIndex], resolution);
       match (in symbol.functionSignature) {
         some(signature) => for (const argument of resolution.typeArguments) {
           if (typeContainsGenericParameter(
@@ -21845,12 +21849,17 @@ function lowerExpressionExpected(
 }
 
 function isExplicitOptionExpression(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
   index: usize
 ): boolean {
-  match (resolvedExpressionTypeName(evidence, tree, index)) {
-    some(typeName) => {
+  // A binding's or a call result's type is not in the expression evidence;
+  // it is recovered from the binding or the call.
+  match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
+    some(spelledTypeName) => {
+      const typeName = resolvedLocalTypeAlias(program, spelledTypeName);
       if (stringStartsWith(typeName, "__z_Option_")) return true;
       match (genericTypeShape(typeName)) {
         some(generic) => {
@@ -21873,6 +21882,8 @@ function isExplicitOptionExpression(
   ) {
     const operand = tree.nodes[index].children[0];
     return isExplicitOptionExpression(
+      program,
+      importedTypes,
       evidence,
       tree,
       operand
@@ -21904,7 +21915,7 @@ function lowerOptionalFieldExpression(
   in expectedTypeName: String,
   inout output: Array<LoweredExpression>
 ): usize throws String {
-  if (isExplicitOptionExpression(evidence, tree, index)) {
+  if (isExplicitOptionExpression(program, importedTypes, evidence, tree, index)) {
     let contextualOptionName = expectedTypeName.copyBytes(
       0,
       expectedTypeName.byteLength
