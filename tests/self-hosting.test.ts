@@ -12473,6 +12473,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `null` for a block parameter the header declares `_Nullable`, also
       // behind an attribute macro; Stage 0 requires an inline closure.
       ["tests/fixtures/native-objc-null-block-arguments.zs", "0 5\ngot 4\n1\ngot 7\n8\ngot 9\n2\n"],
+      // Block parameters and results spelled through scalar typedefs such as
+      // NSInteger; the block literal used Z's own C types, which clang
+      // refuses as a different block type.
+      ["tests/fixtures/native-objc-block-scalar-typedefs.zs", "asked\nended 7\nasker done\nscore 42\ncheck true\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",

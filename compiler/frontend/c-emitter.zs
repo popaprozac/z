@@ -824,6 +824,32 @@ function objectiveCBlockNativeParameterTypes(
   return types;
 }
 
+// The result a block's native spelling names: `NSComparisonResult` in
+// `NSComparisonResult (^ _Nonnull)(id, id)`; "" when there is none.
+function objectiveCBlockNativeResultType(in nativeType: String): String {
+  let caret: usize = 0;
+  while (
+    caret + 1 < nativeType.byteLength
+    && (nativeType.byteAt(caret) != 40 || nativeType.byteAt(caret + 1) != 94)
+  ) {
+    caret = caret + 1;
+  }
+  if (caret + 1 >= nativeType.byteLength) return "";
+  return trimmedNativeTypeSlice(nativeType, 0, caret);
+}
+
+// A boolean or a number: passed by value, with a C spelling that may differ
+// from the header's for the same width.
+function loweredTypeIsCScalar(in type: LoweredType): boolean {
+  return type.kind == LoweredTypeKind.booleanType
+    || type.kind == LoweredTypeKind.i8Type || type.kind == LoweredTypeKind.i16Type
+    || type.kind == LoweredTypeKind.i32Type || type.kind == LoweredTypeKind.i64Type
+    || type.kind == LoweredTypeKind.u8Type || type.kind == LoweredTypeKind.u16Type
+    || type.kind == LoweredTypeKind.u32Type || type.kind == LoweredTypeKind.u64Type
+    || type.kind == LoweredTypeKind.isizeType || type.kind == LoweredTypeKind.usizeType
+    || type.kind == LoweredTypeKind.f32Type || type.kind == LoweredTypeKind.f64Type;
+}
+
 function callableCaptureLiveFlag(in name: String): String {
   return `_z_stage1_live_${name}`;
 }
@@ -16445,13 +16471,31 @@ function appendObjCBlockArgumentHelpers(
       output.append("(Z_");
       output.append(functionType.name);
       output.append(" value) {\n  ZStage1ObjCClosureBox *box = [[ZStage1ObjCClosureBox alloc] initConsumingContext:value.context releaseFunction:value.release];\n  return ^");
-      const returnType = try cType(functionType.returnType);
-      output.append(returnType);
+      // A scalar is spelled as the header spells it: the block's type must
+      // match the parameter's exactly, and `NSModalResponse` (a `long`) is
+      // not Z's i64 (`int64_t`, a `long long`).
+      const nativeParameters = try objectiveCBlockNativeParameterTypes(
+        expression.objectiveCBlockNativeType
+      );
+      const nativeResult = objectiveCBlockNativeResultType(
+        expression.objectiveCBlockNativeType
+      );
+      if (loweredTypeIsCScalar(functionType.returnType) && nativeResult.byteLength > 0) {
+        output.append(nativeResult);
+      } else output.append(try cType(functionType.returnType));
       output.append("(");
       let parameter: usize = 0;
       while (parameter < functionType.parameters.length) {
         if (parameter > 0) output.append(", ");
-        try appendCallableParameterDeclaration(
+        if (
+          functionType.parameters[parameter].mode == LoweredParameterMode.value
+          && loweredTypeIsCScalar(functionType.parameters[parameter].type)
+          && nativeParameters.length == functionType.parameters.length
+        ) {
+          output.append(nativeParameters[parameter]);
+          output.append(" ");
+          appendCBindingName(inout output, `argument${parameter}`);
+        } else try appendCallableParameterDeclaration(
           inout output,
           functionType.parameters[parameter],
           `argument${parameter}`
