@@ -15937,6 +15937,17 @@ test("builds manifest and package projects through the standalone native driver"
     0,
     defaultManifestProjectCheck.stderr,
   );
+  // A manifest path that names the project directory itself: "." from the
+  // directory the compiler runs in used to normalize to an empty path.
+  const selfIncludeProject = resolve(directory, "self-include-project");
+  mkdirSync(selfIncludeProject);
+  writeFileSync(resolve(selfIncludeProject, "main.zs"), "function main(): i32 { return 0; }\n");
+  writeFileSync(
+    resolve(selfIncludeProject, "z.json"),
+    `${JSON.stringify({ target: { name: "self-include", entry: "main.zs", includeDirectories: ["."] } })}\n`,
+  );
+  const selfIncludeCheck = spawnSync(driver, ["check"], { cwd: selfIncludeProject, encoding: "utf8" });
+  assert.equal(selfIncludeCheck.status, 0, selfIncludeCheck.stderr);
   const manifestFileCheck = spawnSync(
     driver,
     ["check", resolve(manifestProject, "value.zs")],
