@@ -325,11 +325,17 @@ function appendArgument(
   output.append("}");
 }
 
+// A resolved call's argument evidence and where the call ends.
+struct CallSyntax {
+  arguments: String;
+  end: usize;
+}
+
 function callArgumentsInTree(
   in tree: ExpressionTree,
   offset: usize,
   in parameterTypes: Array<String>
-): Option<String> {
+): Option<CallSyntax> {
   for (const node of tree.nodes) {
     if (
       (
@@ -360,19 +366,19 @@ function callArgumentsInTree(
       childIndex = childIndex + 1;
     }
     output.append("]");
-    return Option.some(output.finish());
+    return Option.some(CallSyntax({ arguments: output.finish(), end: node.endOffset }));
   }
-  return Option<String>.none;
+  return Option<CallSyntax>.none;
 }
 
 function callArgumentsInSyntax(
   in syntax: ExpressionSyntax,
   offset: usize,
   in parameterTypes: Array<String>
-): Option<String> {
+): Option<CallSyntax> {
   return match (in syntax.tree) {
     some(tree) => callArgumentsInTree(tree, offset, parameterTypes);
-    none => Option<String>.none;
+    none => Option<CallSyntax>.none;
   };
 }
 
@@ -380,7 +386,7 @@ function callArgumentsInStatements(
   in arena: StatementArena,
   offset: usize,
   in parameterTypes: Array<String>
-): Option<String> {
+): Option<CallSyntax> {
   for (const statement of arena.nodes) {
     match (in statement.expression) {
       some(expression) => match (
@@ -401,14 +407,14 @@ function callArgumentsInStatements(
       none => {}
     }
   }
-  return Option<String>.none;
+  return Option<CallSyntax>.none;
 }
 
 function callArgumentsInProgram(
   in program: Program,
   offset: usize,
   in parameterTypes: Array<String>
-): Option<String> {
+): Option<CallSyntax> {
   for (const constant of program.constants) {
     match (callArgumentsInSyntax(constant.initializer, offset, parameterTypes)) {
       some(arguments) => return Option.some(arguments);
@@ -464,7 +470,7 @@ function callArgumentsInProgram(
       none => {}
     }
   }
-  return Option<String>.none;
+  return Option<CallSyntax>.none;
 }
 
 function appendCall(
@@ -474,17 +480,17 @@ function appendCall(
   in targetSymbol: ModuleSymbol,
   in resolution: ModuleCallResolution
 ): void throws String {
-  const arguments = match (
+  const call = match (
     callArgumentsInProgram(
       module.program,
       resolution.offset,
       resolution.parameterTypes
     )
   ) {
-    some(arguments) => arguments;
+    some(found) => found;
     none => throw `program metadata could not find resolved call "${resolution.targetName}" at ${module.path}:${resolution.line}:${resolution.column}`;
   };
-  output.append(`{"offset":${resolution.offset},"line":${resolution.line},"column":${resolution.column},"target":{"module":`);
+  output.append(`{"offset":${resolution.offset},"end":${call.end},"line":${resolution.line},"column":${resolution.column},"target":{"module":`);
   appendQuoted(inout output, targetPath);
   output.append(",\"symbol\":");
   appendQuoted(inout output, targetSymbol.name);
@@ -509,7 +515,7 @@ function appendCall(
   output.append(",\"errorType\":");
   appendNullableString(inout output, resolution.errorType);
   output.append(",\"arguments\":");
-  output.append(arguments);
+  output.append(call.arguments);
   output.append("}");
 }
 

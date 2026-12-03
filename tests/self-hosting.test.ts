@@ -9291,7 +9291,11 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     { encoding: "utf8" },
   );
   assert.equal(stage0Metadata.status, 0, stage0Metadata.stderr);
-  assert.deepEqual(decodedMetadata, JSON.parse(stage0Metadata.stdout));
+  // A call entry's `end` (just past its closing parenthesis) is native only:
+  // Stage 0 is frozen. Everything else matches.
+  const withoutEnds = (document: unknown) =>
+    JSON.parse(JSON.stringify(document, (key, value) => key === "end" ? undefined : value));
+  assert.deepEqual(withoutEnds(decodedMetadata), JSON.parse(stage0Metadata.stdout));
   const registerMetadata = decodedMetadata.modules[0].calls.find(
     (call: { target: { name: string } }) => call.target.name === "register",
   );
@@ -9299,6 +9303,8 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     { kind: "string", type: "String", value: "notes" },
     { kind: "other", type: "MetadataService" },
   ]);
+  const metadataFixtureSource = readFileSync(resolve(projectRoot, "tests/fixtures/self-host-program-metadata.zs"), "utf8");
+  assert.equal(metadataFixtureSource.slice(registerMetadata.offset, registerMetadata.end), '("notes", MetadataService())');
 
   const constructorFixture = resolve(
     projectRoot,
@@ -9336,9 +9342,10 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     stage0ConstructorMetadata.stderr,
   );
   assert.deepEqual(
-    decodedConstructorMetadata,
+    withoutEnds(decodedConstructorMetadata),
     JSON.parse(stage0ConstructorMetadata.stdout),
   );
+  assert.equal(readFileSync(constructorFixture, "utf8").slice(constructorCall.offset, constructorCall.end), 'new Application("Notes")');
 
   const aliasConstructorFixture = resolve(
     projectRoot,
@@ -9371,7 +9378,7 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     stage0AliasConstructorMetadata.stderr,
   );
   assert.deepEqual(
-    decodedAliasConstructorMetadata,
+    withoutEnds(decodedAliasConstructorMetadata),
     JSON.parse(stage0AliasConstructorMetadata.stdout),
   );
 

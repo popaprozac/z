@@ -181,6 +181,8 @@ export struct ExpressionNode {
   offset: usize;
   line: usize;
   column: usize;
+  // A call or `new` expression: the offset just past its closing `)`.
+  endOffset: usize = 0;
   syntheticPackageIdentity: String = "";
   // Set on a node lowering makes or retypes: its type, where no checker
   // evidence at its position says so.
@@ -1742,11 +1744,12 @@ function parsePrimaryTree(
         if (!takeIf(tokens, inout current, TokenKind.comma)) break;
       }
     }
+    const newClose = tokens[current].offset;
     try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after a class initializer");
     const typeName = type.name.copyBytes(0, type.name.byteLength);
     let typeReferences = Array<TypeReference>();
     typeReferences.push(type);
-    return pushExpressionNodeWithTypes(
+    const created = pushExpressionNodeWithTypes(
       inout nodes,
       ExpressionKind.newExpression,
       typeName,
@@ -1755,6 +1758,8 @@ function parsePrimaryTree(
       typeReferences,
       start
     );
+    nodes[created].endOffset = newClose + 1;
+    return created;
   }
   if (
     start.kind == TokenKind.weakKeyword
@@ -2164,6 +2169,7 @@ function parsePostfixTree(
           if (!takeIf(tokens, inout current, TokenKind.comma)) break;
         }
       }
+      const callClose = tokens[current].offset;
       try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after call arguments");
       root = pushExpressionNode(
         inout nodes,
@@ -2173,6 +2179,7 @@ function parsePostfixTree(
         labels,
         call
       );
+      nodes[root].endOffset = callClose + 1;
       continue;
     }
     if (tokens[current].kind == TokenKind.leftBracket) {
