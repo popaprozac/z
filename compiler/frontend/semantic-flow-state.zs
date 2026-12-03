@@ -83,6 +83,9 @@ export struct NativeValueBinding {
   matchBorrowedBinding: boolean;
   classAliasIdentity: usize = 0;
   classAliasContained: boolean = false;
+  // `instanceof` proved the type; the binding's storage keeps the declared
+  // one, so a read is cast. Travels with `typeName`.
+  instanceNarrowed: boolean = false;
   viewOwner: String = "";
   viewPath: String = "";
   viewLive: boolean = false;
@@ -107,6 +110,7 @@ export function copyValueBindings(
       borrowedBinding: binding.borrowedBinding,
       matchBorrowedBinding: binding.matchBorrowedBinding,
       classAliasIdentity: binding.classAliasIdentity,
+      instanceNarrowed: binding.instanceNarrowed,
       classAliasContained: binding.classAliasContained,
       viewOwner: binding.viewOwner.copyBytes(0, binding.viewOwner.byteLength),
       viewPath: binding.viewPath.copyBytes(0, binding.viewPath.byteLength),
@@ -521,6 +525,7 @@ export function setValueBindingClassAlias(
       borrowedBinding: bindings[index].borrowedBinding,
       matchBorrowedBinding: bindings[index].matchBorrowedBinding,
       classAliasIdentity: identity,
+      instanceNarrowed: bindings[index].instanceNarrowed,
       classAliasContained: bindings[index].classAliasContained,
       viewOwner: bindings[index].viewOwner.copyBytes(
         0,
@@ -556,6 +561,7 @@ function replaceBindingClassAliasContained(
     borrowedBinding: bindings[index].borrowedBinding,
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
+    instanceNarrowed: bindings[index].instanceNarrowed,
     classAliasContained: contained,
     viewOwner: bindings[index].viewOwner.copyBytes(0, bindings[index].viewOwner.byteLength),
     viewPath: bindings[index].viewPath.copyBytes(0, bindings[index].viewPath.byteLength),
@@ -729,6 +735,7 @@ function replaceBindingInitialization(
     borrowedBinding: bindings[index].borrowedBinding,
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
+    instanceNarrowed: bindings[index].instanceNarrowed,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -753,7 +760,8 @@ function replaceBindingInitialization(
 function replaceBindingType(
   inout bindings: Array<NativeValueBinding>,
   index: usize,
-  in typeName: String
+  in typeName: String,
+  instanceNarrowed: boolean
 ): void {
   bindings[index] = NativeValueBinding({
     name: bindings[index].name.copyBytes(0, bindings[index].name.byteLength),
@@ -762,6 +770,7 @@ function replaceBindingType(
     borrowedBinding: bindings[index].borrowedBinding,
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
+    instanceNarrowed,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -795,6 +804,7 @@ function replaceBindingViewOwner(
     borrowedBinding: bindings[index].borrowedBinding,
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
+    instanceNarrowed: bindings[index].instanceNarrowed,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: viewOwner.copyBytes(0, viewOwner.byteLength),
     viewPath: bindings[index].viewPath.copyBytes(
@@ -825,6 +835,7 @@ function replaceBindingViewPath(
     borrowedBinding: bindings[index].borrowedBinding,
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
+    instanceNarrowed: bindings[index].instanceNarrowed,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -855,6 +866,7 @@ function replaceBindingViewLive(
     borrowedBinding: bindings[index].borrowedBinding,
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
+    instanceNarrowed: bindings[index].instanceNarrowed,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -900,9 +912,37 @@ export function setValueBindingType(
   while (index > 0) {
     index = index - 1;
     if (bindings[index].name != name) continue;
-    replaceBindingType(inout bindings, index, typeName);
+    const narrowed = bindings[index].instanceNarrowed;
+    replaceBindingType(inout bindings, index, typeName, narrowed);
     return;
   }
+}
+
+// `instanceof` proved the binding holds a `typeName`.
+export function narrowValueBindingToInstance(
+  inout bindings: Array<NativeValueBinding>,
+  in name: String,
+  in typeName: String
+): void {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name != name) continue;
+    replaceBindingType(inout bindings, index, typeName, true);
+    return;
+  }
+}
+
+export function valueBindingIsInstanceNarrowed(
+  in bindings: Array<NativeValueBinding>,
+  in name: String
+): boolean {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) return bindings[index].instanceNarrowed;
+  }
+  return false;
 }
 
 export function setValueBindingViewOwner(
@@ -943,6 +983,7 @@ function replaceBindingOwnership(
     borrowedBinding: bindings[index].borrowedBinding,
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
+    instanceNarrowed: bindings[index].instanceNarrowed,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -994,6 +1035,7 @@ export function borrowValueBindingInPlace(
         borrowedBinding: true,
         matchBorrowedBinding: bindings[index].matchBorrowedBinding,
         classAliasIdentity: bindings[index].classAliasIdentity,
+        instanceNarrowed: bindings[index].instanceNarrowed,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1033,6 +1075,7 @@ export function borrowMatchValueBindingInPlace(
         borrowedBinding: true,
         matchBorrowedBinding: bindings[index].matchBorrowedBinding,
         classAliasIdentity: bindings[index].classAliasIdentity,
+        instanceNarrowed: bindings[index].instanceNarrowed,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1069,6 +1112,7 @@ export function borrowClosureBindingInPlace(
         borrowedBinding: true,
         matchBorrowedBinding: bindings[index].matchBorrowedBinding,
         classAliasIdentity: bindings[index].classAliasIdentity,
+        instanceNarrowed: bindings[index].instanceNarrowed,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1134,6 +1178,7 @@ export function copyBindingFlowStates(
       borrowedBinding: target[index].borrowedBinding,
       matchBorrowedBinding: target[index].matchBorrowedBinding,
       classAliasIdentity: source[index].classAliasIdentity,
+      instanceNarrowed: source[index].instanceNarrowed,
       classAliasContained: source[index].classAliasContained,
       viewOwner: source[index].viewOwner.copyBytes(
         0,
@@ -1175,14 +1220,15 @@ export function mergeBindingFlowStates(
         || right[index].typeName == "inout"
         ? "inout"
         : "in";
-      replaceBindingType(inout target, index, mergedCaptureMode);
+      replaceBindingType(inout target, index, mergedCaptureMode, false);
     } else if (target[index].name == "__z_native_task_loans") {
       // A child-task loan stays live after a merge if any continuing path
       // still holds it.
       const mergedLoans = mergeTaskLoanText(left[index].typeName, right[index].typeName);
-      replaceBindingType(inout target, index, mergedLoans);
+      replaceBindingType(inout target, index, mergedLoans, false);
     } else if (left[index].typeName == right[index].typeName) {
-      replaceBindingType(inout target, index, left[index].typeName);
+      replaceBindingType(inout target, index, left[index].typeName,
+        left[index].instanceNarrowed && right[index].instanceNarrowed);
     }
     const mergedAlias: usize = left[index].classAliasIdentity
       == right[index].classAliasIdentity
@@ -1395,7 +1441,7 @@ export function recordTaskLoan(
     index = index - 1;
     if (bindings[index].name != "__z_native_task_loans") continue;
     const recorded = `${bindings[index].typeName}\n${spawn}\t${mode}\t${root}\t${path}\t`;
-    replaceBindingType(inout bindings, index, recorded);
+    replaceBindingType(inout bindings, index, recorded, false);
     return "";
   }
   return "";
@@ -1424,7 +1470,7 @@ export function bindTaskLoanHandle(
         lines.push(`${field0}\t${field1}\t${field2}\t${field3}\t${handle}`);
       }
       const rebound = taskLoanText(lines);
-      replaceBindingType(inout bindings, index, rebound);
+      replaceBindingType(inout bindings, index, rebound, false);
     }
     index = index + 1;
   }
@@ -1451,7 +1497,7 @@ export function releaseTaskLoans(
         }
       }
       const released = taskLoanText(lines);
-      replaceBindingType(inout bindings, index, released);
+      replaceBindingType(inout bindings, index, released, false);
     }
     index = index + 1;
   }

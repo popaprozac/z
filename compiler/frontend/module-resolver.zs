@@ -66,6 +66,7 @@ import {
   asyncScopeValueOffset,
   operandTypeKey,
   iteratorStepKey,
+  narrowedReadKey,
   recordForeignValueResolution,
   valueSymbolTargetName,
   recordForeignCallFacts,
@@ -134,6 +135,7 @@ import {
   setValueBindingClassAlias,
   setValueBindingClassAliasContained,
   setValueBindingOwnership,
+  narrowValueBindingToInstance,
   setValueBindingType,
   setValueBindingViewOwner,
   valueBindingInitialization,
@@ -141,6 +143,7 @@ import {
   valueBindingClassAliasIsContained,
   valueBindingIsBorrowed,
   valueBindingIsMatchBorrowed,
+  valueBindingIsInstanceNarrowed,
   valueBindingIsMutable,
   valueBindingOwnership,
   valueBindingType,
@@ -4872,7 +4875,7 @@ function applyConditionNarrowing(
       const target = typeExpressionName(tree, right);
       if (target.byteLength > 0) {
         const name = identifierLookupName(tree.nodes[left].value);
-        setValueBindingType(inout bindings, name, target);
+        narrowValueBindingToInstance(inout bindings, name, target);
       }
     }
     return;
@@ -8143,6 +8146,13 @@ function inferExpressionNodeKind(
     if (bindingType.byteLength > 0) {
       try requireNoChildTaskMutableLoan(module, tree, index, bindings, lookup);
       try requireInitializedBinding(module, tree, index, bindings, lookup);
+      if (
+        kind == ExpressionKind.identifierExpression
+        && valueBindingIsInstanceNarrowed(bindings, lookup)
+      ) {
+        recordValueResolutionAt(modules, moduleIndex, narrowedReadKey(tree.nodes[index].offset),
+          tree.nodes[index].line, tree.nodes[index].column, bindingType, inout evidence);
+      }
       return bindingType;
     }
     match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {

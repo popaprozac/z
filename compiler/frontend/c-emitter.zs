@@ -5322,6 +5322,23 @@ function programUsesCxxMoves(in program: LoweredProgram): boolean {
   return false;
 }
 
+// A binding read by name. One that `instanceof` narrowed is cast to the
+// proved class: the binding's storage keeps its declared type.
+function appendBindingRead(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): void {
+  const narrowed = declaration.expressions[index].objectiveCNarrowedClass.byteLength > 0;
+  if (narrowed) {
+    output.append("((");
+    output.append(declaration.expressions[index].objectiveCNarrowedClass);
+    output.append(" *)");
+  }
+  appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
+  if (narrowed) output.append(")");
+}
+
 function appendExpression(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
@@ -5443,11 +5460,7 @@ function appendExpression(
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.localValue) {
-    appendAsyncFrameBindingName(
-      inout output,
-      declaration,
-      declaration.expressions[index].value
-    );
+    appendBindingRead(inout output, declaration, index);
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.closureCaptureValue) {
@@ -5559,7 +5572,7 @@ function appendExpression(
     }
     // In an async frame the parameter's pointer lives in the frame.
     if (foreignObjCParameter) {
-      appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
+      appendBindingRead(inout output, declaration, index);
       return;
     }
     output.append("(*");

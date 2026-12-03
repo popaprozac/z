@@ -89,7 +89,7 @@ import {
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, emptySemanticEvidence, iteratorStepKey, operandTypeKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -471,6 +471,9 @@ export struct LoweredExpression {
   // These lexical bindings are not enclosing function locals or parameters.
   closureCaptureSourceModes: Array<String> = Array<String>();
   objectiveCBlockNativeType: String = "";
+  // A read of a local that `instanceof` narrowed: the proved class, which
+  // the read is cast to. The local's storage keeps its declared type.
+  objectiveCNarrowedClass: String = "";
   objectiveCReceiverNativeType: String = "";
   objectiveCOwnedPayload: boolean = false;
   // Builds a C++-payload enum: emitted as its `make_<case>` factory.
@@ -14096,13 +14099,22 @@ function lowerExpressionNode(
       some(typeName) => labels.push(move typeName);
       none => {}
     }
-    return pushExpression(
+    const read = pushExpression(
       inout output,
       kind,
       tree.nodes[index].value,
       Array<usize>(),
       labels
     );
+    const narrowed = evidenceResolutionAt(evidence, narrowedReadKey(tree.nodes[index].offset));
+    if (narrowed < evidence.expressionResolutions.length) {
+      const proved = try lowerModuleTypeName(program, importedTypes,
+        evidence.expressionResolutions[narrowed].typeName);
+      if (proved.kind == LoweredTypeKind.foreignObjCType) {
+        output[read].objectiveCNarrowedClass = copy proved.name;
+      }
+    }
+    return read;
   }
   if (
     tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
