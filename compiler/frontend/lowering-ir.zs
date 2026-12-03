@@ -21232,37 +21232,44 @@ function lowerExpressionExpected(
       `${sign}${value}`, Array<usize>(), Array<String>(try concreteLiteralTypeName(program, importedTypes, expectedTypeName)));
   }
   if (tree.nodes[index].kind == ExpressionKind.arrayExpression) {
+    // The destination's element type: from the `T[N]` spelling, or from
+    // the emitted identity an imported struct's field type arrives as.
+    let elementTypeName = "";
     match (fixedArrayShape(expectedTypeName)) {
-      some(shape) => {
-        const arrayType = try lowerModuleTypeName(
+      some(shape) => elementTypeName = copy shape.elementType;
+      none => match (intrinsicFixedArrayElementIdentity(expectedTypeName)) {
+        some(identity) => elementTypeName = move identity;
+        none => {}
+      }
+    }
+    if (elementTypeName.byteLength > 0) {
+      const arrayType = try lowerModuleTypeName(
+        program,
+        importedTypes,
+        expectedTypeName
+      );
+      let children = Array<usize>();
+      for (const childInput of tree.nodes[index].children) {
+        const child = try lowerExpressionExpected(
           program,
           importedTypes,
-          expectedTypeName
+          evidence,
+          tree,
+          childInput,
+          elementTypeName,
+          inout output
         );
-        let children = Array<usize>();
-        for (const childInput of tree.nodes[index].children) {
-          const child = try lowerExpressionExpected(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            childInput,
-            shape.elementType,
-            inout output
-          );
-          // The array owns each element, as a struct owns a field.
-          children.push(try wrapOwnedStorage(program, importedTypes, tree, childInput,
-            shape.elementType, child, inout output));
-        }
-        return pushExpression(
-          inout output,
-          LoweredExpressionKind.fixedArrayValue,
-          arrayType.name,
-          move children,
-          Array<String>()
-        );
+        // The array owns each element, as a struct owns a field.
+        children.push(try wrapOwnedStorage(program, importedTypes, tree, childInput,
+          elementTypeName, child, inout output));
       }
-      none => {}
+      return pushExpression(
+        inout output,
+        LoweredExpressionKind.fixedArrayValue,
+        arrayType.name,
+        move children,
+        Array<String>()
+      );
     }
   }
   // Imported methods can expose an already-lowered callable identity rather
