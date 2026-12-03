@@ -23968,6 +23968,25 @@ function testBorrowInput(in tree: ExpressionTree, index: usize): usize {
   return index;
 }
 
+// A String a call or a template made for an expectation has no owner: the
+// statement holds it and destroys it once it has compared.
+function lendTestText(
+  in tree: ExpressionTree,
+  input: usize,
+  in typeName: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (typeName != "String") return value;
+  if (tree.nodes[input].kind != ExpressionKind.callExpression
+    && tree.nodes[input].kind != ExpressionKind.templateExpression) return value;
+  if (output[value].kind == LoweredExpressionKind.borrowedTemporary) return value;
+  return pushExpression(
+    inout output, LoweredExpressionKind.borrowedTemporary,
+    "String", Array<usize>(value), Array<String>()
+  );
+}
+
 function testCanonicalTypeName(in program: Program, in source: String): String {
   let name = copy source;
   let depth: usize = 0;
@@ -31105,6 +31124,8 @@ function lowerStatementCore(
                     expectedType,
                     inout expressions
                   );
+                  const heldActual = lendTestText(tree, actualInput, actualType, actual, inout expressions);
+                  const heldExpected = lendTestText(tree, expectedInput, expectedType, expected, inout expressions);
                   let labels = Array<String>();
                   labels.push(actualType);
                   labels.push(expectedType);
@@ -31117,8 +31138,8 @@ function lowerStatementCore(
                     mutableBinding: false,
                     name: "",
                     type: Option<LoweredType>.none,
-                    expression: Option.some(actual),
-                    secondExpression: Option.some(expected),
+                    expression: Option.some(heldActual),
+                    secondExpression: Option.some(heldExpected),
                     children: Array<usize>(),
                     cleanups: Array<LoweredCleanup>(),
                     liveFlag: "",

@@ -9616,6 +9616,30 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     /test result: FAILED\. 2 passed; 2 failed/,
   );
 
+  // A String a call or a template makes for an expectation is held by the
+  // statement: made in order, compared, and destroyed on either path (it
+  // leaked), and so is a temporary an operand lends to a call of its own
+  // (it was never declared). Stage 0 asks for a binding first, so the
+  // output is recorded.
+  const ownedOperandTests = spawnSync(
+    executable,
+    ["test", resolve(projectRoot, "tests/fixtures/native-test-owned-operands.zs")],
+    { encoding: "utf8" },
+  );
+  assert.equal(ownedOperandTests.status, 1, ownedOperandTests.stderr);
+  assert.equal(ownedOperandTests.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "").replace(/^.*(?=native-test-owned-operands\.zs:)/m, ""), [
+    "running 7 tests",
+    "test a call result against a literal ... made 3", "ok",
+    "test a local against a call result ... made 8", "made 8", "ok",
+    "test a template against a call result ... made 4", "ok",
+    "test two call results that differ ... made 1", "made 2", "FAILED",
+    "native-test-owned-operands.zs:27:3: expected label-1 to equal label-2",
+    "test the runner continues ... made 5", "ok",
+    "test an operand that lends a literal ... ok",
+    "test an operand that lends a template ... ok",
+    "test result: FAILED. 6 passed; 1 failed", "",
+  ].join("\n"));
+
   const noNativeTests = spawnSync(
     executable,
     ["test", resolve(projectRoot, "tests/fixtures/self-host-emit-input.zs")],

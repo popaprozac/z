@@ -8579,6 +8579,23 @@ function appendTestStoredValue(
   } else output.append(name);
 }
 
+// Destroys what a test expectation's operands hold, the later one first.
+function appendTestOperandCleanups(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize,
+  depth: usize
+): void {
+  match (in declaration.statements[index].secondExpression) {
+    some(expected) => appendBorrowedTemporaryCleanups(inout output, declaration, expected, depth);
+    none => {}
+  }
+  match (in declaration.statements[index].expression) {
+    some(actual) => appendBorrowedTemporaryCleanups(inout output, declaration, actual, depth);
+    none => {}
+  }
+}
+
 function appendTestFailureLiteral(
   inout output: TextBuffer,
   in failure: String,
@@ -9547,6 +9564,12 @@ function appendStatement(
     const actualName = `_z_test_actual_${index}`;
     const expectedName = `_z_test_expected_${index}`;
     const failureName = `_z_test_failure_${index}`;
+    // An operand the statement holds is made where it is written and
+    // destroyed after the comparison, on both paths.
+    match (in declaration.statements[index].expression) {
+      some(actual) => try appendBorrowedTemporaryInitializers(inout output, declaration, actual, depth);
+      none => {}
+    }
     appendIndent(inout output, depth);
     const actualCType = try testValueCType(actualType, comparison);
     output.append(actualCType);
@@ -9562,6 +9585,10 @@ function appendStatement(
       none => throw "native C emission lost a test actual value";
     }
     output.append(";\n");
+    match (in declaration.statements[index].secondExpression) {
+      some(expected) => try appendBorrowedTemporaryInitializers(inout output, declaration, expected, depth);
+      none => {}
+    }
     appendIndent(inout output, depth);
     const expectedCType = try testValueCType(expectedType, comparison);
     output.append(expectedCType);
@@ -9629,6 +9656,7 @@ function appendStatement(
       comparison,
       depth + 1
     );
+    appendTestOperandCleanups(inout output, declaration, index, depth + 1);
     appendCleanups(
       inout output,
       declaration.statements[index].cleanups,
@@ -9644,6 +9672,7 @@ function appendStatement(
     output.append(" } };\n");
     appendIndent(inout output, depth);
     output.append("}\n");
+    appendTestOperandCleanups(inout output, declaration, index, depth);
     return;
   }
   if (declaration.statements[index].kind == LoweredStatementKind.localStatement) {
