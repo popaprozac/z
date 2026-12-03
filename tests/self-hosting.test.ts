@@ -11586,6 +11586,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/native-private-type-collisions/main.zs",
     // f32(x) of an f64 the narrower type holds exactly.
     "tests/fixtures/native-float-narrowing.zs",
+    // An object literal as the payload of an enum another module declares.
+    "tests/fixtures/native-imported-enum-payload-literals/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

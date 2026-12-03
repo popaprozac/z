@@ -18333,7 +18333,13 @@ function lowerExpressionNode(
                   }
                   const payloadInput = tree.nodes[index].children[1];
                   let payload: usize = 0;
-                  if (buildsBareOption(tree, payloadInput)) {
+                  if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
+                    // As for a local enum: the literal is the payload
+                    // struct's own construction, spelled without its name.
+                    const construction = constructionOfLiteral(tree, payloadInput, payloadType.name);
+                    payload = try lowerExpression(program, importedTypes, evidence, construction,
+                      construction.root, inout output);
+                  } else if (buildsBareOption(tree, payloadInput)) {
                     payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                       payloadInput, payloadType.name, inout output);
                   } else {
