@@ -531,6 +531,12 @@ export function resolveAggregateNames(
   in declaration: AggregateDeclaration
 ): void throws ModuleResolveError {
   const nativeSubclass = match (in declaration.nativeBase) { some(_) => true; none => false; };
+  // A field default has no locals in scope, not even sibling fields: it runs
+  // wherever the aggregate is built.
+  const noBindings = Array<String>();
+  for (const field of declaration.fields) {
+    try resolveOptionalExpression(module, symbols, field.defaultStatements, field.defaultValue, noBindings);
+  }
   match (in declaration.constructorDeclaration) {
     some(initializer) => try resolveConstructorNames(module, symbols, initializer, nativeSubclass);
     none => {}

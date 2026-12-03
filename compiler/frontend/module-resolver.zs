@@ -17556,89 +17556,32 @@ function requireDispatchCarriedSyntax(
   }
 }
 
-// What a field's default value names at module level (a constant, or a
-// function it calls, the module's own or an imported one) is recorded here,
-// so lowering emits the same name a function body would. The rest of the
-// default is checked where the aggregate is built, in that context (its
-// executor, its bindings), not here. A generic aggregate's defaults resolve
-// with each instance, as a call of a generic function does.
-function recordFieldDefaultNames(
+// A field's default value is checked once, where it is declared, as a typed
+// initializer with no locals in scope: it runs wherever the aggregate is
+// built. An aggregate bound to the main executor evaluates its defaults there. What
+// the default names (a function, a static method, a constant) is recorded as
+// for a function body, so lowering emits the same names. A generic
+// aggregate's defaults are checked with its type parameters left open, as a
+// generic function's body is.
+function inferFieldDefault(
+  in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
+  in executorAffinity: String,
+  in typeParameters: Array<TypeParameter>,
   in field: FieldDeclaration,
   inout evidence: ModuleSemanticEvidence
-): void {
+): void throws ModuleResolveError {
   match (in field.defaultValue) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => {
-        let index: usize = 0;
-        while (index < tree.nodes.length) {
-          if (
-            tree.nodes[index].kind == ExpressionKind.callExpression
-            && tree.nodes[index].children.length > 0
-            && tree.nodes[tree.nodes[index].children[0]].kind
-              == ExpressionKind.identifierExpression
-          ) {
-            const callee = tree.nodes[index].children[0];
-            match (callableSymbolLocation(modules, moduleIndex, tree, callee)) {
-              some(location) => {
-                const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
-                match (in symbol.functionSignature) {
-                  some(signature) => {
-                    if (
-                      symbol.kind == ModuleSymbolKind.functionSymbol
-                      && signature.typeParameters.length == 0
-                    ) {
-                      const rebased = rebaseModuleFunctionSignature(
-                        modules,
-                        location.moduleIndex,
-                        moduleIndex,
-                        signature
-                      );
-                      recordCallResolution(
-                        tree,
-                        index,
-                        location.moduleIndex,
-                        location.symbolIndex,
-                        "function",
-                        symbol.name,
-                        rebased,
-                        0,
-                        Array<NativeValueBinding>(),
-                        "",
-                        rebased.returnType,
-                        rebased.errorType,
-                        inout evidence
-                      );
-                    }
-                  }
-                  none => {}
-                }
-              }
-              none => {}
-            }
-          }
-          if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
-            match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
-              some(location) => {
-                const targetName = valueSymbolTargetName(modules, location);
-                recordForeignValueResolution(
-                  modules,
-                  moduleIndex,
-                  tree,
-                  index,
-                  modules[location.moduleIndex].symbols[location.symbolIndex].valueType,
-                  targetName,
-                  inout evidence
-                );
-              }
-              none => {}
-            }
-          }
-          index = index + 1;
-        }
+    some(expression) => {
+      let bindings = Array<NativeValueBinding>();
+      addTypeParameterBindings(inout bindings, typeParameters);
+      if (executorAffinity == "thread.main") {
+        addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
       }
-      none => {}
+      const inferred = try inferExpressionTypeExpected(module, modules, moduleIndex,
+        field.defaultStatements, expression, field.type.name, inout bindings, inout evidence);
+      try requireExpressionSyntaxType(module, modules, moduleIndex, expression, field.type.name, inferred);
     }
     none => {}
   }
@@ -17753,10 +17696,11 @@ function validateExpressionTypesAndLocals(
   }
   for (const aggregate of module.program.aggregates) {
     match (in aggregate.nativeBase) { some(_) => continue; none => {} }
-    if (aggregate.typeParameters.length == 0) {
-      for (const field of aggregate.fields) {
-        recordFieldDefaultNames(modules, moduleIndex, field, inout evidence);
-      }
+    // Bound by its own declaration or through a field, as construction is.
+    const defaultAffinity = typeHasMainExecutorLifecycle(modules, moduleIndex, aggregate.name) ? "thread.main" : "";
+    for (const field of aggregate.fields) {
+      try inferFieldDefault(module, modules, moduleIndex, defaultAffinity, aggregate.typeParameters,
+        field, inout evidence);
     }
     match (in aggregate.constructorDeclaration) {
       some(initializer) => try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
