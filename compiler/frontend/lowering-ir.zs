@@ -6503,8 +6503,11 @@ function collectTreeMovedNames(
       && tree.nodes[index].children.length == 2
     ) {
       const argument = tree.nodes[index].children[1];
+      // A class reference is shared with the array (retained on the way in),
+      // so its binding still owns one reference and releases it at scope end.
       if (
         tree.nodes[argument].kind == ExpressionKind.identifierExpression
+        && !treeIsRetainedReference(program, importedTypes, evidence, tree, argument)
       ) movedNames.add(tree.nodes[argument].value.copyBytes(
         0,
         tree.nodes[argument].value.byteLength
@@ -40369,6 +40372,25 @@ function appendLoweredProgramBody(
   }
 }
 
+// A generic instance names function types its module never spells
+// concretely: a parameter typed `(in a: T) => boolean`, a closure it passes
+// on. Each gets its definition from the instance's own types.
+function collectInstanceFunctionTypes(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in declaration: FunctionDeclaration,
+  in inferredTypes: Array<String>,
+  inout functionTypes: Array<LoweredFunctionType>
+): void throws String {
+  const callableAliasTargets = collectModuleCallableAliasTargets(program, importedTypes);
+  try collectFunctionDeclarationTypes(program, importedTypes, callableAliasTargets, declaration, inout functionTypes);
+  const unsettledTypeParameters = programGenericTypeParameterNames(program);
+  for (const name of inferredTypes) {
+    if (typeContainsGenericParameter(name, unsettledTypeParameters)) continue;
+    try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, name, inout functionTypes);
+  }
+}
+
 function appendDeferredGenericMethod(
   in program: Program,
   in sourcePath: String,
@@ -40388,6 +40410,7 @@ function appendDeferredGenericMethod(
   inout sets: Array<LoweredSet>,
   inout enums: Array<LoweredEnum>,
   inout structs: Array<LoweredStruct>,
+  inout functionTypes: Array<LoweredFunctionType>,
   inout functions: Array<LoweredFunction>
 ): void throws String {
   let aggregateIndex = program.aggregates.length;
@@ -40482,6 +40505,7 @@ function appendDeferredGenericMethod(
     );
     try collectInferredInstanceTypes(program, methodImportedTypes, inferredTypes,
       inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+    try collectInstanceFunctionTypes(program, methodImportedTypes, method, inferredTypes, inout functionTypes);
     const ownerName = semanticMethodOwnerName(
       aggregate.name,
       method.name
@@ -40545,6 +40569,7 @@ function appendDeferredGenericFunction(
   inout sets: Array<LoweredSet>,
   inout enums: Array<LoweredEnum>,
   inout structs: Array<LoweredStruct>,
+  inout functionTypes: Array<LoweredFunctionType>,
   inout functions: Array<LoweredFunction>
 ): void throws String {
   let declarationIndex = program.functions.length;
@@ -40583,6 +40608,7 @@ function appendDeferredGenericFunction(
   );
   try collectInferredInstanceTypes(program, specializedTypes, inferredTypes,
     inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+  try collectInstanceFunctionTypes(program, specializedTypes, declaration, inferredTypes, inout functionTypes);
   const suffix = try genericCallableSpecializationSuffix(
     program,
     specializedTypes,
@@ -41618,6 +41644,7 @@ function lowerModulesIncludingTests(
         inout sets,
         inout enums,
         inout structs,
+        inout functionTypes,
         inout functions
       );
       match (genericOutcome) {
@@ -41700,6 +41727,7 @@ function lowerModulesIncludingTests(
         inout sets,
         inout enums,
         inout structs,
+        inout functionTypes,
         inout functions
       );
       match (genericOutcome) {
