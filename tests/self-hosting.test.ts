@@ -12541,6 +12541,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // NSInteger; the block literal used Z's own C types, which clang
       // refuses as a different block type.
       ["tests/fixtures/native-objc-block-scalar-typedefs.zs", "asked\nended 7\nasker done\nscore 42\ncheck true\n"],
+      // An expression-bodied closure naming an imported class; the class
+      // name was taken for a captured local.
+      ["tests/fixtures/native-objc-closure-class-references.zs", "42\ntrue\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",

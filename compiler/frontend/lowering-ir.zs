@@ -21663,6 +21663,19 @@ function lowerExpressionExpected(
           const enclosingParameter = try enclosingClosureParameterCapture(
             program, importedTypes, evidence, tree, index, candidate
           );
+          // An imported class or namespace (`AppKit.NSApplication`) names no
+          // binding: it is not a lexical capture, as in resolveCallableCaptures.
+          let namesBinding = true;
+          match (in enclosingParameter) {
+            some(_) => {}
+            none => if (output[scan].labels.length == 0 || output[scan].labels[0].byteLength == 0) {
+              match (namedValueTypeName(program, evidence, "", candidate, closureOffset)) {
+                some(_) => {}
+                none => namesBinding = false;
+              }
+            }
+          }
+          if (!namesBinding) continue;
           const captureType = match (enclosingParameter) {
             some(parameterCapture) => {
               captureSourceModes.push(parameterCapture.mutableBinding ? "inout" : "in");
