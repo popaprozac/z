@@ -9647,6 +9647,47 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     "test result: FAILED. 6 passed; 1 failed", "",
   ].join("\n"));
 
+  // `test "name" on thread.main` is main-thread code, so it may use
+  // main-thread classes, functions, and callables; a test without it may
+  // not. Stage 0 is frozen and does not parse it.
+  const mainThreadTests = spawnSync(
+    executable,
+    ["test", resolve(projectRoot, "tests/fixtures/native-main-thread-tests.zs")],
+    { encoding: "utf8" },
+  );
+  assert.equal(mainThreadTests.status, 1, mainThreadTests.stderr);
+  assert.equal(mainThreadTests.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "").replace(/^.*(?=native-main-thread-tests\.zs:)/m, ""), [
+    "running 3 tests",
+    "test a main-thread class in a test ... ok",
+    "test an ordinary test beside it ... ok",
+    "test a failing main-thread test ... FAILED",
+    "native-main-thread-tests.zs:28:3: expected main to equal other",
+    "test result: FAILED. 2 passed; 1 failed", "",
+  ].join("\n"));
+  const mainThreadTestFile = resolve(directory, "main-thread-test.zs");
+  for (const [executor, message] of [
+    ["", "9:20: error[Z0711]: function \"hello\" requires thread.main executor context"],
+    [" on thread.any", "8:16: error: a test can only run `on thread.main`"],
+  ]) {
+    writeFileSync(mainThreadTestFile, [
+      "import { expect } from \"std/test\";",
+      "",
+      "function hello(): String on thread.main {",
+      "  return \"main\";",
+      "}",
+      "",
+      "",
+      `test "main"${executor} {`,
+      "  const got = hello();",
+      "  expect(got).toEqual(\"main\");",
+      "}",
+      "",
+    ].join("\n"));
+    const result = spawnSync(executable, ["test", mainThreadTestFile], { encoding: "utf8", timeout: 30_000 });
+    assert.equal(result.status, 1, executor);
+    assert.ok(result.stderr.includes(`${mainThreadTestFile}:${message}`), result.stderr);
+  }
+
   const noNativeTests = spawnSync(
     executable,
     ["test", resolve(projectRoot, "tests/fixtures/self-host-emit-input.zs")],
