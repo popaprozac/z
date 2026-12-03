@@ -11716,6 +11716,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // spelled as if in the asking module, which may have its own `Wire`.
     "tests/fixtures/native-generic-json-across-modules/main.zs",
     "tests/fixtures/native-generic-json-across-modules/nested.zs",
+    // A generic class instance named only in a signature, whose field has a
+    // function type: the instance's layout used that type undeclared.
+    "tests/fixtures/native-generic-function-fields/main.zs",
+    "tests/fixtures/native-generic-function-fields/local.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

@@ -39973,6 +39973,9 @@ function appendLoweredProgramBody(
     }
   }
 
+  // An instance's layout names its fields' types, so a function-typed field
+  // needs its type declared even when this program never builds one.
+  const instanceAliasTargets = collectModuleCallableAliasTargets(program, importedTypes);
   for (const use of genericStructUses) {
     if (use.consumerModuleIndex != moduleIndex) continue;
     for (const field of use.fields) {
@@ -39987,6 +39990,13 @@ function appendLoweredProgramBody(
         inout sets,
         inout enums,
         inout structs
+      );
+      try collectProgramFunctionTypeName(
+        program,
+        importedTypes,
+        instanceAliasTargets,
+        field.typeName,
+        inout functionTypes
       );
     }
   }
