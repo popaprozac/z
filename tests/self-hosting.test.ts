@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   ApiNoteConflictError,
@@ -4552,8 +4552,8 @@ test("rejects ambiguous and unsupported Option JSON codecs natively", () => {
   try {
     for (const [type, message] of [
       ["Option<Option<String>>", /JSON null cannot distinguish none from some\(none\)/],
-      ["Option<f32>", /does not support field type f32/],
-      ["Array<Option<String>>", /does not support Array element type/],
+      ["Option<f32>", /4:102: error: cannot derive JSON for "Value" because field "value" has unsupported type "Option<f32>"/],
+      ["Array<Option<String>>", /field "value" has unsupported type "Array<Option<String>>"/],
     ] as const) {
       writeFileSync(input, `
         import json from "std/json";
@@ -11163,6 +11163,8 @@ function buildStandaloneDriver() {
     { encoding: "utf8", input: driverEmission.stdout },
   );
   assert.equal(driverCompilation.status, 0, driverCompilation.stderr);
+  // An installed z has its standard library beside it; std/json is source.
+  cpSync(resolve(projectRoot, "stdlib"), resolve(directory, "stdlib"), { recursive: true });
   const foreignAdapterEnvironment = {
     ...process.env,
     PATH: `${resolve(projectRoot, "compiler/bin")}${delimiter}${process.env.PATH ?? ""}`,
@@ -11573,6 +11575,19 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // build another struct; in a generic struct; and in an imported struct.
     "tests/fixtures/native-field-default-calls.zs",
     "tests/fixtures/native-field-default-imports/main.zs",
+    // An instance of a generic aggregate (Wire<String>) as the type argument
+    // of a generic function or method in another module, json.encode included.
+    "tests/fixtures/native-generic-instance-arguments/main.zs",
+    // json.encode from a generic body and json.decode of a named struct; the
+    // rejection loop below swaps in the types that have no derived codec.
+    "tests/fixtures/native-json-derivation-targets.zs",
+    // Three modules each declare a private class Node, a private generic
+    // class Pair, and a private struct Point, and build them by name.
+    "tests/fixtures/native-private-type-collisions/main.zs",
+    // f32(x) of an f64 the narrower type holds exactly.
+    "tests/fixtures/native-float-narrowing.zs",
+    // An object literal as the payload of an enum another module declares.
+    "tests/fixtures/native-imported-enum-payload-literals/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11600,6 +11615,66 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${fieldDefaultVariant}:${message}`), `${to}: ${rejection.stderr}`);
   }
+  // A type with no derived JSON codec is reported at the call that asked for
+  // it, as Stage 0 reports it when it emits; it was a C emission failure.
+  const jsonTargetSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-json-derivation-targets.zs"), "utf8");
+  const jsonTargetVariant = resolve(directory, "json-target-variant.zs");
+  for (const [from, to, message] of [
+    ["encodeOf(themed)", "encodeOf(styled)", '29:37: error: cannot derive JSON for "Styled" because field "mode" has unsupported type "Mode"'],
+    ["encodeOf(themed)", "encodeOf(held)", '29:37: error: json.encode requires an ordinary value struct, received "Held"'],
+    ["encodeOf(themed)", "encodeOf(guarded)", '29:37: error: cannot derive JSON for "Guarded" because it defines deinit'],
+    ["encodeOf(themed)", "encodeOf(list)", '29:37: error: json.encode requires an ordinary value struct, received "Array<Themed>"'],
+    ["json.decode<Themed>", "json.decode<Styled>", '50:43: error: cannot derive JSON for "Styled" because field "mode" has unsupported type "Mode"'],
+    ["json.decode<Themed>", "json.decode<String>", '50:43: error: json.decode requires an ordinary value struct, received "String"'],
+  ]) {
+    assert.ok(jsonTargetSource.includes(from), from);
+    writeFileSync(jsonTargetVariant, jsonTargetSource.replace(from, to));
+    const rejection = spawnSync(driver, ["check", jsonTargetVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${jsonTargetVariant}:${message}`), `${to}: ${rejection.stderr}`);
+  }
+  // A call through a namespace import names a member the module has; it
+  // passed the check and failed in lowering, or was emitted as written.
+  const namespaceMemberVariant = resolve(directory, "namespace-member-variant.zs");
+  for (const [header, call, message] of [
+    ["std/math", "const x = math.nope(2.5);", '4:18: error: math has no method "nope"'],
+    ["std/fs", 'const x = fs.nope("a");', '4:16: error: fs has no method "nope"'],
+    ["std/console", 'console.nope("a");', '4:11: error: console has no method "nope"'],
+    ["std/json", 'const x = json.nope("a");', '4:18: error[Z0602]: module "json" has no export "nope"'],
+    ["std/math", "const x = math.floor(2);", "4:24: error: math.floor requires f32 or f64, found i32"],
+  ]) {
+    const name = header.slice(4);
+    writeFileSync(namespaceMemberVariant, `import ${name} from "${header}";\n\nfunction main(): i32 {\n  ${call}\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", namespaceMemberVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${call}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${namespaceMemberVariant}:${message}`), `${call}: ${rejection.stderr}`);
+  }
+  // A class field other code cannot name has to be set by a constructor.
+  const hiddenFieldVariant = resolve(directory, "hidden-field-variant.zs");
+  for (const [visibility, column] of [["private", 11], ["internal", 12]] as const) {
+    writeFileSync(hiddenFieldVariant, `class Counter {\n  ${visibility} count: i32;\n}\n\nfunction main(): i32 {\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", hiddenFieldVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${visibility}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(
+      `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
+    ), `${visibility}: ${rejection.stderr}`);
+  }
+  // String has byteAt and copyBytes; any other method was emitted as written.
+  const stringMethodVariant = resolve(directory, "string-method-variant.zs");
+  writeFileSync(stringMethodVariant, 'function main(): i32 {\n  const text = "done";\n  return text.endsWith("e") ? 0 : 1;\n}\n');
+  const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(stringMethodRejection.status, 1, stringMethodRejection.stderr);
+  assert.ok(stringMethodRejection.stderr.includes(
+    `${stringMethodVariant}:3:15: error: String has no method "endsWith"`,
+  ), stringMethodRejection.stderr);
+  // f32(x) stops the program when f32 cannot hold the f64 exactly.
+  const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
+  assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));
+  const narrowingVariant = resolve(directory, "float-narrowing-variant.zs");
+  writeFileSync(narrowingVariant, narrowingSource.replace("const half: f64 = 1.5;", "const half: f64 = 0.1;"));
+  const narrowingRun = spawnSync(driver, ["run", narrowingVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(narrowingRun.status, 134, narrowingRun.stderr);
+  assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
 }, 600_000);
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
@@ -11610,6 +11685,29 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(voidClosureRun.status, 0, voidClosureRun.stderr);
   assert.equal(voidClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "applied\nannounced\n");
+  // math.floor rounds toward negative infinity: Stage 0 is frozen without it.
+  const mathFloorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-floor.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
+  assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
+  // A closure literal as a struct field, an enum payload field, or a class
+  // field of a type another module declares, and pushed straight into an
+  // array: Stage 0 keeps closures to direct const bindings.
+  const closureValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-literal-values/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureValuesRun.status, 0, closureValuesRun.stderr);
+  assert.equal(closureValuesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "plain 2 4 5 none 0",
+    "captured 11 12 9 hinted 3",
+    "qualified 1 2 9 none 0",
+    "nested 6 8 6 none 0",
+    "41 42 7 ok",
+    "8 3",
+    "11 14 5 100",
+    "",
+  ].join("\n"));
   // Owned captures and parameters of a reusable async closure: Stage 0 stops
   // at its own limits here (it emits invalid C for an owned capture, and
   // rejects `push` on a captured `let` collection).
@@ -16765,6 +16863,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
       + "export struct Frozen {\n  readonly value: i32;\n}\n"
       + "export class Secret {\n"
       + "  private value: i32;\n"
+      + "  constructor(value: i32) { this.value = value; }\n"
       + "  function same(other: Secret): boolean { return other.value == this.value; }\n"
       + "}\n"
       + "export class Constructed {\n"

@@ -7343,6 +7343,16 @@ function appendExpression(
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "math.floor.f32"
+    ) output.append("__builtin_floorf");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "math.floor.f64"
+    ) output.append("__builtin_floor");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "console.log"
     ) output.append("z_stage1_console_log");
     else if (
@@ -29059,6 +29069,17 @@ function appendCheckedFloatingConversion(
     output.append("(value) != value) abort();\n  return (");
     output.append(targetType);
     output.append(")value;\n}\n\n");
+    return;
+  }
+  if (isFloatingTypeName(source) && isFloatingTypeName(target)) {
+    // Narrowing keeps a value only when the target holds it exactly.
+    output.append("  const ");
+    output.append(targetType);
+    output.append(" converted = (");
+    output.append(targetType);
+    output.append(")value;\n  if ((");
+    output.append(sourceType);
+    output.append(")converted != value) abort();\n  return converted;\n}\n\n");
     return;
   }
   if (!isFloatingTypeName(source) && isFloatingTypeName(target)) {
