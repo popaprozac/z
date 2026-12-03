@@ -17164,7 +17164,11 @@ function lowerExpressionNode(
             while (argumentIndex < tree.nodes[index].children.length) {
               const argumentInput = tree.nodes[index].children[argumentIndex];
               let argument: usize = 0;
-              if (buildsBareOption(tree, argumentInput)) {
+              if (
+                buildsBareOption(tree, argumentInput)
+                || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                  argumentInput, generic.arguments[0])
+              ) {
                 argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                   argumentInput, generic.arguments[0], inout output);
               } else {
@@ -17722,10 +17726,17 @@ function lowerExpressionNode(
               const argumentInput = tree.nodes[index].children[argument];
               // The value `set` stores takes the map's value type.
               let storedType = "";
-              if (tree.nodes[calleeInput].value == "set" && argument == 2 && buildsBareOption(tree, argumentInput)) {
+              if (tree.nodes[calleeInput].value == "set" && argument == 2) {
                 match (genericTypeShape(receiverValueTypeName)) {
                   some(generic) => {
-                    if (generic.arguments.length == 2) storedType = copy generic.arguments[1];
+                    if (
+                      generic.arguments.length == 2
+                      && (
+                        buildsBareOption(tree, argumentInput)
+                        || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                          argumentInput, generic.arguments[1])
+                      )
+                    ) storedType = copy generic.arguments[1];
                   }
                   none => {}
                 }
@@ -18051,6 +18062,9 @@ function lowerExpressionNode(
               buildsBareOption(tree, argumentInput)
               // A closure literal is built from the element's function type.
               || tree.nodes[argumentInput].kind == ExpressionKind.closureExpression
+              // So is the value of a function named by an identifier.
+              || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                argumentInput, elementTypeName)
             ) {
               argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                 argumentInput, elementTypeName, inout output);
@@ -18268,20 +18282,29 @@ function lowerExpressionNode(
                       throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                     }
                     const payloadInput = tree.nodes[index].children[1];
-                    let payload = try lowerExpression(
-                      program,
-                      importedTypes,
-                      evidence,
-                      tree,
-                      payloadInput,
-                      inout output
-                    );
                     const payloadTypeName = match (
                       optionPayloadTypeName(intrinsicName)
                     ) {
                       some(name) => name;
                       none => throw `native Option lowering lost the payload type for ${intrinsicName}`;
                     };
+                    let payload: usize = 0;
+                    // A function named by an identifier is built from the
+                    // payload's function type.
+                    if (namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                      payloadInput, payloadTypeName)) {
+                      payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
+                        payloadInput, payloadTypeName, inout output);
+                    } else {
+                      payload = try lowerExpression(
+                        program,
+                        importedTypes,
+                        evidence,
+                        tree,
+                        payloadInput,
+                        inout output
+                      );
+                    }
                     payload = try wrapOwnedStorage(
                       program,
                       importedTypes,
@@ -18328,7 +18351,11 @@ function lowerExpressionNode(
                       const construction = constructionOfLiteral(tree, payloadInput, payloadSource.name);
                       payload = try lowerExpression(program, importedTypes, evidence, construction,
                         construction.root, inout output);
-                    } else if (buildsBareOption(tree, payloadInput)) {
+                    } else if (
+                      buildsBareOption(tree, payloadInput)
+                      || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                        payloadInput, payloadSource.name)
+                    ) {
                       payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                         payloadInput, payloadSource.name, inout output);
                     } else {
@@ -18398,7 +18425,11 @@ function lowerExpressionNode(
                     const construction = constructionOfLiteral(tree, payloadInput, payloadType.name);
                     payload = try lowerExpression(program, importedTypes, evidence, construction,
                       construction.root, inout output);
-                  } else if (buildsBareOption(tree, payloadInput)) {
+                  } else if (
+                    buildsBareOption(tree, payloadInput)
+                    || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                      payloadInput, payloadType.name)
+                  ) {
                     payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                       payloadInput, payloadType.name, inout output);
                   } else {
@@ -20999,6 +21030,36 @@ function expressionProducesZString(
     );
   }
   return false;
+}
+
+// An identifier that names a function, not a value, stored where a function
+// value of `expectedTypeName` is expected. Only the expected function type
+// can make its callable wrapper.
+function namesFunctionForFunctionType(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in expectedTypeName: String
+): boolean {
+  if (tree.nodes[input].kind != ExpressionKind.identifierExpression) return false;
+  const expected = attempt lowerModuleTypeName(program, importedTypes, expectedTypeName);
+  const callable = match (expected) {
+    success(type) => type.kind == LoweredTypeKind.functionType;
+    failure(_) => false;
+  };
+  if (!callable) return false;
+  match (namedValueTypeName(
+    program,
+    evidence,
+    "",
+    tree.nodes[input].value,
+    tree.nodes[input].offset
+  )) {
+    some(_) => return false;
+    none => return true;
+  }
 }
 
 function lowerExpressionExpected(

@@ -11654,6 +11654,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Generic classes and structs whose instances name each other, within
     // a module and across an import.
     "tests/fixtures/native-mutual-generic-aggregates/main.zs",
+    // A function named by an identifier stored as a function value: pushed,
+    // given to an Array constructor, set in a Map, or made a payload.
+    "tests/fixtures/native-named-function-values/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
