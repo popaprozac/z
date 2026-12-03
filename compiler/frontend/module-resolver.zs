@@ -12577,6 +12577,18 @@ function inferExpressionNodeKind(
           some(_) => receiverIsType = true;
           none => {}
         }
+        // So is a value read through a type (`WebKit.NSRunLoop.mainRunLoop`).
+        let prefixEnd = rootLength + 1;
+        while (!receiverIsType && prefixEnd < foreignPath.byteLength) {
+          if (foreignPath.byteAt(prefixEnd) == 46) {
+            const prefix = foreignPath.copyBytes(0, prefixEnd);
+            match (typeSymbolLocation(modules, moduleIndex, prefix)) {
+              some(_) => receiverIsType = true;
+              none => {}
+            }
+          }
+          prefixEnd = prefixEnd + 1;
+        }
         // A type receiver (`AppKit.NSMenuItem.alloc()`) is a member call.
         if (
           rootLength > 0

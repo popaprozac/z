@@ -12170,6 +12170,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `instanceof` narrows a local stored as a typed superclass. Stage 0
       // emits the read uncast, which clang rejects.
       ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // A method on a value read through a class property; the receiver
+      // path was looked up whole, as a function the contract does not have.
+      ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
