@@ -25,11 +25,13 @@ import {
 } from "./module-symbols.zs";
 import {
   rebaseTypeName,
+  semanticTypeIdentity,
   sourceTypeDisplayName,
   transparentTypeName,
   typeSatisfiesTrait,
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
+import { NativeValueBinding, addValueBinding } from "./semantic-flow-state.zs";
 import {
   NativeFixedArrayShape,
   NativeGenericTypeShape,
@@ -63,6 +65,7 @@ import {
   typeIsThreadTransferable,
   typeIsThreadShareable,
   typeNameIsArena,
+  substituteGenericType,
 } from "./semantic-type-ownership.zs";
 
 struct NativeTypeArity {
@@ -1815,6 +1818,121 @@ function validateModuleConstantTypes(
   }
 }
 
+// A value struct and an enum store their fields and payloads inline, so one
+// that contains itself has no finite layout. A class, an Array, and the other
+// heap-backed containers hold a reference and end the walk. `typeName` is
+// spelled in `spelledIn`; the position stays on the declaration in `module`
+// that led here.
+function requireFiniteValueLayout(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  spelledIn: usize,
+  in typeName: String,
+  line: usize,
+  column: usize,
+  inout visiting: Array<String>,
+  inout finite: Array<String>
+): void throws ModuleResolveError {
+  const transparent = transparentTypeName(modules, spelledIn, typeName);
+  if (stringStartsWith(transparent, "readonly ")) {
+    const target = transparent.copyBytes(9, transparent.byteLength);
+    try requireFiniteValueLayout(module, modules, moduleIndex, spelledIn, target, line, column,
+      inout visiting, inout finite);
+    return;
+  }
+  match (fixedArrayShape(transparent)) {
+    some(array) => {
+      try requireFiniteValueLayout(module, modules, moduleIndex, spelledIn, array.elementType, line, column,
+        inout visiting, inout finite);
+      return;
+    }
+    none => {}
+  }
+  let arguments = Array<String>();
+  match (genericTypeShape(transparent)) {
+    some(generic) => {
+      if (generic.base == "Option" || generic.base == "Result") {
+        for (const argument of generic.arguments) {
+          try requireFiniteValueLayout(module, modules, moduleIndex, spelledIn, argument, line, column,
+            inout visiting, inout finite);
+        }
+        return;
+      }
+      for (const argument of generic.arguments) { arguments.push(copy argument); }
+    }
+    none => {}
+  }
+  const location = match (typeSymbolLocation(modules, spelledIn, transparent)) {
+    some(found) => found;
+    none => return;
+  };
+  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  if (symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.enumSymbol) return;
+  const key = semanticTypeIdentity(modules, spelledIn, transparent);
+  for (const known of finite) {
+    if (known == key) return;
+  }
+  for (const active of visiting) {
+    if (active != key) continue;
+    throw validationError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `type "${symbol.name}" has a recursive value layout`, line, column);
+  }
+  match (in symbol.typeSignature) {
+    some(signature) => {
+      if (signature.foreignKind.byteLength > 0) return;
+      visiting.push(copy key);
+      let substitutions = Array<NativeValueBinding>();
+      let index: usize = 0;
+      while (index < signature.typeParameters.length && index < arguments.length) {
+        const argument = rebaseTypeName(modules, spelledIn, location.moduleIndex, arguments[index]);
+        addValueBinding(inout substitutions, signature.typeParameters[index], argument);
+        index = index + 1;
+      }
+      // Own declarations report the field or variant that closes the cycle.
+      // A field typed by a type parameter is not the cause: the position
+      // stays on the field that supplied the argument.
+      for (const field of signature.fields) {
+        const fieldType = substituteGenericType(field.typeName, substitutions);
+        let fieldLine = line;
+        let fieldColumn = column;
+        if (location.moduleIndex == moduleIndex && fieldType == field.typeName) {
+          for (const aggregate of module.program.aggregates) {
+            if (aggregate.name != symbol.name) continue;
+            for (const candidate of aggregate.fields) {
+              if (candidate.name != field.name) continue;
+              fieldLine = candidate.line;
+              fieldColumn = candidate.column;
+            }
+          }
+        }
+        try requireFiniteValueLayout(module, modules, moduleIndex, location.moduleIndex, fieldType,
+          fieldLine, fieldColumn, inout visiting, inout finite);
+      }
+      for (const variant of signature.variants) {
+        if (variant.payloadType.byteLength == 0) continue;
+        let variantLine = line;
+        let variantColumn = column;
+        if (location.moduleIndex == moduleIndex) {
+          for (const declaration of module.program.enums) {
+            if (declaration.name != symbol.name) continue;
+            for (const candidate of declaration.variants) {
+              if (candidate.name != variant.name) continue;
+              variantLine = candidate.line;
+              variantColumn = candidate.column;
+            }
+          }
+        }
+        try requireFiniteValueLayout(module, modules, moduleIndex, location.moduleIndex, variant.payloadType,
+          variantLine, variantColumn, inout visiting, inout finite);
+      }
+      // A finished type stays in `visiting`; `finite` is consulted first.
+      finite.push(copy key);
+    }
+    none => {}
+  }
+}
+
 export function validateModuleTypes(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -1848,5 +1966,16 @@ export function validateModuleTypes(
   }
   for (const declaration of module.program.enums) {
     try validateEnumTypes(module, modules, moduleIndex, declaration);
+  }
+  let layoutVisiting = Array<String>();
+  let finiteLayouts = Array<String>();
+  for (const declaration of module.program.aggregates) {
+    if (declaration.kind != DeclarationKind.structDeclaration || declaration.typeParameters.length > 0) continue;
+    try requireFiniteValueLayout(module, modules, moduleIndex, moduleIndex, declaration.name,
+      declaration.line, declaration.column, inout layoutVisiting, inout finiteLayouts);
+  }
+  for (const declaration of module.program.enums) {
+    try requireFiniteValueLayout(module, modules, moduleIndex, moduleIndex, declaration.name,
+      declaration.line, declaration.column, inout layoutVisiting, inout finiteLayouts);
   }
 }

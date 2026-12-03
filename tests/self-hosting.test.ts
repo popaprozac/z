@@ -11608,6 +11608,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A local in one declaration named like a function, a constant, or a
     // differently typed local that a later declaration uses.
     "tests/fixtures/native-binding-names-across-declarations.zs",
+    // A class holding an Option of itself, an enum payload that is the
+    // class holding the enum, and a struct held by the class it holds.
+    "tests/fixtures/native-class-optional-self.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11687,6 +11690,39 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.ok(stringMethodRejection.stderr.includes(
     `${stringMethodVariant}:3:15: error: String has no method "endsWith"`,
   ), stringMethodRejection.stderr);
+  // A struct or enum that holds itself by value has no size. `Option`, a
+  // fixed array, and a generic struct's fields are inline; a class, an
+  // Array, and a Map are not.
+  const recursiveLayoutVariant = resolve(directory, "recursive-layout-variant.zs");
+  for (const [declarations, message] of [
+    ["struct Text { value: String; }\nstruct Split { sidebar: View; content: View; }\nenum View { text Text, split Split, }",
+      '3:24: error: type "Split" has a recursive value layout'],
+    ["struct Node { next: Option<Node>; value: i32; }", '1:15: error: type "Node" has a recursive value layout'],
+    ["struct Box<T> { value: T; }\nstruct Node { box: Box<Node>; }", '2:15: error: type "Node" has a recursive value layout'],
+    ["struct Grid { cells: Grid[2]; }", '1:15: error: type "Grid" has a recursive value layout'],
+    ["enum Chain { link Chain, end, }", '1:14: error: type "Chain" has a recursive value layout'],
+    ["class Tree { children: Array<Tree>; parent: Option<Tree>; }\nstruct Folder { name: String; items: Array<Folder>; }\nenum Json { text String, list Array<Json>, nothing, }", ""],
+  ]) {
+    writeFileSync(recursiveLayoutVariant, `${declarations}\nfunction main(): i32 { return 0; }\n`);
+    const check = spawnSync(driver, ["check", recursiveLayoutVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${declarations}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${recursiveLayoutVariant}:${message}`), `${declarations}: ${check.stderr}`);
+  }
+  // A bare `{ ... }` takes its type from a payload or an argument, not from
+  // the field it initializes.
+  const nestedLiteralVariant = resolve(directory, "nested-literal-variant.zs");
+  for (const [statement, column] of [
+    ["const direct = Column({ style: { gap: 8 } });", 34],
+    ["const tree = View.column({ style: { gap: 8 } });", 37],
+  ] as const) {
+    writeFileSync(nestedLiteralVariant,
+      `struct Style { gap: f32 = 0; }\nstruct Column { style: Style = Style(); }\nenum View { column Column, spacer, }\nfunction main(): i32 {\n  ${statement}\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", nestedLiteralVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${statement}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(
+      `${nestedLiteralVariant}:5:${column}: error: cannot infer an object literal type here; use a named struct literal`,
+    ), `${statement}: ${rejection.stderr}`);
+  }
   // f32(x) stops the program when f32 cannot hold the f64 exactly.
   const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
   assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));
@@ -12137,6 +12173,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `instanceof` narrows a local stored as a typed superclass. Stage 0
       // emits the read uncast, which clang rejects.
       ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // A method on a value read through a class property; the receiver
+      // path was looked up whole, as a function the contract does not have.
+      ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",

@@ -2944,6 +2944,13 @@ function inferContextualObjectExpressionNode(
             inout evidence
           );
         } else {
+          // A bare `{ ... }` takes its type from a payload or an argument,
+          // not from the field it initializes.
+          if (tree.nodes[children[childIndex]].kind == ExpressionKind.objectExpression) {
+            throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+              "cannot infer an object literal type here; use a named struct literal",
+              tree.nodes[children[childIndex]].line, tree.nodes[children[childIndex]].column);
+          }
           actual = try inferExpressionNodeTypeExpected(
             module,
             modules,
@@ -12569,6 +12576,18 @@ function inferExpressionNodeKind(
         match (typeSymbolLocation(modules, moduleIndex, foreignPath)) {
           some(_) => receiverIsType = true;
           none => {}
+        }
+        // So is a value read through a type (`WebKit.NSRunLoop.mainRunLoop`).
+        let prefixEnd = rootLength + 1;
+        while (!receiverIsType && prefixEnd < foreignPath.byteLength) {
+          if (foreignPath.byteAt(prefixEnd) == 46) {
+            const prefix = foreignPath.copyBytes(0, prefixEnd);
+            match (typeSymbolLocation(modules, moduleIndex, prefix)) {
+              some(_) => receiverIsType = true;
+              none => {}
+            }
+          }
+          prefixEnd = prefixEnd + 1;
         }
         // A type receiver (`AppKit.NSMenuItem.alloc()`) is a member call.
         if (
