@@ -2724,7 +2724,11 @@ function collectGenericFunctionUses(
       ) throw "native generic-function demand has an invalid target";
       const symbol = view graph.modules[resolution.targetModuleIndex]
         .symbols[resolution.targetSymbolIndex];
-      let unsettled = false;
+      // A call inside a generic body names the enclosing declaration's type
+      // parameter (relay<U> calling identity<T> passes U). It is not a
+      // concrete use; the loops below demand it once the body has arguments.
+      let unsettled = consumerModuleIndex < parsed.length
+        && resolutionHasUnsettledTypeArguments(parsed[consumerModuleIndex], resolution);
       match (in symbol.functionSignature) {
         some(signature) => for (const argument of resolution.typeArguments) {
           if (typeContainsGenericParameter(

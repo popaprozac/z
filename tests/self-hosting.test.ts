@@ -11563,6 +11563,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A function type spelled with a type parameter inside a generic function
     // or method: no module names its concrete form, the instance does.
     "tests/fixtures/native-generic-function-type-arguments.zs",
+    // A generic function, method, or static method calling a generic function
+    // whose type parameter has a different name.
+    "tests/fixtures/native-generic-relay-calls.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
