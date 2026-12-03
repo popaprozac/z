@@ -2741,6 +2741,26 @@ function appendGenericFunctionUse(
   }
 }
 
+// The type arguments of a call in a generic body, once the body's instance
+// has its own: substituted, then spelled as the module that asked for the
+// instance spells them. The body names `Wire<T>` in its own module, where
+// `Wire` may be a name the asking module does not have, or has for another
+// type.
+function consumerSpelledArguments(
+  in graph: ModuleGraph,
+  bodyModuleIndex: usize,
+  consumerModuleIndex: usize,
+  in arguments: Array<String>,
+  in substitutions: Array<NativeValueBinding>
+): Array<String> {
+  let spelled = Array<String>();
+  for (const argument of arguments) {
+    const substituted = substituteGenericType(argument, substitutions);
+    spelled.push(rebaseTypeName(graph.modules, bodyModuleIndex, consumerModuleIndex, substituted));
+  }
+  return spelled;
+}
+
 function collectGenericFunctionUses(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph,
@@ -2866,13 +2886,9 @@ function collectGenericFunctionUses(
         || resolution.callableTypeParameterCount == 0
         || !bodyContainsCallResolution(method.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, methodOwnerModuleIndex, methodUse.consumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericFunctionUse(
         graph,
         methodUse.consumerModuleIndex,
@@ -2941,13 +2957,9 @@ function collectGenericFunctionUses(
         || resolution.callableTypeParameterCount == 0
         || !bodyContainsCallResolution(declaration.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, ownerModuleIndex, demandConsumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericFunctionUse(
         graph,
         demandConsumerModuleIndex,
@@ -3201,13 +3213,9 @@ function closeGenericMethodDemandGraph(
         )
         || !bodyContainsCallResolution(declaration.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, ownerModuleIndex, functionUse.consumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericMethodUseForResolution(
         graph,
         functionUse.consumerModuleIndex,
@@ -3306,13 +3314,9 @@ function closeGenericMethodDemandGraph(
         )
         || !bodyContainsCallResolution(method.body, resolution)
       ) continue;
-      let concreteArguments = Array<String>();
-      for (const argument of resolution.typeArguments) {
-        concreteArguments.push(substituteGenericType(
-          argument,
-          substitutions
-        ));
-      }
+      const concreteArguments = consumerSpelledArguments(
+        graph, ownerModuleIndex, methodConsumerModuleIndex, resolution.typeArguments, substitutions
+      );
       try appendGenericMethodUseForResolution(
         graph,
         methodConsumerModuleIndex,
