@@ -11687,6 +11687,24 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.ok(stringMethodRejection.stderr.includes(
     `${stringMethodVariant}:3:15: error: String has no method "endsWith"`,
   ), stringMethodRejection.stderr);
+  // A struct or enum that holds itself by value has no size. `Option`, a
+  // fixed array, and a generic struct's fields are inline; a class, an
+  // Array, and a Map are not.
+  const recursiveLayoutVariant = resolve(directory, "recursive-layout-variant.zs");
+  for (const [declarations, message] of [
+    ["struct Text { value: String; }\nstruct Split { sidebar: View; content: View; }\nenum View { text Text, split Split, }",
+      '3:24: error: type "Split" has a recursive value layout'],
+    ["struct Node { next: Option<Node>; value: i32; }", '1:15: error: type "Node" has a recursive value layout'],
+    ["struct Box<T> { value: T; }\nstruct Node { box: Box<Node>; }", '2:15: error: type "Node" has a recursive value layout'],
+    ["struct Grid { cells: Grid[2]; }", '1:15: error: type "Grid" has a recursive value layout'],
+    ["enum Chain { link Chain, end, }", '1:14: error: type "Chain" has a recursive value layout'],
+    ["class Tree { children: Array<Tree>; parent: Option<Tree>; }\nstruct Folder { name: String; items: Array<Folder>; }\nenum Json { text String, list Array<Json>, nothing, }", ""],
+  ]) {
+    writeFileSync(recursiveLayoutVariant, `${declarations}\nfunction main(): i32 { return 0; }\n`);
+    const check = spawnSync(driver, ["check", recursiveLayoutVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${declarations}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${recursiveLayoutVariant}:${message}`), `${declarations}: ${check.stderr}`);
+  }
   // f32(x) stops the program when f32 cannot hold the f64 exactly.
   const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
   assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));
