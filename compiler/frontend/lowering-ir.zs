@@ -36291,7 +36291,16 @@ function appendConcreteGenericStructs(
   inout importedTypes: Array<LoweredImportedType>,
   inout structs: Array<LoweredStruct>
 ): void throws String {
+  // Instances can name each other in their fields (`Ping<T>` holds a
+  // `Pong<T>` that holds a `Ping<T>`), and one can name itself
+  // (`next: Option<Cell<T>>`). Every instance's name is registered before
+  // any field is lowered, and the entries are completed at the end.
+  let pending = Array<usize>();
+  let slots = Array<usize>();
+  let useIndex: usize = 0;
   for (const use of uses) {
+    const current = useIndex;
+    useIndex = useIndex + 1;
     if (use.consumerModuleIndex != moduleIndex) continue;
     let present = false;
     for (const imported of importedTypes) {
@@ -36301,15 +36310,8 @@ function appendConcreteGenericStructs(
       ) present = true;
     }
     if (present) continue;
-    let fields = Array<LoweredField>();
-    let needsDeinit = use.customDeinit || use.referenceType;
-    let threadShareable = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
-    let workerDestructible = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
-    let executorBound = use.executorBound;
-    // The instance can name itself in a field (`next: Option<Cell<T>>`):
-    // its name resolves while its fields are lowered, and the entry is
-    // completed below.
-    const registered = importedTypes.length;
+    pending.push(current);
+    slots.push(importedTypes.length);
     importedTypes.push(LoweredImportedType({
       localName: use.sourceName.copyBytes(0, use.sourceName.byteLength),
       targetName: use.emittedName.copyBytes(0, use.emittedName.byteLength),
@@ -36317,34 +36319,42 @@ function appendConcreteGenericStructs(
       kind: use.referenceType
         ? LoweredTypeKind.classType
         : LoweredTypeKind.structType,
-      executorBound,
-      threadShareable,
-      workerDestructible,
-      needsDeinit,
+      executorBound: use.executorBound,
+      threadShareable: (!use.customDeinit || use.deinitThreadAny) && !use.referenceType,
+      workerDestructible: (!use.customDeinit || use.deinitThreadAny) && !use.referenceType,
+      needsDeinit: use.customDeinit || use.referenceType,
       resourceRelease: "",
       fields: Array<LoweredField>(),
       variants: Array<LoweredVariant>(),
       payloadBearing: false,
       underlyingType: "",
     }));
-    if (
-      use.consumerModuleIndex != use.ownerModuleIndex
-      && containsLoweredStruct(structs, use.emittedName)
-    ) {
+  }
+  // An instance another module already lowered is taken as it is, flags
+  // included; the fields of the rest are lowered here.
+  let settled = Array<boolean>();
+  let position: usize = 0;
+  while (position < pending.length) {
+    const use = view uses[pending[position]];
+    const slot = slots[position];
+    let fields = Array<LoweredField>();
+    const lowered = use.consumerModuleIndex != use.ownerModuleIndex
+      && containsLoweredStruct(structs, use.emittedName);
+    if (lowered) {
       fields = loweredStructFields(structs, use.emittedName);
       match (loweredStructCleanup(structs, use.emittedName)) {
-        some(value) => needsDeinit = value;
+        some(value) => importedTypes[slot].needsDeinit = value;
         none => {}
       }
-      threadShareable = loweredStructThreadShareable(
+      importedTypes[slot].threadShareable = loweredStructThreadShareable(
         structs,
         use.emittedName
       );
-      workerDestructible = loweredStructWorkerDestructible(
+      importedTypes[slot].workerDestructible = loweredStructWorkerDestructible(
         structs,
         use.emittedName
       );
-      executorBound = loweredStructExecutorBound(
+      importedTypes[slot].executorBound = loweredStructExecutorBound(
         structs,
         use.emittedName
       );
@@ -36360,28 +36370,6 @@ function appendConcreteGenericStructs(
           failure(message) => throw
             `generic aggregate ${use.sourceName} field ${sourceField.name}: ${message}`;
         };
-        if (moduleTypeNeedsCleanup(program, importedTypes, type)) {
-          needsDeinit = true;
-        }
-        const visiting = Array<String>();
-        if (!moduleTypeIsThreadShareable(
-          program,
-          importedTypes,
-          sourceField.typeName,
-          visiting
-        )) threadShareable = false;
-        if (!moduleTypeIsWorkerDestructible(
-          program,
-          importedTypes,
-          sourceField.typeName,
-          visiting
-        )) workerDestructible = false;
-        if (moduleTypeHasExecutorAffinity(
-          program,
-          importedTypes,
-          sourceField.typeName,
-          visiting
-        )) executorBound = true;
         fields.push(LoweredField({
           name: sourceField.name.copyBytes(0, sourceField.name.byteLength),
           type,
@@ -36393,54 +36381,109 @@ function appendConcreteGenericStructs(
         }));
       }
     }
-    if (!containsLoweredStruct(structs, use.emittedName)) {
-      let concreteFields = Array<LoweredField>();
-      for (const field of fields) {
-        concreteFields.push(LoweredField({
-          name: field.name.copyBytes(0, field.name.byteLength),
-          type: LoweredType({
-            kind: field.type.kind,
-            name: field.type.name.copyBytes(0, field.type.name.byteLength),
-          }),
-          optionalField: field.optionalField,
-          borrowedView: field.borrowedView,
-          defaultTarget: field.defaultTarget.copyBytes(
-            0,
-            field.defaultTarget.byteLength
-          ),
-        }));
+    importedTypes[slot].fields = move fields;
+    settled.push(lowered);
+    position = position + 1;
+  }
+  // An instance's cleanup, sharing, and executor flags follow from its
+  // fields' types, which can be instances whose own flags are not final
+  // yet: recompute until none changes. Each flag only ever moves one way.
+  let rounds: usize = 0;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    rounds = rounds + 1;
+    if (rounds > pending.length * 4 + 2) throw "generic aggregate flags did not settle";
+    position = 0;
+    while (position < pending.length) {
+      if (!settled[position]) {
+        const use = view uses[pending[position]];
+        const slot = slots[position];
+        let needsDeinit = use.customDeinit || use.referenceType;
+        let threadShareable = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
+        let workerDestructible = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
+        let executorBound = use.executorBound;
+        let fieldIndex: usize = 0;
+        for (const sourceField of use.fields) {
+          const fieldType = LoweredType({
+            kind: importedTypes[slot].fields[fieldIndex].type.kind,
+            name: copy importedTypes[slot].fields[fieldIndex].type.name,
+          });
+          fieldIndex = fieldIndex + 1;
+          if (moduleTypeNeedsCleanup(program, importedTypes, fieldType)) {
+            needsDeinit = true;
+          }
+          const visiting = Array<String>();
+          if (!moduleTypeIsThreadShareable(
+            program,
+            importedTypes,
+            sourceField.typeName,
+            visiting
+          )) threadShareable = false;
+          if (!moduleTypeIsWorkerDestructible(
+            program,
+            importedTypes,
+            sourceField.typeName,
+            visiting
+          )) workerDestructible = false;
+          if (moduleTypeHasExecutorAffinity(
+            program,
+            importedTypes,
+            sourceField.typeName,
+            visiting
+          )) executorBound = true;
+        }
+        if (
+          importedTypes[slot].needsDeinit != needsDeinit
+          || importedTypes[slot].threadShareable != threadShareable
+          || importedTypes[slot].workerDestructible != workerDestructible
+          || importedTypes[slot].executorBound != executorBound
+        ) {
+          importedTypes[slot].needsDeinit = needsDeinit;
+          importedTypes[slot].threadShareable = threadShareable;
+          importedTypes[slot].workerDestructible = workerDestructible;
+          importedTypes[slot].executorBound = executorBound;
+          changed = true;
+        }
       }
-      structs.push(LoweredStruct({
-        name: use.emittedName.copyBytes(0, use.emittedName.byteLength),
-        nativeCName: "",
-        fields: move concreteFields,
-        referenceType: use.referenceType,
-        executorBound,
-        threadShareable,
-        workerDestructible,
-        needsDeinit,
-        initializer: Option<LoweredFunction>.none,
-        deinitializer: Option<LoweredFunction>.none,
-        displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
+      position = position + 1;
+    }
+  }
+  position = 0;
+  while (position < pending.length) {
+    const use = view uses[pending[position]];
+    const slot = slots[position];
+    position = position + 1;
+    if (containsLoweredStruct(structs, use.emittedName)) continue;
+    let concreteFields = Array<LoweredField>();
+    for (const field of importedTypes[slot].fields) {
+      concreteFields.push(LoweredField({
+        name: field.name.copyBytes(0, field.name.byteLength),
+        type: LoweredType({
+          kind: field.type.kind,
+          name: field.type.name.copyBytes(0, field.type.name.byteLength),
+        }),
+        optionalField: field.optionalField,
+        borrowedView: field.borrowedView,
+        defaultTarget: field.defaultTarget.copyBytes(
+          0,
+          field.defaultTarget.byteLength
+        ),
       }));
     }
-    importedTypes[registered] = LoweredImportedType({
-      localName: use.sourceName.copyBytes(0, use.sourceName.byteLength),
-      targetName: use.emittedName.copyBytes(0, use.emittedName.byteLength),
-      nativeTypeName: "",
-      kind: use.referenceType
-        ? LoweredTypeKind.classType
-        : LoweredTypeKind.structType,
-      executorBound,
-      threadShareable,
-      workerDestructible,
-      needsDeinit,
-      resourceRelease: "",
-      fields,
-      variants: Array<LoweredVariant>(),
-      payloadBearing: false,
-      underlyingType: "",
-    });
+    structs.push(LoweredStruct({
+      name: use.emittedName.copyBytes(0, use.emittedName.byteLength),
+      nativeCName: "",
+      fields: move concreteFields,
+      referenceType: use.referenceType,
+      executorBound: importedTypes[slot].executorBound,
+      threadShareable: importedTypes[slot].threadShareable,
+      workerDestructible: importedTypes[slot].workerDestructible,
+      needsDeinit: importedTypes[slot].needsDeinit,
+      initializer: Option<LoweredFunction>.none,
+      deinitializer: Option<LoweredFunction>.none,
+      displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
+    }));
   }
 }
 

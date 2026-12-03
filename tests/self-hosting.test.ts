@@ -11651,6 +11651,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A function field called through a viewed owner: a view-returning
     // method's result, and the payload `?.` borrows.
     "tests/fixtures/native-function-field-viewed-owners.zs",
+    // Generic classes and structs whose instances name each other, within
+    // a module and across an import.
+    "tests/fixtures/native-mutual-generic-aggregates/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
