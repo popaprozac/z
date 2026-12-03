@@ -28573,6 +28573,9 @@ function appendArrayPopRuntime(
     else output.append("items[self->length]");
     output.append(" } };\n");
     if (objectiveC) output.append("  items[self->length] = nil;\n");
+    else if (typeContainsObjectiveCStrongSlot(program, declaration.elementType)) {
+      output.append(`  items[self->length] = (${elementType}){};\n`);
+    }
     output.append("  return result;\n}\n\n");
   }
 }
@@ -31826,6 +31829,12 @@ function emitLoweredC(
     const elementType = try cType(declaration.elementType);
     const objectiveCElements = declaration.elementType.kind
       == LoweredTypeKind.foreignObjCType;
+    // An element that holds an Objective-C reference in a field (a struct,
+    // an enum payload, a fixed array) is not bytes under ARC: its storage
+    // starts zeroed, elements move one at a time, and a vacated slot is
+    // cleared, as for a direct Objective-C element.
+    const strongSlotElements = !objectiveCElements && !declaration.cxxElements
+      && typeContainsObjectiveCStrongSlot(program, declaration.elementType);
     output.append("typedef ");
     output.append(elementType);
     output.append(" Z_");
@@ -31860,6 +31869,8 @@ function emitLoweredC(
       output.append(" __strong *)calloc(length, sizeof(");
       output.append(elementType);
       output.append("));\n");
+    } else if (strongSlotElements) {
+      output.append(`  ${elementType} *storage = (${elementType} *)calloc(length, sizeof(${elementType}));\n`);
     } else {
       output.append("  void *storage = malloc(length * sizeof(");
       output.append(elementType);
@@ -31873,6 +31884,11 @@ function emitLoweredC(
       output.append(elementType);
       output.append(" const __strong *)values;\n");
       output.append("  for (size_t index = 0; index < length; index += 1) storage[index] = source[index];\n");
+    } else if (strongSlotElements) {
+      // Moved out of the temporary array, which would otherwise hold its
+      // references until the enclosing C block ends.
+      output.append(`  ${elementType} *source = (${elementType} *)values;\n`);
+      output.append(`  for (size_t index = 0; index < length; index += 1) { storage[index] = source[index]; source[index] = (${elementType}){}; }\n`);
     } else if (declaration.cxxElements) {
       // C++ elements: move (or, copy-only, copy) each one out of the temporary array.
       output.append(`  ${elementType} *source = (${elementType} *)values;\n`);
@@ -31982,6 +31998,13 @@ function emitLoweredC(
       output.append("    }\n");
       output.append("    free(previous);\n");
       output.append("    self->data = storage;\n");
+    } else if (strongSlotElements) {
+      output.append(`    ${elementType} *storage = (${elementType} *)calloc(next, sizeof(${elementType}));\n`);
+      output.append("    if (storage == NULL) abort();\n");
+      output.append(`    ${elementType} *previous = (${elementType} *)self->data;\n`);
+      output.append(`    for (size_t index = 0; index < self->length; index += 1) { storage[index] = previous[index]; previous[index] = (${elementType}){}; }\n`);
+      output.append("    free(previous);\n");
+      output.append("    self->data = storage;\n");
     } else {
       output.append("    void *storage = realloc(self->data, next * sizeof(");
       output.append(elementType);
@@ -32011,7 +32034,7 @@ function emitLoweredC(
       output.append(`  for (size_t index = 0; index < count; index += 1) std::construct_at(&((${elementType} *)self->data)[self->length + index], value);\n`);
       output.append("  self->length += count;\n");
       output.append("}\n\n");
-    } else if (!objectiveCElements && !declaration.cxxElements) {
+    } else if (!objectiveCElements && !declaration.cxxElements && !strongSlotElements) {
       // Array.append: the checker admits only cleanup-free elements and keeps
       // the source out of the receiver's storage, so one copy suffices. A
       // short run is copied inline, where a memcpy call costs more.
@@ -32101,7 +32124,7 @@ function emitLoweredC(
       output.append("  }\n");
     } else if (declaration.cxxElements) {
       appendCxxElementDestruction(inout output, program, declaration, elementType);
-    } else if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
+    } else if (loweredTypeNeedsDeinit(program, declaration.elementType) || strongSlotElements) {
       output.append("  ");
       output.append(elementType);
       output.append(" *items = (");
@@ -32109,13 +32132,17 @@ function emitLoweredC(
       output.append(" *)self->data;\n");
       output.append("  while (self->length > 0) {\n");
       output.append("    self->length -= 1;\n");
-      output.append("    Z_");
-      output.append(declaration.elementType.name);
-      if (declaration.elementType.kind == LoweredTypeKind.classType) {
-        output.append("_release(items[self->length]);\n");
-      } else {
-        output.append("_deinit(&items[self->length]);\n");
+      if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
+        output.append("    Z_");
+        output.append(declaration.elementType.name);
+        if (declaration.elementType.kind == LoweredTypeKind.classType) {
+          output.append("_release(items[self->length]);\n");
+        } else {
+          output.append("_deinit(&items[self->length]);\n");
+        }
       }
+      // free() runs no ARC release: clear the element's strong fields.
+      if (strongSlotElements) output.append(`    items[self->length] = (${elementType}){};\n`);
       output.append("  }\n");
     } else {
       output.append("  self->length = 0;\n");
@@ -32208,6 +32235,8 @@ function emitLoweredC(
     output.append("_deinit(Z_");
     output.append(declaration.name);
     output.append(" *self) {\n");
+    // The C++ and direct Objective-C branches below come first.
+    const strongSlotElements = typeContainsObjectiveCStrongSlot(program, declaration.elementType);
     if (declaration.cxxElements) {
       const elementType = try cType(declaration.elementType);
       appendCxxElementDestruction(inout output, program, declaration, elementType);
@@ -32222,7 +32251,7 @@ function emitLoweredC(
       output.append("    self->length -= 1;\n");
       output.append("    items[self->length] = nil;\n");
       output.append("  }\n");
-    } else if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
+    } else if (loweredTypeNeedsDeinit(program, declaration.elementType) || strongSlotElements) {
       const elementType = try cType(declaration.elementType);
       output.append("  ");
       output.append(elementType);
@@ -32231,13 +32260,17 @@ function emitLoweredC(
       output.append(" *)self->data;\n");
       output.append("  while (self->length > 0) {\n");
       output.append("    self->length -= 1;\n");
-      output.append("    Z_");
-      output.append(declaration.elementType.name);
-      if (declaration.elementType.kind == LoweredTypeKind.classType) {
-        output.append("_release(items[self->length]);\n");
-      } else {
-        output.append("_deinit(&items[self->length]);\n");
+      if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
+        output.append("    Z_");
+        output.append(declaration.elementType.name);
+        if (declaration.elementType.kind == LoweredTypeKind.classType) {
+          output.append("_release(items[self->length]);\n");
+        } else {
+          output.append("_deinit(&items[self->length]);\n");
+        }
       }
+      // free() runs no ARC release: clear the element's strong fields.
+      if (strongSlotElements) output.append(`    items[self->length] = (${elementType}){};\n`);
       output.append("  }\n");
     }
     output.append("  free(self->data);\n");
