@@ -385,6 +385,21 @@ function typeIsClassReference(
   };
 }
 
+// An enum declared in Z source, not by a header.
+function sourceEnumType(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): boolean {
+  const location = inferredTypeSymbolLocation(modules, moduleIndex, typeName);
+  return match (in location) {
+    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      == ModuleSymbolKind.enumSymbol
+      && modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader.byteLength == 0;
+    none => false;
+  };
+}
+
 // A struct or a class, by its own name or as a generic's base.
 function typeIsAggregate(
   in module: ParsedModule,
@@ -7449,9 +7464,23 @@ function inferSignatureCallType(
     }
     argumentIndex = argumentIndex + 1;
   }
+  let argumentTypesKnown = true;
+  for (const argumentType of argumentTypes) {
+    if (argumentType.byteLength == 0) argumentTypesKnown = false;
+  }
   for (const typeParameter of signature.typeParameters) {
     const substituted = valueBindingType(substitutions, typeParameter);
-    if (substituted.byteLength == 0) return "";
+    if (substituted.byteLength == 0) {
+      // An argument native cannot type yet leaves the call untyped; a later
+      // check reports that argument.
+      if (!argumentTypesKnown) return "";
+      throw genericCallError(
+        module,
+        tree,
+        calleeIndex,
+        `cannot infer type parameter "${typeParameter}" for "${functionName}"; specify explicit type arguments`
+      );
+    }
   }
   try requireGenericConstraints(
     module,
@@ -9260,6 +9289,21 @@ function inferExpressionNodeKind(
               );
             }
             return candidateType;
+          }
+          // `Level.middle` or `json.JsonValue.null`: no such variant. A
+          // header's enum reads on, as its constants may be named otherwise.
+          if (
+            variantIndex >= shape.variants.length
+            && sourceEnumType(modules, moduleIndex, candidateType)
+          ) {
+            const displayed = sourceTypeDisplayName(modules, moduleIndex, candidateType);
+            throw resolutionError(
+              ModuleResolveErrorKind.unknownMember,
+              module.path,
+              `enum "${displayed}" has no variant "${memberName}"`,
+              node.line,
+              node.column
+            );
           }
         }
         none => {}
