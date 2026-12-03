@@ -17992,7 +17992,11 @@ function lowerExpressionNode(
             // inherit a same-named owner's move flag from another scope.
             const elementTypeName = receiverType.name.copyBytes(10, receiverType.name.byteLength);
             let argument: usize = 0;
-            if (buildsBareOption(tree, argumentInput)) {
+            if (
+              buildsBareOption(tree, argumentInput)
+              // A closure literal is built from the element's function type.
+              || tree.nodes[argumentInput].kind == ExpressionKind.closureExpression
+            ) {
               argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                 argumentInput, elementTypeName, inout output);
             } else {

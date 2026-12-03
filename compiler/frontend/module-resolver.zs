@@ -4801,6 +4801,14 @@ function inferExpressionNodeTypeExpected(
     inout expressionBindings,
     inout evidence
   );
+  // Lowering builds a closure from its checked function type where the
+  // expected type reaches it only as an emitted identity, such as the field
+  // of a struct another module declares.
+  if (
+    expectedType.byteLength > 0
+    && tree.nodes[index].kind == ExpressionKind.closureExpression
+    && inferred.byteLength > 0
+  ) recordExpressionResolution(modules, moduleIndex, tree, index, inferred, inout evidence);
   const viewOwner = expressionViewOrigin(
     expressionBindings,
     tree.nodes[index].offset

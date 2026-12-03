@@ -11691,6 +11691,23 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
   assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
+  // A closure literal as a struct field, an enum payload field, or a class
+  // field of a type another module declares, and pushed straight into an
+  // array: Stage 0 keeps closures to direct const bindings.
+  const closureValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-literal-values/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureValuesRun.status, 0, closureValuesRun.stderr);
+  assert.equal(closureValuesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "plain 2 4 5 none 0",
+    "captured 11 12 9 hinted 3",
+    "qualified 1 2 9 none 0",
+    "nested 6 8 6 none 0",
+    "41 42 7 ok",
+    "8 3",
+    "11 14 5 100",
+    "",
+  ].join("\n"));
   // Owned captures and parameters of a reusable async closure: Stage 0 stops
   // at its own limits here (it emits invalid C for an owned capture, and
   // rejects `push` on a captured `let` collection).
