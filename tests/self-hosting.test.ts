@@ -11778,6 +11778,30 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(rejection.status, 1, `${call}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${uninferred}:${message}`), `${call}: ${rejection.stderr}`);
   }
+  // A name that is no variant of a source enum, also through a namespace
+  // import; native accepted it or stopped with an internal compiler error.
+  const unknownVariant = resolve(directory, "unknown-variant.zs");
+  for (const [binding, message] of [
+    ["const level = Level.middle;", '6:23: error: enum "Level" has no variant "middle"'],
+    ["const level: Level = Level.middle;", '6:30: error: enum "Level" has no variant "middle"'],
+    ["const shared = json.JsonValue.null;", '6:33: error: enum "json.JsonValue" has no variant "null"'],
+    ["const shared: json.JsonValue = json.JsonValue.null;", '6:49: error: enum "json.JsonValue" has no variant "null"'],
+  ]) {
+    writeFileSync(unknownVariant, [
+      "import json from \"std/json\";",
+      "",
+      "enum Level { low, high }",
+      "",
+      "function main(): i32 {",
+      `  ${binding}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const rejection = spawnSync(driver, ["check", unknownVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${binding}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${unknownVariant}:${message}`), `${binding}: ${rejection.stderr}`);
+  }
   // A type with no derived JSON codec is reported at the call that asked for
   // it, as Stage 0 reports it when it emits; it was a C emission failure.
   const jsonTargetSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-json-derivation-targets.zs"), "utf8");
