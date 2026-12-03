@@ -11903,6 +11903,33 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(check.stderr.includes(message === "" ? "" : `${blockCopyVariant}:9:`), `${statement}: ${check.stderr}`);
     assert.ok(check.stderr.includes(message === "" ? "" : `: error: ${message}`), `${statement}: ${check.stderr}`);
   }
+  // std/test: `expect` and `fail` end the test that holds them, so they are
+  // valid only in a test's own body, and only as `expect(a).toEqual(b)` and
+  // `fail(message)`. Every other use is refused at check, as in Stage 0.
+  const testUseVariant = resolve(directory, "test-use-variant.zs");
+  const outsideTest = "std/test expectations are only available inside a test declaration";
+  for (const [body, position, message] of [
+    ["function check(value: i32): void { expect(value).toEqual(1); }\ntest \"t\" { check(1); }", "2:57", outsideTest],
+    ["function check(value: i32): void { if (value != 1) fail(\"not one\"); }\ntest \"t\" { check(1); }", "2:56", outsideTest],
+    ["test \"t\" {\n  const check = (value: i32): void => { expect(value).toEqual(1); };\n  check(1);\n}", "3:62", outsideTest],
+    ["struct Probe {\n  value: i32;\n  function check(): void { expect(this.value).toEqual(1); }\n}\ntest \"t\" { const probe = Probe({ value: 1 }); probe.check(); }", "4:54", outsideTest],
+    ["test \"t\" {\n  expect(1).toBe(1);\n}", "3:13", "expect has no matcher \"toBe\""],
+    ["test \"t\" {\n  expect(1);\n}", "3:9", "expect must be completed with a matcher"],
+    ["test \"t\" {\n  expect().toEqual(1);\n}", "3:9", "expect expects 1 value, received 0"],
+    ["test \"t\" {\n  expect(1, 2).toEqual(1);\n}", "3:9", "expect expects 1 value, received 2"],
+    ["test \"t\" {\n  expect(1).toEqual();\n}", "3:20", "toEqual expects 1 value, received 0"],
+    ["test \"t\" {\n  expect(1).toEqual(1, 2);\n}", "3:20", "toEqual expects 1 value, received 2"],
+    ["test \"t\" {\n  fail();\n}", "3:7", "fail expects 1 message, received 0"],
+    ["test \"t\" {\n  fail(\"a\", \"b\");\n}", "3:7", "fail expects 1 message, received 2"],
+    ["test \"t\" {\n  const steps = [1, 2];\n  for (const step of steps) { if (step == 2) { expect(step).toEqual(2); } }\n  while (steps.length > 2) { fail(\"long\"); }\n}", "", ""],
+  ] as const) {
+    writeFileSync(testUseVariant, `import { expect, fail } from "std/test";\n${body}\n`);
+    const check = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, position === "" ? 0 : 1, `${body}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(position === "" ? "" :
+      `${testUseVariant}:${position}: error[Z0901]: ${message}`,
+    ), `${body}: ${check.stderr}`);
+  }
   // The same call on a computed value that owns nothing holds the receiver
   // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
   // native output is recorded.

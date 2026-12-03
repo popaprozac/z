@@ -1987,6 +1987,54 @@ function importedStandardType(
   return false;
 }
 
+// A misuse of the std/test imports `expect` and `fail`.
+function testUseError(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in message: String
+): ModuleResolveError {
+  return codedModuleResolutionError(
+    ModuleResolveErrorKind.typeMismatch,
+    "Z0901",
+    module.path,
+    message,
+    tree.nodes[index].line,
+    tree.nodes[index].column,
+    1
+  );
+}
+
+// std/test: an expectation ends the test that holds it, so it is valid only
+// in a test's own body, not in a closure or a function the test calls.
+function requireTestBody(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const test = valueBindingType(bindings, "__z_native_test_body");
+  if (test.byteLength > 0 && test == valueBindingType(bindings, "__z_native_function_name")) return;
+  throw testUseError(module, tree, index, "std/test expectations are only available inside a test declaration");
+}
+
+// Whether an identifier is the std/test import `imported`, not a local of
+// the same name.
+function namesTestImport(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in imported: String
+): boolean {
+  if (
+    tree.nodes[index].kind != ExpressionKind.identifierExpression
+    || !importedStandardType(module, tree.nodes[index].value, "std/test", imported)
+  ) return false;
+  const shadow = valueBindingType(bindings, tree.nodes[index].value);
+  return shadow.byteLength == 0;
+}
+
 function importedStandardNamespace(
   in module: ParsedModule,
   in localName: String,
@@ -10838,19 +10886,29 @@ function inferExpressionNodeKind(
   }
   if (kind == ExpressionKind.callExpression && children.length > 0) {
     const calleeIndex = children[0];
-    if (children.length == 2
-      && tree.nodes[calleeIndex].kind == ExpressionKind.memberExpression
-      && tree.nodes[calleeIndex].value == "toEqual"
+    if (namesTestImport(module, tree, calleeIndex, bindings, "fail")) {
+      try requireTestBody(module, tree, index, bindings);
+      if (children.length != 2) throw testUseError(module, tree, index,
+        `fail expects 1 message, received ${children.length - 1}`);
+    }
+    // The matcher call below reads `expect(value)` itself, so one inferred
+    // here has no matcher.
+    if (namesTestImport(module, tree, calleeIndex, bindings, "expect")) {
+      throw testUseError(module, tree, index, "expect must be completed with a matcher");
+    }
+    if (tree.nodes[calleeIndex].kind == ExpressionKind.memberExpression
       && tree.nodes[calleeIndex].children.length == 1) {
       const expectation = tree.nodes[calleeIndex].children[0];
       if (tree.nodes[expectation].kind == ExpressionKind.callExpression
-        && tree.nodes[expectation].children.length == 2) {
-        const expectCallee = tree.nodes[expectation].children[0];
-        const expectName = view tree.nodes[expectCallee].value;
-        const shadow = valueBindingType(bindings, expectName);
-        if (tree.nodes[expectCallee].kind == ExpressionKind.identifierExpression
-          && shadow.byteLength == 0
-          && importedStandardType(module, expectName, "std/test", "expect")) {
+        && tree.nodes[expectation].children.length > 0) {
+        if (namesTestImport(module, tree, tree.nodes[expectation].children[0], bindings, "expect")) {
+          try requireTestBody(module, tree, index, bindings);
+          if (tree.nodes[calleeIndex].value != "toEqual") throw testUseError(module, tree, calleeIndex,
+            `expect has no matcher "${tree.nodes[calleeIndex].value}"`);
+          if (tree.nodes[expectation].children.length != 2) throw testUseError(module, tree, expectation,
+            `expect expects 1 value, received ${tree.nodes[expectation].children.length - 1}`);
+          if (children.length != 2) throw testUseError(module, tree, index,
+            `toEqual expects 1 value, received ${children.length - 1}`);
           let actualInput = tree.nodes[expectation].children[1];
           let expectedInput = children[1];
           if (tree.nodes[actualInput].kind == ExpressionKind.argumentReferenceExpression

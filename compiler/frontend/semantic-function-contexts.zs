@@ -155,6 +155,11 @@ export function prepareFunctionBindings(
     "__z_native_function_name",
     declaration.name
   );
+  // A test's own body, where std/test expectations are valid. A closure
+  // renames the function, so inside one the two names differ.
+  if (declaration.testDeclaration) {
+    addValueBinding(inout bindings, "__z_native_test_body", declaration.name);
+  }
   addValueBinding(
     inout bindings,
     "__z_native_return_type",
