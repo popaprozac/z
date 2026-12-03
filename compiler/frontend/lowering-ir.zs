@@ -19384,10 +19384,12 @@ function lowerExpressionNode(
                 type.kind == LoweredTypeKind.structType
                 || type.kind == LoweredTypeKind.classType
               ) {
+                // A viewed owner's fields are the fields of what it views.
+                const inferredOwnerName = viewedTypeName(inferredReceiverName);
                 match (fieldTypeNameForOwner(
                   program,
                   importedTypes,
-                  inferredReceiverName,
+                  inferredOwnerName,
                   tree.nodes[calleeInput].value
                 )) {
                   some(_) => {}
@@ -19477,6 +19479,18 @@ function lowerExpressionNode(
         && receiverType.kind != LoweredTypeKind.foreignObjCType
         && (receiverMode.byteLength == 0 || receiverMode == "in")
       ) receiver = try lendTemporaryArgument(program, importedTypes, tree, receiverInput, receiver, inout output);
+      // Nor has a computed one that owns nothing (a call's result, a
+      // conditional): C cannot take its address, so it is held for the call.
+      if (
+        receiverType.kind == LoweredTypeKind.structType
+        && (receiverMode.byteLength == 0 || receiverMode == "in")
+        && !stringStartsWith(receiverTypeName, "view ")
+        && output[receiver].kind != LoweredExpressionKind.borrowedTemporary
+        // An operand run ahead of a later match value already has a local.
+        && output[receiver].kind != LoweredExpressionKind.localValue
+        && !expressionNamesStorage(tree, receiverInput)
+        && !moduleTypeNeedsCleanup(program, importedTypes, receiverType)
+      ) receiver = lendCleanupFreeTemporary(receiverType.name, receiver, inout output);
       let children = Array<usize>();
       children.push(receiver);
       const parameterModes = resolvedCallParameterModes(

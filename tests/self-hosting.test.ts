@@ -11624,6 +11624,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Fixed array literals filling fields of imported structs, whose types
     // reach lowering as emitted identities.
     "tests/fixtures/native-fixed-array-imported-fields/main.zs",
+    // A function field called through a viewed owner: a view-returning
+    // method's result, and the payload `?.` borrows.
+    "tests/fixtures/native-function-field-viewed-owners.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -11736,6 +11739,87 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${nestedLiteralVariant}:5:${column}: error: cannot infer an object literal type here; use a named struct literal`,
     ), `${statement}: ${rejection.stderr}`);
   }
+  // A borrowed method call on an unbound value that needs cleanup has no
+  // owner to keep the receiver or to destroy it: it must be bound first. A
+  // consumed receiver, an optional call, and a bound receiver are accepted.
+  const temporaryReceiverVariant = resolve(directory, "temporary-receiver-variant.zs");
+  const temporaryReceiverTypes = [
+    "class Cell {",
+    "  item: i32;",
+    "  function get(): i32 { return this.item; }",
+    "}",
+    "struct Named {",
+    "  name: String;",
+    "  function size(): usize { return this.name.byteLength; }",
+    "  function consume(move this): usize { return this.name.byteLength; }",
+    "  static function make(seed: i32): Named { return Named({ name: `n${seed}` }); }",
+    "}",
+    "function build(seed: i32): Named { return Named({ name: `name-${seed}` }); }",
+    "function maybe(seed: i32): Option<Named> { return Option.some(build(seed)); }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column] of [
+    ["const got = new Cell({ item: 8 }).get();", 15],
+    ["const got = build(12).size();", 20],
+    ["const got = Named({ name: \"n\" }).size();", 20],
+    ["const got = Named.make(5).size();", 25],
+    ["build(1).size();", 8],
+    ["const got = build(3).consume();", 0],
+    ["const got = maybe(4)?.size();", 0],
+    ["const named = build(2); const got = named.size();", 0],
+  ] as const) {
+    writeFileSync(temporaryReceiverVariant, `${temporaryReceiverTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", temporaryReceiverVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${temporaryReceiverVariant}:14:${column}: error: a cleanup-bearing temporary must be bound before borrowing it for a method call`,
+    ), `${statement}: ${check.stderr}`);
+  }
+  // A function field is called through its owner, and a function value may
+  // own an environment: an unbound owner has nothing to destroy it.
+  const functionFieldVariant = resolve(directory, "function-field-variant.zs");
+  const functionFieldTypes = [
+    "function double(value: i32): i32 { return value * 2; }",
+    "struct Runner {",
+    "  name: String;",
+    "  run: (value: i32) => i32;",
+    "}",
+    "struct Plain {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "class Holder {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "function build(seed: i32): Runner { return Runner({ name: `runner-${seed}`, run: double }); }",
+    "function plain(): Plain { return Plain({ run: double }); }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column] of [
+    ["const got = build(1).run(4);", 20],
+    ["const got = new Holder({ run: double }).run(4);", 15],
+    ["const got = plain().run(4);", 20],
+    ["const got = Runner({ name: \"n\", run: double }).run(4);", 21],
+    ["build(7).run(4);", 8],
+    ["const runner = build(2); const got = runner.run(4);", 0],
+  ] as const) {
+    writeFileSync(functionFieldVariant, `${functionFieldTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", functionFieldVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${functionFieldVariant}:15:${column}: error: a cleanup-bearing temporary must be bound before calling one of its function fields`,
+    ), `${statement}: ${check.stderr}`);
+  }
+  // The same call on a computed value that owns nothing holds the receiver
+  // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
+  // native output is recorded.
+  const computedReceiversRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-computed-receivers.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(computedReceiversRun.status, 0, computedReceiversRun.stderr);
+  assert.equal(computedReceiversRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "made 1", "3 20 2 3", "skipped 8", "made 9", "ran 9", "made 0", "made 1", "made 2",
+    "made 11", "made 12", "made 13", "made 5", "2 698 11 6", "made 20", "14 10 5 -1 41", "",
+  ].join("\n"));
   // f32(x) stops the program when f32 cannot hold the f64 exactly.
   const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
   assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));
@@ -12017,7 +12101,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       /cannot mutate "session" while view "shown" is live/],
     ["", "let session = Option.some(make()); const shown = session?.shown(); session = Option<Session>.none; return match (in shown) { some(_) => 0; none => 1; };",
       /cannot mutate "session" while view "shown" is live/],
+    // An unbound receiver that needs cleanup is rejected as any borrowed
+    // receiver is; one that owns nothing still gives the view no owner.
     ["", "const shown = make().shown(); return shown.name.byteLength == 1 ? 0 : 1;",
+      /a cleanup-bearing temporary must be bound before borrowing it for a method call/],
+    ["struct Dot { x: i32; } struct Plot { dot: Dot; function at(): view Dot { return this.dot; } } function plot(): Plot { return Plot({ dot: Dot({ x: 1 }) }); }",
+      "const at = plot().at(); return at.x == 1 ? 0 : 1;",
       /a view-returning method requires a named owner binding/],
     ["function pick(): Option<view Display> { const other = Option.some(make()); return other?.screen; }", "return 0;", escapes],
     ["function pick(): Option<view Display> { let items = Map<i32, Display>(); items.set(1, Display({ name: \"a\" })); return items.get(1); }",

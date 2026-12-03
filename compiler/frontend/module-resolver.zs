@@ -12652,7 +12652,10 @@ function inferExpressionNodeKind(
           );
         }
       }
-      if (stringStartsWith(ownerType, "view ")) {
+      // A viewed receiver is lent by its owner; only an owned one can be
+      // an unbound temporary.
+      const receiverIsView = stringStartsWith(ownerType, "view ");
+      if (receiverIsView) {
         ownerType = ownerType.copyBytes(5, ownerType.byteLength);
       }
       if (optionalMethodCall) try requireNonnullableMemberReceiver(
@@ -14213,6 +14216,23 @@ function inferExpressionNodeKind(
               );
               match (nativeFunctionSignature(callableFieldType)) {
                 some(signature) => {
+                  // A function value may own an environment, so its owner
+                  // needs cleanup, and unbound it has nothing to destroy it.
+                  const fieldOwnerRoot = expressionStorageRootName(tree, receiverIndex);
+                  if (
+                    fieldOwnerRoot.byteLength == 0
+                    && !receiverIsView
+                    && !optionalMethodCall
+                    && !typeIsNativeObjCReference(modules, moduleIndex, ownerType)
+                  ) {
+                    throw resolutionError(
+                      ModuleResolveErrorKind.typeMismatch,
+                      module.path,
+                      "a cleanup-bearing temporary must be bound before calling one of its function fields",
+                      tree.nodes[receiverIndex].line,
+                      tree.nodes[receiverIndex].column
+                    );
+                  }
                   recordExpressionResolution(modules, moduleIndex, tree, calleeIndex, callableFieldType, inout evidence);
                   const substitutions = Array<NativeValueBinding>();
                   const argumentNodes = callArgumentNodes(children);
@@ -14406,6 +14426,28 @@ function inferExpressionNodeKind(
                 );
               }
               receiverAccess = "move";
+            }
+            // A borrowed receiver has to outlive the call, and an unbound
+            // value that needs cleanup has no owner to keep or destroy it.
+            let temporaryReceiverVisiting = Array<String>();
+            const temporaryReceiverRoot = expressionStorageRootName(tree, receiverIndex);
+            if (
+              !method.staticMethod
+              && method.receiverMode != "move"
+              && method.cppNativeName.byteLength == 0
+              && !receiverIsView
+              && !optionalMethodCall
+              && temporaryReceiverRoot.byteLength == 0
+              && !typeIsNativeObjCReference(modules, moduleIndex, ownerType)
+              && typeHasCleanup(modules, moduleIndex, ownerType, temporaryReceiverVisiting)
+            ) {
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                "a cleanup-bearing temporary must be bound before borrowing it for a method call",
+                tree.nodes[receiverIndex].line,
+                tree.nodes[receiverIndex].column
+              );
             }
             let substitutions = Array<NativeValueBinding>();
             let ownerIndex: usize = 0;
