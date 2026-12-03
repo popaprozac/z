@@ -268,6 +268,7 @@ import {
   typeContainsStoredView,
   typeContainsSlice,
   typeHasCleanup,
+  typeHasCleanupOrFunction,
   typeIsNativeFormattable,
   typeRequiresOwnedBinding,
   typeHasCustomConstructor,
@@ -8016,7 +8017,9 @@ function requireIntrinsicArrayMethodRules(
           const elementType = arrayShape.arguments[0].copyBytes(0, arrayShape.arguments[0].byteLength);
           const visiting = Array<String>();
           if (
-            typeHasCleanup(modules, moduleIndex, elementType, visiting)
+            // A function value may own an environment: a block copy would
+            // make a second owner of it.
+            typeHasCleanupOrFunction(modules, moduleIndex, elementType, visiting)
             || typeMovesOnOwnedUse(modules, moduleIndex, elementType)
             || typeContainsStoredView(modules, moduleIndex, elementType, visiting)
             || typeContainsForeignValueStorage(modules, moduleIndex, elementType, visiting)

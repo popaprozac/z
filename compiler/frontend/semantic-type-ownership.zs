@@ -675,7 +675,18 @@ export function typeHasCleanup(
   in typeName: String,
   in visiting: Array<String>
 ): boolean {
-  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, false);
+  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, false, false);
+}
+
+// typeHasCleanup, and a declared function type counts as well: a function
+// value may own an environment, so copying its bytes makes a second owner.
+export function typeHasCleanupOrFunction(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String,
+  in visiting: Array<String>
+): boolean {
+  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, false, true);
 }
 
 // Imported Objective-C references are cleaned up by ARC even when an ordinary
@@ -686,7 +697,7 @@ export function typeRequiresOwnedBinding(
   in typeName: String,
   in visiting: Array<String>
 ): boolean {
-  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, true);
+  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, true, false);
 }
 
 function typeHasCleanupInner(
@@ -694,11 +705,12 @@ function typeHasCleanupInner(
   moduleIndex: usize,
   in typeName: String,
   in visiting: Array<String>,
-  requiresOwnedBinding: boolean
+  requiresOwnedBinding: boolean,
+  countFunctions: boolean
 ): boolean {
   const nullableTarget = nullableTargetType(typeName);
   if (nullableTarget.byteLength > 0) {
-    return typeHasCleanupInner(modules, moduleIndex, nullableTarget, visiting, requiresOwnedBinding);
+    return typeHasCleanupInner(modules, moduleIndex, nullableTarget, visiting, requiresOwnedBinding, countFunctions);
   }
   if (stringStartsWith(typeName, "view ") || stringStartsWith(typeName, "Slice<")) {
     return false;
@@ -708,11 +720,11 @@ function typeHasCleanupInner(
   // through aliases, aggregate fields, and Option/Result payloads.
   if (stringStartsWith(typeName, "readonly ")) {
     const target = typeName.copyBytes(9, typeName.byteLength);
-    return typeHasCleanupInner(modules, moduleIndex, target, visiting, requiresOwnedBinding);
+    return typeHasCleanupInner(modules, moduleIndex, target, visiting, requiresOwnedBinding, countFunctions);
   }
   const transparent = transparentTypeName(modules, moduleIndex, typeName);
   if (transparent != typeName) {
-    return typeHasCleanupInner(modules, moduleIndex, transparent, visiting, requiresOwnedBinding);
+    return typeHasCleanupInner(modules, moduleIndex, transparent, visiting, requiresOwnedBinding, countFunctions);
   }
   if (
     typeName == "String"
@@ -722,13 +734,20 @@ function typeHasCleanupInner(
     || typeName == "__z_std_fs_Lock"
     || stringStartsWith(typeName, "__z_native_function:")
   ) return true;
+  if (countFunctions) {
+    match (nativeFunctionSignature(typeName)) {
+      some(_) => return true;
+      none => {}
+    }
+  }
   match (fixedArrayShape(typeName)) {
     some(array) => return typeHasCleanupInner(
       modules,
       moduleIndex,
       array.elementType,
       visiting,
-      requiresOwnedBinding
+      requiresOwnedBinding,
+      countFunctions
     );
     none => {}
   }
@@ -760,12 +779,13 @@ function typeHasCleanupInner(
           moduleIndex,
           generic.arguments[0],
           visiting,
-          requiresOwnedBinding
+          requiresOwnedBinding,
+          countFunctions
         );
       }
       if (generic.base == "Option" || generic.base == "Result") {
         for (const argument of generic.arguments) {
-          if (typeHasCleanupInner(modules, moduleIndex, argument, visiting, requiresOwnedBinding)) return true;
+          if (typeHasCleanupInner(modules, moduleIndex, argument, visiting, requiresOwnedBinding, countFunctions)) return true;
         }
         return false;
       }
@@ -835,7 +855,8 @@ function typeHasCleanupInner(
               location.moduleIndex,
               fieldType,
               nextVisiting,
-              requiresOwnedBinding
+              requiresOwnedBinding,
+              countFunctions
             )) return true;
           }
           for (const variant of signature.variants) {
@@ -849,7 +870,8 @@ function typeHasCleanupInner(
               location.moduleIndex,
               payloadType,
               nextVisiting,
-              requiresOwnedBinding
+              requiresOwnedBinding,
+              countFunctions
             )) return true;
           }
           return false;
