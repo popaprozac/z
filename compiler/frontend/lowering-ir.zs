@@ -39131,6 +39131,89 @@ function lowerInstanceMethod(
     receiverName, receiverKind, receiverSourceMode);
 }
 
+// A module's own type that another module also names is emitted under a
+// private name. Every type table built for the module maps the source name to
+// it: the module's own lowering, and each later pass over its generic
+// functions and methods.
+function appendPrivateTypeAliases(
+  in program: Program,
+  in privateTypeCollisionNames: Array<String>,
+  moduleIndex: usize,
+  inout importedTypes: Array<LoweredImportedType>
+): void {
+  for (const declaration of program.enums) {
+    if (!privateTypeNeedsMangle(
+      program,
+      privateTypeCollisionNames,
+      declaration.name
+    )) continue;
+    const targetName = emittedPrivateTypeName(
+      moduleIndex,
+      declaration.name
+    );
+    importedTypes.push(LoweredImportedType({
+      localName: declaration.name.copyBytes(
+        0,
+        declaration.name.byteLength
+      ),
+      targetName,
+      nativeTypeName: "",
+      kind: LoweredTypeKind.enumType,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: false,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    }));
+  }
+  for (const aggregate of program.aggregates) {
+    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
+    if (
+      (
+        aggregate.kind != DeclarationKind.structDeclaration
+        && aggregate.kind != DeclarationKind.classDeclaration
+      )
+      || !privateTypeNeedsMangle(
+        program,
+        privateTypeCollisionNames,
+        aggregate.name
+      )
+    ) continue;
+    const targetName = emittedPrivateTypeName(moduleIndex, aggregate.name);
+    let executorBound = false;
+    if (aggregate.kind == DeclarationKind.classDeclaration) {
+      const visiting = Array<String>();
+      executorBound = moduleTypeHasExecutorAffinity(
+        program,
+        importedTypes,
+        aggregate.name,
+        visiting
+      );
+    }
+    importedTypes.push(LoweredImportedType({
+      localName: aggregate.name.copyBytes(0, aggregate.name.byteLength),
+      targetName,
+      nativeTypeName: "",
+      kind: aggregate.kind == DeclarationKind.classDeclaration
+        ? LoweredTypeKind.classType
+        : LoweredTypeKind.structType,
+      executorBound,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: false,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    }));
+  }
+}
+
 function appendLoweredProgram(
   in program: Program,
   in sourcePath: String,
@@ -39315,77 +39398,7 @@ function appendLoweredProgramBody(
     constants.push(move loweredConstant);
   }
 
-  for (const declaration of program.enums) {
-    if (!privateTypeNeedsMangle(
-      program,
-      privateTypeCollisionNames,
-      declaration.name
-    )) continue;
-    const targetName = emittedPrivateTypeName(
-      moduleIndex,
-      declaration.name
-    );
-    importedTypes.push(LoweredImportedType({
-      localName: declaration.name.copyBytes(
-        0,
-        declaration.name.byteLength
-      ),
-      targetName,
-      nativeTypeName: "",
-      kind: LoweredTypeKind.enumType,
-      executorBound: false,
-      threadShareable: false,
-      workerDestructible: false,
-      needsDeinit: false,
-      resourceRelease: "",
-      fields: Array<LoweredField>(),
-      variants: Array<LoweredVariant>(),
-      payloadBearing: false,
-      underlyingType: "",
-    }));
-  }
-  for (const aggregate of program.aggregates) {
-    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
-    if (
-      (
-        aggregate.kind != DeclarationKind.structDeclaration
-        && aggregate.kind != DeclarationKind.classDeclaration
-      )
-      || !privateTypeNeedsMangle(
-        program,
-        privateTypeCollisionNames,
-        aggregate.name
-      )
-    ) continue;
-    const targetName = emittedPrivateTypeName(moduleIndex, aggregate.name);
-    let executorBound = false;
-    if (aggregate.kind == DeclarationKind.classDeclaration) {
-      const visiting = Array<String>();
-      executorBound = moduleTypeHasExecutorAffinity(
-        program,
-        importedTypes,
-        aggregate.name,
-        visiting
-      );
-    }
-    importedTypes.push(LoweredImportedType({
-      localName: aggregate.name.copyBytes(0, aggregate.name.byteLength),
-      targetName,
-      nativeTypeName: "",
-      kind: aggregate.kind == DeclarationKind.classDeclaration
-        ? LoweredTypeKind.classType
-        : LoweredTypeKind.structType,
-      executorBound,
-      threadShareable: false,
-      workerDestructible: false,
-      needsDeinit: false,
-      resourceRelease: "",
-      fields: Array<LoweredField>(),
-      variants: Array<LoweredVariant>(),
-      payloadBearing: false,
-      underlyingType: "",
-    }));
-  }
+  appendPrivateTypeAliases(program, privateTypeCollisionNames, moduleIndex, inout importedTypes);
 
   // Register concrete generic aggregate identities before lowering function
   // signatures and intrinsic wrappers such as Weak<Cell<i32>>. The concrete
@@ -41809,6 +41822,8 @@ function lowerModulesIncludingTests(
     };
     try appendOwnedStructArgumentTypes(parsed, graph, structs, enums, privateTypeCollisionNames,
       genericStructUses, genericOwnerModuleIndex, inout importedTypes);
+    appendPrivateTypeAliases(parsed[genericOwnerModuleIndex].program, privateTypeCollisionNames,
+      genericOwnerModuleIndex, inout importedTypes);
     let methodUseIndex: usize = 0;
     while (methodUseIndex < genericMethodUses.length) {
       const use = view genericMethodUses[methodUseIndex];
@@ -41896,6 +41911,8 @@ function lowerModulesIncludingTests(
     };
     try appendOwnedStructArgumentTypes(parsed, graph, structs, enums, privateTypeCollisionNames,
       genericStructUses, genericOwnerModuleIndex, inout importedTypes);
+    appendPrivateTypeAliases(parsed[genericOwnerModuleIndex].program, privateTypeCollisionNames,
+      genericOwnerModuleIndex, inout importedTypes);
     let functionUseIndex: usize = 0;
     while (functionUseIndex < genericFunctionUses.length) {
       const use = view genericFunctionUses[functionUseIndex];
