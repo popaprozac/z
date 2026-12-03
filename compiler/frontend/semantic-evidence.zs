@@ -614,6 +614,15 @@ export function iteratorStepKey(offset: usize): usize {
   return 2305843009213693952 + offset;
 }
 
+// Where a read of a local that `instanceof` narrowed records the proved
+// class: the identifier's offset, lifted above any source offset and below
+// the iterator keys. The local's storage keeps its declared type, so
+// lowering casts the read. The key stays an exact integer for the Stage 0
+// bridge, which reads this evidence when it checks through this frontend.
+export function narrowedReadKey(offset: usize): usize {
+  return 4503599627370496 + offset;
+}
+
 // Where `attempt async scope` records the error type the scope fails with.
 export function asyncScopeErrorOffset(offset: usize): usize {
   return offset + 2;

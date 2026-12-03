@@ -9989,7 +9989,8 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     );
     assert.match(objcEmission, /\[owner answer\]/);
     assert.match(objcEmission, /\[base baseValue\]/);
-    assert.match(objcEmission, /\[body baseValue\]/);
+    // A read of the narrowed `body` is cast to the proved class.
+    assert.match(objcEmission, /\[\(\(NativeBase \*\)body\) baseValue\]/);
 
     writeFileSync(
       resolve(objcProject, "readonly-property-write.zs"),
@@ -11604,6 +11605,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Two modules export a class, a struct, a payload enum, and a generic
     // struct under the same four names; a third exports one as an enum.
     "tests/fixtures/native-exported-type-collisions/main.zs",
+    // A local in one declaration named like a function, a constant, or a
+    // differently typed local that a later declaration uses.
+    "tests/fixtures/native-binding-names-across-declarations.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12130,6 +12134,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
       ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
       ["tests/fixtures/objc-block-runtime-entry.zs", ""],
+      // `instanceof` narrows a local stored as a typed superclass. Stage 0
+      // emits the read uncast, which clang rejects.
+      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
