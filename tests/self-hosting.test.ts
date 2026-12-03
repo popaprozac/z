@@ -11870,6 +11870,33 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${intrinsicCallVariant}:9:${column}: error: ${message}`,
     ), `${statement}: ${check.stderr}`);
   }
+  // append, appendRepeated, and copyWithin copy elements as a block. A
+  // function value may own an environment, so an element that is one, or
+  // holds one, is refused: the copy would make a second owner.
+  const blockCopyVariant = resolve(directory, "block-copy-variant.zs");
+  const blockCopyTypes = [
+    "function one(): usize { return 1; }",
+    "struct Slot {",
+    "  make: () => usize;",
+    "  weight: i32;",
+    "}",
+    "function main(): i32 {",
+    "  let makers = Array<() => usize>();",
+    "  let slots = Array<Slot>();",
+  ].join("\n");
+  for (const [statement, message] of [
+    ["makers.appendRepeated(one, 3);", "Array.appendRepeated requires a cleanup-free element type, found () => usize"],
+    ["const more = Array<() => usize>(); makers.append(more);", "Array.append requires a cleanup-free element type, found () => usize"],
+    ["makers.copyWithin(0, 0, 0);", "Array.copyWithin requires a cleanup-free element type, found () => usize"],
+    ["slots.appendRepeated(Slot({ make: one, weight: 2 }), 3);", "Array.appendRepeated requires a cleanup-free element type, found Slot"],
+    ["makers.push(one); slots.push(Slot({ make: one, weight: 2 }));", ""],
+  ] as const) {
+    writeFileSync(blockCopyVariant, `${blockCopyTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", blockCopyVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${blockCopyVariant}:9:`), `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `: error: ${message}`), `${statement}: ${check.stderr}`);
+  }
   // The same call on a computed value that owns nothing holds the receiver
   // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
   // native output is recorded.
