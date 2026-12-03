@@ -2241,6 +2241,35 @@ function collectGenericStructUses(
     // roots too; otherwise native lowering learns about them only after it has
     // already tried to lower the function.
     for (const symbol of graph.modules[moduleIndex].symbols) {
+      // So are the field and payload types of the module's own
+      // declarations: nothing may ever build the instance a field names.
+      let declaredTypes = Array<String>();
+      match (in symbol.typeSignature) {
+        some(signature) => {
+          let declaredHere = signature.typeParameters.length == 0
+            && signature.foreignKind.byteLength == 0;
+          match (in symbol.targetModule) {
+            some(_) => declaredHere = false;
+            none => {}
+          }
+          if (declaredHere) {
+            for (const field of signature.fields) {
+              declaredTypes.push(copy field.typeName);
+            }
+            for (const variant of signature.variants) {
+              if (variant.payloadType.byteLength > 0) declaredTypes.push(copy variant.payloadType);
+            }
+          }
+        }
+        none => {}
+      }
+      for (const declaredType of declaredTypes) {
+        if (typeContainsGenericParameter(declaredType, unsettledTypeParameters)) continue;
+        let identities = Array<ModuleTypeIdentity>();
+        collectTypeIdentities(graph.modules, moduleIndex, declaredType, "", inout identities);
+        collectGenericStructUseFromType(graph, moduleIndex, declaredType, identities, "",
+          inout seen, inout uses);
+      }
       match (in symbol.functionSignature) {
         some(signature) => {
           if (signature.typeParameters.length > 0) continue;
@@ -14392,7 +14421,9 @@ function lowerExpressionNode(
         shape.elementType,
         inout output
       );
-      children.push(child);
+      // The array owns each element, as a struct owns a field.
+      children.push(try wrapOwnedStorage(program, importedTypes, tree, childInput,
+        shape.elementType, child, inout output));
     }
     return pushExpression(
       inout output,
@@ -21197,7 +21228,9 @@ function lowerExpressionExpected(
             shape.elementType,
             inout output
           );
-          children.push(child);
+          // The array owns each element, as a struct owns a field.
+          children.push(try wrapOwnedStorage(program, importedTypes, tree, childInput,
+            shape.elementType, child, inout output));
         }
         return pushExpression(
           inout output,
@@ -36209,6 +36242,27 @@ function appendConcreteGenericStructs(
     let threadShareable = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
     let workerDestructible = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
     let executorBound = use.executorBound;
+    // The instance can name itself in a field (`next: Option<Cell<T>>`):
+    // its name resolves while its fields are lowered, and the entry is
+    // completed below.
+    const registered = importedTypes.length;
+    importedTypes.push(LoweredImportedType({
+      localName: use.sourceName.copyBytes(0, use.sourceName.byteLength),
+      targetName: use.emittedName.copyBytes(0, use.emittedName.byteLength),
+      nativeTypeName: "",
+      kind: use.referenceType
+        ? LoweredTypeKind.classType
+        : LoweredTypeKind.structType,
+      executorBound,
+      threadShareable,
+      workerDestructible,
+      needsDeinit,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    }));
     if (
       use.consumerModuleIndex != use.ownerModuleIndex
       && containsLoweredStruct(structs, use.emittedName)
@@ -36306,7 +36360,7 @@ function appendConcreteGenericStructs(
         displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
       }));
     }
-    importedTypes.push(LoweredImportedType({
+    importedTypes[registered] = LoweredImportedType({
       localName: use.sourceName.copyBytes(0, use.sourceName.byteLength),
       targetName: use.emittedName.copyBytes(0, use.emittedName.byteLength),
       nativeTypeName: "",
@@ -36322,7 +36376,7 @@ function appendConcreteGenericStructs(
       variants: Array<LoweredVariant>(),
       payloadBearing: false,
       underlyingType: "",
-    }));
+    });
   }
 }
 

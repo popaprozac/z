@@ -31746,6 +31746,8 @@ function emitLoweredC(
   }
   for (const declaration of program.fixedArrays) {
     const elementType = try cType(declaration.elementType);
+    const objectiveCElements = declaration.elementType.kind
+      == LoweredTypeKind.foreignObjCType;
     output.append("static inline __attribute__((unused)) Z_");
     output.append(declaration.sliceName);
     output.append(" Z_");
@@ -31760,7 +31762,8 @@ function emitLoweredC(
     output.append(" - index };\n}\n\n");
     output.append("static inline __attribute__((unused)) ");
     output.append(elementType);
-    output.append(" const *Z_");
+    if (objectiveCElements) output.append(" const __strong *Z_");
+    else output.append(" const *Z_");
     output.append(declaration.name);
     output.append("_at(const Z_");
     output.append(declaration.name);
@@ -31770,7 +31773,8 @@ function emitLoweredC(
     output.append(") abort();\n  return &(self->data[index]);\n}\n\n");
     output.append("static inline __attribute__((unused)) ");
     output.append(elementType);
-    output.append(" const *Z_");
+    if (objectiveCElements) output.append(" const __strong *Z_");
+    else output.append(" const *Z_");
     output.append(declaration.name);
     output.append("_at_unchecked(const Z_");
     output.append(declaration.name);
@@ -31778,7 +31782,8 @@ function emitLoweredC(
     output.append("  return &(self->data[index]);\n}\n\n");
     output.append("static inline __attribute__((unused)) ");
     output.append(elementType);
-    output.append(" *Z_");
+    if (objectiveCElements) output.append(" __strong *Z_");
+    else output.append(" *Z_");
     output.append(declaration.name);
     output.append("_at_mut(Z_");
     output.append(declaration.name);
@@ -31786,7 +31791,7 @@ function emitLoweredC(
     output.append("  if (index >= ");
     output.append(declaration.length);
     output.append(") abort();\n  return &(self->data[index]);\n}\n\n");
-    appendAssumedAccessors(inout output, declaration.name, elementType, false, declaration.length, false);
+    appendAssumedAccessors(inout output, declaration.name, elementType, objectiveCElements, declaration.length, false);
   }
   for (const declaration of program.arrays) {
     const elementType = try cType(declaration.elementType);

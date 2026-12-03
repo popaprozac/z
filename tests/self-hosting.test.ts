@@ -11611,6 +11611,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A class holding an Option of itself, an enum payload that is the
     // class holding the enum, and a struct held by the class it holds.
     "tests/fixtures/native-class-optional-self.zs",
+    // Class references stored by fixed array literals: each is retained,
+    // where the array's cleanup used to release the source's own reference.
+    "tests/fixtures/native-fixed-array-class-elements.zs",
+    // A generic class or struct whose instance names itself in a field.
+    "tests/fixtures/native-generic-self-reference/main.zs",
+    // Generic instances named only by a field or payload type.
+    "tests/fixtures/native-generic-declared-instances/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12176,6 +12183,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
+      // A fixed array of Objective-C objects; its accessors returned a
+      // pointer with no ownership, which ARC rejects.
+      ["tests/fixtures/native-objc-fixed-array-elements.zs", "8 10 8 5 3\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
