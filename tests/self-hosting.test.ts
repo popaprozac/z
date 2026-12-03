@@ -12430,6 +12430,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // A fixed array of Objective-C objects; its accessors returned a
       // pointer with no ownership, which ARC rejects.
       ["tests/fixtures/native-objc-fixed-array-elements.zs", "8 10 8 5 3\n"],
+      // An Array of structs that hold an Objective-C reference: growth,
+      // pop, clear, and deinit moved or freed the elements as bytes, which
+      // clang refuses under ARC. The counts are the tracked objects alive;
+      // Stage 0 leaks one per array.
+      ["tests/fixtures/native-objc-struct-array-elements.zs", [
+        "grow 40 40 39", "pop 39 40", "assign 100 40", "sum 841", "clear 0 1", "again 7 2", "after grow 0",
+        "literal 4 4 4", "after literal 0",
+        "named 20 item 19 20", "named pop item 19 20", "after named 0",
+        "nested 10 9 10", "after nested 0", "",
+      ].join("\n")],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
