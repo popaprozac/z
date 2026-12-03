@@ -11616,6 +11616,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/native-fixed-array-class-elements.zs",
     // A generic class or struct whose instance names itself in a field.
     "tests/fixtures/native-generic-self-reference/main.zs",
+    // Generic instances named only by a field or payload type.
+    "tests/fixtures/native-generic-declared-instances/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);

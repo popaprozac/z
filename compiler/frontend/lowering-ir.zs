@@ -2241,6 +2241,35 @@ function collectGenericStructUses(
     // roots too; otherwise native lowering learns about them only after it has
     // already tried to lower the function.
     for (const symbol of graph.modules[moduleIndex].symbols) {
+      // So are the field and payload types of the module's own
+      // declarations: nothing may ever build the instance a field names.
+      let declaredTypes = Array<String>();
+      match (in symbol.typeSignature) {
+        some(signature) => {
+          let declaredHere = signature.typeParameters.length == 0
+            && signature.foreignKind.byteLength == 0;
+          match (in symbol.targetModule) {
+            some(_) => declaredHere = false;
+            none => {}
+          }
+          if (declaredHere) {
+            for (const field of signature.fields) {
+              declaredTypes.push(copy field.typeName);
+            }
+            for (const variant of signature.variants) {
+              if (variant.payloadType.byteLength > 0) declaredTypes.push(copy variant.payloadType);
+            }
+          }
+        }
+        none => {}
+      }
+      for (const declaredType of declaredTypes) {
+        if (typeContainsGenericParameter(declaredType, unsettledTypeParameters)) continue;
+        let identities = Array<ModuleTypeIdentity>();
+        collectTypeIdentities(graph.modules, moduleIndex, declaredType, "", inout identities);
+        collectGenericStructUseFromType(graph, moduleIndex, declaredType, identities, "",
+          inout seen, inout uses);
+      }
       match (in symbol.functionSignature) {
         some(signature) => {
           if (signature.typeParameters.length > 0) continue;
