@@ -341,6 +341,16 @@ function resolutionError(
   return moduleResolutionError(kind, path, message, line, column);
 }
 
+// What to write instead of calling an intrinsic type that has no call form;
+// empty for every other name.
+function intrinsicTypeCallAdvice(in base: String): String {
+  if (base == "Weak") return "write `weak value` to make a weak reference";
+  if (base == "Option") return "write `Option.some(value)` or `Option<T>.none`";
+  if (base == "Result") return "`attempt` a call that can throw to make one";
+  if (base == "String") return "write a string literal or a template";
+  return "";
+}
+
 function copyBindings(in bindings: Array<String>): Array<String> {
   let copied = Array<String>();
   for (const binding of bindings) {
@@ -11435,6 +11445,14 @@ function inferExpressionNodeKind(
         return "";
       }
       const base = identifierLookupName(callee);
+      const callAdvice = intrinsicTypeCallAdvice(base);
+      if (callAdvice.byteLength > 0) throw resolutionError(
+        ModuleResolveErrorKind.unknownName,
+        module.path,
+        `${base} is a type and cannot be called; ${callAdvice}`,
+        tree.nodes[calleeIndex].line,
+        tree.nodes[calleeIndex].column
+      );
       if (isIntegerTypeName(base) || isFloatTypeName(base)) {
         if (children.length != 2) {
           throw resolutionError(

@@ -11836,6 +11836,37 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${functionFieldVariant}:15:${column}: error: a cleanup-bearing temporary must be bound before calling one of its function fields`,
     ), `${statement}: ${check.stderr}`);
   }
+  // Weak, Option, Result, and String have no call form. The call is
+  // rejected where it is written, with what to write instead.
+  const intrinsicCallVariant = resolve(directory, "intrinsic-call-variant.zs");
+  const intrinsicCallTypes = [
+    "class Parent {",
+    "  name: String;",
+    "}",
+    "class Child {",
+    "  parent: Weak<Parent>;",
+    "}",
+    "function main(): i32 {",
+    "  const parent = new Parent({ name: \"p\" });",
+  ].join("\n");
+  const weakAdvice = "Weak is a type and cannot be called; write `weak value` to make a weak reference";
+  for (const [statement, column, message] of [
+    ["const back = Weak<Parent>(parent);", 16, weakAdvice],
+    ["const back = Weak(parent);", 16, weakAdvice],
+    ["const back = Weak<Parent>();", 16, weakAdvice],
+    ["const child = new Child({ parent: Weak<Parent>(parent) });", 37, weakAdvice],
+    ["const value = Option<i32>(1);", 17, "Option is a type and cannot be called; write `Option.some(value)` or `Option<T>.none`"],
+    ["const value = Result<i32, String>(1);", 17, "Result is a type and cannot be called; `attempt` a call that can throw to make one"],
+    ["const value = String(\"x\");", 17, "String is a type and cannot be called; write a string literal or a template"],
+    ["const back = weak parent; const child = new Child({ parent: back });", 0, ""],
+  ] as const) {
+    writeFileSync(intrinsicCallVariant, `${intrinsicCallTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", intrinsicCallVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${intrinsicCallVariant}:9:${column}: error: ${message}`,
+    ), `${statement}: ${check.stderr}`);
+  }
   // The same call on a computed value that owns nothing holds the receiver
   // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
   // native output is recorded.
