@@ -11554,7 +11554,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/callbacks-main.zs",
     "examples/interop/c/callbacks.zs",
     // A generic class or struct built inside a generic function, method, or
-    // static method: its own type parameter name, another name, and nested.
+    // static method: its own type parameter name, another name, nested, and
+    // named only in the body (never in the signature or at the call site).
     "tests/fixtures/native-generic-aggregate-construction.zs",
   ];
   for (const entry of parityRuns) {
