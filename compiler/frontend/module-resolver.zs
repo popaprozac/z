@@ -283,6 +283,7 @@ import {
   typeIsArenaOwnerBundle,
   typeNameIsArena,
   typeMovesOnOwnedUse,
+  typeIsSharedOption,
   typeSupportsExplicitCopy,
   typeContainsMoveOnlyNative,
 } from "./semantic-type-ownership.zs";
@@ -3327,6 +3328,15 @@ function inferMatchExpressionNodeType(
   if (
     subjectRoot.byteLength > 0
     && valueBindingIsBorrowed(bindings, subjectRoot)
+  ) borrowedMatch = true;
+  // A shared Option stored in a field or element is matched in place: its
+  // payload is lent, not taken from the owner that still releases it. A
+  // local is still consumed, so an arm may await with the payload it owns.
+  const subjectKind = tree.nodes[subjectIndex].kind;
+  if (
+    (subjectKind == ExpressionKind.memberExpression
+      || subjectKind == ExpressionKind.indexExpression)
+    && typeIsSharedOption(modules, moduleIndex, subjectType)
   ) borrowedMatch = true;
   if (borrowedMatch) evidence.borrowedMatchOffsets.add(tree.nodes[index].offset);
   if (
