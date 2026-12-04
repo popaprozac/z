@@ -1870,7 +1870,8 @@ Read-only operations preserve that representation for intrinsic containers.
 A local `view Array<T>` supports checked indexing, `length`, and `for...of`
 iteration without copying the growable buffer. A `view String` supports
 comparison, interpolation and typed console formatting, `byteLength`,
-`isEmpty`, `byteAt`, and the explicit owned `copyBytes` operation. These
+`isEmpty`, `byteAt`, `startsWith` and `endsWith` (native compiler only), and
+the explicit owned `copyBytes` operation. These
 operations do not create a second lifetime:
 the container or string view remains tied to the original named owner until its
 last use, and mutation through the view remains invalid.
@@ -2569,6 +2570,9 @@ compile-time diagnostic when they do not fit. `math.trunc` from `std/math`
 rounds an `f32` or `f64` toward zero while preserving its floating type, and
 `math.floor` rounds one toward negative infinity (native compiler only); either
 can be composed with checked construction when deliberate rounding is desired.
+`math.toF32` rounds an `f64` to the nearest `f32` (native compiler only), where
+`f32(value)` traps unless the `f32` holds the value exactly. A value beyond the
+`f32` range becomes an infinity, and NaN stays NaN.
 Boolean conversion and implicit widening remain unavailable.
 
 ## Collections and views
@@ -3783,6 +3787,11 @@ explicit byte operations. `String.length` is reserved for a Unicode
 grapheme-counting text API; it is not implemented by treating UTF-8 bytes or
 JavaScript UTF-16 code units as characters. `byteLength` is constant-time; the
 eventual grapheme-aware `length` may require a text scan.
+
+`startsWith(prefix)` and `endsWith(suffix)` report whether a string begins or
+ends with another string's exact UTF-8 bytes (native compiler only). The
+argument is borrowed and nothing is allocated. An empty prefix or suffix always
+matches, and one longer than the string never does.
 
 Public source locations deliberately use one-based lines and columns plus
 zero-based UTF-16 code-unit offsets. UTF-16 is a protocol coordinate—not Z's

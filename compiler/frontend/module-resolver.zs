@@ -5185,7 +5185,7 @@ function standardCallShape(
 ): Option<NativeStandardCallShape> throws ModuleResolveError {
   let standardArgumentType = "";
   if (
-    (memberName == "trunc" || memberName == "floor")
+    (memberName == "trunc" || memberName == "floor" || memberName == "toF32")
     && importedStandardNamespace(
       module,
       namespaceName,
@@ -5210,6 +5210,12 @@ function standardCallShape(
       mathArguments[0],
       inout bindings,
       inout evidence
+    );
+    if (memberName == "toF32" && standardArgumentType != "f64") throw genericCallError(
+      module,
+      tree,
+      mathArguments[0],
+      `math.toF32 requires f64, found ${standardArgumentType}`
     );
     if (
       standardArgumentType != "f32"

@@ -11889,6 +11889,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["std/console", 'console.nope("a");', '4:11: error: console has no method "nope"'],
     ["std/json", 'const x = json.nope("a");', '4:18: error[Z0602]: module "json" has no export "nope"'],
     ["std/math", "const x = math.floor(2);", "4:24: error: math.floor requires f32 or f64, found i32"],
+    ["std/math", "const x = math.toF32(2);", "4:24: error: math.toF32 requires f64, found i32"],
   ]) {
     const name = header.slice(4);
     writeFileSync(namespaceMemberVariant, `import ${name} from "${header}";\n\nfunction main(): i32 {\n  ${call}\n  return 0;\n}\n`);
@@ -11906,14 +11907,18 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
     ), `${visibility}: ${rejection.stderr}`);
   }
-  // String has byteAt and copyBytes; any other method was emitted as written.
+  // String has byteAt, copyBytes, startsWith, and endsWith; any other method
+  // was emitted as written. startsWith and endsWith take a String.
   const stringMethodVariant = resolve(directory, "string-method-variant.zs");
-  writeFileSync(stringMethodVariant, 'function main(): i32 {\n  const text = "done";\n  return text.endsWith("e") ? 0 : 1;\n}\n');
-  const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
-  assert.equal(stringMethodRejection.status, 1, stringMethodRejection.stderr);
-  assert.ok(stringMethodRejection.stderr.includes(
-    `${stringMethodVariant}:3:15: error: String has no method "endsWith"`,
-  ), stringMethodRejection.stderr);
+  for (const [call, message] of [
+    ["text.reversed()", '3:15: error: String has no method "reversed"'],
+    ["text.endsWith(1)", "3:24: error: expected String, found i32"],
+  ]) {
+    writeFileSync(stringMethodVariant, `function main(): i32 {\n  const text = "done";\n  return ${call} ? 0 : 1;\n}\n`);
+    const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(stringMethodRejection.status, 1, `${call}: ${stringMethodRejection.stderr}`);
+    assert.ok(stringMethodRejection.stderr.includes(`${stringMethodVariant}:${message}`), `${call}: ${stringMethodRejection.stderr}`);
+  }
   // A struct or enum that holds itself by value has no size. `Option`, a
   // fixed array, and a generic struct's fields are inline; a class, an
   // Array, and a Map are not.
@@ -12234,6 +12239,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(qualifiedMethodsRun.status, 0, qualifiedMethodsRun.stderr);
   assert.equal(qualifiedMethodsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     '{"value":{"value":1}}\n{"value":{"value":2}}\n{"value":{"value":3}}\n{"value":{"other":4}}\n');
+  // math.toF32 rounds an f64 to the nearest f32, where f32(x) stops the
+  // program on an inexact one: Stage 0 is frozen without it.
+  const mathToF32Run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-to-f32.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mathToF32Run.status, 0, mathToF32Run.stderr);
+  assert.equal(mathToF32Run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "0.10000000149011612 false 0.30000001192092896", "1.5 true -2 16777216", "inf -inf 0 true", "",
+  ].join("\n"));
+  // String.startsWith and endsWith compare bytes and hold a String a call or
+  // a template made for the statement: Stage 0 is frozen without them.
+  const stringAffixRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-string-affixes.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(stringAffixRun.status, 0, stringAffixRun.stderr);
+  assert.equal(stringAffixRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "true false true false", "true true true false", "false false true true", "true true false false",
+    "2 false true true true false", "true false false true true", "true true false", "7 0 true", "chained true", "",
+  ].join("\n"));
   // A closure literal as a struct field, an enum payload field, or a class
   // field of a type another module declares, and pushed straight into an
   // array: Stage 0 keeps closures to direct const bindings.

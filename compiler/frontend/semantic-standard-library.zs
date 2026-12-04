@@ -294,6 +294,13 @@ function mathCall(
   in argumentType: String,
   argumentCount: usize
 ): Option<NativeStandardCallShape> {
+  // math.toF32 rounds an f64 to the nearest f32; f32(x) keeps only an exact one.
+  if (memberName == "toF32" && argumentCount == 1 && argumentType == "f64") {
+    return Option.some(NativeStandardCallShape({
+      name: "math.toF32",
+      signature: standardSignature(Array<String>("value"), Array<String>("f64"), "f32", ""),
+    }));
+  }
   if (
     (memberName != "trunc" && memberName != "floor")
     || argumentCount != 1
