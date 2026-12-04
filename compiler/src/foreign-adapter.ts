@@ -9,8 +9,9 @@ import {
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ImportDeclaration } from "./ast.ts";
 import { parse } from "./parser.ts";
-import { lex } from "./lexer.ts";
+import { lex, type Token } from "./lexer.ts";
 import { prepareProject } from "./project.ts";
 import {
   fingerprintForeignFunctionDeclarations,
@@ -94,6 +95,23 @@ function producerDependencies(): string[] {
   return [...new Set(paths)];
 }
 
+// The module's import declarations alone. The rest of the module may use
+// syntax only the native compiler parses, such as `test "name" on
+// thread.main { ... }`, and the adapter needs none of it.
+export function moduleImports(source: string, sourcePath: string): ImportDeclaration[] {
+  const tokens = lex(source, sourcePath);
+  const importTokens: Token[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (tokens[index]!.kind !== "import") continue;
+    let end = index;
+    while (end < tokens.length - 1 && tokens[end]!.kind !== "semicolon") end += 1;
+    importTokens.push(...tokens.slice(index, end + 1));
+    index = end;
+  }
+  importTokens.push(tokens[tokens.length - 1]!);
+  return parse(importTokens, sourcePath).imports;
+}
+
 export function writeForeignDeclarationArtifact(
   sourceArgument: string,
   header: string,
@@ -102,9 +120,9 @@ export function writeForeignDeclarationArtifact(
 ): void {
   const sourcePath = resolve(sourceArgument);
   const source = readFileSync(sourcePath, "utf8");
-  const program = parse(lex(source, sourcePath), sourcePath);
+  const imports = moduleImports(source, sourcePath);
   const project = prepareProject(projectArgument ?? sourcePath);
-  const declaration = program.imports.find((candidate) => candidate.header === header);
+  const declaration = imports.find((candidate) => candidate.header === header);
   if (!declaration) {
     throw new Error(
       `source does not import foreign header ${JSON.stringify(header)}`,

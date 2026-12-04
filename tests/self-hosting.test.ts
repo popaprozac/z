@@ -9687,6 +9687,24 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     assert.equal(result.status, 1, executor);
     assert.ok(result.stderr.includes(`${mainThreadTestFile}:${message}`), result.stderr);
   }
+  // Beside a header import: the foreign adapter reads the module's imports
+  // only, so the rest may use syntax Stage 0 does not parse.
+  writeFileSync(resolve(directory, "answer.h"), "#define Z_ANSWER 42\n");
+  const headerTestFile = resolve(directory, "main-thread-header-test.zs");
+  writeFileSync(headerTestFile, [
+    "import { expect } from \"std/test\";",
+    "import { thread } from \"std/thread\";",
+    "import answers from \"./answer.h\";",
+    "",
+    "test \"beside a header\" on thread.main {",
+    "  const answer: i32 = answers.Z_ANSWER;",
+    "  expect(answer).toEqual(42);",
+    "}",
+    "",
+  ].join("\n"));
+  const headerTests = spawnSync(executable, ["test", headerTestFile], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(headerTests.status, 0, headerTests.stderr);
+  assert.match(headerTests.stdout, /test beside a header \.\.\. ok/);
 
   const noNativeTests = spawnSync(
     executable,
