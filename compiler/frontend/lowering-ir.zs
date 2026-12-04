@@ -33811,7 +33811,9 @@ function lowerFunction(
     0,
     declaration.executorAffinity.byteLength
   );
-  if (executorAffinity.byteLength == 0) {
+  // A method takes its type's executor; a free function, owned by its own
+  // name, matches no type.
+  if (executorAffinity.byteLength == 0 && semanticOwnerName != declaration.name) {
     for (const aggregate of program.aggregates) {
       if (!semanticMethodOwnerMatches(
         semanticOwnerName,
@@ -39524,11 +39526,17 @@ function appendLoweredProgram(
   inout enums: Array<LoweredEnum>,
   inout functions: Array<LoweredFunction>
 ): void throws String {
+  // A lifted frame names its captures' types, a generic instance among them
+  // by the alias the body registers first (see appendLoweredProgramBody).
+  let liftingTypes = copy importedTypes;
+  let liftingStructs = copy structs;
+  appendPrivateTypeAliases(program, privateTypeCollisionNames, moduleIndex, inout liftingTypes);
+  try appendConcreteGenericStructs(program, genericStructUses, moduleIndex, inout liftingTypes, inout liftingStructs);
   // Async worker bodies that need frames lower as functions of their own.
   let lifted = Array<FunctionDeclaration>();
   for (const declaration of program.functions) {
-    try collectLiftedWorkers(program, importedTypes, evidence, declaration, inout lifted);
-    try collectLiftedOperations(program, importedTypes, evidence, declaration, declaration.name, inout lifted);
+    try collectLiftedWorkers(program, liftingTypes, evidence, declaration, inout lifted);
+    try collectLiftedOperations(program, liftingTypes, evidence, declaration, declaration.name, inout lifted);
   }
   // A closure written in a method lifts the same way. A generic aggregate's
   // methods are checked per instance, so theirs keep the earlier limit.
@@ -39537,7 +39545,7 @@ function appendLoweredProgram(
     for (const method of aggregate.methods) {
       if (method.typeParameters.length > 0) continue;
       const methodOwner = semanticMethodOwnerName(aggregate.name, method.name);
-      try collectLiftedOperations(program, importedTypes, evidence, method, methodOwner, inout lifted);
+      try collectLiftedOperations(program, liftingTypes, evidence, method, methodOwner, inout lifted);
     }
   }
   // Outside `main`, placed work hops to the main executor: the function may
