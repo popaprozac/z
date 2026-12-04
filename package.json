@@ -8,7 +8,7 @@
     "bootstrap": "bun scripts/bootstrap-native.ts",
     "lsp": "bun compiler/src/lsp.ts",
     "bench": "bun benchmarks/run.ts",
-    "test": "bun test --no-orphans --timeout 60000",
+    "test": "bun test --no-orphans --timeout 60000 --timings=.z-cache/test-timings.json --update-timings",
     "test:tiers": "bun scripts/test-tiers.ts verify",
     "test:language": "bun scripts/test-tiers.ts run language",
     "test:native-interop": "bun scripts/test-tiers.ts run native-interop",

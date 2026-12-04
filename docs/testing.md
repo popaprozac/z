@@ -16,6 +16,10 @@ while the tier runner supplies its explicit 60- or 120-second default through
 the environment. This keeps toolchain-heavy tests deterministic under
 full-suite contention without changing the tier boundaries.
 
+`bun run test` records each file's duration in `.z-cache/test-timings.json`.
+With `--parallel=N`, the next run starts the slowest files first, so the
+longest file does not begin after the others and run alone at the end.
+
 Run one tier while developing:
 
 | Command | Coverage |
