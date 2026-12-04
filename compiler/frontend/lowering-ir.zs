@@ -41363,19 +41363,19 @@ function closeGenericBodyStructDemands(
 ): void throws String {
   let seen = Array<String>();
   const noOtherParameters = Array<String>();
+  // A function or method use records its arguments as the owner spells them
+  // (see appendGenericFunctionUse); an aggregate use, as its consumer does.
   for (const use of functions) {
     if (use.ownerModuleIndex >= parsed.length) continue;
-    const arguments = ownerSpelledArguments(graph, use.consumerModuleIndex, use.ownerModuleIndex, use.typeArguments);
     for (const declaration of parsed[use.ownerModuleIndex].program.functions) {
       if (declaration.name != use.name || declaration.typeParameters.length == 0) continue;
       collectGenericBodyStructUses(graph, use.ownerModuleIndex, declaration.offset,
-        bodyLastOffset(declaration.body), use.typeParameters, arguments,
+        bodyLastOffset(declaration.body), use.typeParameters, use.typeArguments,
         use.typeArgumentModules, use.typeArgumentSymbols, noOtherParameters, inout seen, inout structs);
     }
   }
   for (const use of methods) {
     if (use.ownerModuleIndex >= parsed.length) continue;
-    const arguments = ownerSpelledArguments(graph, use.consumerModuleIndex, use.ownerModuleIndex, use.allTypeArguments);
     for (const aggregate of parsed[use.ownerModuleIndex].program.aggregates) {
       if (aggregate.name != use.ownerName) continue;
       for (const method of aggregate.methods) {
@@ -41384,7 +41384,7 @@ function closeGenericBodyStructDemands(
         for (const parameter of aggregate.typeParameters) { parameters.push(copy parameter.name); }
         for (const parameter of method.typeParameters) { parameters.push(copy parameter.name); }
         collectGenericBodyStructUses(graph, use.ownerModuleIndex, method.offset,
-          bodyLastOffset(method.body), parameters, arguments,
+          bodyLastOffset(method.body), parameters, use.allTypeArguments,
           use.typeArgumentModules, use.typeArgumentSymbols, noOtherParameters, inout seen, inout structs);
       }
     }
