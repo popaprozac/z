@@ -4238,6 +4238,35 @@ function programUsesArena(in program: LoweredProgram): boolean {
   return false;
 }
 
+// Every lowered expression belongs to a function or to a struct's
+// initializer or deinitializer.
+function programUsesStringAffix(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind == LoweredExpressionKind.stringAffix) return true;
+    }
+  }
+  for (const aggregate of program.structs) {
+    match (in aggregate.initializer) {
+      some(initializer) => {
+        for (const expression of initializer.expressions) {
+          if (expression.kind == LoweredExpressionKind.stringAffix) return true;
+        }
+      }
+      none => {}
+    }
+    match (in aggregate.deinitializer) {
+      some(deinitializer) => {
+        for (const expression of deinitializer.expressions) {
+          if (expression.kind == LoweredExpressionKind.stringAffix) return true;
+        }
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
 function mutexValueType(
   in program: LoweredProgram,
   in mutexName: String
@@ -6867,12 +6896,20 @@ function appendExpression(
     output.append(")");
     return;
   }
-  if (declaration.expressions[index].kind == LoweredExpressionKind.stringEqual) {
+  if (
+    declaration.expressions[index].kind == LoweredExpressionKind.stringEqual
+    || declaration.expressions[index].kind == LoweredExpressionKind.stringAffix
+  ) {
     if (declaration.expressions[index].children.length != 2) {
       throw "native C emission received a malformed String comparison";
     }
-    if (declaration.expressions[index].value == "!=") output.append("!");
-    output.append("z_string_equal(");
+    if (declaration.expressions[index].kind == LoweredExpressionKind.stringAffix) {
+      // `starts_with` or `ends_with`, with the same two operands.
+      output.append(`z_string_${declaration.expressions[index].value}(`);
+    } else {
+      if (declaration.expressions[index].value == "!=") output.append("!");
+      output.append("z_string_equal(");
+    }
     const left = declaration.expressions[index].children[0];
     const right = declaration.expressions[index].children[1];
     const leftView = declaration.expressions[index].labels.length == 2
@@ -7420,6 +7457,11 @@ function appendExpression(
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "math.floor.f64"
     ) output.append("__builtin_floor");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "math.toF32"
+    ) output.append("(float)");
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
@@ -31343,6 +31385,19 @@ function emitLoweredC(
   output.append("  if (left.length == 0) return true;\n");
   output.append("  return memcmp(left.data, right.data, left.length) == 0;\n");
   output.append("}\n\n");
+  // Only where used, so a program without them emits the same C as before.
+  if (programUsesStringAffix(program)) {
+    output.append("static inline __attribute__((unused)) bool z_string_starts_with(Z_String value, Z_String prefix) {\n");
+    output.append("  if (prefix.length > value.length) return false;\n");
+    output.append("  if (prefix.length == 0) return true;\n");
+    output.append("  return memcmp(value.data, prefix.data, prefix.length) == 0;\n");
+    output.append("}\n\n");
+    output.append("static inline __attribute__((unused)) bool z_string_ends_with(Z_String value, Z_String suffix) {\n");
+    output.append("  if (suffix.length > value.length) return false;\n");
+    output.append("  if (suffix.length == 0) return true;\n");
+    output.append("  return memcmp(value.data + (value.length - suffix.length), suffix.data, suffix.length) == 0;\n");
+    output.append("}\n\n");
+  }
   output.append("typedef struct Z_Hasher {\n  uint64_t state;\n} Z_Hasher;\n\n");
   output.append("static inline __attribute__((unused)) Z_Hasher z_hasher_new(void) {\n");
   output.append("  return (Z_Hasher){ .state = UINT64_C(14695981039346656037) };\n");

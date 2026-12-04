@@ -392,6 +392,10 @@ export function collectionMethodSignature(
       parameterModes.push("value");
       parameterTypes.push("usize");
       returnType = "String";
+    } else if (ownerType == "String" && (methodName == "startsWith" || methodName == "endsWith")) {
+      parameterModes.push("in");
+      parameterTypes.push("String");
+      returnType = "boolean";
     } else if (ownerType == "TextBuffer" && methodName == "append") {
       parameterModes.push("in");
       parameterTypes.push("String");

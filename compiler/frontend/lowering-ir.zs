@@ -384,6 +384,7 @@ export enum LoweredExpressionKind {
   stringIsEmpty,
   stringByteAt,
   stringCopyBytes,
+  stringAffix,
   templateValue,
   arrayEmpty,
   arrayValue,
@@ -17534,6 +17535,51 @@ function lowerExpressionNode(
           );
         }
       }
+      // `text.startsWith(prefix)` and `text.endsWith(suffix)` compare bytes.
+      // Only on a String: a struct may have a method of either name.
+      if (
+        tree.nodes[index].children.length == 2
+        && (
+          tree.nodes[calleeInput].value == "startsWith"
+          || tree.nodes[calleeInput].value == "endsWith"
+        )
+      ) {
+        const affixInput = tree.nodes[index].children[1];
+        const textTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+          some(name) => name;
+          none => "";
+        };
+        const affixTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, affixInput)) {
+          some(name) => name;
+          none => "String";
+        };
+        let textIsString = false;
+        if (textTypeName.byteLength > 0) {
+          const viewedName = viewedTypeName(textTypeName);
+          match (attempt lowerModuleTypeName(program, importedTypes, viewedName)) {
+            success(type) => textIsString = type.kind == LoweredTypeKind.stringType;
+            failure(_) => {}
+          }
+        }
+        if (textIsString) {
+          const textView = stringStartsWith(textTypeName, "view ");
+          const affixView = stringStartsWith(affixTypeName, "view ");
+          let text = try lowerExpression(program, importedTypes, evidence, tree, receiverInput, inout output);
+          let affix = try lowerExpressionExpected(program, importedTypes, evidence, tree, affixInput, "String",
+            inout output);
+          // A String a call or a template made is held for the statement.
+          if (!textView) text = lendTestText(tree, receiverInput, "String", text, inout output);
+          if (!affixView) affix = lendTestText(tree, affixInput, "String", affix, inout output);
+          const comparison = tree.nodes[calleeInput].value == "startsWith" ? "starts_with" : "ends_with";
+          return pushExpression(
+            inout output,
+            LoweredExpressionKind.stringAffix,
+            comparison,
+            Array<usize>(text, affix),
+            Array<String>(textView ? "view" : "value", affixView ? "view" : "value")
+          );
+        }
+      }
     }
     if (
       tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
@@ -19728,6 +19774,7 @@ function lowerExpressionNode(
           || target == "math.trunc.f64"
           || target == "math.floor.f32"
           || target == "math.floor.f64"
+          || target == "math.toF32"
           || target == "console.log"
           || target == "console.write"
           || target == "console.error"
