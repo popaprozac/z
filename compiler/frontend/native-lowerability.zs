@@ -200,19 +200,19 @@ function nativeExplicitCopyTypeSupported(
   match (genericTypeShape(name)) {
     some(generic) => {
       if (
-        (generic.base != "Array" && generic.base != "Option")
-        || generic.arguments.length != 1
+        (generic.base == "Array" || generic.base == "Option")
+        && generic.arguments.length == 1
       ) {
-        return false;
+        return nativeExplicitCopyTypeSupported(
+          graph,
+          moduleIndex,
+          generic.arguments[0]
+        );
       }
-      return nativeExplicitCopyTypeSupported(
-        graph,
-        moduleIndex,
-        generic.arguments[0]
-      );
     }
     none => {}
   }
+  // An instance of a source generic struct or enum copies as its declaration.
   match (typeSymbolLocation(graph.modules, moduleIndex, name)) {
     some(location) => {
       const kind = graph.modules[location.moduleIndex].symbols[
