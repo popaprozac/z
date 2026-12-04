@@ -11747,6 +11747,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // function type: the instance's layout used that type undeclared.
     "tests/fixtures/native-generic-function-fields/main.zs",
     "tests/fixtures/native-generic-function-fields/local.zs",
+    // An imported struct's optional field of a generic instance the caller
+    // never names, left out: its none was resolved again in the caller.
+    "tests/fixtures/native-imported-optional-generic-fields/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -12258,6 +12261,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "true false true false", "true true true false", "false false true true", "true true false false",
     "2 false true true true false", "true false false true true", "true true false", "7 0 true", "chained true", "",
   ].join("\n"));
+  // A String a call or a template made, compared or read where it stands, is
+  // destroyed after its statement (each leaked before): Stage 0 refuses
+  // `made(5).byteAt(2)`.
+  const stringTemporariesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-string-temporaries.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(stringTemporariesRun.status, 0, stringTemporariesRun.stderr);
+  assert.equal(stringTemporariesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hits 11111 ab 3 true true\n");
   // A closure literal as a struct field, an enum payload field, or a class
   // field of a type another module declares, and pushed straight into an
   // array: Stage 0 keeps closures to direct const bindings.
