@@ -30,6 +30,7 @@ import {
   transparentTypeName,
   typeSatisfiesTrait,
   typeSymbolLocation,
+  weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
 import { NativeValueBinding, addValueBinding } from "./semantic-flow-state.zs";
 import {
@@ -248,8 +249,8 @@ function requireTypeArity(
   );
 }
 
-// Weak<T> targets a class: a Z class, a native subclass, or an imported
-// Objective-C class. A type parameter is checked where it is bound.
+// Weak<T> targets an object (see weakTargetTypeSupported). A type parameter
+// is checked where it is bound.
 function weakTargetSupported(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -259,12 +260,7 @@ function weakTargetSupported(
   for (const binding of typeBindings) {
     if (binding.name == target) return true;
   }
-  const name = transparentTypeName(modules, moduleIndex, target);
-  return match (typeSymbolLocation(modules, moduleIndex, name)) {
-    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
-      == ModuleSymbolKind.classSymbol;
-    none => false;
-  };
+  return weakTargetTypeSupported(modules, moduleIndex, target);
 }
 
 function mutexPayloadTypeSupported(in name: String): boolean {

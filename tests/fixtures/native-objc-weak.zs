@@ -1,9 +1,12 @@
-// Weak<T> of an Objective-C class, both a native subclass and an imported
-// class: upgrade succeeds while a strong reference lives and fails once the
-// last one is released. Handles are copied into an Option field, an array,
-// and a native subclass's own field.
+// Weak<T> of an Objective-C object: a native subclass, an imported class, a
+// protocol value a callback receives, objc.Object, and an objc.Adapter.
+// Upgrade succeeds while a strong reference lives and fails once the last
+// one is released. Handles are copied into Option fields, arrays, and a
+// native subclass's own field.
 import AppKit from "AppKit/AppKit.h";
+import native from "native-objc-weak.h";
 import console from "std/console";
+import objc from "std/objc";
 import { thread } from "std/thread";
 
 class Panel extends AppKit.NSView on thread.main {
@@ -71,6 +74,91 @@ function watchView(inout panel: Panel): void on thread.main {
   console.log(`peer ${panel.peerState()}`);
 }
 
+class Handler on thread.main implements native.ZWeakHandler {
+  task: Option<Weak<native.ZWeakTask>>;
+  tasks: Array<Weak<native.ZWeakTask>>;
+  objects: Array<Weak<objc.Object>>;
+
+  function start(inout this, in task: native.ZWeakTask): void as "start:" {
+    const watch = weak task;
+    console.log(`start ${taskState(watch)}`);
+    this.tasks.push(weak task);
+    const object: objc.Object = task;
+    this.objects.push(weak object);
+    this.task = Option.some(watch);
+  }
+}
+
+function taskState(in watch: Weak<native.ZWeakTask>): i32 on thread.main {
+  match (attempt watch.upgrade()) {
+    success(task) => return task.value();
+    failure(_) => return 0;
+  }
+}
+
+function objectState(in watch: Weak<objc.Object>): i32 on thread.main {
+  match (attempt watch.upgrade()) {
+    success(object) => return 1;
+    failure(_) => return 0;
+  }
+}
+
+function adapterState(in watch: Weak<objc.Adapter<native.ZWeakHandler>>): i32 on thread.main {
+  match (attempt watch.upgrade()) {
+    success(adapter) => return 1;
+    failure(_) => return 0;
+  }
+}
+
+function heldTask(in handler: Handler): i32 on thread.main {
+  match (handler.task) {
+    some(watch) => return taskState(watch);
+    none => return -1;
+  }
+}
+
+function lists(in handler: Handler): String on thread.main {
+  let alive: i32 = 0;
+  for (const watch of handler.tasks) {
+    if (taskState(watch) > 0) alive = alive + 1;
+  }
+  let objects: i32 = 0;
+  for (const watch of handler.objects) {
+    objects = objects + objectState(watch);
+  }
+  return `lists ${handler.tasks.length} ${alive} ${objects}`;
+}
+
+function makeAdapter(): Weak<objc.Adapter<native.ZWeakHandler>> on thread.main {
+  const handler = new Handler({
+    task: Option.none,
+    tasks: Array<Weak<native.ZWeakTask>>(),
+    objects: Array<Weak<objc.Object>>(),
+  });
+  const adapter = objc.adapt<native.ZWeakHandler>(handler);
+  const watch = weak adapter;
+  console.log(`adapter ${adapterState(watch)}`);
+  return watch;
+}
+
+function runProtocols(): void on thread.main {
+  const handler = new Handler({
+    task: Option.none,
+    tasks: Array<Weak<native.ZWeakTask>>(),
+    objects: Array<Weak<objc.Object>>(),
+  });
+  const adapter = objc.adapt<native.ZWeakHandler>(handler);
+  const driver = native.ZWeakDriver.alloc().init();
+  driver.drive(adapter, keep: false);
+  console.log(`dropped ${heldTask(handler)}`);
+  driver.drive(adapter, keep: true);
+  console.log(`kept ${heldTask(handler)}`);
+  const summary = lists(handler);
+  console.log(summary);
+  const expired = makeAdapter();
+  console.log(`adapter ${adapterState(expired)}`);
+}
+
 function run(): i32 on thread.main {
   const expiredPanel = makePanel();
   const expiredView = makeView();
@@ -86,6 +174,7 @@ function run(): i32 on thread.main {
   console.log(`peer ${host.peerState()}`);
   watchView(inout host);
   console.log(`peer ${host.peerState()}`);
+  runProtocols();
   return 0;
 }
 

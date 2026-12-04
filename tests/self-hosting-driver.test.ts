@@ -2641,8 +2641,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // An expression-bodied closure naming an imported class; the class
       // name was taken for a captured local.
       ["tests/fixtures/native-objc-closure-class-references.zs", "42\ntrue\n"],
-      // Weak<T> of a native subclass and of an imported Objective-C class.
-      ["tests/fixtures/native-objc-weak.zs", "alive 1\nalive 1\nexpired 0 0\nheld 1 1 1 2\npeer 2\npeer 1\npeer 0\n"],
+      // Weak<T> of a native subclass, an imported Objective-C class, a
+      // protocol value, objc.Object, and an objc.Adapter.
+      ["tests/fixtures/native-objc-weak.zs", [
+        "alive 1", "alive 1", "expired 0 0", "held 1 1 1 2", "peer 2", "peer 1", "peer 0",
+        "start 42", "dropped 0", "start 42", "kept 42", "lists 2 1 1", "adapter 1", "adapter 0", "",
+      ].join("\n")],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",

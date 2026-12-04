@@ -3733,13 +3733,11 @@ function intrinsicChannelType(in kind: String, in payload: LoweredType): Lowered
   });
 }
 
-// Weak<T> targets a reference identity: a Z class or an Objective-C class
-// (imported or a native subclass). Protocol existentials are not targets.
+// Weak<T> targets a reference identity: a Z class or an Objective-C object
+// (a class, a native subclass, a protocol, or `id`).
 function loweredTypeIsWeakTarget(in type: LoweredType): boolean {
-  if (type.kind == LoweredTypeKind.classType) return true;
-  return type.kind == LoweredTypeKind.foreignObjCType
-    && type.name != "id"
-    && !stringStartsWith(type.name, "id<");
+  return type.kind == LoweredTypeKind.classType
+    || type.kind == LoweredTypeKind.foreignObjCType;
 }
 
 function intrinsicWeakName(in targetType: LoweredType): String {
@@ -4805,7 +4803,14 @@ function lowerModuleTypeName(
   // source/imported declarations above still win over the generated spelling.
   if (name.byteLength > 5 && name.copyBytes(name.byteLength - 5, name.byteLength) == "_weak") {
     const targetName = name.copyBytes(0, name.byteLength - 5);
-    const target = try lowerModuleTypeName(program, importedTypes, targetName);
+    // An Objective-C target's identity may be `id` or an encoded protocol.
+    let target = LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: "id" });
+    if (targetName != "id") {
+      match (decodedObjCProtocolIdentity(targetName)) {
+        some(spelling) => target = LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: spelling });
+        none => target = try lowerModuleTypeName(program, importedTypes, targetName);
+      }
+    }
     if (loweredTypeIsWeakTarget(target)) return LoweredType({
       kind: LoweredTypeKind.weakType,
       name: intrinsicWeakName(target),
@@ -14032,10 +14037,11 @@ function lowerExpressionNode(
     );
     let children = Array<usize>();
     children.push(targetExpressionIndex);
+    const targetIdentity = loweredTypeIdentity(targetType);
     return pushExpression(
       inout output,
       LoweredExpressionKind.weakValue,
-      targetType.name,
+      targetIdentity,
       move children,
       Array<String>()
     );
@@ -16183,10 +16189,11 @@ function lowerExpressionNode(
             );
             let children = Array<usize>();
             children.push(receiver);
+            const targetIdentity = loweredTypeIdentity(targetType);
             return pushExpression(
               inout output,
               LoweredExpressionKind.weakUpgrade,
-              targetType.name,
+              targetIdentity,
               move children,
               Array<String>()
             );

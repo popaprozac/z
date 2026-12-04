@@ -233,6 +233,7 @@ import {
   inferredTypeSymbolLocation,
   isUnresolvedExternalType,
   typeSymbolLocation,
+  weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
 import {
   NativeFixedArrayShape,
@@ -8235,20 +8236,7 @@ function inferExpressionNodeKind(
       inout evidence
     );
     try requireSettledExpressionType(module, tree, children[0], target);
-    const location = match (typeSymbolLocation(modules, moduleIndex, target)) {
-      some(location) => location;
-      none => throw resolutionError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        `weak expects a class value, found ${target}`,
-        tree.nodes[children[0]].line,
-        tree.nodes[children[0]].column
-      );
-    };
-    if (
-      modules[location.moduleIndex].symbols[location.symbolIndex].kind
-      != ModuleSymbolKind.classSymbol
-    ) {
+    if (!weakTargetTypeSupported(modules, moduleIndex, target)) {
       throw resolutionError(
         ModuleResolveErrorKind.typeMismatch,
         module.path,

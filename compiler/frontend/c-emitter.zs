@@ -4587,6 +4587,17 @@ function programObjectiveCWeakTargets(
   return targets;
 }
 
+// The C type of an Objective-C weak target identity: `id`, `id<P>` (a
+// protocol identity is hex-encoded), or a class pointer.
+function objectiveCWeakTargetCType(in target: String): String {
+  match (decodedObjCProtocolIdentity(target)) {
+    some(spelling) => return spelling;
+    none => {}
+  }
+  if (target == "id") return "id";
+  return `${target} *`;
+}
+
 // An Objective-C target cannot hold a Z weak control, so its handle owns a
 // heap ARC __weak slot instead: the Objective-C runtime clears the slot when
 // the object deallocates, and the last handle unregisters and frees it.
@@ -4616,16 +4627,17 @@ function appendObjectiveCWeakRuntime(
   output.append("  control->value = nil;\n");
   output.append("  free(control);\n}\n\n");
   for (const target of targets) {
+    const targetType = objectiveCWeakTargetCType(target);
     output.append(`static inline __attribute__((unused)) Z_Weak Z_${target}_weak_retain(Z_Weak value) {\n  return z_objc_weak_retain(value);\n}\n\n`);
     output.append(`static inline __attribute__((unused)) void Z_${target}_weak_deinit(const Z_Weak *value) {\n  if (value == NULL) return;\n  z_objc_weak_release(*value);\n}\n\n`);
-    output.append(`static inline __attribute__((unused)) Z_Weak Z_${target}_weak(${target} *value) {\n  return z_objc_weak_new(value);\n}\n\n`);
+    output.append(`static inline __attribute__((unused)) Z_Weak Z_${target}_weak(${targetType} value) {\n  return z_objc_weak_new(value);\n}\n\n`);
     const weakResultName = `__z_Result_${target}_WeakExpired`;
     match (loweredEnumIndex(program, weakResultName)) {
       some(_) => {
         // Loading the __weak slot into a strong local keeps the object alive
         // while the owned success payload retains it.
         output.append(`static __attribute__((unused)) Z_${weakResultName} Z_${target}_weak_upgrade(Z_Weak weak) {\n`);
-        output.append(`  ${target} *value = weak.control == NULL ? nil : (${target} *)((Z_ObjCWeakControl *)weak.control)->value;\n`);
+        output.append(`  ${targetType} value = weak.control == NULL ? nil : (${targetType})((Z_ObjCWeakControl *)weak.control)->value;\n`);
         output.append(`  if (value == nil) {\n    return (Z_${weakResultName}){ .tag = Z_${weakResultName}Tag_failure, .payload = { .failure = (Z_WeakExpired){} } };\n  }\n`);
         output.append(`  return (Z_${weakResultName}){ .tag = Z_${weakResultName}Tag_success, .payload = { .success = z_stage1_objc_owned(value) } };\n}\n\n`);
       }
