@@ -5295,9 +5295,9 @@ function moduleTypeSharesOnTransfer(
     || moduleOptionSharesPayload(program, importedTypes, type);
 }
 
-// An Option of a shared value (an ARC class, a Weak, or a function value) is
-// shared like what it holds: a stored one is retained when passed on, not
-// moved out of its owner.
+// An Option of a shared value (an ARC class, a Weak, a function value, or a
+// sending channel endpoint) is shared like what it holds: a stored one is
+// retained when passed on, not moved out of its owner.
 function moduleOptionSharesPayload(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -5311,7 +5311,9 @@ function moduleOptionSharesPayload(
   return match (attempt lowerModuleTypeName(program, importedTypes, payload)) {
     success(lowered) => lowered.kind == LoweredTypeKind.classType
       || lowered.kind == LoweredTypeKind.weakType
-      || lowered.kind == LoweredTypeKind.functionType;
+      || lowered.kind == LoweredTypeKind.functionType
+      || (lowered.kind == LoweredTypeKind.channelEndpointType
+        && moduleTypeRetainsCapturedIdentity(lowered));
     failure(_) => false;
   };
 }

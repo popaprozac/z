@@ -1,10 +1,11 @@
 import console from "std/console";
 import { scheduler } from "std/async";
+import { Channel, SyncSender } from "std/channel";
 import { Signal, Opts, Hooks } from "./signal.zs";
 
-// An Option of a class, a Weak, or a function value is shared like what it
-// holds: reading, passing, spreading, or matching a stored one retains or
-// lends it, and each Signal is released once.
+// An Option of a class, a Weak, a function value, or a sending channel
+// endpoint is shared like what it holds: reading, passing, spreading, or
+// matching a stored one retains or lends it, and each Signal is released once.
 function label(flag: Option<Signal>): i32 {
   return match (flag) {
     some(signal) => signal.id;
@@ -36,6 +37,25 @@ function run(action: Option<() => i32>): i32 {
 function maker(id: i32): () => i32 {
   const signal = new Signal({ id: id });
   return move (): i32 => { return signal.id; };
+}
+
+struct Pipe {
+  sink?: SyncSender<i32>;
+}
+
+function push(sink: Option<SyncSender<i32>>, value: i32): i32 {
+  match (sink) {
+    some(sender) => {
+      const outcome = attempt sender.send(value);
+      return match (outcome) {
+        success => 1;
+        failure(_) => 0;
+      };
+    }
+    none => {
+      return 0;
+    }
+  }
 }
 
 function call(f: () => i32): i32 {
@@ -82,5 +102,21 @@ async function main(): i32 {
   const handed = async move (): i32 => await later(move kept);
   const viaTask = await handed();
   console.log(`${viaClosure} ${label(kept)} ${viaTask}`);
+  const { sender, receiver } = Channel<i32>.bounded(4);
+  const pipe = Pipe({ sink: Option.some(sender.sync()) });
+  const sink = pipe.sink;
+  const copiedPipe = Pipe({ ...pipe });
+  const pushed = push(sink, 20) + push(copiedPipe.sink, 22);
+  const inbox = receiver.sync();
+  const first = inbox.receive();
+  const second = inbox.receive();
+  const received = match (first) {
+    some(item) => item;
+    none => 0;
+  } + match (second) {
+    some(item) => item;
+    none => 0;
+  };
+  console.log(`${pushed} ${received}`);
   return 0;
 }

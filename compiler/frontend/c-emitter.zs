@@ -43,7 +43,7 @@ import {
 } from "./semantic-model.zs";
 import { stringStartsWith } from "./semantic-type-shapes.zs";
 import { internalBackendFailure } from "./native-backend-errors.zs";
-import { channelIdentityKind, channelPayloadIdentity } from "./channel-shapes.zs";
+import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from "./channel-shapes.zs";
 import { channelHandleDefinitions, channelRuntimeDeclarations, channelRuntimeDefinitions } from "./channel-runtime.zs";
 import { taskScopeJoinRuntime } from "./task-scope-join-runtime.zs";
 import { asyncHostWakeRuntime } from "./async-host-wake-runtime.zs";
@@ -28653,16 +28653,22 @@ function appendMapRuntime(
   }
 }
 
-// The shared value (class, Weak, or function value) an `__z_Option_` enum
-// holds, or "" for any other enum.
+// The shared value (class, Weak, function value, or sending channel
+// endpoint) an `__z_Option_` enum holds, or "" for any other enum.
 function optionSharedPayloadName(in declaration: LoweredEnum): String {
   if (!stringStartsWith(declaration.name, "__z_Option_")) return "";
   for (const variant of declaration.variants) {
     if (variant.name != "some") continue;
     match (in variant.payload) {
-      some(type) => if (type.kind == LoweredTypeKind.classType
-        || type.kind == LoweredTypeKind.weakType
-        || type.kind == LoweredTypeKind.functionType) return copy type.name;
+      some(type) => {
+        if (type.kind == LoweredTypeKind.classType
+          || type.kind == LoweredTypeKind.weakType
+          || type.kind == LoweredTypeKind.functionType) return copy type.name;
+        if (type.kind == LoweredTypeKind.channelEndpointType) {
+          const kind = channelIdentityKind(type.name);
+          if (channelKindRetains(kind)) return copy type.name;
+        }
+      }
       none => {}
     }
   }

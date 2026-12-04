@@ -2143,8 +2143,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(stringTemporariesRun.status, 0, stringTemporariesRun.stderr);
   assert.equal(stringTemporariesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hits 11111 ab 3 true true\n");
-  // An Option of a class, a Weak, or a function value is shared like what it
-  // holds: read, aliased, spread, matched, passed from a field, and captured
+  // An Option of a class, a Weak, a function value, or a sending channel
+  // endpoint is shared like what it holds: read, aliased, spread, matched, passed from a field, and captured
   // by move closures, each Signal released once. Stage 0 refuses reading the
   // field (Z0204).
   const optionSharingRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-option-class-sharing/main.zs")], {
@@ -2152,7 +2152,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(optionSharingRun.status, 0, optionSharingRun.stderr);
   assert.equal(optionSharingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
-    "2 2 2 2 3 4 0", "5 5 6 6", "7 7 14",
+    "2 2 2 2 3 4 0", "5 5 6 6", "7 7 14", "2 42",
     "released 7", "released 6", "released 5", "released 4", "released 3", "released 2", "released 1", "",
   ].join("\n"));
   // A closure literal as a struct field, an enum payload field, or a class
