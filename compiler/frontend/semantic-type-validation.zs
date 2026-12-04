@@ -248,6 +248,25 @@ function requireTypeArity(
   );
 }
 
+// Weak<T> targets a class: a Z class, a native subclass, or an imported
+// Objective-C class. A type parameter is checked where it is bound.
+function weakTargetSupported(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeBindings: Array<NativeTypeParameterBinding>,
+  in target: String
+): boolean {
+  for (const binding of typeBindings) {
+    if (binding.name == target) return true;
+  }
+  const name = transparentTypeName(modules, moduleIndex, target);
+  return match (typeSymbolLocation(modules, moduleIndex, name)) {
+    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      == ModuleSymbolKind.classSymbol;
+    none => false;
+  };
+}
+
 function mutexPayloadTypeSupported(in name: String): boolean {
   if (
     name == "void"
@@ -571,6 +590,19 @@ function validateTypeNameShape(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
           `Mutex cannot own ${generic.arguments[0]} in the first synchronization tier`,
+          line,
+          column
+        );
+      }
+      if (
+        genericBase == "Weak"
+        && genericArgumentCount == 1
+        && !weakTargetSupported(modules, moduleIndex, typeBindings, generic.arguments[0])
+      ) {
+        throw validationError(
+          ModuleResolveErrorKind.typeMismatch,
+          module.path,
+          `Weak requires a class type, found "${generic.arguments[0]}"`,
           line,
           column
         );

@@ -122,8 +122,11 @@ export function nativeObjCStoredWeak(
   };
   const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind != ModuleSymbolKind.classSymbol) return false;
+  // A Z class, a native subclass, or an imported Objective-C class.
   return match (in symbol.typeSignature) {
-    some(signature) => signature.foreignKind.byteLength == 0;
+    some(signature) => signature.foreignKind.byteLength == 0
+      || signature.foreignKind == "objcSubclass"
+      || signature.foreignKind == "objcInterface";
     none => false;
   };
 }
@@ -496,7 +499,7 @@ function validateNativeObjCSubclassDeclaration(
       && !nativeObjCStoredWeak(modules, moduleIndex, field.type.name)) {
       const objectABI = nativeObjCStoredObjectABI(modules, moduleIndex, field.type.name);
       if (objectABI.byteLength == 0) throw subclassError(module,
-          "native stored fields currently support owned String, scalars, plain native value records, strong imported Objective-C references, and Weak<T> or Option<Weak<T>> for ordinary Z classes", field.line, field.column);
+          "native stored fields currently support owned String, scalars, plain native value records, strong imported Objective-C references, and Weak<T> or Option<Weak<T>> of a Z or Objective-C class", field.line, field.column);
     }
   }
   if (aggregate.implementedTraits.length > 0) throw subclassError(module,
@@ -605,7 +608,7 @@ export function validateNativeObjCSubclassStorage(
         const objectABI = nativeObjCStoredObjectABI(modules, moduleIndex, name);
         if (objectABI.byteLength > 0 || nativeObjCStoredWeak(modules, moduleIndex, name)) continue;
         throw subclassError(module,
-          "native stored Weak<T> and Option<Weak<T>> require ordinary Z classes, not native subclass identities",
+          "native stored Weak<T> and Option<Weak<T>> require a Z or Objective-C class",
           field.line, field.column);
       }
     }
