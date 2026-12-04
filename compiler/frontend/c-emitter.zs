@@ -2164,9 +2164,15 @@ function appendCallableParameterDeclaration(
   const type = try cType(parameter.type);
   output.append(type);
   if (parameter.mode == LoweredParameterMode.input) output.append(" const *");
-  else if (parameter.mode != LoweredParameterMode.value) output.append(" *");
+  else if (parameter.mode != LoweredParameterMode.value) output.append(parameterSlotPointer(parameter.type));
   else output.append(" ");
   appendCBindingName(inout output, name);
+}
+
+// ARC needs the ownership of an assigned Objective-C slot spelled out, as
+// callableCaptureCType does for an `inout` capture.
+function parameterSlotPointer(in type: LoweredType): String {
+  return type.kind == LoweredTypeKind.foreignObjCType ? " __strong *" : " *";
 }
 
 function appendAsyncStoredParameterCleanups(
@@ -10580,7 +10586,7 @@ function appendFunctionSignature(
     }
     output.append(parameterType);
     if (parameter.mode == LoweredParameterMode.input) output.append(" const *");
-    else if (parameter.mode != LoweredParameterMode.value) output.append(" *");
+    else if (parameter.mode != LoweredParameterMode.value) output.append(parameterSlotPointer(parameter.type));
     else output.append(" ");
     appendFunctionParameterName(inout output, declaration, parameter.name);
   }
@@ -27622,7 +27628,7 @@ function appendFunctionTypeLayout(
     const parameterType = try cType(parameter.type);
     output.append(parameterType);
     if (parameter.mode == LoweredParameterMode.input) output.append(" const *");
-    else if (parameter.mode != LoweredParameterMode.value) output.append(" *");
+    else if (parameter.mode != LoweredParameterMode.value) output.append(parameterSlotPointer(parameter.type));
   }
   output.append(");\n  void *context;\n  void (*retain)(void *context);\n  void (*release)(void *context);\n} Z_");
   output.append(declaration.name);

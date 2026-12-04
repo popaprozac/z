@@ -12114,7 +12114,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(failMessageCheck.status, 1, failMessageCheck.stderr);
   assert.ok(failMessageCheck.stderr.includes(`${testUseVariant}:3:8: error: expected String, found i32`), failMessageCheck.stderr);
   // Every value type has a closed method surface. An unknown method on an
-  // Option, a Result, an enum, a number, a boolean, a fixed array, or a
+  // Option, a Result, an enum, a number, a boolean, void, a fixed array, or a
   // function value is refused at check, as on a struct, a String, and an
   // Array; it used to reach the lowering or clang untyped.
   const methodSurfaceVariant = resolve(directory, "method-surface-variant.zs");
@@ -12132,6 +12132,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["const flag = true; flag.nope();", 27, "type boolean has no method nope"],
     ["const pair: i32[2] = [1, 2]; const got = pair.nope();", 49, "type i32[2] has no method nope"],
     ["const twice = (value: i32): i32 => value * 2; twice.nope();", 55, "type (value: i32) => i32 has no method nope"],
+    // `expect(1).toEqual(1).toEqual(1)` passed check this way.
+    ["const noop = (): void => {}; noop().nope();", 39, "type void has no method nope"],
     ["const level = Level.high; if (level == Level.low) return 1;", 0, ""],
   ] as const) {
     writeFileSync(methodSurfaceVariant, `${methodSurfaceTypes}\n  ${statement}\n  return 0;\n}\n`);
@@ -12641,6 +12643,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/native-objc-closure-captures.zs", [
         "5 6 7 8 9 10 11 12", "-1 -1 -1 -1 -1 -1 -1 -1", "7 57 -1 5 7", "94 3", "",
       ].join("\n")],
+      // An `inout` Objective-C parameter: assigning it wrote the callee's
+      // copy of the pointer, and a closure capturing it took an
+      // `__autoreleasing` slot as a `__strong` one. Stage 0 runs it.
+      ["tests/fixtures/native-objc-inout-parameters.zs", "1 2 2 1\n"],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
