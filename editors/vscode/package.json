@@ -36,6 +36,11 @@
           "type": "string",
           "default": "bun",
           "description": "Path to the Bun executable used to start the Z language server."
+        },
+        "z.compilerPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the native z executable whose `z check` reports diagnostics on open and save. Empty uses `z` on PATH, then the repository's `.z-cache/bootstrap/z`."
         }
       }
     },

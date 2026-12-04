@@ -16,6 +16,7 @@ async function activate(context) {
   const configuredBun = vscode.workspace.getConfiguration("z").get("bunPath", "bun");
   const userBun = path.join(os.homedir(), ".bun/bin/bun");
   const bunPath = configuredBun === "bun" && existsSync(userBun) ? userBun : configuredBun;
+  const compilerPath = vscode.workspace.getConfiguration("z").get("compilerPath", "");
   const output = vscode.window.createOutputChannel("Z Language Server");
   const diagnostics = vscode.languages.createDiagnosticCollection("z");
   context.subscriptions.push(output, diagnostics);
@@ -23,6 +24,7 @@ async function activate(context) {
   async function startLanguageServer() {
     const nextClient = new RpcClient(spawn(process.env.Z_BUN_PATH || bunPath, [serverPath], {
       cwd: projectRoot,
+      env: compilerPath ? { ...process.env, Z_COMPILER_PATH: compilerPath } : process.env,
       stdio: ["pipe", "pipe", "pipe"],
     }), output);
     nextClient.onNotification("textDocument/publishDiagnostics", (params) => {

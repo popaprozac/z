@@ -756,3 +756,77 @@ test("speaks the LSP initialize and shutdown protocol over stdio", () => {
   assert.match(result.stdout, /"semanticTokensProvider"/);
   assert.match(result.stdout, /"triggerCharacters":\["\.",",","\{","_","a","b"/);
 });
+
+test("reports the native compiler's check on open and save over LSP", async () => {
+  const directory = mkdtempSync("/tmp/z-lsp-native-");
+  try {
+    const file = resolve(directory, "main.zs");
+    writeFileSync(file, 'function main(): i32 {\n  return "no";\n}\n');
+    // Stands in for `z check`, in its diagnostic format.
+    const compiler = resolve(directory, "z");
+    writeFileSync(compiler, [
+      "#!/bin/sh",
+      "if grep -q '\"no\"' \"$2\"; then",
+      "  printf '%s:2:10: error[Z0300]: expected i32, found String\\n2 |   return \"no\";\\n  |          ^^^^ expected i32, found String\\n' \"$2\" >&2",
+      "  exit 1",
+      "fi",
+      "echo 'checked 1 Z modules'",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const server = spawn(process.execPath, [resolve(projectRoot, "compiler/src/lsp.ts")], {
+      env: { ...process.env, Z_COMPILER_PATH: compiler },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const published: any[] = [];
+    let waiting: (() => void) | undefined;
+    let buffer = Buffer.alloc(0);
+    server.stdout!.on("data", (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (true) {
+        const headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0) return;
+        const length = Number(/Content-Length: (\d+)/.exec(buffer.subarray(0, headerEnd).toString())![1]);
+        if (buffer.length < headerEnd + 4 + length) return;
+        const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString());
+        buffer = buffer.subarray(headerEnd + 4 + length);
+        if (message.method === "textDocument/publishDiagnostics") {
+          published.push(message.params);
+          waiting?.();
+        }
+      }
+    });
+    const send = (message: unknown) => {
+      const body = JSON.stringify(message);
+      server.stdin!.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    };
+    const nextDiagnostics = async () => {
+      if (published.length === 0) await new Promise<void>((done) => { waiting = done; });
+      return published.shift();
+    };
+    const uri = `file://${file}`;
+
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { capabilities: {} } });
+    send({ jsonrpc: "2.0", method: "textDocument/didOpen", params: {
+      textDocument: { uri, languageId: "z", version: 1, text: readFileSync(file, "utf8") },
+    } });
+    const opened = await nextDiagnostics();
+    assert.equal(opened.uri, uri);
+    assert.deepEqual(opened.diagnostics, [{
+      range: { start: { line: 1, character: 9 }, end: { line: 1, character: 13 } },
+      severity: 1,
+      source: "z",
+      code: "Z0300",
+      message: "expected i32, found String",
+    }]);
+
+    writeFileSync(file, "function main(): i32 {\n  return 0;\n}\n");
+    send({ jsonrpc: "2.0", method: "textDocument/didSave", params: { textDocument: { uri } } });
+    assert.deepEqual((await nextDiagnostics()).diagnostics, []);
+
+    send({ jsonrpc: "2.0", id: 2, method: "shutdown", params: null });
+    send({ jsonrpc: "2.0", method: "exit", params: null });
+    assert.equal(await new Promise((done) => server.on("exit", done)), 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
