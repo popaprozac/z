@@ -12647,6 +12647,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // copy of the pointer, and a closure capturing it took an
       // `__autoreleasing` slot as a `__strong` one. Stage 0 runs it.
       ["tests/fixtures/native-objc-inout-parameters.zs", "1 2 2 1\n"],
+      // Objective-C captures of `Mutex.withLock` and `objc.pool` callbacks.
+      // A captured class lost its kind on the way to the lock helper (an
+      // internal compiler error), and a captured `in` parameter was read as
+      // the reference though the helper holds its address. Stage 0 emits C
+      // that clang refuses.
+      ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n"],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
