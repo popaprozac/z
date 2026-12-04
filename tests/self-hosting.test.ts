@@ -11740,6 +11740,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // spelled as if in the asking module, which may have its own `Wire`.
     "tests/fixtures/native-generic-json-across-modules/main.zs",
     "tests/fixtures/native-generic-json-across-modules/nested.zs",
+    // A function demand records its arguments as the callee spells them; the
+    // aggregates its body builds were spelled again as if in the caller.
+    "tests/fixtures/native-generic-json-across-modules/qualified.zs",
     // A generic class instance named only in a signature, whose field has a
     // function type: the instance's layout used that type undeclared.
     "tests/fixtures/native-generic-function-fields/main.zs",
@@ -12191,6 +12194,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(indexedCallCheck.stderr.includes(
     `${indexedCallVariant}:9:19: error: borrowed argument to "element" must be stored or a struct literal`,
   ), indexedCallCheck.stderr);
+  // The method and relay forms of qualified.zs: Stage 0 reports an unknown
+  // type "__z_mono_lib_2e_Wire_i32" for them.
+  const qualifiedMethodsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-json-across-modules/qualified-methods.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(qualifiedMethodsRun.status, 0, qualifiedMethodsRun.stderr);
+  assert.equal(qualifiedMethodsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    '{"value":{"value":1}}\n{"value":{"value":2}}\n{"value":{"value":3}}\n{"value":{"other":4}}\n');
   // A closure literal as a struct field, an enum payload field, or a class
   // field of a type another module declares, and pushed straight into an
   // array: Stage 0 keeps closures to direct const bindings.
