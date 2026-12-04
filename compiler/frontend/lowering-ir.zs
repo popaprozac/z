@@ -19162,6 +19162,22 @@ function lowerExpressionNode(
                   move callChildren,
                   Array<String>()
                 );
+              } else if (
+                field.optionalField
+                && field.type.kind == LoweredTypeKind.enumType
+                && stringStartsWith(field.type.name, "__z_Option_")
+              ) {
+                // The field's Option is already lowered; this module need
+                // not name its payload (a generic instance only the
+                // declaring module names), so it is not resolved again.
+                const optionName = field.type.name.copyBytes(0, field.type.name.byteLength);
+                value = pushExpression(
+                  inout output,
+                  LoweredExpressionKind.enumValue,
+                  optionName,
+                  Array<usize>(),
+                  Array<String>("none", "tagged")
+                );
               } else if (field.optionalField) {
                 const optionalTypeName = loweredTypeIdentity(field.type);
                 value = try lowerOptionalFieldNone(
