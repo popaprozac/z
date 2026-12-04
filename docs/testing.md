@@ -16,6 +16,10 @@ while the tier runner supplies its explicit 60- or 120-second default through
 the environment. This keeps toolchain-heavy tests deterministic under
 full-suite contention without changing the tier boundaries.
 
+`bun run test` records each file's duration in `.z-cache/test-timings.json`.
+With `--parallel=N`, the next run starts the slowest files first, so the
+longest file does not begin after the others and run alone at the end.
+
 Run one tier while developing:
 
 | Command | Coverage |
@@ -50,6 +54,13 @@ The shared utilities in `tests/support/bootstrap.ts` provide repository paths,
 editor-token decoding, host-toolchain timeouts, and writable Clang/Swift module
 caches. Tests launch native child processes with Bun's orphan cleanup enabled,
 so a timeout does not leave Clang or Swift work running behind later tests.
+
+`bun run bootstrap` records what `.z-cache/bootstrap/z` was built from in
+`z.inputs`: a digest of `compiler/`, `stdlib/`, the bootstrap scripts, and the
+Bun version. Tests that need a native driver built from the current sources
+copy that `z` when the record matches the checkout, and build their own
+otherwise, so running `bun run bootstrap` first saves those builds without
+risking a stale driver.
 
 ## CI shape
 

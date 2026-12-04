@@ -436,7 +436,8 @@ function directFixtureName(entry: string): string | undefined {
 
 export function verifySelfHostEmitFixtureCoverage(
   fixturesDirectory = resolve(import.meta.dir, "..", "fixtures"),
-  selfHostingTestFile = resolve(import.meta.dir, "..", "self-hosting.test.ts"),
+  selfHostingTestFiles: readonly string[] = ["self-hosting.test.ts", "self-hosting-driver.test.ts", "self-hosting-frontend.test.ts"]
+    .map((name) => resolve(import.meta.dir, "..", name)),
   classifications: Readonly<Record<string, SelfHostEmitFixtureClassification>> = selfHostEmitFixtureClassifications,
   corpus: readonly SelfHostDifferentialCase[] = selfHostExecutableDifferentialCorpus,
 ): void {
@@ -451,7 +452,7 @@ export function verifySelfHostEmitFixtureCoverage(
   const discoveredSet = new Set(discovered);
   const classified = Object.keys(classifications).sort();
   const classifiedSet = new Set(classified);
-  const testSource = readFileSync(selfHostingTestFile, "utf8");
+  const testSource = selfHostingTestFiles.map((file) => readFileSync(file, "utf8")).join("\n");
   const differentialFixtures = new Set(
     corpus.map((entry) => directFixtureName(entry.entry)).filter((name): name is string => name !== undefined),
   );

@@ -1,0 +1,6970 @@
+import { chmodSync, copyFileSync, cpSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  assert,
+  basename,
+  check,
+  cli,
+  currentBootstrap,
+  delimiter,
+  diagnostics,
+  encodeForeignFunctionDeclarationStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  normalizeForeignContracts,
+  projectRoot,
+  readFileSync,
+  readdirSync,
+  resolve,
+  resolveForeignFunctionDeclarationStreams,
+  rmSync,
+  spawn,
+  spawnSync,
+  statSync,
+  test,
+  utimesSync,
+  writeFileSync,
+} from "./support/bootstrap.ts";
+import type {
+  ForeignModuleDeclarations,
+  ImportDeclaration,
+} from "./support/bootstrap.ts";
+import { createHash } from "node:crypto";
+import { exerciseGeneratedAdapterLinking } from "./support/generated-adapter-linking.ts";
+
+test("decodes versioned raw foreign function declarations in native Z", () => {
+  const declarations: ForeignModuleDeclarations = {
+    producer: "clang",
+    functions: new Map([
+      ["math.measureπ", {
+        name: "measureπ",
+        namespacePath: ["math"],
+        qualifiedName: "math.measureπ",
+        overloads: [{
+          name: "measureπ",
+          nativeName: "math::measure_pi",
+          returnType: {
+            nativeName: "long",
+            canonicalNativeName: "long",
+          },
+          parameters: [
+            {
+              name: "value",
+              type: { nativeName: "int", canonicalNativeName: "int" },
+            },
+            {
+              name: null,
+              type: { nativeName: "const char *" },
+            },
+          ],
+          variadic: false,
+          nativeSignature: "long (int, const char *)",
+          metadata: {
+            source: {
+              fileName: "/native/math.hpp",
+              line: 42,
+              column: 7,
+              length: 10,
+            },
+            availability: [{
+              platform: "macos",
+              introduced: "14.0",
+              deprecated: true,
+              deprecatedVersion: "15.0",
+              obsoleted: null,
+              unavailable: false,
+              message: "prefer measure_next",
+            }],
+            executorAffinity: null,
+          },
+        }],
+      }],
+    ]),
+    nativeTypes: new Map(),
+    namedTypes: new Map([
+      ["WirePoint", {
+        kind: "record",
+        exportName: "WirePoint",
+        typeName: "WirePoint",
+        cName: "WirePoint",
+        canonicalNativeName: "WirePoint",
+        layout: "struct",
+        fields: [
+          {
+            name: "x",
+            typeName: "int",
+            metadata: {
+              source: null,
+              availability: [],
+              executorAffinity: null,
+            },
+          },
+          {
+            name: "y",
+            typeName: "int",
+            metadata: {
+              source: null,
+              availability: [],
+              executorAffinity: null,
+            },
+          },
+        ],
+        fieldProjections: [],
+        nativeFields: [
+          {
+            name: "x",
+            cName: "int",
+            metadata: {
+              source: null,
+              availability: [],
+              executorAffinity: null,
+            },
+          },
+          {
+            name: "y",
+            cName: "int",
+            metadata: {
+              source: null,
+              availability: [],
+              executorAffinity: null,
+            },
+          },
+        ],
+        viewOnly: false,
+        resource: null,
+        namespacePath: [],
+        qualifiedName: "WirePoint",
+        metadata: {
+          source: null,
+          availability: [],
+          executorAffinity: null,
+        },
+      }],
+      ["WireFlags", {
+        kind: "enum",
+        exportName: "WireFlags",
+        typeName: "WireFlags",
+        cName: "WireFlags",
+        flags: true,
+        underlying: "u32",
+        namespacePath: [],
+        qualifiedName: "WireFlags",
+        metadata: {
+          source: null,
+          availability: [],
+          executorAffinity: null,
+        },
+      }],
+    ]),
+    constants: new Map(),
+    objectTypes: new Map(),
+    interfaces: new Map(),
+    protocols: new Map(),
+    framework: null,
+    objectiveC: false,
+    cPlusPlus: false,
+  };
+  const encoded = encodeForeignFunctionDeclarationStream(declarations, 8);
+  assert.match(encoded, /^ZFDCL0000000000000010\nM/);
+  assert.equal(
+    encodeForeignFunctionDeclarationStream({
+      ...declarations,
+      namedTypes: new Map([
+        ...declarations.namedTypes,
+        ["unsupported", {} as never],
+      ]),
+      objectTypes: new Map([["unsupported", {} as never]]),
+    }, 8),
+    encoded,
+  );
+
+  const directory = mkdtempSync("/tmp/z-self-host-foreign-declarations-");
+  const protocolPath = resolve(directory, "declarations.zfdcl");
+  writeFileSync(protocolPath, encoded);
+  const fixture = resolve(
+    projectRoot,
+    "tests/fixtures/self-host-foreign-declarations.zs",
+  );
+  const emission = spawnSync(
+    process.execPath,
+    [cli, "self-host-emit", fixture],
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  );
+  assert.equal(emission.status, 0, emission.stderr);
+  assert.match(emission.stdout, /decodeRawForeignDeclarations/);
+  const executable = resolve(directory, "foreign-declarations");
+  const compilation = spawnSync(
+    "clang",
+    ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-", "-o", executable],
+    { encoding: "utf8", input: emission.stdout },
+  );
+  assert.equal(compilation.status, 0, compilation.stderr);
+  const execution = spawnSync(executable, [protocolPath], { encoding: "utf8" });
+  assert.equal(execution.status, 0, execution.stderr);
+
+  const foreignFixture = resolve(
+    projectRoot,
+    "tests/fixtures/foreign-functions-only.h",
+  );
+  const foreignImport: ImportDeclaration = {
+    kind: "import",
+    moduleName: "native",
+    bindings: null,
+    header: basename(foreignFixture),
+    location: {
+      fileName: fixture,
+      offset: 0,
+      line: 1,
+      column: 1,
+    },
+  };
+  const clangStreams = resolveForeignFunctionDeclarationStreams(
+    [foreignImport],
+    fixture,
+    [resolve(projectRoot, "tests/fixtures")],
+  );
+  const clangStream = clangStreams.get("native");
+  assert.ok(clangStream);
+  const clangPath = resolve(directory, "clang.zfdcl");
+  const adapterSource = resolve(directory, "adapter-input.zs");
+  writeFileSync(
+    adapterSource,
+    `import native from ${JSON.stringify(foreignFixture)};\n`,
+  );
+  const adapter = spawnSync(
+    process.execPath,
+    [cli, "self-host-foreign", adapterSource, foreignFixture, clangPath],
+    { encoding: "utf8" },
+  );
+  assert.equal(adapter.status, 0, adapter.stderr);
+  assert.equal(readFileSync(clangPath, "utf8"), clangStream);
+  const clangExecution = spawnSync(
+    executable,
+    [clangPath, "clang"],
+    { encoding: "utf8" },
+  );
+  assert.equal(clangExecution.status, 0, clangExecution.stderr);
+
+  const objcFixture = resolve(directory, "objc-registration-wire.h");
+  writeFileSync(objcFixture, `
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wnullability-completeness"
+
+    @protocol ZBaseHandler
+    @end
+
+    @protocol ZRegistrationHandler <ZBaseHandler>
+    - (void)registrationOwner:(id)owner didReceiveValue:(int)value;
+    @end
+
+    @interface ZRegistrationOwner
+    - (void)addHandler:(id<ZRegistrationHandler>)handler name:(const char *)name;
+    - (void)removeHandlerForName:(const char *)name;
+    - (int)compareOwner:(ZRegistrationOwner *)other;
+    + (ZRegistrationOwner *)sharedOwner;
+    + (ZRegistrationOwner * _Nullable)maybeOwner;
+    - (void)fetchValue:(void (^ _Nonnull)(int))completionHandler;
+    - (void)fetchValueOrError:(void (^ _Nonnull)(int, id _Nullable))completionHandler;
+    - (void)fetchOwner:(void (^ _Nonnull)(ZRegistrationOwner * _Nonnull))completionHandler;
+    @end
+
+    @interface ZPropertyOwner
+    @property(nonatomic, readonly, getter=answer) int value;
+    @property(nonatomic, weak) id<ZRegistrationHandler> handler;
+    @end
+
+    #pragma clang diagnostic pop
+  `);
+  const objcImport: ImportDeclaration = {
+    kind: "import",
+    moduleName: "native",
+    bindings: null,
+    header: basename(objcFixture),
+    location: {
+      fileName: fixture,
+      offset: 0,
+      line: 1,
+      column: 1,
+    },
+  };
+  const objcStream = resolveForeignFunctionDeclarationStreams(
+    [objcImport],
+    fixture,
+    [directory],
+  ).get("native");
+  assert.ok(objcStream);
+  assert.match(objcStream, /^ZFDCL0000000000000010\nM/);
+  assert.match(objcStream, /\nQ/);
+  assert.match(objcStream, /\nI/);
+  assert.match(objcStream, /\nJ/);
+  assert.match(objcStream, /\nK/);
+  assert.match(objcStream, /\nR/);
+  const objcPath = resolve(directory, "objc.zfdcl");
+  writeFileSync(objcPath, objcStream);
+  const objcExecution = spawnSync(
+    executable,
+    [objcPath, "objc"],
+    { encoding: "utf8" },
+  );
+  assert.equal(objcExecution.status, 0, objcExecution.stderr);
+
+  const cppFixture = resolve(projectRoot, "tests/fixtures/foreign-values.hpp");
+  const cppStream = resolveForeignFunctionDeclarationStreams(
+    [{ ...objcImport, header: basename(cppFixture) }],
+    fixture,
+    [dirname(cppFixture)],
+  ).get("native");
+  assert.ok(cppStream);
+  assert.match(cppStream, /\nX/);
+  assert.match(cppStream, /\nY/);
+  const cppPath = resolve(directory, "cpp.zfdcl");
+  writeFileSync(cppPath, cppStream);
+  const cppExecution = spawnSync(executable, [cppPath, "cpp"], { encoding: "utf8" });
+  assert.equal(cppExecution.status, 0, cppExecution.stderr);
+
+  const contractFixture = resolve(
+    projectRoot,
+    "tests/fixtures/self-host-foreign-contracts.zs",
+  );
+  const contractEmission = spawnSync(
+    process.execPath,
+    [cli, "self-host-emit", contractFixture],
+    // The fixture pulls in most of the frontend: its C passed 16 MiB.
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.equal(contractEmission.status, 0, contractEmission.stderr);
+  assert.match(contractEmission.stdout, /parseForeignContracts/);
+  assert.match(contractEmission.stdout, /normalizeForeignContracts/);
+  const contractExecutable = resolve(directory, "foreign-contracts");
+  const contractCompilation = spawnSync(
+    "clang",
+    [
+      "-x",
+      "c",
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-",
+      "-o",
+      contractExecutable,
+    ],
+    { encoding: "utf8", input: contractEmission.stdout },
+  );
+  assert.equal(contractCompilation.status, 0, contractCompilation.stderr);
+  const objcContractPath = resolve(directory, "objc-registration-wire.h.zd");
+  writeFileSync(
+    objcContractPath,
+    [
+      'declare module "objc-registration-wire.h" {',
+      "  export type ZPropertyOwner on thread.main;",
+      "  export function ZRegistrationOwner.fetchValue(move completionHandler: _): _ {",
+      "    callback completionHandler {",
+      "      thread any;",
+      "      invoked once;",
+      "    }",
+      "    async completionHandler;",
+      "  }",
+      "  export function ZRegistrationOwner.fetchValueOrError(move completionHandler: _): _ {",
+      "    callback completionHandler {",
+      "      thread any;",
+      "      invoked once;",
+      "    }",
+      "    async completionHandler(value, error) {",
+      "      return value;",
+      "      throw error;",
+      "    }",
+      "  }",
+      "  export function ZRegistrationOwner.fetchOwner(move completionHandler: _): _ {",
+      "    callback completionHandler {",
+      "      thread any;",
+      "      invoked once;",
+      "    }",
+      "    async completionHandler;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const objcSourcePath = resolve(directory, "objc-semantic-input.zs");
+  writeFileSync(
+    objcSourcePath,
+    [
+      'import native from "objc-registration-wire.h";',
+      'import objc from "std/objc";',
+      "",
+      "class Handler implements native.ZRegistrationHandler {",
+      "  function receive(in owner: native.ZRegistrationOwner, value: i32): void as \"registrationOwner:didReceiveValue:\" {",
+      "    if (value == -1) owner.removeHandlerForName(\"never\");",
+      "  }",
+      "}",
+      "",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "  const handler = new Handler({});",
+      "  const registration = objc.register({",
+      '    add: owner.addHandler(handler, "zapp"),',
+      '    remove: owner.removeHandlerForName("zapp"),',
+      "  });",
+      "  return registration;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const objcContractExecution = spawnSync(
+    contractExecutable,
+    [
+      objcPath,
+      objcContractPath,
+      objcSourcePath,
+      "objc",
+      resolve(directory, "objc-registration.m"),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcContractExecution.status,
+    0,
+    objcContractExecution.stderr,
+  );
+  const objcRegistrationEmission = readFileSync(
+    resolve(directory, "objc-registration.m"),
+    "utf8",
+  );
+  assert.match(
+    objcRegistrationEmission,
+    /@interface ZObjCProtocolAdapter_Handler : NSObject <ZRegistrationHandler>/,
+  );
+  assert.match(
+    objcRegistrationEmission,
+    /_z_owner = Z_Handler_retain\(owner\)/,
+  );
+  assert.match(
+    objcRegistrationEmission,
+    /\[_z_object addHandler:_z_adapter name:argument_1\]/,
+  );
+  assert.match(
+    objcRegistrationEmission,
+    /\[_z_object removeHandlerForName:_z_stored_1\]/,
+  );
+  const objcRuntimeStub = resolve(directory, "objc-runtime-stub.h");
+  writeFileSync(
+    objcRuntimeStub,
+    // Use the SDK identity: async output may also include libdispatch, whose
+    // OS-object declarations import NSObject themselves.
+    '#import <Foundation/NSObject.h>\n',
+  );
+  const objcRegistrationCompilation = spawnSync(
+    "clang",
+    [
+      "-x",
+      "objective-c",
+      "-fobjc-arc",
+      "-fsyntax-only",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-include",
+      objcRuntimeStub,
+      resolve(directory, "objc-registration.m"),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcRegistrationCompilation.status,
+    0,
+    objcRegistrationCompilation.stderr,
+  );
+  const objcDirectSourcePath = resolve(directory, "objc-direct-input.zs");
+  writeFileSync(
+    objcDirectSourcePath,
+    [
+      'import native from "objc-registration-wire.h";',
+      "",
+      "function main(): i32 on thread.main {",
+      "  const owner = native.ZRegistrationOwner.sharedOwner();",
+      '  owner.removeHandlerForName("zapp");',
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const objcDirectEmissionPath = resolve(directory, "objc-direct.m");
+  const objcDirectExecution = spawnSync(
+    contractExecutable,
+    [
+      objcPath,
+      objcContractPath,
+      objcDirectSourcePath,
+      "objc-direct",
+      objcDirectEmissionPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(objcDirectExecution.status, 0, objcDirectExecution.stderr);
+  const objcDirectEmission = readFileSync(objcDirectEmissionPath, "utf8");
+  assert.match(
+    objcDirectEmission,
+    /#include "objc-registration-wire\.h"/,
+  );
+  assert.match(objcDirectEmission, /\[ZRegistrationOwner sharedOwner\]/);
+  assert.match(
+    objcDirectEmission,
+    /ZRegistrationOwner \* const owner = \[ZRegistrationOwner sharedOwner\]/,
+  );
+  assert.match(
+    objcDirectEmission,
+    /\[owner removeHandlerForName: "zapp"\]/,
+  );
+  const objcDirectCompilation = spawnSync(
+    "clang",
+    [
+      "-x",
+      "objective-c",
+      "-fobjc-arc",
+      "-fsyntax-only",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      objcDirectEmissionPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcDirectCompilation.status,
+    0,
+    objcDirectCompilation.stderr,
+  );
+  const objcNullableGuardSourcePath = resolve(
+    directory,
+    "objc-nullable-guard-input.zs",
+  );
+  writeFileSync(
+    objcNullableGuardSourcePath,
+    [
+      'import native from "objc-registration-wire.h";',
+      "",
+      "function main(): i32 on thread.main {",
+      "  const first: native.ZRegistrationOwner | null = native.ZRegistrationOwner.maybeOwner();",
+      "  const second: native.ZRegistrationOwner | null = native.ZRegistrationOwner.maybeOwner();",
+      "  if (first == null || second == null) return 0;",
+      "  return first.compareOwner(second);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const objcNullableGuardEmissionPath = resolve(
+    directory,
+    "objc-nullable-guard.m",
+  );
+  const objcNullableGuardExecution = spawnSync(
+    contractExecutable,
+    [
+      objcPath,
+      objcContractPath,
+      objcNullableGuardSourcePath,
+      "objc-direct",
+      objcNullableGuardEmissionPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcNullableGuardExecution.status,
+    0,
+    objcNullableGuardExecution.stderr,
+  );
+  const objcNullableGuardEmission = readFileSync(
+    objcNullableGuardEmissionPath,
+    "utf8",
+  );
+  assert.match(
+    objcNullableGuardEmission,
+    /\[first compareOwner: second\]/,
+  );
+  const objcNullableGuardCompilation = spawnSync(
+    "clang",
+    [
+      "-x",
+      "objective-c",
+      "-fobjc-arc",
+      "-fsyntax-only",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      objcNullableGuardEmissionPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcNullableGuardCompilation.status,
+    0,
+    objcNullableGuardCompilation.stderr,
+  );
+  const objcAsyncObjectSourcePath = resolve(
+    directory,
+    "objc-async-object-input.zs",
+  );
+  writeFileSync(
+    objcAsyncObjectSourcePath,
+    [
+      'import native from "objc-registration-wire.h";',
+      'import { thread } from "std/thread";',
+      "",
+      "type OwnerOperation = async () => i32 on thread.main;",
+      "",
+      "async function compareOwners(): i32 on thread.main {",
+      "  const owner = native.ZRegistrationOwner.sharedOwner();",
+      "  const received = await owner.fetchOwner();",
+      "  return owner.compareOwner(received);",
+      "}",
+      "",
+      "function ownerOperation(): OwnerOperation on thread.main {",
+      "  const operation: OwnerOperation = async () => await compareOwners();",
+      "  return operation;",
+      "}",
+      "",
+      "async function main(): i32 on thread.main {",
+      "  const operation = ownerOperation();",
+      "  return await operation();",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const objcAsyncObjectEmissionPath = resolve(
+    directory,
+    "objc-async-object.m",
+  );
+  const objcAsyncObjectExecution = spawnSync(
+    contractExecutable,
+    [
+      objcPath,
+      objcContractPath,
+      objcAsyncObjectSourcePath,
+      "objc-direct",
+      objcAsyncObjectEmissionPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcAsyncObjectExecution.status,
+    0,
+    objcAsyncObjectExecution.stderr,
+  );
+  const objcAsyncObjectEmission = readFileSync(
+    objcAsyncObjectEmissionPath,
+    "utf8",
+  );
+  assert.match(
+    objcAsyncObjectEmission,
+    /extern void objc_storeStrong\(id __strong \*location, id value\)/,
+  );
+  assert.match(
+    objcAsyncObjectEmission,
+    /z_stage1_objc_store_strong\(destination, z_stage1_objc_take\(&frame->result\)\)/,
+  );
+  assert.match(
+    objcAsyncObjectEmission,
+    /z_stage1_objc_store_strong\(\(void \*\)&_z_stage1_frame_binding_received, nil\)/,
+  );
+  assert.doesNotMatch(
+    objcAsyncObjectEmission,
+    /memcpy\(destination, \(const void \*\)&result, sizeof\(result\)\)/,
+  );
+  const objcAsyncObjectCompilation = spawnSync(
+    "clang",
+    [
+      "-x",
+      "objective-c",
+      "-fobjc-arc",
+      "-fsyntax-only",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-include",
+      objcRuntimeStub,
+      objcAsyncObjectEmissionPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcAsyncObjectCompilation.status,
+    0,
+    objcAsyncObjectCompilation.stderr,
+  );
+  const objcProtocolNegativePath = resolve(
+    directory,
+    "objc-protocol-negative.zs",
+  );
+  writeFileSync(
+    objcProtocolNegativePath,
+    [
+      'import native from "objc-registration-wire.h";',
+      'import objc from "std/objc";',
+      "",
+      "class Handler {",
+      "}",
+      "",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "  const handler = new Handler({});",
+      "  const registration = objc.register({",
+      '    add: owner.addHandler(handler, "zapp"),',
+      '    remove: owner.removeHandlerForName("zapp"),',
+      "  });",
+      "  return registration;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const objcProtocolNegative = spawnSync(
+    contractExecutable,
+    [
+      objcPath,
+      objcContractPath,
+      objcProtocolNegativePath,
+      "objc-protocol-negative",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcProtocolNegative.status,
+    0,
+    objcProtocolNegative.stderr,
+  );
+  const objcTeardownNegativePath = resolve(
+    directory,
+    "objc-teardown-negative.zs",
+  );
+  writeFileSync(
+    objcTeardownNegativePath,
+    [
+      'import native from "objc-registration-wire.h";',
+      'import objc from "std/objc";',
+      "",
+      "class Handler implements native.ZRegistrationHandler {",
+      "}",
+      "",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "  const handler = new Handler({});",
+      "  const registration = objc.register({",
+      '    add: owner.addHandler(handler, "zapp"),',
+      '    remove: owner.removeHandlerForName("other"),',
+      "  });",
+      "  return registration;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const objcTeardownNegative = spawnSync(
+    contractExecutable,
+    [
+      objcPath,
+      objcContractPath,
+      objcTeardownNegativePath,
+      "objc-teardown-negative",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    objcTeardownNegative.status,
+    0,
+    objcTeardownNegative.stderr,
+  );
+  const contractPath = resolve(
+    projectRoot,
+    "tests/fixtures/foreign-functions-only.h.zd",
+  );
+  const emittedForeignPath = resolve(directory, "foreign-application.c");
+  const contractExecution = spawnSync(
+    contractExecutable,
+    [
+      clangPath,
+      contractPath,
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      emittedForeignPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(contractExecution.status, 0, contractExecution.stderr);
+  const emittedForeignSource = readFileSync(emittedForeignPath, "utf8");
+  assert.match(
+    emittedForeignSource,
+    /#include "foreign-functions-only\.h"/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /status = z_foreign_status\(parameter_0\);/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /status == Z_FOREIGN_OK \|\| status == Z_FOREIGN_RETRY/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /status = z_foreign_enum_status\(parameter_0\);/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /status == Z_FOREIGN_ENUM_OK/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /ZForeignStatus status = z_foreign_enum_status\(parameter_0\);/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /typedef struct Z___z_Result_void_ZForeignStatus/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /ZForeignStatus failure;/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /z_foreign_status_code\(Z_FOREIGN_ENUM_OK\)/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /z_foreign_status_code\(Z_FOREIGN_ENUM_FAILED\)/,
+  );
+  assert.match(
+    emittedForeignSource,
+    /z_foreign_text_length\(z_stage1_string_cstring\(label\)\)/,
+  );
+  assert.doesNotMatch(emittedForeignSource, /native\.z_foreign_add/);
+  const foreignApplication = resolve(directory, "foreign-application");
+  const foreignApplicationCompilation = spawnSync(
+    "clang",
+    [
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-I",
+      resolve(projectRoot, "tests/fixtures"),
+      emittedForeignPath,
+      resolve(projectRoot, "tests/fixtures/foreign-functions-only.c"),
+      "-o",
+      foreignApplication,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    foreignApplicationCompilation.status,
+    0,
+    foreignApplicationCompilation.stderr,
+  );
+  const foreignApplicationExecution = spawnSync(
+    foreignApplication,
+    [],
+    { encoding: "utf8" },
+  );
+  assert.equal(foreignApplicationExecution.status, 42);
+
+  const wrongForeignArityPath = resolve(directory, "wrong-foreign-arity.zs");
+  writeFileSync(
+    wrongForeignArityPath,
+    [
+      'import { z_foreign_add as add } from "foreign-functions-only.h";',
+      "function main(): i32 {",
+      "  return add(1);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const wrongForeignArity = spawnSync(
+    contractExecutable,
+    [clangPath, contractPath, wrongForeignArityPath, emittedForeignPath],
+    { encoding: "utf8" },
+  );
+  assert.equal(wrongForeignArity.status, 3);
+
+  const unhandledForeignStatusPath = resolve(
+    directory,
+    "unhandled-foreign-status.zs",
+  );
+  writeFileSync(
+    unhandledForeignStatusPath,
+    [
+      'import { z_foreign_status as status } from "foreign-functions-only.h";',
+      "function main(): i32 {",
+      "  status(0);",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const unhandledForeignStatus = spawnSync(
+    contractExecutable,
+    [clangPath, contractPath, unhandledForeignStatusPath, emittedForeignPath],
+    { encoding: "utf8" },
+  );
+  assert.equal(unhandledForeignStatus.status, 3);
+
+  const invalidForeignEnumPath = resolve(
+    directory,
+    "invalid-foreign-enum.zs",
+  );
+  writeFileSync(
+    invalidForeignEnumPath,
+    readFileSync(
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      "utf8",
+    ).replace(
+      "native.z_foreign_status_code(native.Z_FOREIGN_ENUM_OK)",
+      "native.z_foreign_status_code(0)",
+    ),
+  );
+  const invalidForeignEnum = spawnSync(
+    contractExecutable,
+    [clangPath, contractPath, invalidForeignEnumPath, emittedForeignPath],
+    { encoding: "utf8" },
+  );
+  assert.equal(invalidForeignEnum.status, 3, invalidForeignEnum.stderr);
+
+  const unsupportedContractPath = resolve(directory, "unsupported.zd");
+  writeFileSync(
+    unsupportedContractPath,
+    readFileSync(contractPath, "utf8").replace(
+      "): _;",
+      "): _ { owned; }",
+    ),
+  );
+  const unsupportedContract = spawnSync(
+    contractExecutable,
+    [
+      clangPath,
+      unsupportedContractPath,
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      emittedForeignPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(unsupportedContract.status, 3);
+
+  const incompleteStatusContractPath = resolve(
+    directory,
+    "incomplete-status.zd",
+  );
+  writeFileSync(
+    incompleteStatusContractPath,
+    readFileSync(contractPath, "utf8").replace(
+      "    success Z_FOREIGN_OK;\n    success Z_FOREIGN_RETRY;\n",
+      "",
+    ),
+  );
+  const incompleteStatusContract = spawnSync(
+    contractExecutable,
+    [
+      clangPath,
+      incompleteStatusContractPath,
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      emittedForeignPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(incompleteStatusContract.status, 3);
+
+  const unknownStatusContractPath = resolve(directory, "unknown-status.zd");
+  writeFileSync(
+    unknownStatusContractPath,
+    readFileSync(contractPath, "utf8").replace(
+      "Z_FOREIGN_OK",
+      "Z_FOREIGN_MISSING",
+    ),
+  );
+  const unknownStatusContract = spawnSync(
+    contractExecutable,
+    [
+      clangPath,
+      unknownStatusContractPath,
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      emittedForeignPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(unknownStatusContract.status, 3);
+
+  const mismatchedStatusContractPath = resolve(
+    directory,
+    "mismatched-status.zd",
+  );
+  writeFileSync(
+    mismatchedStatusContractPath,
+    readFileSync(contractPath, "utf8").replace(
+      "Z_FOREIGN_OK",
+      "Z_FOREIGN_UNSIGNED",
+    ),
+  );
+  const mismatchedStatusContract = spawnSync(
+    contractExecutable,
+    [
+      clangPath,
+      mismatchedStatusContractPath,
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      emittedForeignPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(mismatchedStatusContract.status, 3);
+
+  const mismatchedEnumStatusContractPath = resolve(
+    directory,
+    "mismatched-enum-status.zd",
+  );
+  writeFileSync(
+    mismatchedEnumStatusContractPath,
+    readFileSync(contractPath, "utf8").replace(
+      "Z_FOREIGN_ENUM_OK",
+      "Z_FOREIGN_OK",
+    ),
+  );
+  const mismatchedEnumStatusContract = spawnSync(
+    contractExecutable,
+    [
+      clangPath,
+      mismatchedEnumStatusContractPath,
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      emittedForeignPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(mismatchedEnumStatusContract.status, 3);
+
+  const geometryStream = resolveForeignFunctionDeclarationStreams(
+    [{
+      ...foreignImport,
+      header: "geometry.h",
+    }],
+    fixture,
+    [resolve(projectRoot, "tests/fixtures")],
+  );
+  const geometryDeclarations = geometryStream.get("native");
+  assert.ok(geometryDeclarations);
+  const geometryTypeRecords = geometryDeclarations
+    .split("\n")
+    .filter((record) => record.startsWith("T"));
+  assert.equal(
+    geometryTypeRecords.filter((record) => /ZDirection/.test(record)).length,
+    1,
+  );
+  assert.equal(
+    geometryTypeRecords.filter((record) => /ZPoint/.test(record)).length,
+    1,
+  );
+  assert.equal(
+    geometryTypeRecords.filter(
+      (record) => /scalar/.test(record) && /ZIdentifier/.test(record),
+    ).length,
+    1,
+  );
+  assert.ok(
+    geometryDeclarations
+      .split("\n")
+      .some((record) => record.startsWith("D") && /x/.test(record)),
+  );
+
+  if (process.platform === "darwin") {
+    const objcBlocks = spawnSync(
+      process.execPath,
+      [
+        cli,
+        "run",
+        resolve(projectRoot, "tests/fixtures/objc-block-native.zs"),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(objcBlocks.status, 0, objcBlocks.stderr);
+  }
+
+  const truncatedPath = resolve(directory, "truncated.zfdcl");
+  writeFileSync(truncatedPath, encoded.slice(0, -2));
+  const truncated = spawnSync(executable, [truncatedPath], { encoding: "utf8" });
+  assert.equal(truncated.status, 3, truncated.stderr);
+}, 240_000);
+
+// The standalone native driver, built once and shared by the tests below. Each
+// test asks for it, so any one of them can run alone.
+let standaloneDriverBuild: ReturnType<typeof buildStandaloneDriver> | undefined;
+function standaloneDriver() {
+  standaloneDriverBuild ??= buildStandaloneDriver();
+  return standaloneDriverBuild;
+}
+function buildStandaloneDriver() {
+  const driverSource = resolve(projectRoot, "compiler/driver/main.zs");
+  const directory = mkdtempSync("/tmp/z-self-host-native-compiler-");
+  const driver = resolve(directory, "z-native");
+  // Copy the bootstrap's z when it was built from these sources: its C is
+  // Stage 0's emission, so it is the driver this would build. Only z, not its
+  // adjacent adapter: these tests use compiler/bin's adapter on PATH.
+  const bootstrapped = currentBootstrap();
+  let driverEmission: { readonly stdout: string };
+  if (bootstrapped) {
+    copyFileSync(bootstrapped.z, driver);
+    chmodSync(driver, 0o755);
+    driverEmission = { stdout: readFileSync(bootstrapped.c, "utf8") };
+  } else {
+    const emission = spawnSync(
+      process.execPath,
+      [cli, "self-host-emit", driverSource],
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    );
+    assert.equal(emission.status, 0, emission.stderr);
+    const driverCompilation = spawnSync(
+      "clang",
+      ["-x", "c", "-std=c11", "-O2", "-DNDEBUG", "-Wall", "-Wextra", "-Werror", "-", "-o", driver],
+      { encoding: "utf8", input: emission.stdout },
+    );
+    assert.equal(driverCompilation.status, 0, driverCompilation.stderr);
+    driverEmission = emission;
+  }
+  // An installed z has its standard library beside it; std/json is source.
+  cpSync(resolve(projectRoot, "stdlib"), resolve(directory, "stdlib"), { recursive: true });
+  const foreignAdapterEnvironment = {
+    ...process.env,
+    PATH: `${resolve(projectRoot, "compiler/bin")}${delimiter}${process.env.PATH ?? ""}`,
+  };
+  return { driverSource, driverEmission, directory, driver, foreignAdapterEnvironment };
+}
+
+test("emits and compiles the standalone native driver", () => {
+  const { driverEmission } = standaloneDriver();
+  assert.match(driverEmission.stdout, /Z___z_Result_void_String _z_function_\d+_loadModule\(/);
+  assert.match(driverEmission.stdout, /Z___z_Result_String_String _z_function_\d+_emitModulesC\(/);
+  assert.match(driverEmission.stdout, /z_stage1_fs_lock\(/);
+  assert.match(driverEmission.stdout, /z_stage1_fs_replace\(/);
+  assert.match(driverEmission.stdout, /Z_FsLock_deinit\(&\(cacheLock\)\)/);
+  assert.match(driverEmission.stdout, /z_stage1_fs_real_path\(/);
+  assert.match(driverEmission.stdout, /Z_STRING_LITERAL\("-O2"\)/);
+  assert.match(driverEmission.stdout, /Z_STRING_LITERAL\("-DNDEBUG"\)/);
+}, 300_000);
+
+test("builds a library and plain fixtures through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  exerciseGeneratedAdapterLinking([driver]);
+  const sharedRootProject = resolve(directory, "shared-root-project");
+  mkdirSync(sharedRootProject);
+  for (const file of ["library.zs", "z.json", "consumer.c"]) {
+    copyFileSync(
+      resolve(projectRoot, "tests/fixtures/shareable-once-library", file),
+      resolve(sharedRootProject, file),
+    );
+  }
+  const sharedRootBuild = spawnSync(driver, ["build", sharedRootProject, "--release"], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedRootBuild.status, 0, sharedRootBuild.stderr || String(sharedRootBuild.error));
+  const sharedRootConsumer = resolve(sharedRootProject, "consumer");
+  const sharedRootCompilation = spawnSync("clang", [
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+    "-I", resolve(sharedRootProject, "build"), resolve(sharedRootProject, "consumer.c"),
+    resolve(sharedRootProject, "build/libshared_root.a"), "-o", sharedRootConsumer,
+  ], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(sharedRootCompilation.status, 0, sharedRootCompilation.stderr);
+  const sharedRootRun = spawnSync(sharedRootConsumer, [], {
+    encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedRootRun.status, 0, sharedRootRun.stderr || String(sharedRootRun.error));
+  assert.equal(sharedRootRun.stdout, "released shared root\nworker-first lifecycle ok\n");
+
+  // A shared root cannot erase an unrelated main-bound requirement in the library.
+  const sharedRootEntry = resolve(sharedRootProject, "library.zs");
+  writeFileSync(sharedRootEntry, readFileSync(sharedRootEntry, "utf8")
+    + "\nclass MainIdentity on thread.main { readonly value: i32; }\n");
+  const mixedRootBuild = spawnSync(driver, ["build", sharedRootProject], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mixedRootBuild.status, 0, mixedRootBuild.stderr || String(mixedRootBuild.error));
+  const mixedRootHeader = readFileSync(resolve(sharedRootProject, "build/shared_root.h"), "utf8");
+  assert.match(mixedRootHeader, /SHARED_ROOT_RUNTIME_REQUIRES_MAIN_THREAD 1/);
+  assert.match(mixedRootHeader, /SHARED_ROOT_RUNTIME_REQUIRES_ENQUEUE_RELEASE 1/);
+  // Flags after `--` reach the C compiler and belong to the build cache key, so a
+  // flagged build neither reuses the plain artifact nor poisons the next plain one.
+  const rejectedFlagBuild = spawnSync(driver, ["build", sharedRootProject, "--", "-fthis-flag-does-not-exist"], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.notEqual(rejectedFlagBuild.status, 0);
+  assert.match(`${rejectedFlagBuild.stderr}${rejectedFlagBuild.stdout}`, /unknown argument/);
+  const flaggedBuild = spawnSync(driver, ["build", sharedRootProject, "--", "-DZ_EXTRA_FLAG_PROBE=1"], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(flaggedBuild.status, 0, flaggedBuild.stderr || String(flaggedBuild.error));
+  assert.doesNotMatch(flaggedBuild.stdout, /cache hit/);
+  const plainAfterFlagged = spawnSync(driver, ["build", sharedRootProject], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(plainAfterFlagged.status, 0, plainAfterFlagged.stderr || String(plainAfterFlagged.error));
+  assert.doesNotMatch(plainAfterFlagged.stdout, /cache hit/);
+
+  const readonlyLengthFixture = resolve(projectRoot, "tests/fixtures/self-host-emit-readonly-collection-length.zs");
+  for (const operation of ["check", "metadata", "run"]) {
+    const result = spawnSync(driver, [operation, readonlyLengthFixture], {
+      encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+    if (operation === "run") {
+      assert.equal(result.stdout.replace(/^compiled [^\n]*\n/, ""),
+        "callback 2/1/2\nviews 2/1/2\ncopy 2; original 2\ndetached kept\ncustom ordinary field\n");
+    }
+  }
+  const contentHashRun = spawnSync(
+    driver,
+    [
+      "run",
+      resolve(projectRoot, "tests/fixtures/self-host-content-hash.zs"),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(contentHashRun.status, 0, contentHashRun.stderr);
+
+  // C variadic calls: promoted scalars, String and template text lent as
+  // cstrings, and fixed-array length, with Stage 0's output and diagnostics.
+  const variadicFixture = resolve(projectRoot, "tests/fixtures/native-variadic-calls.zs");
+  const variadicExpected = "plain\n3 1.5 0.5 1\nzed|literal|tmpl3\n7 -2147483647 4 4\nloop 0;loop 1;loop 2;\n";
+  const stage0Variadic = spawnSync(process.execPath, [cli, "run", variadicFixture], { encoding: "utf8" });
+  assert.equal(stage0Variadic.status, 0, stage0Variadic.stderr);
+  assert.equal(stage0Variadic.stdout, variadicExpected);
+  const variadicProgram = resolve(directory, "variadic");
+  const variadicBuild = spawnSync(driver, ["build", variadicFixture, variadicProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(variadicBuild.status, 0, variadicBuild.stderr);
+  // Each loop iteration's template temporary is destroyed exactly once.
+  const sanitizedVariadic = resolve(directory, "variadic-sanitized");
+  const sanitizedVariadicBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${variadicProgram}.c`, "-o", sanitizedVariadic,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedVariadicBuild.status, 0, sanitizedVariadicBuild.stderr);
+  for (const program of [variadicProgram, sanitizedVariadic]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, variadicExpected);
+  }
+  const variadicRejections: [string, string][] = [
+    ["stdio.printf();", 'C function "printf" expects at least 1 argument(s), found 0'],
+    ['stdio.printf("%d", Point({ x: 1 }));', 'unsupported variadic argument type Point for C function "printf"'],
+    ['stdio.printf("%d", inout counter);', "inout is only valid for a classified imported C record-pointer parameter"],
+    ['stdio.printf("%lld", 5000000000);', "variadic integer literal 5000000000 does not fit default i32; bind it to an explicit integer type first"],
+  ];
+  const variadicRejection = resolve(directory, "variadic-rejection.zs");
+  for (const [statement, message] of variadicRejections) {
+    writeFileSync(variadicRejection, [
+      'import stdio from "stdio.h";',
+      "struct Point { x: i32; }",
+      "function main(): i32 {",
+      "  let counter: i32 = 1;",
+      `  ${statement}`,
+      "  return counter - 1;",
+      "}",
+      "",
+    ].join("\n"));
+    const stage0Rejection = spawnSync(process.execPath, [cli, "check", variadicRejection], { encoding: "utf8" });
+    const nativeRejection = spawnSync(driver, ["check", variadicRejection], {
+      encoding: "utf8", env: foreignAdapterEnvironment,
+    });
+    for (const [tier, result] of [["stage0", stage0Rejection], ["native", nativeRejection]] as const) {
+      assert.equal(result.status, 1, `${tier}: ${statement}`);
+      assert.ok(result.stderr.includes(`5:`) && result.stderr.includes(message), `${tier}: ${result.stderr}`);
+    }
+  }
+
+  // Programs the parity census found broken natively now match Stage 0:
+  // destructor lifetimes, view results and captures, literal conversions,
+  // exported enum aliases, imported frameworks, and objc.connect closures.
+}, 300_000);
+
+test("runs the parity fixtures identically through Stage 0 and the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const parityRuns = [
+    "tests/fixtures/native-ownership-lifetimes.zs",
+    "tests/fixtures/native-view-results.zs",
+    "tests/fixtures/native-numeric-conversion-literals.zs",
+    "tests/fixtures/native-exported-enum-alias/main.zs",
+    "tests/fixtures/self-host-imported-function-value",
+    "tests/fixtures/objc-class-protocol-collision.zs",
+    "tests/fixtures/objc-notification-main-callback.zs",
+    "tests/fixtures/objc-connection-array.zs",
+    "examples/language/ownership/consuming-methods.zs",
+    "examples/language/ownership/replacement.zs",
+    "examples/language/ownership/optional-views.zs",
+    "examples/language/ownership/parameter-views.zs",
+    "examples/interop/c/native-out.zs",
+    "examples/interop/c/deployment-target",
+    // Native crashes the census found, now executed.
+    "examples/interop/objc/target-action.zs",
+    "tests/fixtures/objc-autorelease-pool.zs",
+    "tests/fixtures/self-host-program-metadata-alias-constructor.zs",
+    "tests/fixtures/native-imported-callable-alias/main.zs",
+    // Copyable C++ values: inline storage, constructors, static and member
+    // calls, with C++ copy and destruction counts matching Stage 0.
+    "examples/interop/cpp/foreign-values.zs",
+    "examples/interop/cpp/cpp-callables.zs",
+    // Move-only C++ values: std::move at Z move points and C++ references,
+    // with C++ move counts matching Stage 0.
+    "examples/interop/cpp/cpp-move-only.zs",
+    "examples/interop/cpp/cpp-references.zs",
+    "tests/fixtures/native-cpp-option.zs",
+    "examples/language/collections/map-native-values.zs",
+    "examples/interop/cpp/cpp-arena.zs",
+    "examples/applications/document-workspace/main.zs",
+    "tests/fixtures/native-element-mutation.zs",
+    "tests/fixtures/native-view-receiver.zs",
+    // C++ values in general async frames: parameters, locals, results,
+    // `try` propagation, borrows, and cancellation release.
+    "examples/async/async-native-parameters.zs",
+    "examples/async/async-native-ownership.zs",
+    "examples/async/async-native-aggregate.zs",
+    "examples/async/async-borrowing.zs",
+    "examples/async/async-caller-cancellation.zs",
+    // Synchronous generators: lazy start, `next()` steps, `for...of`,
+    // completion values, thrown errors, and owner release on completion or drop.
+    "examples/language/control-flow/generators.zs",
+    "examples/language/control-flow/generator-return.zs",
+    "examples/language/control-flow/generator-throws.zs",
+    "tests/fixtures/native-generator-frames.zs",
+    // Async generators: persistent stream frames stepped by `await next()`
+    // and `for await`, typed errors, and owner release on finish or drop.
+    "examples/language/control-flow/async-generators.zs",
+    "examples/language/control-flow/async-for-await.zs",
+    "examples/language/control-flow/async-for-await-errors.zs",
+    "tests/fixtures/native-async-generator-frames.zs",
+    // `on thread.main` placement from `main`: placed calls, awaits, tasks, and
+    // `using` blocks run where they are, as in Stage 0.
+    "examples/async/executor-placement.zs",
+    "examples/async/appkit-main-result.zs",
+    "tests/fixtures/native-main-placement.zs",
+    // `thread.spawn` workers joined from async functions and general frames:
+    // results, typed errors, and cancelling joins.
+    "examples/async/thread-errors.zs",
+    "examples/async/thread-spawn.zs",
+    "tests/fixtures/native-frame-thread-awaits.zs",
+    // Async worker bodies run as lifted general frames on the worker's
+    // executor: awaits, delays, spawned children, owned captures, typed
+    // errors, and prompt cancellation of a sleeping worker.
+    "tests/fixtures/native-async-worker-frames.zs",
+    // Outside `main`, `await on thread.main { ... }` hops: the block runs as
+    // its own frame on the main executor and is awaited across executors,
+    // with copied captures, typed errors, and cancellation routed to main.
+    "examples/async/thread-affine-worker.zs",
+    "tests/fixtures/native-main-hops.zs",
+    // `await on thread.main f(...)` outside `main` hops too: synchronous,
+    // throwing, and main-affine looping callees, from main and a worker.
+    "tests/fixtures/native-main-hop-calls.zs",
+    "examples/async/thread-main-loop.zs",
+    // `task on thread.main ...` spawns a hopped child that its frame joins:
+    // from a synchronous worker body (lifted to a frame), an async worker, an
+    // ordinary async function, and `main` itself.
+    "examples/async/thread-main-placement.zs",
+    "tests/fixtures/native-main-task-hops.zs",
+    // A worker's placed child runs while `main` is inside the Darwin main
+    // run loop: work posted to the main executor also wakes the main queue.
+    "examples/async/darwin-main-run-loop.zs",
+    // A hopped block's `using (in|inout|move ...)` captures: the caller's
+    // storage is lent for the block, or the value moves to it.
+    "tests/fixtures/native-main-hop-capabilities.zs",
+    // A synchronous worker owns its captures: copies it may assign, and
+    // moved Array, String, TextBuffer, and aggregate owners released once.
+    "examples/async/thread-text.zs",
+    "examples/async/thread-transfer.zs",
+    "tests/fixtures/native-worker-owned-captures.zs",
+    // An expression-bodied worker's await is the worker's, also when the
+    // spawning function suspends in a frame of its own.
+    "tests/fixtures/native-worker-expression-frame.zs",
+    // A placed block with no declared result takes its final `select`'s type.
+    "tests/fixtures/native-main-select-results.zs",
+    // `TaskScope.schedule` with a synchronous operation: one job on the
+    // scope's executor, from main and from a worker thread.
+    "tests/fixtures/native-task-scope-sync-jobs.zs",
+    // A scheduled operation written as a block runs as a frame of its own;
+    // `await scope.close()` and `await scope.cancel()` suspend the function.
+    "tests/fixtures/native-async-block-operations.zs",
+    // Its frame captures main-bound classes, a generic instance among them,
+    // in a module whose first type is main-bound.
+    "tests/fixtures/native-async-block-class-captures.zs",
+    // `copy` of a generic struct instance, in a generic body and in plain code;
+    // the copy owns its own storage.
+    "tests/fixtures/native-generic-struct-copies.zs",
+    // A foreign thread's callbacks submit synchronous and block-bodied async
+    // operations to a named scope, after an explicit scope is cancelled.
+    "examples/async/task-scope-native-callback.zs",
+    // A block-bodied async closure is a reusable value: each call runs the
+    // block as a frame, and captured state carries over to the next call.
+    "tests/fixtures/native-async-block-closures.zs",
+    "tests/fixtures/native-async-inout-methods.zs",
+    "tests/fixtures/native-generic-inferred-types/main.zs",
+    "tests/fixtures/native-generic-private-argument/main.zs",
+    // A Mutex passed on by value moves to the callee, which drops it; a
+    // channel sender is shared, and the channel is released with its last
+    // holder.
+    "tests/fixtures/native-shared-handle-release.zs",
+    // A scope and its controls passed on, returned, and captured.
+    "tests/fixtures/native-scope-handle-references.zs",
+    // A named `async scope` owns a `TaskScope` handle: every way out of the
+    // scope joins its operations, and a throw or cancellation cancels them.
+    "tests/fixtures/native-async-named-scope.zs",
+    // A foreign thread's callback submits to a named scope that `main` joins.
+    "examples/async/foreign-thread-application-root.zs",
+    // `break` and `continue` join an `async scope`'s children before leaving it.
+    "tests/fixtures/native-async-scope-leave.zs",
+    // A function joins each `new TaskScope()` it created before it completes.
+    "tests/fixtures/native-async-owned-task-scope.zs",
+    // A failed `try` cancels and joins a named scope's operations; a `return`
+    // evaluates its value before the scope joins its children.
+    "tests/fixtures/native-async-scope-failure.zs",
+    // A class instance in an enum payload is shared with it, not moved.
+    "tests/fixtures/native-enum-class-payload.zs",
+    // `for` over any Slice and over a Set, and an object pattern over each
+    // element or Map entry.
+    "examples/language/control-flow/iteration.zs",
+    "examples/language/basics/array-destructuring.zs",
+    "examples/language/basics/destructuring.zs",
+    "examples/language/collections/map.zs",
+    "examples/language/collections/set.zs",
+    // Structs, enums, Options, and collections written in templates and to
+    // the console.
+    "tests/fixtures/native-format-values.zs",
+    "examples/language/basics/static-methods.zs",
+    "examples/language/modules/main.zs",
+    "examples/language/ownership/owned-enums.zs",
+    // `for ... else` and `while ... else` as the value of a binding.
+    "tests/fixtures/native-loop-values.zs",
+    "examples/language/control-flow/loop-expressions.zs",
+    // `if ... else` as the value of a binding or a return.
+    "tests/fixtures/native-if-values.zs",
+    "examples/language/control-flow/conditional-expressions.zs",
+    // C text: `cstring` template parts, a literal where C text is expected,
+    // a typed `String.from`, and a returned String lent to a C call.
+    "tests/fixtures/native-cstring-text.zs",
+    "examples/language/basics/strings.zs",
+    // `for` over a struct that implements `Iterator<T>`, stored and temporary.
+    "tests/fixtures/native-iterator-loops.zs",
+    "examples/language/control-flow/custom-iterator.zs",
+    // The saturating methods on every integer type at its bounds, and the
+    // wrapping methods on the widths the first tier left out.
+    "tests/fixtures/native-saturating-integers.zs",
+    "examples/language/basics/integer-safety.zs",
+    // A C scalar typedef is the number it names when an operator reads it.
+    "tests/fixtures/native-scalar-typedef-operators.zs",
+    "examples/interop/c/apple-groundwork.zs",
+    "examples/interop/c/foreign-types.zs",
+    // `copy` of a view copies what the view looks at.
+    "tests/fixtures/native-copy-through-view.zs",
+    "examples/language/ownership/copy-move.zs",
+    // An `if` value as a match arm's value, across two modules.
+    "examples/applications/project-index/smoke.zs",
+    // An array lent through `inout` to a Slice parameter.
+    "tests/fixtures/native-inout-slices.zs",
+    "examples/language/collections/slices.zs",
+    // Object patterns in match arms, borrowed and consuming, and a struct
+    // payload written as a bare object literal.
+    "tests/fixtures/native-match-object-patterns.zs",
+    "examples/language/control-flow/enum-patterns.zs",
+    // A class constructor that throws: what a failure releases, and in what
+    // order; a class field stored through `try`.
+    "tests/fixtures/native-throwing-constructors.zs",
+    "examples/language/basics/constructors.zs",
+    // A constructor body that uses collection and formatting helpers and a
+    // class declared after it.
+    "tests/fixtures/native-constructor-helpers.zs",
+    // Optional chaining: members and methods of stored, borrowed, and made
+    // receivers, views of stored values, chains, and calls that throw.
+    "tests/fixtures/native-optional-chaining.zs",
+    "examples/language/basics/optional-chaining.zs",
+    // A view of a number or boolean read as its value: operators, conditions,
+    // templates, typed bindings, and collection elements.
+    "tests/fixtures/native-scalar-view-values.zs",
+    // A `for` over a generator that yields owned values: the binding owns
+    // each value for one pass, however the pass ends, unless the body moved
+    // it; a generator the loop made is destroyed on an early exit.
+    "tests/fixtures/native-generator-owned-values.zs",
+    "tests/fixtures/iteration-arc-borrows.zs",
+    // The same for a struct that implements Iterator<T>.
+    "tests/fixtures/native-iterator-owned-values.zs",
+    // A generator that yields inside a `for` over a collection: the loop's
+    // position and binding stay in its frame between `next()` calls.
+    "tests/fixtures/native-generator-collection-loops.zs",
+    "examples/applications/source-inspector/generator-smoke.zs",
+    // A generator that yields inside a match arm: the arm's payload stays in
+    // its frame and is released once, however the arm is left.
+    "tests/fixtures/native-generator-match-arms.zs",
+    // `Option.some(value)` without type arguments takes its type from the
+    // enum payload, Array element, or Map value it is written into.
+    "tests/fixtures/native-option-storage-context.zs",
+    // A `for` over a collection in an async function: an async generator
+    // awaits and yields inside one, and one that does not suspend follows
+    // an `await`.
+    "tests/fixtures/native-async-collection-loops.zs",
+    "examples/language/control-flow/async-event-stream.zs",
+    // An object pattern over a generator's values, and patterns that read
+    // fields named like C keywords.
+    "tests/fixtures/native-generator-value-patterns.zs",
+    "tests/fixtures/field-hygiene-async.zs",
+    // An async function that yields to the scheduler with an owned result,
+    // owned parameters, or a typed error; `let` object destructuring.
+    "tests/fixtures/native-async-yield-owned-values.zs",
+    "tests/fixtures/async-owned-destructure.zs",
+    // A value-producing `if` in an async function: awaited conditions and
+    // branches, owned values, and one declared inside a loop or a branch.
+    "tests/fixtures/native-async-value-if.zs",
+    "examples/async/async-branch-expressions.zs",
+    // An array lent as an `inout` Slice to an awaited or spawned callee.
+    "tests/fixtures/native-async-lent-slices.zs",
+    "examples/async/async-slices.zs",
+    // C callbacks: a plain function pointer for a callback with no context
+    // parameter, and a stored function value lent as a call-scoped context.
+    "tests/fixtures/callbacks-inline.zs",
+    "tests/fixtures/callbacks-main.zs",
+    "examples/interop/c/callbacks.zs",
+    // A generic class or struct built inside a generic function, method, or
+    // static method: its own type parameter name, another name, nested, and
+    // named only in the body (never in the signature or at the call site).
+    "tests/fixtures/native-generic-aggregate-construction.zs",
+    // A class local pushed into an array is shared, not moved: its binding
+    // still releases it, so each object's deinit runs exactly once.
+    "tests/fixtures/native-array-push-class-release.zs",
+    // A function type spelled with a type parameter inside a generic function
+    // or method: no module names its concrete form, the instance does.
+    "tests/fixtures/native-generic-function-type-arguments.zs",
+    // A generic function, method, or static method calling a generic function
+    // whose type parameter has a different name.
+    "tests/fixtures/native-generic-relay-calls.zs",
+    // An optional field given an Option that is already built (a parameter,
+    // a local, a field, a call result) or a plain value to lift.
+    "tests/fixtures/native-optional-field-option-values.zs",
+    // Struct field defaults that call a static method, build a class, or
+    // build another struct; in a generic struct; and in an imported struct.
+    "tests/fixtures/native-field-default-calls.zs",
+    "tests/fixtures/native-field-default-imports/main.zs",
+    // An instance of a generic aggregate (Wire<String>) as the type argument
+    // of a generic function or method in another module, json.encode included.
+    "tests/fixtures/native-generic-instance-arguments/main.zs",
+    // json.encode from a generic body and json.decode of a named struct; the
+    // rejection loop below swaps in the types that have no derived codec.
+    "tests/fixtures/native-json-derivation-targets.zs",
+    // Three modules each declare a private class Node, a private generic
+    // class Pair, and a private struct Point, and build them by name.
+    "tests/fixtures/native-private-type-collisions/main.zs",
+    // f32(x) of an f64 the narrower type holds exactly.
+    "tests/fixtures/native-float-narrowing.zs",
+    // An object literal as the payload of an enum another module declares.
+    "tests/fixtures/native-imported-enum-payload-literals/main.zs",
+    // A module's private types, also named by another module, in the bodies
+    // of its generic methods, generic class, and generic function.
+    "tests/fixtures/native-private-types-in-generic-bodies/main.zs",
+    // Two modules export a class, a struct, a payload enum, and a generic
+    // struct under the same four names; a third exports one as an enum.
+    "tests/fixtures/native-exported-type-collisions/main.zs",
+    // A local in one declaration named like a function, a constant, or a
+    // differently typed local that a later declaration uses.
+    "tests/fixtures/native-binding-names-across-declarations.zs",
+    // A class holding an Option of itself, an enum payload that is the
+    // class holding the enum, and a struct held by the class it holds.
+    "tests/fixtures/native-class-optional-self.zs",
+    // Class references stored by fixed array literals: each is retained,
+    // where the array's cleanup used to release the source's own reference.
+    "tests/fixtures/native-fixed-array-class-elements.zs",
+    // A generic class or struct whose instance names itself in a field.
+    "tests/fixtures/native-generic-self-reference/main.zs",
+    // Generic instances named only by a field or payload type.
+    "tests/fixtures/native-generic-declared-instances/main.zs",
+    // Generic instances named only by a literal nested in a literal of an
+    // imported type: named, bare, `new`, and with inferred type arguments.
+    "tests/fixtures/native-generic-nested-literals/main.zs",
+    // Fixed array literals filling fields of imported structs, whose types
+    // reach lowering as emitted identities.
+    "tests/fixtures/native-fixed-array-imported-fields/main.zs",
+    // A function field called through a viewed owner: a view-returning
+    // method's result, and the payload `?.` borrows.
+    "tests/fixtures/native-function-field-viewed-owners.zs",
+    // Generic classes and structs whose instances name each other, within
+    // a module and across an import.
+    "tests/fixtures/native-mutual-generic-aggregates/main.zs",
+    // A function named by an identifier stored as a function value: pushed,
+    // given to an Array constructor, set in a Map, or made a payload.
+    "tests/fixtures/native-named-function-values/main.zs",
+    // A payload-free variant of an enum named through a namespace import,
+    // beside a field that shares the enum's name.
+    "tests/fixtures/native-namespace-enum-variants/main.zs",
+    // Types a module keeps private (a struct, an enum, a trait) reached
+    // through its exported functions, with a namespace import of it too.
+    "tests/fixtures/native-private-namespace-types/main.zs",
+    // A generic function or method of another module asks the derived JSON
+    // codecs for its own generic struct (`Wire<T>`); the inner demand was
+    // spelled as if in the asking module, which may have its own `Wire`.
+    "tests/fixtures/native-generic-json-across-modules/main.zs",
+    "tests/fixtures/native-generic-json-across-modules/nested.zs",
+    // A function demand records its arguments as the callee spells them; the
+    // aggregates its body builds were spelled again as if in the caller.
+    "tests/fixtures/native-generic-json-across-modules/qualified.zs",
+    // A generic class instance named only in a signature, whose field has a
+    // function type: the instance's layout used that type undeclared.
+    "tests/fixtures/native-generic-function-fields/main.zs",
+    "tests/fixtures/native-generic-function-fields/local.zs",
+    // An imported struct's optional field of a generic instance the caller
+    // never names, left out: its none was resolved again in the caller.
+    "tests/fixtures/native-imported-optional-generic-fields/main.zs",
+  ];
+  for (const entry of parityRuns) {
+    const path = resolve(projectRoot, entry);
+    const stage0Run = spawnSync(process.execPath, [cli, "run", path], { encoding: "utf8", timeout: 120_000 });
+    assert.equal(stage0Run.status, 0, `${entry} stage0: ${stage0Run.stderr}`);
+    const nativeRun = spawnSync(driver, ["run", path], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
+    assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
+  }
+  // A field default is checked where it is declared, with no locals in
+  // scope, as Stage 0 checks it.
+  const fieldDefaultSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-field-default-calls.zs"), "utf8");
+  const fieldDefaultVariant = resolve(directory, "field-default-variant.zs");
+  for (const [from, to, message] of [
+    ["low: i32 = 1;", 'low: i32 = "one";', "20:14: error: expected i32, found String"],
+    ["high: i32 = Limits.ceiling();", "high: i32 = low + 1;", "21:15: error: unknown name low"],
+    ["high: i32 = Limits.ceiling();", "high: i32 = missing();", "21:15: error: unknown name missing"],
+    ["count: i32 = seed() + 1;", 'count: i32 = "three";', "39:16: error: expected i32, found String"],
+  ]) {
+    assert.ok(fieldDefaultSource.includes(from), from);
+    writeFileSync(fieldDefaultVariant, fieldDefaultSource.replace(from, to));
+    const rejection = spawnSync(driver, ["check", fieldDefaultVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${fieldDefaultVariant}:${message}`), `${to}: ${rejection.stderr}`);
+  }
+  // A type parameter that only a function-typed argument could bind is not
+  // inferred, in either compiler; native gave the call no type and emitted
+  // its source as written, or stopped with an internal compiler error.
+  const uninferred = resolve(directory, "uninferred-type-parameter.zs");
+  for (const [call, message] of [
+    ["sync(\"save\", save)", '13:15: error: cannot infer type parameter "I" for "sync"; specify explicit type arguments'],
+    ["Holder.sync(\"save\", save)", '13:22: error: cannot infer type parameter "I" for "Holder.sync"; specify explicit type arguments'],
+    ["runIt(in note, save)", '13:15: error: cannot infer type parameter "O" for "runIt"; specify explicit type arguments'],
+  ]) {
+    writeFileSync(uninferred, [
+      "struct Note { title: String; }",
+      "function save(in note: Note): i32 { return 7; }",
+      "function sync<I, O>(name: String, handler: (in input: I) => O): String { return name; }",
+      "function runIt<I, O>(in input: I, handler: (in input: I) => O): boolean { return true; }",
+      "class Holder {",
+      "  static function sync<I, O>(name: String, handler: (in input: I) => O): String { return name; }",
+      "}",
+      "",
+      "",
+      "",
+      "function main(): i32 {",
+      "  const note = Note({ title: \"a\" });",
+      `  const got = ${call};`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const rejection = spawnSync(driver, ["check", uninferred], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${call}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${uninferred}:${message}`), `${call}: ${rejection.stderr}`);
+  }
+  // A name that is no variant of a source enum, also through a namespace
+  // import; native accepted it or stopped with an internal compiler error.
+  const unknownVariant = resolve(directory, "unknown-variant.zs");
+  for (const [binding, message] of [
+    ["const level = Level.middle;", '6:23: error: enum "Level" has no variant "middle"'],
+    ["const level: Level = Level.middle;", '6:30: error: enum "Level" has no variant "middle"'],
+    ["const shared = json.JsonValue.null;", '6:33: error: enum "json.JsonValue" has no variant "null"'],
+    ["const shared: json.JsonValue = json.JsonValue.null;", '6:49: error: enum "json.JsonValue" has no variant "null"'],
+  ]) {
+    writeFileSync(unknownVariant, [
+      "import json from \"std/json\";",
+      "",
+      "enum Level { low, high }",
+      "",
+      "function main(): i32 {",
+      `  ${binding}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const rejection = spawnSync(driver, ["check", unknownVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${binding}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${unknownVariant}:${message}`), `${binding}: ${rejection.stderr}`);
+  }
+  // Async code no native frame or tier takes is refused where it is
+  // written; lowering stopped with an internal compiler error. A
+  // main-thread function no frame takes; a frame's repeated binding.
+  const unframed = resolve(directory, "unframed-async.zs");
+  for (const [declaration, message] of [
+    ["async function start(in run: async (input: i32) => i32 on thread.main, input: i32): i32 on thread.main {\n"
+      + "  const loading = task run(input);\n  return await loading;\n}",
+      '6:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
+    ["async function twice(value: i32): i32 on thread.main { return value * 2; }\n"
+      + "async function pick(flag: boolean): i32 on thread.main {\n"
+      + "  if (flag) { const note = await twice(1); return note; }\n  const note = await twice(2);\n  return note;\n}",
+      '7:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+    ["function begin(tasks: TaskScope, flag: boolean): TaskControl on thread.main {\n"
+      + "  return tasks.schedule(thread.main, async move (): void => {\n    await delay(1);\n"
+      + "    if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
+      + "  });\n}",
+      '7:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+  ]) {
+    writeFileSync(unframed, [
+      "import console from \"std/console\";",
+      "import { thread } from \"std/thread\";",
+      "import { TaskControl, TaskScope } from \"std/async\";",
+      "import { delay } from \"std/time\";",
+      "",
+      declaration,
+      "",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const rejection = spawnSync(driver, ["check", unframed], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${declaration}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${unframed}:${message}`), `${declaration}: ${rejection.stderr}`);
+  }
+  // A type with no derived JSON codec is reported at the call that asked for
+  // it, as Stage 0 reports it when it emits; it was a C emission failure.
+  const jsonTargetSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-json-derivation-targets.zs"), "utf8");
+  const jsonTargetVariant = resolve(directory, "json-target-variant.zs");
+  for (const [from, to, message] of [
+    ["encodeOf(themed)", "encodeOf(styled)", '29:37: error: cannot derive JSON for "Styled" because field "mode" has unsupported type "Mode"'],
+    ["encodeOf(themed)", "encodeOf(held)", '29:37: error: json.encode requires an ordinary value struct, received "Held"'],
+    ["encodeOf(themed)", "encodeOf(guarded)", '29:37: error: cannot derive JSON for "Guarded" because it defines deinit'],
+    ["encodeOf(themed)", "encodeOf(list)", '29:37: error: json.encode requires an ordinary value struct, received "Array<Themed>"'],
+    ["json.decode<Themed>", "json.decode<Styled>", '50:43: error: cannot derive JSON for "Styled" because field "mode" has unsupported type "Mode"'],
+    ["json.decode<Themed>", "json.decode<String>", '50:43: error: json.decode requires an ordinary value struct, received "String"'],
+  ]) {
+    assert.ok(jsonTargetSource.includes(from), from);
+    writeFileSync(jsonTargetVariant, jsonTargetSource.replace(from, to));
+    const rejection = spawnSync(driver, ["check", jsonTargetVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${jsonTargetVariant}:${message}`), `${to}: ${rejection.stderr}`);
+  }
+  // A call through a namespace import names a member the module has; it
+  // passed the check and failed in lowering, or was emitted as written.
+  const namespaceMemberVariant = resolve(directory, "namespace-member-variant.zs");
+  for (const [header, call, message] of [
+    ["std/math", "const x = math.nope(2.5);", '4:18: error: math has no method "nope"'],
+    ["std/fs", 'const x = fs.nope("a");', '4:16: error: fs has no method "nope"'],
+    ["std/console", 'console.nope("a");', '4:11: error: console has no method "nope"'],
+    ["std/json", 'const x = json.nope("a");', '4:18: error[Z0602]: module "json" has no export "nope"'],
+    ["std/math", "const x = math.floor(2);", "4:24: error: math.floor requires f32 or f64, found i32"],
+    ["std/math", "const x = math.toF32(2);", "4:24: error: math.toF32 requires f64, found i32"],
+  ]) {
+    const name = header.slice(4);
+    writeFileSync(namespaceMemberVariant, `import ${name} from "${header}";\n\nfunction main(): i32 {\n  ${call}\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", namespaceMemberVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${call}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${namespaceMemberVariant}:${message}`), `${call}: ${rejection.stderr}`);
+  }
+  // A class field other code cannot name has to be set by a constructor.
+  const hiddenFieldVariant = resolve(directory, "hidden-field-variant.zs");
+  for (const [visibility, column] of [["private", 11], ["internal", 12]] as const) {
+    writeFileSync(hiddenFieldVariant, `class Counter {\n  ${visibility} count: i32;\n}\n\nfunction main(): i32 {\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", hiddenFieldVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${visibility}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(
+      `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
+    ), `${visibility}: ${rejection.stderr}`);
+  }
+  // String has byteAt, copyBytes, startsWith, and endsWith; any other method
+  // was emitted as written. startsWith and endsWith take a String.
+  const stringMethodVariant = resolve(directory, "string-method-variant.zs");
+  for (const [call, message] of [
+    ["text.reversed()", '3:15: error: String has no method "reversed"'],
+    ["text.endsWith(1)", "3:24: error: expected String, found i32"],
+  ]) {
+    writeFileSync(stringMethodVariant, `function main(): i32 {\n  const text = "done";\n  return ${call} ? 0 : 1;\n}\n`);
+    const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(stringMethodRejection.status, 1, `${call}: ${stringMethodRejection.stderr}`);
+    assert.ok(stringMethodRejection.stderr.includes(`${stringMethodVariant}:${message}`), `${call}: ${stringMethodRejection.stderr}`);
+  }
+  // A struct or enum that holds itself by value has no size. `Option`, a
+  // fixed array, and a generic struct's fields are inline; a class, an
+  // Array, and a Map are not.
+  const recursiveLayoutVariant = resolve(directory, "recursive-layout-variant.zs");
+  for (const [declarations, message] of [
+    ["struct Text { value: String; }\nstruct Split { sidebar: View; content: View; }\nenum View { text Text, split Split, }",
+      '3:24: error: type "Split" has a recursive value layout'],
+    ["struct Node { next: Option<Node>; value: i32; }", '1:15: error: type "Node" has a recursive value layout'],
+    ["struct Box<T> { value: T; }\nstruct Node { box: Box<Node>; }", '2:15: error: type "Node" has a recursive value layout'],
+    ["struct Grid { cells: Grid[2]; }", '1:15: error: type "Grid" has a recursive value layout'],
+    ["enum Chain { link Chain, end, }", '1:14: error: type "Chain" has a recursive value layout'],
+    ["class Tree { children: Array<Tree>; parent: Option<Tree>; }\nstruct Folder { name: String; items: Array<Folder>; }\nenum Json { text String, list Array<Json>, nothing, }", ""],
+  ]) {
+    writeFileSync(recursiveLayoutVariant, `${declarations}\nfunction main(): i32 { return 0; }\n`);
+    const check = spawnSync(driver, ["check", recursiveLayoutVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${declarations}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${recursiveLayoutVariant}:${message}`), `${declarations}: ${check.stderr}`);
+  }
+  // A bare `{ ... }` takes its type from a payload or an argument, not from
+  // the field it initializes.
+  const nestedLiteralVariant = resolve(directory, "nested-literal-variant.zs");
+  for (const [statement, column] of [
+    ["const direct = Column({ style: { gap: 8 } });", 34],
+    ["const tree = View.column({ style: { gap: 8 } });", 37],
+  ] as const) {
+    writeFileSync(nestedLiteralVariant,
+      `struct Style { gap: f32 = 0; }\nstruct Column { style: Style = Style(); }\nenum View { column Column, spacer, }\nfunction main(): i32 {\n  ${statement}\n  return 0;\n}\n`);
+    const rejection = spawnSync(driver, ["check", nestedLiteralVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${statement}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(
+      `${nestedLiteralVariant}:5:${column}: error: cannot infer an object literal type here; use a named struct literal`,
+    ), `${statement}: ${rejection.stderr}`);
+  }
+  // A borrowed method call on an unbound value that needs cleanup has no
+  // owner to keep the receiver or to destroy it: it must be bound first. A
+  // consumed receiver, an optional call, and a bound receiver are accepted.
+  const temporaryReceiverVariant = resolve(directory, "temporary-receiver-variant.zs");
+  const temporaryReceiverTypes = [
+    "class Cell {",
+    "  item: i32;",
+    "  function get(): i32 { return this.item; }",
+    "}",
+    "struct Named {",
+    "  name: String;",
+    "  function size(): usize { return this.name.byteLength; }",
+    "  function consume(move this): usize { return this.name.byteLength; }",
+    "  static function make(seed: i32): Named { return Named({ name: `n${seed}` }); }",
+    "}",
+    "function build(seed: i32): Named { return Named({ name: `name-${seed}` }); }",
+    "function maybe(seed: i32): Option<Named> { return Option.some(build(seed)); }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column] of [
+    ["const got = new Cell({ item: 8 }).get();", 15],
+    ["const got = build(12).size();", 20],
+    ["const got = Named({ name: \"n\" }).size();", 20],
+    ["const got = Named.make(5).size();", 25],
+    ["build(1).size();", 8],
+    ["const got = build(3).consume();", 0],
+    ["const got = maybe(4)?.size();", 0],
+    ["const named = build(2); const got = named.size();", 0],
+  ] as const) {
+    writeFileSync(temporaryReceiverVariant, `${temporaryReceiverTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", temporaryReceiverVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${temporaryReceiverVariant}:14:${column}: error: a cleanup-bearing temporary must be bound before borrowing it for a method call`,
+    ), `${statement}: ${check.stderr}`);
+  }
+  // A function field is called through its owner, and a function value may
+  // own an environment: an unbound owner has nothing to destroy it.
+  const functionFieldVariant = resolve(directory, "function-field-variant.zs");
+  const functionFieldTypes = [
+    "function double(value: i32): i32 { return value * 2; }",
+    "struct Runner {",
+    "  name: String;",
+    "  run: (value: i32) => i32;",
+    "}",
+    "struct Plain {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "class Holder {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "function build(seed: i32): Runner { return Runner({ name: `runner-${seed}`, run: double }); }",
+    "function plain(): Plain { return Plain({ run: double }); }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column] of [
+    ["const got = build(1).run(4);", 20],
+    ["const got = new Holder({ run: double }).run(4);", 15],
+    ["const got = plain().run(4);", 20],
+    ["const got = Runner({ name: \"n\", run: double }).run(4);", 21],
+    ["build(7).run(4);", 8],
+    ["const runner = build(2); const got = runner.run(4);", 0],
+  ] as const) {
+    writeFileSync(functionFieldVariant, `${functionFieldTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", functionFieldVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${functionFieldVariant}:15:${column}: error: a cleanup-bearing temporary must be bound before calling one of its function fields`,
+    ), `${statement}: ${check.stderr}`);
+  }
+  // A struct copy does not retain a function field's environment, so a
+  // struct that holds a function value moves, and has no explicit copy.
+  const functionOwnerVariant = resolve(directory, "function-owner-variant.zs");
+  const functionOwnerTypes = [
+    "function double(value: i32): i32 { return value * 2; }",
+    "struct Plain {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "struct Outer {",
+    "  inner: Plain;",
+    "}",
+    "function make(label: String): Plain {",
+    "  return Plain({ run: move (value: i32): i32 => value + i32(label.byteLength) });",
+    "}",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column, message] of [
+    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "use of moved value \"a\""],
+    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "value \"a\" may have moved on another control-flow path"],
+    ["const a = Plain({ run: double }); const b = copy a;", 47, "type Plain cannot be explicitly copied"],
+    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "use of moved value \"a\""],
+    ["const a = make(\"hello\"); const b = a; const got = b.run(2);", 0, ""],
+  ] as const) {
+    writeFileSync(functionOwnerVariant, `${functionOwnerTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", functionOwnerVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${functionOwnerVariant}:12:${column}: error: ${message}`,
+    ), `${statement}: ${check.stderr}`);
+  }
+  // Weak, Option, Result, and String have no call form. The call is
+  // rejected where it is written, with what to write instead.
+  const intrinsicCallVariant = resolve(directory, "intrinsic-call-variant.zs");
+  const intrinsicCallTypes = [
+    "class Parent {",
+    "  name: String;",
+    "}",
+    "class Child {",
+    "  parent: Weak<Parent>;",
+    "}",
+    "function main(): i32 {",
+    "  const parent = new Parent({ name: \"p\" });",
+  ].join("\n");
+  const weakAdvice = "Weak is a type and cannot be called; write `weak value` to make a weak reference";
+  for (const [statement, column, message] of [
+    ["const back = Weak<Parent>(parent);", 16, weakAdvice],
+    ["const back = Weak(parent);", 16, weakAdvice],
+    ["const back = Weak<Parent>();", 16, weakAdvice],
+    ["const child = new Child({ parent: Weak<Parent>(parent) });", 37, weakAdvice],
+    ["const value = Option<i32>(1);", 17, "Option is a type and cannot be called; write `Option.some(value)` or `Option<T>.none`"],
+    ["const value = Result<i32, String>(1);", 17, "Result is a type and cannot be called; `attempt` a call that can throw to make one"],
+    ["const value = String(\"x\");", 17, "String is a type and cannot be called; write a string literal or a template"],
+    ["const back = weak parent; const child = new Child({ parent: back });", 0, ""],
+  ] as const) {
+    writeFileSync(intrinsicCallVariant, `${intrinsicCallTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", intrinsicCallVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${intrinsicCallVariant}:9:${column}: error: ${message}`,
+    ), `${statement}: ${check.stderr}`);
+  }
+  // append, appendRepeated, and copyWithin copy elements as a block. A
+  // function value may own an environment, so an element that is one, or
+  // holds one, is refused: the copy would make a second owner.
+  const blockCopyVariant = resolve(directory, "block-copy-variant.zs");
+  const blockCopyTypes = [
+    "function one(): usize { return 1; }",
+    "struct Slot {",
+    "  make: () => usize;",
+    "  weight: i32;",
+    "}",
+    "function main(): i32 {",
+    "  let makers = Array<() => usize>();",
+    "  let slots = Array<Slot>();",
+  ].join("\n");
+  for (const [statement, message] of [
+    ["makers.appendRepeated(one, 3);", "Array.appendRepeated requires a cleanup-free element type, found () => usize"],
+    ["const more = Array<() => usize>(); makers.append(more);", "Array.append requires a cleanup-free element type, found () => usize"],
+    ["makers.copyWithin(0, 0, 0);", "Array.copyWithin requires a cleanup-free element type, found () => usize"],
+    ["slots.appendRepeated(Slot({ make: one, weight: 2 }), 3);", "Array.appendRepeated requires a cleanup-free element type, found Slot"],
+    ["makers.push(one); slots.push(Slot({ make: one, weight: 2 }));", ""],
+  ] as const) {
+    writeFileSync(blockCopyVariant, `${blockCopyTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", blockCopyVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${blockCopyVariant}:9:`), `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `: error: ${message}`), `${statement}: ${check.stderr}`);
+  }
+  // std/test: `expect` and `fail` end the test that holds them, so they are
+  // valid only in a test's own body, and only as `expect(a).toEqual(b)` and
+  // `fail(message)`. Every other use is refused at check, as in Stage 0.
+  const testUseVariant = resolve(directory, "test-use-variant.zs");
+  const outsideTest = "std/test expectations are only available inside a test declaration";
+  for (const [body, position, message] of [
+    ["function check(value: i32): void { expect(value).toEqual(1); }\ntest \"t\" { check(1); }", "2:57", outsideTest],
+    ["function check(value: i32): void { if (value != 1) fail(\"not one\"); }\ntest \"t\" { check(1); }", "2:56", outsideTest],
+    ["test \"t\" {\n  const check = (value: i32): void => { expect(value).toEqual(1); };\n  check(1);\n}", "3:62", outsideTest],
+    ["struct Probe {\n  value: i32;\n  function check(): void { expect(this.value).toEqual(1); }\n}\ntest \"t\" { const probe = Probe({ value: 1 }); probe.check(); }", "4:54", outsideTest],
+    ["test \"t\" {\n  expect(1).toBe(1);\n}", "3:13", "expect has no matcher \"toBe\""],
+    ["test \"t\" {\n  expect(1);\n}", "3:9", "expect must be completed with a matcher"],
+    ["test \"t\" {\n  expect().toEqual(1);\n}", "3:9", "expect expects 1 value, received 0"],
+    ["test \"t\" {\n  expect(1, 2).toEqual(1);\n}", "3:9", "expect expects 1 value, received 2"],
+    ["test \"t\" {\n  expect(1).toEqual();\n}", "3:20", "toEqual expects 1 value, received 0"],
+    ["test \"t\" {\n  expect(1).toEqual(1, 2);\n}", "3:20", "toEqual expects 1 value, received 2"],
+    ["test \"t\" {\n  fail();\n}", "3:7", "fail expects 1 message, received 0"],
+    ["test \"t\" {\n  fail(\"a\", \"b\");\n}", "3:7", "fail expects 1 message, received 2"],
+    // Neither import is a value: one bound or passed on had no type, an
+    // internal compiler error in lowering.
+    ["test \"t\" {\n  const e = expect;\n}", "3:13", "expect must be called and completed with a matcher"],
+    ["test \"t\" {\n  const f = fail;\n}", "3:13", "fail must be called with a failure message"],
+    ["function take(value: i32): void {}\ntest \"t\" {\n  take(expect);\n}", "4:8", "expect must be called and completed with a matcher"],
+    ["test \"t\" {\n  const steps = [1, 2];\n  for (const step of steps) { if (step == 2) { expect(step).toEqual(2); } }\n  while (steps.length > 2) { fail(\"long\"); }\n}", "", ""],
+    ["test \"t\" {\n  const reason = \"named\";\n  if (reason.byteLength > 9) fail(reason);\n  if (reason.byteLength > 8) fail(in reason);\n  if (reason.byteLength > 7) fail(`long ${reason}`);\n}", "", ""],
+  ] as const) {
+    writeFileSync(testUseVariant, `import { expect, fail } from "std/test";\n${body}\n`);
+    const check = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, position === "" ? 0 : 1, `${body}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(position === "" ? "" :
+      `${testUseVariant}:${position}: error[Z0901]: ${message}`,
+    ), `${body}: ${check.stderr}`);
+  }
+  // `fail`'s message is a String; a number used to reach clang as one.
+  writeFileSync(testUseVariant, "import { fail } from \"std/test\";\ntest \"t\" {\n  fail(3);\n}\n");
+  const failMessageCheck = spawnSync(driver, ["check", testUseVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(failMessageCheck.status, 1, failMessageCheck.stderr);
+  assert.ok(failMessageCheck.stderr.includes(`${testUseVariant}:3:8: error: expected String, found i32`), failMessageCheck.stderr);
+  // Every value type has a closed method surface. An unknown method on an
+  // Option, a Result, an enum, a number, a boolean, void, a fixed array, or a
+  // function value is refused at check, as on a struct, a String, and an
+  // Array; it used to reach the lowering or clang untyped.
+  const methodSurfaceVariant = resolve(directory, "method-surface-variant.zs");
+  const methodSurfaceTypes = [
+    "enum Level { low, high }",
+    "function risky(value: i32): i32 throws String { if (value > 1) throw \"big\"; return value; }",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column, message] of [
+    ["const got = Option.some(1).expect(\"x\");", 30, "type Option<i32> has no method expect"],
+    ["const maybe = Option.some(\"s\"); maybe.nope();", 41, "type Option<String> has no method nope"],
+    ["const result = attempt risky(1); const got = result.nope();", 55, "type Result<i32, String> has no method nope"],
+    ["const level = Level.high; const got = level.nope();", 47, "type Level has no method nope"],
+    ["const count: i32 = 3; const got = count.nope();", 43, "type i32 has no method nope"],
+    ["const flag = true; flag.nope();", 27, "type boolean has no method nope"],
+    ["const pair: i32[2] = [1, 2]; const got = pair.nope();", 49, "type i32[2] has no method nope"],
+    ["const twice = (value: i32): i32 => value * 2; twice.nope();", 55, "type (value: i32) => i32 has no method nope"],
+    // `expect(1).toEqual(1).toEqual(1)` passed check this way.
+    ["const noop = (): void => {}; noop().nope();", 39, "type void has no method nope"],
+    ["const level = Level.high; if (level == Level.low) return 1;", 0, ""],
+  ] as const) {
+    writeFileSync(methodSurfaceVariant, `${methodSurfaceTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", methodSurfaceVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${methodSurfaceVariant}:4:${column}: error: ${message}`,
+    ), `${statement}: ${check.stderr}`);
+  }
+  // The same call on a computed value that owns nothing holds the receiver
+  // for the statement. Stage 0 emits `&(call())`, which C rejects, so the
+  // native output is recorded.
+  const computedReceiversRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-computed-receivers.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(computedReceiversRun.status, 0, computedReceiversRun.stderr);
+  assert.equal(computedReceiversRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "made 1", "3 20 2 3", "skipped 8", "made 9", "ran 9", "made 0", "made 1", "made 2",
+    "made 11", "made 12", "made 13", "made 5", "2 698 11 6", "made 20", "14 10 5 -1 41", "",
+  ].join("\n"));
+  // f32(x) stops the program when f32 cannot hold the f64 exactly.
+  const narrowingSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-float-narrowing.zs"), "utf8");
+  assert.ok(narrowingSource.includes("const half: f64 = 1.5;"));
+  const narrowingVariant = resolve(directory, "float-narrowing-variant.zs");
+  writeFileSync(narrowingVariant, narrowingSource.replace("const half: f64 = 1.5;", "const half: f64 = 0.1;"));
+  const narrowingRun = spawnSync(driver, ["run", narrowingVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(narrowingRun.status, 134, narrowingRun.stderr);
+  assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
+}, 600_000);
+
+test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // A void expression closure runs its body as a statement.
+  const voidClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-void-expression-closure.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(voidClosureRun.status, 0, voidClosureRun.stderr);
+  assert.equal(voidClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "applied\nannounced\n");
+  // math.floor rounds toward negative infinity: Stage 0 is frozen without it.
+  const mathFloorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-floor.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
+  assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
+  // An element of an Array of function values called where it stands
+  // (`items[0]()`), and a closure literal given to the Array constructor:
+  // Stage 0 says "this expression is not callable".
+  const indexedCallRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-indexed-function-calls.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(indexedCallRun.status, 0, indexedCallRun.stderr);
+  assert.equal(indexedCallRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "got 1\n10 17\n21\npushed\n");
+  // Its argument is checked as any call's: a literal is not a borrowed one
+  // (an internal compiler error before).
+  const indexedCallVariant = resolve(directory, "indexed-call-variant.zs");
+  writeFileSync(indexedCallVariant, readFileSync(resolve(projectRoot, "tests/fixtures/native-indexed-function-calls.zs"), "utf8")
+    .replace("    const one = 1;\n    this.items[0](in one);", "    this.items[0](in 1);"));
+  const indexedCallCheck = spawnSync(driver, ["check", indexedCallVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(indexedCallCheck.status, 1, indexedCallCheck.stderr);
+  assert.ok(indexedCallCheck.stderr.includes(
+    `${indexedCallVariant}:9:19: error: borrowed argument to "element" must be stored or a struct literal`,
+  ), indexedCallCheck.stderr);
+  // The method and relay forms of qualified.zs: Stage 0 reports an unknown
+  // type "__z_mono_lib_2e_Wire_i32" for them.
+  const qualifiedMethodsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-json-across-modules/qualified-methods.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(qualifiedMethodsRun.status, 0, qualifiedMethodsRun.stderr);
+  assert.equal(qualifiedMethodsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    '{"value":{"value":1}}\n{"value":{"value":2}}\n{"value":{"value":3}}\n{"value":{"other":4}}\n');
+  // math.toF32 rounds an f64 to the nearest f32, where f32(x) stops the
+  // program on an inexact one: Stage 0 is frozen without it.
+  const mathToF32Run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-to-f32.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mathToF32Run.status, 0, mathToF32Run.stderr);
+  assert.equal(mathToF32Run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "0.10000000149011612 false 0.30000001192092896", "1.5 true -2 16777216", "inf -inf 0 true", "",
+  ].join("\n"));
+  // String.startsWith and endsWith compare bytes and hold a String a call or
+  // a template made for the statement: Stage 0 is frozen without them.
+  const stringAffixRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-string-affixes.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(stringAffixRun.status, 0, stringAffixRun.stderr);
+  assert.equal(stringAffixRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "true false true false", "true true true false", "false false true true", "true true false false",
+    "2 false true true true false", "true false false true true", "true true false", "7 0 true", "chained true", "",
+  ].join("\n"));
+  // A String a call or a template made, compared or read where it stands, is
+  // destroyed after its statement (each leaked before): Stage 0 refuses
+  // `made(5).byteAt(2)`.
+  const stringTemporariesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-string-temporaries.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(stringTemporariesRun.status, 0, stringTemporariesRun.stderr);
+  assert.equal(stringTemporariesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hits 11111 ab 3 true true\n");
+  // A closure literal as a struct field, an enum payload field, or a class
+  // field of a type another module declares, and pushed straight into an
+  // array: Stage 0 keeps closures to direct const bindings.
+  const closureValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-literal-values/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureValuesRun.status, 0, closureValuesRun.stderr);
+  assert.equal(closureValuesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "plain 2 4 5 none 0",
+    "captured 11 12 9 hinted 3",
+    "qualified 1 2 9 none 0",
+    "nested 6 8 6 none 0",
+    "41 42 7 ok",
+    "8 3",
+    "11 14 5 100",
+    "",
+  ].join("\n"));
+  // Type arguments named like the generic's own private types: Stage 0
+  // reports `unknown type "Node"` in the generic's module.
+  const sameNamedArgumentsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-private-types-in-generic-bodies/same-named-arguments.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sameNamedArgumentsRun.status, 0, sameNamedArgumentsRun.stderr);
+  assert.equal(sameNamedArgumentsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "6 true xyz 6\n30 8 q 5\n");
+  // Owned captures and parameters of a reusable async closure: Stage 0 stops
+  // at its own limits here (it emits invalid C for an owned capture, and
+  // rejects `push` on a captured `let` collection).
+  const closureOwnersRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-block-closure-owners.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureOwnersRun.status, 0, closureOwnersRun.stderr);
+  assert.equal(closureOwnersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "handled first 21\nhandled first 21\nhandler 42 42\nnamed ab 2\nnamed abc1 4\nnamer 2 4\ncollector 1 2\ntally 2\nshown 1 2\nshown 1 2\nloaded alpha\nfailed: loaded needs a name\n");
+  // `async scope` as a value: Stage 0 is frozen and does not parse it.
+  const scopeValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-values.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(scopeValuesRun.status, 0, scopeValuesRun.stderr);
+  assert.equal(scopeValuesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "loaded 1", "loaded 2", "sum after scope 3", "sum 3",
+    "noted early", "branches after scope 10", "noted late", "loaded 20", "branches after scope 20", "branches 10 20",
+    "noted text", "text built 4",
+    "operation 1", "operation 2", "named after scope 2", "named 2",
+    "noted returns", "noted returns", "returns -1 8",
+    "slow 9 started", "failing failed",
+    "noted round 0", "noted round 1", "noted round 2", "loops 102",
+    "loaded 3", "noted inner", "nested 4",
+    "loaded 4", "noted layered", "layered 5",
+    "noted through early", "through after scope 30", "noted through late", "through after scope 40", "through 30 40",
+    "noted matched", "matched 2", "",
+  ].join("\n"));
+  // Inside a larger statement the scope runs first and the statement reads
+  // its value: `return`, assignment, arguments, operands, conditions.
+  const scopePositionsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-value-positions.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(scopePositionsRun.status, 0, scopePositionsRun.stderr);
+  assert.equal(scopePositionsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "loaded 1", "loaded 2", "returned 3",
+    "noted returned text", "returned text built 3",
+    "operation 1", "operation 2", "returned named true",
+    "slow 9 started", "returned failure failed",
+    "noted assigned", "assigned after 6",
+    "loaded 3", "loaded 4", "noted argument", "size 4", "arguments 7",
+    "noted round 0", "noted round 1", "noted template", "interpolated 9", "operands 6",
+    "loaded 5", "condition true",
+    "noted outer", "loaded 6", "selected 6", "",
+  ].join("\n"));
+  // In a branch that may not run (`?:`, `&&`, `||`), the scope runs exactly
+  // when its branch would.
+  const scopeBranchesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-value-branches.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(scopeBranchesRun.status, 0, scopeBranchesRun.stderr);
+  assert.equal(scopeBranchesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "loaded 1", "one arm 1 0",
+    "noted then", "noted else", "both arms 10 20",
+    "noted owned", "owned arm built 1 plain",
+    "noted inner", "noted outer", "nested arms 1 2 3",
+    "loaded 7", "as condition 1",
+    "noted zero", "argument 100", "argument 1",
+    "checked and", "checked and", "and true false false",
+    "checked or", "checked or", "or true true false",
+    "checked one", "checked two", "chain false false",
+    "checked if", "entered", "",
+  ].join("\n"));
+  // An object pattern whose source suspends: an awaited call or task, `try
+  // await`, a scope's value; at the function root and in branches and loops.
+  const destructureAwaitedRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-destructure-awaited.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(destructureAwaitedRun.status, 0, destructureAwaitedRun.stderr);
+  assert.equal(destructureAwaitedRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "plain 12", "owned name 3 x3", "partial label 4", "renamed 56", "joined name 6",
+    "fallible checked 7 x7", "fallible failed", "direct made 8 x8", "direct failed",
+    "explicit name 9 name 10 name 10", "scoped name 11 11 12",
+    "branch name 12 x12 none", "loop label 1", "loop label 2", "loop 3",
+    "receipt 0 title 0", "released receipt 0", "scope ended",
+    "receipt 1 title 1", "released receipt 1", "scope ended",
+    "returns label 13 late", "synchronous local 14 spare 14",
+    "waits label 15", "waits label 16", "cancelled",
+    "throwing label 17", "throwing failed", "",
+  ].join("\n"));
+  // `attempt async scope`: a `try` or `throw` inside fails the scope, which
+  // cancels and joins its children and gives `failure(error)`.
+  const scopeAttemptRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-attempt.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(scopeAttemptRun.status, 0, scopeAttemptRun.stderr);
+  assert.equal(scopeAttemptRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "lingering 1 started", "lingering 1 finished", "lingering 1 started", "values 3 -1",
+    "noted work passing", "noted work failing", "work done failed",
+    "noted thrown", "thrown 5 -5",
+    "noted owned", "noted owned", "owned described value | described failed 7",
+    "annotated 3 -3",
+    "lingering 2 started", "noted outer", "noted inner", "lingering 2 finished",
+    "lingering 2 started", "noted outer", "noted inner", "nested 4 -4",
+    "noted pass 0", "noted pass 1", "noted pass 2", "loops 122",
+    "noted argument", "noted argument", "argument success 1 | failure",
+    "noted returned", "noted returned", "returned success 2 | failure",
+    "noted leaves", "noted leaves", "noted leaves", "leaves 40 3 -3",
+    "noted mixed", "noted mixed", "noted mixed", "mixed 13 -9 -99",
+    "noted several", "noted several", "noted several", "several 11 -5 -5",
+    "noted layered outer", "noted layered inner", "noted layered outer", "noted layered inner",
+    "noted layered outer", "noted layered inner", "layered 8 71 -7",
+    "operation 1", "operation 1", "named 2 -2",
+    "label 0 after 0", "label 2 after 2", "releases 102",
+    "steady 1 started", "steady 2 started", "steady 1 finished", "outside 10",
+    "waiting", "cancelled", "",
+  ].join("\n"));
+  // A `match` value inside an expression runs where it is written: operands
+  // before it first, and in a branch that may not run only when it does.
+  // Stage 0 rejects these positions, so the native output is recorded.
+  const matchValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-match-value-positions.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(matchValuesRun.status, 0, matchValuesRun.stderr);
+  assert.equal(matchValuesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "a", "two", "c", "arguments 24", "left", "arm",
+    "right", "operands 24", "mutated 201 2", "box", "two", "receiver 7",
+    "a", "b", "one", "c", "nested 16", "left",
+    "two", "fields 21", "t1", "one", "t2", "template 1 10 2",
+    "e1", "two", "e3", "elements 24", "text first", "text second",
+    "owned made first+made second", "text borrowed", "borrowed 2", "first two", "second two", "twice 22",
+    "text kept", "text kept", "leaves made kept+one | left early", "leading 20 -10", "prefixed two! 2", "condition 5 6",
+    "thrown worse", "iterated 5 1", "destructured 34 12", "wrapped 4 1", "text prefix", "text found",
+    "text prefix", "text default", "ownedValue made prefix+made found | made prefix+made default", "a", "two", "suspended 21",
+    "two", "awaited 22", "looped 205", "two", "else", "arm 2 0",
+    "then one", "else two", "bothArms 1 20", "left", "two", "left",
+    "conjunction true false", "left", "left", "one", "disjunction true false", "outer",
+    "inner", "two", "outer", "else", "inside 112 100", "text one",
+    "text else", "ownedArm made one | made else", "two", "else", "suspendedArm 2 0", "",
+  ].join("\n"));
+  // A constructor that throws, called from an async function's frame.
+  const asyncConstructorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-throwing-constructor.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncConstructorRun.status, 0, asyncConstructorRun.stderr);
+  assert.equal(asyncConstructorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released after good", "released tag of good", "released before good", "opened 4",
+    "released tag of bad", "released before bad", "failed", "",
+  ].join("\n"));
+  // Optional chaining in async functions, which Stage 0's async frames do
+  // not run.
+  const asyncOptionalRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-optional-chaining.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncOptionalRun.status, 0, asyncOptionalRun.stderr);
+  assert.equal(asyncOptionalRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "before Ada (#42)", "after 44", "gone none", "picked Pat", "sum 15", "nobody none",
+    "step 2", "loaded Ada (#42)", "step 2", "failed 404", "step 2", "loaded none", "",
+  ].join("\n"));
+  // A stored Option field with cleanup lends its payload through `?.`.
+  // Stage 0 has no rule for it (`Z0204`), so the native output is recorded.
+  const lendRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-chaining-lend.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(lendRun.status, 0, lendRun.stderr);
+  assert.equal(lendRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "nickname ada", "empty nickname none", "absent nickname none", "nickname bytes 3",
+    "account main#7", "label main", "account nickname acct", "described main#7", "empty label none",
+    "tags 2 yy", "tag count 2", "empty tag count none", "status busy compiling",
+    "tagged 3 present", "tagged id 3", "direct ada",
+    "borrowed nickname ada", "borrowed label main", "borrowed nickname none", "borrowed label none",
+    "nested acct", "own nickname 3", "done", "released dashboard", "released present", "",
+  ].join("\n"));
+  // A view that `?.` gives is tied to the receiver's owner, which then cannot
+  // change or leave while the view is live, nor be a value the access made.
+  const lendProgram = (field: string, value: string, body: string) => `
+    struct Session { nickname: ${field}; }
+    function make(): Option<Session> { return Option.some(Session({ nickname: ${value} })); }
+    function take(session: Option<Session>): void {}
+    function main(): i32 {
+      ${body}
+      return match (in nickname) { some(_) => 0; none => 1; };
+    }
+  `;
+  const lendRejects: [string, RegExp][] = [
+    ["let session = make(); const nickname = session?.nickname; session = Option<Session>.none;",
+      /cannot mutate "session" while view "nickname" is live/],
+    ["const session = make(); const nickname = session?.nickname; take(session);",
+      /cannot move "session" while view "nickname" is live/],
+    ["const nickname = make()?.nickname;",
+      /a cleanup-bearing optional field projection requires a named owner binding/],
+  ];
+  const lendReject = resolve(directory, "optional-lend-reject.zs");
+  for (const [field, value] of [["String", '"a"'], ["Option<String>", 'Option.some("a")']]) {
+    for (const [body, message] of lendRejects) {
+      writeFileSync(lendReject, lendProgram(field, value, body));
+      const result = spawnSync(driver, ["check", lendReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+      assert.equal(result.status, 1, `${field}: ${body}: ${result.stderr}`);
+      assert.match(result.stderr, message, `${field}: ${body}`);
+      assert.match(result.stderr, /optional-lend-reject\.zs:\d+:\d+:/, body);
+      assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+    }
+  }
+  // A view that a method returns is tied to its receiver, and a function's
+  // own view results may be returned where their owner outlives the call.
+  // Stage 0 rejects a view method that forwards another's result or returns
+  // an optional chain on its receiver, so the native output is recorded.
+  const viewTiesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-view-result-ties.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(viewTiesRun.status, 0, viewTiesRun.stderr);
+  assert.equal(viewTiesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "inner main 2", "outer side 3", "maybe side 3", "next next 4",
+    "chained opt 5", "chained none", "found one 1", "found none",
+    "current dash 6", "backup dash backup 16", "shown dash 6", "current none", "backup none", "",
+  ].join("\n"));
+  // The owner of a live view cannot change or leave, a view needs an owner
+  // that has a name, and an `Option<view T>` leaves a function only when it
+  // points into storage that outlives the call (Stage 0: Z0205, Z0206).
+  const viewProgram = (declarations: string, body: string) => `
+    import { Map } from "std/collections";
+    struct Display { name: String; }
+    struct Session {
+      screen: Display;
+      function shown(): view Display { return this.screen; }
+      function maybeShown(): Option<view Display> { return Option.some(this.screen); }
+    }
+    function make(): Session { return Session({ screen: Display({ name: "a" }) }); }
+    function take(session: Session): void {}
+    ${declarations}
+    function main(): i32 {
+      ${body}
+    }
+  `;
+  const escapes = /error\[Z0206\]: an optional view return must preserve direct owner provenance/;
+  const viewRejects: [string, string, RegExp][] = [
+    ["", "let session = make(); const shown = session.shown(); session = make(); return shown.name.byteLength == 1 ? 0 : 1;",
+      /cannot mutate "session" while view "shown" is live/],
+    ["", "const session = make(); const shown = session.shown(); take(session); return shown.name.byteLength == 1 ? 0 : 1;",
+      /cannot move "session" while view "shown" is live/],
+    ["", "let session = make(); const shown = session.maybeShown(); session = make(); return match (in shown) { some(_) => 0; none => 1; };",
+      /cannot mutate "session" while view "shown" is live/],
+    ["", "let session = Option.some(make()); const shown = session?.shown(); session = Option<Session>.none; return match (in shown) { some(_) => 0; none => 1; };",
+      /cannot mutate "session" while view "shown" is live/],
+    // An unbound receiver that needs cleanup is rejected as any borrowed
+    // receiver is; one that owns nothing still gives the view no owner.
+    ["", "const shown = make().shown(); return shown.name.byteLength == 1 ? 0 : 1;",
+      /a cleanup-bearing temporary must be bound before borrowing it for a method call/],
+    ["struct Dot { x: i32; } struct Plot { dot: Dot; function at(): view Dot { return this.dot; } } function plot(): Plot { return Plot({ dot: Dot({ x: 1 }) }); }",
+      "const at = plot().at(); return at.x == 1 ? 0 : 1;",
+      /a view-returning method requires a named owner binding/],
+    ["function pick(): Option<view Display> { const other = Option.some(make()); return other?.screen; }", "return 0;", escapes],
+    ["function pick(): Option<view Display> { let items = Map<i32, Display>(); items.set(1, Display({ name: \"a\" })); return items.get(1); }",
+      "return 0;", escapes],
+    ["function pick(in session: Option<Session>): Option<view Display> { const picked = session?.screen; return picked; }",
+      "return 0;", escapes],
+    ["function pick(in session: Option<Session>, first: boolean): Option<view Display> { const other = Option.some(make()); return first ? session?.screen : other?.screen; }",
+      "return 0;", escapes],
+    ["struct Dashboard { active: Option<Session>; function current(): Option<view Display> { return this.active?.screen; } }",
+      "let dashboard = Dashboard({ active: Option.some(make()) }); const current = dashboard.current(); dashboard = Dashboard({ active: Option<Session>.none }); return match (in current) { some(_) => 0; none => 1; };",
+      /cannot mutate "dashboard" while view "current" is live/],
+    ["struct Dashboard { active: Option<Session>; function current(): Option<view Display> { const other = Option.some(make()); return other?.screen; } }",
+      "return 0;", escapes],
+    ["struct Dashboard { active: Option<Session>; function current(inout this): Option<view Display> { return this.active?.screen; } }",
+      "return 0;", /error\[Z0206\]: a view return requires a synchronous, non-throwing borrowed instance method/],
+    ["function pick(in session: Option<Session>): Option<view String> { return session?.screen?.name; }", "return 0;",
+      /error\[Z0206\]: the first parameter-view tier requires a concrete Z struct or borrowed native handle target/],
+  ];
+  // A generator's frame outlives the call, so it holds no borrowed parameter
+  // (Stage 0: Z0206), and it has no place yet for a loop's cursor across a
+  // `Option.none` takes its type from an enum payload, an Array element, or
+  // a Map value. Stage 0 asks for a typed local first.
+  const noneStorage = resolve(directory, "option-none-storage.zs");
+  writeFileSync(noneStorage, `
+    import console from "std/console";
+    import { Map } from "std/collections";
+    enum Item { count Option<i32>, nothing }
+    function shown(value: Option<i32>): void {
+      match (value) { some(found) => console.log(\`some \${found}\`); none => console.log("none"); }
+    }
+    function main(): i32 {
+      match (Item.count(Option.none)) {
+        count(inner) => match (inner) { some(value) => console.log(\`count \${value}\`); none => console.log("no count"); }
+        nothing => console.log("nothing");
+      }
+      let values = Array<Option<i32>>();
+      values.push(Option.none);
+      for (const value of values) { shown(copy value); }
+      const built = Array<Option<i32>>(Option.none);
+      for (const value of built) { shown(copy value); }
+      let table = Map<String, Option<i32>>();
+      table.set("a", Option.none);
+      const found = table.get("a");
+      match (in found) { some(inner) => shown(copy inner); none => console.log("missing"); }
+      return 0;
+    }
+  `);
+  const noneStorageRun = spawnSync(driver, ["run", noneStorage], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(noneStorageRun.status, 0, noneStorageRun.stderr);
+  assert.equal(noneStorageRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "no count\nnone\nnone\nnone\n");
+  // An async function awaits inside a `for` over a collection it owns or
+  // borrows. Stage 0 allows that in an async generator only (Z0704).
+  const loopAwaitsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-loop-awaits.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(loopAwaitsRun.status, 0, loopAwaitsRun.stderr);
+  assert.equal(loopAwaitsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "show a 0", "end made a", "released made a", "show skip 31", "released made skip", "show stop 32",
+    "released made stop", "released stop", "released skip", "released a", "total 63",
+    "released probe a", "released probe b", "released bad", "released b", "released a", "b: 2",
+    "released probe a", "released probe b", "released probe bad", "released bad", "released b", "released a",
+    "zzz: failed 3", "name x", "name y", "counted 7", "seen 6", "products 1040",
+    "got 5", "after a", "released tag a", "released tag skip", "got 5", "after b", "released tag b",
+    "released b", "released skip", "released a",
+    "cancelling", "released held a", "released c", "released b", "released a", "cancelled", "",
+  ].join("\n"));
+  // The loop may not suspend when its collection is reached through a class
+  // reference: another holder can change it meanwhile. An async frame steps
+  // a collection only.
+  const asyncLoopProgram = (declarations: string) => `
+    import { AsyncGenerator, Generator } from "std/iteration";
+    import { delay } from "std/time";
+    struct Pair { left: i32; right: i32; }
+    class Box {
+      items: Array<String>;
+      ${declarations.startsWith("method:") ? declarations.slice(7) : ""}
+    }
+    struct Holder { box: Box; plain: Array<String>; }
+    function numbers(): Generator<i32> { yield 1; yield 2; }
+    function pairs(): Generator<Pair> { yield Pair({ left: 1, right: 2 }); }
+    ${declarations.startsWith("method:") ? "" : declarations}
+    function main(): i32 { return 0; }
+  `;
+  const sharedLoop = (action: string, root: string) => new RegExp(
+    `error\\[Z0704\\]: cannot ${action} while borrowed storage "${root}" is live; this for\\.\\.\\.of reaches its collection through a class reference`);
+  const persistentLoop = /error\[Z0700\]: persistent async for\.\.\.of currently requires Array, fixed array, Slice, Map, or Set storage/;
+  const asyncLoopRejects: [string, RegExp][] = [
+    ["async function each(box: Box): i32 { let count = 0; for (const item of box.items) { await delay(1); count = count + 1; } return count; }",
+      sharedLoop("await", "box")],
+    ["async function each(box: Box): AsyncGenerator<String> { for (const item of box.items) { yield copy item; } }",
+      sharedLoop("yield", "box")],
+    ["method:async function each(): i32 { let count = 0; for (const item of this.items) { await delay(1); count = count + 1; } return count; }",
+      sharedLoop("await", "this")],
+    // The reference may sit anywhere on the way to the collection.
+    ["async function each(holder: Holder): i32 { let count = 0; for (const item of holder.plain) { await delay(1); count = count + 1; } for (const item of holder.box.items) { await delay(1); count = count + 1; } return count; }",
+      sharedLoop("await", "holder")],
+    // The wait may be in a loop inside the one that borrows.
+    ["async function each(box: Box, rounds: Array<i32>): i32 { let count = 0; for (const item of box.items) { for (const round of rounds) { await delay(1); count = count + round; } } return count; }",
+      sharedLoop("await", "box")],
+    ["async function total(): i32 { let sum = 0; for (const value of numbers()) { await delay(1); sum = sum + value; } return sum; }",
+      persistentLoop],
+    ["async function total(): i32 { await delay(1); let sum = 0; for (const value of numbers()) { sum = sum + value; } return sum; }",
+      persistentLoop],
+    // A pattern takes a generator's values only when they own nothing, and
+    // names fields of a struct element (all three as in Stage 0).
+    ["struct Named { name: String; count: i32; } function named(): Generator<Named> { yield Named({ name: \"a\", count: 1 }); } function total(): i32 { let sum = 0; for (const { count } of named()) { sum = sum + count; } return sum; }",
+      /error\[Z0311\]: destructuring ownership-bearing Iterator elements is deferred in the synchronous iterator tier/],
+    ["function total(): i32 { let sum = 0; for (const { value } of numbers()) { sum = sum + value; } return sum; }",
+      /error\[Z0220\]: object iteration pattern requires struct elements, found i32/],
+    ["function total(rows: Array<i32>): i32 { let sum = 0; for (const { value } of rows) { sum = sum + value; } return sum; }",
+      /error\[Z0220\]: object iteration pattern requires struct elements, found i32/],
+    ["function total(): i32 { let sum = 0; for (const { left: a, missing } of pairs()) { sum = sum + a + missing; } return sum; }",
+      /error\[Z0220\]: Pair has no field "missing"/],
+    // In a frame each branch of a value-producing `if` gives its value last.
+    ["async function early(kind: i32): i32 { await delay(1); const value = if (kind == 0) { if (kind == 0) { select 1; } select 2; } else { select 3; }; return value; }",
+      /error\[Z1000\]: a `select` before the end of a value-producing if's branch is not executable in a generator or a suspending async function/],
+    ["function early(kind: i32): Generator<i32> { const value = if (kind == 0) { if (kind == 0) { select 1; } select 2; } else { select 3; }; yield value; }",
+      /error\[Z1000\]: a `select` before the end of a value-producing if's branch is not executable in a generator or a suspending async function/],
+  ];
+  const asyncLoopReject = resolve(directory, "async-loop-reject.zs");
+  for (const [declarations, message] of asyncLoopRejects) {
+    writeFileSync(asyncLoopReject, asyncLoopProgram(declarations));
+    const result = spawnSync(driver, ["check", asyncLoopReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations}: ${result.stderr}`);
+    assert.match(result.stderr, message, declarations);
+    assert.match(result.stderr, /async-loop-reject\.zs:\d+:\d+:/, declarations);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, declarations);
+  }
+  // A C callback with no context parameter cannot carry an environment: a
+  // function value that may hold one is refused where it is passed (as in
+  // Stage 0), and a local bound to a named function is not one.
+  const callbackHeader = resolve(projectRoot, "tests/fixtures/callbacks.h");
+  const directCallbackProgram = (body: string) => `
+    import callbacks from "${callbackHeader}";
+    function multiply(left: i32, right: i32): i32 { return left * right; }
+    ${body}
+  `;
+  const environmentCallback = /error\[Z0213\]: this function value carries or may carry an environment; this C callback has no context parameter/;
+  const directCallback = resolve(directory, "direct-callback.zs");
+  for (const body of [
+    "function run(operation: (left: i32, right: i32) => i32): i32 { return callbacks.z_apply_i32(6, 7, operation); }\n    function main(): i32 { return run(multiply) - 42; }",
+    "function main(): i32 { const first = multiply; const second = first; return callbacks.z_apply_i32(6, 7, second) - 42; }",
+    "function main(): i32 { let operation = multiply; operation = multiply; return callbacks.z_apply_i32(6, 7, operation) - 42; }",
+  ]) {
+    writeFileSync(directCallback, directCallbackProgram(body));
+    const result = spawnSync(driver, ["check", directCallback], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, environmentCallback, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
+  writeFileSync(directCallback, directCallbackProgram(
+    "function main(): i32 { let operation = multiply; return callbacks.z_apply_i32(6, 7, operation) + callbacks.z_apply_i32(6, 7, multiply) - 84; }"));
+  const directCallbackRun = spawnSync(driver, ["run", directCallback], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(directCallbackRun.status, 0, directCallbackRun.stderr);
+  // An Objective-C method's callback is a block, which carries its own
+  // captured state: its `.zd` contract names no context parameter.
+  if (process.platform === "darwin") {
+    for (const [fixture, expected] of [
+      ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
+      ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
+      ["tests/fixtures/objc-block-runtime-entry.zs", ""],
+      // `instanceof` narrows a local stored as a typed superclass. Stage 0
+      // emits the read uncast, which clang rejects.
+      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // The same narrowing through a closure's capture, and a captured `let`
+      // a closure assigns. The capture was passed as the storage's class
+      // where the closure took the proved one, a narrowed read through it
+      // was not cast, and the assigned slot had no ownership: clang refused
+      // all three. The last line counts the tracked objects alive.
+      ["tests/fixtures/native-objc-closure-captures.zs", [
+        "5 6 7 8 9 10 11 12", "-1 -1 -1 -1 -1 -1 -1 -1", "7 57 -1 5 7", "94 3", "",
+      ].join("\n")],
+      // An `inout` Objective-C parameter: assigning it wrote the callee's
+      // copy of the pointer, and a closure capturing it took an
+      // `__autoreleasing` slot as a `__strong` one. Stage 0 runs it.
+      ["tests/fixtures/native-objc-inout-parameters.zs", "1 2 2 1\n"],
+      // Objective-C captures of `Mutex.withLock` and `objc.pool` callbacks.
+      // A captured class lost its kind on the way to the lock helper (an
+      // internal compiler error), and a captured `in` parameter was read as
+      // the reference though the helper holds its address. Stage 0 emits C
+      // that clang refuses.
+      ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n"],
+      // A method on a value read through a class property; the receiver
+      // path was looked up whole, as a function the contract does not have.
+      ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
+      // A fixed array of Objective-C objects; its accessors returned a
+      // pointer with no ownership, which ARC rejects.
+      ["tests/fixtures/native-objc-fixed-array-elements.zs", "8 10 8 5 3\n"],
+      // An Array of structs that hold an Objective-C reference: growth,
+      // pop, clear, and deinit moved or freed the elements as bytes, which
+      // clang refuses under ARC. The counts are the tracked objects alive;
+      // Stage 0 leaks one per array.
+      ["tests/fixtures/native-objc-struct-array-elements.zs", [
+        "grow 40 40 39", "pop 39 40", "assign 100 40", "sum 841", "clear 0 1", "again 7 2", "after grow 0",
+        "literal 4 4 4", "after literal 0",
+        "named 20 item 19 20", "named pop item 19 20", "after named 0",
+        "nested 10 9 10", "after nested 0", "",
+      ].join("\n")],
+      // `null` for a block parameter the header declares `_Nullable`, also
+      // behind an attribute macro; Stage 0 requires an inline closure.
+      ["tests/fixtures/native-objc-null-block-arguments.zs", "0 5\ngot 4\n1\ngot 7\n8\ngot 9\n2\n"],
+      // Block parameters and results spelled through scalar typedefs such as
+      // NSInteger; the block literal used Z's own C types, which clang
+      // refuses as a different block type.
+      ["tests/fixtures/native-objc-block-scalar-typedefs.zs", "asked\nended 7\nasker done\nscore 42\ncheck true\n"],
+      // An expression-bodied closure naming an imported class; the class
+      // name was taken for a captured local.
+      ["tests/fixtures/native-objc-closure-class-references.zs", "42\ntrue\n"],
+    ]) {
+      const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(blockRun.status, 0, `${fixture}: ${blockRun.stderr}`);
+      assert.equal(blockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, fixture);
+    }
+    // A block parameter the header does not declare `_Nullable` still takes
+    // no `null`.
+    const requiredBlock = resolve(directory, "required-block.zs");
+    writeFileSync(requiredBlock, [
+      `import native from "${resolve(projectRoot, "tests/fixtures/native-objc-null-block-arguments.h")}";`,
+      "function main(): i32 {",
+      "  const taker = native.ZBlockTaker.alloc().init();",
+      "  return taker.required(null);",
+      "}",
+      "",
+    ].join("\n"));
+    const requiredBlockCheck = spawnSync(driver, ["check", requiredBlock], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(requiredBlockCheck.status, 1, requiredBlockCheck.stderr);
+    assert.ok(requiredBlockCheck.stderr.includes(
+      `${requiredBlock}:4:25: error: expected (value0: i32) => void, found null`,
+    ), requiredBlockCheck.stderr);
+    // A completion handler projected as an awaited value: an Objective-C
+    // object has no owner across the frames in between yet.
+    const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(completionCheck.status, 1, completionCheck.stderr);
+    assert.match(completionCheck.stderr,
+      /objc-object-completion\.zs:4:\d+: error\[Z1000\]: an awaited completion that gives an Objective-C object \("native\.NSString"\) is not executable in the native compiler yet/);
+  }
+  // `yield`: Stage 0 keeps a collection's and rejects an iterator's.
+  const generatorProgram = (declarations: string) => `
+    import { Generator, Iterator } from "std/iteration";
+    struct Countdown implements Iterator<i32> {
+      current: i32;
+      function next(inout this): Option<i32> {
+        if (this.current == 0) { return Option.none; }
+        this.current = this.current - 1;
+        return Option.some(this.current);
+      }
+    }
+    function numbers(count: i32): Generator<i32> {
+      let index = 0;
+      while (index < count) { yield index; index = index + 1; }
+    }
+    ${declarations}
+    function main(): i32 { return 0; }
+  `;
+  const customLoopYield = /error\[Z1000\]: yield inside custom Iterator for\.\.\.of is deferred beyond the persistent collection-loop tier/;
+  const generatorRejects: [string, RegExp][] = [
+    ["function names(in prefix: String, count: i32): Generator<String> { let index = 0; while (index < count) { yield `${prefix}${index}`; index = index + 1; } }",
+      /error\[Z0206\]: a cold generator cannot retain borrowed parameter storage/],
+    ["function counted(inout total: i32, count: i32): Generator<i32> { let index = 0; while (index < count) { yield index; index = index + 1; } }",
+      /error\[Z0206\]: a cold generator cannot retain borrowed parameter storage/],
+    ["function doubled(count: i32): Generator<i32> { const stream = numbers(count); for (const number of stream) { yield number * 2; } }",
+      customLoopYield],
+    ["function doubled(): Generator<i32> { let countdown = Countdown({ current: 3 }); for (const value of inout countdown) { yield value * 2; } }",
+      customLoopYield],
+    // The `yield` may sit in a match arm of the loop's body.
+    ["function found(): Generator<i32> { let countdown = Countdown({ current: 3 }); for (const value of inout countdown) { match (Option<i32>.some(value)) { some(kept) => yield kept; none => {} } } }",
+      customLoopYield],
+    // A generator's frame stores one binding per name (as in Stage 0).
+    ["function parts(flag: boolean): Generator<i32> { if (flag) { const item = 4; yield item; } else { const item = 5; yield item + 1; } }",
+      /error\[Z1000\]: generator frame binding "item" shadows another stored binding/],
+    // A `yield` resumes at a statement, not inside a match that gives a value.
+    ["function picked(count: i32): Generator<i32> { const step = Option<i32>.some(count); const chosen = match (step) { some(value) => { yield value; select value + 1; } none => 0; }; yield chosen; }",
+      /error\[Z1000\]: yield inside a value-producing match expression is deferred beyond the persistent match-statement tier/],
+  ];
+  const generatorReject = resolve(directory, "generator-reject.zs");
+  for (const [declarations, message] of generatorRejects) {
+    writeFileSync(generatorReject, generatorProgram(declarations));
+    const result = spawnSync(driver, ["check", generatorReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations}: ${result.stderr}`);
+    assert.match(result.stderr, message, declarations);
+    assert.match(result.stderr, /generator-reject\.zs:\d+:\d+:/, declarations);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, declarations);
+  }
+  // A local may not repeat a parameter or a local still in view, and one
+  // function's parameters have distinct names (both as in Stage 0). A
+  // closure starts its own names; a match payload may reuse a local's.
+  const duplicateProgram = (declarations: string, body: string) => `
+    struct Pair { left: i32; right: i32; }
+    ${declarations}
+    function run(items: Array<i32>, pairs: Array<Pair>, count: i32): i32 {
+      ${body}
+    }
+    function main(): i32 { return 0; }
+  `;
+  const duplicateRejects: [string, string, RegExp][] = [
+    ["", "const x = 1; const x = 2; return x;", /duplicate local "x"/],
+    ["", "const count = 2; return count;", /duplicate local "count"/],
+    ["", "const x = 1; if (x > 0) { const x = 2; return x; } return x;", /duplicate local "x"/],
+    ["", "let x: i32; x = 1; let x: i32; x = 2; return x;", /duplicate local "x"/],
+    ["", "const item = 7; let t = 0; for (const item of items) { t = t + item; } return t + item;", /duplicate local "item"/],
+    ["", "let t = 0; for (const item of items) { for (const item of items) { t = t + item; } } return t;", /duplicate local "item"/],
+    ["", "const left = 1; let t = 0; for (const { left, right } of pairs) { t = t + left + right; } return t + left;",
+      /duplicate local "left"/],
+    ["", "const left = 1; const { left, right } = Pair({ left: 2, right: 3 }); return left + right;", /duplicate local "left"/],
+    ["", "const { left, right: left } = Pair({ left: 2, right: 3 }); return left;", /duplicate local "left"/],
+    ["", "const first = 1; const values = [1, 2]; const [first, second] = values; return first + second;",
+      /duplicate local "first"/],
+    ["", "const found = Option<i32>.some(2); match (found) { some(inner) => { const count = inner; return count; } none => return 0; }",
+      /duplicate local "count"/],
+    ["", "const f = (n: i32): i32 => { const n = 2; return n; }; return f(count);", /duplicate local "n"/],
+    ["function twice(value: i32, value: i32): i32 { return value; }", "return count;", /duplicate parameter "value"/],
+    ["struct Box { size: i32; function add(amount: i32, amount: i32): i32 { return this.size + amount; } }", "return count;",
+      /duplicate parameter "amount"/],
+    ["class Cell { size: i32; constructor(amount: i32, amount: i32) { this.size = amount; } }", "return count;",
+      /duplicate parameter "amount"/],
+  ];
+  const duplicateReject = resolve(directory, "duplicate-reject.zs");
+  for (const [declarations, body, message] of duplicateRejects) {
+    writeFileSync(duplicateReject, duplicateProgram(declarations, body));
+    const result = spawnSync(driver, ["check", duplicateReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations} ${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, `${declarations} ${body}`);
+    assert.match(result.stderr, /duplicate-reject\.zs:\d+:\d+:/, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
+  for (const body of [
+    "let t = 0; for (const item of items) { t = t + item; } const item = t; return item;",
+    "let t = 0; if (count > 0) { const x = 1; t = t + x; } if (count > 1) { const x = 2; t = t + x; } return t;",
+    "const value = 1; const found = Option<i32>.some(2); match (found) { some(value) => return value; none => return value; }",
+    "const value = 1; const twice = (value: i32): i32 => value * 2; return twice(value);",
+    "const value = 1; const twice = (n: i32): i32 => { const value = n * 2; return value; }; return twice(value);",
+  ]) {
+    writeFileSync(duplicateReject, duplicateProgram("", body));
+    const result = spawnSync(driver, ["check", duplicateReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 0, `${body}: ${result.stderr}`);
+  }
+  const viewReject = resolve(directory, "view-result-reject.zs");
+  for (const [declarations, body, message] of viewRejects) {
+    writeFileSync(viewReject, viewProgram(declarations, body));
+    const result = spawnSync(driver, ["check", viewReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${declarations} ${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, `${declarations} ${body}`);
+    assert.match(result.stderr, /view-result-reject\.zs:\d+:\d+:/, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
+  // A `select` gives its value to the nearest value construct from anywhere
+  // in that construct's own statements. Stage 0 rejects these or leaves an
+  // outer loop instead, so the native output is recorded.
+  const selectNearestRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-select-nearest.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(selectNearestRun.status, 0, selectNearestRun.stderr);
+  assert.equal(selectNearestRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released admin", "released active", "released active", "released active",
+    "admin | owner of active | member | guest", "grade 3 2 1 0",
+    "released pass 1", "released pass 3", "released pass 4", "weights 4",
+    "released step 1", "released step 3", "released step 4", "released step 8", "sumUntil 401",
+    "released cell 1", "released cell 2", "released row", "released cell 3", "released cell 4", "released row", "firstOk 4",
+    "released spare", "firstOk -2",
+    // Match arms.
+    "released urgent", "released checking 95", "released job 95", "released checking 60", "released job 60",
+    "released checking 5", "released job 5", "urgent | soon 60 | later | ready | waiting | idle", "released costing 95",
+    "released job 95", "released costing 5", "released job 5", "cost 3 1 9 0 -1", "released first", "released second",
+    "released untitled", "released untitled", "short | a long body | held first | held | none | nothing", "peek 100 2 7",
+    "released scan 1", "released scan 3", "scan 3 20 3", "released weighing", "released weighing", "released weighing",
+    "released weighing", "released weighing", "firstHeavy 30", "released turn", "released turn", "released turn",
+    "released turn", "released turn", "released turn", "total 102", "twice 200 2 4", "released early 7", "released job 7",
+    "released early 0", "released job 0", "early 1007", "early -5", "early 3", "early failed", "released doubling",
+    "released doubling", "released doubling", "doubled 9", "doubled 1", "doubled failed", "nested 11 12 18",
+    "either 1 first second",
+    // Unsafe blocks.
+    "released picking 5", "released picking 0", "released picking 2", "pick -1 101 19",
+    "released middle", "released middle", "middle 7 0", "first 4 | large", "",
+  ].join("\n"));
+  // The Stage 0 parser stops at this form, so its rules are checked here,
+  // through the driver, rather than through the Stage 0-hosted commands.
+  const scopeValueProgram = (body: string, signature = "async function main(): i32") => `
+    async function load(value: i32): i32 { return value; }
+    function id(value: i32): i32 { return value; }
+    enum Kind { one, two }
+    enum Failure { broken }
+    enum Other { odd }
+    async function checked(value: i32): i32 throws Failure { return value; }
+    async function odd(): i32 throws Other { return 9; }
+    ${signature} {
+      ${body}
+      return 0;
+    }
+  `;
+  const scopeValueRejects: [string, RegExp, string?][] = [
+    ["const v = async scope { select 1; id(2); };", /nothing may follow `select` in its block: it leaves the scope/],
+    ["const v = async scope { task load(1); };", /must `select` a value on every path/],
+    ["const early = true; const v = async scope { task load(1); if (early) { select 1; } };",
+      /must `select` a value on every path/],
+    ["const early = true; const v = async scope { if (early) { select \"text\"; } select 1; };",
+      /expected String, found i32/],
+    ["const v: String = async scope { select 1; };", /expected String, found i32/],
+    ["let round = 0; while (round < 2) { const v = async scope { if (round == 1) break; select 1; }; round = round + 1; }",
+      /cannot be left with `break` or `continue`/],
+    // Where the scope would run repeatedly, in a closure, or into a
+    // positional pattern.
+    ["const [first, second] = async scope { select Array<i32>(1, 2); };",
+      /error\[Z1000\]: a value-producing async scope is not executable here in the native compiler yet/],
+    // A frame stores one binding per name; the message says which repeats.
+    ["const a = async scope { const pending = task load(1); select await pending; };"
+      + " const b = async scope { const pending = task load(2); select await pending; };",
+      /error\[Z0700\]: a value-producing async scope is not executable in this function in the native compiler yet; a frame stores one binding per name, and "pending" is declared twice/],
+    ["while (async scope { select false; }) { }",
+      /error\[Z1000\]: a value-producing async scope is not executable here in the native compiler yet/],
+    ["const run = async (): i32 => async scope { select 1; };",
+      /error\[Z1000\]: a value-producing async scope is not executable here in the native compiler yet/],
+    // A `select` in a `match` arm gives the arm's value, not the scope's.
+    ["const kind = Kind.two; const v = async scope { match (kind) { one => { select 1; } two => { select 2; } } };",
+      /must `select` a value on every path/],
+    ["const v = async scope { select 1; };", /error\[Z0703\]: async scope requires an enclosing async function/,
+      "function main(): i32"],
+    // A closure's body is its own function: the scope is not its target.
+    ["const v = async scope { const pick = (value: i32): i32 => { select value; }; select pick(1); };",
+      /scope-value-reject\.zs:\d+:\d+: error: select requires an enclosing value-producing block/],
+    // An attempted scope: something in it must be able to fail, with one error type.
+    ["const outcome = attempt async scope { select 1; };",
+      /attempt requires a scope that can fail; nothing in this scope uses `try` or `throw`/],
+    ["const outcome = attempt async scope { const a = try await checked(1); const b = try await odd(); select a + b; };",
+      /cannot propagate Other from an attempted scope failing with Failure/],
+    ["const outcome: Result<i32, Other> = attempt async scope { const a = try await checked(1); select a; };",
+      /cannot propagate Failure from an attempted scope failing with Other/],
+    ["const outcome = attempt async scope { const a = try await checked(1); if (a == 1) throw Other.odd; select a; };",
+      /expected Failure, found Other/],
+    // Without `attempt`, a `try` still needs a throwing function.
+    ["const v = async scope { const a = try await checked(1); select a; };",
+      /try requires an enclosing throwing function/],
+    ["const updates = 1; const v = async scope updates { select 1; };", /duplicate local "updates"/],
+    ["const v = async scope updates { select 1; }; const again = updates;", /unknown name updates/],
+  ];
+  const scopeValueReject = resolve(directory, "scope-value-reject.zs");
+  for (const [body, message, signature] of scopeValueRejects) {
+    writeFileSync(scopeValueReject, scopeValueProgram(body, signature));
+    const result = spawnSync(driver, ["check", scopeValueReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, body);
+    assert.match(result.stderr, /scope-value-reject\.zs:\d+:\d+:/, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
+  // Stage 0 stops at an async-frame tier limit here; native runs it.
+  const importedAliasRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/self-host-imported-thread-main-alias/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(importedAliasRun.status, 0, importedAliasRun.stderr);
+  // Native tier limits are located diagnostics, not lowering failures.
+  const tierLimits: [string, RegExp][] = [
+    ["examples/interop/objc/protocol-conformance.zs", /error\[Z1000\]: objc\.bind is not executable in the native compiler yet/],
+    ["tests/fixtures/objc-autorelease-pool-async.zs", /error\[Z1000\]: objc\.pool with an expression-bodied closure is not executable in the native compiler yet/],
+    ["examples/async/member-affinity.zs", /error\[Z1000\]: thread\.spawn cannot carry main-isolated capture "application" of type Application in the native compiler yet/],
+    // A synchronous worker's context is C storage, which cannot hold a C++ value.
+    ["examples/async/thread-native.zs", /error\[Z1000\]: ownership-bearing thread\.spawn capture "measurement" of type "native\.zcpp\.UniqueValue" is not executable in the native compiler yet/],
+    // Namespaces and overloads check natively; aggregate interpolation is a separate tier.
+    ["examples/interop/cpp/cpp-interop.zs", /12:121: error\[Z1000\]: template interpolation of "cpp\.zcpp\.Point" is not executable in the native compiler yet/],
+  ];
+  for (const [entry, message] of tierLimits) {
+    const result = spawnSync(driver, ["check", resolve(projectRoot, entry)], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${entry}: ${result.stderr}`);
+    assert.match(result.stderr, message, entry);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, entry);
+  }
+  // Emitted C is also valid C++20, so a C++ header import compiles the
+  // program as C++ (this header is not valid C).
+  const cppHeaderRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-cpp-header/main.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(cppHeaderRun.status, 0, cppHeaderRun.stderr);
+  assert.equal(cppHeaderRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "total=42\n");
+  // C++ namespaces and overloads follow Stage 0: qualified paths, unique leaf
+  // aliases, selective namespace imports, and per-call overload choice.
+  const cppNamespaces = resolve(projectRoot, "tests/fixtures/native-cpp-namespaces/main.zs");
+  for (const [entry, expected] of [
+    [cppNamespaces, "area=42 tag=40 narrow=42 wide=5\nsigned=4 unsigned=6 deep=203 local=6 span=21\n"],
+    [resolve(projectRoot, "examples/interop/cpp/cpp-selective-interop.zs"), "selective cpp=42, adjusted=40\n"],
+  ]) {
+    const run = spawnSync(driver, ["run", entry], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(run.status, 0, `${entry}: ${run.stderr}`);
+    assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, entry);
+  }
+  const cppNamespaceSource = readFileSync(cppNamespaces, "utf8");
+  copyFileSync(resolve(dirname(cppNamespaces), "shapes.hpp"), resolve(directory, "shapes.hpp"));
+  const cppNamespaceVariant = resolve(directory, "cpp-namespace-variant.zs");
+  for (const [from, to, message] of [
+    ["shapes.geometry.pick(u64(5))", "shapes.geometry.pick(5)", '11:45: error[Z0803]: call to foreign function "geometry.pick" is ambiguous'],
+    ['g.widen(2.0)', 'g.widen("x")', '9:28: error[Z0803]: no overload of foreign function "geometry.widen" accepts these arguments'],
+    ["labels.Point({ id: 4 })", "shapes.Point({ id: 4 })", '7:24: error: native type "Point" is ambiguous across C++ namespaces'],
+    ["labels.Point({ id: 4 })", 'labels.Point({ id: "x" })', "7:36: error: expected i32, found String"],
+    ["const point: shapes.geometry.Point", "const point: shapes.labels.Point", "6:59: error: expected shapes.labels.Point, found shapes.geometry.Point"],
+    ["shapes.geometry.inner.depth(1)", "shapes.geometry.missing(1)", '12:32: error: native contract for "shapes.hpp" has no checked function "geometry.missing"'],
+  ]) {
+    assert.ok(cppNamespaceSource.includes(from), from);
+    writeFileSync(cppNamespaceVariant, cppNamespaceSource.replace(from, to));
+    const rejection = spawnSync(driver, ["check", cppNamespaceVariant], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${cppNamespaceVariant}:${message}`), `${to}: ${rejection.stderr}`);
+  }
+  // C++ value members follow Stage 0's overload choice, receiver access, and
+  // messages; C++ values in union or heap storage are a later tier.
+}, 300_000);
+
+test("follows Stage 0 on C++ values through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const foreignValuesEntry = resolve(projectRoot, "examples/interop/cpp/foreign-values.zs");
+  const foreignValuesSource = readFileSync(foreignValuesEntry, "utf8")
+    .replace("../../../tests/fixtures/foreign-values.hpp", resolve(projectRoot, "tests/fixtures/foreign-values.hpp"));
+  const foreignValuesVariant = resolve(directory, "foreign-values-variant.zs");
+  for (const [from, to, expected] of [
+    ["copied.value.value()", "copied.value.plus(0)", "answer=42, copies=2, drops=3, live=0\n"],
+    ["copied.value.value()", "copied.value.plus(2.5) > 1.0 ? 1 : 0", "answer=1, copies=2, drops=3, live=0\n"],
+    ["copied.value.value()", 'copied.value.plus("no")', '13:27: error[Z0803]: no overload of native method "zcpp.ManagedValue.plus" accepts these arguments'],
+    ["let copied = owner;", "const copied = owner;", '12:10: error: mutable native method "add" requires addressable let storage'],
+    ["struct NativeOwner {", "class NativeOwner {", '10:9: error[Z1000]: C++ value "zcpp::ManagedValue" stored in a class, Option, Result, enum payload, or collection is not executable in the native compiler yet'],
+  ]) {
+    assert.ok(foreignValuesSource.includes(from), from);
+    let variantSource = foreignValuesSource.replace(from, to);
+    if (to.startsWith("class ")) variantSource = variantSource.replace("NativeOwner({", "new NativeOwner({");
+    writeFileSync(foreignValuesVariant, variantSource);
+    const run = spawnSync(driver, ["run", foreignValuesVariant], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    if (expected.endsWith("\n")) {
+      assert.equal(run.status, 0, `${to}: ${run.stderr}`);
+      assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, to);
+    } else {
+      assert.notEqual(run.status, 0, `${to}: ${run.stdout}`);
+      assert.ok(run.stderr.includes(`${foreignValuesVariant}:${expected}`), `${to}: ${run.stderr}`);
+    }
+  }
+  // A conditional move of Z-cleanup + move-only C++ storage clears the Z
+  // liveness flag and C++-moves the value (Stage 0 cannot compile this one).
+  const mixedMove = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-cpp-move-mixed.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mixedMove.status, 0, mixedMove.stderr);
+  assert.equal(mixedMove.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "taken=53 kept=1 moves=1 live=0\n");
+  // Arrays construct, relocate, and destroy C++ elements in place. Move counts
+  // depend on the growth policy (Stage 0 starts at 4, native at 8), so the
+  // count is matched as Stage 0's own test does. Stage 0's clear() leaks
+  // copyable C++ elements, so the copyable fixture is native-only.
+  for (const [entry, expected] of [
+    ["examples/interop/cpp/cpp-move-only-array.zs", /^array answer=42, moves=[1-9][0-9]*, live=0\n$/],
+    // C++-payload enums elide a staged replacement move Stage 0 performs.
+    ["examples/interop/cpp/cpp-move-only-enum.zs", /^enum answer=42, moves=[1-9][0-9]*, live=0\n$/],
+    ["tests/fixtures/native-cpp-array-values.zs", /^len=1 copies=3 drops=5 live=1\n$/],
+  ] as const) {
+    const run = spawnSync(driver, ["run", resolve(projectRoot, entry)], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(run.status, 0, `${entry}: ${run.stderr}`);
+    assert.match(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, entry);
+  }
+  // Move-only native storage follows Stage 0's ownership rules (Z0240).
+  const moveOnlyProbe = resolve(directory, "move-only-probe.zs");
+  for (const [body, message] of [
+    ["function main(): i32 {\n  const first = native.zcpp.UniqueValue(42);\n  const second = first;\n  return first.value();\n}\n", '5:10: error: use of moved value "first"'],
+    ["class Session {\n  value: native.zcpp.UniqueValue;\n}\nfunction main(): i32 { return 0; }\n", "3:10: error[Z0240]: ARC class fields cannot store move-only native values in the first C++ ownership tier"],
+    ["function main(): i32 {\n  let value: native.zcpp.UniqueValue;\n  return 0;\n}\n", "3:14: error[Z0240]: move-only native values must be initialized when their storage is declared"],
+    ["function fill(out value: native.zcpp.UniqueValue): void {\n}\nfunction main(): i32 { return 0; }\n", '2:19: error[Z0240]: out parameter "value" cannot use move-only native storage in the first C++ ownership tier'],
+  ]) {
+    writeFileSync(moveOnlyProbe, `import native from ${JSON.stringify(resolve(projectRoot, "tests/fixtures/move-only.hpp"))};\n${body}`);
+    const checked = spawnSync(driver, ["check", moveOnlyProbe], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(checked.status, 1, `${body}: ${checked.stderr}`);
+    assert.ok(checked.stderr.includes(`${moveOnlyProbe}:${message}`), `${body}: ${checked.stderr}`);
+  }
+  // C++ value-type `.zd` facts (`copy;`, bare `deinit;`, `thread { }`) parse
+  // with Stage 0's validation, code, and locations.
+  copyFileSync(resolve(projectRoot, "tests/fixtures/move-only.hpp"), resolve(directory, "move-only.hpp"));
+  const valueContractEntry = resolve(directory, "value-contract.zs");
+  writeFileSync(valueContractEntry, 'import native from "move-only.hpp";\nfunction main(): i32 {\n  return 0;\n}\n');
+  const valueContractPath = resolve(directory, "move-only.hpp.zd");
+  for (const [facts, message] of [
+    ["move;\n    deinit;\n    thread {\n      transfer;\n      deinit;\n    }", ""],
+    ["copy;\n    copy;\n    deinit;", '4:5: error[Z0801]: foreign type "zcpp.UniqueValue" cannot declare copy more than once'],
+    ["move;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare deterministic deinit'],
+    ["deinit;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare copy or move'],
+    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
+    ["move;\n    deinit;\n    thread {\n      transfer;\n      share;\n    }", '7:7: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract cannot declare both transfer and share; share already implies transfer'],
+    ["move;\n    deinit;\n    thread {\n      deinit;\n    }", '5:5: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract requires transfer or share'],
+  ]) {
+    writeFileSync(valueContractPath, `declare module "move-only.hpp" {\n  export type zcpp.UniqueValue {\n    ${facts}\n  }\n}\n`);
+    const checked = spawnSync(driver, ["check", valueContractEntry], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    if (message.length === 0) {
+      assert.equal(checked.status, 0, `${facts}: ${checked.stderr}`);
+    } else {
+      assert.equal(checked.status, 1, `${facts}: ${checked.stderr}`);
+      assert.ok(checked.stderr.includes(`${valueContractPath}:${message}`), `${facts}: ${checked.stderr}`);
+    }
+  }
+  for (const entry of [
+    "compiler/driver/main.zs",
+    "tests/fixtures/borrowed-aggregate-temporaries.zs",
+    "tests/fixtures/native-ownership-lifetimes.zs",
+    "tests/fixtures/self-host-channel-sync.zs",
+    "tests/fixtures/async-linear-scope-join.zs",
+    "examples/language/basics/closures.zs",
+    "examples/language/basics/mutable-methods.zs",
+    "examples/language/control-flow/result.zs",
+  ]) {
+    const emitted = spawnSync(driver, ["emit", resolve(projectRoot, entry)], {
+      encoding: "utf8", env: foreignAdapterEnvironment, maxBuffer: 64 * 1024 * 1024, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(emitted.status, 0, `${entry}: ${emitted.stderr}`);
+    for (const language of [["-x", "c", "-std=c11"], ["-x", "c++", "-std=c++20", "-Wc99-designator"]]) {
+      const checked = spawnSync("clang", [
+        ...language, "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+        "-I", dirname(resolve(projectRoot, entry)), "-",
+      ], { input: emitted.stdout, encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+      assert.equal(checked.status, 0, `${entry} as ${language[1]}: ${checked.stderr}`);
+    }
+  }
+
+  const internalProject = resolve(directory, "internal-project");
+  const internalFramework = resolve(internalProject, "framework");
+  const internalApplication = resolve(internalProject, "application");
+  mkdirSync(internalProject);
+  mkdirSync(internalFramework);
+  mkdirSync(resolve(internalFramework, "src"));
+  mkdirSync(internalApplication);
+  writeFileSync(resolve(internalFramework, "src/internals.zs"), [
+    "internal const PACKAGE_BONUS: i32 = 0;",
+    "internal struct PackageValue { value: i32; }",
+    "internal function packageAnswer(): PackageValue {",
+    "  return PackageValue({ value: 42 });",
+    "}",
+    "export struct PublicCounter {",
+    "  function publicValue(): i32 { return 42; }",
+    "  internal function secret(): i32 { return 1; }",
+    "}",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(internalFramework, "src/api.zs"), [
+    'import internals from "./internals.zs";',
+    "export function answer(): i32 {",
+    "  const packaged = internals.packageAnswer();",
+    "  return packaged.value + internals.PACKAGE_BONUS;",
+    "}",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(internalFramework, "z.json"), JSON.stringify({
+    package: { name: "framework", version: "0.1.0" },
+    library: {
+      entry: "src/api.zs",
+      exports: { "./internals": "src/internals.zs" },
+    },
+  }));
+  writeFileSync(resolve(internalApplication, "main.zs"), [
+    'import { answer } from "framework";',
+    "function main(): i32 { return answer() - 42; }",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(internalApplication, "z.json"), JSON.stringify({
+    dependencies: { framework: { path: "../framework" } },
+    target: { name: "internal-application", entry: "main.zs" },
+  }));
+  const internalRun = spawnSync(
+    driver,
+    ["run", internalApplication],
+    { encoding: "utf8" },
+  );
+  assert.equal(internalRun.status, 0, internalRun.stderr);
+  const internalMetadata = spawnSync(
+    driver,
+    ["metadata", internalApplication],
+    { encoding: "utf8" },
+  );
+  assert.equal(internalMetadata.status, 0, internalMetadata.stderr);
+  assert.match(internalMetadata.stdout, /publicValue/);
+  assert.doesNotMatch(
+    internalMetadata.stdout,
+    /packageAnswer|PACKAGE_BONUS|PackageValue|secret/,
+  );
+  writeFileSync(resolve(internalApplication, "main.zs"), [
+    'import { packageAnswer } from "framework/internals";',
+    "function main(): i32 { return packageAnswer(); }",
+    "",
+  ].join("\n"));
+  const externalInternalCheck = spawnSync(
+    driver,
+    ["check", internalApplication],
+    { encoding: "utf8" },
+  );
+  assert.equal(externalInternalCheck.status, 1);
+  assert.match(
+    externalInternalCheck.stderr,
+    /packageAnswer.*internal to its package/,
+  );
+}, 300_000);
+
+test("validates generated dispatch and foreign declaration streams through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const generatedProject = resolve(directory, "generated-project");
+  const generatedFramework = resolve(generatedProject, "framework");
+  const generatedApplication = resolve(generatedProject, "application");
+  const generatedOutput = resolve(generatedProject, "generated");
+  mkdirSync(generatedProject);
+  mkdirSync(generatedFramework);
+  mkdirSync(generatedApplication);
+  mkdirSync(generatedOutput);
+  writeFileSync(resolve(generatedFramework, "framework.zs"), [
+    "export struct Builder {",
+    "  result: i32;",
+    "  function register(inout this, name: String, value: i32): void {}",
+    "  internal function install(inout this, name: String, value: i32): void {",
+    "    this.result = value;",
+    "  }",
+    "}",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(generatedFramework, "z.json"), JSON.stringify({
+    package: { name: "framework", version: "0.1.0" },
+    library: { entry: "framework.zs" },
+  }));
+  writeFileSync(resolve(generatedOutput, "adapters.zs"), [
+    "export function adapt(value: i32): i32 { return value + 1; }",
+    "",
+  ].join("\n"));
+  const generatedSource = [
+    'import { Builder } from "framework";',
+    "function answer(): i32 { return 41; }",
+    "function main(): i32 {",
+    "  let builder = Builder({ result: 0 });",
+    '  builder.register("answer", answer());',
+    "  return builder.result - 42;",
+    "}",
+    "",
+  ].join("\n");
+  const generatedEntry = resolve(generatedApplication, "main.zs");
+  writeFileSync(generatedEntry, generatedSource);
+  writeFileSync(resolve(generatedApplication, "z.json"), JSON.stringify({
+    dependencies: { framework: { path: "../framework" } },
+    target: { name: "generated-application", entry: "main.zs" },
+  }));
+  const generatedCallOverlay = resolve(generatedOutput, "services.zbuild.json");
+  const generatedCallOverlayValue = {
+    schemaVersion: 1,
+    modules: {
+      "framework/generated/services": {
+        source: "adapters.zs",
+        package: "framework",
+      },
+    },
+    callAdapters: [{
+      source: "../application/main.zs",
+      sourceHash: createHash("sha256").update(generatedSource).digest("hex"),
+      offset: generatedSource.indexOf("(\"answer\""),
+      target: "Builder.register",
+      replacement: "Builder.install",
+      argument: 1,
+      adapter: {
+        module: "framework/generated/services",
+        export: "adapt",
+      },
+    }],
+  };
+  writeFileSync(generatedCallOverlay, JSON.stringify(generatedCallOverlayValue));
+  const generatedRun = spawnSync(
+    driver,
+    ["run", generatedApplication, "--generated", generatedCallOverlay],
+    { encoding: "utf8" },
+  );
+  assert.equal(generatedRun.status, 0, generatedRun.stderr);
+  // Zapp relies on the final build validating generated dispatch instead of
+  // paying for a separate graph-wide check. Exercise this after a cache hit.
+  const generatedBuild = () => spawnSync(driver,
+    ["build", generatedApplication, "--generated", generatedCallOverlay],
+    { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  const firstGeneratedBuild = generatedBuild();
+  assert.equal(firstGeneratedBuild.status, 0, firstGeneratedBuild.stderr);
+  const reusedGeneratedBuild = generatedBuild();
+  assert.equal(reusedGeneratedBuild.status, 0, reusedGeneratedBuild.stderr);
+  assert.match(reusedGeneratedBuild.stdout, /cache hit/);
+  writeFileSync(resolve(generatedOutput, "adapters.zs"),
+    "export function adapt(value: i32): i32 { return true; }\n");
+  const invalidGeneratedBuild = generatedBuild();
+  assert.equal(invalidGeneratedBuild.status, 1);
+  assert.match(invalidGeneratedBuild.stderr, /boolean/);
+  assert.doesNotMatch(invalidGeneratedBuild.stdout, /cache hit/);
+  writeFileSync(resolve(generatedOutput, "adapters.zs"),
+    "export function adapt(value: i32): i32 { return value + 1; }\n");
+  writeFileSync(generatedCallOverlay, JSON.stringify({
+    ...generatedCallOverlayValue,
+    modules: {
+      "framework/generated/services": {
+        source: "adapters.zs",
+      },
+    },
+  }));
+  const unownedGeneratedCheck = spawnSync(
+    driver,
+    ["check", generatedApplication, "--generated", generatedCallOverlay],
+    { encoding: "utf8" },
+  );
+  assert.equal(unownedGeneratedCheck.status, 1);
+  assert.match(
+    unownedGeneratedCheck.stderr,
+    /method "install" is internal to its package/,
+  );
+  writeFileSync(generatedCallOverlay, JSON.stringify({
+    ...generatedCallOverlayValue,
+    callAdapters: [{
+      ...generatedCallOverlayValue.callAdapters[0],
+      sourceHash: "0".repeat(64),
+    }],
+  }));
+  const staleGeneratedCheck = spawnSync(
+    driver,
+    ["check", generatedApplication, "--generated", generatedCallOverlay],
+    { encoding: "utf8" },
+  );
+  assert.equal(staleGeneratedCheck.status, 1);
+  assert.match(staleGeneratedCheck.stderr, /source hash is stale/);
+  const staleGeneratedBuild = generatedBuild();
+  assert.equal(staleGeneratedBuild.status, 1);
+  assert.match(staleGeneratedBuild.stderr, /source hash is stale/);
+  assert.doesNotMatch(staleGeneratedBuild.stdout, /cache hit/);
+
+  const foreignAdapterSource = resolve(directory, "foreign-adapter-input.zs");
+  const foreignAdapterHeader = resolve(
+    projectRoot,
+    "tests/fixtures/foreign-functions-only.h",
+  );
+  const foreignAdapterStream = resolve(directory, "foreign-adapter.zfdcl");
+  writeFileSync(
+    foreignAdapterSource,
+    `import native from ${JSON.stringify(foreignAdapterHeader)};\n`,
+  );
+  const foreignAdapter = spawnSync(
+    process.execPath,
+    [
+      cli,
+      "self-host-foreign",
+      foreignAdapterSource,
+      foreignAdapterHeader,
+      foreignAdapterStream,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(foreignAdapter.status, 0, foreignAdapter.stderr);
+  const foreignInspection = spawnSync(
+    driver,
+    ["foreign-inspect", foreignAdapterStream],
+    { encoding: "utf8" },
+  );
+  assert.equal(foreignInspection.status, 0, foreignInspection.stderr);
+  assert.match(
+    foreignInspection.stdout,
+    /decoded 6 foreign functions from clang/,
+  );
+  const invalidForeignAdapterStream = resolve(
+    directory,
+    "invalid-foreign-adapter.zfdcl",
+  );
+  writeFileSync(
+    invalidForeignAdapterStream,
+    readFileSync(foreignAdapterStream, "utf8").slice(0, -2),
+  );
+  const invalidForeignInspection = spawnSync(
+    driver,
+    ["foreign-inspect", invalidForeignAdapterStream],
+    { encoding: "utf8" },
+  );
+  assert.equal(invalidForeignInspection.status, 1);
+  assert.match(
+    invalidForeignInspection.stderr,
+    /foreign declaration stream ended/,
+  );
+  const foreignContractInspection = spawnSync(
+    driver,
+    [
+      "foreign-contract-inspect",
+      foreignAdapterStream,
+      "foreign-functions-only.h",
+      resolve(
+        projectRoot,
+        "tests/fixtures/foreign-functions-only.h.zd",
+      ),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    foreignContractInspection.status,
+    0,
+    foreignContractInspection.stderr,
+  );
+  assert.match(
+    foreignContractInspection.stdout,
+    /normalized 6 foreign function contracts for foreign-functions-only\.h/,
+  );
+  const mismatchedEnumContract = resolve(
+    directory,
+    "mismatched-enum-contract.zd",
+  );
+  writeFileSync(
+    mismatchedEnumContract,
+    readFileSync(
+      resolve(
+        projectRoot,
+        "tests/fixtures/foreign-functions-only.h.zd",
+      ),
+      "utf8",
+    ).replace("Z_FOREIGN_ENUM_OK", "Z_FOREIGN_OK"),
+  );
+  const mismatchedEnumContractInspection = spawnSync(
+    driver,
+    [
+      "foreign-contract-inspect",
+      foreignAdapterStream,
+      "foreign-functions-only.h",
+      mismatchedEnumContract,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(mismatchedEnumContractInspection.status, 1);
+  assert.match(
+    mismatchedEnumContractInspection.stderr,
+    /native success constant "Z_FOREIGN_OK" has type i32, expected enum ZForeignStatus/,
+  );
+  const unsupportedNativeContract = resolve(
+    directory,
+    "unsupported-native-contract.zd",
+  );
+  writeFileSync(
+    unsupportedNativeContract,
+    [
+      'declare module "foreign-functions-only.h" {',
+      "  export function z_foreign_add(left: _, right: _): _ { owned; }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const unsupportedNativeContractInspection = spawnSync(
+    driver,
+    [
+      "foreign-contract-inspect",
+      foreignAdapterStream,
+      "foreign-functions-only.h",
+      unsupportedNativeContract,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(unsupportedNativeContractInspection.status, 1);
+  assert.match(
+    unsupportedNativeContractInspection.stderr,
+    /native function "z_foreign_add" declares owned but its result is not a classified C value resource/,
+  );
+  const incompleteNativeStatusContract = resolve(
+    directory,
+    "incomplete-native-status.zd",
+  );
+  writeFileSync(
+    incompleteNativeStatusContract,
+    [
+      'declare module "foreign-functions-only.h" {',
+      "  export function z_foreign_status(code: _): void throws _ {}",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const incompleteNativeStatusInspection = spawnSync(
+    driver,
+    [
+      "foreign-contract-inspect",
+      foreignAdapterStream,
+      "foreign-functions-only.h",
+      incompleteNativeStatusContract,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(incompleteNativeStatusInspection.status, 1);
+  assert.match(
+    incompleteNativeStatusInspection.stderr,
+    /incomplete-native-status\.zd:2:\d+: error\[Z0801\]: a native status contract requires at least one success value/,
+  );
+}, 300_000);
+
+test("lowers native callback contexts through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const nativeCallbackExample = resolve(
+    projectRoot,
+    "examples/applications/message-router/native-callback.zs",
+  );
+  const nativeCallbackRun = spawnSync(
+    driver,
+    ["run", nativeCallbackExample],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    nativeCallbackRun.status,
+    0,
+    nativeCallbackRun.stderr,
+  );
+  assert.match(nativeCallbackRun.stdout, /native callback routed=42\n$/);
+  const nativeCallbackC = readFileSync(
+    resolve(
+      projectRoot,
+      "examples/applications/message-router/.z-cache/run/program.c",
+    ),
+    "utf8",
+  );
+  assert.match(nativeCallbackC, /retainOperation\(z_stage1_c_callback_Z_/);
+  assert.match(nativeCallbackC, /_c_escape_box\(/);
+  assert.match(nativeCallbackC, /_c_escape_box_release/);
+
+  const anyThreadCallbackExample = resolve(
+    projectRoot,
+    "tests/fixtures/callbacks-any-thread.zs",
+  );
+  const anyThreadCallbackRun = spawnSync(
+    driver,
+    ["run", anyThreadCallbackExample],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    anyThreadCallbackRun.status,
+    0,
+    anyThreadCallbackRun.stderr,
+  );
+  const anyThreadCallbackC = readFileSync(
+    resolve(
+      projectRoot,
+      "tests/fixtures/.z-cache/run/program.c",
+    ),
+    "utf8",
+  );
+  assert.match(anyThreadCallbackC, /_c_escape_box_storage/);
+  assert.match(anyThreadCallbackC, /z_foreign_thread_enter\(/);
+  assert.match(anyThreadCallbackC, /runtime_retain/);
+  assert.match(
+    anyThreadCallbackC,
+    /__atomic_add_fetch\(&environment->_z_refcount, 1, __ATOMIC_RELAXED\)/,
+  );
+
+  // A call-scoped callback context: C is lent a closure that captures by
+  // borrow, at the address of its function value in the caller's frame.
+  const borrowedContextExample = resolve(
+    projectRoot,
+    "tests/fixtures/callbacks-borrowed-context.zs",
+  );
+  const borrowedContextRun = spawnSync(
+    driver,
+    ["run", borrowedContextExample],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedContextRun.status, 0, borrowedContextRun.stderr);
+  assert.match(
+    borrowedContextRun.stdout,
+    /borrowed-context=5,17,76 total=13 calls=9 local=17\n$/,
+  );
+  const borrowedContextC = readFileSync(
+    resolve(
+      projectRoot,
+      "tests/fixtures/.z-cache/run/program.c",
+    ),
+    "utf8",
+  );
+  assert.match(
+    borrowedContextC,
+    /z_apply_context_i32\(amount, \(void \*\)Z_TEMPORARY_ADDRESS\(Z_Function_[0-9a-f]+, [^;]*&\(\(\*counter\)\)\)\), z_stage1_c_callback_Z_Function_/,
+  );
+  assert.doesNotMatch(
+    borrowedContextC,
+    /z_apply_context(?:_twice)?_i32\([^;]*_c_escape_box\(/,
+  );
+  // Other callback values in that position are refused, not miscompiled.
+  const namedContextDirectory = resolve(directory, "named-context");
+  mkdirSync(namedContextDirectory);
+  for (const file of ["callbacks.h", "callbacks.h.zd"]) {
+    copyFileSync(
+      resolve(projectRoot, "tests/fixtures", file),
+      resolve(namedContextDirectory, file),
+    );
+  }
+  for (const [name, call] of [
+    ["named", "callbacks.z_apply_context_i32(41, plus)"],
+    ["moved", "callbacks.z_apply_context_i32(41, move (value) => value + offset)"],
+  ]) {
+    const refused = resolve(namedContextDirectory, `${name}.zs`);
+    writeFileSync(refused, `import callbacks from "callbacks.h";
+function plus(value: i32): i32 { return value + 1; }
+function main(): i32 {
+  const offset = 1;
+  return ${call} == 42 ? 0 : 1;
+}
+`);
+    const refusedRun = spawnSync(
+      driver,
+      ["run", refused],
+      {
+        encoding: "utf8",
+        env: foreignAdapterEnvironment,
+      },
+    );
+    assert.equal(refusedRun.status, 1, name);
+    assert.match(
+      refusedRun.stderr,
+      /call-scoped callback context only for a closure written at the call without move, or a stored function value, yet/,
+      name,
+    );
+  }
+}, 300_000);
+
+test("rebuilds the standalone native driver with itself to the same C", () => {
+  const { directory, driver, driverSource, driverEmission } = standaloneDriver();
+  const recursiveDriver = resolve(directory, "z-native-generation-2");
+  const recursiveCompilation = spawnSync(
+    driver,
+    ["build", driverSource, recursiveDriver],
+    { encoding: "utf8" },
+  );
+  assert.equal(recursiveCompilation.status, 0, recursiveCompilation.stderr);
+  assert.match(recursiveCompilation.stdout, /compiled \d+ Z modules/);
+  assert.equal(
+    readFileSync(`${recursiveDriver}.c`, "utf8"),
+    driverEmission.stdout,
+  );
+  const nativeStandardOutputEmission = spawnSync(
+    driver,
+    ["emit", driverSource],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.equal(
+    nativeStandardOutputEmission.status,
+    0,
+    nativeStandardOutputEmission.stderr,
+  );
+  assert.equal(nativeStandardOutputEmission.stdout, driverEmission.stdout);
+  const recursiveChecking = spawnSync(
+    recursiveDriver,
+    ["check", resolve(projectRoot, "tests/fixtures/self-host-emit-modules/main.zs")],
+    { encoding: "utf8" },
+  );
+  assert.equal(recursiveChecking.status, 0, recursiveChecking.stderr);
+  assert.match(recursiveChecking.stdout, /checked 2 Z modules/);
+}, 300_000);
+
+test("builds C export libraries through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const cExportProject = resolve(
+    projectRoot,
+    "examples/interop/c/z-export",
+  );
+  const nativeLibraryBuild = spawnSync(
+    driver,
+    ["build"],
+    {
+      cwd: cExportProject,
+      encoding: "utf8",
+    },
+  );
+  assert.equal(
+    nativeLibraryBuild.status,
+    0,
+    nativeLibraryBuild.stderr,
+  );
+  assert.match(nativeLibraryBuild.stdout, /build\/libzmath\.a/);
+  assert.match(nativeLibraryBuild.stdout, /build\/zmath\.h/);
+  const alternateDriver = resolve(directory, "z-native-alternate");
+  copyFileSync(driver, alternateDriver);
+  chmodSync(alternateDriver, 0o755);
+  const alternateCompilerBuild = spawnSync(
+    alternateDriver,
+    ["build"],
+    {
+      cwd: cExportProject,
+      encoding: "utf8",
+    },
+  );
+  assert.equal(
+    alternateCompilerBuild.status,
+    0,
+    alternateCompilerBuild.stderr,
+  );
+  assert.doesNotMatch(alternateCompilerBuild.stdout, /cache hit:/);
+  assert.match(alternateCompilerBuild.stdout, /build\/libzmath\.a/);
+  const nativeExportSource = readFileSync(
+    resolve(cExportProject, ".z-cache/build/zmath.c"),
+    "utf8",
+  );
+  assert.match(
+    nativeExportSource,
+    /int32_t __z_c_impl_0_z_math_add\(int32_t left, int32_t right\)/,
+  );
+  assert.match(
+    nativeExportSource,
+    /Z_API int32_t z_math_add\(int32_t left, int32_t right\)/,
+  );
+  assert.match(
+    nativeExportSource,
+    /Z_API uintptr_t z_math_text_byte_length\(const char \* text\)[\s\S]*__z_c_impl_0_z_math_text_byte_length\(z_stage1_string_from_cstring\(text\)\)/,
+  );
+  assert.match(
+    nativeExportSource,
+    /typedef struct ZMathPoint \{\s+int32_t x;\s+int32_t y;\s+\} ZMathPoint;/,
+  );
+  const nativeConsumer = resolve(directory, "native-zmath-consumer");
+  const nativeConsumerCompilation = spawnSync(
+    "clang",
+    [
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-I",
+      resolve(cExportProject, "build"),
+      resolve(cExportProject, "consumer.c"),
+      resolve(cExportProject, "build/libzmath.a"),
+      "-o",
+      nativeConsumer,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    nativeConsumerCompilation.status,
+    0,
+    nativeConsumerCompilation.stderr,
+  );
+  const nativeConsumerRun = spawnSync(
+    nativeConsumer,
+    [],
+    { encoding: "utf8" },
+  );
+  assert.equal(nativeConsumerRun.status, 0, nativeConsumerRun.stderr);
+  assert.equal(
+    nativeConsumerRun.stdout,
+    "sum=42 answer=42 even=true text=6 point=(21,22) status=1\n",
+  );
+
+  const runtimeRootProject = resolve(directory, "runtime-root-project");
+  mkdirSync(runtimeRootProject);
+  writeFileSync(
+    resolve(runtimeRootProject, "library.zs"),
+    [
+      'import { thread } from "std/thread";',
+      "",
+      "class RuntimeRoot {",
+      "  readonly label: String;",
+      "  uiRevision: i32 on thread.main;",
+      "}",
+      "",
+      "function initializeRuntime(): RuntimeRoot on thread.main {",
+      '  return new RuntimeRoot({ label: "native",',
+      "    uiRevision: 1,",
+      "  });",
+      "}",
+      "",
+      "export c function z_native_runtime_answer(): i32 { return 42; }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(runtimeRootProject, "z.json"),
+    JSON.stringify({
+      target: {
+        kind: "static-library",
+        name: "native_runtime",
+        entry: "library.zs",
+        runtime: { initialize: "initializeRuntime" },
+      },
+    }),
+  );
+  const runtimeRootBuild = spawnSync(
+    driver,
+    ["build", runtimeRootProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(runtimeRootBuild.status, 0, runtimeRootBuild.stderr);
+  const runtimeRootHeader = readFileSync(
+    resolve(runtimeRootProject, "build/native_runtime.h"),
+    "utf8",
+  );
+  assert.match(
+    runtimeRootHeader,
+    /#define NATIVE_RUNTIME_RUNTIME_REQUIRES_MAIN_THREAD 1/,
+  );
+  assert.match(
+    runtimeRootHeader,
+    /#define NATIVE_RUNTIME_RUNTIME_REQUIRES_ENQUEUE_RELEASE 1/,
+  );
+  const runtimeRootSource = readFileSync(
+    resolve(runtimeRootProject, ".z-cache/build/native_runtime.c"),
+    "utf8",
+  );
+  assert.match(runtimeRootSource, /z_embedded_runtime_native_runtime_destroy_root/);
+  assert.match(runtimeRootSource, /initializeRuntime\(\)/);
+  assert.match(runtimeRootSource, /Z_ForeignThreadEntry z_embedded_runtime_native_runtime_enter/);
+  assert.match(runtimeRootSource, /return z_foreign_thread_enter/);
+  assert.match(
+    runtimeRootSource,
+    /z_embedded_runtime_native_runtime_retain\(&z_embedded_runtime_native_runtime\)/,
+  );
+  assert.match(
+    runtimeRootSource,
+    /z_embedded_runtime_native_runtime_enqueue_release/,
+  );
+  assert.match(
+    runtimeRootSource,
+    /\? NULL\s+: z_embedded_runtime_native_runtime_enqueue_release/,
+  );
+  assert.match(
+    runtimeRootSource,
+    /static void Z_RuntimeRoot_finalize_executor_bound\(void \*opaque\)/,
+  );
+  assert.match(
+    runtimeRootSource,
+    /static[^]*void Z_RuntimeRoot_release\(Z_RuntimeRoot \*self\)[^]*if \(z_executor_bound_release_enqueue != NULL\) \{[^]*z_executor_bound_release_enqueue\([^]*z_executor_bound_release_context,[^]*self,[^]*Z_RuntimeRoot_finalize_executor_bound[^]*\);[^]*return;[^]*\}[^]*Z_RuntimeRoot_finalize_executor_bound\(self\);/,
+  );
+  assert.match(runtimeRootSource, /z_foreign_thread_leave\(entry\)/);
+  assert.match(runtimeRootHeader, /NATIVE_RUNTIME_RUNTIME_DRAINING = 7/);
+  const runtimeRootConsumerSource = resolve(
+    runtimeRootProject,
+    "consumer.c",
+  );
+  writeFileSync(runtimeRootConsumerSource, [
+    '#include "native_runtime.h"',
+    "#include <stddef.h>",
+    "",
+    "static bool host_is_main(void *context) {",
+    "  (void)context;",
+    "  return true;",
+    "}",
+    "",
+    "static void host_enqueue_release(",
+    "  void *context,",
+    "  void *value,",
+    "  void (*finalize)(void *value)",
+    ") {",
+    "  (void)context;",
+    "  finalize(value);",
+    "}",
+    "",
+    "int main(void) {",
+    "  const native_runtime_runtime_config config = {",
+    "    .context = NULL,",
+    "    .enqueue_release = host_enqueue_release,",
+    "    .is_main_thread = host_is_main,",
+    "  };",
+    "  if (native_runtime_runtime_initialize(&config) != NATIVE_RUNTIME_RUNTIME_OK) return 1;",
+    "  if (z_native_runtime_answer() != 42) return 2;",
+    "  return native_runtime_runtime_shutdown() == NATIVE_RUNTIME_RUNTIME_OK ? 0 : 3;",
+    "}",
+    "",
+  ].join("\n"));
+  const runtimeRootConsumer = resolve(runtimeRootProject, "consumer");
+  const runtimeRootCompilation = spawnSync(
+    "clang",
+    [
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-I",
+      resolve(runtimeRootProject, "build"),
+      runtimeRootConsumerSource,
+      resolve(runtimeRootProject, "build/libnative_runtime.a"),
+      "-o",
+      runtimeRootConsumer,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    runtimeRootCompilation.status,
+    0,
+    runtimeRootCompilation.stderr,
+  );
+  const runtimeRootRun = spawnSync(
+    runtimeRootConsumer,
+    [],
+    { encoding: "utf8" },
+  );
+  assert.equal(runtimeRootRun.status, 0, runtimeRootRun.stderr);
+}, 300_000);
+
+test("builds runtime exports and reports lowering boundaries through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const releaseOnlyRuntimeProject = resolve(
+    directory,
+    "release-only-runtime-project",
+  );
+  mkdirSync(releaseOnlyRuntimeProject);
+  writeFileSync(
+    resolve(releaseOnlyRuntimeProject, "library.zs"),
+    [
+      'import { thread } from "std/thread";',
+      "",
+      "class MainIdentity on thread.main {",
+      "  value: i32;",
+      "}",
+      "",
+      "export c function z_release_marker(): i32 { return 42; }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(releaseOnlyRuntimeProject, "z.json"),
+    JSON.stringify({
+      target: {
+        kind: "static-library",
+        name: "release_only",
+        entry: "library.zs",
+      },
+    }),
+  );
+  const releaseOnlyRuntimeBuild = spawnSync(
+    driver,
+    ["build", releaseOnlyRuntimeProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    releaseOnlyRuntimeBuild.status,
+    0,
+    releaseOnlyRuntimeBuild.stderr,
+  );
+  const releaseOnlyRuntimeHeader = readFileSync(
+    resolve(releaseOnlyRuntimeProject, "build/release_only.h"),
+    "utf8",
+  );
+  assert.match(
+    releaseOnlyRuntimeHeader,
+    /#define RELEASE_ONLY_RUNTIME_REQUIRES_ENQUEUE_RELEASE 1/,
+  );
+  assert.match(
+    releaseOnlyRuntimeHeader,
+    /#define RELEASE_ONLY_RUNTIME_REQUIRES_MAIN_THREAD 1/,
+  );
+  const releaseOnlyRuntimeSource = readFileSync(
+    resolve(releaseOnlyRuntimeProject, ".z-cache/build/release_only.c"),
+    "utf8",
+  );
+  assert.match(
+    releaseOnlyRuntimeSource,
+    /if \(config == NULL \|\| config->enqueue_release == NULL\)/,
+  );
+  assert.match(
+    releaseOnlyRuntimeSource,
+    /Z_MainIdentity_finalize_executor_bound/,
+  );
+
+  const synchronizedRuntimeProject = resolve(
+    projectRoot,
+    "examples/interop/c/z-runtime-export",
+  );
+  const synchronizedRuntimeCheck = spawnSync(
+    driver,
+    ["check", synchronizedRuntimeProject],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    synchronizedRuntimeCheck.status,
+    0,
+    synchronizedRuntimeCheck.stderr,
+  );
+
+  const byteProject = resolve(directory, "byte-library");
+  mkdirSync(byteProject);
+  const byteExample = resolve(projectRoot, "examples/interop/c/z-bytes-export");
+  for (const name of ["library.zs", "z.json"]) {
+    writeFileSync(resolve(byteProject, name), readFileSync(resolve(byteExample, name), "utf8"));
+  }
+  const byteBuild = spawnSync(driver, ["build", byteProject, "--release"], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(byteBuild.status, 0, byteBuild.stderr);
+  const byteHeader = readFileSync(resolve(byteProject, "build/zbytes.h"), "utf8");
+  assert.match(byteHeader, /byteCount\(const uint8_t \*bytes_data, uintptr_t bytes_length\)/);
+  assert.doesNotMatch(byteHeader, /Z___z_Slice|__z_slice/);
+  for (const cpp of [false, true]) {
+    const consumer = resolve(byteProject, cpp ? "consumer-cpp" : "consumer");
+    const built = spawnSync(cpp ? "clang++" : "clang", [
+      "-x", cpp ? "c++" : "c", cpp ? "-std=c++20" : "-std=c11",
+      "-Wall", "-Wextra", "-Werror", "-I", resolve(byteProject, "build"),
+      resolve(byteExample, "consumer.c"), "-x", "none",
+      resolve(byteProject, "build/libzbytes.a"), "-o", consumer,
+    ], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(built.status, 0, built.stderr);
+    const result = spawnSync(consumer, [], {
+      encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "4 bytes, sum 386; empty input accepted\n");
+  }
+
+  const invalidNativeExport = resolve(
+    directory,
+    "invalid-native-export.zs",
+  );
+  writeFileSync(
+    invalidNativeExport,
+    [
+      "export c function z_invalid(): String {",
+      '  return "unsupported";',
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const invalidNativeExportCheck = spawnSync(
+    driver,
+    ["check", invalidNativeExport],
+    { encoding: "utf8" },
+  );
+  assert.equal(invalidNativeExportCheck.status, 1);
+  assert.match(
+    invalidNativeExportCheck.stderr,
+    /C export return type "String" is unsupported/,
+  );
+
+  const nativeLoweringBoundaries = [
+    {
+      name: "synchronous-placed-method-tail",
+      source: [
+        'import { thread } from "std/thread";',
+        "readonly class Service {",
+        "  function publish(): i32 on thread.main {",
+        "    return 42;",
+        "  }",
+        "  async function invoke(): i32 {",
+        "    return await on thread.main this.publish();",
+        "  }",
+        "}",
+        "function main(): i32 { return 0; }",
+        "",
+      ].join("\n"),
+      line: 6,
+      column: 9,
+      marker: "^^^^^",
+      code: "Z0700",
+      summary: 'suspending async function "invoke" is not executable in the native compiler yet',
+    },
+    {
+      name: "async-scope",
+      source: [
+        "async function main(): i32 {",
+        "  async scope {}",
+        "  return 0;",
+        "}",
+        "",
+      ].join("\n"),
+      line: 2,
+      column: 3,
+      marker: "^^^^^",
+      code: "Z0700",
+      summary: "async scope is not executable in the native compiler yet",
+    },
+    {
+      name: "loop-expression",
+      source: [
+        "function main(): i32 {",
+        "  const values = Array<i32>(42);",
+        "  return for (const value of values) { select value - 42; } else { select 0; };",
+        "}",
+        "",
+      ].join("\n"),
+      line: 3,
+      column: 10,
+      marker: "^^^",
+      code: "Z1000",
+      summary: "a value-producing for loop is not executable here in the native compiler yet; bind it with `const` or `let` first",
+    },
+    {
+      name: "if-expression",
+      source: [
+        "function main(): i32 {",
+        "  let selected = 0;",
+        "  selected = if (true) { select 42; } else { select 0; };",
+        "  return selected - 42;",
+        "}",
+        "",
+      ].join("\n"),
+      line: 3,
+      column: 14,
+      marker: "^^",
+      code: "Z1000",
+      summary: "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
+    },
+    {
+      name: "map-value-representation",
+      source: [
+        'import { Map } from "std/collections";',
+        "function main(): i32 {",
+        '  let values = Map<String, String>();',
+        '  return values.has("answer") ? 0 : 1;',
+        "}",
+        "",
+      ].join("\n"),
+      line: 3,
+      column: 7,
+      marker: "^^^^^^",
+      code: "Z1000",
+      summary: 'Map value type "String" is not executable in the native compiler yet; only cleanup-free scalar values are supported',
+    },
+    {
+      name: "template-scalar-representation",
+      source: [
+        'import { console } from "std";',
+        "function main(): i32 {",
+        "  const value: f32 = 42;",
+        "  console.log(`value ${value}`);",
+        "  return 0;",
+        "}",
+        "",
+      ].join("\n"),
+      line: 4,
+      column: 24,
+      marker: "^^^^^",
+      code: "Z1000",
+      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64',
+    },
+  ] as const;
+  for (const boundary of nativeLoweringBoundaries) {
+    const input = resolve(directory, `native-lowering-${boundary.name}.zs`);
+    writeFileSync(input, boundary.source);
+    assert.doesNotThrow(
+      () => check(boundary.source, input),
+      `${boundary.name} must remain valid Z`,
+    );
+    const checking = spawnSync(driver, ["check", input], { encoding: "utf8" });
+    assert.equal(checking.status, 1, `${boundary.name}\n${checking.stderr}`);
+    assert.ok(
+      checking.stderr.includes(
+        `${input}:${boundary.line}:${boundary.column}: error[${boundary.code}]: ${boundary.summary}`,
+      ),
+      checking.stderr,
+    );
+    assert.ok(
+      checking.stderr.includes(
+        `${boundary.line} | ${boundary.source.split("\n")[boundary.line - 1]}`,
+      ),
+    );
+    assert.ok(checking.stderr.includes(`${boundary.marker} ${boundary.summary}`));
+    assert.doesNotMatch(checking.stderr, /against \d+ local aggregate/);
+
+  }
+
+  const nativeStructSpread = spawnSync(
+    driver,
+    [
+      "check",
+      resolve(projectRoot, "tests/fixtures/self-host-emit-struct-spread.zs"),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(nativeStructSpread.status, 0, nativeStructSpread.stderr);
+
+  for (const positiveControl of [
+    "tests/fixtures/self-host-emit-control-flow.zs",
+    "tests/fixtures/self-host-emit-thread-main-if.zs",
+    "tests/fixtures/self-host-emit-enum.zs",
+    "tests/fixtures/self-host-emit-thread-task.zs",
+    "tests/fixtures/self-host-emit-mutex-field.zs",
+    "tests/fixtures/self-host-emit-mutex-owned-result.zs",
+    "tests/fixtures/self-host-emit-mutex-owned-capture.zs",
+  ]) {
+    const positive = spawnSync(
+      driver,
+      ["check", resolve(projectRoot, positiveControl)],
+      { encoding: "utf8" },
+    );
+    assert.equal(positive.status, 0, `${positiveControl}\n${positive.stderr}`);
+  }
+
+  for (const [name, body] of [
+    ["borrow", "state.withLock((in value): String => move request);"],
+    ["moved", "state.withLock(move (in value): String => move request); return i32(request.byteLength);"],
+    ["twice", "state.withLock(move (in value): void => { consume(move request); consume(move request); });"],
+  ]) {
+    const file = resolve(directory, `mutex-capture-${name}.zs`);
+    writeFileSync(file, `
+      import { Mutex } from "std/sync";
+      function consume(value: String): void {}
+      function main(): i32 {
+        const state = Mutex(0);
+        const request: String = "owned";
+        ${body}
+        return 0;
+      }
+    `);
+    const rejected = spawnSync(driver, ["check", file], {
+      encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL",
+    });
+    assert.equal(rejected.status, 1, `${name}: ${rejected.stderr}`);
+    assert.match(rejected.stderr, /borrowed|moved/);
+  }
+
+  const runtimeCollisionProject = resolve(directory, "runtime-collision");
+  mkdirSync(runtimeCollisionProject);
+  writeFileSync(
+    resolve(runtimeCollisionProject, "library.zs"),
+    "export c function runtime_collision_runtime_is_main_thread(): i32 { return 0; }\n",
+  );
+  writeFileSync(
+    resolve(runtimeCollisionProject, "z.json"),
+    JSON.stringify({
+      target: {
+        kind: "static-library",
+        name: "runtime-collision",
+        entry: "library.zs",
+      },
+    }),
+  );
+  const runtimeCollisionBuild = spawnSync(
+    driver,
+    ["build", runtimeCollisionProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(runtimeCollisionBuild.status, 1);
+  assert.match(
+    runtimeCollisionBuild.stderr,
+    /collides with the generated runtime contract for target "runtime-collision"/,
+  );
+
+  const moduleOnlySource = resolve(
+    projectRoot,
+    "examples/language/modules/geometry.zs",
+  );
+  const moduleChecking = spawnSync(
+    driver,
+    ["check", moduleOnlySource],
+    { encoding: "utf8" },
+  );
+  assert.equal(moduleChecking.status, 0, moduleChecking.stderr);
+  const moduleEmission = spawnSync(
+    driver,
+    ["emit", moduleOnlySource, resolve(directory, "module.c")],
+    { encoding: "utf8" },
+  );
+  assert.equal(moduleEmission.status, 1);
+  assert.match(moduleEmission.stderr, /program must declare `function main\(\): i32`/);
+
+  const invalidMain = resolve(directory, "invalid-main.zs");
+  writeFileSync(invalidMain, "function main(value: i32): i32 { return value; }");
+  const invalidMainCheck = spawnSync(
+    driver,
+    ["check", invalidMain],
+    { encoding: "utf8" },
+  );
+  assert.equal(invalidMainCheck.status, 1);
+  assert.match(invalidMainCheck.stderr, /`main` must have signature `function main\(\): i32`/);
+
+  const invalidSyntax = resolve(directory, "invalid-syntax.zs");
+  writeFileSync(
+    invalidSyntax,
+    "function main(): i32 {\n  const answer = ;\n  return answer;\n}\n",
+  );
+  const invalidSyntaxCheck = spawnSync(
+    driver,
+    ["check", invalidSyntax],
+    { encoding: "utf8" },
+  );
+  assert.equal(invalidSyntaxCheck.status, 1);
+  assert.match(
+    invalidSyntaxCheck.stderr,
+    /:2:18: error: expected a variable initializer\n2 \|   const answer = ;\n  \|                  \^/,
+  );
+
+  const invalidName = resolve(directory, "invalid-name.zs");
+  writeFileSync(
+    invalidName,
+    "function main(): i32 {\n  return missing;\n}\n",
+  );
+  const invalidNameCheck = spawnSync(
+    driver,
+    ["check", invalidName],
+    { encoding: "utf8" },
+  );
+  assert.equal(invalidNameCheck.status, 1);
+  assert.match(
+    invalidNameCheck.stderr,
+    /:2:10: error: unknown name missing\n2 \|   return missing;\n  \|          \^/,
+  );
+
+  const foreignImport = resolve(directory, "foreign-import.zs");
+  writeFileSync(
+    foreignImport,
+    'import native from "stdint.h";\nfunction main(): i32 { return 0; }\n',
+  );
+  const foreignImportCheck = spawnSync(
+    driver,
+    ["check", foreignImport],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(foreignImportCheck.status, 0, foreignImportCheck.stderr);
+  assert.match(foreignImportCheck.stdout, /checked 1 Z modules/);
+
+  const uncontractedHeader = resolve(directory, "uncontracted.h");
+  writeFileSync(
+    uncontractedHeader,
+    [
+      "int z_uncontracted_status(void);",
+      "void *z_uncontracted_pointer(void);",
+      "",
+    ].join("\n"),
+  );
+  const uncontractedUse = resolve(directory, "uncontracted-use.zs");
+  writeFileSync(
+    uncontractedUse,
+    [
+      'import native from "./uncontracted.h";',
+      "function main(): i32 {",
+      "  return native.z_uncontracted_status();",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const uncontractedUseCheck = spawnSync(
+    driver,
+    ["check", uncontractedUse],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(
+    uncontractedUseCheck.status,
+    0,
+    uncontractedUseCheck.stderr,
+  );
+
+  const uncontractedPointerUse = resolve(
+    directory,
+    "uncontracted-pointer-use.zs",
+  );
+  writeFileSync(
+    uncontractedPointerUse,
+    [
+      'import native from "./uncontracted.h";',
+      "function main(): i32 {",
+      "  const pointer = native.z_uncontracted_pointer();",
+      "  return pointer == null ? 1 : 0;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const uncontractedPointerUseCheck = spawnSync(
+    driver,
+    ["check", uncontractedPointerUse],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(uncontractedPointerUseCheck.status, 1);
+  assert.match(
+    uncontractedPointerUseCheck.stderr,
+    /native contract for "\.\/uncontracted\.h" has no checked function "z_uncontracted_pointer"/,
+  );
+}, 300_000);
+
+test("builds and caches a foreign-header project through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const foreignProject = resolve(directory, "foreign-project");
+  mkdirSync(foreignProject, { recursive: true });
+  const foreignProjectSource = resolve(foreignProject, "main.zs");
+  const foreignProjectHeader = resolve(
+    foreignProject,
+    "foreign-functions-only.h",
+  );
+  const foreignProjectContract = `${foreignProjectHeader}.zd`;
+  const foreignProjectImplementation = resolve(
+    foreignProject,
+    "foreign-functions-only.c",
+  );
+  const foreignProjectDependency = resolve(
+    foreignProject,
+    "foreign-dependency.h",
+  );
+  writeFileSync(
+    foreignProjectSource,
+    readFileSync(
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-call-input.zs",
+      ),
+      "utf8",
+    ).replaceAll(
+      '"foreign-functions-only.h"',
+      '"./foreign-functions-only.h"',
+    ),
+  );
+  writeFileSync(
+    foreignProjectHeader,
+    '#include "foreign-dependency.h"\n'
+      + "typedef struct ZForeignUnusedRecord { Z_FOREIGN_INT value; } ZForeignUnusedRecord;\n"
+      + readFileSync(
+        resolve(projectRoot, "tests/fixtures/foreign-functions-only.h"),
+        "utf8",
+      ).replace(/\bint\b/g, "Z_FOREIGN_INT"),
+  );
+  writeFileSync(foreignProjectDependency, "#define Z_FOREIGN_INT int\n");
+  writeFileSync(
+    foreignProjectContract,
+    readFileSync(
+      resolve(projectRoot, "tests/fixtures/foreign-functions-only.h.zd"),
+      "utf8",
+    ),
+  );
+  writeFileSync(
+    foreignProjectImplementation,
+    readFileSync(
+      resolve(projectRoot, "tests/fixtures/foreign-functions-only.c"),
+      "utf8",
+    ),
+  );
+  const foreignObject = resolve(foreignProject, "foreign-functions-only.o");
+  const foreignArchive = resolve(foreignProject, "libzforeignfixture.a");
+  const foreignObjectCompilation = spawnSync(
+    "clang",
+    ["-c", foreignProjectImplementation, "-o", foreignObject],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    foreignObjectCompilation.status,
+    0,
+    foreignObjectCompilation.stderr,
+  );
+  const foreignArchiving = spawnSync(
+    "ar",
+    ["rcs", foreignArchive, foreignObject],
+    { encoding: "utf8" },
+  );
+  assert.equal(foreignArchiving.status, 0, foreignArchiving.stderr);
+  writeFileSync(
+    resolve(foreignProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "foreign-project",
+        entry: "main.zs",
+        includeDirectories: ["."],
+        link: {
+          directories: ["."],
+          libraries: ["zforeignfixture"],
+        },
+      },
+    }, null, 2)}\n`,
+  );
+  const missingForeignAdapter = spawnSync(
+    driver,
+    ["check", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: "/usr/bin:/bin",
+      },
+    },
+  );
+  assert.equal(missingForeignAdapter.status, 1);
+  assert.match(
+    missingForeignAdapter.stderr,
+    /:1:1: error: could not launch z-foreign-adapter for "\.\/foreign-functions-only\.h":/,
+  );
+  const adjacentAdapter = resolve(directory, "z-foreign-adapter");
+  writeFileSync(adjacentAdapter, `#!${process.execPath}\nimport ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))};\n`);
+  chmodSync(adjacentAdapter, 0o755);
+  const foreignProjectCheck = spawnSync(
+    driver,
+    ["check", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(foreignProjectCheck.status, 0, foreignProjectCheck.stderr);
+  assert.match(foreignProjectCheck.stdout, /checked 1 Z modules/);
+  assert.equal(existsSync(`${foreignProjectContract}.zfdcl`), false);
+  // A member of a header namespace that the header's contract does not have
+  // (a float macro) is refused at check instead of being emitted as written.
+  // An integer macro is a value. Its own directory: the cache checks below
+  // count this project's contracts.
+  const macroProject = resolve(directory, "foreign-macro-project");
+  mkdirSync(macroProject);
+  writeFileSync(
+    resolve(macroProject, "macros.h"),
+    "#include <math.h>\n#define Z_UNDEFINED NAN\n#define Z_LIMIT 7\nstatic inline float z_identity(float value) { return value; }\n",
+  );
+  const macroSource = resolve(macroProject, "macros.zs");
+  writeFileSync(macroSource, [
+    'import native from "macros.h";',
+    "function main(): i32 {",
+    "  const value = native.z_identity(native.Z_UNDEFINED);",
+    "  if (value == value) return 1;",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const floatMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(floatMacroCheck.status, 1, floatMacroCheck.stderr);
+  assert.ok(floatMacroCheck.stderr.includes(
+    `${macroSource}:3:42: error: native contract for "macros.h" has no checked value "Z_UNDEFINED"`,
+  ), floatMacroCheck.stderr);
+  writeFileSync(macroSource, [
+    'import native from "macros.h";',
+    "function main(): i32 {",
+    "  return native.Z_LIMIT - 7;",
+    "}",
+    "",
+  ].join("\n"));
+  const integerMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(integerMacroCheck.status, 0, integerMacroCheck.stderr);
+  // A completion handler's `_Nullable_result` (WebKit's WK_NULLABLE_RESULT)
+  // may be nil. It used to be imported as a non-null object.
+  const nullableResultProject = resolve(directory, "foreign-nullable-result-project");
+  mkdirSync(nullableResultProject);
+  writeFileSync(
+    resolve(nullableResultProject, "result.h"),
+    "@interface ZResultOwner\n- (void)fetch:(void (^ _Nonnull)(id _Nullable_result value))completionHandler;\n@end\n",
+  );
+  const nullableResultSource = resolve(nullableResultProject, "main.zs");
+  for (const [kept, message] of [
+    ["objc.Object | null", ""],
+    ["objc.Object", ":4:60: error: expected objc.Object, found objc.Object | null"],
+  ] as const) {
+    writeFileSync(nullableResultSource, [
+      'import native from "result.h";',
+      'import objc from "std/objc";',
+      "function use(owner: native.ZResultOwner): void {",
+      `  owner.fetch((value): void => { const kept: ${kept} = value; });`,
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", nullableResultSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+    assert.equal(check.status, message === "" ? 0 : 1, `${kept}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${nullableResultSource}${message}`), `${kept}: ${check.stderr}`);
+  }
+
+  const externalProject = resolve(directory, "external-foreign-project");
+  const externalShared = resolve(directory, "external-foreign-shared");
+  mkdirSync(externalProject);
+  mkdirSync(externalShared);
+  writeFileSync(
+    resolve(externalProject, "main.zs"),
+    [
+      'import { externalAdd } from "../external-foreign-shared/helper.zs";',
+      "function main(): i32 { return externalAdd(20, 22) - 42; }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(externalShared, "helper.zs"),
+    [
+      'import native from "foreign-functions-only.h";',
+      "export function externalAdd(left: i32, right: i32): i32 {",
+      "  return native.z_foreign_add(left, right);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(externalProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "external-foreign-project",
+        entry: "main.zs",
+        includeDirectories: ["../foreign-project"],
+      },
+    }, null, 2)}\n`,
+  );
+  const externalForeignCheck = spawnSync(
+    driver,
+    ["check", externalProject],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(
+    externalForeignCheck.status,
+    0,
+    externalForeignCheck.stderr,
+  );
+  assert.match(externalForeignCheck.stdout, /checked 2 Z modules/);
+
+  const foreignCacheDirectory = resolve(
+    foreignProject,
+    ".z-cache/foreign",
+  );
+  const cachedForeignArtifacts = readdirSync(foreignCacheDirectory)
+    .filter((entry) => entry.endsWith(".zfdcl"));
+  assert.equal(cachedForeignArtifacts.length, 1);
+  const cachedForeignArtifact = resolve(
+    foreignCacheDirectory,
+    cachedForeignArtifacts[0],
+  );
+  const cachedForeignMetadata = `${cachedForeignArtifact}.meta`;
+  assert.equal(existsSync(cachedForeignMetadata), true);
+  utimesSync(cachedForeignArtifact, 0, 0);
+  utimesSync(cachedForeignMetadata, 0, 0);
+  const cachedForeignCheck = spawnSync(
+    driver,
+    ["check", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(cachedForeignCheck.status, 0, cachedForeignCheck.stderr);
+  assert.equal(statSync(cachedForeignArtifact).mtimeMs, 0);
+  assert.equal(statSync(cachedForeignMetadata).mtimeMs, 0);
+
+  writeFileSync(
+    foreignProjectDependency,
+    "#define Z_FOREIGN_INT signed int\n",
+  );
+  const invalidatedForeignCheck = spawnSync(
+    driver,
+    ["check", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    invalidatedForeignCheck.status,
+    0,
+    invalidatedForeignCheck.stderr,
+  );
+  assert.ok(statSync(cachedForeignArtifact).mtimeMs > 0);
+  assert.ok(statSync(cachedForeignMetadata).mtimeMs > 0);
+
+  const additionalIncludeDirectory = resolve(
+    foreignProject,
+    "additional-include",
+  );
+  mkdirSync(additionalIncludeDirectory);
+  writeFileSync(
+    resolve(foreignProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "foreign-project",
+        entry: "main.zs",
+        includeDirectories: [".", "additional-include"],
+        link: {
+          directories: ["."],
+          libraries: ["zforeignfixture"],
+        },
+      },
+    }, null, 2)}\n`,
+  );
+  const targetChangedForeignCheck = spawnSync(
+    driver,
+    ["check", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    targetChangedForeignCheck.status,
+    0,
+    targetChangedForeignCheck.stderr,
+  );
+  assert.equal(
+    readdirSync(foreignCacheDirectory)
+      .filter((entry) => entry.endsWith(".zfdcl"))
+      .length,
+    2,
+  );
+  const firstForeignRun = spawnSync(
+    driver,
+    ["run", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(firstForeignRun.status, 42, firstForeignRun.stderr);
+  assert.match(firstForeignRun.stdout, /compiled 1 Z modules/);
+  const cachedForeignApplication = resolve(
+    foreignProject,
+    ".z-cache/run/program",
+  );
+  utimesSync(cachedForeignApplication, 0, 0);
+  const cachedForeignRun = spawnSync(
+    driver,
+    ["run", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(cachedForeignRun.status, 42, cachedForeignRun.stderr);
+  assert.match(
+    cachedForeignRun.stdout,
+    /cache hit: reused .*\.z-cache\/run\/program/,
+  );
+  assert.equal(statSync(cachedForeignApplication).mtimeMs, 0);
+
+  writeFileSync(
+    foreignProjectImplementation,
+    `${readFileSync(foreignProjectImplementation, "utf8")}\nint z_foreign_cache_marker(void) { return 1; }\n`,
+  );
+  const changedForeignObjectCompilation = spawnSync(
+    "clang",
+    ["-c", foreignProjectImplementation, "-o", foreignObject],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    changedForeignObjectCompilation.status,
+    0,
+    changedForeignObjectCompilation.stderr,
+  );
+  const changedForeignArchiving = spawnSync(
+    "ar",
+    ["rcs", foreignArchive, foreignObject],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    changedForeignArchiving.status,
+    0,
+    changedForeignArchiving.stderr,
+  );
+  const libraryInvalidatedForeignRun = spawnSync(
+    driver,
+    ["run", foreignProjectSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    libraryInvalidatedForeignRun.status,
+    42,
+    libraryInvalidatedForeignRun.stderr,
+  );
+  assert.match(
+    libraryInvalidatedForeignRun.stdout,
+    /compiled 1 Z modules/,
+  );
+  assert.ok(statSync(cachedForeignApplication).mtimeMs > 0);
+
+  const firstForeignBuild = spawnSync(
+    driver,
+    ["build", foreignProject],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(firstForeignBuild.status, 0, firstForeignBuild.stderr);
+  assert.match(firstForeignBuild.stdout, /build\/foreign-project/);
+  const builtForeignApplication = resolve(
+    foreignProject,
+    "build/foreign-project",
+  );
+  utimesSync(builtForeignApplication, 0, 0);
+  const cachedForeignBuild = spawnSync(
+    driver,
+    ["build", foreignProject],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(cachedForeignBuild.status, 0, cachedForeignBuild.stderr);
+  assert.match(
+    cachedForeignBuild.stdout,
+    /cache hit: reused build\/foreign-project/,
+  );
+  assert.equal(statSync(builtForeignApplication).mtimeMs, 0);
+
+  // A helper-only update must invalidate the outer executable cache even when
+  // neither the Z driver binary nor the application/header sources changed.
+  writeFileSync(adjacentAdapter, readFileSync(adjacentAdapter, "utf8") + "// updated producer entry\n");
+  const producerInvalidatedForeignBuild = spawnSync(
+    driver,
+    ["build", foreignProject],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(producerInvalidatedForeignBuild.status, 0, producerInvalidatedForeignBuild.stderr);
+  assert.doesNotMatch(producerInvalidatedForeignBuild.stdout, /cache hit:/);
+  assert.ok(statSync(builtForeignApplication).mtimeMs > 0);
+
+  writeFileSync(
+    foreignProjectDependency,
+    `${readFileSync(foreignProjectDependency, "utf8")}\n`,
+  );
+  const headerInvalidatedForeignBuild = spawnSync(
+    driver,
+    ["build", foreignProject],
+    { encoding: "utf8", env: foreignAdapterEnvironment },
+  );
+  assert.equal(
+    headerInvalidatedForeignBuild.status,
+    0,
+    headerInvalidatedForeignBuild.stderr,
+  );
+  assert.doesNotMatch(headerInvalidatedForeignBuild.stdout, /cache hit:/);
+  assert.ok(statSync(builtForeignApplication).mtimeMs > 0);
+
+  const foreignApplication = resolve(directory, "foreign-application-native");
+  const foreignBuild = spawnSync(
+    driver,
+    ["build", foreignProjectSource, foreignApplication],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(foreignBuild.status, 0, foreignBuild.stderr);
+  assert.match(foreignBuild.stdout, /compiled 1 Z modules/);
+  const foreignExecution = spawnSync(
+    foreignApplication,
+    [],
+    { encoding: "utf8" },
+  );
+  assert.equal(foreignExecution.status, 42, foreignExecution.stderr);
+}, 300_000);
+
+test("checks header-only, scalar-pointer, and union headers through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const headerOnlyProject = resolve(directory, "header-only-project");
+  const callableMethodContext = spawnSync(driver, [
+    "run",
+    resolve(projectRoot, "tests/fixtures/self-host-callable-method-context/main.zs"),
+  ], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(callableMethodContext.status, 0, callableMethodContext.stderr);
+  assert.match(callableMethodContext.stdout, /compiled 2 Z modules/);
+  const signatureOnly = spawnSync(driver, [
+    "run",
+    resolve(projectRoot, "tests/fixtures/self-host-signature-header/main.zs"),
+  ], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(signatureOnly.status, 0, signatureOnly.stderr);
+  assert.match(signatureOnly.stdout, /compiled 2 Z modules/);
+  mkdirSync(headerOnlyProject);
+  const headerOnlyDependency = resolve(
+    headerOnlyProject,
+    "header-only-dependency.h",
+  );
+  const headerOnlyHeader = resolve(headerOnlyProject, "header-only.h");
+  const headerOnlyContract = `${headerOnlyHeader}.zd`;
+  const headerOnlySource = resolve(headerOnlyProject, "main.zs");
+  writeFileSync(
+    headerOnlyDependency,
+    "#define HEADER_ONLY_CODE 0\n",
+  );
+  writeFileSync(
+    headerOnlyHeader,
+    '#include "header-only-dependency.h"\n'
+      + "typedef enum {\n"
+      + "  HEADER_ONLY_OK = HEADER_ONLY_CODE\n"
+      + "} HeaderOnlyStatus;\n"
+      + "static inline int header_only_status(void) {\n"
+      + "  return HEADER_ONLY_CODE;\n"
+      + "}\n",
+  );
+  writeFileSync(
+    headerOnlyContract,
+    'declare module "header-only.h" {\n'
+      + "  export function header_only_status(): _;\n"
+      + "}\n",
+  );
+  writeFileSync(
+    headerOnlySource,
+    'import native from "header-only.h";\n'
+      + "function main(): i32 {\n"
+      + "  return i32(native.header_only_status());\n"
+      + "}\n",
+  );
+  writeFileSync(
+    resolve(headerOnlyProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "header-only-project",
+        entry: "main.zs",
+        includeDirectories: ["."],
+      },
+    }, null, 2)}\n`,
+  );
+  const firstHeaderOnlyRun = spawnSync(
+    driver,
+    ["run", headerOnlySource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(firstHeaderOnlyRun.status, 0, firstHeaderOnlyRun.stderr);
+  assert.match(
+    firstHeaderOnlyRun.stdout,
+    /compiled 1 Z modules/,
+  );
+  const cachedHeaderOnlyApplication = resolve(
+    headerOnlyProject,
+    ".z-cache/run/program",
+  );
+  utimesSync(cachedHeaderOnlyApplication, 0, 0);
+  const cachedHeaderOnlyRun = spawnSync(
+    driver,
+    ["run", headerOnlySource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(cachedHeaderOnlyRun.status, 0, cachedHeaderOnlyRun.stderr);
+  assert.match(
+    cachedHeaderOnlyRun.stdout,
+    /cache hit: reused .*\.z-cache\/run\/program/,
+  );
+  assert.equal(statSync(cachedHeaderOnlyApplication).mtimeMs, 0);
+
+  writeFileSync(
+    headerOnlyDependency,
+    "#define HEADER_ONLY_CODE 1\n",
+  );
+  const headerInvalidatedRun = spawnSync(
+    driver,
+    ["run", headerOnlySource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    headerInvalidatedRun.status,
+    1,
+    headerInvalidatedRun.stderr,
+  );
+  assert.match(
+    headerInvalidatedRun.stdout,
+    /compiled 1 Z modules/,
+  );
+  assert.ok(statSync(cachedHeaderOnlyApplication).mtimeMs > 0);
+
+  utimesSync(cachedHeaderOnlyApplication, 0, 0);
+  const cacheIncludeDirectory = resolve(
+    headerOnlyProject,
+    "cache-include",
+  );
+  mkdirSync(cacheIncludeDirectory);
+  writeFileSync(
+    resolve(headerOnlyProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "header-only-project",
+        entry: "main.zs",
+        includeDirectories: [".", "cache-include"],
+      },
+    }, null, 2)}\n`,
+  );
+  const configInvalidatedRun = spawnSync(
+    driver,
+    ["run", headerOnlySource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(
+    configInvalidatedRun.status,
+    1,
+    configInvalidatedRun.stderr,
+  );
+  assert.match(
+    configInvalidatedRun.stdout,
+    /compiled 1 Z modules/,
+  );
+  assert.ok(statSync(cachedHeaderOnlyApplication).mtimeMs > 0);
+
+  const scalarPointerProject = resolve(
+    directory,
+    "foreign-scalar-pointer-project",
+  );
+  mkdirSync(scalarPointerProject);
+  const scalarPointerSource = resolve(scalarPointerProject, "main.zs");
+  for (const fixtureName of [
+    "self-host-foreign-scalar-pointers-input.zs",
+    "scalar-pointers.h",
+    "scalar-pointers.h.zd",
+  ]) {
+    const targetName = fixtureName == "self-host-foreign-scalar-pointers-input.zs"
+      ? "main.zs"
+      : fixtureName;
+    writeFileSync(
+      resolve(scalarPointerProject, targetName),
+      readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"),
+    );
+  }
+  writeFileSync(
+    resolve(scalarPointerProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "foreign-scalar-pointer-project",
+        entry: "main.zs",
+      },
+    }, null, 2)}\n`,
+  );
+  const scalarPointerRun = spawnSync(
+    driver,
+    ["run", scalarPointerSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(scalarPointerRun.status, 0, scalarPointerRun.stderr);
+  const emittedScalarPointerSource = readFileSync(
+    resolve(scalarPointerProject, ".z-cache/run/program.c"),
+    "utf8",
+  );
+  assert.match(
+    emittedScalarPointerSource,
+    /z_mouse_state\(&\(x\), &\(y\)\)/,
+  );
+  assert.match(
+    emittedScalarPointerSource,
+    /z_mouse_state_checked\(parameter_0, parameter_1\)/,
+  );
+  assert.match(
+    emittedScalarPointerSource,
+    /z_increment_float\(&\(x\)\)/,
+  );
+  assert.match(
+    emittedScalarPointerSource,
+    /z_read_float\(&\(x\)\)/,
+  );
+
+  const scalarPointerContractPath = resolve(
+    scalarPointerProject,
+    "scalar-pointers.h.zd",
+  );
+  const scalarPointerContractSource = readFileSync(
+    scalarPointerContractPath,
+    "utf8",
+  );
+  writeFileSync(
+    scalarPointerContractPath,
+    scalarPointerContractSource.replace("in value: _", "out value: _"),
+  );
+  const constScalarOutput = spawnSync(
+    driver,
+    ["check", scalarPointerSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(constScalarOutput.status, 1);
+  assert.match(
+    constScalarOutput.stderr,
+    /out scalar parameter "value" requires a mutable native pointer/,
+  );
+  writeFileSync(scalarPointerContractPath, scalarPointerContractSource);
+
+  const scalarPointerProgramSource = readFileSync(scalarPointerSource, "utf8");
+  writeFileSync(
+    scalarPointerSource,
+    scalarPointerProgramSource.replace("out x, out y", "inout x, out y"),
+  );
+  const scalarCapabilityMismatch = spawnSync(
+    driver,
+    ["check", scalarPointerSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(scalarCapabilityMismatch.status, 1);
+  assert.match(
+    scalarCapabilityMismatch.stderr,
+    /requires out <mutable binding> for parameter 1/,
+  );
+  writeFileSync(scalarPointerSource, scalarPointerProgramSource);
+
+  const unionProject = resolve(directory, "foreign-union-project");
+  mkdirSync(unionProject);
+  const unionSource = resolve(unionProject, "main.zs");
+  for (const fixtureName of [
+    "self-host-foreign-union-input.zs",
+    "native-union.h",
+    "native-union.h.zd",
+  ]) {
+    const targetName = fixtureName == "self-host-foreign-union-input.zs"
+      ? "main.zs"
+      : fixtureName;
+    writeFileSync(
+      resolve(unionProject, targetName),
+      readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"),
+    );
+  }
+  writeFileSync(
+    resolve(unionProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "foreign-union-project",
+        entry: "main.zs",
+      },
+    }, null, 2)}\n`,
+  );
+  const unionRun = spawnSync(
+    driver,
+    ["run", unionSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(unionRun.status, 0, unionRun.stderr);
+  const emittedUnionSource = readFileSync(
+    resolve(unionProject, ".z-cache/run/program.c"),
+    "utf8",
+  );
+  assert.match(emittedUnionSource, /ZNativeEvent event;/);
+  assert.match(emittedUnionSource, /z_native_poll\(&\(event\)\)/);
+  assert.match(emittedUnionSource, /switch \(_z_stage1_native_match_\d+->type\)/);
+  assert.match(emittedUnionSource, /case Z_NATIVE_EVENT_VALUE:/);
+  assert.match(emittedUnionSource, /case Z_NATIVE_EVENT_TEXT:/);
+  assert.match(emittedUnionSource, /&\(_z_stage1_native_match_\d+->value\)/);
+  assert.match(
+    emittedUnionSource,
+    /const ZNativeTextEvent \* const _z_stage1_match_payload_\d+_\d+ = &\(_z_stage1_native_match_\d+->text\)/,
+  );
+  assert.match(emittedUnionSource, /_z_stage1_match_payload_\d+_\d+->text/);
+  assert.doesNotMatch(emittedUnionSource, /event\.payload/);
+
+  const unionProgramSource = readFileSync(unionSource, "utf8");
+  writeFileSync(
+    unionSource,
+    unionProgramSource.replace(
+      "const eventType = match (in event) {",
+      "const eventType = match (event) {",
+    ),
+  );
+  const consumingUnionMatch = spawnSync(
+    driver,
+    ["check", unionSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(consumingUnionMatch.status, 1);
+  assert.match(
+    consumingUnionMatch.stderr,
+    /discriminated native union match requires match \(in value\)/,
+  );
+
+  writeFileSync(
+    unionSource,
+    `import native from "native-union.h";
+
+function main(): i32 {
+  const event = native.ZNativeEvent({ type: 42 });
+  return 0;
+}
+`,
+  );
+  const unionConstruction = spawnSync(
+    driver,
+    ["check", unionSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(unionConstruction.status, 1);
+  assert.match(
+    unionConstruction.stderr,
+    /native union "native.ZNativeEvent" cannot be constructed as a Z struct/,
+  );
+
+  writeFileSync(
+    unionSource,
+    `import native from "native-union.h";
+
+function main(): i32 {
+  const input = native.ZNativeTextEvent({ type: 44, sequence: 7 });
+  return input.sequence;
+}
+`,
+  );
+  const viewRecordConstruction = spawnSync(
+    driver,
+    ["check", unionSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(viewRecordConstruction.status, 1);
+  assert.match(
+    viewRecordConstruction.stderr,
+    /native record "native.ZNativeTextEvent" is view-only and cannot be constructed as a Z value/,
+  );
+
+  writeFileSync(
+    unionSource,
+    `import native from "native-union.h";
+
+function main(): i32 {
+  let event;
+  native.z_native_poll_text(out event);
+  return match (in event) {
+    idle => 0;
+    value(value) => value.value;
+    text(input) => {
+      const text = input.text;
+      native.z_native_pump();
+      if (text == null) return 1;
+      select input.sequence;
+    }
+    other(type) => type;
+  };
+}
+`,
+  );
+  const invalidatedUnionView = spawnSync(
+    driver,
+    ["check", unionSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(invalidatedUnionView.status, 1);
+  assert.match(
+    invalidatedUnionView.stderr,
+    /invalidates native lifetime .*eventMemory.*view "text" is live/,
+  );
+  writeFileSync(unionSource, unionProgramSource);
+}, 300_000);
+
+test("passes foreign records and borrowed resources through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const recordProject = resolve(directory, "foreign-record-project");
+  mkdirSync(recordProject);
+  const recordSource = resolve(recordProject, "main.zs");
+  writeFileSync(
+    recordSource,
+    readFileSync(
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-record-input.zs",
+      ),
+      "utf8",
+    ),
+  );
+  writeFileSync(
+    resolve(recordProject, "geometry.h"),
+    readFileSync(
+      resolve(projectRoot, "tests/fixtures/geometry.h"),
+      "utf8",
+    ),
+  );
+  writeFileSync(
+    resolve(recordProject, "geometry.h.zd"),
+    readFileSync(
+      resolve(projectRoot, "tests/fixtures/geometry.h.zd"),
+      "utf8",
+    ),
+  );
+  writeFileSync(
+    resolve(recordProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "foreign-record-project",
+        entry: "main.zs",
+      },
+    }, null, 2)}\n`,
+  );
+  const recordRun = spawnSync(
+    driver,
+    ["run", recordSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(recordRun.status, 31, recordRun.stderr);
+  assert.match(recordRun.stdout, /compiled 1 Z modules/);
+  const emittedRecordSource = readFileSync(
+    resolve(recordProject, ".z-cache/run/program.c"),
+    "utf8",
+  );
+  assert.match(emittedRecordSource, /ZPoint point = \(ZPoint\)/);
+  assert.match(
+    emittedRecordSource,
+    /ZPoint translated = z_translate\(point, ZForward, 3\)/,
+  );
+  assert.match(emittedRecordSource, /\.direction = ZForward/);
+  assert.match(emittedRecordSource, /z_score\(translated\)/);
+  assert.match(emittedRecordSource, /ZSize\)\{\.width = 640, \.height = 480\}/);
+  assert.match(emittedRecordSource, /ZRect rect = \(ZRect\)/);
+  assert.match(emittedRecordSource, /z_rect_id\(rect\)/);
+  assert.match(emittedRecordSource, /z_offset\(&\(point\), 3, 4\)/);
+  assert.match(emittedRecordSource, /z_read\(&\(point\)\)/);
+  assert.match(emittedRecordSource, /z_reset\(&\(point\)\)/);
+
+  // Imported C fields keep their ABI spelling even when the name is a C++ keyword.
+  const fieldHygieneSource = resolve(recordProject, "field-hygiene.zs");
+  writeFileSync(fieldHygieneSource, readFileSync(
+    resolve(projectRoot, "tests/fixtures/field-hygiene-foreign.zs"), "utf8",
+  ));
+  writeFileSync(resolve(recordProject, "field-hygiene.h"), readFileSync(
+    resolve(projectRoot, "tests/fixtures/field-hygiene.h"), "utf8",
+  ));
+  const fieldHygieneRun = spawnSync(driver, ["run", fieldHygieneSource], {
+    encoding: "utf8", env: foreignAdapterEnvironment,
+  });
+  assert.equal(fieldHygieneRun.status, 0, fieldHygieneRun.stderr);
+  const emittedFieldHygiene = readFileSync(
+    resolve(recordProject, ".z-cache/run/program.c"), "utf8",
+  );
+  assert.match(emittedFieldHygiene, /\.template/);
+  assert.doesNotMatch(emittedFieldHygiene, /\._z_field_template/);
+
+  const resourceProject = resolve(directory, "foreign-resource-project");
+  mkdirSync(resourceProject);
+  const resourceSource = resolve(resourceProject, "main.zs");
+  writeFileSync(
+    resourceSource,
+    readFileSync(
+      resolve(
+        projectRoot,
+        "tests/fixtures/self-host-foreign-resource-input.zs",
+      ),
+      "utf8",
+    ),
+  );
+  writeFileSync(
+    resolve(resourceProject, "value-resource.h"),
+    readFileSync(
+      resolve(projectRoot, "tests/fixtures/value-resource.h"),
+      "utf8",
+    ),
+  );
+  writeFileSync(
+    resolve(resourceProject, "value-resource.h.zd"),
+    readFileSync(
+      resolve(projectRoot, "tests/fixtures/value-resource.h.zd"),
+      "utf8",
+    ),
+  );
+  writeFileSync(
+    resolve(resourceProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "foreign-resource-project",
+        entry: "main.zs",
+      },
+    }, null, 2)}\n`,
+  );
+  const resourceRun = spawnSync(
+    driver,
+    ["run", resourceSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(resourceRun.status, 124, resourceRun.stderr);
+  const emittedResourceSource = readFileSync(
+    resolve(resourceProject, ".z-cache/run/program.c"),
+    "utf8",
+  );
+  assert.match(
+    emittedResourceSource,
+    /void Z_ZImage_deinit\(ZImage const \*self\).*z_image_drop\(\*self\)/s,
+  );
+  assert.match(
+    emittedResourceSource,
+    /void Z_ZTexture2D_deinit\(ZTexture2D const \*self\).*z_texture_drop\(\*self\)/s,
+  );
+  assert.match(emittedResourceSource, /z_image_width\(image\)/);
+  assert.match(emittedResourceSource, /z_image_drop\(copied\)/);
+  assert.doesNotMatch(emittedResourceSource, /z_texture_drop\(systemTexture\)/);
+
+  writeFileSync(
+    resourceSource,
+    `import native from "value-resource.h";
+
+function leak(): native.ZTexture2D {
+  const texture = native.z_texture_default();
+  return texture;
+}
+
+function main(): i32 {
+  return 0;
+}
+`,
+  );
+  const borrowedEscapeCheck = spawnSync(
+    driver,
+    ["check", resourceSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedEscapeCheck.status, 1);
+  assert.match(
+    borrowedEscapeCheck.stderr,
+    /a borrowed native resource cannot be returned from Z code/,
+  );
+
+  writeFileSync(
+    resourceSource,
+    `import native from "value-resource.h";
+
+struct Theme {
+  texture: native.ZTexture2D;
+}
+
+function main(): i32 {
+  const texture = native.z_texture_default();
+  const theme = Theme({ texture });
+  return native.z_texture_width(theme.texture);
+}
+`,
+  );
+  const borrowedStorageCheck = spawnSync(
+    driver,
+    ["check", resourceSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedStorageCheck.status, 1);
+  assert.match(
+    borrowedStorageCheck.stderr,
+    /a borrowed native resource cannot escape into owned storage or an owned value result/,
+  );
+
+  writeFileSync(
+    resourceSource,
+    `import native from "value-resource.h";
+
+function main(): i32 {
+  const image = native.z_image_make(1);
+  native.z_image_drop(move image);
+  return native.z_image_width(image);
+}
+`,
+  );
+  const resourceUseAfterMove = spawnSync(
+    driver,
+    ["check", resourceSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(resourceUseAfterMove.status, 1);
+  assert.match(resourceUseAfterMove.stderr, /use of moved value "image"/);
+
+  writeFileSync(
+    resolve(recordProject, "geometry.h"),
+    `${readFileSync(resolve(projectRoot, "tests/fixtures/geometry.h"), "utf8")}
+typedef union ZBits {
+  int integer;
+  float decimal;
+} ZBits;
+
+static inline int z_bits_integer(ZBits bits) {
+  return bits.integer;
+}
+`,
+  );
+  writeFileSync(
+    resolve(recordProject, "geometry.h.zd"),
+    `declare module "geometry.h" {
+  export function z_bits_integer(bits: _): _;
+}
+`,
+  );
+  writeFileSync(
+    recordSource,
+    `import geometry from "geometry.h";
+
+function main(): i32 {
+  return 0;
+}
+`,
+  );
+  const unsupportedUnionCheck = spawnSync(
+    driver,
+    ["check", recordSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(unsupportedUnionCheck.status, 1);
+  assert.match(
+    unsupportedUnionCheck.stderr,
+    /record value ZBits requires a scalar-field struct layout/,
+  );
+}, 300_000);
+
+test("enforces owned foreign handle contracts through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const handleProject = resolve(directory, "foreign-handle-project");
+  mkdirSync(handleProject);
+  const handleSource = resolve(handleProject, "main.zs");
+  for (const fixtureName of [
+    "self-host-foreign-handle-input.zs",
+    "owned-handle-native.h",
+    "owned-handle-native.h.zd",
+  ]) {
+    const targetName = fixtureName == "self-host-foreign-handle-input.zs"
+      ? "main.zs"
+      : fixtureName;
+    writeFileSync(
+      resolve(handleProject, targetName),
+      readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"),
+    );
+  }
+  writeFileSync(
+    resolve(handleProject, "z.json"),
+    `${JSON.stringify({
+      target: {
+        name: "foreign-handle-project",
+        entry: "main.zs",
+      },
+    }, null, 2)}\n`,
+  );
+  const handleRun = spawnSync(
+    driver,
+    ["run", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(handleRun.status, 0, handleRun.stderr);
+  const emittedHandleSource = readFileSync(
+    resolve(handleProject, ".z-cache/run/program.c"),
+    "utf8",
+  );
+  assert.match(
+    emittedHandleSource,
+    /typedef ZOwnedHandle \* Z_Handle_native_ZOwnedHandle;/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /Z___z_Option_Z_Handle_native_ZOwnedHandle_from_nullable/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /Z_Handle_native_ZOwnedHandle handle = NULL;/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /z_owned_handle_create\(parameter_0, parameter_1\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /z_owned_handle_read_with_policy\(owner, Z_OWNED_HANDLE_POLICY\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /z_owned_handle_apply_policy\(parameter_0, Z_OWNED_HANDLE_POLICY\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /z_owned_handle_apply_callback_policy\(owner, Z_OWNED_HANDLE_CALLBACK_POLICY\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /z_owned_handle_has_null_tail\(owner, NULL\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /const char \* const label = \(\(const char \*\)\(z_owned_handle_unsigned_label\(owner\)\)\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /Z_String text = z_stage1_string_from_cstring\(label\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    // A literal is already NUL-terminated static storage, passed as a C literal.
+    /z_owned_handle_matches_label\(owner, "value"\)/,
+  );
+  assert.match(
+    emittedHandleSource,
+    /if \(self == NULL \|\| \*self == NULL\) return;\s+z_owned_handle_close\(\*self\)/,
+  );
+
+  const handleContractPath = resolve(
+    handleProject,
+    "owned-handle-native.h.zd",
+  );
+  const handleContractSource = readFileSync(handleContractPath, "utf8");
+  writeFileSync(
+    handleContractPath,
+    handleContractSource.replace(
+      "fixed Z_OWNED_HANDLE_POLICY;",
+      "fixed Z_OWNED_HANDLE_UNKNOWN;",
+    ),
+  );
+  const unknownFixedParameter = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(unknownFixedParameter.status, 1);
+  assert.match(
+    unknownFixedParameter.stderr,
+    /unknown foreign constant "Z_OWNED_HANDLE_UNKNOWN"/,
+  );
+
+  writeFileSync(
+    handleContractPath,
+    handleContractSource.replace(
+      "fixed Z_OWNED_HANDLE_CALLBACK_POLICY;",
+      "fixed Z_OWNED_HANDLE_WRONG_CALLBACK_POLICY;",
+    ),
+  );
+  const mismatchedFixedCallbackParameter = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(mismatchedFixedCallbackParameter.status, 1);
+  assert.match(
+    mismatchedFixedCallbackParameter.stderr,
+    /fixed foreign constant "Z_OWNED_HANDLE_WRONG_CALLBACK_POLICY" has type int \(\*\)\(void \*\), expected ZOwnedHandleCallbackPolicy/,
+  );
+
+  writeFileSync(
+    handleContractPath,
+    handleContractSource.replace(
+      "policy: _ { fixed Z_OWNED_HANDLE_POLICY; }",
+      "policy: null",
+    ),
+  );
+  const scalarNullOnlyParameter = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(scalarNullOnlyParameter.status, 1);
+  assert.match(
+    scalarNullOnlyParameter.stderr,
+    /null-only foreign parameter "policy" requires a C pointer parameter/,
+  );
+  writeFileSync(handleContractPath, handleContractSource);
+
+  writeFileSync(
+    handleContractPath,
+    handleContractSource.replace(
+      "export function z_owned_handle_read(in handle: _): _;",
+      "export function z_owned_handle_read(in handle: _): view cstring;",
+    ),
+  );
+  const mismatchedTextView = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(mismatchedTextView.status, 1);
+  assert.match(
+    mismatchedTextView.stderr,
+    /native borrowed text producer "z_owned_handle_read" must return a character pointer/,
+  );
+  writeFileSync(handleContractPath, handleContractSource);
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const owner = native.z_owned_handle_open(42);
+  if (owner == null) return 1;
+  const child = Option.fromNullable(native.z_owned_handle_child(in owner));
+  native.z_owned_handle_close(move owner);
+  return match (in child) {
+    some(value) => native.z_owned_child_read(in value);
+    none => -1;
+  };
+}
+`,
+  );
+  const ownerMoveWithLiveChild = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(ownerMoveWithLiveChild.status, 1);
+  assert.match(
+    ownerMoveWithLiveChild.stderr,
+    /cannot move "owner" while view "child" is live/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const owner = native.z_owned_handle_open(42);
+  if (owner == null) return 1;
+  const child = Option.fromNullable(native.z_owned_handle_child(in owner));
+  native.z_owned_handle_advance(in owner);
+  return match (in child) {
+    some(value) => native.z_owned_child_read(in value);
+    none => -1;
+  };
+}
+`,
+  );
+  const invalidationWithLiveChild = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(invalidationWithLiveChild.status, 1);
+  assert.match(
+    invalidationWithLiveChild.stderr,
+    /cannot call "z_owned_handle_advance" because it can invalidate views derived from "owner" while view "child" is live/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const owner = native.z_owned_handle_open(42);
+  if (owner == null) return 1;
+  {
+    const child = native.z_owned_handle_child(in owner);
+    if (child == null) return 2;
+    if (native.z_owned_child_read(in child) != 43) return 3;
+  }
+  return native.z_owned_handle_advance(in owner) - 43;
+}
+`,
+  );
+  const invalidationAfterViewScope = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(invalidationAfterViewScope.status, 0, invalidationAfterViewScope.stderr);
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const owner = native.z_owned_handle_open(42);
+  if (owner == null) return 1;
+  const label = native.z_owned_handle_label(in owner);
+  native.z_owned_handle_advance(in owner);
+  if (label == null) return 2;
+  return native.z_owned_handle_read(in owner);
+}
+`,
+  );
+  const invalidationWithLiveText = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(invalidationWithLiveText.status, 1);
+  assert.match(
+    invalidationWithLiveText.stderr,
+    /cannot call "z_owned_handle_advance" because it can invalidate views derived from "owner" while view "label" is live/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const handle = native.z_owned_handle_open(42);
+  if (handle == null) return 1;
+  native.z_owned_handle_close(move handle);
+  return native.z_owned_handle_read(in handle);
+}
+`,
+  );
+  const handleUseAfterMove = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(handleUseAfterMove.status, 1);
+  assert.match(handleUseAfterMove.stderr, /use of moved value "handle"/);
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function exposeDefault(): native.ZOwnedHandle | null {
+  return native.z_owned_handle_default();
+}
+
+function main(): i32 {
+  return 0;
+}
+`,
+  );
+  const borrowedHandleReturn = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedHandleReturn.status, 1);
+  assert.match(
+    borrowedHandleReturn.stderr,
+    /a borrowed native resource cannot be returned from Z code/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+struct StoredHandle {
+  handle: native.ZOwnedHandle;
+}
+
+function main(): i32 {
+  const handle = native.z_owned_handle_default();
+  if (handle == null) return 1;
+  const stored = StoredHandle({ handle });
+  return native.z_owned_handle_read(in stored.handle);
+}
+`,
+  );
+  const borrowedHandleStorage = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedHandleStorage.status, 1);
+  assert.match(
+    borrowedHandleStorage.stderr,
+    /a borrowed native resource cannot escape into owned storage or an owned value result/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const handle = native.z_owned_handle_default();
+  if (handle == null) return 1;
+  const inspect = (): i32 => native.z_owned_handle_read(in handle);
+  return inspect();
+}
+`,
+  );
+  const borrowedHandleCapture = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedHandleCapture.status, 1);
+  assert.match(
+    borrowedHandleCapture.stderr,
+    /borrowed native resource "handle" cannot escape into a closure/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const handle = native.z_owned_handle_default();
+  if (handle == null) return 1;
+  native.z_owned_handle_close(move handle);
+  return 0;
+}
+`,
+  );
+  const borrowedHandleConsume = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedHandleConsume.status, 1);
+  assert.match(
+    borrowedHandleConsume.stderr,
+    /cannot move a view because it does not own the referenced value/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const invalid = Option.fromNullable(native.z_owned_handle_default());
+  return 0;
+}
+`,
+  );
+  const borrowedNullableLift = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedNullableLift.status, 1);
+  assert.match(
+    borrowedNullableLift.stderr,
+    /Option\.fromNullable cannot lift a borrowed native resource into owned Option storage/,
+  );
+
+  writeFileSync(
+    handleSource,
+    `function main(): i32 {
+  const invalid = Option.fromNullable(42);
+  return 0;
+}
+`,
+  );
+  const invalidNullableLift = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(invalidNullableLift.status, 1);
+  assert.match(
+    invalidNullableLift.stderr,
+    /Option\.fromNullable expects T \| null, found i32/,
+  );
+
+  writeFileSync(
+    resolve(handleProject, "owned-handle-native.h.zd"),
+    `declare module "owned-handle-native.h" {
+  export function z_owned_handle_default(): _ | null {
+    borrowed;
+  }
+}
+`,
+  );
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const handle = native.z_owned_handle_default();
+  if (handle == null) return 1;
+  return 0;
+}
+`,
+  );
+  const borrowedOnlyHandle = spawnSync(
+    driver,
+    ["run", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(borrowedOnlyHandle.status, 0, borrowedOnlyHandle.stderr);
+  const borrowedOnlySource = readFileSync(
+    resolve(handleProject, ".z-cache/run/program.c"),
+    "utf8",
+  );
+  assert.match(
+    borrowedOnlySource,
+    /typedef ZOwnedHandle \* Z_Handle_native_ZOwnedHandle;/,
+  );
+  assert.doesNotMatch(
+    borrowedOnlySource,
+    /Z_Z_Handle_native_ZOwnedHandle_deinit/,
+  );
+
+  writeFileSync(
+    resolve(handleProject, "owned-handle-native.h.zd"),
+    `declare module "owned-handle-native.h" {
+  export function z_owned_handle_open(value: _): _ | null {
+    deinit z_owned_handle_read;
+  }
+}
+`,
+  );
+  writeFileSync(
+    handleSource,
+    `import native from "owned-handle-native.h";
+
+function main(): i32 {
+  const handle = native.z_owned_handle_open(42);
+  return 0;
+}
+`,
+  );
+  const invalidHandleRelease = spawnSync(
+    driver,
+    ["check", handleSource],
+    {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    },
+  );
+  assert.equal(invalidHandleRelease.status, 1);
+  assert.match(
+    invalidHandleRelease.stderr,
+    /API notes for "z_owned_handle_open" require "z_owned_handle_read" to consume exactly one ZOwnedHandle \*/,
+  );
+}, 300_000);
+
+test("compiles a multi-module Z application through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const applicationSource = resolve(
+    projectRoot,
+    "tests/fixtures/self-host-emit-modules/main.zs",
+  );
+  const checking = spawnSync(
+    driver,
+    [
+      "check",
+      applicationSource.replace(
+        "/self-host-emit-modules/",
+        "/self-host-emit-modules/../self-host-emit-modules/",
+      ),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(checking.status, 0, checking.stderr);
+  assert.match(checking.stdout, /checked 2 Z modules/);
+
+  const emittedSource = resolve(directory, "emitted.c");
+  const emitting = spawnSync(
+    driver,
+    ["emit", applicationSource, emittedSource],
+    { encoding: "utf8" },
+  );
+  assert.equal(emitting.status, 0, emitting.stderr);
+  assert.match(emitting.stdout, /emitted 2 Z modules/);
+  const emittedApplicationSource = readFileSync(emittedSource, "utf8");
+  assert.match(emittedApplicationSource, /int32_t main\(void\)/);
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_convert_usize_to_i32\(widened\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_convert_i32_to_usize\(z_signed\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /const int64_t wideSigned = \(\(int64_t\)\(z_signed\)\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_convert_i64_to_i32\(wideSigned\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_convert_i64_to_u64\(wideSigned\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_convert_u64_to_i64\(unsignedWide\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /uint64_t z_stage1_checked_convert_i64_to_u64\(int64_t value\) \{\n  if \(value < 0\) abort\(\);/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /int64_t z_stage1_checked_convert_u64_to_i64\(uint64_t value\) \{\n  if \(value > \(uint64_t\)INT64_MAX\) abort\(\);/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_divide_i64\(z_stage1_checked_subtract_i64\(wideMaximum,/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_add_i64\(z_stage1_checked_multiply_i64\(wideSigned,/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_negate_i64\(wideMaximum\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_subtract_i64\(wideMinimum,/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /const int32_t minimum = (?:INT32_MIN|-2147483648);/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_checked_convert_usize_to_u8\(native\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_wrapping_add_u8\(maximum, 1\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_wrapping_subtract_u8\(wrappedAdd, 1\)/,
+  );
+  assert.match(
+    emittedApplicationSource,
+    /z_stage1_wrapping_multiply_u8\(maximum, 2\)/,
+  );
+
+  const application = resolve(directory, "application");
+  const compilation = spawnSync(
+    driver,
+    ["build", applicationSource, application],
+    { encoding: "utf8" },
+  );
+  assert.equal(compilation.status, 0, compilation.stderr);
+  assert.match(compilation.stdout, /compiled 2 Z modules/);
+  assert.equal(existsSync(`${application}.c`), true);
+
+  const execution = spawnSync(application, [], { encoding: "utf8" });
+  assert.equal(execution.status, 42, execution.stderr);
+
+  const narrowingSource = resolve(directory, "native-narrowing.zs");
+  const narrowingApplication = resolve(directory, "native-narrowing");
+  writeFileSync(
+    narrowingSource,
+    "function main(): i32 {\n"
+      + "  const signed: i32 = -1;\n"
+      + "  return i32(u8(signed));\n"
+      + "}\n",
+  );
+  const narrowingCompilation = spawnSync(
+    driver,
+    ["build", narrowingSource, narrowingApplication],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    narrowingCompilation.status,
+    0,
+    narrowingCompilation.stderr,
+  );
+  const narrowingExecution = spawnSync(
+    narrowingApplication,
+    [],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(narrowingExecution.status, 0);
+
+  const floatingConversionSource = resolve(
+    directory,
+    "native-floating-conversion.zs",
+  );
+  writeFileSync(
+    floatingConversionSource,
+    'import math from "std/math";\n'
+      + "function main(): i32 {\n"
+      + "  const width: u32 = 42;\n"
+      + "  const native = f64(width);\n"
+      + "  return i32(u32(math.trunc(native + 0.75)));\n"
+      + "}\n",
+  );
+  const floatingConversionCheck = spawnSync(
+    driver,
+    ["check", floatingConversionSource],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    floatingConversionCheck.status,
+    0,
+    floatingConversionCheck.stderr,
+  );
+  const floatingConversionApplication = resolve(
+    directory,
+    "native-floating-conversion",
+  );
+  const floatingConversionBuild = spawnSync(
+    driver,
+    ["build", floatingConversionSource, floatingConversionApplication],
+    { encoding: "utf8" },
+  );
+  assert.equal(floatingConversionBuild.status, 0, floatingConversionBuild.stderr);
+  const floatingConversionExecution = spawnSync(
+    floatingConversionApplication,
+    [],
+    { encoding: "utf8" },
+  );
+  assert.equal(floatingConversionExecution.status, 42, floatingConversionExecution.stderr);
+}, 300_000);
+
+test("builds manifest and package projects through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const applicationSource = resolve(projectRoot, "tests/fixtures/self-host-emit-modules/main.zs");
+  const cExportProject = resolve(projectRoot, "examples/interop/c/z-export");
+  const manifestProject = resolve(directory, "manifest-project");
+  const manifestInclude = resolve(manifestProject, "include");
+  const manifestLibrary = resolve(manifestProject, "lib");
+  mkdirSync(manifestInclude, { recursive: true });
+  mkdirSync(manifestLibrary, { recursive: true });
+  writeFileSync(
+    resolve(manifestProject, "main.zs"),
+    [
+      'import { answer } from "./value.zs";',
+      "function main(): i32 { return answer(); }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(manifestProject, "value.zs"),
+    "export function answer(): i32 { return 42; }\n",
+  );
+  const nativeLibrarySource = resolve(manifestProject, "native.c");
+  const nativeLibraryObject = resolve(manifestLibrary, "native.o");
+  const nativeLibraryArchive = resolve(manifestLibrary, "libzmanifest.a");
+  writeFileSync(nativeLibrarySource, "int z_manifest_fixture(void) { return 1; }\n");
+  const nativeLibraryCompilation = spawnSync(
+    "clang",
+    ["-c", nativeLibrarySource, "-o", nativeLibraryObject],
+    { encoding: "utf8" },
+  );
+  assert.equal(nativeLibraryCompilation.status, 0, nativeLibraryCompilation.stderr);
+  const nativeLibraryArchiving = spawnSync(
+    "ar",
+    ["rcs", nativeLibraryArchive, nativeLibraryObject],
+    { encoding: "utf8" },
+  );
+  assert.equal(nativeLibraryArchiving.status, 0, nativeLibraryArchiving.stderr);
+  const manifest = {
+    target: {
+      name: "manifest-application",
+      entry: "main.zs",
+      ...(process.platform === "darwin"
+        ? { platform: "macos", minimumVersion: "14.0" }
+        : {}),
+      includeDirectories: ["include", "include"],
+      link: {
+        directories: ["lib", "lib"],
+        libraries: ["zmanifest", "zmanifest"],
+        ...(process.platform === "darwin"
+          ? { frameworks: ["Foundation", "Foundation"] }
+          : {}),
+      },
+    },
+  };
+  writeFileSync(
+    resolve(manifestProject, "z.json"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+  const manifestApplication = resolve(directory, "manifest-application");
+  const manifestCompilation = spawnSync(
+    driver,
+    ["build", resolve(manifestProject, "main.zs"), manifestApplication],
+    { encoding: "utf8" },
+  );
+  assert.equal(manifestCompilation.status, 0, manifestCompilation.stderr);
+  const manifestExecution = spawnSync(manifestApplication, [], { encoding: "utf8" });
+  assert.equal(manifestExecution.status, 42, manifestExecution.stderr);
+
+  const manifestProjectCheck = spawnSync(
+    driver,
+    ["check", manifestProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    manifestProjectCheck.status,
+    0,
+    manifestProjectCheck.stderr,
+  );
+  const defaultManifestProjectCheck = spawnSync(
+    driver,
+    ["check"],
+    { cwd: manifestProject, encoding: "utf8" },
+  );
+  assert.equal(
+    defaultManifestProjectCheck.status,
+    0,
+    defaultManifestProjectCheck.stderr,
+  );
+  // A manifest path that names the project directory itself: "." from the
+  // directory the compiler runs in used to normalize to an empty path.
+  const selfIncludeProject = resolve(directory, "self-include-project");
+  mkdirSync(selfIncludeProject);
+  writeFileSync(resolve(selfIncludeProject, "main.zs"), "function main(): i32 { return 0; }\n");
+  writeFileSync(
+    resolve(selfIncludeProject, "z.json"),
+    `${JSON.stringify({ target: { name: "self-include", entry: "main.zs", includeDirectories: ["."] } })}\n`,
+  );
+  const selfIncludeCheck = spawnSync(driver, ["check"], { cwd: selfIncludeProject, encoding: "utf8" });
+  assert.equal(selfIncludeCheck.status, 0, selfIncludeCheck.stderr);
+  const manifestFileCheck = spawnSync(
+    driver,
+    ["check", resolve(manifestProject, "value.zs")],
+    { encoding: "utf8" },
+  );
+  assert.equal(manifestFileCheck.status, 0, manifestFileCheck.stderr);
+
+  const packageImportProject = resolve(directory, "package-import-project");
+  const packageRoot = resolve(directory, "package-import-zapp");
+  const packageUtility = resolve(directory, "package-import-utility");
+  mkdirSync(packageImportProject, { recursive: true });
+  mkdirSync(resolve(packageRoot, "src"), { recursive: true });
+  mkdirSync(resolve(packageUtility, "src"), { recursive: true });
+  mkdirSync(resolve(packageUtility, "include"), { recursive: true });
+  writeFileSync(
+    resolve(packageImportProject, "main.zs"),
+    [
+      'import { frameworkAnswer } from "zapp";',
+      'import { windowAnswer } from "zapp/window";',
+      "function main(): i32 { return frameworkAnswer() + windowAnswer() - 42; }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(packageRoot, "src/zapp.zs"),
+    [
+      'import { baseAnswer } from "utility";',
+      "internal function generatedBaseAnswer(): i32 { return 40; }",
+      "export function frameworkAnswer(): i32 { return baseAnswer(); }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(packageRoot, "src/window.zs"),
+    "export function windowAnswer(): i32 { return 2; }\n",
+  );
+  writeFileSync(
+    resolve(packageUtility, "src/utility.zs"),
+    "export function baseAnswer(): i32 { return 40; }\n",
+  );
+  writeFileSync(
+    resolve(packageUtility, "z.json"),
+    `${JSON.stringify({
+      package: { name: "utility", version: "0.1.0" },
+      library: {
+        entry: "src/utility.zs",
+        native: { includeDirectories: ["include"] },
+      },
+    }, null, 2)}\n`,
+  );
+  writeFileSync(
+    resolve(packageRoot, "z.json"),
+    `${JSON.stringify({
+      package: { name: "zapp", version: "0.1.0-dev.1+local" },
+      library: {
+        entry: "src/zapp.zs",
+        exports: { "./window": "src/window.zs" },
+      },
+      dependencies: { utility: { path: "../package-import-utility" } },
+    }, null, 2)}\n`,
+  );
+  writeFileSync(
+    resolve(packageImportProject, "z.json"),
+    `${JSON.stringify({
+      dependencies: { zapp: { path: "../package-import-zapp" } },
+      target: {
+        name: "package-import-application",
+        entry: "main.zs",
+      },
+    }, null, 2)}\n`,
+  );
+  const packageImportCheck = spawnSync(
+    driver,
+    ["check", packageImportProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(packageImportCheck.status, 0, packageImportCheck.stderr);
+  const generatedDirectory = resolve(directory, "package-generated");
+  mkdirSync(generatedDirectory, { recursive: true });
+  writeFileSync(
+    resolve(generatedDirectory, "services.zs"),
+    [
+      'import { generatedBaseAnswer } from "zapp";',
+      "export function generatedAnswer(): i32 { return generatedBaseAnswer() + 2; }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(packageImportProject, "generated-main.zs"),
+    [
+      'import { generatedAnswer } from "zapp/generated/services";',
+      "function main(): i32 { return generatedAnswer() - 42; }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(packageImportProject, "z.json"),
+    `${JSON.stringify({
+      dependencies: { zapp: { path: "../package-import-zapp" } },
+      target: {
+        name: "package-import-application",
+        entry: "generated-main.zs",
+      },
+    }, null, 2)}\n`,
+  );
+  const generatedOverlay = resolve(generatedDirectory, "services.zbuild.json");
+  writeFileSync(
+    generatedOverlay,
+    `${JSON.stringify({
+      schemaVersion: 1,
+      modules: {
+        "zapp/generated/services": {
+          source: "services.zs",
+          package: "zapp",
+        },
+      },
+      callAdapters: [],
+    }, null, 2)}\n`,
+  );
+  const generatedPackageCheck = spawnSync(
+    driver,
+    ["check", packageImportProject, "--generated", generatedOverlay],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    generatedPackageCheck.status,
+    0,
+    generatedPackageCheck.stderr,
+  );
+  assert.match(generatedPackageCheck.stdout, /checked 4 Z modules/);
+  const generatedMetadata = spawnSync(
+    driver,
+    ["metadata", "--generated", generatedOverlay, packageImportProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(generatedMetadata.status, 0, generatedMetadata.stderr);
+  assert.match(generatedMetadata.stdout, /generatedAnswer/);
+  const packageLibraryCheck = spawnSync(
+    driver,
+    ["check", packageRoot],
+    { encoding: "utf8" },
+  );
+  assert.equal(packageLibraryCheck.status, 0, packageLibraryCheck.stderr);
+  const privatePackageImport = resolve(packageImportProject, "private-import.zs");
+  writeFileSync(
+    privatePackageImport,
+    [
+      'import { privateValue } from "zapp/private";',
+      "function main(): i32 { return privateValue(); }",
+      "",
+    ].join("\n"),
+  );
+  const privatePackageCheck = spawnSync(
+    driver,
+    ["check", privatePackageImport],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(privatePackageCheck.status, 0);
+  assert.match(
+    privatePackageCheck.stderr,
+    /package "zapp" does not export subpath "\.\/private"/,
+  );
+
+  const manifestProjectEmit = spawnSync(
+    driver,
+    ["emit", manifestProject],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.equal(
+    manifestProjectEmit.status,
+    0,
+    manifestProjectEmit.stderr,
+  );
+  const manifestPathEmit = spawnSync(
+    driver,
+    ["emit", resolve(manifestProject, "z.json")],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.equal(manifestPathEmit.status, 0, manifestPathEmit.stderr);
+  const defaultManifestProjectEmit = spawnSync(
+    driver,
+    ["emit"],
+    {
+      cwd: manifestProject,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
+  assert.equal(
+    defaultManifestProjectEmit.status,
+    0,
+    defaultManifestProjectEmit.stderr,
+  );
+  assert.match(
+    manifestProjectEmit.stdout,
+    /int32_t main\(void\)/,
+  );
+  assert.equal(manifestPathEmit.stdout, manifestProjectEmit.stdout);
+  assert.equal(defaultManifestProjectEmit.stdout, manifestProjectEmit.stdout);
+
+  const manifestProjectBuild = spawnSync(
+    driver,
+    ["build", resolve(manifestProject, "z.json")],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    manifestProjectBuild.status,
+    0,
+    manifestProjectBuild.stderr,
+  );
+  assert.match(
+    manifestProjectBuild.stdout,
+    /build\/manifest-application/,
+  );
+  const builtManifestApplication = resolve(
+    manifestProject,
+    "build/manifest-application",
+  );
+  utimesSync(builtManifestApplication, 0, 0);
+  const cachedManifestProjectBuild = spawnSync(
+    driver,
+    ["build", resolve(manifestProject, "z.json")],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    cachedManifestProjectBuild.status,
+    0,
+    cachedManifestProjectBuild.stderr,
+  );
+  assert.match(
+    cachedManifestProjectBuild.stdout,
+    /cache hit: reused build\/manifest-application/,
+  );
+  assert.equal(statSync(builtManifestApplication).mtimeMs, 0);
+  const manifestValueSource = resolve(manifestProject, "value.zs");
+  writeFileSync(
+    manifestValueSource,
+    `${readFileSync(manifestValueSource, "utf8")}\n`,
+  );
+  const invalidatedManifestProjectBuild = spawnSync(
+    driver,
+    ["build", resolve(manifestProject, "z.json")],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    invalidatedManifestProjectBuild.status,
+    0,
+    invalidatedManifestProjectBuild.stderr,
+  );
+  assert.doesNotMatch(invalidatedManifestProjectBuild.stdout, /cache hit:/);
+  assert.ok(statSync(builtManifestApplication).mtimeMs > 0);
+  const builtManifestExecution = spawnSync(
+    builtManifestApplication,
+    [],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    builtManifestExecution.status,
+    42,
+    builtManifestExecution.stderr,
+  );
+  const manifestProjectRun = spawnSync(
+    driver,
+    ["run", manifestProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(manifestProjectRun.status, 42, manifestProjectRun.stderr);
+  const defaultManifestProjectRun = spawnSync(
+    driver,
+    ["run"],
+    { cwd: manifestProject, encoding: "utf8" },
+  );
+  assert.equal(
+    defaultManifestProjectRun.status,
+    42,
+    defaultManifestProjectRun.stderr,
+  );
+
+  const projectWithoutMain = resolve(directory, "project-without-main");
+  mkdirSync(projectWithoutMain);
+  const projectWithoutMainEntry = resolve(projectWithoutMain, "tests.zs");
+  writeFileSync(
+    projectWithoutMainEntry,
+    [
+      "export function answer(): i32 { return 42; }",
+      'test "project tests do not require main" {}',
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(projectWithoutMain, "z.json"),
+    JSON.stringify({
+      target: {
+        name: "project-without-main",
+        entry: "tests.zs",
+      },
+    }),
+  );
+  const missingProjectMainCheck = spawnSync(
+    driver,
+    ["check", projectWithoutMain],
+    { encoding: "utf8" },
+  );
+  assert.equal(missingProjectMainCheck.status, 1);
+  assert.match(
+    missingProjectMainCheck.stderr,
+    /program must declare `function main\(\): i32`/,
+  );
+  const missingFileMainCheck = spawnSync(
+    driver,
+    ["check", projectWithoutMainEntry],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    missingFileMainCheck.status,
+    0,
+    missingFileMainCheck.stderr,
+  );
+  const projectTestWithoutMain = spawnSync(
+    driver,
+    ["test", projectWithoutMain],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    projectTestWithoutMain.status,
+    0,
+    projectTestWithoutMain.stderr,
+  );
+  const defaultProjectTestWithoutMain = spawnSync(
+    driver,
+    ["test"],
+    { cwd: projectWithoutMain, encoding: "utf8" },
+  );
+  assert.equal(
+    defaultProjectTestWithoutMain.status,
+    0,
+    defaultProjectTestWithoutMain.stderr,
+  );
+
+  const staticProjectCheck = spawnSync(
+    driver,
+    ["check", cExportProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(staticProjectCheck.status, 0, staticProjectCheck.stderr);
+  const staticProjectRun = spawnSync(
+    driver,
+    ["run", cExportProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(staticProjectRun.status, 1);
+  assert.match(
+    staticProjectRun.stderr,
+    /z run requires an executable project, but target.kind is "static-library"/,
+  );
+
+  const sharedProject = resolve(directory, "shared-project");
+  mkdirSync(sharedProject);
+  writeFileSync(
+    resolve(sharedProject, "library.zs"),
+    "export c function z_native_shared_answer(): i32 { return 42; }\n",
+  );
+  writeFileSync(
+    resolve(sharedProject, "z.json"),
+    JSON.stringify({
+      target: {
+        kind: "shared-library",
+        name: "native_shared",
+        entry: "library.zs",
+      },
+    }),
+  );
+  const sharedProjectCheck = spawnSync(
+    driver,
+    ["check", sharedProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(sharedProjectCheck.status, 0, sharedProjectCheck.stderr);
+  const sharedProjectEmit = spawnSync(
+    driver,
+    ["emit", sharedProject],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.equal(sharedProjectEmit.status, 0, sharedProjectEmit.stderr);
+  assert.match(sharedProjectEmit.stdout, /z_native_shared_answer/);
+  const sharedProjectBuild = spawnSync(
+    driver,
+    ["build", sharedProject, "--release"],
+    { encoding: "utf8" },
+  );
+  assert.equal(sharedProjectBuild.status, 0, sharedProjectBuild.stderr);
+  assert.equal(
+    existsSync(resolve(sharedProject, "build/libnative_shared.dylib")),
+    true,
+  );
+  assert.equal(
+    existsSync(resolve(sharedProject, "build/native_shared.h")),
+    true,
+  );
+  const sharedProjectRun = spawnSync(
+    driver,
+    ["run", sharedProject],
+    { encoding: "utf8" },
+  );
+  assert.equal(sharedProjectRun.status, 1);
+  assert.match(
+    sharedProjectRun.stderr,
+    /z run requires an executable project, but target.kind is "shared-library"/,
+  );
+
+  const staticFileModeProject = resolve(directory, "static-file-mode");
+  mkdirSync(staticFileModeProject);
+  writeFileSync(
+    resolve(staticFileModeProject, "library.zs"),
+    "export c function z_static_answer(): i32 { return 42; }\n",
+  );
+  const staticFileModeMain = resolve(staticFileModeProject, "main.zs");
+  writeFileSync(
+    staticFileModeMain,
+    "function main(): i32 { return 0; }\n",
+  );
+  writeFileSync(
+    resolve(staticFileModeProject, "z.json"),
+    JSON.stringify({
+      target: {
+        kind: "static-library",
+        name: "static-file-mode",
+        entry: "library.zs",
+      },
+    }),
+  );
+  const staticAdHocRun = spawnSync(
+    driver,
+    ["run", staticFileModeMain],
+    { encoding: "utf8" },
+  );
+  assert.equal(staticAdHocRun.status, 0, staticAdHocRun.stderr);
+
+  const invalidExecutableManifest = resolve(
+    directory,
+    "invalid-executable-manifest",
+  );
+  mkdirSync(invalidExecutableManifest);
+  writeFileSync(
+    resolve(invalidExecutableManifest, "main.zs"),
+    "function main(): i32 { return 0; }\n",
+  );
+  writeFileSync(
+    resolve(invalidExecutableManifest, "z.json"),
+    JSON.stringify({ target: { entry: "main.zs" } }),
+  );
+  const missingTargetName = spawnSync(
+    driver,
+    ["check", invalidExecutableManifest],
+    { encoding: "utf8" },
+  );
+  assert.equal(missingTargetName.status, 1);
+  assert.match(
+    missingTargetName.stderr,
+    /executable target requires target.name/,
+  );
+  writeFileSync(
+    resolve(invalidExecutableManifest, "z.json"),
+    JSON.stringify({ target: { name: "missing-entry" } }),
+  );
+  const missingTargetEntry = spawnSync(
+    driver,
+    ["check", invalidExecutableManifest],
+    { encoding: "utf8" },
+  );
+  assert.equal(missingTargetEntry.status, 1);
+  assert.match(
+    missingTargetEntry.stderr,
+    /executable target requires target.entry/,
+  );
+  writeFileSync(
+    resolve(invalidExecutableManifest, "z.json"),
+    JSON.stringify({
+      target: {
+        name: "unknown-field",
+        entry: "main.zs",
+        artifact: "typo",
+      },
+    }),
+  );
+  const unknownTargetField = spawnSync(
+    driver,
+    ["check", invalidExecutableManifest],
+    { encoding: "utf8" },
+  );
+  assert.equal(unknownTargetField.status, 1);
+  assert.match(
+    unknownTargetField.stderr,
+    /target contains unknown field "artifact"/,
+  );
+
+  const strictCheckOptions = spawnSync(
+    driver,
+    ["check", resolve(manifestProject, "main.zs"), "--unexpected"],
+    { encoding: "utf8" },
+  );
+  assert.equal(strictCheckOptions.status, 2);
+  const strictRunArguments = spawnSync(
+    driver,
+    ["run", resolve(manifestProject, "main.zs"), "argument"],
+    { encoding: "utf8" },
+  );
+  assert.equal(strictRunArguments.status, 2);
+  assert.match(
+    strictRunArguments.stderr,
+    /pass program arguments after --/,
+  );
+  const projectEmit = spawnSync(
+    driver,
+    ["emit", manifestProject, resolve(directory, "project-output.c")],
+    { encoding: "utf8" },
+  );
+  assert.equal(projectEmit.status, 1);
+  assert.match(
+    projectEmit.stderr,
+    /z emit currently requires an explicit .zs source file/,
+  );
+
+  writeFileSync(
+    resolve(manifestProject, "z.json"),
+    JSON.stringify({
+      target: {
+        name: "manifest-application",
+        entry: "main.zs",
+        includeDirectories: ["missing"],
+      },
+    }),
+  );
+  const missingDirectoryCheck = spawnSync(
+    driver,
+    ["check", resolve(manifestProject, "main.zs")],
+    { encoding: "utf8" },
+  );
+  assert.equal(missingDirectoryCheck.status, 1);
+  assert.match(
+    missingDirectoryCheck.stderr,
+    /target\.includeDirectories directory .*missing.* does not exist/,
+  );
+
+  writeFileSync(resolve(manifestProject, "z.json"), '{"target": ');
+  const malformedManifestCheck = spawnSync(
+    driver,
+    ["check", resolve(manifestProject, "main.zs")],
+    { encoding: "utf8" },
+  );
+  assert.equal(malformedManifestCheck.status, 1);
+  assert.match(
+    malformedManifestCheck.stderr,
+    /z\.json:1:12: error: expected an object for target/,
+  );
+
+  const releaseApplication = resolve(directory, "release-application");
+  const releaseCompilation = spawnSync(
+    driver,
+    ["build", applicationSource, releaseApplication, "--release"],
+    { encoding: "utf8" },
+  );
+  assert.equal(releaseCompilation.status, 0, releaseCompilation.stderr);
+  const releaseExecution = spawnSync(releaseApplication, [], { encoding: "utf8" });
+  assert.equal(releaseExecution.status, 42, releaseExecution.stderr);
+}, 300_000);
+
+test("passes arguments and reuses the run cache through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const argumentApplicationSource = resolve(
+    projectRoot,
+    "tests/fixtures/self-host-native-driver.zs",
+  );
+  const argumentProject = resolve(directory, "argument-project");
+  mkdirSync(argumentProject);
+  const argumentApplicationSourceCopy = resolve(argumentProject, "main.zs");
+  writeFileSync(
+    argumentApplicationSourceCopy,
+    readFileSync(argumentApplicationSource, "utf8"),
+  );
+  const running = spawnSync(
+    driver,
+    [
+      "run",
+      argumentApplicationSourceCopy,
+      "--release",
+      "--",
+      argumentApplicationSourceCopy,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(running.status, 0, running.stderr);
+  assert.match(running.stdout, /compiled 1 Z modules/);
+  assert.equal(
+    existsSync(resolve(argumentProject, ".z-cache/run/program")),
+    true,
+  );
+  assert.equal(
+    existsSync(resolve(argumentProject, ".z-cache/run/program.c")),
+    true,
+  );
+  assert.equal(
+    existsSync(resolve(argumentProject, ".z-cache/run/program.meta")),
+    true,
+  );
+  const cachedArgumentApplication = resolve(
+    argumentProject,
+    ".z-cache/run/program",
+  );
+  utimesSync(cachedArgumentApplication, 0, 0);
+  const cachedRunning = spawnSync(
+    driver,
+    [
+      "run",
+      argumentApplicationSourceCopy,
+      "--release",
+      "--",
+      argumentApplicationSourceCopy,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(cachedRunning.status, 0, cachedRunning.stderr);
+  assert.match(cachedRunning.stdout, /cache hit: reused .*\.z-cache\/run\/program/);
+  assert.equal(statSync(cachedArgumentApplication).mtimeMs, 0);
+
+  const stableApplication = readFileSync(cachedArgumentApplication);
+  const argumentMetadata = resolve(
+    argumentProject,
+    ".z-cache/run/program.meta",
+  );
+  const failingManifest = resolve(argumentProject, "z.json");
+  writeFileSync(
+    failingManifest,
+    JSON.stringify({
+      target: {
+        name: "argument-application",
+        entry: "main.zs",
+        link: {
+          libraries: ["z_intentionally_missing_cache_publication"],
+        },
+      },
+    }),
+  );
+  const failedPublication = spawnSync(
+    driver,
+    [
+      "run",
+      argumentApplicationSourceCopy,
+      "--release",
+      "--",
+      argumentApplicationSourceCopy,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(failedPublication.status, 0);
+  assert.deepEqual(
+    readFileSync(cachedArgumentApplication),
+    stableApplication,
+    "a failed cache rebuild must not replace the stable executable",
+  );
+  assert.equal(
+    readFileSync(argumentMetadata, "utf8"),
+    "incomplete\n",
+    "metadata must stay invalid until every cache artifact is published",
+  );
+  rmSync(failingManifest);
+
+  const recoveredPublication = spawnSync(
+    driver,
+    [
+      "run",
+      argumentApplicationSourceCopy,
+      "--release",
+      "--",
+      argumentApplicationSourceCopy,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    recoveredPublication.status,
+    0,
+    recoveredPublication.stderr,
+  );
+  assert.match(recoveredPublication.stdout, /compiled 1 Z modules/);
+  assert.notEqual(readFileSync(argumentMetadata, "utf8"), "incomplete\n");
+
+  const debugRunning = spawnSync(
+    driver,
+    [
+      "run",
+      argumentApplicationSourceCopy,
+      "--",
+      argumentApplicationSourceCopy,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(debugRunning.status, 0, debugRunning.stderr);
+  assert.match(debugRunning.stdout, /compiled 1 Z modules/);
+  assert.ok(statSync(cachedArgumentApplication).mtimeMs > 0);
+
+  utimesSync(cachedArgumentApplication, 0, 0);
+  writeFileSync(
+    argumentApplicationSourceCopy,
+    readFileSync(argumentApplicationSourceCopy, "utf8").replace(
+      "if (!fs.exists(arguments[0])) return 1;",
+      "if (!fs.exists(arguments[0])) return 4;",
+    ),
+  );
+  const changedSourceRunning = spawnSync(
+    driver,
+    [
+      "run",
+      argumentApplicationSourceCopy,
+      "--",
+      argumentApplicationSourceCopy,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    changedSourceRunning.status,
+    0,
+    changedSourceRunning.stderr,
+  );
+  assert.match(changedSourceRunning.stdout, /compiled 1 Z modules/);
+  assert.ok(statSync(cachedArgumentApplication).mtimeMs > 0);
+}, 300_000);

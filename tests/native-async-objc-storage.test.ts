@@ -1,5 +1,6 @@
+import { chmodSync, copyFileSync, cpSync } from "node:fs";
 import {
-  assert, compileToNative, hostToolchainTest, mkdtempSync, projectRoot,
+  assert, compileToNative, currentBootstrap, hostToolchainTest, mkdtempSync, projectRoot,
   readFileSync, resolve, rmSync, spawnSync, writeFileSync, bindGeneratedNames, yieldFrameName
 } from "./support/bootstrap.ts";
 
@@ -36,9 +37,19 @@ hostToolchainTest("cleans Foundation resources and synchronized storage in nativ
     execute(compileToNative(original, input).source, resolve(directory, "stage0"), expected);
 
     // Unlike the source-only self-host-emit probe, the standalone driver loads
-    // real Clang header metadata. Build it from this checkout, not a stale binary.
+    // real Clang header metadata. Build it from this checkout, not a stale binary:
+    // the suite's bootstrap when its recorded inputs match, else a fresh one.
     const driver = resolve(directory, "z");
-    command(process.execPath, [resolve(projectRoot, "scripts/bootstrap-native.ts"), driver], undefined, 420_000);
+    const bootstrapped = currentBootstrap();
+    if (bootstrapped) {
+      copyFileSync(bootstrapped.z, driver);
+      copyFileSync(bootstrapped.adapter, resolve(directory, "z-foreign-adapter"));
+      chmodSync(driver, 0o755);
+      chmodSync(resolve(directory, "z-foreign-adapter"), 0o755);
+      cpSync(resolve(projectRoot, "stdlib"), resolve(directory, "stdlib"), { recursive: true });
+    } else {
+      command(process.execPath, [resolve(projectRoot, "scripts/bootstrap-native.ts"), driver], undefined, 420_000);
+    }
     const native = resolve(directory, "native");
     command(driver, ["build", input, native], undefined, 120_000);
     const source = readFileSync(`${native}.m`, "utf8");

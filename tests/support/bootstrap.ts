@@ -55,6 +55,7 @@ import {
   semanticTokens,
   semanticTokenTypes,
 } from "../../compiler/src/language-service.ts";
+import { bootstrapInputDigest } from "../../scripts/bootstrap-inputs.ts";
 
 export type { ImportDeclaration } from "../../compiler/src/ast.ts";
 export type {
@@ -76,6 +77,7 @@ export {
   compileToC,
   compileToNative,
   completions,
+  currentBootstrap,
   decodeSemanticTokens,
   decodeStage1DeclarationStream,
   decodeStage1ModuleGraphStream,
@@ -185,6 +187,18 @@ function test(
   }
 
   bunTest(name, callback, process.env.CI ? timeout * 4 : timeout);
+}
+
+// The fixed-point z that `bun run bootstrap` left in .z-cache/bootstrap, when
+// its recorded inputs match this checkout: a test that needs a native driver
+// built from these sources can copy it instead of building one. `c` is its C,
+// byte for byte what Stage 0 emits for compiler/driver/main.zs.
+function currentBootstrap(): { z: string; c: string; adapter: string } | undefined {
+  const directory = resolve(projectRoot, ".z-cache/bootstrap");
+  const found = { z: resolve(directory, "z"), c: resolve(directory, "z.c"), adapter: resolve(directory, "z-foreign-adapter") };
+  const inputs = resolve(directory, "z.inputs");
+  if (![found.z, found.c, found.adapter, inputs].every((path) => existsSync(path))) return undefined;
+  return readFileSync(inputs, "utf8").trim() === bootstrapInputDigest(projectRoot) ? found : undefined;
 }
 
 function swiftModuleCacheArguments(): string[] {
