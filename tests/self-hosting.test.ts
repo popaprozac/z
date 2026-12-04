@@ -11528,6 +11528,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // Its frame captures main-bound classes, a generic instance among them,
     // in a module whose first type is main-bound.
     "tests/fixtures/native-async-block-class-captures.zs",
+    // `copy` of a generic struct instance, in a generic body and in plain code;
+    // the copy owns its own storage.
+    "tests/fixtures/native-generic-struct-copies.zs",
     // A foreign thread's callbacks submit synchronous and block-bodied async
     // operations to a named scope, after an explicit scope is cancelled.
     "examples/async/task-scope-native-callback.zs",
