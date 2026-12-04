@@ -30,6 +30,7 @@ import {
   transparentTypeName,
   typeSatisfiesTrait,
   typeSymbolLocation,
+  weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
 import { NativeValueBinding, addValueBinding } from "./semantic-flow-state.zs";
 import {
@@ -246,6 +247,20 @@ function requireTypeArity(
     line,
     column
   );
+}
+
+// Weak<T> targets an object (see weakTargetTypeSupported). A type parameter
+// is checked where it is bound.
+function weakTargetSupported(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeBindings: Array<NativeTypeParameterBinding>,
+  in target: String
+): boolean {
+  for (const binding of typeBindings) {
+    if (binding.name == target) return true;
+  }
+  return weakTargetTypeSupported(modules, moduleIndex, target);
 }
 
 function mutexPayloadTypeSupported(in name: String): boolean {
@@ -571,6 +586,19 @@ function validateTypeNameShape(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
           `Mutex cannot own ${generic.arguments[0]} in the first synchronization tier`,
+          line,
+          column
+        );
+      }
+      if (
+        genericBase == "Weak"
+        && genericArgumentCount == 1
+        && !weakTargetSupported(modules, moduleIndex, typeBindings, generic.arguments[0])
+      ) {
+        throw validationError(
+          ModuleResolveErrorKind.typeMismatch,
+          module.path,
+          `Weak requires a class type, found "${generic.arguments[0]}"`,
           line,
           column
         );

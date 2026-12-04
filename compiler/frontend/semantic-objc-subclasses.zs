@@ -10,7 +10,7 @@ import {
 } from "./semantic-model.zs";
 import {
   ModuleSymbolLocation, equivalentTypes, isUnresolvedExternalType, rebaseTypeName,
-  sourceTypeDisplayName, transparentTypeName, typeSymbolLocation,
+  sourceTypeDisplayName, transparentTypeName, typeSymbolLocation, weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
 import { objcMethodLabelsMatch, rebaseModuleFunctionSignature } from "./semantic-member-lookups.zs";
 import {
@@ -116,16 +116,7 @@ export function nativeObjCStoredWeak(
     };
   }
   if (shape.base != "Weak" || shape.arguments.length != 1) return false;
-  const location = match (typeSymbolLocation(modules, moduleIndex, shape.arguments[0])) {
-    some(value) => value;
-    none => return false;
-  };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
-  if (symbol.kind != ModuleSymbolKind.classSymbol) return false;
-  return match (in symbol.typeSignature) {
-    some(signature) => signature.foreignKind.byteLength == 0;
-    none => false;
-  };
+  return weakTargetTypeSupported(modules, moduleIndex, shape.arguments[0]);
 }
 
 function appendInheritedMethod(
@@ -496,7 +487,7 @@ function validateNativeObjCSubclassDeclaration(
       && !nativeObjCStoredWeak(modules, moduleIndex, field.type.name)) {
       const objectABI = nativeObjCStoredObjectABI(modules, moduleIndex, field.type.name);
       if (objectABI.byteLength == 0) throw subclassError(module,
-          "native stored fields currently support owned String, scalars, plain native value records, strong imported Objective-C references, and Weak<T> or Option<Weak<T>> for ordinary Z classes", field.line, field.column);
+          "native stored fields currently support owned String, scalars, plain native value records, strong imported Objective-C references, and Weak<T> or Option<Weak<T>> of a class or an Objective-C protocol", field.line, field.column);
     }
   }
   if (aggregate.implementedTraits.length > 0) throw subclassError(module,
@@ -605,7 +596,7 @@ export function validateNativeObjCSubclassStorage(
         const objectABI = nativeObjCStoredObjectABI(modules, moduleIndex, name);
         if (objectABI.byteLength > 0 || nativeObjCStoredWeak(modules, moduleIndex, name)) continue;
         throw subclassError(module,
-          "native stored Weak<T> and Option<Weak<T>> require ordinary Z classes, not native subclass identities",
+          "native stored Weak<T> and Option<Weak<T>> require a class or an Objective-C protocol",
           field.line, field.column);
       }
     }

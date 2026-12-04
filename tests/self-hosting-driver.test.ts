@@ -2155,6 +2155,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "2 2 2 2 3 4 0", "5 5 6 6", "7 7 14", "2 42",
     "released 7", "released 6", "released 5", "released 4", "released 3", "released 2", "released 1", "",
   ].join("\n"));
+  // A Weak type naming a non-class is Stage 0's diagnostic, not a lowering
+  // internal compiler error.
+  const weakNonClass = resolve(directory, "weak-non-class.zs");
+  writeFileSync(weakNonClass, "struct S { w: Option<Weak<i32>>; }\nfunction main(): i32 { return 0; }\n");
+  const weakNonClassCheck = spawnSync(driver, ["check", weakNonClass], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(weakNonClassCheck.status, 1, weakNonClassCheck.stderr);
+  assert.ok(weakNonClassCheck.stderr.includes(
+    `${weakNonClass}:1:15: error: Weak requires a class type, found "i32"`,
+  ), weakNonClassCheck.stderr);
   // A closure literal as a struct field, an enum payload field, or a class
   // field of a type another module declares, and pushed straight into an
   // array: Stage 0 keeps closures to direct const bindings.
@@ -2630,6 +2641,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // An expression-bodied closure naming an imported class; the class
       // name was taken for a captured local.
       ["tests/fixtures/native-objc-closure-class-references.zs", "42\ntrue\n"],
+      // Weak<T> of a native subclass, an imported Objective-C class, a
+      // protocol value, objc.Object, and an objc.Adapter.
+      ["tests/fixtures/native-objc-weak.zs", [
+        "alive 1", "alive 1", "expired 0 0", "held 1 1 1 2", "peer 2", "peer 1", "peer 0",
+        "start 42", "dropped 0", "start 42", "kept 42", "lists 2 1 1", "adapter 1", "adapter 0", "",
+      ].join("\n")],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",

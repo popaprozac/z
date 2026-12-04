@@ -157,9 +157,8 @@ The first tier deliberately rejects:
 - ordinary Z inheritance, generic subclasses, missing main affinity, and
   imported classes that forbid subclassing;
 - public stored fields, storage beyond scalars/plain native values/owned `String`,
-  strong imported Objective-C references, and weak Z-class handles; escaping
-  field loans, weak references to native subclasses themselves, and
-  protocol/trait composition;
+  strong imported Objective-C references, and weak class handles; escaping
+  field loans and protocol/trait composition;
 - asynchronous, throwing, consuming, static, generic, block-receiving, or
   object-returning overrides, plus variadic native signatures;
 - native lifecycle/runtime overrides, direct (`objc_direct`) methods, consuming
@@ -523,7 +522,9 @@ illustrative; the executable fixture is `tests/fixtures/objc-subclass.zs`.
 There is one native allocation, with private inline ivars. Supported fields are
 scalars, imported enums/plain native records, owned `String`, and concrete
 imported Objective-C references (including `NativeClass | null`), and `Weak<T>`
-or `Option<Weak<T>>` where `T` is an ordinary Z class. Other storage
+or `Option<Weak<T>>` where `T` is a Z class or an Objective-C object (a native
+subclass, an imported class, a protocol, `objc.Object`, or an
+`objc.Adapter<P>`). Other storage
 shapes fail closed; this does not yet promise arbitrary ARC/resource graphs.
 
 A native window can therefore hold a weak Z observer while the observer holds
@@ -532,7 +533,8 @@ the window strongly. Borrow an optional handle with
 uses the existing checked weak-reference result. Direct weak-handle snapshots
 retain the weak control block, not the observer. Replacement and automatic
 field destruction release those handles, including when no source `deinit`
-exists. This is not native Objective-C weak-reference support.
+exists. A weak handle to an Objective-C object holds an ARC weak slot that the
+Objective-C runtime clears on deallocation (native compiler; `tests/fixtures/native-objc-weak.zs`).
 See `tests/fixtures/objc-subclass-weak-state.zs` and the
 [managed-state/helper checkpoint](native-subclass-z-state-design.md).
 
@@ -605,7 +607,7 @@ Keep these wider cases explicit as storage expands:
 2. Nullable/replacement initializer results and cleanup on failed construction.
 3. Native virtual callbacks during initialization or teardown: ordinary Z
    definite-assignment analysis alone cannot prove these callbacks safe.
-4. Broader owned resource/ARC fields, native destruction ordering, and weak references.
+4. Broader owned resource/ARC fields and native destruction ordering.
 5. Native reentrancy while an exclusive Z borrow is active, even on main.
 6. Header restrictions on subclassing/overriding and required superclass calls.
 7. Exception, suspension, ownership, and executor compatibility at each native

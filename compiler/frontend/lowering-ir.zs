@@ -3733,6 +3733,13 @@ function intrinsicChannelType(in kind: String, in payload: LoweredType): Lowered
   });
 }
 
+// Weak<T> targets a reference identity: a Z class or an Objective-C object
+// (a class, a native subclass, a protocol, or `id`).
+function loweredTypeIsWeakTarget(in type: LoweredType): boolean {
+  return type.kind == LoweredTypeKind.classType
+    || type.kind == LoweredTypeKind.foreignObjCType;
+}
+
 function intrinsicWeakName(in targetType: LoweredType): String {
   const identity = loweredTypeIdentity(targetType);
   return `${identity}_weak`;
@@ -4106,7 +4113,7 @@ function lowerTypeName(
       }
       if (generic.base == "Weak" && generic.arguments.length == 1) {
         const targetType = try lowerTypeName(program, generic.arguments[0]);
-        if (targetType.kind != LoweredTypeKind.classType) {
+        if (!loweredTypeIsWeakTarget(targetType)) {
           throw `native Weak<T> lowering expected a class, found ${generic.arguments[0]}`;
         }
         return LoweredType({
@@ -4504,7 +4511,7 @@ function lowerModuleTypeName(
           importedTypes,
           generic.arguments[0]
         );
-        if (targetType.kind != LoweredTypeKind.classType) {
+        if (!loweredTypeIsWeakTarget(targetType)) {
           throw `native Weak<T> lowering expected a class, found ${generic.arguments[0]}`;
         }
         return LoweredType({
@@ -4796,8 +4803,15 @@ function lowerModuleTypeName(
   // source/imported declarations above still win over the generated spelling.
   if (name.byteLength > 5 && name.copyBytes(name.byteLength - 5, name.byteLength) == "_weak") {
     const targetName = name.copyBytes(0, name.byteLength - 5);
-    const target = try lowerModuleTypeName(program, importedTypes, targetName);
-    if (target.kind == LoweredTypeKind.classType) return LoweredType({
+    // An Objective-C target's identity may be `id` or an encoded protocol.
+    let target = LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: "id" });
+    if (targetName != "id") {
+      match (decodedObjCProtocolIdentity(targetName)) {
+        some(spelling) => target = LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: spelling });
+        none => target = try lowerModuleTypeName(program, importedTypes, targetName);
+      }
+    }
+    if (loweredTypeIsWeakTarget(target)) return LoweredType({
       kind: LoweredTypeKind.weakType,
       name: intrinsicWeakName(target),
     });
@@ -14010,7 +14024,7 @@ function lowerExpressionNode(
       importedTypes,
       targetTypeName
     );
-    if (targetType.kind != LoweredTypeKind.classType) {
+    if (!loweredTypeIsWeakTarget(targetType)) {
       throw `native weak lowering expected a class, found ${targetTypeName}`;
     }
     const targetExpressionIndex: usize = try lowerExpression(
@@ -14023,10 +14037,11 @@ function lowerExpressionNode(
     );
     let children = Array<usize>();
     children.push(targetExpressionIndex);
+    const targetIdentity = loweredTypeIdentity(targetType);
     return pushExpression(
       inout output,
       LoweredExpressionKind.weakValue,
-      targetType.name,
+      targetIdentity,
       move children,
       Array<String>()
     );
@@ -16161,7 +16176,7 @@ function lowerExpressionNode(
               importedTypes,
               generic.arguments[0]
             );
-            if (targetType.kind != LoweredTypeKind.classType) {
+            if (!loweredTypeIsWeakTarget(targetType)) {
               throw `native Weak<T>.upgrade lowering expected a class, found ${generic.arguments[0]}`;
             }
             const receiver: usize = try lowerExpression(
@@ -16174,10 +16189,11 @@ function lowerExpressionNode(
             );
             let children = Array<usize>();
             children.push(receiver);
+            const targetIdentity = loweredTypeIdentity(targetType);
             return pushExpression(
               inout output,
               LoweredExpressionKind.weakUpgrade,
-              targetType.name,
+              targetIdentity,
               move children,
               Array<String>()
             );

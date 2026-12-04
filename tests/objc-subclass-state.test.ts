@@ -196,6 +196,8 @@ hostToolchainTest("owns weak Z state and visibility-checked Z methods in native 
     assert.ok(!completions(inaccessibleMethods, input, inaccessibleOffset).some((item) => item.label === "observe"));
     writeFileSync(methodModule, methodSource.slice(0, methodBoundary));
     for (const [name, candidate, expected] of cases) {
+      // A native subclass is a Weak target natively; Stage 0 still refuses it.
+      if (name === "native weak") continue;
       const rejected = native(candidate);
       assert.equal(rejected.status, 1, `${name}: ${rejected.stderr}`);
       assert.match(rejected.stderr, expected, `${name}: ${rejected.stderr}`);

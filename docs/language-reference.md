@@ -800,7 +800,7 @@ text value.
 | Optional value | `Option<T>` | Built-in `some`/`none` tagged value, niche-backed where representation permits |
 | Typed outcome | `Result<T, E>` | Built-in `success`/`failure` tagged value produced by `attempt` |
 | Async handle | `Task<T>` or `Task<T, E>` | Owned structured task handle; the second form carries a typed error channel |
-| Weak identity | `Weak<T>` | Non-owning reference to an ARC-managed class, recovered through `upgrade()` |
+| Weak identity | `Weak<T>` | Non-owning reference to an ARC-managed class or an Objective-C object, recovered through `upgrade()` |
 | Text construction | `TextBuffer` | Move-only mutable UTF-8 builder imported from `std/text` |
 | Region owner | `Arena` | Move-only region allocator imported from `std/memory` |
 | Hash composition | `Hasher` | Compiler-supplied mutable state passed to `Hashable.hash`, imported from `std/hash` |
@@ -2134,6 +2134,15 @@ The fixed-point runtime uses a zeroing control shared by copied `Weak<T>`
 handles: final strong release clears the control before `deinit`, while a
 successful upgrade creates a new strong owner. Ordinary and concrete generic
 class identities use the same mechanism.
+
+In the native compiler the target can also be any Objective-C object: an
+imported class (`Weak<AppKit.NSView>`), a native subclass, a protocol value
+such as the `WebKit.WKURLSchemeTask` a handler callback receives,
+`objc.Object`, or an `objc.Adapter<P>`. Each such handle holds an ARC weak slot
+that the Objective-C runtime clears when the object deallocates, so `upgrade()`
+throws `WeakExpired` once the last strong reference is gone. A native subclass
+can store one as a field. Any other target, such as `Weak<i32>`, is an error:
+`Weak<T>` requires a class type.
 
 ## Functions, errors, and results
 

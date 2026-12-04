@@ -776,7 +776,10 @@ real non-owning back-edge. Function handles are defined before aggregates that
 store them, while call helpers follow complete payload types. Field reads retain
 the closure environment, and class cleanup releases the stored handler exactly
 once; the retained handler observes `WeakExpired` after its controller is
-destroyed. Canonical `Mutex_`, `Task_`, `Once_`, and `OnceLifetime_` identities
+destroyed. An Objective-C target (a class, a native subclass, a protocol, or
+`id`) has no Z control: its typed helpers keep the same `Z_Weak` handle but point it at a
+heap ARC `__weak` slot, which the Objective-C runtime clears on deallocation and
+the last handle unregisters and frees. Canonical `Mutex_`, `Task_`, `Once_`, and `OnceLifetime_` identities
 also survive helper and module boundaries instead of requiring their original
 source spelling.
 Recursive cleanup and explicit-copy analysis also stay in each aggregate's

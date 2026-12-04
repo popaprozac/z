@@ -4491,6 +4491,161 @@ function appendWeakRuntime(inout output: TextBuffer): void {
   output.append("}\n\n");
 }
 
+// A Weak<T> whose target is not a Z class targets an Objective-C class.
+function appendObjectiveCWeakTargetName(
+  in program: LoweredProgram,
+  inout targets: Array<String>,
+  in target: String
+): void {
+  match (loweredStructIndex(program, target)) {
+    some(index) => if (program.structs[index].referenceType) return;
+    none => {}
+  }
+  for (const existing of targets) {
+    if (existing == target) return;
+  }
+  targets.push(copy target);
+}
+
+function appendObjectiveCWeakTarget(
+  in program: LoweredProgram,
+  inout targets: Array<String>,
+  in type: LoweredType
+): void {
+  if (type.kind != LoweredTypeKind.weakType) return;
+  const target = type.name.copyBytes(0, type.name.byteLength - 5);
+  appendObjectiveCWeakTargetName(program, inout targets, target);
+}
+
+// The Objective-C classes the program's Weak<T> values target.
+function programObjectiveCWeakTargets(
+  in program: LoweredProgram
+): Array<String> {
+  let targets = Array<String>();
+  for (const constant of program.constants) {
+    appendObjectiveCWeakTarget(program, inout targets, constant.type);
+  }
+  for (const declaration of program.fixedArrays) {
+    appendObjectiveCWeakTarget(program, inout targets, declaration.elementType);
+  }
+  for (const declaration of program.arrays) {
+    appendObjectiveCWeakTarget(program, inout targets, declaration.elementType);
+  }
+  for (const declaration of program.slices) {
+    appendObjectiveCWeakTarget(program, inout targets, declaration.elementType);
+  }
+  for (const declaration of program.maps) {
+    appendObjectiveCWeakTarget(program, inout targets, declaration.keyType);
+    appendObjectiveCWeakTarget(program, inout targets, declaration.valueType);
+  }
+  for (const declaration of program.sets) {
+    appendObjectiveCWeakTarget(program, inout targets, declaration.elementType);
+  }
+  for (const declaration of program.functionTypes) {
+    appendObjectiveCWeakTarget(program, inout targets, declaration.returnType);
+    for (const parameter of declaration.parameters) {
+      appendObjectiveCWeakTarget(program, inout targets, parameter.type);
+    }
+  }
+  for (const aggregate of program.structs) {
+    for (const field of aggregate.fields) {
+      appendObjectiveCWeakTarget(program, inout targets, field.type);
+    }
+  }
+  for (const declaration of program.enums) {
+    for (const variant of declaration.variants) {
+      match (in variant.payload) {
+        some(type) => appendObjectiveCWeakTarget(program, inout targets, type);
+        none => {}
+      }
+    }
+  }
+  for (const declaration of program.functions) {
+    appendObjectiveCWeakTarget(program, inout targets, declaration.returnType);
+    for (const parameter of declaration.parameters) {
+      appendObjectiveCWeakTarget(program, inout targets, parameter.type);
+    }
+    for (const statement of declaration.statements) {
+      match (in statement.type) {
+        some(type) => appendObjectiveCWeakTarget(program, inout targets, type);
+        none => {}
+      }
+    }
+    for (const expression of declaration.expressions) {
+      if (
+        expression.kind == LoweredExpressionKind.weakValue
+        || expression.kind == LoweredExpressionKind.weakUpgrade
+      ) appendObjectiveCWeakTargetName(program, inout targets, expression.value);
+      for (const type of expression.captureTypes) {
+        appendObjectiveCWeakTarget(program, inout targets, type);
+      }
+      for (const type of expression.closureParameterTypes) {
+        appendObjectiveCWeakTarget(program, inout targets, type);
+      }
+    }
+  }
+  return targets;
+}
+
+// The C type of an Objective-C weak target identity: `id`, `id<P>` (a
+// protocol identity is hex-encoded), or a class pointer.
+function objectiveCWeakTargetCType(in target: String): String {
+  match (decodedObjCProtocolIdentity(target)) {
+    some(spelling) => return spelling;
+    none => {}
+  }
+  if (target == "id") return "id";
+  return `${target} *`;
+}
+
+// An Objective-C target cannot hold a Z weak control, so its handle owns a
+// heap ARC __weak slot instead: the Objective-C runtime clears the slot when
+// the object deallocates, and the last handle unregisters and frees it.
+// Z_Weak stays the one C handle type; only the typed helpers differ.
+function appendObjectiveCWeakRuntime(
+  inout output: TextBuffer,
+  in program: LoweredProgram
+): void {
+  const targets = programObjectiveCWeakTargets(program);
+  if (targets.length == 0) return;
+  output.append("typedef struct Z_ObjCWeakControl {\n  __weak id value;\n  size_t weak_count;\n} Z_ObjCWeakControl;\n\n");
+  output.append("static inline __attribute__((unused)) Z_Weak z_objc_weak_new(id value) {\n");
+  output.append("  if (value == nil) abort();\n");
+  output.append("  Z_ObjCWeakControl *control = (Z_ObjCWeakControl *)calloc(1, sizeof(Z_ObjCWeakControl));\n");
+  output.append("  if (control == NULL) abort();\n");
+  output.append("  control->value = value;\n");
+  output.append("  control->weak_count = 1;\n");
+  output.append("  Z_Weak weak;\n  weak.control = (Z_WeakControl *)control;\n  return weak;\n}\n\n");
+  output.append("static inline __attribute__((unused)) Z_Weak z_objc_weak_retain(Z_Weak value) {\n");
+  output.append("  if (value.control != NULL) ((Z_ObjCWeakControl *)value.control)->weak_count += 1;\n");
+  output.append("  return value;\n}\n\n");
+  output.append("static inline __attribute__((unused)) void z_objc_weak_release(Z_Weak value) {\n");
+  output.append("  if (value.control == NULL) return;\n");
+  output.append("  Z_ObjCWeakControl *control = (Z_ObjCWeakControl *)value.control;\n");
+  output.append("  control->weak_count -= 1;\n");
+  output.append("  if (control->weak_count > 0) return;\n");
+  output.append("  control->value = nil;\n");
+  output.append("  free(control);\n}\n\n");
+  for (const target of targets) {
+    const targetType = objectiveCWeakTargetCType(target);
+    output.append(`static inline __attribute__((unused)) Z_Weak Z_${target}_weak_retain(Z_Weak value) {\n  return z_objc_weak_retain(value);\n}\n\n`);
+    output.append(`static inline __attribute__((unused)) void Z_${target}_weak_deinit(const Z_Weak *value) {\n  if (value == NULL) return;\n  z_objc_weak_release(*value);\n}\n\n`);
+    output.append(`static inline __attribute__((unused)) Z_Weak Z_${target}_weak(${targetType} value) {\n  return z_objc_weak_new(value);\n}\n\n`);
+    const weakResultName = `__z_Result_${target}_WeakExpired`;
+    match (loweredEnumIndex(program, weakResultName)) {
+      some(_) => {
+        // Loading the __weak slot into a strong local keeps the object alive
+        // while the owned success payload retains it.
+        output.append(`static __attribute__((unused)) Z_${weakResultName} Z_${target}_weak_upgrade(Z_Weak weak) {\n`);
+        output.append(`  ${targetType} value = weak.control == NULL ? nil : (${targetType})((Z_ObjCWeakControl *)weak.control)->value;\n`);
+        output.append(`  if (value == nil) {\n    return (Z_${weakResultName}){ .tag = Z_${weakResultName}Tag_failure, .payload = { .failure = (Z_WeakExpired){} } };\n  }\n`);
+        output.append(`  return (Z_${weakResultName}){ .tag = Z_${weakResultName}Tag_success, .payload = { .success = z_stage1_objc_owned(value) } };\n}\n\n`);
+      }
+      none => {}
+    }
+  }
+}
+
 function appendClassFinalizationBody(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -8384,7 +8539,9 @@ function appendBorrowedTemporaryCleanups(
   ) {
     appendIndent(inout output, depth);
     if (declaration.expressions[index].value == "Weak") {
-      output.append("z_weak_release(");
+      // The typed helper releases a Z class's or an Objective-C class's handle.
+      const weakValue = declaration.expressions[index].children[0];
+      output.append(`Z_${declaration.expressions[weakValue].value}_weak_deinit(&`);
     } else {
       output.append("Z_");
       output.append(declaration.expressions[index].value);
@@ -31662,6 +31819,7 @@ function emitLoweredC(
   if (program.objectiveCSubclasses.length > 0) {
     output.append(try emitNativeObjCSubclassInterfaces(program.objectiveCSubclasses));
   }
+  appendObjectiveCWeakRuntime(inout output, program);
   if (usesObjCConnection) {
     appendObjCConnectionRuntime(inout output, program);
   }

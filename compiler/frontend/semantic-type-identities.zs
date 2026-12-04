@@ -839,6 +839,35 @@ function transparentTypeNameAtDepth(
   };
 }
 
+// Weak<T> targets an object: a Z class, a native subclass, an imported
+// Objective-C class, an Objective-C protocol, objc.Object, or the
+// objc.Adapter<P> object that adapts a Z class to a protocol.
+export function weakTargetTypeSupported(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in target: String
+): boolean {
+  const name = transparentTypeName(modules, moduleIndex, target);
+  if (name == nativeObjCObjectTypeName) return true;
+  match (typeSymbolLocation(modules, moduleIndex, name)) {
+    some(location) => {
+      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      if (symbol.kind == ModuleSymbolKind.classSymbol) return true;
+      if (symbol.kind != ModuleSymbolKind.traitSymbol) return false;
+      return match (in symbol.typeSignature) {
+        some(signature) => signature.foreignKind == "objcProtocol";
+        none => false;
+      };
+    }
+    none => {}
+  }
+  return match (genericTypeShape(name)) {
+    some(adapter) => qualifiedTypeMember(adapter.base) == "Adapter"
+      && adapter.arguments.length == 1;
+    none => false;
+  };
+}
+
 export function transparentTypeName(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
