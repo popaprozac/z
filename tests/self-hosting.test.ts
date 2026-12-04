@@ -12643,6 +12643,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/native-objc-closure-captures.zs", [
         "5 6 7 8 9 10 11 12", "-1 -1 -1 -1 -1 -1 -1 -1", "7 57 -1 5 7", "94 3", "",
       ].join("\n")],
+      // An `inout` Objective-C parameter: assigning it wrote the callee's
+      // copy of the pointer, and a closure capturing it took an
+      // `__autoreleasing` slot as a `__strong` one. Stage 0 runs it.
+      ["tests/fixtures/native-objc-inout-parameters.zs", "1 2 2 1\n"],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],

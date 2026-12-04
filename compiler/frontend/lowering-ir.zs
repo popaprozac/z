@@ -8316,7 +8316,12 @@ function rewriteParameterValues(
         ) {
           expressions[expressionIndex].kind =
             LoweredExpressionKind.parameterValue;
-          if (parameter.type.kind == LoweredTypeKind.foreignObjCType) {
+          // An `in` Objective-C parameter is passed as the reference itself;
+          // an `inout` one, as the address of the caller's slot.
+          if (
+            parameter.type.kind == LoweredTypeKind.foreignObjCType
+            && parameter.mode == LoweredParameterMode.input
+          ) {
             expressions[expressionIndex].labels.push("foreignObjC");
           }
         }
