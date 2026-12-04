@@ -3457,6 +3457,14 @@ function localTypeAliasTarget(
   return Option<String>.none;
 }
 
+// A capture's type as a label: an Objective-C class is a bare native name,
+// so its identity is marked for the emitter (loweredTypeForIdentity).
+function captureTypeIdentity(in type: LoweredType): String {
+  return type.kind == LoweredTypeKind.foreignObjCType
+    ? `__z_objc_class:${type.name}`
+    : loweredTypeIdentity(type);
+}
+
 export function loweredTypeIdentity(in type: LoweredType): String {
   // ABI spelling is not a C identifier. Keep the full protocol-qualified
   // spelling reversible when it becomes part of an intrinsic storage name.
@@ -10264,7 +10272,14 @@ function rewriteClosureParameterValues(
     if (
       expressions[index].kind == LoweredExpressionKind.localValue
       && expressions[index].value == parameterName
-    ) expressions[index].kind = LoweredExpressionKind.parameterValue;
+    ) {
+      expressions[index].kind = LoweredExpressionKind.parameterValue;
+      // The helper holds it by address, even where it names an enclosing
+      // `in` Objective-C parameter, which is passed as the reference itself.
+      if (!expressionHasLabel(expressions[index], "closure-parameter")) {
+        expressions[index].labels.push("closure-parameter");
+      }
+    }
     index = index + 1;
   }
 }
@@ -16332,7 +16347,7 @@ function lowerExpressionNode(
             0,
             capture.name.byteLength
           ));
-          labels.push(loweredTypeIdentity(capture.type));
+          labels.push(captureTypeIdentity(capture.type));
           const captureValue = pushThreadCaptureValue(
             inout output,
             capture
@@ -17063,7 +17078,7 @@ function lowerExpressionNode(
                 0,
                 capture.name.byteLength
               ));
-              labels.push(loweredTypeIdentity(capture.type));
+              labels.push(captureTypeIdentity(capture.type));
               const captureValue = pushMutexCaptureValue(inout output, capture);
               children.push(captureValue);
             }
@@ -25170,7 +25185,7 @@ function attachLiftedWorker(
   const captures = try liftedWorkerCaptures(program, importedTypes, evidence, ownerName, closureOffset);
   for (const capture of captures) {
     expressions[expressionIndex].labels.push(copy capture.name);
-    expressions[expressionIndex].labels.push(loweredTypeIdentity(capture.type));
+    expressions[expressionIndex].labels.push(captureTypeIdentity(capture.type));
     const captureValue = pushThreadCaptureValue(inout expressions, capture);
     expressions[expressionIndex].children.push(captureValue);
   }
@@ -26265,7 +26280,7 @@ function completeNativeClosureBlocks(
           capture.name.byteLength
         ));
         expressions[expressionIndex].labels.push(
-          loweredTypeIdentity(capture.type)
+          captureTypeIdentity(capture.type)
         );
         const captureValue = pushThreadCaptureValue(
           inout expressions,
@@ -26420,12 +26435,7 @@ function completeNativeClosureBlocks(
           0,
           capture.name.byteLength
         ));
-        // An Objective-C class is a bare native name: mark its identity.
-        expressions[expressionIndex].labels.push(
-          capture.type.kind == LoweredTypeKind.foreignObjCType
-            ? `__z_objc_class:${capture.type.name}`
-            : loweredTypeIdentity(capture.type)
-        );
+        expressions[expressionIndex].labels.push(captureTypeIdentity(capture.type));
         const captureValue = pushExpression(
           inout expressions,
           LoweredExpressionKind.localValue,
@@ -26550,7 +26560,7 @@ function completeNativeClosureBlocks(
         capture.name.byteLength
       ));
       expressions[expressionIndex].labels.push(
-        loweredTypeIdentity(capture.type)
+        captureTypeIdentity(capture.type)
       );
       const captureValue = pushMutexCaptureValue(inout expressions, capture);
       expressions[expressionIndex].children.push(captureValue);
