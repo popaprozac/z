@@ -11507,6 +11507,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A scheduled operation written as a block runs as a frame of its own;
     // `await scope.close()` and `await scope.cancel()` suspend the function.
     "tests/fixtures/native-async-block-operations.zs",
+    // Its frame captures main-bound classes, a generic instance among them,
+    // in a module whose first type is main-bound.
+    "tests/fixtures/native-async-block-class-captures.zs",
     // A foreign thread's callbacks submit synchronous and block-bodied async
     // operations to a named scope, after an explicit scope is cancelled.
     "examples/async/task-scope-native-callback.zs",
