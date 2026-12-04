@@ -4978,6 +4978,26 @@ module boundaries. The field is ordinary ARC identity; releasing the
 application tears down the connection, clears the native target/action pair,
 and releases the Z closure environment.
 
+`objc.action("copy:")` names a standard responder-chain action for a menu item
+or control with a nil target:
+
+```zs
+const copy = AppKit.NSMenuItem.alloc().initWithTitle("Copy",
+  action: objc.action("copy:"), keyEquivalent: "c");
+```
+
+The argument is a string literal spelling a one-argument selector (`name:`).
+An Objective-C class or protocol in the program, or a native subclass method's
+`as` selector, must declare it with the action shape `- (void)name:(id)sender`.
+A misspelling is a compile-time error that suggests the closest declared action
+within two edits. `undo:` and `redo:`, which AppKit documents but no public
+header declares, are also accepted. The result is an `objc.Selector` that lowers
+to `@selector(name:)` with no runtime lookup. A responder that handles the
+action is not guaranteed: AppKit disables a nil-target menu item that no
+responder answers. A registration that also takes a target still requires
+`objc.selector(Type.method)`. `objc.action` is native-only; Stage 0, and
+editor diagnostics built on it, report `objc has no method "action"`.
+
 Zeroing `weak` Objective-C delegate and data-source properties use
 `objc.bind`:
 

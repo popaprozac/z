@@ -1,6 +1,7 @@
 import { ParsedModule } from "./module-symbols.zs";
 import { ExpressionKind, ExpressionTree } from "./parser.zs";
-import { ModuleResolveError, ModuleResolveErrorKind, ModuleSemanticEvidence, ModuleObjCSelectorResolution, ResolvedModule, codedModuleResolutionError } from "./semantic-model.zs";
+import { ModuleMethodSignature, ModuleResolveError, ModuleResolveErrorKind, ModuleSemanticEvidence, ModuleObjCSelectorResolution, ResolvedModule, codedModuleResolutionError } from "./semantic-model.zs";
+import { stringStartsWith } from "./semantic-type-shapes.zs";
 import { NativeValueBinding, valueBindingType, valueBindingClassAlias } from "./semantic-flow-state.zs";
 import { NativeMethodCallShape, callableMethodCallShape, activeOwnerMatchesMethod, typeExpressionName } from "./semantic-member-lookups.zs";
 import { typeSymbolLocation, equivalentTypes } from "./semantic-type-identities.zs";
@@ -127,4 +128,125 @@ export function validateObjCSelectorTargets(
 function selectorExpressionIndex(in evidence: ModuleSemanticEvidence, offset: usize): usize {
   const found = evidence.expressionResolutionIndices.get(offset);
   match (in found) { some(index) => return index; none => return evidence.expressionResolutions.length; }
+}
+
+// Responder-chain actions Apple documents that no public header declares.
+function standardUndeclaredAction(in selector: String): boolean {
+  return selector == "undo:" || selector == "redo:";
+}
+
+// `name:` with exactly one colon, at the end.
+function actionSelectorSpelling(in selector: String): boolean {
+  if (selector.byteLength < 2 || selector.byteAt(selector.byteLength - 1) != 58) return false;
+  let index: usize = 0;
+  while (index + 1 < selector.byteLength) {
+    const byte = selector.byteAt(index);
+    const letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95;
+    if (!letter && (index == 0 || byte < 48 || byte > 57)) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
+// AppKit's action shape: `- (void)name:(id)sender`.
+function actionShaped(in method: ModuleMethodSignature): boolean {
+  if (method.staticMethod || method.objectiveCNativeReturnType != "void"
+    || method.objectiveCParameterNativeTypes.length != 1 || !actionSelectorSpelling(method.objectiveCSelector)) return false;
+  const parameter = view method.objectiveCParameterNativeTypes[0];
+  return parameter == "id" || stringStartsWith(parameter, "id<")
+    || (parameter.byteLength > 0 && parameter.byteAt(parameter.byteLength - 1) == 42);
+}
+
+function editDistance(in left: String, in right: String): usize {
+  let previous = Array<usize>();
+  let column: usize = 0;
+  while (column <= right.byteLength) {
+    previous.push(column);
+    column = column + 1;
+  }
+  let row: usize = 1;
+  while (row <= left.byteLength) {
+    let current = Array<usize>();
+    current.push(row);
+    column = 1;
+    while (column <= right.byteLength) {
+      let best = previous[column] + 1;
+      if (current[column - 1] + 1 < best) best = current[column - 1] + 1;
+      let substitution = previous[column - 1];
+      if (left.byteAt(row - 1) != right.byteAt(column - 1)) substitution = substitution + 1;
+      if (substitution < best) best = substitution;
+      current.push(best);
+      column = column + 1;
+    }
+    previous = move current;
+    row = row + 1;
+  }
+  return previous[right.byteLength];
+}
+
+// A nil-target action reaches whatever responder handles it, so every
+// Objective-C class, protocol, and native subclass in the program counts.
+// Returns none when the selector is declared, else the closest declared action
+// within two edits ("" when nothing is that close).
+function undeclaredActionSuggestion(in modules: Array<ResolvedModule>, in selector: String): Option<String> {
+  let suggestion = "";
+  let distance: usize = 3;
+  for (const module of modules) {
+    for (const symbol of module.symbols) {
+      match (in symbol.typeSignature) {
+        some(signature) => {
+          for (const method of signature.methods) {
+            if (!actionShaped(method)) continue;
+            if (method.objectiveCSelector == selector) return Option<String>.none;
+            const candidate = editDistance(selector, method.objectiveCSelector);
+            if (candidate < distance) {
+              distance = candidate;
+              suggestion = copy method.objectiveCSelector;
+            }
+          }
+          for (const method of signature.foreignObjCUnrepresentableMethods) {
+            if (actionShaped(method) && method.objectiveCSelector == selector) return Option<String>.none;
+          }
+        }
+        none => {}
+      }
+    }
+  }
+  return Option.some(suggestion);
+}
+
+// objc.action("copy:") names a responder-chain action for a nil target. The
+// literal is checked at compile time and lowers to @selector(copy:); there is
+// no runtime lookup. Registrations that take a target still need objc.selector.
+export function resolveObjCActionReference(
+  in module: ParsedModule, in modules: Array<ResolvedModule>, in tree: ExpressionTree, index: usize,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const call = view tree.nodes[index];
+  for (const label of call.labels) {
+    if (label.byteLength > 0) throw selectorError(module, tree, index, "objc.action does not accept argument labels");
+  }
+  if (call.children.length != 2 || tree.nodes[call.children[1]].kind != ExpressionKind.stringExpression) {
+    throw selectorError(module, tree, index, "objc.action expects one string literal naming an action selector, such as \"copy:\"");
+  }
+  const literal = call.children[1];
+  const selector = view tree.nodes[literal].value;
+  if (!actionSelectorSpelling(selector)) {
+    throw selectorError(module, tree, literal, `objc.action expects a one-argument action selector such as "copy:", found "${selector}"`);
+  }
+  for (const plan of evidence.objectiveCSelectors) {
+    if (plan.offset == call.offset && plan.line == call.line && plan.column == call.column) return;
+  }
+  if (!standardUndeclaredAction(selector)) {
+    match (undeclaredActionSuggestion(modules, selector)) {
+      some(suggestion) => {
+        let message = `no imported class or protocol declares action "${selector}"`;
+        if (suggestion.byteLength > 0) message = `${message}; did you mean "${suggestion}"?`;
+        throw selectorError(module, tree, literal, message);
+      }
+      none => {}
+    }
+  }
+  evidence.objectiveCSelectors.push(ModuleObjCSelectorResolution({ offset: call.offset, line: call.line, column: call.column,
+    targetOffset: 0, ownerType: "", selector: copy selector }));
 }

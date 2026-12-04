@@ -232,7 +232,10 @@ recursive path.
   signature/capabilities, target identity, main context, and known lifecycle
   aliases. Lowering emits the checked selector and a direct Ready preflight
   on the target before native registration; no closure environment is created.
-  Stored/bare SEL values cannot bypass the inline contract boundary.
+  Stored/bare SEL values cannot bypass the inline contract boundary. The same
+  file checks `objc.action("name:")` literals against action-shaped selectors
+  declared anywhere in the program, plus `undo:`/`redo:`, and records them as
+  selector evidence that lowers to `@selector(name:)`.
   New `function ... as "selector:"` native entries now execute without an
   inherited override. Their source-declared scalar/enum/borrowed-object ABI is
   checked, including transparent aliases. Native plans retain whether an entry

@@ -3,7 +3,7 @@ import { requireNumericLiteralRange } from "./semantic-expression-types.zs";
 import { validateWrappingShiftCount } from "./semantic-numeric-constants.zs";
 import { requireNativeAvailability, requireNativeReferenceAvailability } from "./semantic-native-availability.zs";
 import { planNativeObjCSubclasses } from "./semantic-objc-subclass-plans.zs";
-import { prepareObjCSelectorReferences, validateObjCSelectorTargets } from "./semantic-objc-selectors.zs";
+import { prepareObjCSelectorReferences, resolveObjCActionReference, validateObjCSelectorTargets } from "./semantic-objc-selectors.zs";
 import { validateNativeObjCSubclassRawAccess } from "./semantic-objc-subclass-hygiene.zs";
 import {
   nativeObjCSubclassBase,
@@ -12531,7 +12531,7 @@ function inferExpressionNodeKind(
           }
           return "";
         }
-        const shadowedSelectorNamespace = memberName == "selector" || memberName == "optionalCall" ? valueBindingType(bindings, namespaceName) : "";
+        const shadowedSelectorNamespace = memberName == "selector" || memberName == "optionalCall" || memberName == "action" ? valueBindingType(bindings, namespaceName) : "";
         if (memberName == "optionalCall" && importedStandardNamespace(module, namespaceName, "std/objc")
           && shadowedSelectorNamespace.byteLength == 0) {
           if (children.length != 2 || tree.nodes[children[1]].kind != ExpressionKind.callExpression
@@ -12566,6 +12566,13 @@ function inferExpressionNodeKind(
           }
           recordExpressionResolution(modules, moduleIndex, tree, inner, result, inout evidence);
           return result == "void" ? "void" : `Option<${result}>`;
+        }
+        if (memberName == "action" && importedStandardNamespace(module, namespaceName, "std/objc")
+          && shadowedSelectorNamespace.byteLength == 0) {
+          // Checking the spelling needs the imported Objective-C declarations.
+          if (!hasNativeObjCRegistrationMetadata(modules)) return "";
+          try resolveObjCActionReference(module, modules, tree, index, inout evidence);
+          return "objc.Selector";
         }
         if (memberName == "selector" && importedStandardNamespace(module, namespaceName, "std/objc")
           && shadowedSelectorNamespace.byteLength == 0) {
