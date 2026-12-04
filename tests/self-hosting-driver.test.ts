@@ -2652,6 +2652,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/native-objc-deprecated-override.zs", "first true\nsecond false\ncalls 2\n"],
       // objc.action: declared, standard undeclared, and native subclass actions.
       ["tests/fixtures/native-objc-action.zs", "true true true\ntrue true\n"],
+      // objc.connect validate: answers validateMenuItem: from a Z closure.
+      ["tests/fixtures/native-objc-menu-validate.zs",
+        "disabled false checks 1\nenabled true checks 2\nfired 1\nreleased\ndone\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -2700,6 +2703,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.equal(actionCheck.status, 1, actionCheck.stderr);
       assert.ok(actionCheck.stderr.includes(`error[Z0814]: ${message}`), actionCheck.stderr);
     }
+    // objc.connect validate: answers validateMenuItem:, so only a menu item.
+    const validateButton = resolve(directory, "validate-button.zs");
+    writeFileSync(validateButton, [
+      'import AppKit from "AppKit/AppKit.h";',
+      'import objc from "std/objc";',
+      "function main(): i32 {",
+      "  const button = AppKit.NSButton.alloc().init();",
+      "  const connection = objc.connect(button, move (): void => {}, validate: move (in item) => true);",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const validateButtonCheck = spawnSync(driver, ["check", validateButton], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(validateButtonCheck.status, 1, validateButtonCheck.stderr);
+    assert.ok(validateButtonCheck.stderr.includes(
+      "requires an NSMenuItem control, found AppKit.NSButton",
+    ), validateButtonCheck.stderr);
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {

@@ -12293,7 +12293,7 @@ function staticallyResolvedExpressionTypeName(
   }
   if (
     tree.nodes[index].kind == ExpressionKind.callExpression
-    && tree.nodes[index].children.length == 3
+    && (tree.nodes[index].children.length == 3 || tree.nodes[index].children.length == 4)
   ) {
     const callee = tree.nodes[index].children[0];
     if (
@@ -15828,7 +15828,7 @@ function lowerExpressionNode(
       tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
       && tree.nodes[calleeInput].children.length == 1
       && tree.nodes[calleeInput].value == "connect"
-      && tree.nodes[index].children.length == 3
+      && (tree.nodes[index].children.length == 3 || tree.nodes[index].children.length == 4)
     ) {
       const namespace = tree.nodes[calleeInput].children[0];
       if (
@@ -15880,12 +15880,31 @@ function lowerExpressionNode(
           0,
           output[operationExpression].labels[0].byteLength
         );
+        // A validate: closure makes the target answer validateMenuItem:; its
+        // function type travels as the expression's only label.
+        let validateLabels = Array<String>();
+        if (tree.nodes[index].children.length == 4) {
+          const validateInput = tree.nodes[index].children[3];
+          const validateTypeName = match (resolvedExpressionTypeName(evidence, tree, validateInput)) {
+            some(name) => name;
+            none => throw "native objc.connect lost its checked validate closure type";
+          };
+          const validateExpression: usize = try lowerExpressionExpected(
+            program, importedTypes, evidence, tree, validateInput, validateTypeName, inout output
+          );
+          if (output[validateExpression].kind != LoweredExpressionKind.closureValue
+            || output[validateExpression].labels.length == 0) {
+            throw "native objc.connect lost its owned validate closure value";
+          }
+          children.push(validateExpression);
+          validateLabels.push(copy output[validateExpression].labels[0]);
+        }
         return pushExpression(
           inout output,
           LoweredExpressionKind.objectiveCConnection,
           functionTypeName,
           children,
-          Array<String>()
+          validateLabels
         );
       }
     }

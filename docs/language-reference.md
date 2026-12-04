@@ -4978,6 +4978,20 @@ module boundaries. The field is ordinary ARC identity; releasing the
 application tears down the connection, clears the native target/action pair,
 and releases the Z closure environment.
 
+A menu item connection can also own its validation:
+
+```zs
+const connection = objc.connect(item, move (): void => { document.save(); },
+  validate: move (in menuItem) => document.dirty);
+```
+
+The generated target then answers `validateMenuItem:` (`NSMenuItemValidation`)
+by calling the `validate:` closure, which borrows the item being validated and
+returns whether it is enabled. AppKit asks right before showing the menu and
+before matching a key equivalent. The control must be an `NSMenuItem`; the
+closure is owned, synchronous, and non-throwing, and it is released with the
+connection. `validate:` is native-only.
+
 `objc.action("copy:")` names a standard responder-chain action for a menu item
 or control with a nil target:
 

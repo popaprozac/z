@@ -7303,17 +7303,26 @@ function appendExpression(
     declaration.expressions[index].kind
       == LoweredExpressionKind.objectiveCConnection
   ) {
-    if (declaration.expressions[index].children.length != 2) {
+    const validated = declaration.expressions[index].labels.length == 1;
+    if (declaration.expressions[index].children.length != (validated ? 3 : 2)) {
       throw "native Objective-C connection emission received malformed inputs";
     }
-    output.append("z_stage1_objc_connect_");
+    output.append(validated ? "z_stage1_objc_menu_connect_" : "z_stage1_objc_connect_");
     output.append(declaration.expressions[index].value);
+    if (validated) {
+      output.append("_");
+      output.append(declaration.expressions[index].labels[0]);
+    }
     output.append("(");
     const control = declaration.expressions[index].children[0];
     try appendExpression(inout output, declaration, control);
     output.append(", ");
     const operation = declaration.expressions[index].children[1];
     try appendExpression(inout output, declaration, operation);
+    if (validated) {
+      output.append(", ");
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[2]);
+    }
     output.append(")");
     return;
   }
@@ -31086,6 +31095,42 @@ function appendObjCConnectionRuntime(
     output.append(functionType.name);
     output.append(" operation) {\n");
     output.append("  return [[ZObjCConnection alloc] initWithControl:control call:operation.call context:operation.context operationRelease:operation.release];\n}\n\n");
+  }
+  appendObjCMenuConnectionRuntime(inout output, program);
+}
+
+// objc.connect(item, action, validate: ...) targets a subclass that also
+// answers validateMenuItem: with the owned validate closure.
+function appendObjCMenuConnectionRuntime(
+  inout output: TextBuffer,
+  in program: LoweredProgram
+): void {
+  let pairs = Array<String>();
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind != LoweredExpressionKind.objectiveCConnection || expression.labels.length != 1) continue;
+      const pair = `${expression.value}_${expression.labels[0]}`;
+      let seen = false;
+      for (const prior of pairs) { if (prior == pair) seen = true; }
+      if (seen) continue;
+      if (pairs.length == 0) {
+        output.append("@interface ZObjCMenuConnection : ZObjCConnection <NSMenuItemValidation> {\n@public\n");
+        output.append("  bool (*_z_validate_call)(void *, NSMenuItem * const *);\n  void *_z_validate_context;\n  void (*_z_validate_release)(void *);\n}\n@end\n\n");
+        output.append("@implementation ZObjCMenuConnection\n- (BOOL)validateMenuItem:(NSMenuItem *)item {\n  ");
+        appendAsyncNativeEntry(inout output, program);
+        output.append("if (_z_validate_call == NULL) abort();\n  return _z_validate_call(_z_validate_context, &item);\n}\n\n");
+        output.append("- (void)dealloc {\n  void (*release)(void *) = _z_validate_release;\n  _z_validate_call = NULL;\n  _z_validate_release = NULL;\n  if (release != NULL) release(_z_validate_context);\n}\n@end\n\n");
+      }
+      output.append("static inline __attribute__((unused)) ZObjCConnection *z_stage1_objc_menu_connect_");
+      output.append(pair);
+      output.append("(id control, Z_");
+      output.append(expression.value);
+      output.append(" operation, Z_");
+      output.append(expression.labels[0]);
+      output.append(" validate) {\n  ZObjCMenuConnection *connection = [[ZObjCMenuConnection alloc] initWithControl:control call:operation.call context:operation.context operationRelease:operation.release];\n");
+      output.append("  connection->_z_validate_call = validate.call;\n  connection->_z_validate_context = validate.context;\n  connection->_z_validate_release = validate.release;\n  return connection;\n}\n\n");
+      pairs.push(copy pair);
+    }
   }
 }
 

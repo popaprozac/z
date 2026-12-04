@@ -5752,11 +5752,20 @@ function inferObjCConnectArguments(
   moduleIndex: usize,
   in arena: StatementArena,
   in tree: ExpressionTree,
+  callIndex: usize,
   in children: Array<usize>,
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   const connectArguments = callArgumentNodes(children);
+  const labels = view tree.nodes[callIndex].labels;
+  if (connectArguments.length == 3 || (labels.length > 2 && labels[2] == "validate")) {
+    try inferObjCMenuConnectArguments(
+      module, modules, moduleIndex, arena, tree, callIndex, connectArguments,
+      inout bindings, inout evidence
+    );
+    return;
+  }
   if (
     connectArguments.length != 2
     || tree.nodes[connectArguments[1]].kind != ExpressionKind.closureExpression
@@ -5781,6 +5790,82 @@ function inferObjCConnectArguments(
   recordExpressionResolution(
     modules, moduleIndex, tree, connectArguments[1], recordedOperationType,
     inout evidence
+  );
+}
+
+function objcMenuItemType(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  const name = transparentTypeName(modules, moduleIndex, typeName);
+  match (typeSymbolLocation(modules, moduleIndex, name)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => return signature.foreignKind == "objcInterface" && signature.foreignNativeName == "NSMenuItem";
+      none => return false;
+    }
+    none => return false;
+  }
+}
+
+// objc.connect(item, move () => {...}, validate: move (item) => boolean): the
+// generated target also answers validateMenuItem: (NSMenuItemValidation) by
+// calling the validate closure, which borrows the item being validated.
+function inferObjCMenuConnectArguments(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in connectArguments: Array<usize>,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const labels = view tree.nodes[callIndex].labels;
+  if (connectArguments.length != 3 || labels.length != 3 || labels[0].byteLength > 0
+    || labels[1].byteLength > 0 || labels[2] != "validate") {
+    throw genericCallError(module, tree, callIndex,
+      "objc.connect expects a control, an action closure, and an optional `validate:` closure");
+  }
+  if (tree.nodes[connectArguments[1]].kind != ExpressionKind.closureExpression
+    || tree.nodes[connectArguments[2]].kind != ExpressionKind.closureExpression) {
+    throw genericCallError(module, tree, callIndex,
+      "objc.connect with `validate:` expects owned closure literals for the action and the validation");
+  }
+  const controlType = try inferExpressionNodeType(
+    module, modules, moduleIndex, arena, tree, connectArguments[0],
+    inout bindings, inout evidence
+  );
+  try requireSettledExpressionType(module, tree, connectArguments[0], controlType);
+  if (!objcMenuItemType(modules, moduleIndex, controlType)) {
+    throw genericCallError(module, tree, connectArguments[0],
+      `objc.connect \`validate:\` answers validateMenuItem: and requires an NSMenuItem control, found ${controlType}`);
+  }
+  const operationType = try inferExpressionNodeTypeExpected(
+    module, modules, moduleIndex, arena, tree, connectArguments[1], "() => void",
+    inout bindings, inout evidence
+  );
+  let recordedOperationType = copy operationType;
+  if (recordedOperationType.byteLength == 0) recordedOperationType = "() => void";
+  recordExpressionResolution(
+    modules, moduleIndex, tree, connectArguments[1], recordedOperationType,
+    inout evidence
+  );
+  const expected = `(in item: ${controlType}) => boolean`;
+  const validateType = try inferExpressionNodeTypeExpected(
+    module, modules, moduleIndex, arena, tree, connectArguments[2], expected,
+    inout bindings, inout evidence
+  );
+  const matches = match (nativeFunctionSignature(validateType)) {
+    some(signature) => !signature.asynchronous && signature.errorType.byteLength == 0
+      && signature.returnType == "boolean" && signature.parameterTypes.length == 1
+      && signature.parameterModes[0] == "in"
+      && equivalentTypes(modules, moduleIndex, signature.parameterTypes[0], controlType);
+    none => false;
+  };
+  if (!matches) throw genericCallError(module, tree, connectArguments[2],
+    `objc.connect \`validate:\` expects ${expected}, found ${validateType}`);
+  recordExpressionResolution(
+    modules, moduleIndex, tree, connectArguments[2], validateType, inout evidence
   );
 }
 
@@ -12648,7 +12733,7 @@ function inferExpressionNodeKind(
             connectionExecutorContext
           );
           try inferObjCConnectArguments(
-            module, modules, moduleIndex, arena, tree, children,
+            module, modules, moduleIndex, arena, tree, index, children,
             inout connectionBindings, inout evidence
           );
           copyBindingFlowStates(inout bindings, connectionBindings);
