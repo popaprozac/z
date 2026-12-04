@@ -28653,6 +28653,22 @@ function appendMapRuntime(
   }
 }
 
+// The shared value (class, Weak, or function value) an `__z_Option_` enum
+// holds, or "" for any other enum.
+function optionSharedPayloadName(in declaration: LoweredEnum): String {
+  if (!stringStartsWith(declaration.name, "__z_Option_")) return "";
+  for (const variant of declaration.variants) {
+    if (variant.name != "some") continue;
+    match (in variant.payload) {
+      some(type) => if (type.kind == LoweredTypeKind.classType
+        || type.kind == LoweredTypeKind.weakType
+        || type.kind == LoweredTypeKind.functionType) return copy type.name;
+      none => {}
+    }
+  }
+  return "";
+}
+
 function appendArrayPopRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -31745,6 +31761,10 @@ function emitLoweredC(
       output.append(declaration.name);
       output.append(" *self);\n");
     }
+    const sharedPayload = optionSharedPayloadName(declaration);
+    if (sharedPayload.byteLength > 0) {
+      output.append(`static inline __attribute__((unused)) Z_${declaration.name} Z_${declaration.name}_retain(Z_${declaration.name} value);\n`);
+    }
   }
   output.append("\n");
   try appendThreadTaskRuntime(inout output, program);
@@ -32472,6 +32492,14 @@ function emitLoweredC(
     output.append("  self->bucketCount = 0;\n");
     output.append("  self->tombstones = 0;\n");
     output.append("}\n\n");
+  }
+  for (const declaration of program.enums) {
+    // An Option of a shared value is shared like that value: retain its payload.
+    const sharedPayload = optionSharedPayloadName(declaration);
+    if (sharedPayload.byteLength > 0) {
+      output.append(`static inline __attribute__((unused)) Z_${declaration.name} Z_${declaration.name}_retain(Z_${declaration.name} value) {\n`);
+      output.append(`  if (value.tag == Z_${declaration.name}Tag_some) value.payload.some = Z_${sharedPayload}_retain(value.payload.some);\n  return value;\n}\n\n`);
+    }
   }
   for (const declaration of program.enums) {
     if (declaration.needsDeinit) {

@@ -5286,8 +5286,34 @@ function loweredTypeSupportsCopyHelper(in type: LoweredType): boolean {
 // on, assigned, or returned: the destination takes a reference of its own.
 // A Mutex is shared by a capture, but passing its binding on moves it, as the
 // resolver's rule for owned uses has it (only an owned local can be passed).
-function moduleTypeSharesOnTransfer(in type: LoweredType): boolean {
-  return type.kind != LoweredTypeKind.mutexType && moduleTypeRetainsCapturedIdentity(type);
+function moduleTypeSharesOnTransfer(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in type: LoweredType
+): boolean {
+  return (type.kind != LoweredTypeKind.mutexType && moduleTypeRetainsCapturedIdentity(type))
+    || moduleOptionSharesPayload(program, importedTypes, type);
+}
+
+// An Option of a shared value (an ARC class, a Weak, or a function value) is
+// shared like what it holds: a stored one is retained when passed on, not
+// moved out of its owner.
+function moduleOptionSharesPayload(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in type: LoweredType
+): boolean {
+  if (type.kind != LoweredTypeKind.enumType) return false;
+  const payload = match (intrinsicOptionPayloadName(type.name)) {
+    some(name) => name;
+    none => return false;
+  };
+  return match (attempt lowerModuleTypeName(program, importedTypes, payload)) {
+    success(lowered) => lowered.kind == LoweredTypeKind.classType
+      || lowered.kind == LoweredTypeKind.weakType
+      || lowered.kind == LoweredTypeKind.functionType;
+    failure(_) => false;
+  };
 }
 
 function moduleTypeRetainsCapturedIdentity(in type: LoweredType): boolean {
@@ -6402,7 +6428,7 @@ function treeIsRetainedReference(
   // same rule storage lowering applies. Calling that a move dropped the
   // source's release while the destination still took a reference of its own.
   match (attempt lowerModuleTypeName(program, importedTypes, typeName)) {
-    success(type) => if (moduleTypeSharesOnTransfer(type)) return true;
+    success(type) => if (moduleTypeSharesOnTransfer(program, importedTypes, type)) return true;
     failure(_) => {}
   }
   // Imported class handles and callable aliases keep the same retain/release
@@ -6429,6 +6455,7 @@ function collectTreeMovedNames(
   if (
     tree.nodes[index].kind == ExpressionKind.matchExpression
     && tree.nodes[index].value != "in"
+    && !evidence.borrowedMatchOffsets.has(tree.nodes[index].offset)
     && tree.nodes[index].children.length > 0
   ) {
     const subject = tree.nodes[index].children[0];
@@ -6603,14 +6630,22 @@ function collectTreeMovedNames(
       if (tree.nodes[index].children.length == 2) {
         const initializer = tree.nodes[index].children[1];
         if (tree.nodes[initializer].kind == ExpressionKind.objectExpression) {
-          for (const field of tree.nodes[initializer].children) {
+          let position: usize = 0;
+          while (position < tree.nodes[initializer].children.length) {
+            const field = tree.nodes[initializer].children[position];
+            // A plain `...source` retains or copies its fields; the source
+            // stays its own owner (`move ...source` is a move above).
+            const plainSpread = position < tree.nodes[initializer].labels.length
+              && tree.nodes[initializer].labels[position] == "...";
             if (
-              tree.nodes[field].kind == ExpressionKind.identifierExpression
+              !plainSpread
+              && tree.nodes[field].kind == ExpressionKind.identifierExpression
               && !treeIsRetainedReference(program, importedTypes, evidence, tree, field)
             ) movedNames.add(tree.nodes[field].value.copyBytes(
               0,
               tree.nodes[field].value.byteLength
             ));
+            position = position + 1;
           }
         }
       }
@@ -6637,6 +6672,9 @@ function collectTreeMovedNames(
       }
     }
   }
+  // A move closure's body moves its own captures, not the enclosing bindings:
+  // creating the closure moves each owned capture or retains a shared one.
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression && tree.nodes[index].value == "move") return;
   for (const child of tree.nodes[index].children) {
     collectTreeMovedNames(program, importedTypes, evidence, tree, child, inout movedNames);
   }
@@ -6909,6 +6947,9 @@ function cleanupMoveIndex(
       (expression.kind != LoweredExpressionKind.moveValue
         && expression.kind != LoweredExpressionKind.classOutputSlot)
       || expression.children.length != 1
+      // An async closure's move of its own capture leaves the enclosing
+      // binding to the capture rule: moved into, or retained by, the closure.
+      || expressionHasLabel(expression, "environment-capture")
     ) continue;
     // An out call revives a possibly moved slot. Keep its lexical cleanup and
     // track availability even in an otherwise straight-line function.
@@ -9140,8 +9181,10 @@ function wrapOwnedStorageZType(
     return value;
   }
   if (
-    moduleTypeSharesOnTransfer(payloadType)
+    moduleTypeSharesOnTransfer(program, importedTypes, payloadType)
     && expressionBorrowsStoredReference(tree, input)
+    // `Option.none` is a member expression too, but a new value, not a place.
+    && output[value].kind != LoweredExpressionKind.enumValue
   ) {
     if (output[value].kind == LoweredExpressionKind.retainValue) {
       return value;
@@ -10390,6 +10433,8 @@ function importedTypeThreadShareable(
 }
 
 function pushThreadCaptureValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   inout expressions: Array<LoweredExpression>,
   in capture: LoweredClosureCapture
 ): usize {
@@ -10401,8 +10446,11 @@ function pushThreadCaptureValue(
     Array<String>()
   );
   if (!capture.owned) return local;
-  if (capture.type.kind == LoweredTypeKind.channelEndpointType
-    && moduleTypeRetainsCapturedIdentity(capture.type)) {
+  // A sending endpoint or a shared Option is retained, not moved: the source
+  // keeps its own reference, as it does for the class or function it holds.
+  if ((capture.type.kind == LoweredTypeKind.channelEndpointType
+      && moduleTypeRetainsCapturedIdentity(capture.type))
+    || moduleOptionSharesPayload(program, importedTypes, capture.type)) {
     let retained = Array<usize>();
     retained.push(local);
     return pushExpression(inout expressions, LoweredExpressionKind.retainValue,
@@ -10518,11 +10566,13 @@ function collectMutexClosureCaptures(
 }
 
 function pushMutexCaptureValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   inout expressions: Array<LoweredExpression>,
   in capture: LoweredClosureCapture
 ): usize {
   if (!capture.owned || !moduleTypeRetainsCapturedIdentity(capture.type)) {
-    return pushThreadCaptureValue(inout expressions, capture);
+    return pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
   }
   const local = pushExpression(
     inout expressions, LoweredExpressionKind.localValue, capture.name,
@@ -16353,6 +16403,8 @@ function lowerExpressionNode(
           ));
           labels.push(captureTypeIdentity(capture.type));
           const captureValue = pushThreadCaptureValue(
+            program,
+            importedTypes,
             inout output,
             capture
           );
@@ -17083,7 +17135,7 @@ function lowerExpressionNode(
                 capture.name.byteLength
               ));
               labels.push(captureTypeIdentity(capture.type));
-              const captureValue = pushMutexCaptureValue(inout output, capture);
+              const captureValue = pushMutexCaptureValue(program, importedTypes, inout output, capture);
               children.push(captureValue);
             }
             const mutexName = intrinsicMutexName(valueType);
@@ -18928,6 +18980,13 @@ function lowerExpressionNode(
                   }
                 } else if (
                   spreadMode.byteLength == 0
+                  && moduleTypeSharesOnTransfer(program, importedTypes, fieldType)
+                ) {
+                  // A shared identity is retained for the new value, as a stored read is.
+                  value = pushExpression(inout output, LoweredExpressionKind.retainValue,
+                    fieldType.name, Array<usize>(value), Array<String>());
+                } else if (
+                  spreadMode.byteLength == 0
                   && moduleTypeNeedsCleanup(
                     program,
                     importedTypes,
@@ -19087,6 +19146,13 @@ function lowerExpressionNode(
                     const fieldTypeName = loweredTypeIdentity(field.type);
                     throw `native copy struct-spread lowering does not support field "${field.name}" of type ${fieldTypeName} yet`;
                   }
+                } else if (
+                  spreadMode.byteLength == 0
+                  && moduleTypeSharesOnTransfer(program, importedTypes, field.type)
+                ) {
+                  // A shared identity is retained for the new value, as a stored read is.
+                  value = pushExpression(inout output, LoweredExpressionKind.retainValue,
+                    field.type.name, Array<usize>(value), Array<String>());
                 } else if (
                   spreadMode.byteLength == 0
                   && moduleTypeNeedsCleanup(
@@ -21854,7 +21920,8 @@ function lowerExpressionExpected(
           let stored = local;
           if (
             tree.nodes[index].value == "move"
-            && moduleTypeRetainsCapturedIdentity(captureTypes[capture])
+            && (moduleTypeRetainsCapturedIdentity(captureTypes[capture])
+              || moduleOptionSharesPayload(program, importedTypes, captureTypes[capture]))
           ) {
             let retainedChildren = Array<usize>();
             retainedChildren.push(local);
@@ -25262,7 +25329,7 @@ function attachLiftedWorker(
   for (const capture of captures) {
     expressions[expressionIndex].labels.push(copy capture.name);
     expressions[expressionIndex].labels.push(captureTypeIdentity(capture.type));
-    const captureValue = pushThreadCaptureValue(inout expressions, capture);
+    const captureValue = pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
     expressions[expressionIndex].children.push(captureValue);
   }
   expressions[expressionIndex].statements = Array<usize>();
@@ -25647,7 +25714,7 @@ function lowerMainHop(
       // `using (move x)`, or a value argument of the placed call, moves to
       // the main executor under the same transfer rule as a worker capture.
       const capture = try threadClosureCapture(program, importedTypes, parameter.name, type);
-      value = pushThreadCaptureValue(inout output, capture);
+      value = pushThreadCaptureValue(program, importedTypes, inout output, capture);
     } else if (type.kind == LoweredTypeKind.classType && needsCleanup) {
       // A shareable class is shared with the main executor: the hop's frame
       // holds its own reference (the transfer rule rejects other classes).
@@ -25907,7 +25974,8 @@ function completeNativeClosureBlocks(
         let stored = local;
         if (
           expressions[expressionIndex].labels[1] == "move"
-          && moduleTypeRetainsCapturedIdentity(capture.type)
+          && (moduleTypeRetainsCapturedIdentity(capture.type)
+            || moduleOptionSharesPayload(program, importedTypes, capture.type))
         ) {
           let retainedChildren = Array<usize>();
           retainedChildren.push(local);
@@ -26359,6 +26427,8 @@ function completeNativeClosureBlocks(
           captureTypeIdentity(capture.type)
         );
         const captureValue = pushThreadCaptureValue(
+          program,
+          importedTypes,
           inout expressions,
           capture
         );
@@ -26638,7 +26708,7 @@ function completeNativeClosureBlocks(
       expressions[expressionIndex].labels.push(
         captureTypeIdentity(capture.type)
       );
-      const captureValue = pushMutexCaptureValue(inout expressions, capture);
+      const captureValue = pushMutexCaptureValue(program, importedTypes, inout expressions, capture);
       expressions[expressionIndex].children.push(captureValue);
     }
     const mutexResultType = try lowerModuleTypeName(

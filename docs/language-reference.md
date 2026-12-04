@@ -1146,6 +1146,29 @@ already supplies the `none` default. Native Z values remain non-null:
 `Option<T>` is Z optionality, while `T | null` primarily represents honest
 nullable foreign values.
 
+An `Option` of an ARC class, a `Weak<T>`, or a function value is shared like
+the value it holds (native compiler only). Reading, passing, or plainly
+spreading a stored one retains its payload, and matching a field or element by
+value lends the payload in place; the source stays usable and every holder
+releases its own reference. A by-value match on a local still consumes it.
+`copy` still does not apply, and `move` still transfers:
+
+```zs
+struct Panel {
+  title: Label;      // a class
+  badge?: Label;     // Option<Label>
+}
+
+const title = panel.title;      // shares the Label
+const badge = panel.badge;      // shares the Label when present
+const again = Panel({ ...panel });
+show(panel.badge);              // by value: retains for the call
+```
+
+Stage 0 treats `Option<T>` as a unique owner for every `T`: it rejects these
+reads with `Z0204` and requires `match (in panel.badge)`, `panel.badge?.member`,
+or `view panel.badge` instead.
+
 Optional chaining conditionally reads an immutable member or calls an immutable
 method. Its receiver may be an `Option<T>` or a nullable foreign reference:
 
@@ -2391,7 +2414,9 @@ The compiler currently synthesizes recursive copies for `String`, fixed and
 growable arrays, and Z structs/enums whose entire value graph is copyable.
 Cleanup-free values use their ordinary value copy. A `.zd` native value must
 explicitly declare `copy`; ARC classes and Objective-C identities do not use
-this operator because ordinary assignment already shares their identity.
+this operator because ordinary assignment already shares their identity. The
+same holds for an `Option` of an ARC class, a `Weak<T>`, or a function value,
+which ordinary assignment shares in the native compiler.
 
 `move value` transfers an existing unique owner and makes the source binding
 unavailable. It applies to cleanup-bearing Z values, ARC owners, and native

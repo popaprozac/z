@@ -1266,17 +1266,47 @@ export function typeMovesOnOwnedUse(
     || stringStartsWith(transparentManagedType, "SyncSender<")
     || stringStartsWith(transparentManagedType, "__z_native_function:")
   ) return false;
-  match (inferredTypeSymbolLocation(modules, moduleIndex, managedType)) {
-    some(location) => {
-      if (
-        modules[location.moduleIndex].symbols[location.symbolIndex].kind
-        == ModuleSymbolKind.classSymbol
-      ) return false;
-    }
-    none => {}
-  }
+  if (typeIsClassSymbol(modules, moduleIndex, managedType)) return false;
+  if (typeIsSharedOption(modules, moduleIndex, transparentManagedType)) return false;
   let visiting = Array<String>();
   return typeHasCleanup(modules, moduleIndex, typeName, visiting);
+}
+
+// An Option of a shared value (an ARC class, a Weak, or a function value) is
+// shared like what it holds: reading, passing, or matching a stored one
+// retains or lends it instead of moving it.
+export function typeIsSharedOption(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  return match (genericTypeShape(actual)) {
+    some(generic) => generic.base == "Option"
+      && generic.arguments.length == 1
+      && optionPayloadIsShared(modules, moduleIndex, generic.arguments[0]);
+    none => false;
+  };
+}
+
+function optionPayloadIsShared(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  if (typeIsClassSymbol(modules, moduleIndex, typeName)) return true;
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  if (stringStartsWith(actual, "Weak<") || stringStartsWith(actual, "__z_native_function:")) return true;
+  return match (nativeFunctionSignature(actual)) {
+    some(_) => true;
+    none => false;
+  };
+}
+
+function typeIsClassSymbol(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      == ModuleSymbolKind.classSymbol;
+    none => false;
+  };
 }
 
 export function typeContainsSlice(
