@@ -471,6 +471,14 @@ descriptions, required-field diagnostics, and primitive shape validation.
 Definitions include Z modules plus imported project, SDK, and generated native
 headers when the toolchain reports a concrete declaration location.
 
+Diagnostics for `.zs` files come from the native compiler's `z check`, which
+reads saved files, so they update when a file opens or saves. The server uses
+the `z.compilerPath` setting, then `z` on `PATH`, then the repository's
+`.z-cache/bootstrap/z`. With none of these, and for `.zd` files and untitled
+buffers, the Stage 0 checker reports diagnostics as you type. Highlighting,
+hover, completion, and definitions come from Stage 0, so code that only the
+native compiler accepts can lose them.
+
 Editor information is error-tolerant. A semantic diagnostic does not erase the
 rest of the document: Z keeps syntax-derived highlighting and local declaration
 hover available, and an unchanged document retains its last successful rich

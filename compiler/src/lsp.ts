@@ -1,5 +1,8 @@
 #!/usr/bin/env bun
 
+import { execFile, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import {
   completions,
   definition,
@@ -29,6 +32,12 @@ type OpenDocument = {
 
 const documents = new Map<string, OpenDocument>();
 const diagnosticTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// Stage 0 is frozen and rejects code the native compiler accepts, so a found
+// native `z` reports diagnostics. Its `check` reads files from disk, so it runs
+// on open and save rather than on each edit.
+const nativeCompiler = findNativeCompiler();
+const nativeChecks = new Map<string, ChildProcess>();
+const nativeCheckTimeout = 120_000;
 let input = Buffer.alloc(0);
 let shuttingDown = false;
 
@@ -96,7 +105,7 @@ async function dispatch(message: JsonRpcMessage): Promise<void> {
         if (document && change) {
           document.text = change.text;
           document.version = message.params.textDocument.version;
-          scheduleDiagnostics(document.uri, 150);
+          if (!checksNatively(document.uri)) scheduleDiagnostics(document.uri, 150);
         }
         return;
       }
@@ -108,6 +117,7 @@ async function dispatch(message: JsonRpcMessage): Promise<void> {
       }
       case "textDocument/didClose":
         clearDiagnosticTimer(message.params.textDocument.uri);
+        stopNativeCheck(message.params.textDocument.uri);
         documents.delete(message.params.textDocument.uri);
         notify("textDocument/publishDiagnostics", { uri: message.params.textDocument.uri, diagnostics: [] });
         return;
@@ -155,6 +165,10 @@ async function dispatch(message: JsonRpcMessage): Promise<void> {
 function publishDiagnostics(uri: string): void {
   const document = documents.get(uri);
   if (!document) return;
+  if (checksNatively(uri)) {
+    checkNatively(uri);
+    return;
+  }
   notify("textDocument/publishDiagnostics", {
     uri,
     version: document.version,
@@ -175,6 +189,83 @@ function clearDiagnosticTimer(uri: string): void {
   if (timer) clearTimeout(timer);
   diagnosticTimers.delete(uri);
 }
+
+// `Z_COMPILER_PATH` (the extension's `z.compilerPath`), then `z` on PATH, then
+// this checkout's bootstrapped compiler. None found keeps Stage 0 diagnostics.
+function findNativeCompiler(): string | undefined {
+  if (process.env.Z_COMPILER_PATH) return process.env.Z_COMPILER_PATH;
+  const onPath = Bun.which("z");
+  if (onPath) return onPath;
+  const bootstrap = resolve(dirname(new URL(import.meta.url).pathname), "../../.z-cache/bootstrap/z");
+  return existsSync(bootstrap) ? bootstrap : undefined;
+}
+
+// `z check` takes Z sources on disk; declaration contracts and untitled buffers
+// stay on Stage 0.
+function checksNatively(uri: string): boolean {
+  return nativeCompiler !== undefined && uri.startsWith("file://") && uri.endsWith(".zs");
+}
+
+function checkNatively(uri: string): void {
+  stopNativeCheck(uri);
+  const file = fileName(uri);
+  const child = execFile(
+    nativeCompiler!,
+    ["check", file],
+    { cwd: dirname(file), timeout: nativeCheckTimeout, maxBuffer: 16 * 1024 * 1024 },
+    (error, _stdout, stderr) => {
+      // A newer check or a close replaced this one.
+      if (nativeChecks.get(uri) !== child) return;
+      nativeChecks.delete(uri);
+      const document = documents.get(uri);
+      if (!document) return;
+      notify("textDocument/publishDiagnostics", {
+        uri,
+        version: document.version,
+        diagnostics: error ? nativeDiagnostics(file, stderr, error) : [],
+      });
+    },
+  );
+  nativeChecks.set(uri, child);
+}
+
+function stopNativeCheck(uri: string): void {
+  const child = nativeChecks.get(uri);
+  nativeChecks.delete(uri);
+  child?.kill();
+}
+
+// `z check` stops at its first error, printed as `path:line:column: error[code]:
+// message`, then the source line and a run of carets under the span. Errors
+// without a location (manifest, toolchain) land on the first character.
+function nativeDiagnostics(file: string, stderr: string, error: Error & { killed?: boolean }): unknown[] {
+  const lines = stderr.trimEnd().split("\n");
+  const index = lines.findIndex((line) => nativeLocation.test(line));
+  if (index < 0) {
+    // Only the timeout kills a check whose result is still wanted.
+    const message = error.killed
+      ? `z check did not finish within ${nativeCheckTimeout / 1000} seconds`
+      : stderr.trim() || `z check failed: ${error.message}`;
+    return [{ range: firstCharacter, severity: 1, source: "z", message }];
+  }
+  const [, path, line, column, code, message] = nativeLocation.exec(lines[index]!)!;
+  // Like Stage 0, an error in an imported module shows on the checked file.
+  if (resolve(dirname(file), path!) !== resolve(file)) {
+    return [{ range: firstCharacter, severity: 1, source: "z", code, message: `${path}: ${message}` }];
+  }
+  const length = /^\s*\|\s*(\^+)/.exec(lines[index + 2] ?? "")?.[1]!.length ?? 1;
+  const start = { line: Number(line) - 1, character: Number(column) - 1 };
+  return [{
+    range: { start, end: { line: start.line, character: start.character + length } },
+    severity: 1,
+    source: "z",
+    code,
+    message,
+  }];
+}
+
+const nativeLocation = /^(.+?):(\d+):(\d+): (?:error(?:\[(\w+)\])?: )?(.*)$/;
+const firstCharacter = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
 
 function respond(id: JsonRpcId, result: unknown): void {
   write({ jsonrpc: "2.0", id, result });
