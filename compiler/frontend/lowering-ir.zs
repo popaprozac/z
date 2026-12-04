@@ -15060,6 +15060,9 @@ function lowerExpressionNode(
         }
         none => labels.push("value");
       }
+      // A String a call or a template made is held for the statement.
+      if (labels[0] == "value") children[0] = lendTestText(tree, leftInput, "String", left, inout output);
+      if (labels[1] == "value") children[1] = lendTestText(tree, rightInput, "String", right, inout output);
     }
     if (kind == LoweredExpressionKind.binaryOperation && (tree.nodes[index].value == "==" || tree.nodes[index].value == "!=")) {
       match (in leftType) {
@@ -17462,15 +17465,17 @@ function lowerExpressionNode(
         || tree.nodes[calleeInput].value == "copyBytes"
       ) {
         let labels = Array<String>();
+        let receiverIsString = false;
         match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
           some(receiverTypeName) => {
             if (stringStartsWith(receiverTypeName, "view ")) {
               labels.push("view");
             }
+            receiverIsString = receiverTypeName == "String";
           }
           none => {}
         }
-        const receiver = try lowerExpression(
+        let receiver = try lowerExpression(
           program,
           importedTypes,
           evidence,
@@ -17478,6 +17483,8 @@ function lowerExpressionNode(
           receiverInput,
           inout output
         );
+        // A String a call or a template made is held for the statement.
+        if (receiverIsString) receiver = lendTestText(tree, receiverInput, "String", receiver, inout output);
         let children = Array<usize>();
         children.push(receiver);
         if (
@@ -20691,6 +20698,7 @@ function lowerExpressionNode(
       // Keep their established String lowering, but never shadow a resolved
       // aggregate field that happens to use the same name.
       let stringProperty = true;
+      let stringValueReceiver = false;
       match (evidenceResolvedExpressionTypeName(
         program,
         importedTypes,
@@ -20712,11 +20720,12 @@ function lowerExpressionNode(
           }
           stringProperty = receiverValueTypeName == "String"
             || receiverValueTypeName == "TextBuffer";
+          stringValueReceiver = receiverValueTypeName == "String";
         }
         none => {}
       }
       if (stringProperty) {
-        const receiver = try lowerExpression(
+        let receiver = try lowerExpression(
           program,
           importedTypes,
           evidence,
@@ -20724,6 +20733,10 @@ function lowerExpressionNode(
           receiverInput,
           inout output
         );
+        // A String a call or a template made is held for the statement.
+        if (labels.length == 0 && stringValueReceiver) {
+          receiver = lendTestText(tree, receiverInput, "String", receiver, inout output);
+        }
         let children = Array<usize>();
         children.push(receiver);
         if (tree.nodes[index].value == "byteLength") {
