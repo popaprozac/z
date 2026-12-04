@@ -14926,11 +14926,11 @@ function inferExpressionNodeKind(
               );
             }
             // So does every other value the checker knows in full: an
-            // Option, a Result, a Z enum, a number, a boolean, a fixed array,
-            // a function value. Any other receiver is left to the lowering:
-            // a foreign type's members may be absent here (the Stage 0 CLI
-            // runs this frontend without foreign contracts).
-            let closedSurface = isNumericTypeName(ownerType) || ownerType == "boolean";
+            // Option, a Result, a Z enum, a number, a boolean, void, a fixed
+            // array, a function value. Any other receiver is left to the
+            // lowering: a foreign type's members may be absent here (the
+            // Stage 0 CLI runs this frontend without foreign contracts).
+            let closedSurface = isNumericTypeName(ownerType) || ownerType == "boolean" || ownerType == "void";
             match (genericTypeShape(ownerType)) {
               some(shape) => {
                 if (shape.base == "Option" || shape.base == "Result") closedSurface = true;
