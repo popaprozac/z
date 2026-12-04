@@ -51,6 +51,13 @@ editor-token decoding, host-toolchain timeouts, and writable Clang/Swift module
 caches. Tests launch native child processes with Bun's orphan cleanup enabled,
 so a timeout does not leave Clang or Swift work running behind later tests.
 
+`bun run bootstrap` records what `.z-cache/bootstrap/z` was built from in
+`z.inputs`: a digest of `compiler/`, `stdlib/`, the bootstrap scripts, and the
+Bun version. Tests that need a native driver built from the current sources
+copy that `z` when the record matches the checkout, and build their own
+otherwise, so running `bun run bootstrap` first saves those builds without
+risking a stale driver.
+
 ## CI shape
 
 CI first prepares and caches the content-addressed native frontend. Independent

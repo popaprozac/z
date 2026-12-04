@@ -94,14 +94,14 @@ test("reports unclassified, stale, untested, and mismatched native-emitter fixtu
   try {
     expect(() => verifySelfHostEmitFixtureCoverage(
       directory.tests,
-      selfHostingTest,
+      [selfHostingTest],
       classifications,
       corpus,
     )).toThrow(SelfHostFixtureCoverageError);
     try {
       verifySelfHostEmitFixtureCoverage(
         directory.tests,
-        selfHostingTest,
+        [selfHostingTest],
         classifications,
         corpus,
       );

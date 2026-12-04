@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { bootstrapInputDigest } from "./bootstrap-inputs.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const [requestedOutput, ...unexpected] = process.argv.slice(2);
@@ -59,6 +60,9 @@ try {
     stageDirectory,
     executableName("z-foreign-adapter"),
   );
+  // Taken before the seed reads any source, so an edit during the build
+  // leaves a record that no longer matches the checkout.
+  const inputDigest = bootstrapInputDigest(projectRoot);
 
   const seedEmission = spawnSync(
     process.execPath,
@@ -139,6 +143,10 @@ try {
     executableName("z-foreign-adapter"),
   );
   const pendingAdapterPath = `${finalAdapterPath}.pending`;
+  // The input record names the z beside it: drop it before that z changes,
+  // write it once the new z is in place.
+  const inputsPath = `${outputPath}.inputs`;
+  rmSync(inputsPath, { force: true });
   copyFileSync(foreignAdapterPath, pendingAdapterPath);
   chmodSync(pendingAdapterPath, 0o755);
   renameSync(pendingAdapterPath, finalAdapterPath);
@@ -147,6 +155,8 @@ try {
   copyFileSync(generationTwoCPath, pendingCPath);
   renameSync(pendingCPath, finalCPath);
   renameSync(pendingOutputPath, outputPath);
+  writeFileSync(`${inputsPath}.pending`, `${inputDigest}\n`);
+  renameSync(`${inputsPath}.pending`, inputsPath);
 
   console.log(
     `bootstrapped fixed-point native z (${generationTwoC.length} C bytes)`,
