@@ -2650,6 +2650,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // An override of a selector declared only in a deprecated NSObject
       // category builds under -Werror.
       ["tests/fixtures/native-objc-deprecated-override.zs", "first true\nsecond false\ncalls 2\n"],
+      // objc.action: declared, standard undeclared, and native subclass actions.
+      ["tests/fixtures/native-objc-action.zs", "true true true\ntrue true\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -2675,6 +2677,29 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(requiredBlockCheck.stderr.includes(
       `${requiredBlock}:4:25: error: expected (value0: i32) => void, found null`,
     ), requiredBlockCheck.stderr);
+    // objc.action checks the literal against declared actions at compile time.
+    const actionTypo = resolve(directory, "action-typo.zs");
+    for (const [argument, message] of [
+      ['"cpoy:"', 'no imported class or protocol declares action "cpoy:"; did you mean "copy:"?'],
+      ['"copy:to:"', 'objc.action expects a one-argument action selector such as "copy:", found "copy:to:"'],
+      ["title", 'objc.action expects one string literal naming an action selector, such as "copy:"'],
+    ]) {
+      writeFileSync(actionTypo, [
+        'import AppKit from "AppKit/AppKit.h";',
+        'import objc from "std/objc";',
+        "function main(): i32 {",
+        '  const title = "copy:";',
+        `  const item = AppKit.NSMenuItem.alloc().initWithTitle("Copy", action: objc.action(${argument}), keyEquivalent: "c");`,
+        "  return 0;",
+        "}",
+        "",
+      ].join("\n"));
+      const actionCheck = spawnSync(driver, ["check", actionTypo], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(actionCheck.status, 1, actionCheck.stderr);
+      assert.ok(actionCheck.stderr.includes(`error[Z0814]: ${message}`), actionCheck.stderr);
+    }
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
