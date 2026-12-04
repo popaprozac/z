@@ -12017,6 +12017,36 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${functionFieldVariant}:15:${column}: error: a cleanup-bearing temporary must be bound before calling one of its function fields`,
     ), `${statement}: ${check.stderr}`);
   }
+  // A struct copy does not retain a function field's environment, so a
+  // struct that holds a function value moves, and has no explicit copy.
+  const functionOwnerVariant = resolve(directory, "function-owner-variant.zs");
+  const functionOwnerTypes = [
+    "function double(value: i32): i32 { return value * 2; }",
+    "struct Plain {",
+    "  run: (value: i32) => i32;",
+    "}",
+    "struct Outer {",
+    "  inner: Plain;",
+    "}",
+    "function make(label: String): Plain {",
+    "  return Plain({ run: move (value: i32): i32 => value + i32(label.byteLength) });",
+    "}",
+    "function main(): i32 {",
+  ].join("\n");
+  for (const [statement, column, message] of [
+    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "use of moved value \"a\""],
+    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "value \"a\" may have moved on another control-flow path"],
+    ["const a = Plain({ run: double }); const b = copy a;", 47, "type Plain cannot be explicitly copied"],
+    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "use of moved value \"a\""],
+    ["const a = make(\"hello\"); const b = a; const got = b.run(2);", 0, ""],
+  ] as const) {
+    writeFileSync(functionOwnerVariant, `${functionOwnerTypes}\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", functionOwnerVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(column === 0 ? "" :
+      `${functionOwnerVariant}:12:${column}: error: ${message}`,
+    ), `${statement}: ${check.stderr}`);
+  }
   // Weak, Option, Result, and String have no call form. The call is
   // rejected where it is written, with what to write instead.
   const intrinsicCallVariant = resolve(directory, "intrinsic-call-variant.zs");
