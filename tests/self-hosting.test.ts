@@ -9687,6 +9687,24 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     assert.equal(result.status, 1, executor);
     assert.ok(result.stderr.includes(`${mainThreadTestFile}:${message}`), result.stderr);
   }
+  // Beside a header import: the foreign adapter reads the module's imports
+  // only, so the rest may use syntax Stage 0 does not parse.
+  writeFileSync(resolve(directory, "answer.h"), "#define Z_ANSWER 42\n");
+  const headerTestFile = resolve(directory, "main-thread-header-test.zs");
+  writeFileSync(headerTestFile, [
+    "import { expect } from \"std/test\";",
+    "import { thread } from \"std/thread\";",
+    "import answers from \"./answer.h\";",
+    "",
+    "test \"beside a header\" on thread.main {",
+    "  const answer: i32 = answers.Z_ANSWER;",
+    "  expect(answer).toEqual(42);",
+    "}",
+    "",
+  ].join("\n"));
+  const headerTests = spawnSync(executable, ["test", headerTestFile], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(headerTests.status, 0, headerTests.stderr);
+  assert.match(headerTests.stdout, /test beside a header \.\.\. ok/);
 
   const noNativeTests = spawnSync(
     executable,
@@ -11804,6 +11822,39 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     const rejection = spawnSync(driver, ["check", unknownVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(rejection.status, 1, `${binding}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${unknownVariant}:${message}`), `${binding}: ${rejection.stderr}`);
+  }
+  // Async code no native frame or tier takes is refused where it is
+  // written; lowering stopped with an internal compiler error. A
+  // main-thread function no frame takes; a frame's repeated binding.
+  const unframed = resolve(directory, "unframed-async.zs");
+  for (const [declaration, message] of [
+    ["async function start(in run: async (input: i32) => i32 on thread.main, input: i32): i32 on thread.main {\n"
+      + "  const loading = task run(input);\n  return await loading;\n}",
+      '6:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
+    ["async function twice(value: i32): i32 on thread.main { return value * 2; }\n"
+      + "async function pick(flag: boolean): i32 on thread.main {\n"
+      + "  if (flag) { const note = await twice(1); return note; }\n  const note = await twice(2);\n  return note;\n}",
+      '7:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+    ["function begin(tasks: TaskScope, flag: boolean): TaskControl on thread.main {\n"
+      + "  return tasks.schedule(thread.main, async move (): void => {\n    await delay(1);\n"
+      + "    if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
+      + "  });\n}",
+      '7:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+  ]) {
+    writeFileSync(unframed, [
+      "import console from \"std/console\";",
+      "import { thread } from \"std/thread\";",
+      "import { TaskControl, TaskScope } from \"std/async\";",
+      "import { delay } from \"std/time\";",
+      "",
+      declaration,
+      "",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const rejection = spawnSync(driver, ["check", unframed], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${declaration}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${unframed}:${message}`), `${declaration}: ${rejection.stderr}`);
   }
   // A type with no derived JSON codec is reported at the call that asked for
   // it, as Stage 0 reports it when it emits; it was a C emission failure.
