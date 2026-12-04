@@ -434,13 +434,23 @@ function appendNativeObjCStoredCleanup(inout output: TextBuffer, in plan: Module
 // and again once generated teardown begins. No Z body or local cleanup runs on
 // this path. The gate is not a reentrancy lock for ready methods.
 function appendNativeObjCSubclassFallback(
-  inout output: TextBuffer, in entry: ModuleObjCSubclassEntry
+  inout output: TextBuffer, in entry: ModuleObjCSubclassEntry, in nativeClass: String
 ): void throws String {
   output.append("  if (!self->_z_native_subclass_ready) { ");
   if (!entry.superclassImplemented) {
     output.append("fputs(\"Z runtime error: native callback entered before Ready or during teardown\\n\", stderr); abort(); }\n");
     return;
   }
+  // The super call is compiler-owned. A header can declare a selector in an
+  // informal-protocol category the superclass never implements (NSObject's
+  // deprecated validateMenuItem:), so check the superclass at run time and keep
+  // the declaration's deprecation out of -Werror builds.
+  output.append("if (class_getInstanceMethod(class_getSuperclass(objc_getClass(\"");
+  output.append(nativeClass);
+  output.append("\")), @selector(");
+  output.append(entry.selector);
+  output.append(")) == NULL) { fputs(\"Z runtime error: native callback entered before Ready or during teardown\\n\", stderr); abort(); }\n");
+  output.append("_Pragma(\"clang diagnostic push\") _Pragma(\"clang diagnostic ignored \\\"-Wdeprecated-declarations\\\"\") ");
   if (entry.nativeReturnType != "void") output.append("return ");
   output.append("[super ");
   if (entry.parameterNames.length == 0) output.append(entry.selector);
@@ -468,6 +478,7 @@ function appendNativeObjCSubclassFallback(
   }
   output.append("];");
   if (entry.nativeReturnType == "void") output.append(" return;");
+  output.append("\n_Pragma(\"clang diagnostic pop\")");
   output.append(" }\n");
 }
 
@@ -16336,7 +16347,7 @@ function appendFunction(
     } else if (declaration.compilerIntrinsic != "objcInitializer") {
       match (in declaration.nativeObjCEntry) {
         some(entry) => {
-          try appendNativeObjCSubclassFallback(inout output, entry);
+          try appendNativeObjCSubclassFallback(inout output, entry, declaration.nativeObjCClass);
           if (entry.receiverMode != "in" && entry.receiverMode != "inout") {
             throw "native subclass entry lost checked receiver access evidence";
           }

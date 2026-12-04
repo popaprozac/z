@@ -94,7 +94,12 @@ appear in member-call completion. `super` cannot invoke such a member without
 an actual inherited implementation. Before construction reaches Ready, or
 during teardown, a callback with no promised superclass implementation uses the
 existing fail-closed native-entry guard; the compiler does not invent a default
-return or send an unrecognized superclass selector.
+return or send an unrecognized superclass selector. A header can also declare a
+selector in an informal-protocol category the superclass never implements, such
+as `NSObject`'s deprecated `validateMenuItem:`. The native compiler therefore
+checks the superclass for the method at run time before forwarding, uses the
+same guard when it is missing, and keeps the declaration's deprecation out of
+`-Werror` builds because the forwarding call is compiler-owned.
 
 ### Optional superclass calls
 

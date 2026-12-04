@@ -659,7 +659,7 @@ hostToolchainTest("executes native subclass lifecycle and reentrant receiver acc
     assert.match(native.stdout, /@implementation ZNative_0_Counter/);
     assert.match(native.stdout, /\[super value\]/);
     assert.match(native.stdout, /object_getClass\(self\) != \[ZNative_0_Counter class\]/);
-    assert.match(native.stdout, /if \(!self->_z_native_subclass_ready\) \{ return \[super value\]; \}/);
+    assert.match(native.stdout, /if \(!self->_z_native_subclass_ready\) \{ if \(class_getInstanceMethod\(class_getSuperclass\(objc_getClass\("ZNative_0_Counter"\)\), @selector\(value\)\) == NULL\) \{[^\n]*abort\(\); \}\n_Pragma\("clang diagnostic push"\) _Pragma\("clang diagnostic ignored \\"-Wdeprecated-declarations\\""\) return \[super value\];\n_Pragma\("clang diagnostic pop"\) \}/);
     assert.match(native.stdout, /- \(void\)dealloc \{\s+(?:\(void\)self;\s+)?if \(!\[NSThread isMainThread\]\) abort\(\);\s+self->_z_native_subclass_ready = 0;/);
     assert.doesNotMatch(native.stdout, /Z_Counter.*_z_refcount|typedef struct Z_ZNative_0_Counter/);
     assert.match(native.stdout, /access_begin\(&self->_z_native_subclass_access, true\)/);
