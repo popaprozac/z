@@ -845,6 +845,8 @@ function typeHasCleanupInner(
             );
             typeIndex = typeIndex + 1;
           }
+          // A stored function value may own an environment, and a copy of
+          // its aggregate does not retain it, so the aggregate owns it.
           for (const field of signature.fields) {
             const fieldType = substituteGenericType(
               field.typeName,
@@ -856,7 +858,7 @@ function typeHasCleanupInner(
               fieldType,
               nextVisiting,
               requiresOwnedBinding,
-              countFunctions
+              true
             )) return true;
           }
           for (const variant of signature.variants) {
@@ -871,7 +873,7 @@ function typeHasCleanupInner(
               payloadType,
               nextVisiting,
               requiresOwnedBinding,
-              countFunctions
+              true
             )) return true;
           }
           return false;
@@ -1606,6 +1608,11 @@ export function typeSupportsExplicitCopy(
     || stringStartsWith(actual, "Channel.Endpoints<")
     || stringStartsWith(actual, "__z_native_function:")
   ) return false;
+  // A function value may own an environment, which a copy cannot duplicate.
+  match (nativeFunctionSignature(actual)) {
+    some(_) => return false;
+    none => {}
+  }
   match (fixedArrayShape(actual)) {
     some(array) => return typeSupportsExplicitCopy(
       modules,
