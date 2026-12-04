@@ -2647,6 +2647,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "alive 1", "alive 1", "expired 0 0", "held 1 1 1 2", "peer 2", "peer 1", "peer 0",
         "start 42", "dropped 0", "start 42", "kept 42", "lists 2 1 1", "adapter 1", "adapter 0", "",
       ].join("\n")],
+      // An override of a selector declared only in a deprecated NSObject
+      // category builds under -Werror.
+      ["tests/fixtures/native-objc-deprecated-override.zs", "first true\nsecond false\ncalls 2\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
