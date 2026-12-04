@@ -25141,7 +25141,7 @@ function lowerLiftedOperationAwait(
     }
     return pushExpression(inout output, LoweredExpressionKind.asyncFunctionAwait, callableIdentity, children, labels);
   }
-  throw "native block-bodied async closures cannot yet capture `this`, capture without `move`, or place work on an executor";
+  throw "native block-bodied async closures cannot yet capture `this`, capture without `move`, place work on an executor, or be written in generic code";
 }
 
 // The worker's spawn passes its captures and names the lifted frame instead

@@ -19,7 +19,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -4228,6 +4228,202 @@ function validateGeneralFrameStorage(
   }
 }
 
+// An async block closure runs as a frame of its own, and a frame stores one
+// binding per name (lowering lifts only a block that fits). A worker block
+// keeps its own tier.
+function refuseRepeatedAsyncBlockNames(in path: String, in body: StatementArena): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.expression);
+    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.secondExpression);
+  }
+}
+
+function refuseRepeatedAsyncBlockNamesIn(
+  in path: String,
+  in body: StatementArena,
+  in syntax: Option<ExpressionSyntax>
+): void throws ModuleResolveError {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let workers = Array<usize>();
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          const worker = threadSpawnBlockClosure(tree, index);
+          if (worker < tree.nodes.length) workers.push(worker);
+          index = index + 1;
+        }
+        let closure: usize = 0;
+        while (closure < tree.nodes.length) {
+          const node = view tree.nodes[closure];
+          closure = closure + 1;
+          if (node.kind != ExpressionKind.closureExpression || node.labels.length < 4
+            || node.labels[2] != "block" || node.labels[3] != "async" || node.statements.length == 0) continue;
+          let worker = false;
+          for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
+          if (worker) continue;
+          let names = Array<String>();
+          for (const child of node.children) {
+            if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) names.push(copy tree.nodes[child].value);
+          }
+          const repeated = repeatedBlockLocalName(body, node.statements, inout names);
+          if (repeated.byteLength > 0) throw loweringBoundary(path, "Z0700",
+            `an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "${repeated}" is declared twice`,
+            node.line, node.column, 5);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// The first local the statements declare twice; a nested closure's
+// statements are its own.
+function repeatedBlockLocalName(
+  in body: StatementArena,
+  in statements: Array<usize>,
+  inout names: Array<String>
+): String {
+  for (const index of statements) {
+    const statement = view body.nodes[index];
+    if (statement.kind == StatementKind.variableStatement) {
+      for (const name of names) {
+        if (name == statement.name) return copy name;
+      }
+      names.push(copy statement.name);
+    }
+    const inExpression = repeatedSyntaxLocalName(body, statement.expression, inout names);
+    if (inExpression.byteLength > 0) return inExpression;
+    const inSecond = repeatedSyntaxLocalName(body, statement.secondExpression, inout names);
+    if (inSecond.byteLength > 0) return inSecond;
+    const inChildren = repeatedBlockLocalName(body, statement.children, inout names);
+    if (inChildren.byteLength > 0) return inChildren;
+  }
+  return "";
+}
+
+function repeatedSyntaxLocalName(
+  in body: StatementArena,
+  in syntax: Option<ExpressionSyntax>,
+  inout names: Array<String>
+): String {
+  return match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => repeatedTreeLocalName(body, tree, tree.root, inout names);
+      none => "";
+    }
+    none => "";
+  };
+}
+
+function repeatedTreeLocalName(
+  in body: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  inout names: Array<String>
+): String {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return "";
+  const owned = repeatedBlockLocalName(body, node.statements, inout names);
+  if (owned.byteLength > 0) return owned;
+  for (const child of node.children) {
+    const nested = repeatedTreeLocalName(body, tree, child, inout names);
+    if (nested.byteLength > 0) return nested;
+  }
+  return "";
+}
+
+// Whether a main-affine function may take a first shape tier: lowering's
+// candidates for one, without their storage conditions.
+function mainAffineFirstTierShape(
+  moduleIndex: usize,
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  in declaration: FunctionDeclaration,
+  in owner: String
+): boolean {
+  return functionUsesFirstTierTailAwait(declaration)
+    || functionUsesFirstTierPrefixedTailAwait(declaration)
+    || functionUsesFirstTierMatchedTailAwait(declaration)
+    || (owner.byteLength == 0 && functionUsesFirstTierBranchedTailAwait(declaration))
+    || functionUsesFirstTierLinearAwait(moduleIndex, modules, graph, declaration)
+    || functionUsesFirstTierDoubleAwait(declaration);
+}
+
+// Whether a function suspends somewhere the main delay tier does not: it
+// suspends only at `await delay(...)` and at a root `await x.close()` or
+// `await x.cancel()`.
+function suspendsOutsideMainDelays(in program: Program, in declaration: FunctionDeclaration): boolean {
+  let delayNames = Array<String>();
+  for (const imported of program.imports) {
+    if (imported.header != "std/time") continue;
+    for (const binding of imported.bindings) {
+      if (binding.importedName == "delay") delayNames.push(copy binding.localName);
+    }
+  }
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let index: usize = 0;
+  while (index < declaration.body.nodes.length) {
+    const statement = view declaration.body.nodes[index];
+    index = index + 1;
+    if (closureOwned[index - 1]) continue;
+    const kind = statement.kind;
+    if (kind == StatementKind.yieldStatement || kind == StatementKind.forAwaitStatement
+      || kind == StatementKind.forTryAwaitStatement || kind == StatementKind.asyncScopeStatement) return true;
+    let root = false;
+    for (const candidate of declaration.body.roots) { if (candidate == index - 1) root = true; }
+    const joins = root && kind == StatementKind.expressionStatement;
+    if (syntaxSuspendsOutsideMainDelays(statement.expression, delayNames, joins)
+      || syntaxSuspendsOutsideMainDelays(statement.secondExpression, delayNames, false)) return true;
+  }
+  return false;
+}
+
+function syntaxSuspendsOutsideMainDelays(
+  in syntax: Option<ExpressionSyntax>,
+  in delayNames: Array<String>,
+  joins: boolean
+): boolean {
+  return match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => expressionSuspendsOutsideMainDelays(tree, tree.root, delayNames, joins);
+      none => false;
+    }
+    none => false;
+  };
+}
+
+function expressionSuspendsOutsideMainDelays(
+  in tree: ExpressionTree,
+  index: usize,
+  in delayNames: Array<String>,
+  joins: boolean
+): boolean {
+  const node = view tree.nodes[index];
+  // A nested closure suspends in a frame of its own.
+  if (node.kind == ExpressionKind.closureExpression) return false;
+  if (node.kind == ExpressionKind.spawnExpression) return true;
+  if (node.kind == ExpressionKind.awaitExpression) {
+    if (node.children.length != 1) return true;
+    const call = node.children[0];
+    if (tree.nodes[call].kind != ExpressionKind.callExpression || tree.nodes[call].children.length == 0) return true;
+    const callee = tree.nodes[call].children[0];
+    if (tree.nodes[callee].kind == ExpressionKind.identifierExpression && tree.nodes[call].children.length == 2) {
+      for (const name of delayNames) {
+        if (name == tree.nodes[callee].value) return false;
+      }
+    }
+    if (joins && tree.nodes[call].children.length == 1 && tree.nodes[callee].kind == ExpressionKind.memberExpression
+      && (tree.nodes[callee].value == "close" || tree.nodes[callee].value == "cancel")) return false;
+    return true;
+  }
+  for (const child of node.children) {
+    if (expressionSuspendsOutsideMainDelays(tree, child, delayNames, false)) return true;
+  }
+  return false;
+}
+
 function validateNativeFunction(
   in path: String,
   moduleIndex: usize,
@@ -4461,6 +4657,34 @@ function validateNativeFunction(
       5
     );
   }
+  // A main-affine function no frame or first tier takes runs on the main
+  // delay tier (mirrors lowering's routing, generously). Generic code lowers
+  // only when used, so it is left to lowering.
+  if (
+    declaration.asynchronous
+    && declaration.name != "main"
+    && ownerTypeParameters.length == 0
+    && declaration.typeParameters.length == 0
+    && parsedModule < modules.length
+    && (declaration.executorAffinity == "thread.main" || ownerAffinity == "thread.main")
+    && functionContainsSuspension(declaration)
+    && !mainAffineUsesGeneralFrame(modules[parsedModule].program, declaration)
+    && !mainAffineFirstTierShape(moduleIndex, modules, graph, declaration, owner)
+    && suspendsOutsideMainDelays(modules[parsedModule].program, declaration)
+  ) {
+    const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
+    const reason = repeated.byteLength > 0
+      ? `; a frame stores one binding per name, and "${repeated}" is declared twice`
+      : "";
+    throw loweringBoundary(
+      path,
+      "Z0700",
+      `suspending async function "${declaration.name}" is not executable in the native compiler yet${reason}`,
+      declaration.line,
+      declaration.column,
+      5
+    );
+  }
   for (const parameter of declaration.parameters) {
     try validateNativeType(path, parameter.type);
   }
@@ -4483,6 +4707,8 @@ function validateNativeFunction(
       declaration
     );
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
+  // Generic code lowers only when used, so these refuse in plain code only.
+  if (typeParameters.length == 0) try refuseRepeatedAsyncBlockNames(path, declaration.body);
   if (!asynchronous) {
     let yields = false;
     for (const root of declaration.body.roots) {
