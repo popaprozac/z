@@ -1289,7 +1289,8 @@ constructor signature. Constructors remain class-only; value structs continue
 to use `Type(...)` construction.
 
 `trait` is a nominal behavior contract; a struct or
-class opts in with `implements`. Traits do not imply inheritance or storage.
+class opts in with `implements`. Traits do not imply inheritance. A trait name
+can also be a type: see [Trait values](#trait-values).
 
 Imported Objective-C protocols use the same nominal `implements` list. A
 protocol method keeps an ordinary Z-local name and attaches its native selector
@@ -3605,8 +3606,45 @@ vtable. The concrete demand may originate in another module, including a
 private downstream type: the specialization remains owned by the generic's
 declaring module while its semantic type identity and cleanup contract come
 from the consumer. This works for generic free functions and independently
-generic methods. Z does not yet provide trait-typed storage or
-existential/dynamic dispatch.
+generic methods.
+
+### Trait values
+
+A trait name used as a type is a trait value: it holds any implementor, and a
+call through it dispatches to that implementor's method at run time. It follows
+the rules a generic `T: Trait` value follows; only the call is dynamic.
+
+```zs
+trait View {
+  function measure(width: f64): f64;
+  function render(inout frame: Frame): void;
+}
+
+let children = Array<View>();
+children.push(Split({ ratio: 0.5 }));   // a struct moves into a box
+children.push(pane);                    // a class reference is shared
+for (const child of children) { total = total + child.measure(width); }
+```
+
+- An implementor becomes a trait value wherever the trait is expected: an
+  initializer, an assignment, an argument, a return, or an element. It must name
+  the trait in `implements`.
+- A trait value owns what it holds. It moves by default and cannot be copied
+  with `copy`; dropping it runs the implementor's cleanup.
+- A stored implementor passed to an `in` parameter of the trait type is lent
+  without a box. An `inout` parameter of the trait type needs a binding of the
+  trait type, because the callee may store a different implementor.
+- Every non-static requirement without type parameters can be called. `inout
+  this` needs a `let` binding, `move this` consumes the trait value, and a
+  throwing requirement is called with `try` or `attempt`.
+- A trait value does not cross threads. `trait View on thread.main` binds every
+  requirement to the main thread; an implementor bound to `thread.main` becomes
+  a value only of such a trait.
+
+Trait values are native-only: Stage 0 reports the trait as an unknown type.
+The native compiler does not yet run a generic trait as a value
+(`Source<i32>`), an async requirement called through a trait value, or
+`instanceof` on a trait value.
 
 Transparent aliases name an existing type without changing representation,
 ownership, ABI, or assignability:

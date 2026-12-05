@@ -2166,8 +2166,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(weakNonClassCheck.stderr.includes(
     `${weakNonClass}:1:15: error: Weak requires a class type, found "i32"`,
   ), weakNonClassCheck.stderr);
-  // Trait values (native only; Stage 0 reports `unknown type`). Semantics
-  // first: each rule below, then the lowering boundary until vtables land.
+  // Trait values (native only; Stage 0 reports `unknown type`): each rule
+  // below, then the lowering boundaries for async requirements and generic
+  // traits.
   const traitShape = [
     "import { thread } from \"std/thread\";",
     "trait Shape {",
@@ -2211,8 +2212,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "trait Drawn can only be bound to thread.main, found thread.any"],
     ["trait View on thread.main {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
       'method "View.measure" requires thread.main executor context'],
-    ["function main(): i32 {\n  let shapes = Array<Shape>();\n  shapes.push(Square({ side: 2 }));\n  const one: Shape = Square({ side: 3 });\n  return one.area();\n}",
-      'error[Z1000]: trait value type "Shape" is not executable in the native compiler yet'],
+    ["trait Loader {\n  async function load(move this): i32;\n}\nstruct Disk implements Loader {\n  async function load(move this): i32 { return 1; }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load();\n}",
+      'error[Z1000]: async requirement "load" called through a Loader trait value is not executable in the native compiler yet'],
+    ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell implements Holder<i32> {\n  value: i32;\n  function get(): i32 { return this.value; }\n}\nfunction main(): i32 {\n  const held: Holder<i32> = Cell({ value: 1 });\n  return held.get();\n}",
+      'error[Z1000]: trait value type "Holder<i32>" is not executable in the native compiler yet'],
+    ["class Effect {\n  label: String;\n  function finish(move this): i32 { return 1; }\n}\nfunction main(): i32 { return 0; }",
+      "class methods cannot declare `move this`; ARC references may have aliases"],
   ]) {
     writeFileSync(traitSource, `${traitShape}${body}\n`);
     const traitCheck = spawnSync(driver, ["check", traitSource], {
@@ -2220,6 +2225,26 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     });
     assert.equal(traitCheck.status, 1, traitCheck.stderr);
     assert.ok(traitCheck.stderr.includes(message), `${message}\n${traitCheck.stderr}`);
+  }
+  // Trait values run: struct implementors boxed and class implementors held
+  // by reference in one array, a trait-typed struct field, generic
+  // implementors, `inout this`, `move this`, and throwing requirements,
+  // with each value dropped exactly once.
+  const traitValuesProgram = resolve(directory, "trait-values");
+  const traitValuesBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-values/main.zs"),
+    traitValuesProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(traitValuesBuild.status, 0, traitValuesBuild.stderr);
+  const traitValuesExpected = "[left]<z.dev><docs> 250 2.5\npending 2\nmemo:tick memo:tick fx:tick 7 9\nparse 3 -1\n";
+  const sanitizedTraitValues = resolve(directory, "trait-values-sanitized");
+  const sanitizedTraitValuesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${traitValuesProgram}.c`, "-o", sanitizedTraitValues,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedTraitValuesBuild.status, 0, sanitizedTraitValuesBuild.stderr);
+  for (const program of [traitValuesProgram, sanitizedTraitValues]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, traitValuesExpected);
   }
   // A closure literal in an optional callback field takes the field's
   // function type, including `on thread.main` and parameter types.
