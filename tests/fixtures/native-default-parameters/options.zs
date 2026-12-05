@@ -20,7 +20,7 @@ export function center(options: Options = Options(), margin: i32 = secretMargin(
 export class Window {
   title: String;
   constructor(title: String) { this.title = title; }
-  function center(options: Options = Options({ animate: true })): String {
+  function center(options: Options = { animate: true }): String {
     const inner = center(options);
     return `${this.title}/${inner}`;
   }

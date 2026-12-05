@@ -1026,6 +1026,30 @@ fresh values owned and destroyed by each resulting struct. Defaults cannot
 refer to `this` or sibling fields in the first tier. Class-field defaults remain
 deferred; class constructors establish their fields explicitly.
 
+Where the expected type is one value struct, the native compiler accepts the
+object literal without the type name:
+
+```zs
+function send(options: RequestOptions): void { ... }
+
+send({ retries: 5 });                              // argument
+const saved: RequestOptions = { retries: 1 };      // declared type
+function patient(): RequestOptions { return { timeoutMilliseconds: 5000 }; }
+const pending = Option<RequestOptions>.some({});   // enum or Option payload
+```
+
+- The literal takes its type from an argument's parameter (including a
+  parameter default), a declared `const` or `let`, an assignment's target, a
+  `return`, or an enum or `Option` payload. Omitted fields take their defaults,
+  as in `Type({ ... })`.
+- The type must be a value struct without a declared constructor. A class needs
+  `new Type(...)`, and a struct with a constructor needs `Type(...)`.
+- With no expected type (`const options = { ... };`), or when it is a trait or
+  a type parameter, the literal needs its type name. A field initializer does
+  not give its type either: write `Column({ style: Style({ gap: 8 }) })`.
+- Stage 0 accepts a bare literal only as an enum payload, with every field
+  given.
+
 One leading spread can derive a value from another value of the same nominal
 struct type:
 

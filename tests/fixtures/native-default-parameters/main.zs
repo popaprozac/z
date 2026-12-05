@@ -21,6 +21,16 @@ struct Counter {
   function bump(inout this, by: i32 = 1): void { this.n = this.n + by; }
 }
 
+// A bare object literal takes its type from where it goes.
+function made(): Options { return { label: "made" }; }
+
+function labelOf(options: Option<Options>): String {
+  return match (options) {
+    some(value) => copy value.label;
+    none => "none";
+  };
+}
+
 // A generic body calling a function with defaults.
 function tagged<T>(value: T): T {
   const label = greet("g");
@@ -49,5 +59,12 @@ function main(): i32 {
   const crate = box.describe("crate");
   console.log(`${counter.n} ${described} ${crate} ${pick(4)} ${pick(5, 1)} ${total()} ${total(Array<i32>(10))}`);
   console.log(`${tagged(7)}`);
+  const viaArgument = center({ label: "bare" });
+  const declared: Options = { label: "declared" };
+  let assigned = Options();
+  assigned = { label: "assigned", animate: true };
+  const returned = made();
+  const payload = labelOf(Option<Options>.some({ label: "payload" }));
+  console.log(`${viaArgument} ${declared.label} ${assigned.label}:${assigned.animate} ${returned.label} ${payload}`);
   return 0;
 }

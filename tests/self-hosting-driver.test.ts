@@ -2231,9 +2231,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'duplicate method "name" in trait "Named"'],
     ["enum Mode {\n  on,\n  on,\n}\nfunction main(): i32 { return 0; }",
       'duplicate variant "on"'],
-    // A bare object literal needs a context that names its type.
-    ["struct Options { animate: boolean = false; }\nfunction run(options: Options): boolean { return options.animate; }\nfunction main(): i32 { return run({ animate: true }) ? 0 : 1; }",
-      "cannot infer an object literal type here; use a named struct literal"],
   ]) {
     writeFileSync(traitSource, `${traitShape}${body}\n`);
     const traitCheck = spawnSync(driver, ["check", traitSource], {
@@ -2266,13 +2263,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // call leaves off trailing arguments and each runs its default's hidden
   // function in the declaring module, across modules, for methods, static
   // methods, `in` parameters, and generic bodies, each value dropped once.
+  // Bare object literals take their struct type from an argument, a default,
+  // a declared binding, an assignment, a return, and an Option payload.
   const defaultsProgram = resolve(directory, "default-parameters");
   const defaultsBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-default-parameters/main.zs"),
     defaultsProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(defaultsBuild.status, 0, defaultsBuild.stderr);
   const defaultsExpected = [
     "plain:false:5:hidden fancy:false:9:hidden", "hi! hi.hi. hey!!", "12 3",
-    "untitled/plain:true:5:hidden untitled/plain:false:5:hidden", "6 box! crate! 4 5 6 10", "g!", "7", "",
+    "untitled/plain:true:5:hidden untitled/plain:false:5:hidden", "6 box! crate! 4 5 6 10", "g!", "7",
+    "bare:false:5:hidden declared assigned:true made payload", "",
   ].join("\n");
   const sanitizedDefaults = resolve(directory, "default-parameters-sanitized");
   const sanitizedDefaultsBuild = spawnSync("clang", [
@@ -2319,6 +2319,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "try requires an enclosing throwing function"],
     ["async function size(in text: String = \"four\"): usize { return text.byteLength; }\nasync function main(): i32 {\n  const n = await size();\n  return 0;\n}",
       "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; pass parameter 1 of size"],
+    // A bare object literal needs an expected type that is one value struct
+    // without a constructor, and is checked as that struct's construction.
+    ["struct Options { animate: boolean = false; }\nfunction main(): i32 {\n  const options = { animate: true };\n  return 0;\n}",
+      "cannot infer an object literal type here; use a named struct literal"],
+    ["trait Shape { function area(): i32; }\nfunction take(s: Shape): i32 { return s.area(); }\nfunction main(): i32 { return take({}); }",
+      "cannot infer an object literal type here; use a named struct literal"],
+    ["function take<T>(value: T): i32 { return 0; }\nfunction main(): i32 { return take({ n: 1 }); }",
+      "cannot infer an object literal type here; use a named struct literal"],
+    ["class Ref { n: i32; }\nfunction take(r: Ref): i32 { return r.n; }\nfunction main(): i32 { return take({ n: 1 }); }",
+      'an object literal cannot build class "Ref"; use `new Ref(...)`'],
+    ["struct Counter { n: i32; constructor(n: i32) { this.n = n; } }\nfunction take(c: Counter): i32 { return c.n; }\nfunction main(): i32 { return take({ n: 1 }); }",
+      'an object literal cannot build "Counter", which declares a constructor; call `Counter(...)`'],
+    ["struct Options { animate: boolean = false; }\nfunction take(o: Options): boolean { return o.animate; }\nfunction main(): i32 { return take({ animat: true }) ? 0 : 1; }",
+      "type Options has no field animat"],
+    ["struct Options { animate: boolean = false; }\nfunction take(o: Options): boolean { return o.animate; }\nfunction main(): i32 { return take({ animate: 1 }) ? 0 : 1; }",
+      "expected boolean, found i32"],
   ]) {
     writeFileSync(defaultsSource, `${body}\n`);
     const defaultsCheck = spawnSync(driver, ["check", defaultsSource], {

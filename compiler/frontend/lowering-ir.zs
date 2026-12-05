@@ -13988,6 +13988,16 @@ function lowerExpressionNode(
     return pushExpression(inout output, LoweredExpressionKind.directCall, "",
       Array<usize>(helper), Array<String>());
   }
+  // A bare `{ ... }` checked as the struct its context expects: that
+  // struct's construction, spelled without its name.
+  if (tree.nodes[index].kind == ExpressionKind.objectExpression) {
+    const literalType = match (resolvedExpressionTypeName(evidence, tree, index)) {
+      some(name) => name;
+      none => throw `native lowering lost the struct type of an object literal at ${tree.nodes[index].line}:${tree.nodes[index].column}`;
+    };
+    const construction = constructionOfLiteral(tree, index, literalType);
+    return try lowerExpression(program, importedTypes, evidence, construction, construction.root, inout output);
+  }
   if (isOptionalAccess(tree, index)) {
     return try lowerOptionalAccess(program, importedTypes, evidence, tree, index, inout output);
   }
@@ -18534,10 +18544,17 @@ function lowerExpressionNode(
                       none => throw `native Option lowering lost the payload type for ${intrinsicName}`;
                     };
                     let payload: usize = 0;
-                    // A function named by an identifier is built from the
-                    // payload's function type.
-                    if (namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                    if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
+                      // `Option<Options>.some({ label: "x" })`: as for a
+                      // declared enum, the literal is the payload struct's
+                      // own construction, spelled without its name.
+                      const construction = constructionOfLiteral(tree, payloadInput, payloadTypeName);
+                      payload = try lowerExpression(program, importedTypes, evidence, construction,
+                        construction.root, inout output);
+                    } else if (namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                       payloadInput, payloadTypeName)) {
+                      // A function named by an identifier is built from the
+                      // payload's function type.
                       payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                         payloadInput, payloadTypeName, inout output);
                     } else {

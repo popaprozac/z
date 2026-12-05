@@ -5508,8 +5508,8 @@ function aggregateTemporaryCall(
 // An `in` argument of a Z-declared callable is storage the caller lends for
 // the call: a named binding or a path into one, or a value the call holds
 // for its duration, which is a string, a template, a `try` result, an
-// `Array<T>(...)`, a closure, or a struct literal. A cleanup-bearing literal is
-// held in a hidden owner and destroyed after the call.
+// `Array<T>(...)`, a closure, or a struct literal, named or bare. A
+// cleanup-bearing literal is held in a hidden owner and destroyed after the call.
 function requireStoredBorrowedArgument(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -5527,6 +5527,7 @@ function requireStoredBorrowedArgument(
     || kind == ExpressionKind.templateExpression
     || kind == ExpressionKind.templateTextExpression
     || kind == ExpressionKind.tryExpression
+    || kind == ExpressionKind.objectExpression
   ) return;
   if (kind == ExpressionKind.callExpression && tree.nodes[nodeIndex].children.length > 0) {
     const callee = tree.nodes[nodeIndex].children[0];
@@ -8384,10 +8385,37 @@ function inferExpressionNodeKind(
   // A left-off argument added after checking; a generic body met again for
   // one instance sees it with the parameter's type.
   if (kind == ExpressionKind.defaultArgumentExpression) return copy node.syntheticType;
-  // A bare `{ ... }` is typed only where its context names the type: a
-  // construction argument or a payload. Anywhere else it would pass as an
-  // unknown type and fail in lowering; Stage 0 rejects it the same way.
+  // A bare `{ ... }` is the construction of the one value struct its context
+  // expects: an argument, a return, an assignment, a declared initializer,
+  // or an element. Lowering builds it as `Type({ ... })`. Without such a
+  // context it has no type (Stage 0 accepts it only in construction
+  // arguments and payloads).
   if (kind == ExpressionKind.objectExpression) {
+    const expectedKey = contextualExpectedBindingName(node.offset);
+    const expected = valueBindingType(bindings, expectedKey);
+    const target = transparentTypeName(modules, moduleIndex, expected);
+    if (typeIsClassReference(module, modules, moduleIndex, target)) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `an object literal cannot build class "${target}"; use \`new ${target}(...)\``, node.line, node.column);
+    }
+    match (aggregateConstructionShape(modules, moduleIndex, target)) {
+      some(shape) => {
+        if (shape.valueStruct && typeHasCustomConstructor(modules, moduleIndex, target)) {
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `an object literal cannot build "${target}", which declares a constructor; call \`${target}(...)\``,
+            node.line, node.column);
+        }
+        if (shape.valueStruct) {
+          const constructed = try inferContextualObjectExpressionNode(module, modules, moduleIndex, arena, tree,
+            index, target, inout bindings, inout evidence);
+          if (constructed.byteLength > 0) {
+            recordExpressionResolution(modules, moduleIndex, tree, index, constructed, inout evidence);
+            return constructed;
+          }
+        }
+      }
+      none => {}
+    }
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       "cannot infer an object literal type here; use a named struct literal", node.line, node.column);
   }
