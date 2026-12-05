@@ -86,6 +86,9 @@ export struct NativeValueBinding {
   // `instanceof` proved the type; the binding's storage keeps the declared
   // one, so a read is cast. Travels with `typeName`.
   instanceNarrowed: boolean = false;
+  // The type the binding had before `instanceof` narrowed it: what an
+  // assignment to it may store.
+  narrowedFrom: String = "";
   viewOwner: String = "";
   viewPath: String = "";
   viewLive: boolean = false;
@@ -111,6 +114,7 @@ export function copyValueBindings(
       matchBorrowedBinding: binding.matchBorrowedBinding,
       classAliasIdentity: binding.classAliasIdentity,
       instanceNarrowed: binding.instanceNarrowed,
+      narrowedFrom: copy binding.narrowedFrom,
       classAliasContained: binding.classAliasContained,
       viewOwner: binding.viewOwner.copyBytes(0, binding.viewOwner.byteLength),
       viewPath: binding.viewPath.copyBytes(0, binding.viewPath.byteLength),
@@ -526,6 +530,7 @@ export function setValueBindingClassAlias(
       matchBorrowedBinding: bindings[index].matchBorrowedBinding,
       classAliasIdentity: identity,
       instanceNarrowed: bindings[index].instanceNarrowed,
+      narrowedFrom: copy bindings[index].narrowedFrom,
       classAliasContained: bindings[index].classAliasContained,
       viewOwner: bindings[index].viewOwner.copyBytes(
         0,
@@ -562,6 +567,7 @@ function replaceBindingClassAliasContained(
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
+    narrowedFrom: copy bindings[index].narrowedFrom,
     classAliasContained: contained,
     viewOwner: bindings[index].viewOwner.copyBytes(0, bindings[index].viewOwner.byteLength),
     viewPath: bindings[index].viewPath.copyBytes(0, bindings[index].viewPath.byteLength),
@@ -736,6 +742,7 @@ function replaceBindingInitialization(
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
+    narrowedFrom: copy bindings[index].narrowedFrom,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -763,6 +770,14 @@ function replaceBindingType(
   in typeName: String,
   instanceNarrowed: boolean
 ): void {
+  // Narrowing remembers the type it narrowed from; a binding that is still
+  // narrowed keeps it, and one that is no longer narrowed drops it.
+  let narrowedFrom = "";
+  if (instanceNarrowed) {
+    narrowedFrom = bindings[index].instanceNarrowed
+      ? copy bindings[index].narrowedFrom
+      : copy bindings[index].typeName;
+  }
   bindings[index] = NativeValueBinding({
     name: bindings[index].name.copyBytes(0, bindings[index].name.byteLength),
     typeName: typeName.copyBytes(0, typeName.byteLength),
@@ -771,6 +786,7 @@ function replaceBindingType(
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed,
+    narrowedFrom,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -805,6 +821,7 @@ function replaceBindingViewOwner(
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
+    narrowedFrom: copy bindings[index].narrowedFrom,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: viewOwner.copyBytes(0, viewOwner.byteLength),
     viewPath: bindings[index].viewPath.copyBytes(
@@ -836,6 +853,7 @@ function replaceBindingViewPath(
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
+    narrowedFrom: copy bindings[index].narrowedFrom,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -867,6 +885,7 @@ function replaceBindingViewLive(
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
+    narrowedFrom: copy bindings[index].narrowedFrom,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -933,6 +952,38 @@ export function narrowValueBindingToInstance(
   }
 }
 
+// The type an `instanceof`-narrowed binding had before narrowing, or "".
+export function valueBindingNarrowedFrom(
+  in bindings: Array<NativeValueBinding>,
+  in name: String
+): String {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) {
+      return bindings[index].instanceNarrowed ? copy bindings[index].narrowedFrom : "";
+    }
+  }
+  return "";
+}
+
+// An assignment stored a value of another type: the binding has its
+// declared type again.
+export function endValueBindingNarrowing(
+  inout bindings: Array<NativeValueBinding>,
+  in name: String
+): void {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name != name) continue;
+    if (!bindings[index].instanceNarrowed) return;
+    const declared = copy bindings[index].narrowedFrom;
+    replaceBindingType(inout bindings, index, declared, false);
+    return;
+  }
+}
+
 export function valueBindingIsInstanceNarrowed(
   in bindings: Array<NativeValueBinding>,
   in name: String
@@ -984,6 +1035,7 @@ function replaceBindingOwnership(
     matchBorrowedBinding: bindings[index].matchBorrowedBinding,
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
+    narrowedFrom: copy bindings[index].narrowedFrom,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -1036,6 +1088,7 @@ export function borrowValueBindingInPlace(
         matchBorrowedBinding: bindings[index].matchBorrowedBinding,
         classAliasIdentity: bindings[index].classAliasIdentity,
         instanceNarrowed: bindings[index].instanceNarrowed,
+        narrowedFrom: copy bindings[index].narrowedFrom,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1076,6 +1129,7 @@ export function borrowMatchValueBindingInPlace(
         matchBorrowedBinding: bindings[index].matchBorrowedBinding,
         classAliasIdentity: bindings[index].classAliasIdentity,
         instanceNarrowed: bindings[index].instanceNarrowed,
+        narrowedFrom: copy bindings[index].narrowedFrom,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1113,6 +1167,7 @@ export function borrowClosureBindingInPlace(
         matchBorrowedBinding: bindings[index].matchBorrowedBinding,
         classAliasIdentity: bindings[index].classAliasIdentity,
         instanceNarrowed: bindings[index].instanceNarrowed,
+        narrowedFrom: copy bindings[index].narrowedFrom,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1179,6 +1234,7 @@ export function copyBindingFlowStates(
       matchBorrowedBinding: target[index].matchBorrowedBinding,
       classAliasIdentity: source[index].classAliasIdentity,
       instanceNarrowed: source[index].instanceNarrowed,
+      narrowedFrom: copy source[index].narrowedFrom,
       classAliasContained: source[index].classAliasContained,
       viewOwner: source[index].viewOwner.copyBytes(
         0,

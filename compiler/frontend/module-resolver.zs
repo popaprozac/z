@@ -145,6 +145,8 @@ import {
   valueBindingIsBorrowed,
   valueBindingIsMatchBorrowed,
   valueBindingIsInstanceNarrowed,
+  valueBindingNarrowedFrom,
+  endValueBindingNarrowing,
   valueBindingIsMutable,
   valueBindingOwnership,
   valueBindingType,
@@ -5027,6 +5029,64 @@ function applyConditionNarrowing(
   const target = nullableTargetType(currentType);
   if (target.byteLength > 0) {
     setValueBindingType(inout bindings, bindingName, target);
+  }
+}
+
+// `value instanceof T` on a Z trait value: the value is in storage, and `T` is
+// a struct or class that lists the trait, type arguments included, so the
+// check can be true.
+function requireTraitInstanceTarget(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  valueIndex: usize,
+  targetIndex: usize,
+  in traitType: String
+): void throws ModuleResolveError {
+  const traitDisplay = sourceTypeDisplayName(modules, moduleIndex, traitType);
+  const storageRoot = expressionStorageRootName(tree, valueIndex);
+  if (storageRoot.byteLength == 0) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `instanceof needs a ${traitDisplay} value in storage; bind it to a name first`,
+      tree.nodes[valueIndex].line, tree.nodes[valueIndex].column);
+  }
+  const line = tree.nodes[targetIndex].line;
+  const column = tree.nodes[targetIndex].column;
+  const target = typeExpressionName(tree, targetIndex);
+  const expandedTarget = transparentTypeName(modules, moduleIndex, target);
+  const location = match (typeSymbolLocation(modules, moduleIndex, expandedTarget)) {
+    some(found) => found;
+    none => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `instanceof on a ${traitDisplay} value expects a struct or class that implements ${traitDisplay}`, line, column);
+  };
+  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  if (symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.classSymbol) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `instanceof on a ${traitDisplay} value expects a struct or class that implements ${traitDisplay}`, line, column);
+  }
+  const generic = match (in symbol.typeSignature) {
+    some(signature) => signature.typeParameters.length > 0;
+    none => false;
+  };
+  const spellsArguments = match (genericTypeShape(target)) {
+    some(_) => true;
+    none => false;
+  };
+  if (generic && !spellsArguments) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `instanceof needs the type arguments of ${target}, as in ${target}<...>`, line, column);
+  }
+  const targetDisplay = sourceTypeDisplayName(modules, moduleIndex, target);
+  const widening = implementorTraitWidening(modules, moduleIndex, traitType, target);
+  if (widening == "affinity") {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${targetDisplay} is bound to thread.main and ${traitDisplay} is not, so a ${traitDisplay} value is never one`,
+      line, column);
+  }
+  if (widening != "widens") {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${targetDisplay} does not implement ${traitDisplay}, so a ${traitDisplay} value is never one`, line, column);
   }
 }
 
@@ -9926,6 +9986,21 @@ function inferExpressionNodeKind(
       : try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
     try requireSettledExpressionType(module, tree, children[0], left);
     if (value == "instanceof") {
+      if (tree.nodes[children[0]].kind == ExpressionKind.identifierExpression) {
+        const checkedName = identifierLookupName(tree.nodes[children[0]].value);
+        const narrowedFrom = valueBindingNarrowedFrom(bindings, checkedName);
+        if (narrowedFrom.byteLength > 0 && typeIsZTrait(modules, moduleIndex, narrowedFrom)) {
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `"${checkedName}" is already narrowed to ${left} here; instanceof has nothing to check`,
+            tree.nodes[children[0]].line, tree.nodes[children[0]].column);
+        }
+      }
+      if (left.byteLength > 0 && typeIsZTrait(modules, moduleIndex, left)) {
+        try requireTraitInstanceTarget(module, modules, moduleIndex, tree, children[0], children[1], left);
+        recordExpressionResolution(modules, moduleIndex, tree, children[0], left, inout evidence);
+        recordExpressionResolution(modules, moduleIndex, tree, index, "boolean", inout evidence);
+        return "boolean";
+      }
       if (
         left.byteLength > 0
         && !isNativeObjectiveCObjectType(modules, moduleIndex, left)
@@ -10991,6 +11066,14 @@ function inferExpressionNodeKind(
         );
       }
       const captureType = valueBindingType(bindings, capture);
+      if (valueBindingIsInstanceNarrowed(bindings, capture)
+        && !isNativeObjectiveCObjectType(modules, moduleIndex, captureType)) {
+        // The trait value's storage keeps its box; a capture would need the
+        // implementor in place, which closures do not take yet.
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `a closure cannot capture "${capture}" while instanceof narrows it to ${captureType}; capture a copy instead`,
+          node.line, node.column);
+      }
       if (typeContainsSlice(modules, moduleIndex, captureType)) {
         throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
           `capturing Slice value "${capture}" requires an explicit lifetime contract`,
@@ -15946,6 +16029,9 @@ function inferStatement(
     let assignmentFieldOwner = "";
     let assignmentFieldName = "";
     let assignmentObjectiveCProperty = false;
+    // A trait value that `instanceof` narrowed takes any value of its declared
+    // trait; it stays narrowed only when it is given the narrowed type again.
+    let narrowedAssignment = "";
     match (in arena.nodes[index].expression) {
       some(target) => {
         match (in target.tree) {
@@ -16046,6 +16132,11 @@ function inferStatement(
                 tree.nodes[root].value.byteLength
               );
               expected = valueBindingType(bindings, tree.nodes[root].value);
+              const narrowedFrom = valueBindingNarrowedFrom(bindings, tree.nodes[root].value);
+              if (narrowedFrom.byteLength > 0 && typeIsZTrait(modules, moduleIndex, narrowedFrom)) {
+                narrowedAssignment = move expected;
+                expected = copy narrowedFrom;
+              }
               if (!valueBindingIsMutable(bindings, tree.nodes[root].value)) {
                 throw resolutionError(
                   ModuleResolveErrorKind.typeMismatch,
@@ -16182,6 +16273,9 @@ function inferStatement(
             expected,
             actual
           );
+        }
+        if (narrowedAssignment.byteLength > 0 && actual != narrowedAssignment) {
+          endValueBindingNarrowing(inout bindings, assignmentBinding);
         }
         let consumedType = expected.copyBytes(0, expected.byteLength);
         if (consumedType.byteLength == 0) {

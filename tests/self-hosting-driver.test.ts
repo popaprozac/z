@@ -2231,6 +2231,26 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'duplicate method "name" in trait "Named"'],
     ["enum Mode {\n  on,\n  on,\n}\nfunction main(): i32 { return 0; }",
       'duplicate variant "on"'],
+    // `instanceof` on a trait value names a struct or class that can be one,
+    // on a value in storage. The narrowed binding follows the move rules.
+    ["struct Plain { n: i32; }\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Plain ? 1 : 0;\n}",
+      "Plain does not implement Shape, so a Shape value is never one"],
+    ["struct Pair<V> implements Shape {\n  value: V;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Pair ? 1 : 0;\n}",
+      "instanceof needs the type arguments of Pair, as in Pair<...>"],
+    ["trait Other { function name(): i32; }\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Other ? 1 : 0;\n}",
+      "instanceof on a Shape value expects a struct or class that implements Shape"],
+    ["class Panel on thread.main implements Shape {\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Panel ? 1 : 0;\n}",
+      "Panel is bound to thread.main and Shape is not, so a Shape value is never one"],
+    ["function make(): Shape { return Square({ side: 1 }); }\nfunction main(): i32 { return make() instanceof Square ? 1 : 0; }",
+      "instanceof needs a Shape value in storage; bind it to a name first"],
+    ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  if (!(s instanceof Square)) return 1;\n  return s instanceof Square ? 0 : 1;\n}",
+      '"s" is already narrowed to Square here; instanceof has nothing to check'],
+    ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction f(in s: Shape): i32 {\n  if (s instanceof Named) return take(s);\n  return 0;\n}\nfunction main(): i32 { return 0; }",
+      'cannot move borrowed parameter "s"'],
+    ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction main(): i32 {\n  const s: Shape = Named({ name: \"n\" });\n  if (s instanceof Named) {\n    const n = take(s);\n  }\n  return s.area();\n}",
+      'value "s" may have moved on another control-flow path'],
+    ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  if (s instanceof Square) {\n    const f = () => s.side;\n  }\n  return 0;\n}",
+      'a closure cannot capture "s" while instanceof narrows it to Square; capture a copy instead'],
   ]) {
     writeFileSync(traitSource, `${traitShape}${body}\n`);
     const traitCheck = spawnSync(driver, ["check", traitSource], {
@@ -2258,6 +2278,26 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, traitValuesExpected);
+  }
+  // `instanceof` on a trait value: one vtable compare, constant false for an
+  // implementor never converted. The narrowed local reads and mutates the
+  // implementor in place; moving it out frees the box; a class is shared;
+  // generic implementors, borrowed parameters, and async frames too.
+  const traitInstanceProgram = resolve(directory, "trait-instanceof");
+  const traitInstanceBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-instanceof/main.zs"),
+    traitInstanceProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(traitInstanceBuild.status, 0, traitInstanceBuild.stderr);
+  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\n13\n";
+  const sanitizedTraitInstance = resolve(directory, "trait-instanceof-sanitized");
+  const sanitizedTraitInstanceBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${traitInstanceProgram}.c`, "-o", sanitizedTraitInstance,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedTraitInstanceBuild.status, 0, sanitizedTraitInstanceBuild.stderr);
+  for (const program of [traitInstanceProgram, sanitizedTraitInstance]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, traitInstanceExpected);
   }
   // Default parameter values (native only; Stage 0 does not parse them): a
   // call leaves off trailing arguments and each runs its default's hidden

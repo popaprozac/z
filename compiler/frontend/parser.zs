@@ -2358,7 +2358,24 @@ function parseBinaryTree(
     if (precedence < minimumPrecedence) break;
     const operator = snapshot(tokens[current]);
     current = current + 1;
-    const right = try parseBinaryTree(tokens, inout current, end, precedence + 1, inout nodes, inout statementNodes);
+    let right: usize = 0;
+    if (
+      operator.kind == TokenKind.instanceofKeyword
+      && current + 1 < end
+      && tokens[current].kind == TokenKind.identifier
+      && tokens[current + 1].kind == TokenKind.less
+    ) {
+      // `child instanceof Box<i32>`: a generic type, not `<` comparisons.
+      const typeStart = snapshot(tokens[current]);
+      let pendingGreater: usize = 0;
+      const type = try parseType(tokens, inout current, inout pendingGreater);
+      let genericTypes = Array<TypeReference>();
+      appendGenericArgumentReference(inout genericTypes, type);
+      right = pushExpressionNodeWithTypes(inout nodes, ExpressionKind.identifierExpression,
+        type.name.copyBytes(0, type.name.byteLength), Array<usize>(), Array<String>(), genericTypes, typeStart);
+    } else {
+      right = try parseBinaryTree(tokens, inout current, end, precedence + 1, inout nodes, inout statementNodes);
+    }
     let children = Array<usize>();
     children.push(left);
     children.push(right);
