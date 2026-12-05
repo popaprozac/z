@@ -2221,6 +2221,19 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'Cell<String> does not satisfy Holder<i32> for S in "Wrap"'],
     ["class Effect {\n  label: String;\n  function finish(move this): i32 { return 1; }\n}\nfunction main(): i32 { return 0; }",
       "class methods cannot declare `move this`; ARC references may have aliases"],
+    // Stage 0's member rules: a duplicate is an error at its second
+    // declaration, not a member that lookups then report as missing.
+    ["struct Options { animate: boolean = false; }\nclass Ref {\n  function center(): void {}\n  function center(options: Options): void {}\n}\nfunction main(): i32 {\n  const r = new Ref({});\n  r.center(Options());\n  return 0;\n}",
+      'duplicate member "center" in class "Ref"'],
+    ["struct Point {\n  x: i32;\n  function x(): i32 { return 1; }\n}\nfunction main(): i32 { return 0; }",
+      'duplicate member "x" in struct "Point"'],
+    ["trait Named {\n  function name(): String;\n  function name(): String;\n}\nfunction main(): i32 { return 0; }",
+      'duplicate method "name" in trait "Named"'],
+    ["enum Mode {\n  on,\n  on,\n}\nfunction main(): i32 { return 0; }",
+      'duplicate variant "on"'],
+    // A bare object literal needs a context that names its type.
+    ["struct Options { animate: boolean = false; }\nfunction run(options: Options): boolean { return options.animate; }\nfunction main(): i32 { return run({ animate: true }) ? 0 : 1; }",
+      "cannot infer an object literal type here; use a named struct literal"],
   ]) {
     writeFileSync(traitSource, `${traitShape}${body}\n`);
     const traitCheck = spawnSync(driver, ["check", traitSource], {

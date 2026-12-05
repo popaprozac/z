@@ -7890,6 +7890,13 @@ function inferUnclassifiedCallArguments(
       argumentIndex = argumentIndex + 2;
       continue;
     }
+    // So does an object literal such as an `objc.bind` protocol descriptor:
+    // its type comes from the unclassified callee.
+    if (tree.nodes[nodeIndex].kind == ExpressionKind.objectExpression) {
+      argumentTypes.push("");
+      argumentIndex = argumentIndex + 1;
+      continue;
+    }
     const argumentType = try inferExpressionNodeType(
       module,
       modules,
@@ -8300,6 +8307,13 @@ function inferExpressionNodeKind(
   const children = view node.children;
   if (kind == ExpressionKind.numberExpression) return numberLiteralType(value);
   if (kind == ExpressionKind.stringExpression) return "String";
+  // A bare `{ ... }` is typed only where its context names the type: a
+  // construction argument or a payload. Anywhere else it would pass as an
+  // unknown type and fail in lowering; Stage 0 rejects it the same way.
+  if (kind == ExpressionKind.objectExpression) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "cannot infer an object literal type here; use a named struct literal", node.line, node.column);
+  }
   if (kind == ExpressionKind.templateExpression) {
     for (const child of children) {
       if (tree.nodes[child].kind == ExpressionKind.templateTextExpression) continue;
@@ -18183,11 +18197,56 @@ function rejectInlineSelfCall(
   }
 }
 
+// Stage 0's rule: a struct or class names each field and method once, a
+// trait each method, and an enum each variant. Without it, member lookup
+// finds two candidates and reports the member as missing.
+function rejectDuplicateMembers(in module: ParsedModule): void throws ModuleResolveError {
+  for (const aggregate of module.program.aggregates) {
+    const kindName = aggregate.kind == DeclarationKind.classDeclaration ? "class" : "struct";
+    let names = Array<String>();
+    for (const field of aggregate.fields) {
+      for (const name of names) {
+        if (name == field.name) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `duplicate member "${field.name}" in ${kindName} "${aggregate.name}"`, field.line, field.column);
+      }
+      names.push(copy field.name);
+    }
+    for (const method of aggregate.methods) {
+      for (const name of names) {
+        if (name == method.name) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `duplicate member "${method.name}" in ${kindName} "${aggregate.name}"`, method.line, method.column);
+      }
+      names.push(copy method.name);
+    }
+  }
+  for (const declaration of module.program.traits) {
+    let names = Array<String>();
+    for (const method of declaration.methods) {
+      for (const name of names) {
+        if (name == method.name) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `duplicate method "${method.name}" in trait "${declaration.name}"`, method.line, method.column);
+      }
+      names.push(copy method.name);
+    }
+  }
+  for (const declaration of module.program.enums) {
+    let names = Array<String>();
+    for (const variant of declaration.variants) {
+      for (const name of names) {
+        if (name == variant.name) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `duplicate variant "${variant.name}"`, variant.line, variant.column);
+      }
+      names.push(copy variant.name);
+    }
+  }
+}
+
 function validateExpressionTypesAndLocals(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize
 ): ModuleSemanticEvidence throws ModuleResolveError {
+  try rejectDuplicateMembers(module);
   let evidence = emptySemanticEvidence();
   for (const aggregate of module.program.aggregates) {
     if (aggregate.kind == DeclarationKind.classDeclaration) {
