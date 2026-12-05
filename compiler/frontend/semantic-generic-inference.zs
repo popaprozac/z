@@ -269,19 +269,21 @@ export function requireGenericConstraints(
   for (const constraint of constraints) {
     const argument = valueBindingType(substitutions, constraint.parameter);
     if (argument.byteLength == 0) continue;
+    // `S: Holder<U>` requires the trait at this call's `U`.
+    const requiredTrait = substituteGenericType(constraint.traitName, substitutions);
     if (
       typeSatisfiesTrait(
         modules,
         moduleIndex,
         argument,
-        constraint.traitName
+        requiredTrait
       )
       || activeTypeParameterSatisfiesTrait(
         modules,
         moduleIndex,
         activeBindings,
         argument,
-        constraint.traitName
+        requiredTrait
       )
     ) continue;
     const displayedArgument = sourceTypeDisplayName(
@@ -292,7 +294,7 @@ export function requireGenericConstraints(
     const displayedTrait = sourceTypeDisplayName(
       modules,
       moduleIndex,
-      constraint.traitName
+      requiredTrait
     );
     throw genericCallError(
       module,

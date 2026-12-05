@@ -30,6 +30,7 @@ import {
   StatementArena,
   StatementKind,
   TypeNameReference,
+  TraitDeclaration,
   TypeParameter,
   TypeReference,
   Visibility,
@@ -1079,6 +1080,7 @@ struct LoweredGenericStructUse {
   deinitThreadAny: boolean = false;
   referenceType: boolean;
   executorBound: boolean;
+  traitInstance: boolean = false;
 }
 
 struct LoweredGenericMethodUse {
@@ -1835,9 +1837,12 @@ function collectGenericStructUseFromType(
           const symbol = view graph.modules[identity.targetModuleIndex].symbols[
             identity.targetSymbolIndex
           ];
+          // A generic Z trait instance (`Holder<i32>`) gets one value layout,
+          // named and registered like a struct instance.
           if (
             symbol.kind != ModuleSymbolKind.structSymbol
             && symbol.kind != ModuleSymbolKind.classSymbol
+            && !symbolIsZTrait(symbol)
           ) return;
           match (in symbol.typeSignature) {
             some(signature) => {
@@ -2036,6 +2041,7 @@ function collectGenericStructUseFromType(
                   referenceType: symbol.kind == ModuleSymbolKind.classSymbol,
                   executorBound: symbol.kind == ModuleSymbolKind.classSymbol
                     && signature.executorAffinity.byteLength > 0,
+                  traitInstance: symbol.kind == ModuleSymbolKind.traitSymbol,
                 }));
               }
               if (!containsGenericStructUse(
@@ -2065,6 +2071,7 @@ function collectGenericStructUseFromType(
                   referenceType: symbol.kind == ModuleSymbolKind.classSymbol,
                   executorBound: symbol.kind == ModuleSymbolKind.classSymbol
                     && signature.executorAffinity.byteLength > 0,
+                  traitInstance: symbol.kind == ModuleSymbolKind.traitSymbol,
                 }));
               }
             }
@@ -36806,6 +36813,24 @@ function loweredStructWorkerDestructible(
   return false;
 }
 
+function genericTraitInstanceType(in use: LoweredGenericStructUse): LoweredImportedType {
+  return LoweredImportedType({
+    localName: copy use.sourceName,
+    targetName: copy use.emittedName,
+    nativeTypeName: "",
+    kind: LoweredTypeKind.traitType,
+    executorBound: false,
+    threadShareable: false,
+    workerDestructible: false,
+    needsDeinit: true,
+    resourceRelease: "",
+    fields: Array<LoweredField>(),
+    variants: Array<LoweredVariant>(),
+    payloadBearing: false,
+    underlyingType: "",
+  });
+}
+
 function appendConcreteGenericStructs(
   in program: Program,
   in uses: Array<LoweredGenericStructUse>,
@@ -36832,6 +36857,11 @@ function appendConcreteGenericStructs(
       ) present = true;
     }
     if (present) continue;
+    // A trait instance has no fields; its layout comes from appendLoweredTraits.
+    if (use.traitInstance) {
+      importedTypes.push(genericTraitInstanceType(use));
+      continue;
+    }
     pending.push(current);
     slots.push(importedTypes.length);
     importedTypes.push(LoweredImportedType({
@@ -37333,6 +37363,12 @@ function appendDeferredGenericAliasType(
       use.consumerModuleIndex != moduleIndex
       || use.sourceName != aliasTarget
     ) continue;
+    if (use.traitInstance) {
+      let type = genericTraitInstanceType(use);
+      type.localName = copy localName;
+      types.push(move type);
+      return true;
+    }
     let fields = Array<LoweredField>();
     match (loweredStructCleanup(structs, use.emittedName)) {
       some(_) => fields = loweredStructFields(structs, use.emittedName);
@@ -39961,49 +39997,83 @@ function appendPrivateTypeAliases(
 function appendLoweredTraits(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
+  in genericStructUses: Array<LoweredGenericStructUse>,
+  moduleIndex: usize,
   inout enums: Array<LoweredEnum>,
   inout traits: Array<LoweredTrait>
 ): void throws String {
   for (const declaration of program.traits) {
     if (declaration.typeParameters.length > 0) continue;
     const traitType = try lowerModuleTypeName(program, importedTypes, declaration.name);
-    let requirements = Array<LoweredTraitRequirement>();
-    for (const method of declaration.methods) {
-      if (method.staticMethod || method.asynchronous || method.typeParameters.length > 0) continue;
-      let returnTypeName = copy method.returnType.name;
-      match (in method.errorType) {
-        some(errorType) => {
-          returnTypeName = `Result<${method.returnType.name}, ${errorType.name}>`;
-          match (try intrinsicResultDeclaration(program, importedTypes, returnTypeName)) {
-            some(result) => {
-              let registered = false;
-              for (const existing of enums) {
-                if (existing.name == result.name) registered = true;
-              }
-              if (!registered) enums.push(move result);
+    try appendLoweredTraitLayout(program, importedTypes, declaration, traitType.name,
+      Array<NativeValueBinding>(), inout enums, inout traits);
+  }
+  // A generic trait gets one layout per instance, lowered in the trait's own
+  // module from the instance its owner-spelled arguments name.
+  for (const use of genericStructUses) {
+    if (!use.traitInstance || use.consumerModuleIndex != moduleIndex || use.ownerModuleIndex != moduleIndex) continue;
+    let substitutions = Array<NativeValueBinding>();
+    let index: usize = 0;
+    while (index < use.typeParameters.length && index < use.typeArguments.length) {
+      addValueBinding(inout substitutions, use.typeParameters[index], use.typeArguments[index]);
+      index = index + 1;
+    }
+    for (const declaration of program.traits) {
+      if (declaration.name != use.ownerName) continue;
+      try appendLoweredTraitLayout(program, importedTypes, declaration, use.emittedName,
+        substitutions, inout enums, inout traits);
+    }
+  }
+}
+
+function appendLoweredTraitLayout(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in declaration: TraitDeclaration,
+  in name: String,
+  in substitutions: Array<NativeValueBinding>,
+  inout enums: Array<LoweredEnum>,
+  inout traits: Array<LoweredTrait>
+): void throws String {
+  let requirements = Array<LoweredTraitRequirement>();
+  for (const method of declaration.methods) {
+    if (method.staticMethod || method.asynchronous || method.typeParameters.length > 0) continue;
+    const returnName = substituteGenericType(method.returnType.name, substitutions);
+    let returnTypeName = copy returnName;
+    match (in method.errorType) {
+      some(errorType) => {
+        const errorName = substituteGenericType(errorType.name, substitutions);
+        returnTypeName = `Result<${returnName}, ${errorName}>`;
+        match (try intrinsicResultDeclaration(program, importedTypes, returnTypeName)) {
+          some(result) => {
+            let registered = false;
+            for (const existing of enums) {
+              if (existing.name == result.name) registered = true;
             }
-            none => {}
+            if (!registered) enums.push(move result);
           }
+          none => {}
         }
-        none => {}
       }
-      let parameters = Array<LoweredParameter>();
-      for (const parameter of method.parameters) {
-        parameters.push(LoweredParameter({
-          name: copy parameter.name,
-          type: try lowerModuleType(program, importedTypes, parameter.type),
-          mode: lowerParameterMode(parameter.mode),
-        }));
-      }
-      requirements.push(LoweredTraitRequirement({
-        name: copy method.name,
-        receiverMode: lowerReceiverMode(method.receiverMode),
-        parameters,
-        returnType: try lowerModuleTypeName(program, importedTypes, returnTypeName),
+      none => {}
+    }
+    let parameters = Array<LoweredParameter>();
+    for (const parameter of method.parameters) {
+      const parameterTypeName = substituteGenericType(parameter.type.name, substitutions);
+      parameters.push(LoweredParameter({
+        name: copy parameter.name,
+        type: try lowerModuleTypeName(program, importedTypes, parameterTypeName),
+        mode: lowerParameterMode(parameter.mode),
       }));
     }
-    traits.push(LoweredTrait({ name: copy traitType.name, requirements }));
+    requirements.push(LoweredTraitRequirement({
+      name: copy method.name,
+      receiverMode: lowerReceiverMode(method.receiverMode),
+      parameters,
+      returnType: try lowerModuleTypeName(program, importedTypes, returnTypeName),
+    }));
   }
+  traits.push(LoweredTrait({ name: copy name, requirements }));
 }
 
 function appendLoweredProgram(
@@ -40536,6 +40606,7 @@ function appendLoweredProgramBody(
     if (
       use.consumerModuleIndex != moduleIndex
       || use.ownerModuleIndex != moduleIndex
+      || use.traitInstance
     ) continue;
     let aggregateIndex = program.aggregates.length;
     let candidateIndex: usize = 0;
@@ -41684,7 +41755,7 @@ function lowerProgramUnchecked(
     inout functions
   );
   let traits = Array<LoweredTrait>();
-  try appendLoweredTraits(program, importedTypes, inout enums, inout traits);
+  try appendLoweredTraits(program, importedTypes, genericStructUses, 0, inout enums, inout traits);
   rewriteNativeCExportCallTargets(inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
@@ -42573,8 +42644,8 @@ function lowerModulesIncludingTests(
         throw `${path}: ${message}`;
       }
     }
-    const traitsOutcome = attempt appendLoweredTraits(parsed[moduleIndex].program, importedTypes, inout enums,
-      inout traits);
+    const traitsOutcome = attempt appendLoweredTraits(parsed[moduleIndex].program, importedTypes, genericStructUses,
+      moduleIndex, inout enums, inout traits);
     match (traitsOutcome) {
       success => {}
       failure(message) => throw `${parsed[moduleIndex].path}: trait value layout: ${message}`;

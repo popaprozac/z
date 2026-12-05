@@ -2214,10 +2214,26 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'method "View.measure" requires thread.main executor context'],
     ["trait Loader {\n  async function load(move this): i32;\n}\nstruct Disk implements Loader {\n  async function load(move this): i32 { return 1; }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load();\n}",
       'error[Z1000]: async requirement "load" called through a Loader trait value is not executable in the native compiler yet'],
-    ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell implements Holder<i32> {\n  value: i32;\n  function get(): i32 { return this.value; }\n}\nfunction main(): i32 {\n  const held: Holder<i32> = Cell({ value: 1 });\n  return held.get();\n}",
-      'error[Z1000]: trait value type "Holder<i32>" is not executable in the native compiler yet'],
+    // A generic trait constraint holds only at its type arguments.
+    ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell<T> implements Holder<T> {\n  value: T;\n  function get(): T { return copy this.value; }\n}\nfunction want<S: Holder<i32>>(in s: S): i32 {\n  return s.get();\n}\nfunction main(): i32 {\n  const cell = Cell<String>({ value: \"x\" });\n  return want(cell);\n}",
+      'Cell<String> does not satisfy Holder<i32> for S in "want"'],
+    ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell<T> implements Holder<T> {\n  value: T;\n  function get(): T { return copy this.value; }\n}\nstruct Wrap<S: Holder<i32>> {\n  inner: S;\n}\nfunction main(): i32 {\n  const wrap = Wrap<Cell<String>>({ inner: Cell<String>({ value: \"x\" }) });\n  return 0;\n}",
+      'Cell<String> does not satisfy Holder<i32> for S in "Wrap"'],
     ["class Effect {\n  label: String;\n  function finish(move this): i32 { return 1; }\n}\nfunction main(): i32 { return 0; }",
       "class methods cannot declare `move this`; ARC references may have aliases"],
+    // Stage 0's member rules: a duplicate is an error at its second
+    // declaration, not a member that lookups then report as missing.
+    ["struct Options { animate: boolean = false; }\nclass Ref {\n  function center(): void {}\n  function center(options: Options): void {}\n}\nfunction main(): i32 {\n  const r = new Ref({});\n  r.center(Options());\n  return 0;\n}",
+      'duplicate member "center" in class "Ref"'],
+    ["struct Point {\n  x: i32;\n  function x(): i32 { return 1; }\n}\nfunction main(): i32 { return 0; }",
+      'duplicate member "x" in struct "Point"'],
+    ["trait Named {\n  function name(): String;\n  function name(): String;\n}\nfunction main(): i32 { return 0; }",
+      'duplicate method "name" in trait "Named"'],
+    ["enum Mode {\n  on,\n  on,\n}\nfunction main(): i32 { return 0; }",
+      'duplicate variant "on"'],
+    // A bare object literal needs a context that names its type.
+    ["struct Options { animate: boolean = false; }\nfunction run(options: Options): boolean { return options.animate; }\nfunction main(): i32 { return run({ animate: true }) ? 0 : 1; }",
+      "cannot infer an object literal type here; use a named struct literal"],
   ]) {
     writeFileSync(traitSource, `${traitShape}${body}\n`);
     const traitCheck = spawnSync(driver, ["check", traitSource], {
@@ -2228,13 +2244,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   }
   // Trait values run: struct implementors boxed and class implementors held
   // by reference in one array, a trait-typed struct field, generic
-  // implementors, `inout this`, `move this`, and throwing requirements,
-  // with each value dropped exactly once.
+  // implementors, `inout this`, `move this`, throwing requirements, and
+  // generic trait instances across modules, with each value dropped exactly once.
   const traitValuesProgram = resolve(directory, "trait-values");
   const traitValuesBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-values/main.zs"),
     traitValuesProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(traitValuesBuild.status, 0, traitValuesBuild.stderr);
-  const traitValuesExpected = "[left]<z.dev><docs> 250 2.5\npending 2\nmemo:tick memo:tick fx:tick 7 9\nparse 3 -1\n";
+  const traitValuesExpected = "[left]<z.dev><docs> 250 2.5\npending 2\nmemo:tick memo:tick fx:tick 7 9\nparse 3 -1\nsource 12 a;b; r;r;\n";
   const sanitizedTraitValues = resolve(directory, "trait-values-sanitized");
   const sanitizedTraitValuesBuild = spawnSync("clang", [
     "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
@@ -3654,13 +3670,12 @@ test("lowers native callback contexts through the standalone native driver", () 
     0,
     anyThreadCallbackRun.stderr,
   );
-  const anyThreadCallbackC = readFileSync(
-    resolve(
-      projectRoot,
-      "tests/fixtures/.z-cache/run/program.c",
-    ),
-    "utf8",
-  );
+  // `emit`, not the run cache: every fixture in tests/fixtures shares that
+  // cache, and parallel test files run fixtures there too.
+  const anyThreadCallbackC = spawnSync(driver, ["emit", anyThreadCallbackExample], {
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  }).stdout;
   assert.match(anyThreadCallbackC, /_c_escape_box_storage/);
   assert.match(anyThreadCallbackC, /z_foreign_thread_enter\(/);
   assert.match(anyThreadCallbackC, /runtime_retain/);
@@ -3688,13 +3703,10 @@ test("lowers native callback contexts through the standalone native driver", () 
     borrowedContextRun.stdout,
     /borrowed-context=5,17,76 total=13 calls=9 local=17\n$/,
   );
-  const borrowedContextC = readFileSync(
-    resolve(
-      projectRoot,
-      "tests/fixtures/.z-cache/run/program.c",
-    ),
-    "utf8",
-  );
+  const borrowedContextC = spawnSync(driver, ["emit", borrowedContextExample], {
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  }).stdout;
   assert.match(
     borrowedContextC,
     /z_apply_context_i32\(amount, \(void \*\)Z_TEMPORARY_ADDRESS\(Z_Function_[0-9a-f]+, [^;]*&\(\(\*counter\)\)\)\), z_stage1_c_callback_Z_Function_/,

@@ -1,5 +1,6 @@
 import { TextBuffer } from "std/text";
 import { moduleSymbolIndex } from "./module-symbols.zs";
+import { substituteTypeParameterNames } from "./semantic-generic-instances.zs";
 import {
   fixedArrayShape,
   genericTypeBaseName,
@@ -1154,6 +1155,17 @@ export function typeSatisfiesTrait(
     modules[traitLocation.moduleIndex].symbols[traitLocation.symbolIndex].kind
     != ModuleSymbolKind.traitSymbol
   ) return false;
+  // A generic trait is satisfied only with its type arguments: `Box<String>`
+  // implements `Holder<String>`, not `Holder<i32>`.
+  const requiredArguments = match (genericTypeShape(requiredTrait)) {
+    some(_) => true;
+    none => false;
+  };
+  const transparentConcrete = transparentTypeName(modules, moduleIndex, concreteType);
+  const concreteArguments = match (genericTypeShape(transparentConcrete)) {
+    some(shape) => copy shape.arguments;
+    none => Array<String>();
+  };
   return match (
     in modules[concreteLocation.moduleIndex].symbols[concreteLocation.symbolIndex].typeSignature
   ) {
@@ -1165,7 +1177,14 @@ export function typeSatisfiesTrait(
             if (
               symbolTypeIdentity(modules, location)
               == symbolTypeIdentity(modules, traitLocation)
-            ) satisfied = true;
+            ) {
+              if (!requiredArguments) satisfied = true;
+              else {
+                const rebased = rebaseTypeName(modules, concreteLocation.moduleIndex, moduleIndex, implemented);
+                const substituted = substituteTypeParameterNames(rebased, signature.typeParameters, concreteArguments);
+                if (equivalentTypes(modules, moduleIndex, substituted, requiredTrait)) satisfied = true;
+              }
+            }
           }
           none => {}
         }
