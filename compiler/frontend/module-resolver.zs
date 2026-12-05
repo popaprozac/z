@@ -174,6 +174,7 @@ import {
   requireOwnedClosureEnvironment,
 } from "./semantic-expression-ownership.zs";
 import {
+  implementorTraitWidening,
   isContextualNumericLiteral,
   isContextualNumericOperand,
   nativeObjectiveCStringConversionCopiesSource,
@@ -232,6 +233,7 @@ import {
   iteratorNextConformance,
   inferredTypeSymbolLocation,
   isUnresolvedExternalType,
+  typeIsZTrait,
   typeSymbolLocation,
   weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
@@ -7641,6 +7643,22 @@ function inferSignatureCallType(
       parameterIndex = parameterIndex + 1;
       continue;
     }
+    // The callee may store a different implementor through an inout trait
+    // parameter, so a concrete argument does not widen there.
+    const inoutWidening = signature.parameterModes[parameterIndex] == "inout"
+      ? implementorTraitWidening(modules, moduleIndex, requiredExpected, argumentTypes[parameterIndex])
+      : "";
+    if (inoutWidening.byteLength > 0) {
+      const traitDisplay = sourceTypeDisplayName(modules, moduleIndex, requiredExpected);
+      const concreteDisplay = sourceTypeDisplayName(modules, moduleIndex, argumentTypes[parameterIndex]);
+      throw resolutionError(
+        ModuleResolveErrorKind.typeMismatch,
+        module.path,
+        `inout parameter of trait type ${traitDisplay} needs a ${traitDisplay} binding, found ${concreteDisplay}; the callee could store a different implementor`,
+        tree.nodes[argumentNodes[parameterIndex]].line,
+        tree.nodes[argumentNodes[parameterIndex]].column
+      );
+    }
     try requireExpressionType(
       module,
       modules,
@@ -9689,7 +9707,8 @@ function inferExpressionNodeKind(
       none => {}
     }
     if (hasKnownAggregate(modules, moduleIndex, receiverValueType)
-      || typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)) {
+      || typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)
+      || typeIsZTrait(modules, moduleIndex, receiverValueType)) {
       throw resolutionError(
         ModuleResolveErrorKind.unknownMember,
         module.path,
@@ -14648,6 +14667,19 @@ function inferExpressionNodeKind(
               !method.staticMethod
               && method.ownerTypeParameters.length != method.ownerTypeArguments.length
             ) return "";
+            // A trait value dispatches through one entry per requirement, so a
+            // requirement with its own type parameters has no entry to call.
+            const traitValueReceiver = !method.staticMethod
+              && typeIsZTrait(modules, moduleIndex, ownerType);
+            if (traitValueReceiver && method.signature.typeParameters.length > 0) {
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                `generic method "${method.name}" cannot be called on a ${sourceTypeDisplayName(modules, moduleIndex, ownerType)} trait value; call it on a concrete type or a generic T: ${sourceTypeDisplayName(modules, moduleIndex, ownerType)}`,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
+            }
             if (
               optionalMethodCall
               && (
@@ -14692,7 +14724,7 @@ function inferExpressionNodeKind(
               );
               if (
                 (
-                  ownerKind == ModuleSymbolKind.structSymbol
+                  (ownerKind == ModuleSymbolKind.structSymbol || traitValueReceiver)
                   && !valueBindingIsMutable(bindings, receiverRoot)
                 )
                 || (
@@ -15000,7 +15032,8 @@ function inferExpressionNodeKind(
                 tree.nodes[calleeIndex].column
               );
             }
-            if (hasKnownAggregate(modules, moduleIndex, ownerType)) {
+            if (hasKnownAggregate(modules, moduleIndex, ownerType)
+              || typeIsZTrait(modules, moduleIndex, ownerType)) {
               let methodKind = "";
               if (staticMethod) methodKind = "static ";
               throw resolutionError(

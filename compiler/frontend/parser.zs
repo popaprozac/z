@@ -317,6 +317,9 @@ export struct AggregateDeclaration {
 export struct TraitDeclaration {
   name: String;
   typeParameters: Array<TypeParameter>;
+  // `trait View on thread.main`: every requirement runs on that executor, so
+  // a trait value may hold an implementor bound to it.
+  executorAffinity: String = "";
   methods: Array<FunctionDeclaration>;
   offset: usize;
   line: usize;
@@ -3800,6 +3803,13 @@ function parseTraitDeclaration(
   const start = try expect(tokens, inout current, TokenKind.traitKeyword, "a trait declaration");
   const name = try expect(tokens, inout current, TokenKind.identifier, "a trait name");
   const typeParameters = try parseTypeParameters(tokens, inout current, inout pendingGreater);
+  let executorAffinity = "";
+  if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
+    const executor = try expect(tokens, inout current, TokenKind.identifier, "an executor name after `on`");
+    try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
+    const member = try expect(tokens, inout current, TokenKind.identifier, "an executor member after `.`");
+    executorAffinity = `${executor.text}.${member.text}`;
+  }
   try expectKind(tokens, inout current, TokenKind.leftBrace, `the body of ${name.text}`);
   let methods = Array<FunctionDeclaration>();
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
@@ -3819,6 +3829,7 @@ function parseTraitDeclaration(
   return TraitDeclaration({
     name: name.text.copyBytes(0, name.text.byteLength),
     typeParameters,
+    executorAffinity,
     methods,
     offset: start.offset,
     line: start.line,

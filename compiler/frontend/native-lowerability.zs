@@ -24,19 +24,22 @@ import {
   fixedArrayShape,
   genericTypeShape,
   isIntegerTypeName,
+  nativeFunctionSignature,
   nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { typeHasMainExecutorLifecycle } from "./semantic-type-validation.zs";
 import { channelTypeKind } from "./channel-shapes.zs";
-import { iteratorElementType, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
+import { iteratorElementType, transparentTypeName, typeIsZTrait, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
 import {
+  ModuleFunctionSignature,
   ModuleGraph,
   ModuleResolveError,
+  ResolvedModule,
   ModuleResolveErrorKind,
   ModuleSemanticEvidence,
   ModuleSymbolKind,
@@ -272,6 +275,106 @@ function validateNativeCollectionTypeName(
       }
     }
     none => {}
+  }
+}
+
+// The trait value named anywhere in a type, or "". Trait values type-check
+// natively; their vtables and boxes are the next lowering tier.
+function traitValueTypeIn(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String
+): String {
+  if (name.byteLength == 0) return "";
+  if (typeIsZTrait(modules, moduleIndex, name)) return copy name;
+  const nullableTarget = nullableTargetType(name);
+  if (nullableTarget.byteLength > 0) return traitValueTypeIn(modules, moduleIndex, nullableTarget);
+  if (stringStartsWith(name, "view ")) {
+    const viewTarget = name.copyBytes(5, name.byteLength);
+    return traitValueTypeIn(modules, moduleIndex, viewTarget);
+  }
+  match (nativeFunctionSignature(name)) {
+    some(signature) => {
+      return traitValueTypeInSignature(modules, moduleIndex, signature);
+    }
+    none => {}
+  }
+  return match (genericTypeShape(name)) {
+    some(generic) => {
+      let found = "";
+      for (const argument of generic.arguments) {
+        if (found.byteLength == 0) found = traitValueTypeIn(modules, moduleIndex, argument);
+      }
+      select found;
+    }
+    none => "";
+  };
+}
+
+function traitValueTypeInSignature(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in signature: ModuleFunctionSignature
+): String {
+  for (const parameter of signature.parameterTypes) {
+    const found = traitValueTypeIn(modules, moduleIndex, parameter);
+    if (found.byteLength > 0) return found;
+  }
+  const result = traitValueTypeIn(modules, moduleIndex, signature.returnType);
+  if (result.byteLength > 0) return result;
+  return traitValueTypeIn(modules, moduleIndex, signature.errorType);
+}
+
+function traitValueBoundary(
+  in path: String,
+  in traitType: String,
+  line: usize,
+  column: usize,
+  length: usize
+): ModuleResolveError {
+  return loweringBoundary(
+    path,
+    "Z1000",
+    `trait value type "${traitType}" is not executable in the native compiler yet`,
+    line,
+    column,
+    length
+  );
+}
+
+// Declarations a module lowers: its functions, and the fields and methods of
+// its structs, classes, and enums.
+function validateNativeTraitValueDeclarations(
+  in path: String,
+  in graph: ModuleGraph,
+  moduleIndex: usize
+): void throws ModuleResolveError {
+  for (const symbol of graph.modules[moduleIndex].symbols) {
+    if (symbol.kind == ModuleSymbolKind.importedSymbol || symbol.kind == ModuleSymbolKind.traitSymbol) continue;
+    match (in symbol.functionSignature) {
+      some(signature) => {
+        const found = traitValueTypeInSignature(graph.modules, moduleIndex, signature);
+        if (found.byteLength > 0) throw traitValueBoundary(path, found, symbol.line, symbol.column, 1);
+      }
+      none => {}
+    }
+    match (in symbol.typeSignature) {
+      some(signature) => {
+        for (const field of signature.fields) {
+          const found = traitValueTypeIn(graph.modules, moduleIndex, field.typeName);
+          if (found.byteLength > 0) throw traitValueBoundary(path, found, symbol.line, symbol.column, 1);
+        }
+        for (const variant of signature.variants) {
+          const found = traitValueTypeIn(graph.modules, moduleIndex, variant.payloadType);
+          if (found.byteLength > 0) throw traitValueBoundary(path, found, symbol.line, symbol.column, 1);
+        }
+        for (const method of signature.methods) {
+          const found = traitValueTypeInSignature(graph.modules, moduleIndex, method.signature);
+          if (found.byteLength > 0) throw traitValueBoundary(path, found, symbol.line, symbol.column, 1);
+        }
+      }
+      none => {}
+    }
   }
 }
 
@@ -4887,6 +4990,10 @@ export function validateNativeLowerability(
         module.path, graph, graphModuleIndex, binding.typeName,
         bindingLine, bindingColumn, bindingLength
       );
+      const bindingTrait = traitValueTypeIn(graph.modules, graphModuleIndex, binding.typeName);
+      if (bindingTrait.byteLength > 0) {
+        throw traitValueBoundary(module.path, bindingTrait, bindingLine, bindingColumn, bindingLength);
+      }
     }
     for (const expression of graph.modules[graphModuleIndex]
       .semanticEvidence.expressionResolutions) {
@@ -4903,7 +5010,12 @@ export function validateNativeLowerability(
         module.path, graph, graphModuleIndex, expression.typeName,
         expressionLine, expressionColumn, 1
       );
+      const expressionTrait = traitValueTypeIn(graph.modules, graphModuleIndex, expression.typeName);
+      if (expressionTrait.byteLength > 0) {
+        throw traitValueBoundary(module.path, expressionTrait, expressionLine, expressionColumn, 1);
+      }
     }
+    try validateNativeTraitValueDeclarations(module.path, graph, graphModuleIndex);
     for (const aggregate of module.program.aggregates) {
       try validateNativeAggregate(
         module.path,
