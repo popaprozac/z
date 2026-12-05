@@ -9,6 +9,7 @@ import {
   transparentTypeName,
 } from "./semantic-type-identities.zs";
 import {
+  genericTypeShape,
   nativeFunctionSignature,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
@@ -102,11 +103,22 @@ export function resolveClosureSignature(
   );
   let resolvedErrorType = errorType.copyBytes(0, errorType.byteLength);
   let threadContract = "";
-  const expandedContextualType = transparentTypeName(
+  let expandedContextualType = transparentTypeName(
     modules,
     moduleIndex,
     contextualType
   );
+  // A closure literal in an optional callback position (an `onSubmit?` field,
+  // an Option<F> parameter) is wrapped in some(...): it takes F's signature,
+  // including its executor contract and parameter types.
+  match (genericTypeShape(expandedContextualType)) {
+    some(shape) => {
+      if (shape.base == "Option" && shape.arguments.length == 1) {
+        expandedContextualType = transparentTypeName(modules, moduleIndex, shape.arguments[0]);
+      }
+    }
+    none => {}
+  }
   const closureAsynchronous = tree.nodes[index].labels.length > 3
     && tree.nodes[index].labels[3] == "async";
   match (nativeFunctionSignature(expandedContextualType)) {

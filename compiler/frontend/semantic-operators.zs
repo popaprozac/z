@@ -308,6 +308,10 @@ export function binaryOperatorType(
   if ((operator == "==" || operator == "!=")
     && isComparableEnumType(modules, moduleIndex, left)
     && equivalentTypes(modules, moduleIndex, left, right)) return "boolean";
+  // Selectors are interned runtime names, so equality is identity. They are
+  // not an unresolved header type, and their comparison needs a result type.
+  if ((operator == "==" || operator == "!=")
+    && left == "objc.Selector" && right == "objc.Selector") return "boolean";
   if (
     operator == "&"
     || operator == "|"
