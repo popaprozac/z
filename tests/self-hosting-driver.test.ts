@@ -2262,6 +2262,71 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, traitValuesExpected);
   }
+  // Default parameter values (native only; Stage 0 does not parse them): a
+  // call leaves off trailing arguments and each runs its default's hidden
+  // function in the declaring module, across modules, for methods, static
+  // methods, `in` parameters, and generic bodies, each value dropped once.
+  const defaultsProgram = resolve(directory, "default-parameters");
+  const defaultsBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-default-parameters/main.zs"),
+    defaultsProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(defaultsBuild.status, 0, defaultsBuild.stderr);
+  const defaultsExpected = [
+    "plain:false:5:hidden fancy:false:9:hidden", "hi! hi.hi. hey!!", "12 3",
+    "untitled/plain:true:5:hidden untitled/plain:false:5:hidden", "6 box! crate! 4 5 6 10", "g!", "7", "",
+  ].join("\n");
+  const sanitizedDefaults = resolve(directory, "default-parameters-sanitized");
+  const sanitizedDefaultsBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${defaultsProgram}.c`, "-o", sanitizedDefaults,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedDefaultsBuild.status, 0, sanitizedDefaultsBuild.stderr);
+  for (const program of [defaultsProgram, sanitizedDefaults]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, defaultsExpected);
+  }
+  const defaultsSource = resolve(directory, "default-parameters.zs");
+  for (const [body, message] of [
+    ["function f(a: i32 = 1, b: i32): i32 { return a + b; }\nfunction main(): i32 { return f(1, 2); }",
+      'parameter "b" needs a default value because a parameter before it has one'],
+    ["function f(inout a: i32 = 1): void { a = 2; }\nfunction main(): i32 { return 0; }",
+      '`inout` parameter "a" cannot have a default value; the caller must name its storage'],
+    ["function f(out a: i32 = 1): void { a = 2; }\nfunction main(): i32 { return 0; }",
+      '`out` parameter "a" cannot have a default value; the caller must name its storage'],
+    ["function f<T>(x: T, y: Array<T> = Array<T>()): i32 { return 0; }\nfunction main(): i32 { return f(1); }",
+      'parameter "y" cannot have a default value; its type names type parameter "T"'],
+    ["struct Box<T> {\n  value: T;\n  function m(x: Array<T> = Array<T>()): i32 { return 0; }\n}\nfunction main(): i32 { return 0; }",
+      'parameter "x" cannot have a default value; its type names type parameter "T"'],
+    ["trait Shape {\n  function area(scale: i32 = 1): i32;\n}\nfunction main(): i32 { return 0; }",
+      'trait requirement "Shape.area" cannot declare a default value for parameter "scale"'],
+    ["class C {\n  n: i32;\n  constructor(n: i32 = 1) { this.n = n; }\n}\nfunction main(): i32 { return 0; }",
+      'a constructor cannot declare a default value for parameter "n"'],
+    // A function value passes every argument.
+    ["function greet(name: String, times: i32 = 1): i32 { return times; }\nfunction main(): i32 {\n  const f = greet;\n  return f(\"a\");\n}",
+      "f expects 2 argument(s), received 1"],
+    ["function greet(name: String, times: i32 = 1): i32 { return times; }\nfunction main(): i32 { return greet(); }",
+      "greet expects 1 to 2 argument(s), received 0"],
+    ["function greet(name: String, times: i32 = 1): i32 { return times; }\nfunction main(): i32 { return greet(\"a\", 1, 2); }",
+      "greet expects 1 to 2 argument(s), received 3"],
+    ["function f(x: i32 = \"s\"): i32 { return x; }\nfunction main(): i32 { return f(); }",
+      "expected i32, found String"],
+    // A default sees no parameter and no `this`.
+    ["function f(a: i32, b: i32 = a): i32 { return b; }\nfunction main(): i32 { return f(1); }",
+      "unknown name a"],
+    ["struct S {\n  n: i32;\n  function m(x: i32 = this.n): i32 { return x; }\n}\nfunction main(): i32 { return 0; }",
+      "unknown name this"],
+    ["function g(): i32 throws String { return 1; }\nfunction f(x: i32 = try g()): i32 { return x; }\nfunction main(): i32 { return 0; }",
+      "try requires an enclosing throwing function"],
+    ["async function size(in text: String = \"four\"): usize { return text.byteLength; }\nasync function main(): i32 {\n  const n = await size();\n  return 0;\n}",
+      "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; pass parameter 1 of size"],
+  ]) {
+    writeFileSync(defaultsSource, `${body}\n`);
+    const defaultsCheck = spawnSync(driver, ["check", defaultsSource], {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(defaultsCheck.status, 1, defaultsCheck.stderr);
+    assert.ok(defaultsCheck.stderr.includes(message), `${message}\n${defaultsCheck.stderr}`);
+  }
   // A closure literal in an optional callback field takes the field's
   // function type, including `on thread.main` and parameter types.
   const optionalMainRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-main-closure.zs")], {

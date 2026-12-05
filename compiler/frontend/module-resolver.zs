@@ -298,6 +298,7 @@ import {
   ModuleMatchSubjectType,
   ModuleOptionalAccessType,
   ModuleClosureCaptures,
+  ModuleDefaultArguments,
   ModuleObjCProtocolMethodResolution,
   ModuleObjCAdapterResolution,
   ModuleObjCRegistrationResolution,
@@ -312,6 +313,7 @@ import {
   ResolvedModule,
   codedModuleResolutionError,
   moduleResolutionError,
+  parameterDefaultHelperName,
 } from "./semantic-model.zs";
 import {
   AggregateDeclaration,
@@ -326,6 +328,7 @@ import {
   ExpressionTree,
   FieldDeclaration,
   FunctionDeclaration,
+  Parameter,
   ParameterMode,
   ReceiverMode,
   StatementArena,
@@ -6880,12 +6883,22 @@ function inferSignatureCallType(
     `function "${functionName}"`
   );
   const argumentCount = argumentNodes.length;
+  // A call by a declaration's own name may leave off trailing parameters that
+  // declare defaults; a call through a function value passes every one.
+  const omitsDefaults = !signature.variadic
+    && argumentCount < signature.parameterTypes.length
+    && signature.parameterTypes.length - argumentCount <= signature.defaultedParameters
+    && (callKind == "function" || callKind == "method" || callKind == "staticMethod");
   if (
     signature.variadic
       ? argumentCount < signature.parameterTypes.length
-      : signature.parameterTypes.length != argumentCount
+      : signature.parameterTypes.length != argumentCount && !omitsDefaults
   ) {
-    const expectation = signature.variadic ? "at least " : "";
+    let expectation = signature.variadic ? "at least " : "";
+    if (signature.defaultedParameters > 0 && !signature.variadic
+      && (callKind == "function" || callKind == "method" || callKind == "staticMethod")) {
+      expectation = `${signature.parameterTypes.length - signature.defaultedParameters} to `;
+    }
     if (callKind == "foreign") throw resolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
@@ -7797,6 +7810,10 @@ function inferSignatureCallType(
       none => {}
     }
   }
+  if (omitsDefaults) {
+    try recordDefaultArguments(module, modules, tree, callIndex, targetModuleIndex, targetSymbolIndex,
+      callKind, functionName, signature, argumentCount, substitutions, inout evidence);
+  }
   if (callKind != "value") {
     const callableTypeParameterCount = declaredCallableTypeParameterCount(
       modules,
@@ -7839,6 +7856,63 @@ function inferSignatureCallType(
     return pendingThrowingCallType(returnType, errorType);
   }
   return returnType;
+}
+
+// Records the defaults a call leaves off, once per call: lowering adds a call
+// of each default's hidden function as the missing argument.
+function recordDefaultArguments(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  targetModuleIndex: usize,
+  targetSymbolIndex: usize,
+  in callKind: String,
+  in functionName: String,
+  in signature: ModuleFunctionSignature,
+  argumentCount: usize,
+  in substitutions: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const endOffset = tree.nodes[callIndex].endOffset;
+  if (endOffset == 0) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    `this call of ${functionName} must pass every argument`, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
+  for (const recorded of evidence.defaultArguments) {
+    if (recorded.endOffset == endOffset) return;
+  }
+  if (targetModuleIndex >= modules.length || targetSymbolIndex >= modules[targetModuleIndex].symbols.length) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${functionName} lost its declaration`, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
+  }
+  const declared = view modules[targetModuleIndex].symbols[targetSymbolIndex].name;
+  let ownerName = "";
+  let name = copy declared;
+  if (callKind != "function") {
+    ownerName = copy declared;
+    let dot: usize = 0;
+    let index: usize = 0;
+    while (index < functionName.byteLength) {
+      if (functionName.byteAt(index) == 46) dot = index + 1;
+      index = index + 1;
+    }
+    name = functionName.copyBytes(dot, functionName.byteLength);
+  }
+  let helpers = Array<String>();
+  let types = Array<String>();
+  let parameterIndex = argumentCount;
+  while (parameterIndex < signature.parameterTypes.length) {
+    // The default's value is a temporary, and an async borrow needs storage
+    // that outlives the call's suspension, as a literal argument does.
+    if (signature.asynchronous && signature.parameterModes[parameterIndex] == "in") {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+        `an async immutable borrow requires named storage in this task-frame tier; pass parameter ${parameterIndex + 1} of ${functionName}`,
+        tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1);
+    }
+    helpers.push(parameterDefaultHelperName(targetModuleIndex, ownerName, name, parameterIndex));
+    types.push(substituteGenericType(signature.parameterTypes[parameterIndex], substitutions));
+    parameterIndex = parameterIndex + 1;
+  }
+  evidence.defaultArguments.push(ModuleDefaultArguments({ endOffset, helpers, types }));
 }
 
 function inferUnclassifiedCallArguments(
@@ -8307,6 +8381,9 @@ function inferExpressionNodeKind(
   const children = view node.children;
   if (kind == ExpressionKind.numberExpression) return numberLiteralType(value);
   if (kind == ExpressionKind.stringExpression) return "String";
+  // A left-off argument added after checking; a generic body met again for
+  // one instance sees it with the parameter's type.
+  if (kind == ExpressionKind.defaultArgumentExpression) return copy node.syntheticType;
   // A bare `{ ... }` is typed only where its context names the type: a
   // construction argument or a payload. Anywhere else it would pass as an
   // unknown type and fail in lowering; Stage 0 rejects it the same way.
@@ -18133,6 +18210,78 @@ function inferFieldDefault(
   }
 }
 
+// A parameter's default is checked once, where it is declared, as a typed
+// initializer with no locals in scope: it runs in each call that leaves the
+// argument off, before the body, so it sees no parameter and no `this`. Only
+// trailing parameters taken by value or `in` have one, and none whose type
+// names a type parameter, since a default has one type for every call.
+function inferParameterDefaults(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in declaration: FunctionDeclaration,
+  in ownerExecutorAffinity: String,
+  in ownerTypeParameters: Array<TypeParameter>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  let defaulted = false;
+  for (const parameter of declaration.parameters) {
+    match (in parameter.defaultValue) {
+      some(expression) => {
+        defaulted = true;
+        if (parameter.mode == ParameterMode.inputOutput || parameter.mode == ParameterMode.output) {
+          const mode = parameter.mode == ParameterMode.output ? "out" : "inout";
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `\`${mode}\` parameter "${parameter.name}" cannot have a default value; the caller must name its storage`,
+            parameter.line, parameter.column);
+        }
+        if (stringStartsWith(parameter.type.name, "view ") || stringStartsWith(parameter.type.name, "Slice<")) {
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `parameter "${parameter.name}" cannot have a default value; a borrowed ${parameter.type.name} needs storage the caller owns`,
+            parameter.line, parameter.column);
+        }
+        let typeParameters = Array<TypeParameter>();
+        for (const typeParameter of ownerTypeParameters) { typeParameters.push(copy typeParameter); }
+        for (const typeParameter of declaration.typeParameters) { typeParameters.push(copy typeParameter); }
+        for (const typeParameter of typeParameters) {
+          if (!typeMentionsParameter(parameter.type.name, typeParameter.name)) continue;
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+            `parameter "${parameter.name}" cannot have a default value; its type names type parameter "${typeParameter.name}"`,
+            parameter.line, parameter.column);
+        }
+        let bindings = Array<NativeValueBinding>();
+        if (declaration.executorAffinity == "thread.main" || ownerExecutorAffinity == "thread.main") {
+          addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
+        }
+        const inferred = try inferExpressionTypeExpected(module, modules, moduleIndex,
+          parameter.defaultStatements, expression, parameter.type.name, inout bindings, inout evidence);
+        try requireExpressionSyntaxType(module, modules, moduleIndex, expression, parameter.type.name, inferred);
+      }
+      none => if (defaulted) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `parameter "${parameter.name}" needs a default value because a parameter before it has one`,
+        parameter.line, parameter.column);
+    }
+  }
+}
+
+// Defaults belong to functions and methods a call names directly. A trait
+// requirement is called through a trait value, which passes every argument,
+// and a constructor takes every argument.
+function rejectParameterDefaults(
+  in module: ParsedModule,
+  in parameters: Array<Parameter>,
+  in owner: String
+): void throws ModuleResolveError {
+  for (const parameter of parameters) {
+    match (in parameter.defaultValue) {
+      some(_) => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `${owner} cannot declare a default value for parameter "${parameter.name}"`,
+        parameter.line, parameter.column);
+      none => {}
+    }
+  }
+}
+
 // `inline function` and `cold function` place a Z body; a declaration with no
 // Z body of its own, or one C calls by name, has nothing for them to place. An
 // inline function cannot call itself: it would have to be inlined into itself.
@@ -18287,6 +18436,24 @@ function validateExpressionTypesAndLocals(
     }
   }
   const noTypeParameters = Array<TypeParameter>();
+  for (const declaration of module.program.functions) {
+    try inferParameterDefaults(module, modules, moduleIndex, declaration, "", noTypeParameters, inout evidence);
+  }
+  for (const aggregate of module.program.aggregates) {
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => try rejectParameterDefaults(module, initializer.parameters, "a constructor");
+      none => {}
+    }
+    for (const method of aggregate.methods) {
+      try inferParameterDefaults(module, modules, moduleIndex, method, aggregate.executorAffinity,
+        aggregate.typeParameters, inout evidence);
+    }
+  }
+  for (const declaration of module.program.traits) {
+    for (const requirement of declaration.methods) {
+      try rejectParameterDefaults(module, requirement.parameters, `trait requirement "${declaration.name}.${requirement.name}"`);
+    }
+  }
   for (const declaration of module.program.functions) {
     try requireOptimizationMarkRules(module, declaration, false);
     try inferFunctionExpressions(

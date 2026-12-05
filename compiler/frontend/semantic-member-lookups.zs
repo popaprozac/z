@@ -771,6 +771,7 @@ export function rebaseModuleFunctionSignature(
     typeParameterConstraints,
     parameterModes,
     parameterTypes,
+    defaultedParameters: signature.defaultedParameters,
     variadic: signature.variadic,
     viewParameter: signature.viewParameter,
     viewParameters,
@@ -1314,6 +1315,7 @@ export function methodCallableSignature(
     typeParameterConstraints,
     parameterModes,
     parameterTypes,
+    defaultedParameters: method.signature.defaultedParameters,
     viewParameter: method.signature.viewParameter,
     viewParameters,
     classIdentitySource: method.signature.classIdentitySource.copyBytes(
