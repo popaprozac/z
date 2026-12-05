@@ -97,6 +97,29 @@ export struct ModuleClosureCaptures {
   names: Array<String>;
 }
 
+// A call that omits trailing parameters with defaults, keyed by the offset
+// just past its `)`. Each omitted argument is a call of the hidden function
+// the declaring module emits for that default, of the parameter's type as
+// this module spells it.
+export struct ModuleDefaultArguments {
+  endOffset: usize;
+  helpers: Array<String>;
+  types: Array<String>;
+}
+
+// The hidden function that evaluates a parameter's default: named by the
+// declaring module, the owner type ("" for a module function), the function,
+// and the parameter's position, so a caller in any module names the same one.
+export function parameterDefaultHelperName(
+  moduleIndex: usize,
+  in ownerName: String,
+  in functionName: String,
+  parameterIndex: usize
+): String {
+  if (ownerName.byteLength == 0) return `_z_default_${moduleIndex}___${functionName}___${parameterIndex}`;
+  return `_z_default_${moduleIndex}___${ownerName}___${functionName}___${parameterIndex}`;
+}
+
 // What the member or call after `?.` gives before it is lifted to Option, by
 // that node's offset. Lowering reads the member as this type.
 export struct ModuleOptionalAccessType {
@@ -112,6 +135,7 @@ export struct ModuleSemanticEvidence {
   expressionResolutions: Array<ModuleExpressionResolution>;
   matchSubjectTypes: Array<ModuleMatchSubjectType> = Array<ModuleMatchSubjectType>();
   closureCaptures: Array<ModuleClosureCaptures> = Array<ModuleClosureCaptures>();
+  defaultArguments: Array<ModuleDefaultArguments> = Array<ModuleDefaultArguments>();
   // Derived lookup state; expressionResolutions remains the protocol truth.
   expressionResolutionIndices: Map<usize, usize> = Map<usize, usize>();
   // Borrowing is determined in the lexical scope, including closure parameters
@@ -545,6 +569,8 @@ export struct ModuleFunctionSignature {
   typeParameterConstraints: Array<ModuleTypeParameterConstraint>;
   parameterModes: Array<String>;
   parameterTypes: Array<String>;
+  // How many trailing parameters declare a default a call may omit.
+  defaultedParameters: usize = 0;
   // A C variadic function accepts promoted scalar or text arguments after these.
   variadic: boolean = false;
   // A foreign view result borrows from this parameter when present.

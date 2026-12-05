@@ -10,7 +10,7 @@ import {
   emitModulesC,
   emitTestModulesC,
 } from "../frontend/c-emitter.zs";
-import { lowerModules } from "../frontend/lowering-ir.zs";
+import { fillDefaultArguments, lowerModules } from "../frontend/lowering-ir.zs";
 import { emitProgramMetadata } from "../frontend/program-metadata.zs";
 import { validateNativeLowerability } from "../frontend/native-lowerability.zs";
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
@@ -494,6 +494,9 @@ function loadProject(
       config.includeDirectories.push(copy directory);
     }
   }
+  // Checked calls that leave off defaulted arguments get their defaults'
+  // calls in place, so lowering sees every argument.
+  fillDefaultArguments(inout modules, graph);
   return NativeProject({
     entryPath: canonicalEntry,
     config,

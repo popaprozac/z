@@ -73,6 +73,12 @@ export struct Parameter {
   offset: usize;
   line: usize;
   column: usize;
+  // `name: Type = value`: evaluated at each call that omits the argument.
+  defaultValue: Option<ExpressionSyntax> = Option<ExpressionSyntax>.none;
+  defaultStatements: StatementArena = StatementArena({
+    nodes: Array<Statement>(),
+    roots: Array<usize>(),
+  });
 }
 
 export enum StatementKind {
@@ -168,6 +174,9 @@ export enum ExpressionKind {
   executorCaptureExpression,
   // `async scope [name] { ... select value; }` as a value.
   asyncScopeExpression,
+  // Added after checking, never parsed: an argument a call left off, as a
+  // call of the hidden function (value) that evaluates its default.
+  defaultArgumentExpression,
 }
 
 export struct ExpressionNode {
@@ -781,6 +790,12 @@ function parseParameters(
     const name = try expect(tokens, inout current, TokenKind.identifier, "a parameter name");
     try expectKind(tokens, inout current, TokenKind.colon, "`:` after a parameter name");
     const type = try parseType(tokens, inout current, inout pendingGreater);
+    let defaultValue = Option<ExpressionSyntax>.none;
+    let defaultNodes = Array<Statement>();
+    if (takeIf(tokens, inout current, TokenKind.equal)) {
+      const value = try scanParameterDefault(tokens, inout current, inout defaultNodes);
+      defaultValue = Option.some(value);
+    }
     parameters.push(Parameter({
       name: name.text.copyBytes(0, name.text.byteLength),
       mode,
@@ -788,10 +803,56 @@ function parseParameters(
       offset: name.offset,
       line: name.line,
       column: name.column,
+      defaultValue,
+      defaultStatements: StatementArena({
+        nodes: defaultNodes,
+        roots: Array<usize>(),
+      }),
     }));
     if (!takeIf(tokens, inout current, TokenKind.comma)) break;
   }
   return parameters;
+}
+
+// A parameter default runs to the `,` or `)` that ends its parameter. A
+// generic name such as `Map<String, i32>()` keeps its own commas.
+function scanParameterDefault(
+  in tokens: Array<Token>,
+  inout current: usize,
+  inout statementNodes: Array<Statement>
+): ExpressionSyntax throws ParserError {
+  const startIndex = current;
+  const start = snapshot(tokens[current]);
+  let depth: usize = 0;
+  let templates: usize = 0;
+  while (true) {
+    const kind = tokens[current].kind;
+    if (kind == TokenKind.eof || kind == TokenKind.semicolon) throw fail(start, "unterminated parameter default value");
+    if (depth == 0 && templates == 0 && (kind == TokenKind.comma || kind == TokenKind.rightParen)) break;
+    if (kind == TokenKind.identifier && current + 1 < tokens.length && tokens[current + 1].kind == TokenKind.less) {
+      let candidate = current;
+      let pendingGreater: usize = 0;
+      const typeOutcome = attempt parseType(tokens, inout candidate, inout pendingGreater);
+      let generic = false;
+      match (typeOutcome) {
+        success(_) => generic = candidate < tokens.length && (tokens[candidate].kind == TokenKind.leftParen
+          || tokens[candidate].kind == TokenKind.leftBrace || tokens[candidate].kind == TokenKind.dot);
+        failure(_) => {}
+      }
+      if (generic) {
+        current = candidate;
+        continue;
+      }
+    }
+    if (kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.leftBrace) depth = depth + 1;
+    else if ((kind == TokenKind.rightParen || kind == TokenKind.rightBracket || kind == TokenKind.rightBrace) && depth > 0) {
+      depth = depth - 1;
+    } else if (kind == TokenKind.templateExpressionStart) templates = templates + 1;
+    else if (kind == TokenKind.templateExpressionEnd && templates > 0) templates = templates - 1;
+    current = current + 1;
+  }
+  if (current == startIndex) throw fail(start, "expected a parameter default value");
+  return try projectExpressionRange(tokens, startIndex, current, inout statementNodes);
 }
 
 function skipDelimited(
@@ -4211,6 +4272,7 @@ export function expressionKindName(kind: ExpressionKind): String {
     executorOnExpression => "executorOn";
     executorCaptureExpression => "executorCapture";
     asyncScopeExpression => "asyncScope";
+    defaultArgumentExpression => "defaultArgument";
   };
 }
 

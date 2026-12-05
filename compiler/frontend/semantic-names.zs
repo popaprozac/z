@@ -484,6 +484,12 @@ function resolveFunctionNames(
   includeThis: boolean,
   includeSuper: boolean
 ): void throws ModuleResolveError {
+  // A parameter default runs in the caller's call, before the body: it sees
+  // no parameters and no `this`, as a field default sees no fields.
+  const noBindings = Array<String>();
+  for (const parameter of declaration.parameters) {
+    try resolveOptionalExpression(module, symbols, parameter.defaultStatements, parameter.defaultValue, noBindings);
+  }
   let bindings = parameterBindings(declaration.parameters);
   if (includeThis && !declaration.staticMethod) bindings.push("this");
   if (includeSuper && !declaration.staticMethod) bindings.push("super");

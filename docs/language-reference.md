@@ -1026,6 +1026,30 @@ fresh values owned and destroyed by each resulting struct. Defaults cannot
 refer to `this` or sibling fields in the first tier. Class-field defaults remain
 deferred; class constructors establish their fields explicitly.
 
+Where the expected type is one value struct, the native compiler accepts the
+object literal without the type name:
+
+```zs
+function send(options: RequestOptions): void { ... }
+
+send({ retries: 5 });                              // argument
+const saved: RequestOptions = { retries: 1 };      // declared type
+function patient(): RequestOptions { return { timeoutMilliseconds: 5000 }; }
+const pending = Option<RequestOptions>.some({});   // enum or Option payload
+```
+
+- The literal takes its type from an argument's parameter (including a
+  parameter default), a declared `const` or `let`, an assignment's target, a
+  `return`, or an enum or `Option` payload. Omitted fields take their defaults,
+  as in `Type({ ... })`.
+- The type must be a value struct without a declared constructor. A class needs
+  `new Type(...)`, and a struct with a constructor needs `Type(...)`.
+- With no expected type (`const options = { ... };`), or when it is a trait or
+  a type parameter, the literal needs its type name. A field initializer does
+  not give its type either: write `Column({ style: Style({ gap: 8 }) })`.
+- Stage 0 accepts a bare literal only as an enum payload, with every field
+  given.
+
 One leading spread can derive a value from another value of the same nominal
 struct type:
 
@@ -2208,6 +2232,39 @@ completes as `void`; any other status is preserved as the failure value.
 `Result<void, NativeStatus>`. This is a tag-only stack value, not an allocated
 exception. Owned `out` storage becomes cleanup-active immediately after the
 native call and is therefore destroyed even if that call returns failure.
+
+### Default parameter values
+
+A trailing parameter may declare a default value (native compiler only). A call
+that leaves the argument off evaluates the default:
+
+```z
+struct CenterOptions {
+  animate: boolean = false;
+}
+
+function center(options: CenterOptions = CenterOptions(), margin: i32 = 8): void { ... }
+
+center();                                   // both defaults
+center(CenterOptions({ animate: true }));   // margin's default only
+```
+
+- Each call that leaves an argument off evaluates its default before the call,
+  so every call gets a fresh value, as with field defaults.
+- A default is checked where it is declared, against the parameter's type. It
+  may use the declaring module's private functions, types, and constants, even
+  when the caller is in another module. It cannot refer to other parameters or
+  to `this`.
+- Once a parameter has a default, every parameter after it needs one.
+- Value and `in` parameters may have defaults. A left-off `in` argument is a
+  temporary the call borrows and drops afterward; an async call must pass its
+  `in` arguments, which need named storage. `inout`, `out`, `view`, and
+  `Slice` parameters cannot have defaults.
+- A parameter whose type names a type parameter cannot have a default.
+- Functions, methods, and static methods may declare defaults, exported or
+  not. Trait requirements and constructors cannot.
+- A default is not part of the function's type. A call through a function
+  value (`const f = center;`) or a trait value passes every argument.
 
 ### Inline and cold functions
 

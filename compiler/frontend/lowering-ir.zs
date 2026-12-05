@@ -14,6 +14,7 @@ import {
   ArrayBindingKind,
   ConstructorDeclaration,
   DeclarationKind,
+  DeinitDeclaration,
   ExpressionKind,
   ExpressionNode,
   ExpressionSyntax,
@@ -47,6 +48,7 @@ import {
   ModuleResolveError,
   ModuleGraph,
   ModuleCallResolution,
+  ModuleDefaultArguments,
   ModuleForeignArgument,
   ModuleForeignUnionMatch,
   ModuleFieldSignature,
@@ -59,6 +61,7 @@ import {
   ModuleSymbolKind,
   ModuleTypeIdentity,
   ModuleTypeSignature,
+  parameterDefaultHelperName,
 } from "./semantic-model.zs";
 import {
   fixedArrayShape,
@@ -8633,6 +8636,17 @@ function lendTemporaryArgument(
       "String", Array<usize>(value), Array<String>()
     );
   }
+  // A left-off `in` argument: the default's fresh value, lent for the call.
+  if (tree.nodes[argumentInput].kind == ExpressionKind.defaultArgumentExpression) {
+    const lentType = try lowerModuleTypeName(program, importedTypes, tree.nodes[argumentInput].syntheticType);
+    if (!moduleTypeNeedsCleanup(program, importedTypes, lentType)) {
+      return lendCleanupFreeTemporary(lentType.name, value, inout output);
+    }
+    return pushExpression(
+      inout output, LoweredExpressionKind.borrowedTemporary,
+      lentType.name, Array<usize>(value), Array<String>()
+    );
+  }
   if (
     output[value].kind == LoweredExpressionKind.arrayEmpty
     || output[value].kind == LoweredExpressionKind.arrayValue
@@ -13966,6 +13980,24 @@ function lowerExpressionNode(
 ): usize throws String {
   const spilled = spilledOperandValue(tree, index, output);
   if (spilled < output.length) return spilled;
+  // A left-off argument: a call of the hidden function its declaring module
+  // emits for the default (fillDefaultArguments).
+  if (tree.nodes[index].kind == ExpressionKind.defaultArgumentExpression) {
+    const helper = pushExpression(inout output, LoweredExpressionKind.localValue,
+      tree.nodes[index].value, Array<usize>(), Array<String>());
+    return pushExpression(inout output, LoweredExpressionKind.directCall, "",
+      Array<usize>(helper), Array<String>());
+  }
+  // A bare `{ ... }` checked as the struct its context expects: that
+  // struct's construction, spelled without its name.
+  if (tree.nodes[index].kind == ExpressionKind.objectExpression) {
+    const literalType = match (resolvedExpressionTypeName(evidence, tree, index)) {
+      some(name) => name;
+      none => throw `native lowering lost the struct type of an object literal at ${tree.nodes[index].line}:${tree.nodes[index].column}`;
+    };
+    const construction = constructionOfLiteral(tree, index, literalType);
+    return try lowerExpression(program, importedTypes, evidence, construction, construction.root, inout output);
+  }
   if (isOptionalAccess(tree, index)) {
     return try lowerOptionalAccess(program, importedTypes, evidence, tree, index, inout output);
   }
@@ -18512,10 +18544,17 @@ function lowerExpressionNode(
                       none => throw `native Option lowering lost the payload type for ${intrinsicName}`;
                     };
                     let payload: usize = 0;
-                    // A function named by an identifier is built from the
-                    // payload's function type.
-                    if (namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                    if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
+                      // `Option<Options>.some({ label: "x" })`: as for a
+                      // declared enum, the literal is the payload struct's
+                      // own construction, spelled without its name.
+                      const construction = constructionOfLiteral(tree, payloadInput, payloadTypeName);
+                      payload = try lowerExpression(program, importedTypes, evidence, construction,
+                        construction.root, inout output);
+                    } else if (namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                       payloadInput, payloadTypeName)) {
+                      // A function named by an identifier is built from the
+                      // payload's function type.
                       payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                         payloadInput, payloadTypeName, inout output);
                     } else {
@@ -35396,6 +35435,35 @@ function collectConstructorFailureExits(
   }
 }
 
+function appendParameterDefaultHelpers(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in sourcePath: String,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  in ownerName: String,
+  in declaration: FunctionDeclaration,
+  inout functions: Array<LoweredFunction>
+): void throws String {
+  let parameterIndex: usize = 0;
+  while (parameterIndex < declaration.parameters.length) {
+    const parameter = view declaration.parameters[parameterIndex];
+    match (in parameter.defaultValue) {
+      some(_) => {
+        const target = parameterDefaultHelperName(moduleIndex, ownerName, declaration.name, parameterIndex);
+        let helper = try lowerDefaultValueHelper(program, importedTypes, evidence, sourcePath, target,
+          parameter.defaultValue, parameter.type, parameter.name);
+        rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout helper);
+        functions.push(move helper);
+      }
+      none => {}
+    }
+    parameterIndex = parameterIndex + 1;
+  }
+}
+
 function lowerGenericFieldDefault(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -35404,7 +35472,23 @@ function lowerGenericFieldDefault(
   in targetName: String,
   in field: FieldDeclaration
 ): LoweredFunction throws String {
-  match (in field.defaultValue) {
+  return try lowerDefaultValueHelper(program, importedTypes, evidence, sourcePath, targetName,
+    field.defaultValue, field.type, field.name);
+}
+
+// The hidden function that evaluates a field's or a parameter's default: no
+// parameters, the checked default as its result.
+function lowerDefaultValueHelper(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in sourcePath: String,
+  in targetName: String,
+  in defaultValue: Option<ExpressionSyntax>,
+  in type: TypeReference,
+  in name: String
+): LoweredFunction throws String {
+  match (in defaultValue) {
     some(expression) => match (in expression.tree) {
       some(tree) => {
         let expressions = Array<LoweredExpression>();
@@ -35415,7 +35499,7 @@ function lowerGenericFieldDefault(
           evidence,
           tree,
           root,
-          field.type.name,
+          type.name,
           inout expressions
         );
         value = wrapImplicitOwnedTransfer(
@@ -35427,7 +35511,7 @@ function lowerGenericFieldDefault(
         const returnType = try lowerModuleType(
           program,
           importedTypes,
-          field.type
+          type
         );
         return LoweredFunction({
           name: targetName.copyBytes(0, targetName.byteLength),
@@ -35454,9 +35538,9 @@ function lowerGenericFieldDefault(
           liveFlags: Array<LoweredLiveFlag>(),
         });
       }
-      none => throw `native generic default helper could not project ${field.name}`;
+      none => throw `native generic default helper could not project ${name}`;
     }
-    none => throw `native generic default helper lost ${field.name}`;
+    none => throw `native generic default helper lost ${name}`;
   }
 }
 
@@ -40930,6 +41014,20 @@ function appendLoweredProgramBody(
       }
     }
   }
+  // A parameter's default, like a field's, is evaluated by a helper in the
+  // declaring module, which callers in any module name the same way
+  // (parameterDefaultHelperName). Its type names no type parameter, so a
+  // generic declaration has one.
+  for (const declaration of program.functions) {
+    try appendParameterDefaultHelpers(program, importedTypes, evidence, sourcePath, nativeCExportNames,
+      moduleIndex, entryIndex, "", declaration, inout functions);
+  }
+  for (const aggregate of program.aggregates) {
+    for (const method of aggregate.methods) {
+      try appendParameterDefaultHelpers(program, importedTypes, evidence, sourcePath, nativeCExportNames,
+        moduleIndex, entryIndex, aggregate.name, method, inout functions);
+    }
+  }
 
   for (const aggregate of program.aggregates) {
     if (aggregate.typeParameters.length > 0) continue;
@@ -41805,6 +41903,225 @@ export function lowerModules(
   in graph: ModuleGraph
 ): LoweredProgram throws String {
   return try lowerCheckedModules(parsed, graph, false);
+}
+
+// Gives every checked call that leaves off defaulted arguments a call of each
+// default's hidden function in their place, so every call path in lowering
+// sees the whole argument list. Runs once, after checking and before
+// lowering; the added nodes carry their types, as no evidence describes them.
+export function fillDefaultArguments(
+  inout modules: Array<ParsedModule>,
+  in graph: ModuleGraph
+): void {
+  let moduleIndex: usize = 0;
+  while (moduleIndex < modules.length && moduleIndex < graph.modules.length) {
+    const entries = view graph.modules[moduleIndex].semanticEvidence.defaultArguments;
+    if (entries.length > 0) {
+      let calls = Map<usize, usize>();
+      let entryIndex: usize = 0;
+      while (entryIndex < entries.length) {
+        calls.set(entries[entryIndex].endOffset, entryIndex);
+        entryIndex = entryIndex + 1;
+      }
+      let program = copy modules[moduleIndex].program;
+      fillProgramDefaultArguments(inout program, entries, calls);
+      modules[moduleIndex].program = program;
+    }
+    moduleIndex = moduleIndex + 1;
+  }
+}
+
+function fillProgramDefaultArguments(
+  inout program: Program,
+  in entries: Array<ModuleDefaultArguments>,
+  in calls: Map<usize, usize>
+): void {
+  let constantIndex: usize = 0;
+  while (constantIndex < program.constants.length) {
+    let initializer = copy program.constants[constantIndex].initializer;
+    fillExpressionDefaultArguments(inout initializer, entries, calls);
+    program.constants[constantIndex].initializer = initializer;
+    constantIndex = constantIndex + 1;
+  }
+  let functionIndex: usize = 0;
+  while (functionIndex < program.functions.length) {
+    let declaration = copy program.functions[functionIndex];
+    fillFunctionDefaultArguments(inout declaration, entries, calls);
+    program.functions[functionIndex] = declaration;
+    functionIndex = functionIndex + 1;
+  }
+  let aggregateIndex: usize = 0;
+  while (aggregateIndex < program.aggregates.length) {
+    let aggregate = copy program.aggregates[aggregateIndex];
+    let fieldIndex: usize = 0;
+    while (fieldIndex < aggregate.fields.length) {
+      let defaultValue = copy aggregate.fields[fieldIndex].defaultValue;
+      fillOptionalDefaultArguments(inout defaultValue, entries, calls);
+      aggregate.fields[fieldIndex].defaultValue = defaultValue;
+      let defaultStatements = copy aggregate.fields[fieldIndex].defaultStatements;
+      fillArenaDefaultArguments(inout defaultStatements, entries, calls);
+      aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
+      fieldIndex = fieldIndex + 1;
+    }
+    let initializerFilled = Option<ConstructorDeclaration>.none;
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        let filled = copy initializer;
+        let body = copy filled.body;
+        fillArenaDefaultArguments(inout body, entries, calls);
+        filled.body = body;
+        initializerFilled = Option.some(filled);
+      }
+      none => {}
+    }
+    match (initializerFilled) {
+      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
+      none => {}
+    }
+    let methodIndex: usize = 0;
+    while (methodIndex < aggregate.methods.length) {
+      let method = copy aggregate.methods[methodIndex];
+      fillFunctionDefaultArguments(inout method, entries, calls);
+      aggregate.methods[methodIndex] = method;
+      methodIndex = methodIndex + 1;
+    }
+    let deinitializer = Option<DeinitDeclaration>.none;
+    match (in aggregate.deinitializer) {
+      some(source) => {
+        let filled = copy source;
+        let body = copy filled.body;
+        fillArenaDefaultArguments(inout body, entries, calls);
+        filled.body = body;
+        deinitializer = Option.some(filled);
+      }
+      none => {}
+    }
+    match (deinitializer) {
+      some(source) => aggregate.deinitializer = Option.some(source);
+      none => {}
+    }
+    program.aggregates[aggregateIndex] = aggregate;
+    aggregateIndex = aggregateIndex + 1;
+  }
+}
+
+// A function's body and its parameters' own defaults, which may call other
+// functions with defaults.
+function fillFunctionDefaultArguments(
+  inout declaration: FunctionDeclaration,
+  in entries: Array<ModuleDefaultArguments>,
+  in calls: Map<usize, usize>
+): void {
+  let body = copy declaration.body;
+  fillArenaDefaultArguments(inout body, entries, calls);
+  declaration.body = body;
+  let parameterIndex: usize = 0;
+  while (parameterIndex < declaration.parameters.length) {
+    let defaultValue = copy declaration.parameters[parameterIndex].defaultValue;
+    fillOptionalDefaultArguments(inout defaultValue, entries, calls);
+    declaration.parameters[parameterIndex].defaultValue = defaultValue;
+    let defaultStatements = copy declaration.parameters[parameterIndex].defaultStatements;
+    fillArenaDefaultArguments(inout defaultStatements, entries, calls);
+    declaration.parameters[parameterIndex].defaultStatements = defaultStatements;
+    parameterIndex = parameterIndex + 1;
+  }
+}
+
+function fillArenaDefaultArguments(
+  inout arena: StatementArena,
+  in entries: Array<ModuleDefaultArguments>,
+  in calls: Map<usize, usize>
+): void {
+  let index: usize = 0;
+  while (index < arena.nodes.length) {
+    let expression = copy arena.nodes[index].expression;
+    fillOptionalDefaultArguments(inout expression, entries, calls);
+    arena.nodes[index].expression = expression;
+    let secondExpression = copy arena.nodes[index].secondExpression;
+    fillOptionalDefaultArguments(inout secondExpression, entries, calls);
+    arena.nodes[index].secondExpression = secondExpression;
+    index = index + 1;
+  }
+}
+
+function fillOptionalDefaultArguments(
+  inout value: Option<ExpressionSyntax>,
+  in entries: Array<ModuleDefaultArguments>,
+  in calls: Map<usize, usize>
+): void {
+  const omits = match (in value) {
+    some(expression) => treeOmitsDefaults(expression, calls);
+    none => false;
+  };
+  if (!omits) return;
+  let expression = match (in value) {
+    some(expression) => copy expression;
+    none => return;
+  };
+  fillExpressionDefaultArguments(inout expression, entries, calls);
+  value = Option.some(expression);
+}
+
+function fillExpressionDefaultArguments(
+  inout syntax: ExpressionSyntax,
+  in entries: Array<ModuleDefaultArguments>,
+  in calls: Map<usize, usize>
+): void {
+  if (!treeOmitsDefaults(syntax, calls)) return;
+  let tree = match (in syntax.tree) {
+    some(tree) => copy tree;
+    none => return;
+  };
+  const parsedCount = tree.nodes.length;
+  let index: usize = 0;
+  while (index < parsedCount) {
+    const endOffset = tree.nodes[index].endOffset;
+    if (tree.nodes[index].kind == ExpressionKind.callExpression && endOffset > 0) {
+      const found = calls.get(endOffset);
+      const entryIndex: usize = match (in found) {
+        some(value) => value;
+        none => entries.length;
+      };
+      if (entryIndex < entries.length) {
+        const entry = view entries[entryIndex];
+        let position: usize = 0;
+        while (position < entry.helpers.length) {
+          const argument = tree.nodes.length;
+          // At the call's `)`, where no parsed expression starts.
+          tree.nodes.push(ExpressionNode({
+            kind: ExpressionKind.defaultArgumentExpression,
+            value: copy entry.helpers[position],
+            optionalAccess: false,
+            children: Array<usize>(),
+            statements: Array<usize>(),
+            labels: Array<String>(),
+            typeReferences: Array<TypeReference>(),
+            offset: endOffset - 1,
+            line: tree.nodes[index].line,
+            column: tree.nodes[index].column,
+            syntheticType: copy entry.types[position],
+          }));
+          tree.nodes[index].children.push(argument);
+          tree.nodes[index].labels.push("");
+          position = position + 1;
+        }
+      }
+    }
+    index = index + 1;
+  }
+  syntax.tree = Option.some(tree);
+}
+
+function treeOmitsDefaults(in syntax: ExpressionSyntax, in calls: Map<usize, usize>): boolean {
+  return match (in syntax.tree) {
+    some(tree) => {
+      for (const node of tree.nodes) {
+        if (node.kind == ExpressionKind.callExpression && node.endOffset > 0 && calls.has(node.endOffset)) return true;
+      }
+      return false;
+    }
+    none => false;
+  };
 }
 
 // The last source position a body records evidence at.
