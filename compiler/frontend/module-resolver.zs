@@ -18210,6 +18210,11 @@ function validateExpressionTypesAndLocals(
             field.line, field.column);
         }
       }
+      for (const method of aggregate.methods) {
+        if (method.staticMethod || method.receiverMode != ReceiverMode.move) continue;
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          "class methods cannot declare `move this`; ARC references may have aliases", method.line, method.column);
+      }
     }
   }
   for (const aggregate of module.program.aggregates) {

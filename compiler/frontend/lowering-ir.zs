@@ -85,6 +85,7 @@ import {
   rebaseTypeName,
   semanticTypeIdentity,
   sourceTypeDisplayName,
+  symbolIsZTrait,
   transparentTypeName,
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
@@ -157,6 +158,9 @@ export enum LoweredTypeKind {
   functionType,
   // A synchronous Generator<Y, R, E> handle, named by its step type.
   generatorType,
+  // A Z trait used as a value: `{ data, vtable }`, owning a class reference
+  // or a boxed struct whose concrete type is chosen at run time.
+  traitType,
 }
 
 export struct LoweredType {
@@ -265,6 +269,19 @@ export struct LoweredParameter {
   mode: LoweredParameterMode;
 }
 
+// One dispatchable requirement of a trait used as a value.
+export struct LoweredTraitRequirement {
+  name: String;
+  receiverMode: LoweredParameterMode;
+  parameters: Array<LoweredParameter>;
+  returnType: LoweredType;
+}
+
+export struct LoweredTrait {
+  name: String;
+  requirements: Array<LoweredTraitRequirement>;
+}
+
 export enum LoweredExpressionKind {
   localValue,
   foreignValue,
@@ -349,6 +366,10 @@ export enum LoweredExpressionKind {
   objectiveCStringToZ,
   objectiveCProtocolAdapter,
   objectiveCSelectorReference,
+  // An implementor converted to a trait value. value: the trait; labels:
+  // implementor, "owned" (moved in: boxed struct or class reference) or
+  // "view" (a borrowed place, never dropped), and "struct" or "class".
+  traitValue,
   objectiveCSelectorTarget,
   objectiveCConnection,
   objectiveCRegistration,
@@ -758,6 +779,7 @@ export struct LoweredProgram {
   functions: Array<LoweredFunction>;
   // Native spellings of the C++ value types the program uses.
   cxxValueTypes: Array<String> = Array<String>();
+  traits: Array<LoweredTrait> = Array<LoweredTrait>();
 }
 
 function collectForeignResources(
@@ -803,7 +825,7 @@ function objectiveCRegistrationHelperName(
   return `z_stage1_objc_register_${moduleIndex}_${offset}`;
 }
 
-function userMethodTarget(in owner: String, in method: String, in suffix: String): String {
+export function userMethodTarget(in owner: String, in method: String, in suffix: String): String {
   // Keep user methods out of the generated ownership-helper namespace. The
   // prefix is escaped too, so a source method cannot alias an escaped method.
   const protectedName = method == "new" || method == "deinit"
@@ -4241,6 +4263,12 @@ function lowerTypeName(
     });
     none => {}
   }
+  for (const traitDeclaration of program.traits) {
+    if (traitDeclaration.name == name) return LoweredType({
+      kind: LoweredTypeKind.traitType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+  }
   throw `native local lowering could not resolve type ${name}`;
 }
 
@@ -4981,6 +5009,7 @@ function typeNeedsCleanup(in program: Program, in type: LoweredType): boolean {
     || type.kind == LoweredTypeKind.arenaType
     || type.kind == LoweredTypeKind.functionType
     || type.kind == LoweredTypeKind.generatorType
+    || type.kind == LoweredTypeKind.traitType
   ) return true;
   if (type.kind == LoweredTypeKind.fixedArrayType) {
     match (intrinsicFixedArrayElementIdentity(type.name)) {
@@ -5194,6 +5223,7 @@ function moduleTypeNeedsCleanupDepth(
     || type.kind == LoweredTypeKind.arenaType
     || type.kind == LoweredTypeKind.functionType
     || type.kind == LoweredTypeKind.generatorType
+    || type.kind == LoweredTypeKind.traitType
   ) return true;
   if (type.kind == LoweredTypeKind.fixedArrayType) {
     match (intrinsicFixedArrayElementIdentity(type.name)) {
@@ -8651,6 +8681,13 @@ function lendTemporaryArgument(
       closureType, Array<usize>(value), Array<String>()
     );
   }
+  // A trait value made for the call is held, and dropped, by the caller.
+  if (output[value].kind == LoweredExpressionKind.traitValue && output[value].labels.length == 3
+    && output[value].labels[1] == "owned") {
+    const traitName = copy output[value].value;
+    return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+      traitName, Array<usize>(value), Array<String>());
+  }
   if (output[value].kind == LoweredExpressionKind.weakValue) {
     // Only a borrowed parameter leaves a fresh handle owned by the caller.
     // A value parameter takes ownership and performs its own cleanup;
@@ -9178,6 +9215,8 @@ function wrapOwnedStorageZType(
   if (!moduleTypeNeedsCleanup(program, importedTypes, payloadType)) {
     return value;
   }
+  // A conversion already moved or retained its implementor.
+  if (output[value].kind == LoweredExpressionKind.traitValue) return value;
   if (tree.nodes[input].kind == ExpressionKind.conditionalExpression
     && tree.nodes[input].children.length == 3
     && output[value].kind == LoweredExpressionKind.conditionalValue
@@ -18228,6 +18267,11 @@ function lowerExpressionNode(
             // inherit a same-named owner's move flag from another scope.
             const elementTypeName = receiverType.name.copyBytes(10, receiverType.name.byteLength);
             let argument: usize = 0;
+            let traitElement = false;
+            match (expectedTraitType(program, importedTypes, elementTypeName)) {
+              some(_) => traitElement = true;
+              none => {}
+            }
             if (
               buildsBareOption(tree, argumentInput)
               // A closure literal is built from the element's function type.
@@ -18235,6 +18279,8 @@ function lowerExpressionNode(
               // So is the value of a function named by an identifier.
               || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                 argumentInput, elementTypeName)
+              // An implementor becomes the trait value the array holds.
+              || traitElement
             ) {
               argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                 argumentInput, elementTypeName, inout output);
@@ -19660,8 +19706,16 @@ function lowerExpressionNode(
         receiverType.kind != LoweredTypeKind.structType
         && receiverType.kind != LoweredTypeKind.classType
         && receiverType.kind != LoweredTypeKind.foreignObjCType
+        && receiverType.kind != LoweredTypeKind.traitType
       ) {
         throw `native method-call lowering requires a concrete struct or class receiver, found ${receiverTypeName}`;
+      }
+      if (receiverType.kind == LoweredTypeKind.traitType) {
+        // Lowerability reports these first; trait value layouts have no slot for them.
+        const traitCall = resolvedCallResolutionIndex(evidence, tree, index);
+        if (traitCall < evidence.callResolutions.length && evidence.callResolutions[traitCall].asynchronous) {
+          throw `native trait value lowering has no dispatch slot for ${receiverTypeName}.${sourceMethodName}`;
+        }
       }
       const receiverMode = resolvedCallReceiverMode(
         evidence,
@@ -19748,7 +19802,20 @@ function lowerExpressionNode(
         let value: usize = 0;
         // Method arguments need the same contextual lowering as ordinary
         // calls, including named callbacks and other expected-type values.
-        if (parameterTypes.length >= argument) value = try lowerExpressionExpected(
+        // A stored implementor lent to an `in` trait parameter is viewed, not moved.
+        let lentTraitPlace = false;
+        if (parameterTypes.length >= argument && parameterModes.length >= argument
+          && parameterModes[argument - 1] == "in" && expressionBorrowsStoredReference(tree, argumentInput)) {
+          match (expectedTraitType(program, importedTypes, parameterTypes[argument - 1])) {
+            some(_) => lentTraitPlace = true;
+            none => {}
+          }
+        }
+        if (lentTraitPlace) {
+          value = try lowerExpression(program, importedTypes, evidence, tree, argumentInput, inout output);
+          value = lendTraitView(program, importedTypes, evidence, tree, argumentInput,
+            parameterTypes[argument - 1], value, inout output);
+        } else if (parameterTypes.length >= argument) value = try lowerExpressionExpected(
           program,
           importedTypes,
           evidence,
@@ -20142,6 +20209,10 @@ function lowerExpressionNode(
         argumentInput,
         inout output
       );
+      if (borrowedPlace && parameterTypes.length >= argument && parameterModes[argument - 1] == "in") {
+        value = lendTraitView(program, importedTypes, evidence, tree, argumentInput,
+          parameterTypes[argument - 1], value, inout output);
+      }
       if (parameterTypes.length >= argument) {
         const expectedTypeName = resolvedLocalTypeAlias(program, parameterTypes[argument - 1]);
         if (output[value].kind == LoweredExpressionKind.localValue
@@ -21311,6 +21382,116 @@ function namesFunctionForFunctionType(
   }
 }
 
+// The trait an expected type names, when it is a Z trait value. A nullable or
+// view spelling is not a bare trait value.
+function expectedTraitType(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in expectedTypeName: String
+): Option<LoweredType> {
+  const nullableTarget = nullableTargetType(expectedTypeName);
+  if (expectedTypeName.byteLength == 0 || nullableTarget.byteLength > 0
+    || stringStartsWith(expectedTypeName, "view ") || stringStartsWith(expectedTypeName, "readonly ")) {
+    return Option<LoweredType>.none;
+  }
+  let anyTrait = program.traits.length > 0;
+  for (const imported of importedTypes) {
+    if (imported.kind == LoweredTypeKind.traitType) anyTrait = true;
+  }
+  if (!anyTrait) return Option<LoweredType>.none;
+  return match (attempt lowerModuleTypeName(program, importedTypes, expectedTypeName)) {
+    success(type) => type.kind == LoweredTypeKind.traitType ? Option.some(type) : Option<LoweredType>.none;
+    failure(_) => Option<LoweredType>.none;
+  };
+}
+
+// The struct or class a value widens from when it becomes a trait value; none
+// when it is already a value of the trait.
+function traitImplementorType(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): Option<LoweredType> {
+  // A call's own result type: checking records the widened type for the call.
+  let actualType = Option<String>.none;
+  if (tree.nodes[index].kind == ExpressionKind.callExpression) actualType = resolvedCallReturnTypeName(evidence, tree, index);
+  let callTyped = false;
+  match (in actualType) {
+    some(_) => callTyped = true;
+    none => {}
+  }
+  if (!callTyped) actualType = evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index);
+  // A construction has no call evidence: its type is the one it names.
+  let constructionTyped = false;
+  match (in actualType) {
+    some(_) => constructionTyped = true;
+    none => {}
+  }
+  if (!constructionTyped && tree.nodes[index].kind == ExpressionKind.newExpression) {
+    actualType = Option.some(copy tree.nodes[index].value);
+  } else if (!constructionTyped && tree.nodes[index].kind == ExpressionKind.callExpression
+    && tree.nodes[index].children.length > 0) {
+    const callee = tree.nodes[index].children[0];
+    if (tree.nodes[callee].kind == ExpressionKind.identifierExpression) {
+      actualType = Option.some(copy tree.nodes[callee].value);
+    } else if (tree.nodes[callee].kind == ExpressionKind.memberExpression && tree.nodes[callee].children.length == 1
+      && tree.nodes[tree.nodes[callee].children[0]].kind == ExpressionKind.identifierExpression) {
+      actualType = Option.some(`${tree.nodes[tree.nodes[callee].children[0]].value}.${tree.nodes[callee].value}`);
+    }
+  }
+  match (in actualType) {
+    some(actualName) => match (attempt lowerModuleTypeName(program, importedTypes, actualName)) {
+      success(actual) => {
+        if (actual.kind == LoweredTypeKind.structType || actual.kind == LoweredTypeKind.classType) {
+          return Option.some(actual);
+        }
+      }
+      failure(_) => {}
+    }
+    none => {}
+  }
+  return Option<LoweredType>.none;
+}
+
+function pushTraitValue(
+  in traitType: LoweredType,
+  in implementor: LoweredType,
+  in mode: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  let labels = Array<String>();
+  labels.push(copy implementor.name);
+  labels.push(copy mode);
+  labels.push(implementor.kind == LoweredTypeKind.classType ? "class" : "struct");
+  return pushExpression(inout output, LoweredExpressionKind.traitValue, traitType.name,
+    Array<usize>(value), labels);
+}
+
+// A stored implementor lent to an `in` parameter of trait type: a view of its
+// storage with its vtable, which the callee never drops. `value` otherwise.
+function lendTraitView(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  in parameterTypeName: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  match (expectedTraitType(program, importedTypes, parameterTypeName)) {
+    some(traitType) => match (traitImplementorType(program, importedTypes, evidence, tree, argumentInput)) {
+      some(implementor) => return pushTraitValue(traitType, implementor, "view", value, inout output);
+      none => {}
+    }
+    none => {}
+  }
+  return value;
+}
+
 function lowerExpressionExpected(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -21328,6 +21509,19 @@ function lowerExpressionExpected(
     some(target) => return try lowerExpressionExpected(
       program, importedTypes, evidence, tree, index, target, inout output
     );
+    none => {}
+  }
+  // An implementor where a trait value is expected moves into the trait value:
+  // a class reference as it is, a struct into a box.
+  match (expectedTraitType(program, importedTypes, expectedTypeName)) {
+    some(traitType) => match (traitImplementorType(program, importedTypes, evidence, tree, index)) {
+      some(implementor) => {
+        const inner = try lowerExpression(program, importedTypes, evidence, tree, index, inout output);
+        const owned = wrapOwnedStorageType(program, importedTypes, tree, index, implementor, inner, inout output);
+        return pushTraitValue(traitType, implementor, "owned", owned, inout output);
+      }
+      none => {}
+    }
     none => {}
   }
   // A string literal where C text is expected is the literal's own static,
@@ -35417,6 +35611,9 @@ function programTypeCount(in program: Program, in name: String): usize {
   for (const declaration of program.enums) {
     if (declaration.name == name) count = count + 1;
   }
+  for (const declaration of program.traits) {
+    if (declaration.name == name) count = count + 1;
+  }
   return count;
 }
 
@@ -35433,6 +35630,7 @@ function collisionSafePrivateTypeNames(
         declaration.kind != DeclarationKind.structDeclaration
         && declaration.kind != DeclarationKind.classDeclaration
         && declaration.kind != DeclarationKind.enumDeclaration
+        && declaration.kind != DeclarationKind.traitDeclaration
       ) continue;
       if (containsName(names, declaration.name)) continue;
       let count: usize = 0;
@@ -38013,6 +38211,28 @@ function importedTypesForModule(
         }
         none => {}
       }
+    } else if (symbolIsZTrait(graph.modules[targetModule].symbols[targetSymbol])) {
+      const targetName = privateTypeNeedsMangle(
+        privateTypeCollisionNames,
+        graph.modules[targetModule].symbols[targetSymbol].name
+      )
+        ? emittedPrivateTypeName(targetModule, graph.modules[targetModule].symbols[targetSymbol].name)
+        : copy graph.modules[targetModule].symbols[targetSymbol].name;
+      types.push(LoweredImportedType({
+        localName: copy symbol.name,
+        targetName,
+        nativeTypeName: "",
+        kind: LoweredTypeKind.traitType,
+        executorBound: false,
+        threadShareable: false,
+        workerDestructible: false,
+        needsDeinit: true,
+        resourceRelease: "",
+        fields: Array<LoweredField>(),
+        variants: Array<LoweredVariant>(),
+        payloadBearing: false,
+        underlyingType: "",
+      }));
     }
   }
   for (const symbol of graph.modules[moduleIndex].symbols) {
@@ -38137,6 +38357,23 @@ function importedTypesForModule(
           }
           none => {}
         }
+      } else if (symbolIsZTrait(symbol)) {
+        types.push(LoweredImportedType({
+          localName: copy visibleName,
+          targetName: copy visibleName,
+          nativeTypeName: "",
+          kind: LoweredTypeKind.traitType,
+          executorBound: false,
+          threadShareable: false,
+          workerDestructible: false,
+          needsDeinit: true,
+          resourceRelease: "",
+          fields: Array<LoweredField>(),
+          variants: Array<LoweredVariant>(),
+          payloadBearing: false,
+          underlyingType: "",
+        }));
+        availableTypeNames.add(copy visibleName);
       }
     }
   }
@@ -39695,6 +39932,77 @@ function appendPrivateTypeAliases(
       payloadBearing: false,
       underlyingType: "",
     }));
+  }
+  for (const declaration of program.traits) {
+    if (!privateTypeNeedsMangle(privateTypeCollisionNames, declaration.name)) continue;
+    importedTypes.push(LoweredImportedType({
+      localName: copy declaration.name,
+      targetName: emittedPrivateTypeName(moduleIndex, declaration.name),
+      nativeTypeName: "",
+      kind: LoweredTypeKind.traitType,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: true,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    }));
+  }
+}
+
+// The value layout of each of a module's traits: a vtable slot per requirement
+// a trait value can call. Static, generic, and async requirements have no slot;
+// a throwing one returns its Result, as the implementor's method does.
+// shortcut: generic traits get no layout yet; trait-values slice 3 adds one per
+// specialization.
+function appendLoweredTraits(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  inout enums: Array<LoweredEnum>,
+  inout traits: Array<LoweredTrait>
+): void throws String {
+  for (const declaration of program.traits) {
+    if (declaration.typeParameters.length > 0) continue;
+    const traitType = try lowerModuleTypeName(program, importedTypes, declaration.name);
+    let requirements = Array<LoweredTraitRequirement>();
+    for (const method of declaration.methods) {
+      if (method.staticMethod || method.asynchronous || method.typeParameters.length > 0) continue;
+      let returnTypeName = copy method.returnType.name;
+      match (in method.errorType) {
+        some(errorType) => {
+          returnTypeName = `Result<${method.returnType.name}, ${errorType.name}>`;
+          match (try intrinsicResultDeclaration(program, importedTypes, returnTypeName)) {
+            some(result) => {
+              let registered = false;
+              for (const existing of enums) {
+                if (existing.name == result.name) registered = true;
+              }
+              if (!registered) enums.push(move result);
+            }
+            none => {}
+          }
+        }
+        none => {}
+      }
+      let parameters = Array<LoweredParameter>();
+      for (const parameter of method.parameters) {
+        parameters.push(LoweredParameter({
+          name: copy parameter.name,
+          type: try lowerModuleType(program, importedTypes, parameter.type),
+          mode: lowerParameterMode(parameter.mode),
+        }));
+      }
+      requirements.push(LoweredTraitRequirement({
+        name: copy method.name,
+        receiverMode: lowerReceiverMode(method.receiverMode),
+        parameters,
+        returnType: try lowerModuleTypeName(program, importedTypes, returnTypeName),
+      }));
+    }
+    traits.push(LoweredTrait({ name: copy traitType.name, requirements }));
   }
 }
 
@@ -41375,6 +41683,8 @@ function lowerProgramUnchecked(
     inout enums,
     inout functions
   );
+  let traits = Array<LoweredTrait>();
+  try appendLoweredTraits(program, importedTypes, inout enums, inout traits);
   rewriteNativeCExportCallTargets(inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
@@ -41401,6 +41711,7 @@ function lowerProgramUnchecked(
     enums,
     functions,
     cxxValueTypes: cxxValueNames,
+    traits,
   });
 }
 
@@ -42146,6 +42457,7 @@ function lowerModulesIncludingTests(
   // once, preserving first-declaration order; local imports still take
   // precedence when each module extends its own lowering table.
   const graphObjectiveCTypes = try graphObjectiveCTypesForLowering(graph);
+  let traits = Array<LoweredTrait>();
   for (const moduleIndex of graph.dependencyOrder) {
     const importedTypesOutcome = attempt importedTypesForModule(
       parsed[moduleIndex].program,
@@ -42260,6 +42572,12 @@ function lowerModulesIncludingTests(
         );
         throw `${path}: ${message}`;
       }
+    }
+    const traitsOutcome = attempt appendLoweredTraits(parsed[moduleIndex].program, importedTypes, inout enums,
+      inout traits);
+    match (traitsOutcome) {
+      success => {}
+      failure(message) => throw `${parsed[moduleIndex].path}: trait value layout: ${message}`;
     }
     let planIndex: usize = 0;
     while (planIndex < objectiveCSubclasses.length) {
@@ -42468,6 +42786,7 @@ function lowerModulesIncludingTests(
   markCxxMovedLocals(inout functions);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
   return LoweredProgram({
+    traits,
     foreignHeaders,
     foreignFunctions,
     foreignResources,

@@ -22,6 +22,8 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   LoweredStatement,
   LoweredStatementKind,
   LoweredStruct,
+  LoweredTrait,
+  LoweredTraitRequirement,
   LoweredType,
   LoweredTypeKind,
   lowerModules,
@@ -32,6 +34,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   viewPayloadLoadsAsValue,
   decodedObjCProtocolIdentity,
   asyncFrameLocalRoots,
+  userMethodTarget,
 } from "./lowering-ir.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import { Program } from "./parser.zs";
@@ -115,6 +118,7 @@ function cType(in type: LoweredType): String throws String {
     || type.kind == LoweredTypeKind.generatorType
   ) return `Z_${type.name}`;
   if (type.kind == LoweredTypeKind.enumType) return `Z_${type.name}`;
+  if (type.kind == LoweredTypeKind.traitType) return `Z_${type.name}`;
   if (type.kind == LoweredTypeKind.foreignEnumType) {
     return type.name.copyBytes(0, type.name.byteLength);
   }
@@ -4055,6 +4059,9 @@ function loweredTypeForIdentity(
       name: identity.copyBytes(0, identity.byteLength),
     });
   }
+  for (const declaration of program.traits) {
+    if (declaration.name == identity) return LoweredType({ kind: LoweredTypeKind.traitType, name: copy identity });
+  }
   // A function value, such as one a lock callback or a worker captures.
   for (const declaration of program.functionTypes) {
     if (declaration.name == identity) return LoweredType({
@@ -5584,6 +5591,10 @@ function appendExpression(
   in declaration: LoweredFunction,
   index: usize
 ): void throws String {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.traitValue) {
+    try appendTraitValue(inout output, declaration, index);
+    return;
+  }
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.foreignCallbackValue
@@ -8510,8 +8521,10 @@ function appendBorrowedTemporaryInitializers(
     )
     && !stringStartsWith(declaration.expressions[index].value, "Function_")
     && !(declaration.expressions[index].children.length == 1
-      && declaration.expressions[declaration.expressions[index].children[0]].kind
-        == LoweredExpressionKind.structValue)
+      && (declaration.expressions[declaration.expressions[index].children[0]].kind
+          == LoweredExpressionKind.structValue
+        || declaration.expressions[declaration.expressions[index].children[0]].kind
+          == LoweredExpressionKind.traitValue))
     && !(declaration.expressions[index].labels.length == 1
       && (declaration.expressions[index].labels[0] == "discarded"
         || declaration.expressions[index].labels[0] == "cleanup-free"))
@@ -9161,7 +9174,8 @@ function appendLocalStatementStorage(
         && storageType.kind != LoweredTypeKind.channelEndpointType
         && storageType.kind != LoweredTypeKind.taskType
         && storageType.kind != LoweredTypeKind.functionType
-        && storageType.kind != LoweredTypeKind.generatorType;
+        && storageType.kind != LoweredTypeKind.generatorType
+        && storageType.kind != LoweredTypeKind.traitType;
     }
     none => false;
   };
@@ -26988,6 +27002,7 @@ function loweredTypeNeedsDeinit(
     || type.kind == LoweredTypeKind.arenaType
     || type.kind == LoweredTypeKind.functionType
     || type.kind == LoweredTypeKind.generatorType
+    || type.kind == LoweredTypeKind.traitType
   ) return true;
   if (type.kind == LoweredTypeKind.fixedArrayType) {
     match (loweredFixedArrayIndex(program, type.name)) {
@@ -27941,6 +27956,194 @@ function appendFunctionTypeHelpers(
   }
 }
 
+// A trait value: `data` is a class reference or a boxed struct the value
+// owns (or, lent to an `in` parameter, a place it views), and `vtable` holds
+// its implementor's drop and one entry per callable requirement.
+struct TraitImplementationUse {
+  traitName: String;
+  implementor: String;
+  classImplementor: boolean;
+}
+
+function traitParameterCType(in parameter: LoweredParameter): String throws String {
+  const type = try cType(parameter.type);
+  if (parameter.mode == LoweredParameterMode.input && parameter.type.kind == LoweredTypeKind.foreignObjCType) return type;
+  if (parameter.mode == LoweredParameterMode.input) return `${type} const *`;
+  if (parameter.mode != LoweredParameterMode.value) return `${type}${parameterSlotPointer(parameter.type)}`;
+  return type;
+}
+
+function traitReceiverCType(in requirement: LoweredTraitRequirement): String {
+  return requirement.receiverMode == LoweredParameterMode.input ? "const void *" : "void *";
+}
+
+function appendTraitVtableTypes(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+  for (const declaration of program.traits) {
+    output.append(`struct Z_${declaration.name}__vtable {\n  void (*drop)(void *data);\n`);
+    for (const requirement of declaration.requirements) {
+      const returnType = try cType(requirement.returnType);
+      output.append(`  ${returnType} (*req_${requirement.name})(${traitReceiverCType(requirement)}`);
+      for (const parameter of requirement.parameters) {
+        const parameterType = try traitParameterCType(parameter);
+        output.append(`, ${parameterType}`);
+      }
+      output.append(");\n");
+    }
+    output.append("};\n\n");
+  }
+}
+
+function collectTraitImplementations(in program: LoweredProgram): Array<TraitImplementationUse> {
+  let uses = Array<TraitImplementationUse>();
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind != LoweredExpressionKind.traitValue || expression.labels.length != 3) continue;
+      let seen = false;
+      for (const use of uses) {
+        if (use.traitName == expression.value && use.implementor == expression.labels[0]) seen = true;
+      }
+      if (!seen) uses.push(TraitImplementationUse({
+        traitName: copy expression.value,
+        implementor: copy expression.labels[0],
+        classImplementor: expression.labels[2] == "class",
+      }));
+    }
+  }
+  return uses;
+}
+
+// The arguments a dispatch helper or thunk forwards: `, p0, p1`.
+function appendTraitForwardedArguments(inout output: TextBuffer, in requirement: LoweredTraitRequirement): void {
+  let index: usize = 0;
+  while (index < requirement.parameters.length) {
+    output.append(`, p${index}`);
+    index = index + 1;
+  }
+}
+
+function appendTraitParameterDeclarations(
+  inout output: TextBuffer,
+  in requirement: LoweredTraitRequirement
+): void throws String {
+  let index: usize = 0;
+  while (index < requirement.parameters.length) {
+    const parameterType = try traitParameterCType(requirement.parameters[index]);
+    output.append(`, ${parameterType} p${index}`);
+    index = index + 1;
+  }
+}
+
+function appendTraitDeinitPrototypes(inout output: TextBuffer, in program: LoweredProgram): void {
+  for (const declaration of program.traits) {
+    output.append(`static __attribute__((unused)) void Z_${declaration.name}_deinit(Z_${declaration.name} *self);\n`);
+  }
+}
+
+// Each trait's deinit and dispatch helpers, then, per implementor converted to
+// it, the thunks, vtable, and box its trait values use.
+function appendTraitRuntime(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+  for (const declaration of program.traits) {
+    const name = copy declaration.name;
+    output.append(`static __attribute__((unused)) void Z_${name}_deinit(Z_${name} *self) {\n`);
+    output.append("  if (self->vtable != NULL) self->vtable->drop(self->data);\n  self->data = NULL;\n  self->vtable = NULL;\n}\n\n");
+    for (const requirement of declaration.requirements) {
+      const returnType = try cType(requirement.returnType);
+      const helper = userMethodTarget(name, requirement.name, "");
+      const returns = requirement.returnType.kind == LoweredTypeKind.voidType ? "" : "return ";
+      output.append(`static inline __attribute__((unused)) ${returnType} ${helper}(`);
+      if (requirement.receiverMode == LoweredParameterMode.value) output.append(`Z_${name} self`);
+      else if (requirement.receiverMode == LoweredParameterMode.input) output.append(`const Z_${name} *self`);
+      else output.append(`Z_${name} *self`);
+      try appendTraitParameterDeclarations(inout output, requirement);
+      const access = requirement.receiverMode == LoweredParameterMode.value ? "self." : "self->";
+      output.append(`) {\n  ${returns}${access}vtable->req_${requirement.name}(${access}data`);
+      appendTraitForwardedArguments(inout output, requirement);
+      output.append(");\n}\n\n");
+    }
+  }
+  const uses = collectTraitImplementations(program);
+  for (const use of uses) {
+    let found = false;
+    for (const declaration of program.traits) {
+      if (declaration.name != use.traitName) continue;
+      found = true;
+      try appendTraitImplementation(inout output, program, declaration, use);
+    }
+    if (!found) throw `native C emission has no layout for trait ${use.traitName}`;
+  }
+}
+
+function appendTraitImplementation(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredTrait,
+  in use: TraitImplementationUse
+): void throws String {
+  const prefix = `Z_${use.traitName}__${use.implementor}`;
+  const implementorType = `Z_${use.implementor}`;
+  output.append(`static void ${prefix}_drop(void *data) {\n`);
+  if (use.classImplementor) {
+    output.append(`  ${implementorType}_release((${implementorType} *)data);\n`);
+  } else {
+    const valueType = LoweredType({ kind: LoweredTypeKind.structType, name: copy use.implementor });
+    if (loweredTypeNeedsDeinit(program, valueType)) output.append(`  ${implementorType}_deinit((${implementorType} *)data);\n`);
+    output.append("  free(data);\n");
+  }
+  output.append("}\n\n");
+  for (const requirement of declaration.requirements) {
+    const returnType = try cType(requirement.returnType);
+    const target = userMethodTarget(use.implementor, requirement.name, "");
+    const returns = requirement.returnType.kind == LoweredTypeKind.voidType ? "" : "return ";
+    output.append(`static ${returnType} ${prefix}_${requirement.name}(${traitReceiverCType(requirement)}data`);
+    try appendTraitParameterDeclarations(inout output, requirement);
+    output.append(") {\n");
+    if (requirement.receiverMode == LoweredParameterMode.value) {
+      if (use.classImplementor) {
+        throw `native C emission cannot dispatch the consuming requirement ${use.traitName}.${requirement.name} to class ${use.implementor}`;
+      }
+      // The call consumes the trait value: the struct leaves its box.
+      output.append(`  ${implementorType} value = *(${implementorType} *)data;\n  free(data);\n  ${returns}${target}(value`);
+    } else {
+      const constness = requirement.receiverMode == LoweredParameterMode.input ? "const " : "";
+      output.append(`  ${returns}${target}((${constness}${implementorType} *)data`);
+    }
+    appendTraitForwardedArguments(inout output, requirement);
+    output.append(");\n}\n\n");
+  }
+  output.append(`static const Z_${use.traitName}__vtable ${prefix}_vtable = { ${prefix}_drop`);
+  for (const requirement of declaration.requirements) {
+    output.append(`, ${prefix}_${requirement.name}`);
+  }
+  output.append(" };\n\n");
+  if (use.classImplementor) return;
+  // Zeroed storage, then an assignment: under ARC the box retains the struct's
+  // object fields before the parameter's copy releases them.
+  output.append(`static __attribute__((unused)) Z_${use.traitName} ${prefix}_box(${implementorType} value) {\n`);
+  output.append(`  ${implementorType} *data = (${implementorType} *)calloc(1, sizeof(${implementorType}));\n`);
+  output.append(`  if (data == NULL) abort();\n  *data = value;\n  return (Z_${use.traitName}){ data, &${prefix}_vtable };\n}\n\n`);
+}
+
+// `traitValue`: an implementor as a trait value, boxed or viewed.
+function appendTraitValue(inout output: TextBuffer, in declaration: LoweredFunction, index: usize): void throws String {
+  const expression = view declaration.expressions[index];
+  if (expression.labels.length != 3 || expression.children.length != 1) {
+    throw "native C emission received a malformed trait value";
+  }
+  const prefix = `Z_${expression.value}__${expression.labels[0]}`;
+  const owned = expression.labels[1] == "owned";
+  const classImplementor = expression.labels[2] == "class";
+  if (owned && !classImplementor) {
+    output.append(`${prefix}_box(`);
+    try appendExpression(inout output, declaration, expression.children[0]);
+    output.append(")");
+    return;
+  }
+  output.append(`((Z_${expression.value}){ (void *)`);
+  output.append(classImplementor ? "(" : "&(");
+  try appendExpression(inout output, declaration, expression.children[0]);
+  output.append(`), &${prefix}_vtable })`);
+}
+
 function appendTypeDefinitions(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -28262,11 +28465,17 @@ function appendTypeDefinitions(
     output.append(declaration.name);
     output.append(";\n");
   }
+  // A trait value is two pointers, complete before any type that holds one.
+  for (const declaration of program.traits) {
+    output.append(`typedef struct Z_${declaration.name}__vtable Z_${declaration.name}__vtable;\n`);
+    output.append(`typedef struct Z_${declaration.name} { void *data; const Z_${declaration.name}__vtable *vtable; } Z_${declaration.name};\n`);
+  }
   if (
     program.structs.length > 0
     || program.fixedArrays.length > 0
     || program.enums.length > 0
     || program.functionTypes.length > 0
+    || program.traits.length > 0
   ) output.append("\n");
   let enumIndex: usize = 0;
   while (enumIndex < program.enums.length) {
@@ -28384,6 +28593,7 @@ function appendTypeDefinitions(
     output.append(valueName);
     output.append(";\n\n");
   }
+  try appendTraitVtableTypes(inout output, program);
 }
 
 function loweredIntrinsicIdentity(in type: LoweredType): String throws String {
@@ -28408,6 +28618,7 @@ function loweredIntrinsicIdentity(in type: LoweredType): String throws String {
     type.kind == LoweredTypeKind.structType
     || type.kind == LoweredTypeKind.classType
     || type.kind == LoweredTypeKind.enumType
+    || type.kind == LoweredTypeKind.traitType
   ) return type.name.copyBytes(0, type.name.byteLength);
   // A foreign record or C++ value: lowering's escaped identity, so the names
   // of its Option types agree with lowering.
@@ -31986,6 +32197,7 @@ function emitLoweredC(
       output.append(`static inline __attribute__((unused)) Z_${declaration.name} Z_${declaration.name}_retain(Z_${declaration.name} value);\n`);
     }
   }
+  appendTraitDeinitPrototypes(inout output, program);
   output.append("\n");
   try appendThreadTaskRuntime(inout output, program);
   appendEmbeddedBytesDefinitions(inout output, program);
@@ -32084,6 +32296,7 @@ function emitLoweredC(
   try appendMutexWithLockHelpers(inout output, program, true);
   try appendChannelRuntime(inout output, program, true);
   try appendClassAndOnceRuntime(inout output, program);
+  try appendTraitRuntime(inout output, program);
   for (const declaration of program.slices) {
     const elementType = try cType(declaration.elementType);
     const objectiveCElements = declaration.elementType.kind

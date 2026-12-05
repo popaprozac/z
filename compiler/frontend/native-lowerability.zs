@@ -278,15 +278,21 @@ function validateNativeCollectionTypeName(
   }
 }
 
-// The trait value named anywhere in a type, or "". Trait values type-check
-// natively; their vtables and boxes are the next lowering tier.
+// The generic trait value named anywhere in a type, or "".
+// shortcut: a generic trait has no value layout yet; trait-values slice 3 adds
+// one per specialization.
 function traitValueTypeIn(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in name: String
 ): String {
   if (name.byteLength == 0) return "";
-  if (typeIsZTrait(modules, moduleIndex, name)) return copy name;
+  if (typeIsZTrait(modules, moduleIndex, name)) {
+    return match (genericTypeShape(name)) {
+      some(_) => copy name;
+      none => "";
+    };
+  }
   const nullableTarget = nullableTargetType(name);
   if (nullableTarget.byteLength > 0) return traitValueTypeIn(modules, moduleIndex, nullableTarget);
   if (stringStartsWith(name, "view ")) {
@@ -2588,6 +2594,61 @@ function validateLentSliceCalls(
   }
 }
 
+function validateTraitValueAsyncCalls(
+  in path: String,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in body: StatementArena
+): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          let index: usize = 0;
+          while (index < tree.nodes.length) {
+            if (tree.nodes[index].kind == ExpressionKind.callExpression) {
+              try validateTraitValueAsyncCall(path, graph, moduleIndex, tree, index);
+            }
+            index = index + 1;
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+}
+
+// An async requirement has no vtable slot: a trait value's dispatch is a
+// direct call, and an awaited call needs its implementor's frame.
+function validateTraitValueAsyncCall(
+  in path: String,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize
+): void throws ModuleResolveError {
+  if (moduleIndex >= graph.modules.length || tree.nodes[index].children.length == 0) return;
+  const callee = tree.nodes[index].children[0];
+  if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1) return;
+  for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
+    if (resolution.offset != tree.nodes[index].offset || resolution.line != tree.nodes[index].line
+      || resolution.column != tree.nodes[index].column || !resolution.asynchronous) continue;
+    const receiver = tree.nodes[callee].children[0];
+    let receiverType = resolvedExpressionType(graph, moduleIndex, tree, receiver);
+    if (receiverType.byteLength == 0 && tree.nodes[receiver].kind == ExpressionKind.identifierExpression) {
+      const receiverName = copy tree.nodes[receiver].value;
+      receiverType = resolvedLocalBindingType(graph, moduleIndex, receiverName, tree.nodes[receiver].offset);
+    }
+    if (stringStartsWith(receiverType, "view ")) receiverType = receiverType.copyBytes(5, receiverType.byteLength);
+    if (receiverType.byteLength > 0 && typeIsZTrait(graph.modules, moduleIndex, receiverType)) {
+      throw loweringBoundary(path, "Z1000",
+        `async requirement "${tree.nodes[callee].value}" called through a ${receiverType} trait value is not executable in the native compiler yet; call it on a concrete type or a generic T: ${receiverType}`,
+        tree.nodes[callee].line, tree.nodes[callee].column, 1);
+    }
+  }
+}
+
 function validateLentSliceCall(
   in path: String,
   in graph: ModuleGraph,
@@ -4826,6 +4887,7 @@ function validateNativeFunction(
   else if (!(owner.byteLength == 0 && declaration.name == "main")) {
     try validateLentSliceCalls(path, graph, moduleIndex, declaration.body);
   }
+  if (asynchronous) try validateTraitValueAsyncCalls(path, graph, moduleIndex, declaration.body);
   try validateNativeBody(
     path,
     moduleIndex,
