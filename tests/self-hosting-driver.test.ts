@@ -2214,8 +2214,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'method "View.measure" requires thread.main executor context'],
     ["trait Loader {\n  async function load(move this): i32;\n}\nstruct Disk implements Loader {\n  async function load(move this): i32 { return 1; }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load();\n}",
       'error[Z1000]: async requirement "load" called through a Loader trait value is not executable in the native compiler yet'],
-    ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell implements Holder<i32> {\n  value: i32;\n  function get(): i32 { return this.value; }\n}\nfunction main(): i32 {\n  const held: Holder<i32> = Cell({ value: 1 });\n  return held.get();\n}",
-      'error[Z1000]: trait value type "Holder<i32>" is not executable in the native compiler yet'],
+    // A generic trait constraint holds only at its type arguments.
+    ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell<T> implements Holder<T> {\n  value: T;\n  function get(): T { return copy this.value; }\n}\nfunction want<S: Holder<i32>>(in s: S): i32 {\n  return s.get();\n}\nfunction main(): i32 {\n  const cell = Cell<String>({ value: \"x\" });\n  return want(cell);\n}",
+      'Cell<String> does not satisfy Holder<i32> for S in "want"'],
+    ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell<T> implements Holder<T> {\n  value: T;\n  function get(): T { return copy this.value; }\n}\nstruct Wrap<S: Holder<i32>> {\n  inner: S;\n}\nfunction main(): i32 {\n  const wrap = Wrap<Cell<String>>({ inner: Cell<String>({ value: \"x\" }) });\n  return 0;\n}",
+      'Cell<String> does not satisfy Holder<i32> for S in "Wrap"'],
     ["class Effect {\n  label: String;\n  function finish(move this): i32 { return 1; }\n}\nfunction main(): i32 { return 0; }",
       "class methods cannot declare `move this`; ARC references may have aliases"],
   ]) {
@@ -2228,13 +2231,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   }
   // Trait values run: struct implementors boxed and class implementors held
   // by reference in one array, a trait-typed struct field, generic
-  // implementors, `inout this`, `move this`, and throwing requirements,
-  // with each value dropped exactly once.
+  // implementors, `inout this`, `move this`, throwing requirements, and
+  // generic trait instances across modules, with each value dropped exactly once.
   const traitValuesProgram = resolve(directory, "trait-values");
   const traitValuesBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-values/main.zs"),
     traitValuesProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(traitValuesBuild.status, 0, traitValuesBuild.stderr);
-  const traitValuesExpected = "[left]<z.dev><docs> 250 2.5\npending 2\nmemo:tick memo:tick fx:tick 7 9\nparse 3 -1\n";
+  const traitValuesExpected = "[left]<z.dev><docs> 250 2.5\npending 2\nmemo:tick memo:tick fx:tick 7 9\nparse 3 -1\nsource 12 a;b; r;r;\n";
   const sanitizedTraitValues = resolve(directory, "trait-values-sanitized");
   const sanitizedTraitValuesBuild = spawnSync("clang", [
     "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",

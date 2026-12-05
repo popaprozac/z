@@ -310,6 +310,11 @@ function typeParameterSatisfiesTrait(
     some(location) => location;
     none => return false;
   };
+  // A generic trait constraint satisfies only the same type arguments.
+  const genericArguments = match (genericTypeShape(requiredTrait)) {
+    some(_) => true;
+    none => false;
+  };
   let bindingIndex = bindings.length;
   while (bindingIndex > 0) {
     bindingIndex = bindingIndex - 1;
@@ -321,6 +326,7 @@ function typeParameterSatisfiesTrait(
           if (
             location.moduleIndex == requiredLocation.moduleIndex
             && location.symbolIndex == requiredLocation.symbolIndex
+            && (!genericArguments || equivalentTypes(modules, moduleIndex, constraint, requiredTrait))
           ) return true;
         }
         none => {}
@@ -356,12 +362,21 @@ function validateGenericTypeConstraints(
       parameterIndex = parameterIndex + 1;
     }
     if (argument.byteLength == 0) continue;
-    const requiredTrait = rebaseTypeName(
+    const rebasedTrait = rebaseTypeName(
       modules,
       signatureModuleIndex,
       moduleIndex,
       constraint.traitName
     );
+    // `Pair<U, S: Holder<U>>` requires the trait at this instance's `U`.
+    let substitutions = Array<NativeValueBinding>();
+    let substitutionIndex: usize = 0;
+    while (substitutionIndex < signature.typeParameters.length && substitutionIndex < generic.arguments.length) {
+      addValueBinding(inout substitutions, signature.typeParameters[substitutionIndex],
+        generic.arguments[substitutionIndex]);
+      substitutionIndex = substitutionIndex + 1;
+    }
+    const requiredTrait = substituteGenericType(rebasedTrait, substitutions);
     if (
       typeSatisfiesTrait(modules, moduleIndex, argument, requiredTrait)
       || typeParameterSatisfiesTrait(

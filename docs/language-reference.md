@@ -3640,11 +3640,14 @@ for (const child of children) { total = total + child.measure(width); }
 - A trait value does not cross threads. `trait View on thread.main` binds every
   requirement to the main thread; an implementor bound to `thread.main` becomes
   a value only of such a trait.
+- A generic trait instance is its own trait type. `Source<i32>` holds
+  implementors that name `Source<i32>` in `implements`, directly or as
+  `Repeat<T> implements Source<T>` at `T = i32`; a `Source<String>` is a
+  different type.
 
 Trait values are native-only: Stage 0 reports the trait as an unknown type.
-The native compiler does not yet run a generic trait as a value
-(`Source<i32>`), an async requirement called through a trait value, or
-`instanceof` on a trait value.
+The native compiler does not yet run an async requirement called through a
+trait value, or `instanceof` on a trait value.
 
 Transparent aliases name an existing type without changing representation,
 ownership, ABI, or assignability:

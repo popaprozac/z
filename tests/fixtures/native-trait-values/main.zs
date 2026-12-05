@@ -1,7 +1,7 @@
 // Trait values: structs boxed and classes held by reference behind one trait,
 // dispatched at run time, and dropped through the implementor's cleanup.
 import console from "std/console";
-import { Frame, View, totalWidth } from "./view.zs";
+import { Frame, Repeat, Source, View, drain, totalWidth } from "./view.zs";
 
 struct Split implements View {
   ratio: f64;
@@ -65,6 +65,34 @@ struct Digits implements Parser {
   }
 }
 
+// A generic trait instance over a type this module declares.
+struct Word {
+  text: String;
+}
+
+struct Words implements Source<Word> {
+  texts: Array<String>;
+  at: usize;
+  function next(inout this): Option<Word> {
+    if (this.at >= this.texts.length) return Option<Word>.none;
+    const text = copy this.texts[this.at];
+    this.at = this.at + 1;
+    return Option.some(Word({ text }));
+  }
+}
+
+function joinWords(inout source: Source<Word>): String {
+  let joined = "";
+  let going = true;
+  while (going) {
+    match (source.next()) {
+      some(word) => joined = `${joined}${word.text};`;
+      none => going = false;
+    }
+  }
+  return joined;
+}
+
 function pane(in url: String): View {
   return new WebPane({ url: copy url });
 }
@@ -113,5 +141,16 @@ function main(): i32 {
   const ok = match (parsed) { success(value) => value; failure(_) => -1; };
   const bad = match (failed) { success(value) => value; failure(_) => -1; };
   console.log(`parse ${ok} ${bad}`);
+
+  let ints: Source<i32> = Repeat<i32>({ value: 3, left: 4 });
+  const total = drain(inout ints);
+  let texts = Array<String>();
+  texts.push("a");
+  texts.push("b");
+  let words: Source<Word> = Words({ texts, at: 0 });
+  const listed = joinWords(inout words);
+  words = Repeat<Word>({ value: Word({ text: "r" }), left: 2 });
+  const repeated = joinWords(inout words);
+  console.log(`source ${total} ${listed} ${repeated}`);
   return 0;
 }
