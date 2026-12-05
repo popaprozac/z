@@ -5581,9 +5581,54 @@ function appendBindingRead(
   in declaration: LoweredFunction,
   index: usize
 ): void {
+  if (declaration.expressions[index].traitNarrowedImplementor.byteLength > 0) {
+    appendTraitNarrowedRead(inout output, declaration, index, false);
+    return;
+  }
   const narrowed = appendNarrowedReadCast(inout output, declaration, index);
   appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
   if (narrowed) output.append(")");
+}
+
+// A trait value that `instanceof` narrowed: its struct in place in the box, or
+// its class reference. A borrowed parameter holds a pointer to the trait value.
+function appendTraitNarrowedRead(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize,
+  throughPointer: boolean
+): void {
+  const implementor = view declaration.expressions[index].traitNarrowedImplementor;
+  if (declaration.expressions[index].traitNarrowedClass) output.append(`((Z_${implementor} *)(`);
+  else output.append(`(*(Z_${implementor} *)(`);
+  if (throughPointer) output.append("*");
+  appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
+  output.append(").data)");
+}
+
+// Moving a narrowed trait value's implementor out: the struct leaves its box,
+// which is freed, or the reference leaves the trait value, which is cleared
+// so a later drop of it does nothing.
+function appendTraitNarrowedMove(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): void {
+  const implementor = view declaration.expressions[index].traitNarrowedImplementor;
+  const classImplementor = declaration.expressions[index].traitNarrowedClass;
+  output.append(classImplementor ? `({ Z_${implementor} *_z_narrowed = ` : `({ Z_${implementor} _z_narrowed = `);
+  appendBindingRead(inout output, declaration, index);
+  output.append("; ");
+  if (!classImplementor) {
+    output.append("free((");
+    appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
+    output.append(").data); ");
+  }
+  output.append("(");
+  appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
+  output.append(").data = NULL; (");
+  appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
+  output.append(").vtable = NULL; _z_narrowed; })");
 }
 
 function appendExpression(
@@ -5593,6 +5638,20 @@ function appendExpression(
 ): void throws String {
   if (declaration.expressions[index].kind == LoweredExpressionKind.traitValue) {
     try appendTraitValue(inout output, declaration, index);
+    return;
+  }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.traitInstanceOf) {
+    const check = view declaration.expressions[index];
+    if (check.children.length != 1 || check.labels.length == 0) {
+      throw "native C emission received a malformed trait instanceof";
+    }
+    if (labelsContain(check.labels, "never")) {
+      output.append("false");
+      return;
+    }
+    output.append("((");
+    try appendExpression(inout output, declaration, check.children[0]);
+    output.append(`).vtable == &Z_${check.value}__${check.labels[0]}_vtable)`);
     return;
   }
   if (
@@ -5834,6 +5893,10 @@ function appendExpression(
     // In an async frame the parameter's pointer lives in the frame.
     if (foreignObjCParameter) {
       appendBindingRead(inout output, declaration, index);
+      return;
+    }
+    if (declaration.expressions[index].traitNarrowedImplementor.byteLength > 0) {
+      appendTraitNarrowedRead(inout output, declaration, index, true);
       return;
     }
     const narrowed = appendNarrowedReadCast(inout output, declaration, index);
@@ -6824,18 +6887,22 @@ function appendExpression(
     }
     const operand = declaration.expressions[index].children[0];
     const cppMove = labelsContain(declaration.expressions[index].labels, "cpp-move");
+    const leavesTrait = declaration.expressions[operand].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[operand].traitNarrowedImplementor.byteLength > 0;
     if (declaration.expressions[index].value.byteLength > 0) {
       output.append("(");
       output.append(declaration.expressions[index].value);
       output.append(" = false, ");
       if (cppMove) output.append("std::move(");
-      try appendExpression(inout output, declaration, operand);
+      if (leavesTrait) appendTraitNarrowedMove(inout output, declaration, operand);
+      else try appendExpression(inout output, declaration, operand);
       if (cppMove) output.append(")");
       output.append(")");
       return;
     }
     if (cppMove) output.append("std::move(");
-    try appendExpression(inout output, declaration, operand);
+    if (leavesTrait) appendTraitNarrowedMove(inout output, declaration, operand);
+    else try appendExpression(inout output, declaration, operand);
     if (cppMove) output.append(")");
     return;
   }
@@ -8807,7 +8874,9 @@ function appendCondition(
       && declaration.expressions[index].labels.length == 6
       && declaration.expressions[index].labels[2] == "plain"
       && declaration.expressions[index].labels[5] == "plain")
-    || declaration.expressions[index].kind == LoweredExpressionKind.stringIsEmpty;
+    || declaration.expressions[index].kind == LoweredExpressionKind.stringIsEmpty
+    || (declaration.expressions[index].kind == LoweredExpressionKind.traitInstanceOf
+      && !labelsContain(declaration.expressions[index].labels, "never"));
   if (!alreadyGrouped) output.append("(");
   try appendExpression(inout output, declaration, index);
   if (!alreadyGrouped) output.append(")");

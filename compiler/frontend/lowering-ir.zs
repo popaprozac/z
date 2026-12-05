@@ -374,6 +374,10 @@ export enum LoweredExpressionKind {
   // implementor, "owned" (moved in: boxed struct or class reference) or
   // "view" (a borrowed place, never dropped), and "struct" or "class".
   traitValue,
+  // `value instanceof T` on a trait value: whether it holds a `T`. value: the
+  // trait; labels: the implementor, then "never" when the program converts no
+  // `T` to the trait, so the check is constant false.
+  traitInstanceOf,
   objectiveCSelectorTarget,
   objectiveCConnection,
   objectiveCRegistration,
@@ -500,6 +504,11 @@ export struct LoweredExpression {
   // A read of a local that `instanceof` narrowed: the proved class, which
   // the read is cast to. The local's storage keeps its declared type.
   objectiveCNarrowedClass: String = "";
+  // A read of a trait-value local that `instanceof` narrowed: the implementor
+  // it proved, read in place in the trait value's box (a struct) or as its
+  // reference (a class). The local's storage keeps the trait value.
+  traitNarrowedImplementor: String = "";
+  traitNarrowedClass: boolean = false;
   objectiveCReceiverNativeType: String = "";
   objectiveCOwnedPayload: boolean = false;
   // Builds a C++-payload enum: emitted as its `make_<case>` factory.
@@ -6441,6 +6450,17 @@ function treeIsRetainedReference(
   in tree: ExpressionTree, index: usize
 ): boolean {
   if (tree.nodes[index].kind != ExpressionKind.identifierExpression) return false;
+  // A struct that `instanceof` proved a trait value holds, and that copies
+  // because it needs no cleanup, is copied out of the box: the trait value
+  // keeps it, as a class implementor keeps its reference.
+  const narrowed = evidenceResolutionAt(evidence, narrowedReadKey(tree.nodes[index].offset));
+  if (narrowed < evidence.expressionResolutions.length) {
+    match (attempt lowerModuleTypeName(program, importedTypes, evidence.expressionResolutions[narrowed].typeName)) {
+      success(proved) => if (proved.kind == LoweredTypeKind.structType
+        && !moduleTypeNeedsCleanup(program, importedTypes, proved)) return true;
+      failure(_) => {}
+    }
+  }
   let typeName = match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(name) => name;
     none => {
@@ -8962,6 +8982,38 @@ function markCxxEnumStorage(
 
 // A local that C++ moves from cannot be const storage: std::move of a const
 // object would select the (deleted) copy constructor.
+// `value instanceof T` on a trait value can be true only when the program
+// converts a `T` to that trait somewhere, which is also what gives `T` its
+// vtable for that trait. Every other check is marked constant false.
+function markUnconvertedTraitInstanceChecks(inout functions: Array<LoweredFunction>): void {
+  let converted = Set<String>();
+  for (const declaration of functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind == LoweredExpressionKind.traitValue && expression.labels.length == 3) {
+        const key = `${expression.value}::${expression.labels[0]}`;
+        converted.add(key);
+      }
+    }
+  }
+  let functionIndex: usize = 0;
+  while (functionIndex < functions.length) {
+    let expressionIndex: usize = 0;
+    while (expressionIndex < functions[functionIndex].expressions.length) {
+      let never = false;
+      {
+        const expression = view functions[functionIndex].expressions[expressionIndex];
+        if (expression.kind == LoweredExpressionKind.traitInstanceOf && expression.labels.length == 1) {
+          const key = `${expression.value}::${expression.labels[0]}`;
+          never = !converted.has(key);
+        }
+      }
+      if (never) functions[functionIndex].expressions[expressionIndex].labels.push("never");
+      expressionIndex = expressionIndex + 1;
+    }
+    functionIndex = functionIndex + 1;
+  }
+}
+
 function markCxxMovedLocals(inout functions: Array<LoweredFunction>): void {
   let functionIndex: usize = 0;
   while (functionIndex < functions.length) {
@@ -14328,6 +14380,10 @@ function lowerExpressionNode(
         evidence.expressionResolutions[narrowed].typeName);
       if (proved.kind == LoweredTypeKind.foreignObjCType) {
         output[read].objectiveCNarrowedClass = copy proved.name;
+      } else if (proved.kind == LoweredTypeKind.structType || proved.kind == LoweredTypeKind.classType) {
+        // Only a trait value narrows to a Z struct or class.
+        output[read].traitNarrowedImplementor = copy proved.name;
+        output[read].traitNarrowedClass = proved.kind == LoweredTypeKind.classType;
       }
     }
     return read;
@@ -15018,6 +15074,21 @@ function lowerExpressionNode(
       const targetSourceName = typeExpressionName(tree, rightInput);
       if (targetSourceName.byteLength == 0) {
         throw "native instanceof lowering lost its Objective-C class target";
+      }
+      // On a trait value: one compare of its vtable with the implementor's.
+      match (loweringExpressionTypeName(program, evidence, tree, leftInput)) {
+        some(leftTypeName) => {
+          const leftType = try lowerModuleTypeName(program, importedTypes, leftTypeName);
+          if (leftType.kind == LoweredTypeKind.traitType) {
+            const implementor = try lowerModuleTypeName(program, importedTypes, targetSourceName);
+            const value = try lowerExpression(program, importedTypes, evidence, tree, leftInput, inout output);
+            let labels = Array<String>();
+            labels.push(copy implementor.name);
+            return pushExpression(inout output, LoweredExpressionKind.traitInstanceOf, leftType.name,
+              Array<usize>(value), labels);
+          }
+        }
+        none => {}
       }
       const targetType = try lowerModuleTypeName(
         program,
@@ -43173,6 +43244,7 @@ function lowerModulesIncludingTests(
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
+  markUnconvertedTraitInstanceChecks(inout functions);
   return LoweredProgram({
     traits,
     foreignHeaders,

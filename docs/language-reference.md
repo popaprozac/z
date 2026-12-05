@@ -2546,9 +2546,10 @@ const text: String = body;
 The proof must hold on every continuing path. A check whose branches both
 continue does not by itself narrow the binding after the `if`.
 
-This first tier is intentionally not a general reflection operator: Z classes,
-Objective-C protocols, structural traits, and primitive type categories are not
-accepted by `instanceof` yet.
+This first tier is intentionally not a general reflection operator: besides
+Objective-C classes, `instanceof` accepts only Z trait values (see Trait
+values). Z class hierarchies, Objective-C protocols, and primitive type
+categories are not accepted by `instanceof` yet.
 
 `while` and `for...of` may also produce values. A required `else` block handles
 natural exhaustion, including a loop that executes zero times. `select` supplies
@@ -3702,9 +3703,36 @@ for (const child of children) { total = total + child.measure(width); }
   `Repeat<T> implements Source<T>` at `T = i32`; a `Source<String>` is a
   different type.
 
+`value instanceof Type` checks which implementor a trait value holds, and the
+true branch narrows a named local or parameter to that type, as it does for
+Objective-C classes:
+
+```zs
+let child: View = Label({ text: "hi" });
+if (child instanceof Label) {
+  child.text = "hello";        // the held struct, in place
+  const owned: Label = child;  // moves it out; `child` is moved
+}
+```
+
+- `Type` must be a struct or class that names the trait in `implements`, with
+  its type arguments (`child instanceof Box<i32>`); any other type is an error,
+  because the check could never be true. The value must be in storage.
+- The narrowed binding reads, borrows, and (through `let`) mutates the held
+  implementor in place; nothing is copied.
+- Passing it to an owned parameter, returning it, or binding it moves the
+  implementor out: the box is freed and the trait value counts as moved. A
+  struct with no cleanup is copied out instead, and a class reference is
+  shared, so the trait value stays usable.
+- Assigning to the narrowed binding takes any value of the trait; it stays
+  narrowed only when given the narrowed type again.
+- A closure cannot capture the narrowed binding; capture a copy.
+- The check is one compare of the trait value's vtable pointer. It is constant
+  `false` when the program never converts that type to the trait.
+
 Trait values are native-only: Stage 0 reports the trait as an unknown type.
 The native compiler does not yet run an async requirement called through a
-trait value, or `instanceof` on a trait value.
+trait value.
 
 Transparent aliases name an existing type without changing representation,
 ownership, ABI, or assignability:
