@@ -3670,13 +3670,12 @@ test("lowers native callback contexts through the standalone native driver", () 
     0,
     anyThreadCallbackRun.stderr,
   );
-  const anyThreadCallbackC = readFileSync(
-    resolve(
-      projectRoot,
-      "tests/fixtures/.z-cache/run/program.c",
-    ),
-    "utf8",
-  );
+  // `emit`, not the run cache: every fixture in tests/fixtures shares that
+  // cache, and parallel test files run fixtures there too.
+  const anyThreadCallbackC = spawnSync(driver, ["emit", anyThreadCallbackExample], {
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  }).stdout;
   assert.match(anyThreadCallbackC, /_c_escape_box_storage/);
   assert.match(anyThreadCallbackC, /z_foreign_thread_enter\(/);
   assert.match(anyThreadCallbackC, /runtime_retain/);
@@ -3704,13 +3703,10 @@ test("lowers native callback contexts through the standalone native driver", () 
     borrowedContextRun.stdout,
     /borrowed-context=5,17,76 total=13 calls=9 local=17\n$/,
   );
-  const borrowedContextC = readFileSync(
-    resolve(
-      projectRoot,
-      "tests/fixtures/.z-cache/run/program.c",
-    ),
-    "utf8",
-  );
+  const borrowedContextC = spawnSync(driver, ["emit", borrowedContextExample], {
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  }).stdout;
   assert.match(
     borrowedContextC,
     /z_apply_context_i32\(amount, \(void \*\)Z_TEMPORARY_ADDRESS\(Z_Function_[0-9a-f]+, [^;]*&\(\(\*counter\)\)\)\), z_stage1_c_callback_Z_Function_/,
