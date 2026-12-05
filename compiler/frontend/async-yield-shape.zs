@@ -1439,12 +1439,23 @@ export function functionUsesGeneralFrame(
   // run on another: starting it must only create the frame.
   if (!suspends && !programSpawnsFunction(program, declaration.name)
     && declaration.liftedFromOffset == 0) return false;
-  if (!frameLocalNamesAreUnique(declaration)) return false;
+  const rejection = generalFrameRejection(program, declaration);
+  return rejection.byteLength == 0;
+}
+
+// Why the general frame cannot hold this body, or "" when it can.
+export function generalFrameRejection(
+  in program: Program, in declaration: FunctionDeclaration
+): String {
+  if (!frameLocalNamesAreUnique(declaration)) return "a local name is declared more than once in it";
   for (const root of declaration.body.roots) {
-    if (!frameStatementIsSupported(program, declaration.body, root, false, false)) return false;
+    if (!frameStatementIsSupported(program, declaration.body, root, false, false)) {
+      return "it uses a statement the general frame does not hold yet";
+    }
   }
   const threadNames = mainPlacementThreadNames(program);
-  return frameTaskLocalsAreJoinOnly(declaration, threadNames);
+  if (!frameTaskLocalsAreJoinOnly(declaration, threadNames)) return "it uses a task local other than by joining it";
+  return "";
 }
 
 // Frame storage is named by binding: locals and parameters must not repeat.

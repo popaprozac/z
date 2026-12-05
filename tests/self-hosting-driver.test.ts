@@ -2212,8 +2212,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "trait Drawn can only be bound to thread.main, found thread.any"],
     ["trait View on thread.main {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
       'method "View.measure" requires thread.main executor context'],
-    ["trait Loader {\n  async function load(move this): i32;\n}\nstruct Disk implements Loader {\n  async function load(move this): i32 { return 1; }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load();\n}",
-      'error[Z1000]: async requirement "load" called through a Loader trait value is not executable in the native compiler yet'],
+    // An async method awaited through a trait value runs in its general
+    // frame; one the frame cannot take is reported at the method.
+    ["trait Loader {\n  async function load(move this, key: i32): i32;\n}\nasync function tick(): i32 { return 1; }\nstruct Disk implements Loader {\n  async function load(move this, key: i32): i32 {\n    if (key > 0) {\n      const value = await tick();\n      return value;\n    }\n    const value = await tick();\n    return value;\n  }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load(1);\n}",
+      'error[Z1000]: async method Disk.load is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it stores one binding per name, and "value" is declared twice'],
+    ["trait Panel on thread.main {\n  async function refresh(key: i32): i32;\n}\nclass Screen on thread.main implements Panel {\n  constructor() {}\n  async function refresh(key: i32): i32 { return key + 1; }\n}\nasync function main(): i32 {\n  const panel: Panel = new Screen();\n  return await panel.refresh(1);\n}",
+      "error[Z1000]: async method Screen.refresh is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it runs on a bound executor"],
     // A generic trait constraint holds only at its type arguments.
     ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell<T> implements Holder<T> {\n  value: T;\n  function get(): T { return copy this.value; }\n}\nfunction want<S: Holder<i32>>(in s: S): i32 {\n  return s.get();\n}\nfunction main(): i32 {\n  const cell = Cell<String>({ value: \"x\" });\n  return want(cell);\n}",
       'Cell<String> does not satisfy Holder<i32> for S in "want"'],
@@ -2298,6 +2302,33 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, traitInstanceExpected);
+  }
+  // Async requirements through trait values: each vtable entry starts the
+  // implementor's general frame. Across modules, for a generic implementor
+  // and a generic trait, borrowed and `inout` receivers, a consuming struct,
+  // a throwing requirement, a value a frame owns across awaits, blocking
+  // awaits in a non-frame main, and a spawned child.
+  const traitAsyncCases: [string, string][] = [
+    ["main", "disk t-disk-2 6 -1\nboxed t-boxed-2 4 0\n15 16\nowned:1 kept:2 15\n"],
+    ["spawn", "18\n"],
+  ];
+  for (const [entry, expected] of traitAsyncCases) {
+    const traitAsyncProgram = resolve(directory, `trait-async-${entry}`);
+    const traitAsyncBuild = spawnSync(driver, ["build",
+      resolve(projectRoot, `tests/fixtures/native-trait-async/${entry}.zs`), traitAsyncProgram],
+    { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(traitAsyncBuild.status, 0, traitAsyncBuild.stderr);
+    const sanitizedTraitAsync = resolve(directory, `trait-async-${entry}-sanitized`);
+    const sanitizedTraitAsyncBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", `${traitAsyncProgram}.c`, "-o", sanitizedTraitAsync,
+    ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(sanitizedTraitAsyncBuild.status, 0, sanitizedTraitAsyncBuild.stderr);
+    for (const program of [traitAsyncProgram, sanitizedTraitAsync]) {
+      const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout, expected);
+    }
   }
   // Default parameter values (native only; Stage 0 does not parse them): a
   // call leaves off trailing arguments and each runs its default's hidden
