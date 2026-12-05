@@ -2166,9 +2166,61 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(weakNonClassCheck.stderr.includes(
     `${weakNonClass}:1:15: error: Weak requires a class type, found "i32"`,
   ), weakNonClassCheck.stderr);
-  // A closure literal as a struct field, an enum payload field, or a class
-  // field of a type another module declares, and pushed straight into an
-  // array: Stage 0 keeps closures to direct const bindings.
+  // Trait values (native only; Stage 0 reports `unknown type`). Semantics
+  // first: each rule below, then the lowering boundary until vtables land.
+  const traitShape = [
+    "import { thread } from \"std/thread\";",
+    "trait Shape {",
+    "  function area(): i32;",
+    "  function grow(inout this, by: i32): void;",
+    "  function pick<T>(value: T): T;",
+    "}",
+    "struct Square implements Shape {",
+    "  side: i32;",
+    "  function area(): i32 { return this.side * this.side; }",
+    "  function grow(inout this, by: i32): void { this.side = this.side + by; }",
+    "  function pick<T>(value: T): T { return value; }",
+    "}",
+    "",
+  ].join("\n");
+  const traitSource = resolve(directory, "trait-values.zs");
+  for (const [body, message] of [
+    ["struct Bad implements Shape {\n  function area(): i32 { return 1; }\n}\nfunction main(): i32 { return 0; }",
+      'struct "Bad" does not implement Shape.grow'],
+    ["struct Bad implements Shape {\n  function area(): i64 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 { return 0; }",
+      "method Bad.area does not match trait requirement Shape.area"],
+    ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s.pick(3);\n}",
+      'generic method "pick" cannot be called on a Shape trait value'],
+    ["function reshape(inout s: Shape): void {}\nfunction main(): i32 {\n  let sq = Square({ side: 2 });\n  reshape(inout sq);\n  return 0;\n}",
+      "inout parameter of trait type Shape needs a Shape binding, found Square"],
+    ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  s.grow(1);\n  return 0;\n}",
+      'mutable method "grow" cannot be called through immutable binding "s"'],
+    ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  const t = copy s;\n  return 0;\n}",
+      "type Shape cannot be explicitly copied"],
+    ["function take(s: Shape): i32 { return s.area(); }\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  const a = take(s);\n  return s.area();\n}",
+      'use of moved value "s"'],
+    ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s.side;\n}",
+      "type Shape has no field side"],
+    ["struct Other { x: i32; }\nfunction main(): i32 {\n  const s: Shape = Other({ x: 1 });\n  return 0;\n}",
+      "expected Shape, found Other"],
+    ["class Panel on thread.main implements Shape {\n  width: i32;\n  function area(): i32 { return this.width; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 on thread.main {\n  const s: Shape = new Panel({ width: 2 });\n  return 0;\n}",
+      "Panel is bound to thread.main, so it can become a Shape value only if Shape is declared on thread.main"],
+    ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  const handle = thread.spawn(move () => s.area());\n  return handle.join();\n}",
+      'capture "s" of type Shape cannot cross a native thread boundary'],
+    ["trait Drawn on thread.any {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }",
+      "trait Drawn can only be bound to thread.main, found thread.any"],
+    ["trait View on thread.main {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
+      'method "View.measure" requires thread.main executor context'],
+    ["function main(): i32 {\n  let shapes = Array<Shape>();\n  shapes.push(Square({ side: 2 }));\n  const one: Shape = Square({ side: 3 });\n  return one.area();\n}",
+      'error[Z1000]: trait value type "Shape" is not executable in the native compiler yet'],
+  ]) {
+    writeFileSync(traitSource, `${traitShape}${body}\n`);
+    const traitCheck = spawnSync(driver, ["check", traitSource], {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(traitCheck.status, 1, traitCheck.stderr);
+    assert.ok(traitCheck.stderr.includes(message), `${message}\n${traitCheck.stderr}`);
+  }
   // A closure literal in an optional callback field takes the field's
   // function type, including `on thread.main` and parameter types.
   const optionalMainRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-main-closure.zs")], {
@@ -2177,6 +2229,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(optionalMainRun.status, 0, optionalMainRun.stderr);
   assert.equal(optionalMainRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "run 7\nsubmit 42\nrun none\nmust 7\n");
+  // A closure literal as a struct field, an enum payload field, or a class
+  // field of a type another module declares, and pushed straight into an
+  // array: Stage 0 keeps closures to direct const bindings.
   const closureValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-literal-values/main.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });

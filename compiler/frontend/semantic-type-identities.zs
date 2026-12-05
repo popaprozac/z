@@ -15,6 +15,7 @@ import {
 } from "./semantic-type-shapes.zs";
 import {
   ModuleFunctionSignature,
+  ModuleSymbol,
   ModuleTypeIdentity,
   ModuleSymbolKind,
   ModuleTypeParameterConstraint,
@@ -836,6 +837,29 @@ function transparentTypeNameAtDepth(
       return target;
     }
     none => name.copyBytes(0, name.byteLength);
+  };
+}
+
+// A trait declared in Z, as opposed to an imported Objective-C protocol (also
+// a trait symbol). Used as a type, it is an owned value whose concrete type is
+// chosen at run time: it behaves like a generic `T: Trait` value.
+export function symbolIsZTrait(in symbol: ModuleSymbol): boolean {
+  if (symbol.kind != ModuleSymbolKind.traitSymbol) return false;
+  return match (in symbol.typeSignature) {
+    some(signature) => signature.foreignKind != "objcProtocol";
+    none => true;
+  };
+}
+
+export function typeIsZTrait(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String
+): boolean {
+  const expanded = transparentTypeName(modules, moduleIndex, name);
+  return match (typeSymbolLocation(modules, moduleIndex, expanded)) {
+    some(location) => symbolIsZTrait(modules[location.moduleIndex].symbols[location.symbolIndex]);
+    none => false;
   };
 }
 

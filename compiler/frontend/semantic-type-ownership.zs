@@ -10,6 +10,7 @@ import {
   inferredTypeSymbolLocation,
   rebaseTypeName,
   semanticTypeIdentity,
+  symbolIsZTrait,
   transparentTypeName,
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
@@ -190,6 +191,9 @@ function typeIsThreadShareableInner(
       const symbol = view modules[location.moduleIndex].symbols[
         location.symbolIndex
       ];
+      // No trait requires its implementors to be shareable yet, so a trait
+      // value's unknown concrete type is never proven shareable.
+      if (symbolIsZTrait(symbol)) return false;
       match (in symbol.typeSignature) {
         some(signature) => {
           if (
@@ -373,6 +377,8 @@ function typeIsThreadTransferableInner(
       const symbol = view modules[location.moduleIndex].symbols[
         location.symbolIndex
       ];
+      // Nor transferable: the trait does not promise it of every implementor.
+      if (symbolIsZTrait(symbol)) return false;
       if (symbol.kind == ModuleSymbolKind.classSymbol) {
         return typeIsThreadShareable(modules, moduleIndex, actual);
       }
@@ -504,6 +510,8 @@ export function typeHoldsThreadBoundStorage(
   };
   const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.foreignHeader.byteLength > 0) return false;
+  // Its concrete value may be bound to the thread that created it.
+  if (symbolIsZTrait(symbol)) return true;
   const identity = semanticTypeIdentity(modules, moduleIndex, actual);
   if (containsString(visiting, identity)) return false;
   match (in symbol.typeSignature) {
@@ -805,6 +813,9 @@ function typeHasCleanupInner(
         }
         none => {}
       }
+      // A trait value owns a class reference or a boxed value; its concrete
+      // type's cleanup runs when it is dropped.
+      if (symbolIsZTrait(modules[location.moduleIndex].symbols[location.symbolIndex])) return true;
       const kind = modules[location.moduleIndex].symbols[location.symbolIndex].kind;
       if (kind == ModuleSymbolKind.classSymbol) {
         if (requiresOwnedBinding) {
@@ -1684,6 +1695,8 @@ export function typeSupportsExplicitCopy(
         modules[location.moduleIndex].symbols[location.symbolIndex].kind
         == ModuleSymbolKind.classSymbol
       ) return false;
+      // No trait requires copyable implementors yet, so a trait value moves.
+      if (symbolIsZTrait(modules[location.moduleIndex].symbols[location.symbolIndex])) return false;
       const identity = semanticTypeIdentity(modules, moduleIndex, actual);
       if (containsString(visiting, identity)) return false;
       let nextVisiting = copyStrings(visiting);

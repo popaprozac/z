@@ -1046,12 +1046,17 @@ export function programTypeSignature(
       }
       let methods = Array<ModuleMethodSignature>();
       for (const method of traitDeclaration.methods) {
+        let signature = functionDeclarationSignature(program, method);
+        // A trait's executor binds each requirement that names none.
+        if (signature.executorAffinity.byteLength == 0) {
+          signature.executorAffinity = copy traitDeclaration.executorAffinity;
+        }
         methods.push(ModuleMethodSignature({
           name: method.name.copyBytes(0, method.name.byteLength),
           staticMethod: false,
           visibility: "public",
           receiverMode: receiverModeName(method.receiverMode),
-          signature: functionDeclarationSignature(program, method),
+          signature,
         }));
       }
       return Option.some(new ModuleTypeSignature({
@@ -1059,7 +1064,7 @@ export function programTypeSignature(
         nativeCUnderlyingType: "",
         typeParameters,
         typeParameterConstraints,
-        executorAffinity: "",
+        executorAffinity: copy traitDeclaration.executorAffinity,
         implementedTraits: Array<String>(),
         fields: Array<ModuleFieldSignature>(),
         methods,

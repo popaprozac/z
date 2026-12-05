@@ -9,13 +9,16 @@ import {
   isUnresolvedExternalType,
   rebaseTypeName,
   sourceTypeDisplayName,
+  typeIsZTrait,
   typeSymbolLocation,
   transparentTypeName,
 } from "./semantic-type-identities.zs";
 import {
+  substituteGenericType,
   typeHasCleanup,
   typeIsBorrowedForeignResource,
 } from "./semantic-type-ownership.zs";
+import { NativeValueBinding, addValueBinding } from "./semantic-flow-state.zs";
 import {
   arrayElementType,
   genericTypeShape,
@@ -429,6 +432,60 @@ function nativeObjectiveCAdapterAssignable(
   };
 }
 
+// How a concrete type stands against an expected Z trait type: "" when it does
+// not name that trait (type arguments included) in `implements`, "widens"
+// when it does, or "affinity" when it does but is bound to an executor the
+// trait does not carry: a trait value's calls prove only the trait's executor.
+export function implementorTraitWidening(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in expected: String,
+  in actual: String
+): String {
+  const traitName = transparentTypeName(modules, moduleIndex, expected);
+  if (!typeIsZTrait(modules, moduleIndex, traitName)) return "";
+  const concrete = transparentTypeName(modules, moduleIndex, actual);
+  if (typeIsZTrait(modules, moduleIndex, concrete)) return "";
+  const location = match (typeSymbolLocation(modules, moduleIndex, concrete)) {
+    some(found) => found;
+    none => return "";
+  };
+  const traitLocation = match (typeSymbolLocation(modules, moduleIndex, traitName)) {
+    some(found) => found;
+    none => return "";
+  };
+  const traitAffinity = match (in modules[traitLocation.moduleIndex].symbols[traitLocation.symbolIndex].typeSignature) {
+    some(signature) => copy signature.executorAffinity;
+    none => "";
+  };
+  return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+    some(signature) => {
+      let substitutions = Array<NativeValueBinding>();
+      match (genericTypeShape(concrete)) {
+        some(shape) => {
+          let index: usize = 0;
+          while (index < signature.typeParameters.length && index < shape.arguments.length) {
+            addValueBinding(inout substitutions, signature.typeParameters[index], shape.arguments[index]);
+            index = index + 1;
+          }
+        }
+        none => {}
+      }
+      let status = "";
+      for (const implemented of signature.implementedTraits) {
+        const rebased = rebaseTypeName(modules, location.moduleIndex, moduleIndex, implemented);
+        const substituted = substituteGenericType(rebased, substitutions);
+        if (equivalentTypes(modules, moduleIndex, substituted, traitName)) {
+          status = signature.executorAffinity.byteLength > 0 && signature.executorAffinity != traitAffinity
+            ? "affinity" : "widens";
+        }
+      }
+      select status;
+    }
+    none => "";
+  };
+}
+
 export function requireExpressionType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -478,6 +535,19 @@ export function requireExpressionType(
       actual
     )
   ) return;
+  const traitWidening = implementorTraitWidening(modules, moduleIndex, expected, actual);
+  if (traitWidening == "widens") return;
+  if (traitWidening == "affinity") {
+    const traitDisplay = sourceTypeDisplayName(modules, moduleIndex, expected);
+    const implementorDisplay = sourceTypeDisplayName(modules, moduleIndex, actual);
+    throw moduleResolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `${implementorDisplay} is bound to thread.main, so it can become a ${traitDisplay} value only if ${traitDisplay} is declared on thread.main`,
+      tree.nodes[index].line,
+      tree.nodes[index].column
+    );
+  }
   if (nativeObjectiveCReferenceAssignable(
     modules,
     moduleIndex,

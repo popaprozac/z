@@ -24,9 +24,11 @@ import {
   moduleSymbolIndex,
 } from "./module-symbols.zs";
 import {
+  equivalentTypes,
   rebaseTypeName,
   semanticTypeIdentity,
   sourceTypeDisplayName,
+  symbolIsZTrait,
   transparentTypeName,
   typeSatisfiesTrait,
   typeSymbolLocation,
@@ -50,6 +52,7 @@ import {
 import {
   ModuleResolveError,
   ModuleResolveErrorKind,
+  ModuleMethodSignature,
   ModuleSymbolKind,
   ModuleTypeSignature,
   ResolvedModule,
@@ -1167,7 +1170,54 @@ function validateConstructorTypes(
   try validateArenaTypes(module, modules, moduleIndex, typeBindings, declaration.body);
 }
 
-function validateTraitExecutorConformance(
+// A trait requirement, after the trait's type parameters take the
+// `implements` arguments, read in the implementing module.
+function requirementTypeMatches(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  traitModuleIndex: usize,
+  in actual: String,
+  in required: String,
+  in substitutions: Array<NativeValueBinding>
+): boolean {
+  const rebased = rebaseTypeName(modules, traitModuleIndex, moduleIndex, required);
+  const substituted = substituteGenericType(rebased, substitutions);
+  return equivalentTypes(modules, moduleIndex, actual, substituted);
+}
+
+function methodMatchesRequirement(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  traitModuleIndex: usize,
+  in actual: ModuleMethodSignature,
+  in requirement: ModuleMethodSignature,
+  in substitutions: Array<NativeValueBinding>
+): boolean {
+  if (actual.receiverMode != requirement.receiverMode) return false;
+  if (actual.signature.asynchronous != requirement.signature.asynchronous) return false;
+  if (actual.signature.typeParameters.length != requirement.signature.typeParameters.length) return false;
+  if (actual.signature.parameterTypes.length != requirement.signature.parameterTypes.length) return false;
+  if (!requirementTypeMatches(modules, moduleIndex, traitModuleIndex,
+    actual.signature.returnType, requirement.signature.returnType, substitutions)) return false;
+  if (!requirementTypeMatches(modules, moduleIndex, traitModuleIndex,
+    actual.signature.errorType, requirement.signature.errorType, substitutions)) return false;
+  let index: usize = 0;
+  while (index < actual.signature.parameterTypes.length) {
+    if (actual.signature.parameterModes[index] != requirement.signature.parameterModes[index]) return false;
+    if (!requirementTypeMatches(modules, moduleIndex, traitModuleIndex,
+      actual.signature.parameterTypes[index], requirement.signature.parameterTypes[index],
+      substitutions)) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
+// Each requirement of an implemented Z trait must be an instance method with
+// the same signature: a trait value calls through these methods, so a gap
+// would be a missing method at run time. An implementation may be less
+// isolated than its requirement (callers that know only the trait still
+// prove the executor), never more.
+function validateTraitConformance(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -1184,31 +1234,60 @@ function validateTraitExecutorConformance(
   };
   const kind = modules[location.moduleIndex].symbols[location.symbolIndex].kind;
   if (kind != ModuleSymbolKind.traitSymbol) return;
-  const traitName = modules[location.moduleIndex].symbols[
-    location.symbolIndex
-  ].name.copyBytes(
-    0,
-    modules[location.moduleIndex].symbols[
-      location.symbolIndex
-    ].name.byteLength
-  );
+  const zTrait = symbolIsZTrait(modules[location.moduleIndex].symbols[location.symbolIndex]);
+  const traitName = copy modules[location.moduleIndex].symbols[location.symbolIndex].name;
+  const ownerIndex = moduleSymbolIndex(modules[moduleIndex], declaration.name);
   match (in modules[location.moduleIndex].symbols[
     location.symbolIndex
   ].typeSignature) {
     some(signature) => {
+      let substitutions = Array<NativeValueBinding>();
+      match (genericTypeShape(implemented.name)) {
+        some(shape) => {
+          let parameterIndex: usize = 0;
+          while (parameterIndex < signature.typeParameters.length && parameterIndex < shape.arguments.length) {
+            addValueBinding(inout substitutions, signature.typeParameters[parameterIndex], shape.arguments[parameterIndex]);
+            parameterIndex = parameterIndex + 1;
+          }
+        }
+        none => {}
+      }
       for (const requirement of signature.methods) {
         if (requirement.staticMethod) continue;
+        let found = false;
         for (const method of declaration.methods) {
           if (method.staticMethod || method.name != requirement.name) continue;
-          if (
-            method.executorAffinity.byteLength > 0
-            && requirement.signature.executorAffinity.byteLength == 0
-          ) throw validationError(
+          found = true;
+          let matches = method.executorAffinity.byteLength == 0
+            || requirement.signature.executorAffinity.byteLength > 0;
+          if (matches && zTrait && ownerIndex < modules[moduleIndex].symbols.length) {
+            match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
+              some(owner) => {
+                for (const actual of owner.methods) {
+                  if (actual.staticMethod || actual.name != method.name) continue;
+                  if (!methodMatchesRequirement(modules, moduleIndex, location.moduleIndex,
+                    actual, requirement, substitutions)) matches = false;
+                }
+              }
+              none => {}
+            }
+          }
+          if (!matches) throw validationError(
             ModuleResolveErrorKind.typeMismatch,
             module.path,
             `method ${declaration.name}.${method.name} does not match trait requirement ${traitName}.${requirement.name}`,
             method.line,
             method.column
+          );
+        }
+        if (!found && zTrait) {
+          const kindName = declaration.kind == DeclarationKind.classDeclaration ? "class" : "struct";
+          throw validationError(
+            ModuleResolveErrorKind.typeMismatch,
+            module.path,
+            `${kindName} "${declaration.name}" does not implement ${implemented.name}.${requirement.name}`,
+            implemented.line,
+            implemented.column
           );
         }
       }
@@ -1233,7 +1312,7 @@ function validateAggregateTypes(
   );
   for (const implemented of declaration.implementedTraits) {
     try validateTypeReference(module, modules, moduleIndex, bindings, implemented);
-    try validateTraitExecutorConformance(
+    try validateTraitConformance(
       module,
       modules,
       moduleIndex,
@@ -1481,6 +1560,15 @@ function validateTraitTypes(
     empty,
     declaration.typeParameters
   );
+  if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
+    throw validationError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `trait ${declaration.name} can only be bound to thread.main, found ${declaration.executorAffinity}`,
+      declaration.line,
+      declaration.column
+    );
+  }
   for (const method of declaration.methods) {
     try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false);
     let returnViewVisiting = Array<String>();
