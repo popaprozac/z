@@ -15030,6 +15030,9 @@ function inferExpressionNodeKind(
             match (genericTypeShape(ownerType)) {
               some(shape) => {
                 if (shape.base == "Option" || shape.base == "Result") closedSurface = true;
+                // objc.Adapter<P> only carries a protocol object to native
+                // code; its protocol methods are not callable from Z.
+                if (qualifiedTypeMember(shape.base) == "Adapter" && shape.arguments.length == 1) closedSurface = true;
               }
               none => {}
             }

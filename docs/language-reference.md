@@ -5047,7 +5047,9 @@ Its native representation is the direct `id<WKURLSchemeHandler>` reference:
 the generated `NSObject` adapter retains the Z controller, and normal ARC
 storage retains the adapter. There is no second wrapper or dispatch layer.
 Passing an adapter for a different protocol is a compile error even though both
-native values erase to Objective-C object references.
+native values erase to Objective-C object references. An adapter has no methods
+of its own: call the controller directly rather than the protocol method on the
+adapter.
 
 Protocol existential values may widen to an ordinary Objective-C `id`
 parameter without allocation or a source-level cast. The reverse direction is

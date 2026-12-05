@@ -2169,6 +2169,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // A closure literal as a struct field, an enum payload field, or a class
   // field of a type another module declares, and pushed straight into an
   // array: Stage 0 keeps closures to direct const bindings.
+  // A closure literal in an optional callback field takes the field's
+  // function type, including `on thread.main` and parameter types.
+  const optionalMainRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-main-closure.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(optionalMainRun.status, 0, optionalMainRun.stderr);
+  assert.equal(optionalMainRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "run 7\nsubmit 42\nrun none\nmust 7\n");
   const closureValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-literal-values/main.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -2722,6 +2730,41 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(validateButtonCheck.stderr.includes(
       "requires an NSMenuItem control, found AppKit.NSButton",
     ), validateButtonCheck.stderr);
+    // A selector comparison is a boolean, so expect() takes it inline.
+    const selectorExpect = spawnSync(driver, ["test", resolve(projectRoot, "tests/fixtures/native-objc-selector-expect.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(selectorExpect.status, 0, selectorExpect.stderr);
+    assert.ok(selectorExpect.stdout.includes("test result: ok. 1 passed; 0 failed"), selectorExpect.stdout);
+    // objc.Adapter<P> only carries a protocol object to native code: its
+    // protocol methods are a compile error, not emitted C clang rejects.
+    const adapterCall = resolve(directory, "adapter-call.zs");
+    writeFileSync(adapterCall, [
+      'import AppKit from "AppKit/AppKit.h";',
+      'import objc from "std/objc";',
+      'import { thread } from "std/thread";',
+      "class Counter on thread.main implements AppKit.NSMenuDelegate {",
+      "  opened: i32;",
+      '  function needsUpdate(inout this, in menu: AppKit.NSMenu): void as "menuNeedsUpdate:" {',
+      "    this.opened = this.opened + 1;",
+      "  }",
+      "}",
+      "function main(): i32 on thread.main {",
+      '  const menu = AppKit.NSMenu.alloc().initWithTitle("");',
+      "  const counter = new Counter({ opened: 0 });",
+      "  const delegate = objc.adapt<AppKit.NSMenuDelegate>(counter);",
+      "  delegate.menuNeedsUpdate(menu);",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const adapterCallCheck = spawnSync(driver, ["check", adapterCall], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(adapterCallCheck.status, 1, adapterCallCheck.stderr);
+    assert.ok(adapterCallCheck.stderr.includes(
+      "type objc.Adapter<AppKit.NSMenuDelegate> has no method menuNeedsUpdate",
+    ), adapterCallCheck.stderr);
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
