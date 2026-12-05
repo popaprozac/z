@@ -136,6 +136,11 @@ export struct ModuleSemanticEvidence {
   matchSubjectTypes: Array<ModuleMatchSubjectType> = Array<ModuleMatchSubjectType>();
   closureCaptures: Array<ModuleClosureCaptures> = Array<ModuleClosureCaptures>();
   defaultArguments: Array<ModuleDefaultArguments> = Array<ModuleDefaultArguments>();
+  // Async requirements this module awaits through a trait value, keyed
+  // `traitModule:traitSymbol:requirement`; and, once every module is checked,
+  // this module's `Type.method` methods that implement one of any module's.
+  traitAsyncDispatches: Array<String> = Array<String>();
+  traitDispatchedMethods: Array<String> = Array<String>();
   // Derived lookup state; expressionResolutions remains the protocol truth.
   expressionResolutionIndices: Map<usize, usize> = Map<usize, usize>();
   // Borrowing is determined in the lexical scope, including closure parameters

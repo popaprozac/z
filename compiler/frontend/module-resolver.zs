@@ -14873,6 +14873,16 @@ function inferExpressionNodeKind(
             // requirement with its own type parameters has no entry to call.
             const traitValueReceiver = !method.staticMethod
               && typeIsZTrait(modules, moduleIndex, ownerType);
+            // Its implementors' methods run in their general frames, which
+            // the trait value's vtable starts.
+            if (traitValueReceiver && method.signature.asynchronous) {
+              const dispatch = `${method.ownerModuleIndex}:${method.ownerSymbolIndex}:${method.name}`;
+              let recorded = false;
+              for (const existing of evidence.traitAsyncDispatches) {
+                if (existing == dispatch) recorded = true;
+              }
+              if (!recorded) evidence.traitAsyncDispatches.push(dispatch);
+            }
             if (traitValueReceiver && method.signature.typeParameters.length > 0) {
               throw resolutionError(
                 ModuleResolveErrorKind.typeMismatch,
@@ -19065,6 +19075,41 @@ export function resolveParsedModules(
   );
 }
 
+// A requirement awaited through a trait value in any module marks each method
+// that implements it, in its own module: those methods run in their general
+// frames, which the vtable starts.
+function markTraitDispatchedMethods(in parsed: Array<ParsedModule>, inout modules: Array<ResolvedModule>): void {
+  let dispatches = Array<String>();
+  for (const module of modules) {
+    for (const dispatch of module.semanticEvidence.traitAsyncDispatches) {
+      dispatches.push(copy dispatch);
+    }
+  }
+  if (dispatches.length == 0) return;
+  let moduleIndex: usize = 0;
+  while (moduleIndex < parsed.length && moduleIndex < modules.length) {
+    let methods = Array<String>();
+    for (const aggregate of parsed[moduleIndex].program.aggregates) {
+      for (const method of aggregate.methods) {
+        if (!method.asynchronous || method.staticMethod) continue;
+        for (const implemented of aggregate.implementedTraits) {
+          match (typeSymbolLocation(modules, moduleIndex, implemented.name)) {
+            some(location) => {
+              const key = `${location.moduleIndex}:${location.symbolIndex}:${method.name}`;
+              for (const dispatch of dispatches) {
+                if (dispatch == key) methods.push(`${aggregate.name}.${method.name}`);
+              }
+            }
+            none => {}
+          }
+        }
+      }
+    }
+    modules[moduleIndex].semanticEvidence.traitDispatchedMethods = move methods;
+    moduleIndex = moduleIndex + 1;
+  }
+}
+
 export function resolveParsedModulesWithForeignContracts(
   in parsed: Array<ParsedModule>,
   in entryPath: String,
@@ -19095,6 +19140,7 @@ export function resolveParsedModulesWithForeignContracts(
     modules[index].semanticEvidence = try validateExpressionTypesAndLocals(parsed[index], modules, index);
     index = index + 1;
   }
+  markTraitDispatchedMethods(parsed, inout modules);
 
   try validateNativeObjCSubclassRawAccess(parsed, modules);
   const dependencyOrder = try resolveModuleOrder(parsed, modules, entry);

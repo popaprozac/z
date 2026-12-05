@@ -20145,6 +20145,18 @@ function appendAsyncMethodAwaitHelpers(
         expressionIndex = expressionIndex + 1;
         continue;
       }
+      let traitIndex = program.traits.length;
+      let traitCandidate: usize = 0;
+      while (traitCandidate < program.traits.length) {
+        if (program.traits[traitCandidate].name == method.labels[2]) traitIndex = traitCandidate;
+        traitCandidate = traitCandidate + 1;
+      }
+      if (traitIndex < program.traits.length) {
+        try appendTraitAsyncAwaitHelpers(inout output, program, program.traits[traitIndex], owner, expressionIndex,
+          functionType, method);
+        expressionIndex = expressionIndex + 1;
+        continue;
+      }
       const receiverType = method.labels[2].copyBytes(
         0,
         method.labels[2].byteLength
@@ -21991,6 +22003,68 @@ function appendAsyncMethodAwaitHelpers(
       }
       expressionIndex = expressionIndex + 1;
     }
+  }
+}
+
+// An await through a trait value: the vtable entry starts the implementor's
+// frame. A blocking caller drives it on its own executor, as a frame's
+// synchronous entry does.
+function appendTraitAsyncAwaitHelpers(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredTrait,
+  in owner: LoweredFunction,
+  expressionIndex: usize,
+  in functionType: LoweredFunctionType,
+  in method: LoweredExpression
+): void throws String {
+  const traitName = copy declaration.name;
+  let requirementName = "";
+  for (const requirement of declaration.requirements) {
+    if (requirement.asynchronous && userMethodTarget(traitName, requirement.name, "") == method.value) {
+      requirementName = copy requirement.name;
+    }
+  }
+  if (requirementName.byteLength == 0) throw `native C emission found no async requirement of ${traitName} for ${method.value}`;
+  const returnType = try cType(functionType.returnType);
+  output.append(`static __attribute__((unused)) ${returnType} `);
+  appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
+  output.append(`(Z_${traitName} receiver`);
+  try appendTraitAwaitParameters(inout output, functionType);
+  output.append(") {\n  Z_AsyncExecutor executor = {};\n");
+  const external = programUsesAsyncExternalCompletion(program);
+  if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
+  output.append(`  Z_AsyncInvocation invocation = receiver.vtable->req_${requirementName}(receiver.data, &executor`);
+  appendTraitAwaitArguments(inout output, functionType);
+  output.append(");\n  z_stage1_async_enqueue(&executor, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(&executor)) abort(); }\n");
+  if (functionType.returnType.kind != LoweredTypeKind.voidType) {
+    appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
+  } else output.append("  invocation.take_result(invocation.task, NULL);\n");
+  output.append("  invocation.destroy(invocation.task);\n");
+  if (external) output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
+  if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
+  output.append("}\n\n");
+  if (!asyncMethodAwaitStartsChild(program, owner, expressionIndex)) return;
+  output.append("static __attribute__((unused)) Z_AsyncInvocation ");
+  appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
+  output.append(`_start_invocation(Z_AsyncExecutor *executor, Z_${traitName} receiver`);
+  try appendTraitAwaitParameters(inout output, functionType);
+  output.append(`) {\n  return receiver.vtable->req_${requirementName}(receiver.data, executor`);
+  appendTraitAwaitArguments(inout output, functionType);
+  output.append(");\n}\n\n");
+}
+
+function appendTraitAwaitParameters(inout output: TextBuffer, in functionType: LoweredFunctionType): void throws String {
+  for (const parameter of functionType.parameters) {
+    output.append(", ");
+    try appendCallableParameterDeclaration(inout output, parameter, parameter.name);
+  }
+}
+
+function appendTraitAwaitArguments(inout output: TextBuffer, in functionType: LoweredFunctionType): void {
+  for (const parameter of functionType.parameters) {
+    output.append(", ");
+    appendCBindingName(inout output, parameter.name);
   }
 }
 
@@ -28042,18 +28116,49 @@ function traitParameterCType(in parameter: LoweredParameter): String throws Stri
   return type;
 }
 
+// An async entry takes its arguments as the frame's `_start` does.
+function traitSlotParameterCType(in requirement: LoweredTraitRequirement, in parameter: LoweredParameter): String throws String {
+  if (!requirement.asynchronous) return try traitParameterCType(parameter);
+  const type = try cType(parameter.type);
+  if (parameter.mode == LoweredParameterMode.input) return `${type} const *`;
+  if (parameter.mode != LoweredParameterMode.value) return `${type}${parameterSlotPointer(parameter.type)}`;
+  return type;
+}
+
 function traitReceiverCType(in requirement: LoweredTraitRequirement): String {
   return requirement.receiverMode == LoweredParameterMode.input ? "const void *" : "void *";
+}
+
+// An async requirement has a vtable entry only where the program awaits it
+// through a trait value: every implementor's method then runs in a general
+// frame the entry starts.
+function traitRequirementHasSlot(
+  in program: LoweredProgram, in traitName: String, in requirement: LoweredTraitRequirement
+): boolean {
+  if (!requirement.asynchronous) return true;
+  const target = userMethodTarget(traitName, requirement.name, "");
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind == LoweredExpressionKind.methodCall && expression.value == target
+        && expression.labels.length >= 3 && expression.labels[2] == traitName) return true;
+    }
+  }
+  return false;
 }
 
 function appendTraitVtableTypes(inout output: TextBuffer, in program: LoweredProgram): void throws String {
   for (const declaration of program.traits) {
     output.append(`struct Z_${declaration.name}__vtable {\n  void (*drop)(void *data);\n`);
     for (const requirement of declaration.requirements) {
-      const returnType = try cType(requirement.returnType);
-      output.append(`  ${returnType} (*req_${requirement.name})(${traitReceiverCType(requirement)}`);
+      if (!traitRequirementHasSlot(program, declaration.name, requirement)) continue;
+      if (requirement.asynchronous) {
+        output.append(`  Z_AsyncInvocation (*req_${requirement.name})(${traitReceiverCType(requirement)}, Z_AsyncExecutor *`);
+      } else {
+        const returnType = try cType(requirement.returnType);
+        output.append(`  ${returnType} (*req_${requirement.name})(${traitReceiverCType(requirement)}`);
+      }
       for (const parameter of requirement.parameters) {
-        const parameterType = try traitParameterCType(parameter);
+        const parameterType = try traitSlotParameterCType(requirement, parameter);
         output.append(`, ${parameterType}`);
       }
       output.append(");\n");
@@ -28096,7 +28201,7 @@ function appendTraitParameterDeclarations(
 ): void throws String {
   let index: usize = 0;
   while (index < requirement.parameters.length) {
-    const parameterType = try traitParameterCType(requirement.parameters[index]);
+    const parameterType = try traitSlotParameterCType(requirement, requirement.parameters[index]);
     output.append(`, ${parameterType} p${index}`);
     index = index + 1;
   }
@@ -28116,6 +28221,8 @@ function appendTraitRuntime(inout output: TextBuffer, in program: LoweredProgram
     output.append(`static __attribute__((unused)) void Z_${name}_deinit(Z_${name} *self) {\n`);
     output.append("  if (self->vtable != NULL) self->vtable->drop(self->data);\n  self->data = NULL;\n  self->vtable = NULL;\n}\n\n");
     for (const requirement of declaration.requirements) {
+      // An await site starts an async entry through its own helper.
+      if (requirement.asynchronous) continue;
       const returnType = try cType(requirement.returnType);
       const helper = userMethodTarget(name, requirement.name, "");
       const returns = requirement.returnType.kind == LoweredTypeKind.voidType ? "" : "return ";
@@ -28160,6 +28267,11 @@ function appendTraitImplementation(
   }
   output.append("}\n\n");
   for (const requirement of declaration.requirements) {
+    if (!traitRequirementHasSlot(program, use.traitName, requirement)) continue;
+    if (requirement.asynchronous) {
+      try appendTraitAsyncThunk(inout output, program, requirement, use, prefix);
+      continue;
+    }
     const returnType = try cType(requirement.returnType);
     const target = userMethodTarget(use.implementor, requirement.name, "");
     const returns = requirement.returnType.kind == LoweredTypeKind.voidType ? "" : "return ";
@@ -28181,7 +28293,7 @@ function appendTraitImplementation(
   }
   output.append(`static const Z_${use.traitName}__vtable ${prefix}_vtable = { ${prefix}_drop`);
   for (const requirement of declaration.requirements) {
-    output.append(`, ${prefix}_${requirement.name}`);
+    if (traitRequirementHasSlot(program, use.traitName, requirement)) output.append(`, ${prefix}_${requirement.name}`);
   }
   output.append(" };\n\n");
   if (use.classImplementor) return;
@@ -28190,6 +28302,52 @@ function appendTraitImplementation(
   output.append(`static __attribute__((unused)) Z_${use.traitName} ${prefix}_box(${implementorType} value) {\n`);
   output.append(`  ${implementorType} *data = (${implementorType} *)calloc(1, sizeof(${implementorType}));\n`);
   output.append(`  if (data == NULL) abort();\n  *data = value;\n  return (Z_${use.traitName}){ data, &${prefix}_vtable };\n}\n\n`);
+}
+
+// An async entry starts the implementor method's general frame. A consuming
+// requirement moves the struct out of its box into the frame.
+function appendTraitAsyncThunk(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in requirement: LoweredTraitRequirement,
+  in use: TraitImplementationUse,
+  in prefix: String
+): void throws String {
+  const target = userMethodTarget(use.implementor, requirement.name, "");
+  let frame = program.functions.length;
+  let candidate: usize = 0;
+  while (candidate < program.functions.length) {
+    if (program.functions[candidate].name == target && program.functions[candidate].asyncSuspension == "yield-frame") {
+      frame = candidate;
+    }
+    candidate = candidate + 1;
+  }
+  if (frame >= program.functions.length) {
+    throw `native C emission found no general frame for ${use.implementor}.${requirement.name}, which a ${use.traitName} trait value awaits`;
+  }
+  const consuming = requirement.receiverMode == LoweredParameterMode.value;
+  if (consuming == use.classImplementor) {
+    throw `native C emission cannot dispatch ${use.traitName}.${requirement.name} to ${use.implementor} with this receiver mode`;
+  }
+  const implementorType = `Z_${use.implementor}`;
+  const start = `${yieldFrameName(program.functions[frame])}_start`;
+  output.append(`static Z_AsyncInvocation ${start}(Z_AsyncExecutor *executor`);
+  output.append(use.classImplementor ? `, const ${implementorType} *receiver` : `, ${implementorType} receiver`);
+  try appendYieldFrameParameters(inout output, program.functions[frame].parameters);
+  output.append(`);\nstatic Z_AsyncInvocation ${prefix}_${requirement.name}(${traitReceiverCType(requirement)}data, Z_AsyncExecutor *executor`);
+  try appendTraitParameterDeclarations(inout output, requirement);
+  output.append(") {\n");
+  if (consuming) {
+    output.append(`  ${implementorType} value = *(${implementorType} *)data;\n  free(data);\n  return ${start}(executor, value`);
+  } else output.append(`  return ${start}(executor, (const ${implementorType} *)data`);
+  let index: usize = 0;
+  for (const parameter of requirement.parameters) {
+    if (parameter.mode == LoweredParameterMode.value && yieldFrameHoldsCxx(program, parameter.type)) {
+      output.append(`, std::move(p${index})`);
+    } else output.append(`, p${index}`);
+    index = index + 1;
+  }
+  output.append(");\n}\n\n");
 }
 
 // `traitValue`: an implementor as a trait value, boxed or viewed.

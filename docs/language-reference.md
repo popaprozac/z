@@ -3730,9 +3730,29 @@ if (child instanceof Label) {
 - The check is one compare of the trait value's vtable pointer. It is constant
   `false` when the program never converts that type to the trait.
 
+An async requirement awaits through a trait value like any async method,
+including `task value.method()`:
+
+```zs
+trait Loader {
+  async function load(key: i32): String;
+}
+
+async function show(in loader: Loader): String {
+  return await loader.load(1);
+}
+```
+
+- Each implementor's method then runs in its general async frame, which the
+  trait value's vtable entry starts. A struct implementor's async method takes
+  `move this`, so its requirement does too: the call consumes the trait value.
+- A method whose body that frame cannot hold yet is a located `Z1000` on the
+  method, with the reason. The commonest is a local name declared twice; rename
+  one. A method of a type bound to `thread.main` is a `Z1000` too.
+- A program that never awaits the requirement through a trait value leaves
+  its implementors' methods as they are.
+
 Trait values are native-only: Stage 0 reports the trait as an unknown type.
-The native compiler does not yet run an async requirement called through a
-trait value.
 
 Transparent aliases name an existing type without changing representation,
 ownership, ABI, or assignability:

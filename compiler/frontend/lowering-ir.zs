@@ -279,6 +279,9 @@ export struct LoweredTraitRequirement {
   receiverMode: LoweredParameterMode;
   parameters: Array<LoweredParameter>;
   returnType: LoweredType;
+  // Its slot starts the implementor's general frame (when a program awaits it
+  // through a trait value).
+  asynchronous: boolean = false;
 }
 
 export struct LoweredTrait {
@@ -1211,6 +1214,13 @@ function appendModuleEvidence(
       index = index + 1;
     }
     if (!present) instance.bindingResolutions.push(copy binding);
+  }
+  for (const dispatched of module.traitDispatchedMethods) {
+    let present = false;
+    for (const existing of instance.traitDispatchedMethods) {
+      if (existing == dispatched) present = true;
+    }
+    if (!present) instance.traitDispatchedMethods.push(copy dispatched);
   }
 }
 
@@ -13283,9 +13293,13 @@ function lowerAsyncMethodTailCall(
       none => {}
     }
   }
+  // A trait value is passed as its value in every mode: its vtable entry
+  // starts the implementor's frame.
+  const traitReceiver = receiverType.kind == LoweredTypeKind.traitType;
   if (
     receiverType.kind != LoweredTypeKind.structType
     && receiverType.kind != LoweredTypeKind.classType
+    && !traitReceiver
   ) {
     throw `native async method tail lowering requires a concrete struct or class receiver, found ${receiverTypeName}`;
   }
@@ -13296,9 +13310,9 @@ function lowerAsyncMethodTailCall(
       == LoweredTypeKind.classType
     && receiverMode != "move";
   const consumingStructReceiver = receiverType.kind
-      == LoweredTypeKind.structType
+      != LoweredTypeKind.classType
     && receiverMode == "move";
-  if (!borrowedClassReceiver && !consumingStructReceiver) {
+  if (!borrowedClassReceiver && !consumingStructReceiver && !traitReceiver) {
     throw "native first-tier suspending methods require a borrowed class receiver or a consuming struct receiver";
   }
   let receiver = try lowerExpression(
@@ -34340,9 +34354,17 @@ function lowerFunction(
     // C++ frame storage and async generator streams exist only in the
     // general frame: skip the shape tiers.
     const asyncGeneratorBody = generatorCompletionTypeName(declaration);
+    // A method awaited through a trait value runs in its general frame, which
+    // the vtable starts (lowerability rejects one the frame cannot take).
+    let traitDispatched = false;
+    if (receiverName.byteLength > 0) {
+      for (const dispatched of evidence.traitDispatchedMethods) {
+        if (dispatched == semanticOwnerName) traitDispatched = true;
+      }
+    }
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
       || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0
-      || functionRunsMatchPrelude(declaration);
+      || functionRunsMatchPrelude(declaration) || traitDispatched;
     let firstTierSchedulerYield = !cxxFrame && executorAffinity != "thread.main"
       && functionUsesFirstTierSchedulerYield(program, declaration);
     // The first tier carries cleanup-free values and no error, as the
@@ -34439,8 +34461,11 @@ function lowerFunction(
       || (receiverKind == LoweredTypeKind.structType && receiverSourceMode == ReceiverMode.move);
     generalFrame = !yieldFrame && !firstTierSchedulerYield && !firstTierTailAwait
       && frameReceiver && (executorAffinity.byteLength == 0
-        ? functionUsesGeneralFrame(program, declaration)
+        ? traitDispatched || functionUsesGeneralFrame(program, declaration)
         : executorAffinity == "thread.main" && mainAffineUsesGeneralFrame(program, declaration));
+    if (traitDispatched && !generalFrame) {
+      throw `native lowering cannot run ${semanticOwnerName} in the general frame its trait dispatch needs`;
+    }
     if (
       executorAffinity != "thread.main"
       && functionContainsSuspension(declaration)
@@ -40192,7 +40217,7 @@ function appendLoweredTraitLayout(
 ): void throws String {
   let requirements = Array<LoweredTraitRequirement>();
   for (const method of declaration.methods) {
-    if (method.staticMethod || method.asynchronous || method.typeParameters.length > 0) continue;
+    if (method.staticMethod || method.typeParameters.length > 0) continue;
     const returnName = substituteGenericType(method.returnType.name, substitutions);
     let returnTypeName = copy returnName;
     match (in method.errorType) {
@@ -40226,6 +40251,7 @@ function appendLoweredTraitLayout(
       receiverMode: lowerReceiverMode(method.receiverMode),
       parameters,
       returnType: try lowerModuleTypeName(program, importedTypes, returnTypeName),
+      asynchronous: method.asynchronous,
     }));
   }
   traits.push(LoweredTrait({ name: copy name, requirements }));

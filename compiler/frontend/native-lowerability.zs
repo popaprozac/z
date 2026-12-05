@@ -19,7 +19,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -31,7 +31,7 @@ import {
 import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { typeHasMainExecutorLifecycle } from "./semantic-type-validation.zs";
 import { channelTypeKind } from "./channel-shapes.zs";
-import { iteratorElementType, transparentTypeName, typeIsZTrait, typeSymbolLocation } from "./semantic-type-identities.zs";
+import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
@@ -2488,61 +2488,6 @@ function validateLentSliceCalls(
   }
 }
 
-function validateTraitValueAsyncCalls(
-  in path: String,
-  in graph: ModuleGraph,
-  moduleIndex: usize,
-  in body: StatementArena
-): void throws ModuleResolveError {
-  for (const statement of body.nodes) {
-    match (in statement.expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => {
-          let index: usize = 0;
-          while (index < tree.nodes.length) {
-            if (tree.nodes[index].kind == ExpressionKind.callExpression) {
-              try validateTraitValueAsyncCall(path, graph, moduleIndex, tree, index);
-            }
-            index = index + 1;
-          }
-        }
-        none => {}
-      }
-      none => {}
-    }
-  }
-}
-
-// An async requirement has no vtable slot: a trait value's dispatch is a
-// direct call, and an awaited call needs its implementor's frame.
-function validateTraitValueAsyncCall(
-  in path: String,
-  in graph: ModuleGraph,
-  moduleIndex: usize,
-  in tree: ExpressionTree,
-  index: usize
-): void throws ModuleResolveError {
-  if (moduleIndex >= graph.modules.length || tree.nodes[index].children.length == 0) return;
-  const callee = tree.nodes[index].children[0];
-  if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1) return;
-  for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
-    if (resolution.offset != tree.nodes[index].offset || resolution.line != tree.nodes[index].line
-      || resolution.column != tree.nodes[index].column || !resolution.asynchronous) continue;
-    const receiver = tree.nodes[callee].children[0];
-    let receiverType = resolvedExpressionType(graph, moduleIndex, tree, receiver);
-    if (receiverType.byteLength == 0 && tree.nodes[receiver].kind == ExpressionKind.identifierExpression) {
-      const receiverName = copy tree.nodes[receiver].value;
-      receiverType = resolvedLocalBindingType(graph, moduleIndex, receiverName, tree.nodes[receiver].offset);
-    }
-    if (stringStartsWith(receiverType, "view ")) receiverType = receiverType.copyBytes(5, receiverType.byteLength);
-    if (receiverType.byteLength > 0 && typeIsZTrait(graph.modules, moduleIndex, receiverType)) {
-      throw loweringBoundary(path, "Z1000",
-        `async requirement "${tree.nodes[callee].value}" called through a ${receiverType} trait value is not executable in the native compiler yet; call it on a concrete type or a generic T: ${receiverType}`,
-        tree.nodes[callee].line, tree.nodes[callee].column, 1);
-    }
-  }
-}
-
 function validateLentSliceCall(
   in path: String,
   in graph: ModuleGraph,
@@ -4024,6 +3969,8 @@ function nativeYieldFrameStorageSupported(
     }
     none => {}
   }
+  // A trait value owns its box and drops it through its vtable.
+  if (symbolIsZTrait(symbol)) return true;
   if (symbol.kind != ModuleSymbolKind.structSymbol
     && symbol.kind != ModuleSymbolKind.classSymbol
     && symbol.kind != ModuleSymbolKind.enumSymbol) return false;
@@ -4491,11 +4438,20 @@ function validateNativeFunction(
   in owner: String,
   in ownerTypeParameters: Array<String>
 ): void throws ModuleResolveError {
+  // A method awaited through a trait value runs in its general frame, which
+  // the vtable starts.
+  let traitDispatched = false;
+  if (owner.byteLength > 0 && declaration.asynchronous && moduleIndex < graph.modules.length) {
+    const ownedName = `${owner}.${declaration.name}`;
+    for (const dispatched of graph.modules[moduleIndex].semanticEvidence.traitDispatchedMethods) {
+      if (dispatched == ownedName) traitDispatched = true;
+    }
+  }
   // C++ frame storage and async generator streams exist only in the general
   // frame (mirrors lowering's routing).
   const cxxFrame = nativeAsyncSignatureHoldsCxx(graph, moduleIndex, declaration)
     || nativeAsyncGeneratorBody(declaration) || functionAwaitsStreamStep(declaration)
-    || functionRunsMatchPrelude(declaration);
+    || functionRunsMatchPrelude(declaration) || traitDispatched;
   const firstTierSchedulerYield = !cxxFrame && functionHasFirstTierSchedulerYieldStorage(
     moduleIndex,
     modules,
@@ -4553,10 +4509,24 @@ function validateNativeFunction(
   // A method's frame stores its receiver: a retained class, or a moved struct
   // (the resolver requires `move this` on async struct methods).
   const ownerAffinity = nativeOwnerExecutorAffinity(moduleIndex, modules, owner);
+  if (traitDispatched && parsedModule < modules.length) {
+    let rejection = "";
+    if (ownerAffinity.byteLength > 0 || declaration.executorAffinity.byteLength > 0) {
+      rejection = "it runs on a bound executor";
+    } else rejection = generalFrameRejection(modules[parsedModule].program, declaration);
+    if (rejection.byteLength > 0) {
+      // The commonest avoidable cause gets named: two bindings with one name.
+      const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
+      if (repeated.byteLength > 0) rejection = `it stores one binding per name, and "${repeated}" is declared twice`;
+      throw loweringBoundary(path, "Z1000",
+        `async method ${owner}.${declaration.name} is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: ${rejection}`,
+        declaration.line, declaration.column, 1);
+    }
+  }
   const generalFrame = !yieldFrame && !firstTierSchedulerYield && !firstTierTailAwait
     && ownerAffinity.byteLength == 0
     && declaration.name != "main" && parsedModule < modules.length
-    && functionUsesGeneralFrame(modules[parsedModule].program, declaration);
+    && (traitDispatched || functionUsesGeneralFrame(modules[parsedModule].program, declaration));
   if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration);
   if (declaration.asynchronous && declaration.name != "main"
     && functionUsesFirstTierLinearAwait(moduleIndex, modules, graph, declaration)
@@ -4781,7 +4751,6 @@ function validateNativeFunction(
   else if (!(owner.byteLength == 0 && declaration.name == "main")) {
     try validateLentSliceCalls(path, graph, moduleIndex, declaration.body);
   }
-  if (asynchronous) try validateTraitValueAsyncCalls(path, graph, moduleIndex, declaration.body);
   try validateNativeBody(
     path,
     moduleIndex,
