@@ -60,6 +60,16 @@ struct Request {
   }
 }
 
+// A moved struct that owns nothing has no deinit for the frame to call.
+struct Ticket {
+  id: i32;
+
+  async function redeem(move this): i32 {
+    await delay(1);
+    return this.id;
+  }
+}
+
 async function main(): i32 {
   const client = new Client({ id: 5 });
   const shared = await client.share();
@@ -81,5 +91,10 @@ async function main(): i32 {
   const classEcho = await Client.echo(11);
   const structEcho = await Request.echo(13);
   console.log(`sent ${sent} code ${code} echoes ${classEcho} ${structEcho}`);
-  return forwarded - 6 + temporary - 9 + sent - 7 + code - 5 + classEcho - 11 + structEcho - 13 + loadedLater - 9 + sentLater - 8;
+  const redeemed = await Ticket({ id: 3 }).redeem();
+  const redeeming = task Ticket({ id: 4 }).redeem();
+  const redeemedLater = await redeeming;
+  console.log(`redeemed ${redeemed} ${redeemedLater}`);
+  return forwarded - 6 + temporary - 9 + sent - 7 + code - 5 + classEcho - 11 + structEcho - 13 + loadedLater - 9 + sentLater - 8
+    + redeemed - 3 + redeemedLater - 4;
 }

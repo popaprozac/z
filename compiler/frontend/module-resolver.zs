@@ -10873,7 +10873,11 @@ function inferExpressionNodeKind(
     );
   }
   if (kind == ExpressionKind.arrayExpression) {
-    if (children.length == 0) return "";
+    // As in Stage 0, whatever the destination: no element gives a type.
+    if (children.length == 0) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "cannot infer an empty fixed array; provide at least one element", node.line, node.column);
+    }
     // A destination such as `const bytes: u8[3]` types every element, so
     // literals take the element type as they would for a scalar binding. A
     // length mismatch is then reported against the destination's type.

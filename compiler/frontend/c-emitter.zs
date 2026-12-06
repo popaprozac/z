@@ -21626,9 +21626,17 @@ function appendAsyncMethodAwaitHelpers(
         output.append(receiverType);
         output.append("_release(frame->receiver);\n");
       } else {
-        output.append("  if (frame->live_receiver) Z_");
-        output.append(receiverType);
-        output.append("_deinit(&frame->receiver);\n");
+        // A moved struct the method did not consume is dropped here, unless
+        // its type owns nothing (and so has no deinit).
+        let receiverCleanup = true;
+        for (const aggregate of program.structs) {
+          if (aggregate.name == receiverType) receiverCleanup = aggregate.needsDeinit;
+        }
+        if (receiverCleanup) {
+          output.append("  if (frame->live_receiver) Z_");
+          output.append(receiverType);
+          output.append("_deinit(&frame->receiver);\n");
+        }
       }
       output.append("  free(frame);\n}\n\n");
       if (nonblockingStart) {
