@@ -2242,6 +2242,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(checked.status, 1, checked.stderr);
     assert.match(checked.stderr, expected);
   }
+  // `Array<Trait>(...)` boxes each implementor as the trait value it holds and
+  // retains a stored class local instead of moving it (native emitted C that
+  // did not compile before).
+  const traitArrayProgram = resolve(directory, "trait-array-construction");
+  const traitArrayBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-trait-array-construction.zs"), traitArrayProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(traitArrayBuild.status, 0, traitArrayBuild.stderr);
+  const sanitizedTraitArray = resolve(directory, "trait-array-construction-sanitized");
+  const sanitizedTraitArrayBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${traitArrayProgram}.c`, "-o", sanitizedTraitArray,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedTraitArrayBuild.status, 0, sanitizedTraitArrayBuild.stderr);
+  for (const program of [traitArrayProgram, sanitizedTraitArray]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "5 33 square;label abc;square;square;label z;\npieces 3\n");
+  }
   // A match consumes an awaited value that owns cleanup, in main, in another
   // async function, in a loop, and with an arm that suspends: Stage 0 runs
   // the `attempt await` subjects but refuses `match (await f())` (Z0700).

@@ -6704,8 +6704,10 @@ function collectTreeMovedNames(
               let argumentIndex: usize = 1;
               while (argumentIndex < tree.nodes[index].children.length) {
                 const argument = tree.nodes[index].children[argumentIndex];
+                // A class stored as a trait element is retained, not moved.
                 if (
                   tree.nodes[argument].kind == ExpressionKind.identifierExpression
+                  && !treeIsRetainedReference(program, importedTypes, evidence, tree, argument)
                 ) movedNames.add(tree.nodes[argument].value.copyBytes(
                   0,
                   tree.nodes[argument].value.byteLength
@@ -17531,6 +17533,11 @@ function lowerExpressionNode(
               );
             }
             let values = Array<usize>();
+            let traitElement = false;
+            match (expectedTraitType(program, importedTypes, generic.arguments[0])) {
+              some(_) => traitElement = true;
+              none => {}
+            }
             let argumentIndex: usize = 1;
             while (argumentIndex < tree.nodes[index].children.length) {
               const argumentInput = tree.nodes[index].children[argumentIndex];
@@ -17541,6 +17548,8 @@ function lowerExpressionNode(
                   argumentInput, generic.arguments[0])
                 // A closure literal is built from the element's function type.
                 || tree.nodes[argumentInput].kind == ExpressionKind.closureExpression
+                // An implementor becomes the trait value the array holds.
+                || traitElement
               ) {
                 argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                   argumentInput, generic.arguments[0], inout output);
