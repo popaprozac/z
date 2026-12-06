@@ -18734,10 +18734,13 @@ function lowerExpressionNode(
                       const construction = constructionOfLiteral(tree, payloadInput, payloadTypeName);
                       payload = try lowerExpression(program, importedTypes, evidence, construction,
                         construction.root, inout output);
-                    } else if (namesFunctionForFunctionType(program, importedTypes, evidence, tree,
-                      payloadInput, payloadTypeName)) {
-                      // A function named by an identifier is built from the
-                      // payload's function type.
+                    } else if (
+                      tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
+                      || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                        payloadInput, payloadTypeName)
+                    ) {
+                      // A closure literal or a function named by an identifier
+                      // is built from the payload's function type.
                       payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                         payloadInput, payloadTypeName, inout output);
                     } else {
@@ -18798,6 +18801,8 @@ function lowerExpressionNode(
                         construction.root, inout output);
                     } else if (
                       buildsBareOption(tree, payloadInput)
+                      // A closure literal is built from the payload's function type.
+                      || tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
                       || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                         payloadInput, payloadSource.name)
                     ) {
@@ -18872,6 +18877,8 @@ function lowerExpressionNode(
                       construction.root, inout output);
                   } else if (
                     buildsBareOption(tree, payloadInput)
+                    // A closure literal is built from the payload's function type.
+                    || tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
                     || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                       payloadInput, payloadType.name)
                   ) {

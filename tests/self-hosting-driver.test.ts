@@ -2528,6 +2528,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["native-unused-trait", "plain 3\n"],
     ["native-alias-borrowed-temporary", "true 9 5 false\n"],
     ["native-generic-alias-fields", "23 a-b 2 1 6\n"],
+    // A closure literal is an enum payload (native stopped with an internal error).
+    ["native-enum-closure-payload", "closure-captured field block! some\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
