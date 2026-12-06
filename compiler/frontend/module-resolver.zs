@@ -5637,11 +5637,16 @@ function aggregateTemporaryCall(
   const argument = tree.nodes[nodeIndex].children[1];
   if (tree.nodes[callee].kind != ExpressionKind.identifierExpression) return false;
   if (tree.nodes[argument].kind != ExpressionKind.objectExpression) return false;
-  return match (typeSymbolLocation(modules, moduleIndex, tree.nodes[callee].value)) {
-    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.structSymbol
-      || modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.classSymbol;
-    none => false;
-  };
+  match (typeSymbolLocation(modules, moduleIndex, tree.nodes[callee].value)) {
+    some(named) => {
+      // A transparent alias constructs its target: `Alias({ ... })`.
+      const location = transparentTypeLocation(modules, named);
+      return modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.structSymbol
+        || modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.classSymbol;
+    }
+    none => {}
+  }
+  return false;
 }
 
 // An `in` argument of a Z-declared callable is storage the caller lends for
