@@ -2330,6 +2330,72 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.equal(run.stdout, expected);
     }
   }
+  // `if comptime` and std/build (native only; Stage 0 reports `comptime` as a
+  // syntax error and std/build as an unknown module). Each build mode lowers
+  // only its live branch, so the other branch's text never reaches the C;
+  // constants built from build facts work across modules and through a
+  // namespace import.
+  const comptimeCases: [string, string, string][] = [
+    ["main", "debug-only-branch\nverbose\ndebugging\nruntime check\nflag false retries 1\n",
+      "release-only-branch\nfast\nflag true retries 3\n"],
+    ["shapes", "3 7 1 6\n", "20 8 100 10\n"],
+  ];
+  for (const [entry, debugExpected, releaseExpected] of comptimeCases) {
+    const modes: [string, string, string][] = [
+      ["debug", debugExpected, "release-only-branch"],
+      ["release", releaseExpected, "debug-only-branch"],
+    ];
+    for (const [mode, expected, absent] of modes) {
+      const comptimeProgram = resolve(directory, `comptime-${entry}-${mode}`);
+      const buildArguments = ["build", resolve(projectRoot, `tests/fixtures/native-comptime/${entry}.zs`), comptimeProgram];
+      if (mode === "release") buildArguments.push("--release");
+      const comptimeBuild = spawnSync(driver, buildArguments, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+      assert.equal(comptimeBuild.status, 0, comptimeBuild.stderr);
+      assert.ok(!readFileSync(`${comptimeProgram}.c`, "utf8").includes(absent), `${entry} ${mode} emitted ${absent}`);
+      const sanitizedComptime = resolve(directory, `comptime-${entry}-${mode}-sanitized`);
+      const sanitizedComptimeBuild = spawnSync("clang", [
+        "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all", `${comptimeProgram}.c`, "-o", sanitizedComptime,
+      ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+      assert.equal(sanitizedComptimeBuild.status, 0, sanitizedComptimeBuild.stderr);
+      for (const program of [comptimeProgram, sanitizedComptime]) {
+        const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+        assert.equal(run.status, 0, run.stderr);
+        assert.equal(run.stdout, expected);
+      }
+    }
+  }
+  // The condition is known at compile time; both branches are checked; a
+  // chain stays compile-time; std/build exports only `build`, whose facts
+  // are read by name; `comptime` is reserved.
+  const comptimeHeader = "import { build } from \"std/build\";\n";
+  const comptimeErrors: [string, string][] = [
+    [`${comptimeHeader}function main(): i32 {\n  const quick = true;\n  if comptime (quick) { return 1; }\n  return 0;\n}`,
+      ':4:16: error[Z0620]: `if comptime` needs a condition known at compile time, and "quick" is a local value'],
+    [`${comptimeHeader}function pick(): boolean { return true; }\nfunction main(): i32 {\n  if comptime (build.release && pick()) { return 1; }\n  return 0;\n}`,
+      ":4:37: error[Z0620]: `if comptime` needs a condition known at compile time, and this part is not: the condition may use only build facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses"],
+    [`${comptimeHeader}function main(): i32 {\n  if comptime (false) {\n    const x: i32 = "s";\n  }\n  return 0;\n}`,
+      ":4:20: error: expected i32, found String"],
+    [`${comptimeHeader}function main(): i32 {\n  const n = 2;\n  if comptime (build.release) { return 1; } else if (n > 1) { return 2; }\n  return 0;\n}`,
+      ":4:50: error: an `if comptime` chain continues with `else if comptime (...)`; to choose at run time, put the `if` inside a plain `else { ... }`"],
+    ["import { mode } from \"std/build\";\nfunction main(): i32 { return 0; }",
+      ':1:10: error[Z0501]: std/build has no export "mode"; it exports `build`'],
+    ["import build from \"std/build\";\nfunction main(): i32 { return 0; }",
+      ':1:1: error[Z0501]: std/build requires a selective import: `import { build } from "std/build";`'],
+    [`${comptimeHeader}function main(): i32 {\n  if comptime (build.debug) { return 1; }\n  return 0;\n}`,
+      ':3:22: error[Z0501]: std/build has no fact "debug"; it provides `build.release`'],
+    [`${comptimeHeader}function main(): i32 {\n  const b = build;\n  return 0;\n}`,
+      ":3:13: error[Z0501]: `build` from std/build is not a value; read one of its facts, such as `build.release`"],
+    ["function main(): i32 {\n  const comptime = 1;\n  return comptime;\n}",
+      ":2:9: error: expected a variable name, found comptime"],
+  ];
+  comptimeErrors.forEach(([source, expected], position) => {
+    const comptimeSource = resolve(directory, `comptime-error-${position}.zs`);
+    writeFileSync(comptimeSource, `${source}\n`);
+    const comptimeCheck = spawnSync(driver, ["check", comptimeSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(comptimeCheck.status, 1, comptimeCheck.stderr);
+    assert.ok(comptimeCheck.stderr.includes(`${comptimeSource}${expected}`), comptimeCheck.stderr);
+  });
   // Default parameter values (native only; Stage 0 does not parse them): a
   // call leaves off trailing arguments and each runs its default's hidden
   // function in the declaring module, across modules, for methods, static

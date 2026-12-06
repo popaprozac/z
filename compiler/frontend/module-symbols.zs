@@ -139,6 +139,7 @@ function ownSymbol(in module: ParsedModule, in declaration: Declaration): Module
               } else if (
                 root.kind == ExpressionKind.unaryExpression
                 && root.children.length == 1
+                && tree.nodes[root.children[0]].kind == ExpressionKind.numberExpression
               ) {
                 valueType = moduleNumericLiteralType(
                   tree.nodes[root.children[0]].value

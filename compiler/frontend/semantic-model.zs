@@ -141,6 +141,11 @@ export struct ModuleSemanticEvidence {
   // this module's `Type.method` methods that implement one of any module's.
   traitAsyncDispatches: Array<String> = Array<String>();
   traitDispatchedMethods: Array<String> = Array<String>();
+  // Each checked `build.<fact>` read, by the offset of its `build` name, and
+  // whether any `if comptime` was checked: the build mode folds both away
+  // before lowering (comptime.zs).
+  buildFactReads: Array<usize> = Array<usize>();
+  compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.
   expressionResolutionIndices: Map<usize, usize> = Map<usize, usize>();
   // Borrowing is determined in the lexical scope, including closure parameters
@@ -350,6 +355,9 @@ export struct ModuleSymbol {
   // Derived from a checked std import; aliases must keep their intrinsic
   // identity when a public signature is rebased into another module.
   standardTypeName: String = "";
+  // A boolean module constant whose value is known at compile time, so an
+  // `if comptime` condition may name it (comptime.zs).
+  compileTimeBoolean: boolean = false;
   name: String;
   kind: ModuleSymbolKind;
   exported: boolean;

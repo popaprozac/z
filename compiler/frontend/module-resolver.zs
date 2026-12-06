@@ -31,6 +31,14 @@ import {
 import { nativeInitializerSelector, optionalSuperclassWrapper } from "./semantic-objc-subclass-bodies.zs";
 import { methodCallShapeWithOptional } from "./semantic-member-lookups.zs";
 import {
+  buildFactKnown,
+  compileTimeNamespaceMember,
+  compileTimeSymbol,
+  markCompileTimeConstants,
+  namesBuildFacts,
+  validateBuildImports,
+} from "./comptime.zs";
+import {
   NativeCallAccess,
   pendingAsyncCallShape,
   pendingAsyncCallType,
@@ -2077,6 +2085,77 @@ function namesTestImport(
   ) return false;
   const shadow = valueBindingType(bindings, tree.nodes[index].value);
   return shadow.byteLength == 0;
+}
+
+// `build` from std/build, where no local shadows it.
+function namesBuildImport(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  if (tree.nodes[index].kind != ExpressionKind.identifierExpression) return false;
+  const name = identifierLookupName(tree.nodes[index].value);
+  const shadow = valueBindingType(bindings, name);
+  return shadow.byteLength == 0 && namesBuildFacts(module, name);
+}
+
+function compileTimeConditionError(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in reason: String
+): ModuleResolveError {
+  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", module.path,
+    `\`if comptime\` needs a condition known at compile time, and ${reason}`,
+    tree.nodes[index].line, tree.nodes[index].column, 1);
+}
+
+// `if comptime (condition)`: the condition may use only build facts, `true`,
+// `false`, boolean module constants whose values are known at compile time,
+// `!`, `&&`, `||`, and parentheses.
+function requireCompileTimeCondition(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.booleanExpression) return;
+  if (node.kind == ExpressionKind.unaryExpression && node.value == "!" && node.children.length == 1) {
+    try requireCompileTimeCondition(module, modules, moduleIndex, tree, node.children[0], bindings);
+    return;
+  }
+  if (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||")
+    && node.children.length == 2) {
+    try requireCompileTimeCondition(module, modules, moduleIndex, tree, node.children[0], bindings);
+    try requireCompileTimeCondition(module, modules, moduleIndex, tree, node.children[1], bindings);
+    return;
+  }
+  if (node.kind == ExpressionKind.identifierExpression) {
+    const name = identifierLookupName(node.value);
+    const local = valueBindingType(bindings, name);
+    if (local.byteLength > 0) {
+      throw compileTimeConditionError(module, tree, index, `"${name}" is a local value`);
+    }
+    if (compileTimeSymbol(modules, moduleIndex, name)) return;
+    throw compileTimeConditionError(module, tree, index,
+      `"${name}" is not a boolean module constant whose value is known at compile time`);
+  }
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression) {
+    const owner = identifierLookupName(tree.nodes[node.children[0]].value);
+    const member = identifierLookupName(node.value);
+    if (namesBuildImport(module, tree, node.children[0], bindings)) return;
+    const local = valueBindingType(bindings, owner);
+    if (local.byteLength == 0 && compileTimeNamespaceMember(modules, moduleIndex, owner, member)) return;
+    throw compileTimeConditionError(module, tree, index,
+      `"${owner}.${member}" is neither a build fact nor a boolean module constant whose value is known at compile time`);
+  }
+  throw compileTimeConditionError(module, tree, index,
+    "this part is not: the condition may use only build facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses");
 }
 
 function importedStandardNamespace(
@@ -8622,6 +8701,11 @@ function inferExpressionNodeKind(
       "expect must be called and completed with a matcher");
     if (namesTestImport(module, tree, index, bindings, "fail")) throw testUseError(module, tree, index,
       "fail must be called with a failure message");
+    if (namesBuildImport(module, tree, index, bindings)) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+        "`build` from std/build is not a value; read one of its facts, such as `build.release`",
+        node.line, node.column, lookup.byteLength);
+    }
     try requireInitializedBinding(module, tree, index, bindings, lookup);
     return "";
   }
@@ -9464,6 +9548,17 @@ function inferExpressionNodeKind(
     return try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
   }
   if (kind == ExpressionKind.memberExpression && children.length == 1) {
+    // `build.<fact>`: a boolean the build mode decides (comptime.zs).
+    if (namesBuildImport(module, tree, children[0], bindings)) {
+      const fact = identifierLookupName(value);
+      if (!buildFactKnown(fact)) {
+        throw codedModuleResolutionError(ModuleResolveErrorKind.unknownMember, "Z0501", module.path,
+          `std/build has no fact "${fact}"; it provides \`build.release\``,
+          node.line, node.column, 1);
+      }
+      evidence.buildFactReads.push(tree.nodes[children[0]].offset);
+      return "boolean";
+    }
     match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
@@ -16804,6 +16899,16 @@ function inferStatement(
       none => {}
     }
   }
+  if (kind == StatementKind.ifStatement && arena.nodes[index].compileTime) {
+    match (in arena.nodes[index].expression) {
+      some(condition) => match (in condition.tree) {
+        some(tree) => try requireCompileTimeCondition(module, modules, moduleIndex, tree, tree.root, bindings);
+        none => {}
+      }
+      none => {}
+    }
+    evidence.compileTimeBranches = true;
+  }
   if (kind == StatementKind.ifStatement) {
     let thenBindings = copyValueBindings(bindings);
     let elseBindings = copyValueBindings(bindings);
@@ -19117,6 +19222,7 @@ export function resolveParsedModulesWithForeignContracts(
 ): ModuleGraph throws ModuleResolveError {
   const entry = try findEntryModule(parsed, entryPath);
   let modules = try buildResolvedModules(parsed);
+  markCompileTimeConstants(parsed, inout modules);
   // Foreign types participate in ordinary type validation, including
   // Objective-C protocol conformance. Attach their checked semantic contracts
   // before validating source declarations rather than relying on Stage 0
@@ -19131,6 +19237,7 @@ export function resolveParsedModulesWithForeignContracts(
   try validateNativeCExports(parsed, modules);
   let index: usize = 0;
   while (index < parsed.length) {
+    try validateBuildImports(parsed[index]);
     try validateModuleTypes(parsed[index], modules, index);
     try validateModuleNames(parsed[index], modules[index].symbols);
     index = index + 1;

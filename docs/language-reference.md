@@ -2615,6 +2615,55 @@ expression, and it accepts a bare last expression.
 Integer arithmetic is checked. Intentional overflow uses explicit wrapping or
 saturating operations.
 
+### Compile-time conditions
+
+`if comptime (condition)` chooses a branch while compiling, and only that
+branch reaches the generated C. `comptime` is a reserved word.
+
+```zs
+import { build } from "std/build";
+
+const VERBOSE = !build.release;
+
+function trace(in message: String): void {
+  if comptime (VERBOSE) {
+    console.log(message);
+  }
+}
+```
+
+`std/build` exports `build` (by name only), whose facts describe the build
+being compiled. Its one fact is `build.release: boolean`: `true` under
+`z build --release` and `z run --release`, and `false` for every other command,
+including `z test` and `z check`. Outside `if comptime`, `build.release` is an
+ordinary boolean value.
+
+The condition must be known at compile time. It may use:
+
+- build facts, `true`, and `false`;
+- boolean module constants whose initializers use only these forms, declared
+  in the module or imported by name or through a namespace (`cfg.TRACE`);
+- `!`, `&&`, `||`, and parentheses.
+
+Anything else is `Z0620`, reported at the part that is not known at compile
+time; a local binding counts as not known, even one that shadows a module
+constant. Such a constant may itself be built from build facts
+(`const VERBOSE = !build.release;`); the native compiler replaces its
+initializer with the resulting literal.
+
+A chain continues with `else if comptime (...)`. A plain `else { ... }` may hold
+any statements, including a run-time `if`; `else if (...)` directly after an
+`if comptime` branch is a syntax error.
+
+Both branches are parsed and fully checked, like an ordinary `if`, so each must
+be valid in every build mode; ownership and definite-assignment rules treat the
+statement as an ordinary `if`. Once checking passes, the compiler keeps only the
+live branch: native lowering and C emission never see the other. The build mode
+is part of the build cache key.
+
+Stage 0 does not implement compile-time conditions: it reports `comptime` as a
+syntax error and `std/build` as an unknown standard module.
+
 ### Wrapping left shift
 
 All signed and unsigned integer types, including `isize` and `usize`, provide
