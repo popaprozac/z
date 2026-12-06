@@ -42,6 +42,17 @@ async function failing(): i32 throws TaskError {
   return try await failure;
 }
 
+// Spawning anywhere takes the general frame, even where a shape tier would
+// fit the awaits alone: here one attempted join between plain statements.
+async function attemptJoin(code: i32): i32 {
+  const child = task fail(code);
+  const outcome = attempt await child;
+  return match (outcome) {
+    success(result) => result;
+    failure(error) => error.code;
+  };
+}
+
 async function main(): i32 {
   const first = task finish(Job({ id: 1 }), 5);
   task quick(Job({ id: 2 }));
@@ -67,5 +78,7 @@ async function main(): i32 {
     failure(error) => error.code;
   };
   console.log(`code ${code}`);
+  const joined = await attemptJoin(4);
+  console.log(`attempted ${joined}`);
   return value - 1 + code - 3;
 }

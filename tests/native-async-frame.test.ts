@@ -152,7 +152,7 @@ test("runs task spawns, joins, scopes, and failure cancellation in general nativ
   const expected = [
     "spawned", "quick 2", "finished 1", "released job 1", "value 1",
     "quick 4", "released job 4", "finished 5", "finished 3", "released job 3", "released job 5",
-    "scope done", "released job 6", "cancelled", "released job 9", "code 3", "released job 2", "",
+    "scope done", "released job 6", "cancelled", "released job 9", "code 3", "attempted 4", "released job 2", "",
   ].join("\n");
   execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
   const source = emit(fixture);
