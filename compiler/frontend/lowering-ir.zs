@@ -39935,6 +39935,17 @@ function collectProgramFunctionTypeName(
   );
   match (nativeFunctionSignature(target)) {
     some(signature) => {
+      // A function type in this one's signature needs a definition of its own.
+      for (const parameterType of signature.parameterTypes) {
+        try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, parameterType,
+          inout functionTypes);
+      }
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, signature.returnType,
+        inout functionTypes);
+      if (signature.errorType.byteLength > 0) {
+        try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, signature.errorType,
+          inout functionTypes);
+      }
       const name = try moduleFunctionTypeIdentity(
         program,
         importedTypes,
@@ -39980,6 +39991,52 @@ function collectProgramFunctionTypeName(
         parameters,
         returnType,
       }));
+    }
+    none => {
+      try collectNestedProgramFunctionTypeNames(program, importedTypes, callableAliasTargets, target,
+        inout functionTypes);
+    }
+  }
+}
+
+// A function type nested in an optional, a generic instance, or a fixed array
+// needs a definition too. Without checked evidence (an unused field or
+// parameter) nothing else registers it, and the emitted wrapper names an
+// undefined C type.
+function collectNestedProgramFunctionTypeNames(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in callableAliasTargets: ModuleCallableAliasTargets,
+  in typeName: String,
+  inout functionTypes: Array<LoweredFunctionType>
+): void throws String {
+  const nullable = nullableTargetType(typeName);
+  if (nullable.byteLength > 0) {
+    try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, nullable, inout functionTypes);
+    return;
+  }
+  if (stringStartsWith(typeName, "view ")) {
+    const viewed = typeName.copyBytes(5, typeName.byteLength);
+    try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, viewed, inout functionTypes);
+    return;
+  }
+  if (stringStartsWith(typeName, "readonly ")) {
+    const stored = typeName.copyBytes(9, typeName.byteLength);
+    try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, stored, inout functionTypes);
+    return;
+  }
+  match (fixedArrayShape(typeName)) {
+    some(shape) => {
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, shape.elementType,
+        inout functionTypes);
+      return;
+    }
+    none => {}
+  }
+  match (genericTypeShape(typeName)) {
+    some(generic) => for (const argument of generic.arguments) {
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, argument,
+        inout functionTypes);
     }
     none => {}
   }

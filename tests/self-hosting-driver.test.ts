@@ -2261,6 +2261,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "5 33 square;label abc;square;square;label z;\npieces 3\n");
   }
+  // A function type nested in an unused declaration's optional, Array, or
+  // function type gets its own C definition (native emitted the wrapper
+  // around an undefined function type before).
+  const nestedFunctionTypesProgram = resolve(directory, "unused-nested-function-types");
+  const nestedFunctionTypesBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-unused-nested-function-types.zs"), nestedFunctionTypesProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(nestedFunctionTypesBuild.status, 0, nestedFunctionTypesBuild.stderr);
+  const sanitizedNestedFunctionTypes = resolve(directory, "unused-nested-function-types-sanitized");
+  const sanitizedNestedFunctionTypesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${nestedFunctionTypesProgram}.c`, "-o", sanitizedNestedFunctionTypes,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedNestedFunctionTypesBuild.status, 0, sanitizedNestedFunctionTypesBuild.stderr);
+  for (const program of [nestedFunctionTypesProgram, sanitizedNestedFunctionTypes]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "plain\n");
+  }
   // A match consumes an awaited value that owns cleanup, in main, in another
   // async function, in a loop, and with an arm that suspends: Stage 0 runs
   // the `attempt await` subjects but refuses `match (await f())` (Z0700).
