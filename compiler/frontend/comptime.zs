@@ -1,0 +1,565 @@
+import { Set } from "std/collections";
+import {
+  ArrayBinding,
+  ConstructorDeclaration,
+  DeinitDeclaration,
+  ExpressionKind,
+  ExpressionNode,
+  ExpressionSyntax,
+  ExpressionTree,
+  FunctionDeclaration,
+  ModuleConstantDeclaration,
+  ObjectBinding,
+  Program,
+  StatementArena,
+  StatementKind,
+  TypeReference,
+} from "./parser.zs";
+import { ParsedModule, moduleSymbolIndex } from "./module-symbols.zs";
+import {
+  ModuleGraph,
+  ModuleResolveError,
+  ModuleResolveErrorKind,
+  ModuleSymbolKind,
+  ResolvedModule,
+  codedModuleResolutionError,
+} from "./semantic-model.zs";
+import { identifierLookupName } from "./semantic-expression-ownership.zs";
+
+// `if comptime` and the facts of std/build (docs/language-reference.md,
+// "Compile-time conditions"). Checking sees every branch; once the build mode
+// is known, `foldCompileTimeBranches` gives each `build.<fact>` its value and
+// keeps only the live branch of each `if comptime`, before lowering.
+
+// The facts std/build provides.
+export function buildFactKnown(in name: String): boolean {
+  return name == "release";
+}
+
+// Whether `localName` is this module's import of `build` from std/build.
+export function namesBuildFacts(in module: ParsedModule, in localName: String): boolean {
+  for (const declaration of module.program.imports) {
+    if (declaration.header != "std/build" || !declaration.selective) continue;
+    for (const binding of declaration.bindings) {
+      if (binding.localName == localName && binding.importedName == "build") return true;
+    }
+  }
+  return false;
+}
+
+// std/build is imported by name, and provides only `build`.
+export function validateBuildImports(in module: ParsedModule): void throws ModuleResolveError {
+  for (const declaration of module.program.imports) {
+    if (declaration.header != "std/build") continue;
+    if (!declaration.selective) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
+        "std/build requires a selective import: `import { build } from \"std/build\";`",
+        declaration.line, declaration.column, 1);
+    }
+    for (const binding of declaration.bindings) {
+      if (binding.importedName != "build") {
+        throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
+          `std/build has no export "${binding.importedName}"; it exports \`build\``,
+          binding.line, binding.column, binding.importedName.byteLength);
+      }
+    }
+  }
+}
+
+// Whether `name`, in this module's scope, is a boolean module constant whose
+// value is known at compile time (following imports to the declaring module).
+export function compileTimeSymbol(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String
+): boolean {
+  return compileTimeSymbolAt(modules, moduleIndex, name, 0);
+}
+
+function compileTimeSymbolAt(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String,
+  depth: usize
+): boolean {
+  if (depth > 64 || moduleIndex >= modules.length) return false;
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], name);
+  if (symbolIndex >= modules[moduleIndex].symbols.length) return false;
+  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  if (symbol.kind == ModuleSymbolKind.constantSymbol) return symbol.compileTimeBoolean;
+  if (symbol.kind != ModuleSymbolKind.importedSymbol) return false;
+  return match (in symbol.targetModule) {
+    some(target) => compileTimeSymbolAt(modules, target, symbol.importedName, depth + 1);
+    none => false;
+  };
+}
+
+// `namespace.name`: a compile-time constant of a namespace-imported module.
+export function compileTimeNamespaceMember(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in namespaceName: String,
+  in member: String
+): boolean {
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
+  if (symbolIndex >= modules[moduleIndex].symbols.length) return false;
+  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  if (symbol.kind != ModuleSymbolKind.namespaceSymbol) return false;
+  return match (in symbol.targetModule) {
+    some(target) => compileTimeSymbol(modules, target, member);
+    none => false;
+  };
+}
+
+// A module constant's initializer, read at module scope, where no local can
+// shadow a name.
+function compileTimeInitializer(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.booleanExpression) return true;
+  if (node.kind == ExpressionKind.unaryExpression && node.value == "!" && node.children.length == 1) {
+    return compileTimeInitializer(module, modules, moduleIndex, tree, node.children[0]);
+  }
+  if (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||")
+    && node.children.length == 2) {
+    return compileTimeInitializer(module, modules, moduleIndex, tree, node.children[0])
+      && compileTimeInitializer(module, modules, moduleIndex, tree, node.children[1]);
+  }
+  if (node.kind == ExpressionKind.identifierExpression) {
+    const name = identifierLookupName(node.value);
+    return compileTimeSymbol(modules, moduleIndex, name);
+  }
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression) {
+    const owner = identifierLookupName(tree.nodes[node.children[0]].value);
+    const member = identifierLookupName(node.value);
+    if (namesBuildFacts(module, owner)) return buildFactKnown(member);
+    return compileTimeNamespaceMember(modules, moduleIndex, owner, member);
+  }
+  return false;
+}
+
+// Marks each boolean module constant whose value is known at compile time.
+// One constant may name another, in any module, so this repeats until no
+// more are marked; constants that name each other in a cycle never are.
+export function markCompileTimeConstants(
+  in parsed: Array<ParsedModule>,
+  inout modules: Array<ResolvedModule>
+): void {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    let moduleIndex: usize = 0;
+    while (moduleIndex < parsed.length && moduleIndex < modules.length) {
+      for (const constant of parsed[moduleIndex].program.constants) {
+        const symbolIndex = moduleSymbolIndex(modules[moduleIndex], constant.name);
+        if (symbolIndex >= modules[moduleIndex].symbols.length) continue;
+        if (modules[moduleIndex].symbols[symbolIndex].kind != ModuleSymbolKind.constantSymbol) continue;
+        if (modules[moduleIndex].symbols[symbolIndex].compileTimeBoolean) continue;
+        const declared = view modules[moduleIndex].symbols[symbolIndex].valueType;
+        if (declared.byteLength > 0 && declared != "boolean") continue;
+        const known = match (in constant.initializer.tree) {
+          some(tree) => compileTimeInitializer(parsed[moduleIndex], modules, moduleIndex, tree, tree.root);
+          none => false;
+        };
+        if (known) {
+          modules[moduleIndex].symbols[symbolIndex].compileTimeBoolean = true;
+          modules[moduleIndex].symbols[symbolIndex].valueType = "boolean";
+          changed = true;
+        }
+      }
+      moduleIndex = moduleIndex + 1;
+    }
+  }
+}
+
+// The value of one std/build fact in this build.
+function buildFactValue(in name: String, release: boolean): boolean {
+  return name == "release" && release;
+}
+
+struct CompileTimeFold {
+  // Offsets of the `build` names of this module's checked fact reads.
+  reads: Set<usize>;
+  release: boolean;
+  moduleIndex: usize;
+}
+
+// After checking, once the build mode is known: each checked `build.<fact>`
+// read becomes its value, and each `if comptime` keeps only its live branch,
+// so no later pass sees the other one.
+export function foldCompileTimeBranches(
+  inout modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  release: boolean
+): void {
+  let moduleIndex: usize = 0;
+  while (moduleIndex < modules.length && moduleIndex < graph.modules.length) {
+    const evidence = view graph.modules[moduleIndex].semanticEvidence;
+    if (evidence.buildFactReads.length > 0 || evidence.compileTimeBranches
+      || foldsConstants(modules[moduleIndex], graph.modules[moduleIndex])) {
+      let reads = Set<usize>();
+      for (const offset of evidence.buildFactReads) {
+        reads.add(offset);
+      }
+      const fold = CompileTimeFold({ reads, release, moduleIndex });
+      let program = copy modules[moduleIndex].program;
+      foldProgram(inout program, fold, modules, graph);
+      modules[moduleIndex].program = program;
+    }
+    moduleIndex = moduleIndex + 1;
+  }
+}
+
+// A compile-time constant whose initializer is not yet a literal.
+function constantFolds(in constant: ModuleConstantDeclaration, in resolved: ResolvedModule): boolean {
+  const symbolIndex = moduleSymbolIndex(resolved, constant.name);
+  if (symbolIndex >= resolved.symbols.length || !resolved.symbols[symbolIndex].compileTimeBoolean) return false;
+  return match (in constant.initializer.tree) {
+    some(tree) => tree.nodes[tree.root].kind != ExpressionKind.booleanExpression;
+    none => false;
+  };
+}
+
+function foldsConstants(in module: ParsedModule, in resolved: ResolvedModule): boolean {
+  for (const constant of module.program.constants) {
+    if (constantFolds(constant, resolved)) return true;
+  }
+  return false;
+}
+
+function foldProgram(
+  inout program: Program,
+  in fold: CompileTimeFold,
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph
+): void {
+  // A compile-time constant's initializer becomes its value, so lowering
+  // meets only the literal it already holds for other constants.
+  let constantIndex: usize = 0;
+  while (constantIndex < program.constants.length) {
+    if (constantFolds(program.constants[constantIndex], graph.modules[fold.moduleIndex])) {
+      let tree = match (in program.constants[constantIndex].initializer.tree) {
+        some(tree) => copy tree;
+        none => ExpressionTree({ nodes: Array<ExpressionNode>(), root: 0 });
+      };
+      const value = compileTimeValue(modules, graph, fold.moduleIndex, tree, tree.root, fold.release, 0);
+      let literal = copy tree.nodes[tree.root];
+      literal.kind = ExpressionKind.booleanExpression;
+      literal.value = value ? "true" : "false";
+      literal.children = Array<usize>();
+      let nodes = Array<ExpressionNode>();
+      nodes.push(literal);
+      let initializer = copy program.constants[constantIndex].initializer;
+      initializer.tree = Option.some(ExpressionTree({ nodes, root: 0 }));
+      program.constants[constantIndex].initializer = initializer;
+    }
+    constantIndex = constantIndex + 1;
+  }
+  let functionIndex: usize = 0;
+  while (functionIndex < program.functions.length) {
+    let declaration = copy program.functions[functionIndex];
+    foldFunction(inout declaration, fold, modules, graph);
+    program.functions[functionIndex] = declaration;
+    functionIndex = functionIndex + 1;
+  }
+  let aggregateIndex: usize = 0;
+  while (aggregateIndex < program.aggregates.length) {
+    let aggregate = copy program.aggregates[aggregateIndex];
+    let fieldIndex: usize = 0;
+    while (fieldIndex < aggregate.fields.length) {
+      let defaultValue = copy aggregate.fields[fieldIndex].defaultValue;
+      foldOptionalFacts(inout defaultValue, fold);
+      aggregate.fields[fieldIndex].defaultValue = defaultValue;
+      let defaultStatements = copy aggregate.fields[fieldIndex].defaultStatements;
+      foldArena(inout defaultStatements, fold, modules, graph);
+      aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
+      fieldIndex = fieldIndex + 1;
+    }
+    let constructorFolded = Option<ConstructorDeclaration>.none;
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        let folded = copy initializer;
+        let body = copy folded.body;
+        foldArena(inout body, fold, modules, graph);
+        folded.body = body;
+        constructorFolded = Option.some(folded);
+      }
+      none => {}
+    }
+    match (constructorFolded) {
+      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
+      none => {}
+    }
+    let methodIndex: usize = 0;
+    while (methodIndex < aggregate.methods.length) {
+      let method = copy aggregate.methods[methodIndex];
+      foldFunction(inout method, fold, modules, graph);
+      aggregate.methods[methodIndex] = method;
+      methodIndex = methodIndex + 1;
+    }
+    let deinitializer = Option<DeinitDeclaration>.none;
+    match (in aggregate.deinitializer) {
+      some(source) => {
+        let folded = copy source;
+        let body = copy folded.body;
+        foldArena(inout body, fold, modules, graph);
+        folded.body = body;
+        deinitializer = Option.some(folded);
+      }
+      none => {}
+    }
+    match (deinitializer) {
+      some(source) => aggregate.deinitializer = Option.some(source);
+      none => {}
+    }
+    program.aggregates[aggregateIndex] = aggregate;
+    aggregateIndex = aggregateIndex + 1;
+  }
+}
+
+function foldFunction(
+  inout declaration: FunctionDeclaration,
+  in fold: CompileTimeFold,
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph
+): void {
+  let body = copy declaration.body;
+  foldArena(inout body, fold, modules, graph);
+  declaration.body = body;
+  let parameterIndex: usize = 0;
+  while (parameterIndex < declaration.parameters.length) {
+    let defaultValue = copy declaration.parameters[parameterIndex].defaultValue;
+    foldOptionalFacts(inout defaultValue, fold);
+    declaration.parameters[parameterIndex].defaultValue = defaultValue;
+    let defaultStatements = copy declaration.parameters[parameterIndex].defaultStatements;
+    foldArena(inout defaultStatements, fold, modules, graph);
+    declaration.parameters[parameterIndex].defaultStatements = defaultStatements;
+    parameterIndex = parameterIndex + 1;
+  }
+}
+
+function foldArena(
+  inout arena: StatementArena,
+  in fold: CompileTimeFold,
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph
+): void {
+  let index: usize = 0;
+  while (index < arena.nodes.length) {
+    if (optionalReadsFact(arena.nodes[index].expression, fold.reads)) {
+      let expression = copy arena.nodes[index].expression;
+      foldOptionalFacts(inout expression, fold);
+      arena.nodes[index].expression = expression;
+    }
+    if (optionalReadsFact(arena.nodes[index].secondExpression, fold.reads)) {
+      let secondExpression = copy arena.nodes[index].secondExpression;
+      foldOptionalFacts(inout secondExpression, fold);
+      arena.nodes[index].secondExpression = secondExpression;
+    }
+    index = index + 1;
+  }
+  index = 0;
+  while (index < arena.nodes.length) {
+    if (arena.nodes[index].kind == StatementKind.ifStatement && arena.nodes[index].compileTime) {
+      let live = false;
+      match (in arena.nodes[index].expression) {
+        some(condition) => match (in condition.tree) {
+          some(tree) => live = compileTimeValue(modules, graph, fold.moduleIndex, tree, tree.root, fold.release, 0);
+          none => {}
+        }
+        none => {}
+      }
+      const branches = copy arena.nodes[index].children;
+      let kept = Array<usize>();
+      let dropped = Array<usize>();
+      let branch: usize = 0;
+      while (branch < branches.length) {
+        if ((branch == 0) == live) kept.push(branches[branch]);
+        else dropped.push(branches[branch]);
+        branch = branch + 1;
+      }
+      clearStatements(inout arena, dropped);
+      arena.nodes[index].kind = StatementKind.blockStatement;
+      arena.nodes[index].expression = Option<ExpressionSyntax>.none;
+      arena.nodes[index].compileTime = false;
+      arena.nodes[index].children = kept;
+    }
+    index = index + 1;
+  }
+}
+
+// Empties each statement under `roots`, with those of the closures and value
+// blocks in their expressions, so a pass that reads the whole arena never
+// meets the dead branch.
+function clearStatements(inout arena: StatementArena, in roots: Array<usize>): void {
+  let pending = copy roots;
+  let cursor: usize = 0;
+  while (cursor < pending.length) {
+    const index = pending[cursor];
+    cursor = cursor + 1;
+    if (index >= arena.nodes.length) continue;
+    for (const child of arena.nodes[index].children) {
+      pending.push(child);
+    }
+    appendExpressionStatements(arena.nodes[index].expression, inout pending);
+    appendExpressionStatements(arena.nodes[index].secondExpression, inout pending);
+    arena.nodes[index].kind = StatementKind.blockStatement;
+    arena.nodes[index].name = "";
+    arena.nodes[index].typeAnnotation = Option<TypeReference>.none;
+    arena.nodes[index].expression = Option<ExpressionSyntax>.none;
+    arena.nodes[index].secondExpression = Option<ExpressionSyntax>.none;
+    arena.nodes[index].objectBindings = Array<ObjectBinding>();
+    arena.nodes[index].arrayBindings = Array<ArrayBinding>();
+    arena.nodes[index].children = Array<usize>();
+    arena.nodes[index].compileTime = false;
+    arena.nodes[index].dispatchLine = 0;
+  }
+}
+
+function appendExpressionStatements(in value: Option<ExpressionSyntax>, inout pending: Array<usize>): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => for (const node of tree.nodes) {
+        for (const owned of node.statements) {
+          pending.push(owned);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+function syntaxReadsFact(in syntax: ExpressionSyntax, in reads: Set<usize>): boolean {
+  match (in syntax.tree) {
+    some(tree) => {
+      let index: usize = 0;
+      while (index < tree.nodes.length) {
+        if (nodeReadsFact(tree, index, reads)) return true;
+        index = index + 1;
+      }
+    }
+    none => {}
+  }
+  return false;
+}
+
+function nodeReadsFact(in tree: ExpressionTree, index: usize, in reads: Set<usize>): boolean {
+  const node = view tree.nodes[index];
+  return node.kind == ExpressionKind.memberExpression
+    && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression
+    && reads.has(tree.nodes[node.children[0]].offset);
+}
+
+function optionalReadsFact(in value: Option<ExpressionSyntax>, in reads: Set<usize>): boolean {
+  return match (in value) {
+    some(syntax) => syntaxReadsFact(syntax, reads);
+    none => false;
+  };
+}
+
+function foldOptionalFacts(inout value: Option<ExpressionSyntax>, in fold: CompileTimeFold): void {
+  if (!optionalReadsFact(value, fold.reads)) return;
+  let syntax = match (in value) {
+    some(syntax) => copy syntax;
+    none => return;
+  };
+  foldSyntaxFacts(inout syntax, fold);
+  value = Option.some(syntax);
+}
+
+function foldSyntaxFacts(inout syntax: ExpressionSyntax, in fold: CompileTimeFold): void {
+  let tree = match (in syntax.tree) {
+    some(tree) => copy tree;
+    none => return;
+  };
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    if (nodeReadsFact(tree, index, fold.reads)) {
+      const fact = identifierLookupName(tree.nodes[index].value);
+      const value = buildFactValue(fact, fold.release);
+      tree.nodes[index].kind = ExpressionKind.booleanExpression;
+      tree.nodes[index].value = value ? "true" : "false";
+      tree.nodes[index].children = Array<usize>();
+    }
+    index = index + 1;
+  }
+  syntax.tree = Option.some(tree);
+}
+
+// A checked `if comptime` condition's value: the checker allowed only these
+// forms, and only module-scope names in them.
+function compileTimeValue(
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  release: boolean,
+  depth: usize
+): boolean {
+  if (depth > 64) return false;
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.booleanExpression) return node.value == "true";
+  if (node.kind == ExpressionKind.unaryExpression && node.children.length == 1) {
+    return !compileTimeValue(modules, graph, moduleIndex, tree, node.children[0], release, depth);
+  }
+  if (node.kind == ExpressionKind.binaryExpression && node.children.length == 2) {
+    const left = compileTimeValue(modules, graph, moduleIndex, tree, node.children[0], release, depth);
+    if (node.value == "&&") {
+      return left && compileTimeValue(modules, graph, moduleIndex, tree, node.children[1], release, depth);
+    }
+    return left || compileTimeValue(modules, graph, moduleIndex, tree, node.children[1], release, depth);
+  }
+  if (node.kind == ExpressionKind.identifierExpression) {
+    const name = identifierLookupName(node.value);
+    return constantValue(modules, graph, moduleIndex, name, release, depth + 1);
+  }
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1) {
+    const owner = identifierLookupName(tree.nodes[node.children[0]].value);
+    const member = identifierLookupName(node.value);
+    if (namesBuildFacts(modules[moduleIndex], owner)) return buildFactValue(member, release);
+    const symbolIndex = moduleSymbolIndex(graph.modules[moduleIndex], owner);
+    if (symbolIndex >= graph.modules[moduleIndex].symbols.length) return false;
+    return match (in graph.modules[moduleIndex].symbols[symbolIndex].targetModule) {
+      some(target) => constantValue(modules, graph, target, member, release, depth + 1);
+      none => false;
+    };
+  }
+  return false;
+}
+
+function constantValue(
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in name: String,
+  release: boolean,
+  depth: usize
+): boolean {
+  if (depth > 64 || moduleIndex >= modules.length || moduleIndex >= graph.modules.length) return false;
+  const symbolIndex = moduleSymbolIndex(graph.modules[moduleIndex], name);
+  if (symbolIndex >= graph.modules[moduleIndex].symbols.length) return false;
+  const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+  if (symbol.kind == ModuleSymbolKind.importedSymbol) {
+    return match (in symbol.targetModule) {
+      some(target) => constantValue(modules, graph, target, symbol.importedName, release, depth + 1);
+      none => false;
+    };
+  }
+  for (const constant of modules[moduleIndex].program.constants) {
+    if (constant.name != name) continue;
+    return match (in constant.initializer.tree) {
+      some(tree) => compileTimeValue(modules, graph, moduleIndex, tree, tree.root, release, depth + 1);
+      none => false;
+    };
+  }
+  return false;
+}

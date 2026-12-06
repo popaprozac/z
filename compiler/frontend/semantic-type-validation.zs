@@ -1859,6 +1859,11 @@ function validateModuleConstantTypes(
           || numberLiteral
           || onceType.byteLength > 0
           || embeddedBytes;
+        // A boolean built from compile-time values (`!build.release`, `A && B`)
+        // becomes its literal once the build mode is known (comptime.zs).
+        const constantSymbol = moduleSymbolIndex(modules[moduleIndex], declaration.name);
+        if (constantSymbol < modules[moduleIndex].symbols.length
+          && modules[moduleIndex].symbols[constantSymbol].compileTimeBoolean) continue;
         if (!supported) throw validationError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,

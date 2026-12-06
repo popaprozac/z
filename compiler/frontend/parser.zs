@@ -232,6 +232,9 @@ export struct Statement {
   // (docs/dispatch-loop-design.md).
   dispatchLine: usize = 0;
   dispatchColumn: usize = 0;
+  // `if comptime (...)`: the condition is known at compile time, and only
+  // the live branch is lowered (comptime.zs).
+  compileTime: boolean = false;
 }
 
 export struct StatementArena {
@@ -3014,7 +3017,9 @@ function parseProjectedStatement(
   if (kind == TokenKind.ifKeyword) {
     const start = snapshot(tokens[current]);
     current = current + 1;
-    try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `if`");
+    const compileTime = takeIf(tokens, inout current, TokenKind.comptimeKeyword);
+    const opening = compileTime ? "`(` after `if comptime`" : "`(` after `if`";
+    try expectKind(tokens, inout current, TokenKind.leftParen, opening);
     const conditionStart = current;
     const conditionEnd = try parenthesizedExpressionEnd(tokens, current, "an if condition");
     const condition = try projectExpressionRange(tokens, conditionStart, conditionEnd, inout nodes);
@@ -3024,6 +3029,9 @@ function parseProjectedStatement(
     children.push(thenBranch);
     if (takeIf(tokens, inout current, TokenKind.elseKeyword)) {
       if (tokens[current].kind == TokenKind.ifKeyword) {
+        if (compileTime && tokens[current + 1].kind != TokenKind.comptimeKeyword) {
+          throw fail(tokens[current], "an `if comptime` chain continues with `else if comptime (...)`; to choose at run time, put the `if` inside a plain `else { ... }`");
+        }
         const elseStatement = try parseProjectedStatement(tokens, inout current, inout nodes);
         match (elseStatement) {
           some(index) => children.push(index);
@@ -3050,6 +3058,7 @@ function parseProjectedStatement(
       offset: start.offset,
       line: start.line,
       column: start.column,
+      compileTime,
     }));
     return Option.some(index);
   }

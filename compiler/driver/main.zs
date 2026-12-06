@@ -11,6 +11,7 @@ import {
   emitTestModulesC,
 } from "../frontend/c-emitter.zs";
 import { fillDefaultArguments, lowerModules } from "../frontend/lowering-ir.zs";
+import { foldCompileTimeBranches } from "../frontend/comptime.zs";
 import { emitProgramMetadata } from "../frontend/program-metadata.zs";
 import { validateNativeLowerability } from "../frontend/native-lowerability.zs";
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
@@ -345,9 +346,12 @@ function loadModule(
   }
 }
 
+// `release` is the build mode `build.release` and `if comptime` see; `z check`,
+// `z test`, and `z emit` load in debug mode.
 function loadProject(
   in entryPath: String,
-  in generatedPath: Option<String>
+  in generatedPath: Option<String>,
+  release: boolean
 ): NativeProject throws String {
   const normalizedEntry = normalizedModulePath(entryPath);
   const canonicalEntry = try fs.realPath(normalizedEntry);
@@ -432,6 +436,9 @@ function loadProject(
     };
     graph = adaptedGraph;
   }
+  // The build mode decides each `build.<fact>` and keeps only the live branch
+  // of each `if comptime`, so neither lowerability nor lowering sees the other.
+  foldCompileTimeBranches(inout modules, graph, release);
   const lowerabilityOutcome = attempt validateNativeLowerability(modules, graph);
   match (lowerabilityOutcome) {
     success => {}
@@ -548,7 +555,7 @@ function checkProject(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath);
+  const project = try loadProject(input.entryPath, generatedPath, false);
   try validateExecutableEntry(project, false);
   if (input.projectMode && project.config.targetConfigured) {
     if (project.config.targetKind == "executable") {
@@ -574,7 +581,7 @@ function metadataProject(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath);
+  const project = try loadProject(input.entryPath, generatedPath, false);
   try validateExecutableEntry(project, false);
   const metadata = try emitProgramMetadata(project.modules, project.graph);
   console.write(metadata);
@@ -617,7 +624,7 @@ function emitProjectFile(
   if (!isZSourceInput(entryPath)) {
     throw "z emit currently requires an explicit .zs source file and output path";
   }
-  const project = try loadProject(entryPath, Option<String>.none);
+  const project = try loadProject(entryPath, Option<String>.none, false);
   const emitted = try emitProject(project, true);
   try fs.writeText(cPath, emitted);
   console.log(`emitted ${project.modules.length} Z modules to ${cPath}`);
@@ -630,7 +637,7 @@ function emitProjectStandardOutput(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath);
+  const project = try loadProject(input.entryPath, generatedPath, false);
   const emitted = try emitProject(
     project,
     project.config.targetConfigured
@@ -769,7 +776,7 @@ function buildProject(
   in outputPath: String,
   release: boolean
 ): i32 throws String {
-  const project = try loadProject(entryPath, Option<String>.none);
+  const project = try loadProject(entryPath, Option<String>.none, release);
   return try buildLoadedProject(project, outputPath, release);
 }
 
@@ -779,7 +786,7 @@ function testProject(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath);
+  const project = try loadProject(input.entryPath, generatedPath, false);
   const emitted = try emitTestModulesC(project.modules, project.graph);
   const outputDirectory = `${project.config.directory}/.z-cache/test`;
   try fs.createDirectories(outputDirectory);
@@ -1198,7 +1205,7 @@ function buildManifestProject(
     cacheLock.unlock();
     return 0;
   }
-  const project = try loadProject(input.entryPath, generatedPath);
+  const project = try loadProject(input.entryPath, generatedPath, release);
   try validateExecutableEntry(project, false);
   const cacheMetadata = try runCacheMetadata(
     project,
@@ -1757,7 +1764,7 @@ function runProject(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath);
+  const project = try loadProject(input.entryPath, generatedPath, release);
   if (
     input.projectMode
     && !project.config.targetConfigured

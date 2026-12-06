@@ -58,6 +58,7 @@ export enum TokenKind {
   inKeyword,
   outKeyword,
   inoutKeyword,
+  comptimeKeyword,
   leftParen,
   rightParen,
   leftBrace,
@@ -212,6 +213,7 @@ function keywordKind(in text: String): Option<TokenKind> {
   if (text == "in") return Option.some(TokenKind.inKeyword);
   if (text == "out") return Option.some(TokenKind.outKeyword);
   if (text == "inout") return Option.some(TokenKind.inoutKeyword);
+  if (text == "comptime") return Option.some(TokenKind.comptimeKeyword);
   return Option.none;
 }
 
@@ -848,6 +850,7 @@ export function tokenKindName(kind: TokenKind): String {
     instanceofKeyword => "instanceof";
     outKeyword => "out";
     inoutKeyword => "inout";
+    comptimeKeyword => "comptime";
     leftParen => "leftParen";
     rightParen => "rightParen";
     leftBrace => "leftBrace";
