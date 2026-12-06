@@ -1603,9 +1603,11 @@ suspension. Root owned locals may also be initialized by a synchronous match;
 returning or throwing arms leave the destination uninitialized, with cleanup
 tested before and after frame entry. Awaits nested in an expression (operands,
 assignment values, `if` conditions, and match subjects) run first, in evaluation
-order, into frame temporaries, as in Stage 0; like Stage 0, the frame rejects an
-ownership-bearing nested await result, and it also does not yet hoist owned
-Results. A match arm may suspend: its payload then lives in the frame, and an
+order, into frame temporaries, as in Stage 0. A consuming match takes an
+awaited subject that owns cleanup (`match (attempt await t)`, `match (await
+f())`; Stage 0 refuses the second): its arms take or release the value.
+Elsewhere, like Stage 0, the frame rejects an ownership-bearing nested await
+result, and it also does not yet hoist other owned Results. A match arm may suspend: its payload then lives in the frame, and an
 owned payload is released at arm end, by a `break` or `continue` that leaves
 the arm, moved out, or released by cancellation, once; `return match (...)`
 arms included. Destructured payload patterns, and

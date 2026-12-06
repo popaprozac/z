@@ -410,6 +410,9 @@ export struct ParserError {
   offset: usize;
   line: usize;
   column: usize;
+  // Syntax the native expression parser does not read yet, not a syntax
+  // error: the statement keeps no expression tree (a Z1000 boundary later).
+  outsideSlice: boolean = false;
 }
 
 function snapshot(in token: Token): Token {
@@ -429,6 +432,12 @@ function fail(in token: Token, in message: String): ParserError {
     line: token.line,
     column: token.column,
   });
+}
+
+function outsideSlice(in token: Token, in message: String): ParserError {
+  let error = fail(token, message);
+  error.outsideSlice = true;
+  return error;
 }
 
 function expect(
@@ -2150,7 +2159,7 @@ function parsePrimaryTree(
       start
     );
   }
-  throw fail(start, `primary expression ${start.text} is not in the first expression-tree slice`);
+  throw outsideSlice(start, `primary expression ${start.text} is not in the first expression-tree slice`);
 }
 
 function parsePostfixTree(
@@ -2434,7 +2443,7 @@ function parseExpressionTree(
   let current = start;
   let nodes = Array<ExpressionNode>();
   const root = try parseConditionalTree(tokens, inout current, end, inout nodes, inout statementNodes);
-  if (current != end) throw fail(tokens[current], `expression token ${tokens[current].text} is not in the first expression-tree slice`);
+  if (current != end) throw outsideSlice(tokens[current], `expression token ${tokens[current].text} is not in the first expression-tree slice`);
   return ExpressionTree({ nodes, root });
 }
 
@@ -2459,11 +2468,12 @@ function projectExpressionRange(
     output.append(";");
     cursor = cursor + 1;
   }
+  // A syntax error inside the expression is the program's error, as in
+  // Stage 0; syntax outside the parser's slice leaves no tree.
   let tree = Option<ExpressionTree>.none;
-  const treeOutcome = attempt parseExpressionTree(tokens, startIndex, end, inout statementNodes);
-  match (treeOutcome) {
+  match (attempt parseExpressionTree(tokens, startIndex, end, inout statementNodes)) {
     success(parsed) => tree = Option.some(parsed);
-    failure(error) => {}
+    failure(error) => if (!error.outsideSlice) throw error;
   }
   return ExpressionSyntax({
     tokens: output.finish(),

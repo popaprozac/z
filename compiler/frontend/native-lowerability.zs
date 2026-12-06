@@ -4114,13 +4114,22 @@ function validateHoistedAwaitResults(
   // A placed block's `select` returns from the block's own function.
   const returns = statement.kind == StatementKind.returnStatement
     || (placedSelect && statement.kind == StatementKind.selectStatement);
-  // A destructured value moves into the frame's hidden owner the same way.
+  // A destructured value moves into the frame's hidden owner the same way,
+  // and a matched value into the match, which owns what its arms leave.
   if (statementRoot && (statement.kind == StatementKind.variableStatement
     || statement.kind == StatementKind.destructureStatement
     || statement.kind == StatementKind.expressionStatement
+    || statement.kind == StatementKind.matchStatement
     || returns)) {
     handled = tree.root;
-    if ((tree.nodes[handled].kind == ExpressionKind.tryExpression
+    if (statement.kind == StatementKind.matchStatement) {
+      // The subject is the match's first child; `match (in ...)` only borrows it.
+      const consumes = tree.nodes[handled].kind == ExpressionKind.matchExpression
+        && tree.nodes[handled].value != "in" && tree.nodes[handled].children.length > 0;
+      handled = consumes ? tree.nodes[handled].children[0] : tree.nodes.length;
+    }
+    if (handled < tree.nodes.length
+      && (tree.nodes[handled].kind == ExpressionKind.tryExpression
       || tree.nodes[handled].kind == ExpressionKind.attemptExpression)
       && tree.nodes[handled].children.length == 1) handled = tree.nodes[handled].children[0];
   }

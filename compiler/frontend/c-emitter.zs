@@ -12705,6 +12705,8 @@ function yieldFrameHoistMovesIntoValue(in declaration: LoweredFunction, statemen
     match (in statement.secondExpression) { some(value) => current = value; none => {} }
   } else if (statement.kind == LoweredStatementKind.localStatement
     || statement.kind == LoweredStatementKind.returnStatement
+    // A match owns its subject: its arms take or release what it holds.
+    || statement.kind == LoweredStatementKind.matchStatement
     // A scope's `select` stores its value before the scope starts to leave.
     || (statement.kind == LoweredStatementKind.breakStatement && labelsContain(statement.labels, "scope-select"))) {
     match (in statement.expression) { some(value) => current = value; none => {} }
