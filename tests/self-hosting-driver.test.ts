@@ -2415,10 +2415,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   }
   // Traits with no implementor still get vtable layouts, whose requirement
   // types are emitted; a struct built through a transparent alias is a
-  // borrowed temporary, as when built by its own name.
+  // borrowed temporary, as when built by its own name; a generic alias's
+  // fields take its target's type arguments.
   const declarationCases: [string, string][] = [
     ["native-unused-trait", "plain 3\n"],
     ["native-alias-borrowed-temporary", "true 9 5 false\n"],
+    ["native-generic-alias-fields", "23 a-b 2 1 6\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
