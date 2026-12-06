@@ -7,6 +7,7 @@ import {
   ModuleSymbolLocation,
   inferredTypeSymbolLocation,
   rebaseTypeName,
+  transparentTypeName,
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
 import {
@@ -473,6 +474,19 @@ export function aggregateFieldShape(
     some(location) => {
       match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
         some(signature) => {
+          if (arguments.length == 0 && signature.typeParameters.length > 0) {
+            // A transparent alias supplies its target's type arguments:
+            // `type Ints = Pair<i32>`.
+            const target = transparentTypeName(modules, moduleIndex, ownerType);
+            match (genericTypeShape(target)) {
+              some(generic) => {
+                for (const argument of generic.arguments) {
+                  arguments.push(copy argument);
+                }
+              }
+              none => {}
+            }
+          }
           let substitutions = Array<NativeValueBinding>();
           let typeIndex: usize = 0;
           while (
