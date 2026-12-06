@@ -2540,6 +2540,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A closure's signature infers a literal's or a call's type parameters
     // natively; Stage 0 refuses both.
     ["native-closure-generic-inference", "closure! 42 wrapped 40 15\n"],
+    // A list closed by `)` or `>` takes a trailing comma natively; Stage 0
+    // refuses it outside literals, imports, patterns, and enums.
+    ["native-trailing-comma", "7 2 7 2 9 3 5 12\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);

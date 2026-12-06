@@ -2233,6 +2233,25 @@ completes as `void`; any other status is preserved as the failure value.
 exception. Owned `out` storage becomes cleanup-active immediately after the
 native call and is therefore destroyed even if that call returns failure.
 
+### Trailing commas
+
+A comma-separated list closed by `)`, `]`, `}`, or `>` may end with one comma
+(native compiler only, except where noted). That covers call and constructor
+arguments; function, constructor, closure, and function-type parameters; type
+parameter and type argument lists; and struct literals, array literals,
+selective imports, object patterns, and enum variants. Stage 0 accepts the
+trailing comma only in the last five.
+
+```z
+const total = sum(
+  first,
+  second,
+);
+```
+
+Array destructuring is the exception: it refuses a trailing position, and `_`
+skips an element explicitly.
+
 ### Default parameter values
 
 A trailing parameter may declare a default value (native compiler only). A call

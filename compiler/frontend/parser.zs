@@ -631,6 +631,7 @@ function parseType(
     while (tokens[current].kind != TokenKind.rightParen) {
       if (!first) {
         try expectKind(tokens, inout current, TokenKind.comma, "`,` between function-type parameters");
+        if (tokens[current].kind == TokenKind.rightParen) break;
         output.append(", ");
       }
       first = false;
@@ -717,6 +718,7 @@ function parseType(
       appendTypeNameReferences(inout references, argument.references);
       if (pendingGreater > 0) break;
       if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+      if (tokens[current].kind == TokenKind.greater || tokens[current].kind == TokenKind.shiftRight) break;
     }
     try expectTypeGreater(tokens, inout current, inout pendingGreater);
     output.append(">");
@@ -785,6 +787,7 @@ function parseTypeParameters(
       column: name.column,
     }));
     if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+    if (tokens[current].kind == TokenKind.greater) break;
   }
   try expectTypeGreater(tokens, inout current, inout pendingGreater);
   return parameters;
@@ -822,6 +825,7 @@ function parseParameters(
       }),
     }));
     if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+    if (tokens[current].kind == TokenKind.rightParen) break;
   }
   return parameters;
 }
@@ -1736,6 +1740,7 @@ function parsePrimaryTree(
           parameter
         ));
         if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+        if (tokens[current].kind == TokenKind.rightParen) break;
       }
     }
     try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after closure parameters");
@@ -1818,6 +1823,7 @@ function parsePrimaryTree(
         const argument = try parseConditionalTree(tokens, inout current, end, inout nodes, inout statementNodes);
         children.push(argument);
         if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+        if (tokens[current].kind == TokenKind.rightParen) break;
       }
     }
     const newClose = tokens[current].offset;
@@ -2243,6 +2249,7 @@ function parsePostfixTree(
           const argument = try parseConditionalTree(tokens, inout current, end, inout nodes, inout statementNodes);
           children.push(argument);
           if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+          if (tokens[current].kind == TokenKind.rightParen) break;
         }
       }
       const callClose = tokens[current].offset;
