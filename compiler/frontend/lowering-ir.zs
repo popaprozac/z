@@ -18734,10 +18734,13 @@ function lowerExpressionNode(
                       const construction = constructionOfLiteral(tree, payloadInput, payloadTypeName);
                       payload = try lowerExpression(program, importedTypes, evidence, construction,
                         construction.root, inout output);
-                    } else if (namesFunctionForFunctionType(program, importedTypes, evidence, tree,
-                      payloadInput, payloadTypeName)) {
-                      // A function named by an identifier is built from the
-                      // payload's function type.
+                    } else if (
+                      tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
+                      || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
+                        payloadInput, payloadTypeName)
+                    ) {
+                      // A closure literal or a function named by an identifier
+                      // is built from the payload's function type.
                       payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                         payloadInput, payloadTypeName, inout output);
                     } else {
@@ -18798,6 +18801,8 @@ function lowerExpressionNode(
                         construction.root, inout output);
                     } else if (
                       buildsBareOption(tree, payloadInput)
+                      // A closure literal is built from the payload's function type.
+                      || tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
                       || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                         payloadInput, payloadSource.name)
                     ) {
@@ -18872,6 +18877,8 @@ function lowerExpressionNode(
                       construction.root, inout output);
                   } else if (
                     buildsBareOption(tree, payloadInput)
+                    // A closure literal is built from the payload's function type.
+                    || tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
                     || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
                       payloadInput, payloadType.name)
                   ) {
@@ -21668,6 +21675,26 @@ function traitImplementorType(
     } else if (tree.nodes[callee].kind == ExpressionKind.memberExpression && tree.nodes[callee].children.length == 1
       && tree.nodes[tree.nodes[callee].children[0]].kind == ExpressionKind.identifierExpression) {
       actualType = Option.some(`${tree.nodes[tree.nodes[callee].children[0]].value}.${tree.nodes[callee].value}`);
+    }
+    // A literal that inferred its type arguments names only the generic
+    // (`Fixed({ ... })`); the checker recorded the instance it builds.
+    if (tree.nodes[index].children.length == 2) {
+      const constructed = evidenceResolutionAt(
+        evidence,
+        constructedTypeKey(tree.nodes[tree.nodes[index].children[1]].offset)
+      );
+      if (constructed < evidence.expressionResolutions.length) {
+        const constructedType = view evidence.expressionResolutions[constructed].typeName;
+        let instance = false;
+        match (in actualType) {
+          some(named) => match (genericTypeShape(constructedType)) {
+            some(generic) => instance = generic.base == named;
+            none => {}
+          }
+          none => {}
+        }
+        if (instance) actualType = Option.some(copy constructedType);
+      }
     }
   }
   match (in actualType) {
@@ -39125,6 +39152,14 @@ function importedTypesForModule(
       moduleIndex,
       sourceTarget
     );
+    // A declaration this module reaches only through the alias has no entry
+    // yet, and its bare name could resolve to another declaration in scope
+    // (an imported Objective-C class of the same name). Add it first.
+    if (stringStartsWith(aliasTarget, "__z_module_") && !requiredHiddenTypeNames.has(aliasTarget)) {
+      requiredHiddenTypeNames.add(copy aliasTarget);
+      appendReachableTypeDefinitions(graph, structs, enums, privateTypeCollisionNames,
+        inout requiredHiddenTypeNames, inout types);
+    }
     const loweredOutcome = attempt lowerModuleTypeName(
       program,
       types,
@@ -39935,6 +39970,17 @@ function collectProgramFunctionTypeName(
   );
   match (nativeFunctionSignature(target)) {
     some(signature) => {
+      // A function type in this one's signature needs a definition of its own.
+      for (const parameterType of signature.parameterTypes) {
+        try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, parameterType,
+          inout functionTypes);
+      }
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, signature.returnType,
+        inout functionTypes);
+      if (signature.errorType.byteLength > 0) {
+        try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, signature.errorType,
+          inout functionTypes);
+      }
       const name = try moduleFunctionTypeIdentity(
         program,
         importedTypes,
@@ -39980,6 +40026,52 @@ function collectProgramFunctionTypeName(
         parameters,
         returnType,
       }));
+    }
+    none => {
+      try collectNestedProgramFunctionTypeNames(program, importedTypes, callableAliasTargets, target,
+        inout functionTypes);
+    }
+  }
+}
+
+// A function type nested in an optional, a generic instance, or a fixed array
+// needs a definition too. Without checked evidence (an unused field or
+// parameter) nothing else registers it, and the emitted wrapper names an
+// undefined C type.
+function collectNestedProgramFunctionTypeNames(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in callableAliasTargets: ModuleCallableAliasTargets,
+  in typeName: String,
+  inout functionTypes: Array<LoweredFunctionType>
+): void throws String {
+  const nullable = nullableTargetType(typeName);
+  if (nullable.byteLength > 0) {
+    try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, nullable, inout functionTypes);
+    return;
+  }
+  if (stringStartsWith(typeName, "view ")) {
+    const viewed = typeName.copyBytes(5, typeName.byteLength);
+    try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, viewed, inout functionTypes);
+    return;
+  }
+  if (stringStartsWith(typeName, "readonly ")) {
+    const stored = typeName.copyBytes(9, typeName.byteLength);
+    try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, stored, inout functionTypes);
+    return;
+  }
+  match (fixedArrayShape(typeName)) {
+    some(shape) => {
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, shape.elementType,
+        inout functionTypes);
+      return;
+    }
+    none => {}
+  }
+  match (genericTypeShape(typeName)) {
+    some(generic) => for (const argument of generic.arguments) {
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, argument,
+        inout functionTypes);
     }
     none => {}
   }

@@ -2261,6 +2261,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "5 33 square;label abc;square;square;label z;\npieces 3\n");
   }
+  // A function type nested in an unused declaration's optional, Array, or
+  // function type gets its own C definition (native emitted the wrapper
+  // around an undefined function type before).
+  const nestedFunctionTypesProgram = resolve(directory, "unused-nested-function-types");
+  const nestedFunctionTypesBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-unused-nested-function-types.zs"), nestedFunctionTypesProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(nestedFunctionTypesBuild.status, 0, nestedFunctionTypesBuild.stderr);
+  const sanitizedNestedFunctionTypes = resolve(directory, "unused-nested-function-types-sanitized");
+  const sanitizedNestedFunctionTypesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${nestedFunctionTypesProgram}.c`, "-o", sanitizedNestedFunctionTypes,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedNestedFunctionTypesBuild.status, 0, sanitizedNestedFunctionTypesBuild.stderr);
+  for (const program of [nestedFunctionTypesProgram, sanitizedNestedFunctionTypes]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "plain\n");
+  }
   // A match consumes an awaited value that owns cleanup, in main, in another
   // async function, in a loop, and with an arm that suspends: Stage 0 runs
   // the `attempt await` subjects but refuses `match (await f())` (Z0700).
@@ -2509,6 +2528,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["native-unused-trait", "plain 3\n"],
     ["native-alias-borrowed-temporary", "true 9 5 false\n"],
     ["native-generic-alias-fields", "23 a-b 2 1 6\n"],
+    // A closure literal is an enum payload (native stopped with an internal error).
+    ["native-enum-closure-payload", "closure-captured field block! some\n"],
+    // An inferred generic literal boxes as its instance in a trait field
+    // (native emitted the bare generic's C name).
+    ["native-inferred-generic-trait-field", "Hello 3 xy\n"],
+    // An integer alias indexes (native refused it).
+    ["native-alias-index", "8 10\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
@@ -2528,6 +2554,23 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.equal(run.stdout, expected);
     }
   }
+  // A closure's type reads as its signature in a mismatch, not as the
+  // checker's internal marker.
+  const closureMismatch = resolve(directory, "closure-mismatch.zs");
+  writeFileSync(closureMismatch, [
+    "struct Holder { run: () => i32; }",
+    "function main(): i32 {",
+    "  const text = move () => \"s\";",
+    "  const holder = Holder({ run: text });",
+    "  return holder.run();",
+    "}",
+    "",
+  ].join("\n"));
+  const closureMismatchCheck = spawnSync(driver, ["check", closureMismatch],
+    { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(closureMismatchCheck.status, 1, closureMismatchCheck.stderr);
+  assert.ok(closureMismatchCheck.stderr.includes("4:32: error: expected () => i32, found () => String"),
+    closureMismatchCheck.stderr);
   // An unimplemented trait's requirement types meet the same native type
   // boundary as a field's.
   const unusedTraitMap = resolve(directory, "unused-trait-map.zs");
@@ -3193,6 +3236,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.connect validate: answers validateMenuItem: from a Z closure.
       ["tests/fixtures/native-objc-menu-validate.zs",
         "disabled false checks 1\nenabled true checks 2\nfired 1\nreleased\ndone\n"],
+      // A re-exported alias named like an imported Objective-C class is the Z
+      // type; native lowered the alias as the class, so its literal had no
+      // defaults and no trait box, which clang refused.
+      ["tests/fixtures/native-objc-alias-type-name/main.zs",
+        "a zoom=1 tint=none title=none\nb zoom=1 tint=0.5 title=home\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
