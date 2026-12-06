@@ -21676,6 +21676,26 @@ function traitImplementorType(
       && tree.nodes[tree.nodes[callee].children[0]].kind == ExpressionKind.identifierExpression) {
       actualType = Option.some(`${tree.nodes[tree.nodes[callee].children[0]].value}.${tree.nodes[callee].value}`);
     }
+    // A literal that inferred its type arguments names only the generic
+    // (`Fixed({ ... })`); the checker recorded the instance it builds.
+    if (tree.nodes[index].children.length == 2) {
+      const constructed = evidenceResolutionAt(
+        evidence,
+        constructedTypeKey(tree.nodes[tree.nodes[index].children[1]].offset)
+      );
+      if (constructed < evidence.expressionResolutions.length) {
+        const constructedType = view evidence.expressionResolutions[constructed].typeName;
+        let instance = false;
+        match (in actualType) {
+          some(named) => match (genericTypeShape(constructedType)) {
+            some(generic) => instance = generic.base == named;
+            none => {}
+          }
+          none => {}
+        }
+        if (instance) actualType = Option.some(copy constructedType);
+      }
+    }
   }
   match (in actualType) {
     some(actualName) => match (attempt lowerModuleTypeName(program, importedTypes, actualName)) {
