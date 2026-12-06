@@ -2173,6 +2173,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "true abc2 4 0\nabc6 none abc5 abc8\n9 9 5\n");
   }
+  // A match consumes an awaited value that owns cleanup, in main, in another
+  // async function, in a loop, and with an arm that suspends: Stage 0 runs
+  // the `attempt await` subjects but refuses `match (await f())` (Z0700).
+  const matchAwaitProgram = resolve(directory, "async-match-await-subject");
+  const matchAwaitBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-async-match-await-subject.zs"), matchAwaitProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(matchAwaitBuild.status, 0, matchAwaitBuild.stderr);
+  const sanitizedMatchAwait = resolve(directory, "async-match-await-subject-sanitized");
+  const sanitizedMatchAwaitBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${matchAwaitProgram}.c`, "-o", sanitizedMatchAwait,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedMatchAwaitBuild.status, 0, sanitizedMatchAwaitBuild.stderr);
+  for (const program of [matchAwaitProgram, sanitizedMatchAwait]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "made1\nfailed 2 bad2\nignored\nlater made4\nfound0\nfound2\nfound 2\n");
+  }
   // An Option of a class, a Weak, a function value, or a sending channel
   // endpoint is shared like what it holds: read, aliased, spread, matched, passed from a field, and captured
   // by move closures, each Signal released once. Stage 0 refuses reading the
