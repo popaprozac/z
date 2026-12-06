@@ -1651,14 +1651,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${fieldDefaultVariant}:${message}`), `${to}: ${rejection.stderr}`);
   }
-  // A type parameter that only a function-typed argument could bind is not
-  // inferred, in either compiler; native gave the call no type and emitted
+  // A function-typed argument binds the type parameters its signature
+  // mentions natively (Stage 0 refuses all three calls). One nothing binds is
+  // refused at the callee; native once gave such a call no type and emitted
   // its source as written, or stopped with an internal compiler error.
   const uninferred = resolve(directory, "uninferred-type-parameter.zs");
   for (const [call, message] of [
-    ["sync(\"save\", save)", '13:15: error: cannot infer type parameter "I" for "sync"; specify explicit type arguments'],
-    ["Holder.sync(\"save\", save)", '13:22: error: cannot infer type parameter "I" for "Holder.sync"; specify explicit type arguments'],
-    ["runIt(in note, save)", '13:15: error: cannot infer type parameter "O" for "runIt"; specify explicit type arguments'],
+    ["sync(\"save\", save)", ""],
+    ["Holder.sync(\"save\", save)", ""],
+    ["runIt(in note, save)", ""],
+    ["unbound(\"save\", save)", '13:15: error: cannot infer type parameter "O" for "unbound"; specify explicit type arguments'],
   ]) {
     writeFileSync(uninferred, [
       "struct Note { title: String; }",
@@ -1668,7 +1670,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "class Holder {",
       "  static function sync<I, O>(name: String, handler: (in input: I) => O): String { return name; }",
       "}",
-      "",
+      "function unbound<I, O>(name: String, handler: (in input: I) => i32): String { return name; }",
       "",
       "",
       "function main(): i32 {",
@@ -1679,8 +1681,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "",
     ].join("\n"));
     const rejection = spawnSync(driver, ["check", uninferred], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
-    assert.equal(rejection.status, 1, `${call}: ${rejection.stderr}`);
-    assert.ok(rejection.stderr.includes(`${uninferred}:${message}`), `${call}: ${rejection.stderr}`);
+    assert.equal(rejection.status, message === "" ? 0 : 1, `${call}: ${rejection.stderr}`);
+    if (message !== "") assert.ok(rejection.stderr.includes(`${uninferred}:${message}`), `${call}: ${rejection.stderr}`);
   }
   // A name that is no variant of a source enum, also through a namespace
   // import; native accepted it or stopped with an internal compiler error.
@@ -2535,6 +2537,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["native-inferred-generic-trait-field", "Hello 3 xy\n"],
     // An integer alias indexes (native refused it).
     ["native-alias-index", "8 10\n"],
+    // A closure's signature infers a literal's or a call's type parameters
+    // natively; Stage 0 refuses both.
+    ["native-closure-generic-inference", "closure! 42 wrapped 40 15\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);

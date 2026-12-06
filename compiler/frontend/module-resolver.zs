@@ -3146,6 +3146,13 @@ function inferContextualObjectExpressionNode(
             inout evidence
           );
         }
+        // A closure checked before its field's type parameters settled had no
+        // expected type to record; lowering builds it from its checked type.
+        if (
+          contextualFieldType.byteLength == 0
+          && tree.nodes[children[childIndex]].kind == ExpressionKind.closureExpression
+          && actual.byteLength > 0
+        ) recordExpressionResolution(modules, moduleIndex, tree, children[childIndex], actual, inout evidence);
         let liftsOptionalPayload = optionalPayloadType.byteLength > 0
           && !equivalentTypes(
             modules,

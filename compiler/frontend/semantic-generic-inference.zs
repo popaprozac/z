@@ -176,6 +176,35 @@ export function bindGenericType(
     );
     return;
   }
+  // A closure binds the type parameters its pattern's signature mentions, as
+  // a value binds a bare `T`. Checked before generic shapes: a function type's
+  // spelling may itself contain `<...>`.
+  match (nativeFunctionSignature(pattern)) {
+    some(patternSignature) => {
+      match (nativeFunctionSignature(actual)) {
+        some(actualSignature) => {
+          if (patternSignature.parameterTypes.length == actualSignature.parameterTypes.length) {
+            let index: usize = 0;
+            while (index < patternSignature.parameterTypes.length) {
+              try bindGenericType(module, modules, moduleIndex, tree, argumentIndex, functionName,
+                patternSignature.parameterTypes[index], actualSignature.parameterTypes[index],
+                typeParameters, inout substitutions);
+              index = index + 1;
+            }
+            try bindGenericType(module, modules, moduleIndex, tree, argumentIndex, functionName,
+              patternSignature.returnType, actualSignature.returnType, typeParameters, inout substitutions);
+            if (patternSignature.errorType.byteLength > 0 && actualSignature.errorType.byteLength > 0) {
+              try bindGenericType(module, modules, moduleIndex, tree, argumentIndex, functionName,
+                patternSignature.errorType, actualSignature.errorType, typeParameters, inout substitutions);
+            }
+          }
+        }
+        none => {}
+      }
+      return;
+    }
+    none => {}
+  }
   match (fixedArrayShape(pattern)) {
     some(patternArray) => {
       match (fixedArrayShape(actual)) {
