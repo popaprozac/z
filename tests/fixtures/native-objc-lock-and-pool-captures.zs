@@ -1,6 +1,7 @@
 // Objective-C objects captured by `Mutex.withLock` and `objc.pool` callbacks:
 // a narrowed local, a plain local, and an `in` parameter of the enclosing
-// function. The last number counts the tracked objects alive.
+// function. The last number counts the tracked objects alive. Then `this`
+// captured by `objc.pool` callbacks: a struct's and a class's receiver.
 import native from "native-objc-closure-captures.h";
 import objc from "std/objc";
 import console from "std/console";
@@ -32,6 +33,26 @@ function pooledParameter(in value: native.ZNamed): i32 {
   });
 }
 
+struct Pooled {
+  size: i32;
+
+  function doubled(): i32 {
+    return objc.pool((): i32 => {
+      return this.size * 2;
+    });
+  }
+}
+
+class PooledLabel {
+  text: String;
+
+  function shout(): String {
+    return objc.pool((): String => {
+      return `${this.text}!`;
+    });
+  }
+}
+
 function main(): i32 {
   native.z_capture_watch();
   const five = named(5);
@@ -47,5 +68,9 @@ function main(): i32 {
   other = named(6);
   const second = total.withLock((in state): i32 => state + i32(value.length) + i32(other.length));
   console.log(first, second, native.z_capture_count());
+  const pooled = Pooled({ size: 3 });
+  const label = new PooledLabel({ text: "c" });
+  const shouted = label.shout();
+  console.log(pooled.doubled(), shouted);
   return 0;
 }

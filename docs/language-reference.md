@@ -3945,6 +3945,27 @@ Owned closure environments use ARC. Noncapturing closures can lower directly to
 native function pointers where the foreign ABI permits it. `weak` captures may
 break class/closure cycles.
 
+A closure in a method or constructor captures `this` as it would a parameter
+named `this` whose capability is the receiver's mode; a constructor's `this` is
+mutable. A borrowed callback may read the receiver and, under `inout this`,
+mutate it. A `move` closure retains a class receiver, copies a struct receiver
+whose fields are all Copy, and takes ownership of a `move this` receiver. It
+cannot move a struct with owned fields out of `in this` or `inout this`, and a
+captured `in this` gains no mutable access. A class that stores a closure
+capturing `this` keeps itself alive; capture a weak reference instead:
+
+```z
+const owner = weak this;
+const handler = move (): void => {
+  match (attempt owner.upgrade()) {
+    success(button) => console.log(button.label);
+    failure(error) => {}
+  }
+};
+```
+
+Stage 0 refuses every `this` capture.
+
 Function types carry their error effect:
 
 ```z
