@@ -39152,6 +39152,14 @@ function importedTypesForModule(
       moduleIndex,
       sourceTarget
     );
+    // A declaration this module reaches only through the alias has no entry
+    // yet, and its bare name could resolve to another declaration in scope
+    // (an imported Objective-C class of the same name). Add it first.
+    if (stringStartsWith(aliasTarget, "__z_module_") && !requiredHiddenTypeNames.has(aliasTarget)) {
+      requiredHiddenTypeNames.add(copy aliasTarget);
+      appendReachableTypeDefinitions(graph, structs, enums, privateTypeCollisionNames,
+        inout requiredHiddenTypeNames, inout types);
+    }
     const loweredOutcome = attempt lowerModuleTypeName(
       program,
       types,

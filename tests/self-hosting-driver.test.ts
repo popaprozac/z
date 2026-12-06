@@ -3219,6 +3219,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.connect validate: answers validateMenuItem: from a Z closure.
       ["tests/fixtures/native-objc-menu-validate.zs",
         "disabled false checks 1\nenabled true checks 2\nfired 1\nreleased\ndone\n"],
+      // A re-exported alias named like an imported Objective-C class is the Z
+      // type; native lowered the alias as the class, so its literal had no
+      // defaults and no trait box, which clang refused.
+      ["tests/fixtures/native-objc-alias-type-name/main.zs",
+        "a zoom=1 tint=none title=none\nb zoom=1 tint=0.5 title=home\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
