@@ -2166,6 +2166,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(weakNonClassCheck.stderr.includes(
     `${weakNonClass}:1:15: error: Weak requires a class type, found "i32"`,
   ), weakNonClassCheck.stderr);
+  // An empty array literal is Stage 0's diagnostic wherever it appears, not a
+  // lowering internal compiler error.
+  const emptyArray = resolve(directory, "empty-array.zs");
+  writeFileSync(emptyArray, "struct Bag { items: Array<i32>; }\nfunction main(): i32 {\n  const bag = Bag({ items: [] });\n  return 0;\n}\n");
+  const emptyArrayCheck = spawnSync(driver, ["check", emptyArray], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(emptyArrayCheck.status, 1, emptyArrayCheck.stderr);
+  assert.ok(emptyArrayCheck.stderr.includes(
+    `${emptyArray}:3:28: error: cannot infer an empty fixed array; provide at least one element`,
+  ), emptyArrayCheck.stderr);
   // Trait values (native only; Stage 0 reports `unknown type`): each rule
   // below, then the lowering boundaries for async requirements and generic
   // traits.
