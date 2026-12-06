@@ -10970,7 +10970,9 @@ function inferExpressionNodeKind(
       owner,
       inout evidence
     );
-    if (offset.byteLength > 0 && !isIntegerTypeName(offset)) {
+    // A transparent alias of an integer type indexes as that type.
+    const indexType = transparentTypeName(modules, moduleIndex, offset);
+    if (offset.byteLength > 0 && !isIntegerTypeName(indexType)) {
       throw moduleResolutionError(
         ModuleResolveErrorKind.invalidOperator,
         module.path,

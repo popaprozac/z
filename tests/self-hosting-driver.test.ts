@@ -2533,6 +2533,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // An inferred generic literal boxes as its instance in a trait field
     // (native emitted the bare generic's C name).
     ["native-inferred-generic-trait-field", "Hello 3 xy\n"],
+    // An integer alias indexes (native refused it).
+    ["native-alias-index", "8 10\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
