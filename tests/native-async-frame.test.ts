@@ -204,6 +204,13 @@ async function main(): i32 {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("awaits a moved struct method whose struct owns nothing from an async main", () => {
+  const fixture = resolve(projectRoot, "tests/fixtures/native-async-move-this-plain.zs");
+  const expected = "5 10\n";
+  execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
+  execute(emit(fixture), expected);
+}, 240_000);
+
 test("keeps async scope locals in general native frames until the scope joins its children", () => {
   const fixture = resolve(projectRoot, "tests/fixtures/native-async-frame-scope-locals.zs");
   const expected = "inspected 2\ninspected 1\nobserved 1\nreleased report 2\nreleased report 1\nscope closed\n"
@@ -226,7 +233,7 @@ test("keeps suspending match arm payloads in general native frames", () => {
 test("runs, spawns, and joins class, moved-struct, and static async methods in general native frames", () => {
   const fixture = resolve(projectRoot, "tests/fixtures/native-async-frame-methods.zs");
   const expected = "forwarded 6 temporary 9\nreleased request 7\nreleased request 8\nspawned 9 8\n"
-    + "sent 7 code 5 echoes 11 13\nreleased client 9\nreleased client 5\n";
+    + "sent 7 code 5 echoes 11 13\nredeemed 3 4\nreleased client 9\nreleased client 5\n";
   execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
   const source = emit(fixture);
   assert.match(source, /#define self \(frame->_z_receiver\)/);
