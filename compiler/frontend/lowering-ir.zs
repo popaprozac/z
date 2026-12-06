@@ -36991,6 +36991,16 @@ function collectIntrinsicEnums(
       }
     }
   }
+  // Each trait's vtable names its requirements' signature types, whether or
+  // not the program implements the trait (appendLoweredTraits).
+  for (const declaration of program.traits) {
+    if (declaration.typeParameters.length > 0) continue;
+    for (const method of declaration.methods) {
+      if (method.staticMethod || method.typeParameters.length > 0) continue;
+      try collectFunctionIntrinsicTypes(program, importedTypes, method,
+        inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+    }
+  }
   for (const declaration of program.functions) {
     if (declaration.testDeclaration && !includeTests) continue;
     try collectFunctionIntrinsicTypes(

@@ -4980,6 +4980,22 @@ export function validateNativeLowerability(
         }
       }
     }
+    // A trait's vtable names its requirements' signature types, implemented
+    // or not, so they meet the same type boundary as fields and payloads.
+    for (const declaration of module.program.traits) {
+      if (declaration.typeParameters.length > 0) continue;
+      for (const method of declaration.methods) {
+        if (method.staticMethod || method.typeParameters.length > 0) continue;
+        for (const parameter of method.parameters) {
+          try validateNativeType(module.path, parameter.type);
+        }
+        try validateNativeType(module.path, method.returnType);
+        match (in method.errorType) {
+          some(errorType) => try validateNativeType(module.path, errorType);
+          none => {}
+        }
+      }
+    }
     for (const declaration of module.program.functions) {
       const placementThreadNames = mainPlacementThreadNames(module.program);
       const nestedTask = nestedClosureMainTask(declaration.body, placementThreadNames);

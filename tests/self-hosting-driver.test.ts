@@ -2413,6 +2413,49 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.equal(run.stdout, expected);
     }
   }
+  // Traits with no implementor still get vtable layouts, whose requirement
+  // types are emitted; a struct built through a transparent alias is a
+  // borrowed temporary, as when built by its own name.
+  const declarationCases: [string, string][] = [
+    ["native-unused-trait", "plain 3\n"],
+    ["native-alias-borrowed-temporary", "true 9 5 false\n"],
+  ];
+  for (const [fixture, expected] of declarationCases) {
+    const declarationProgram = resolve(directory, fixture);
+    const declarationBuild = spawnSync(driver, ["build",
+      resolve(projectRoot, `tests/fixtures/${fixture}/main.zs`), declarationProgram],
+    { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(declarationBuild.status, 0, declarationBuild.stderr);
+    const sanitizedDeclaration = resolve(directory, `${fixture}-sanitized`);
+    const sanitizedDeclarationBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", `${declarationProgram}.c`, "-o", sanitizedDeclaration,
+    ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(sanitizedDeclarationBuild.status, 0, sanitizedDeclarationBuild.stderr);
+    for (const program of [declarationProgram, sanitizedDeclaration]) {
+      const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout, expected);
+    }
+  }
+  // An unimplemented trait's requirement types meet the same native type
+  // boundary as a field's.
+  const unusedTraitMap = resolve(directory, "unused-trait-map.zs");
+  writeFileSync(unusedTraitMap, [
+    "import { Map } from \"std/collections\";",
+    "trait Index {",
+    "  function lookup(in keys: Map<String, Array<i32>>): i32;",
+    "}",
+    "function main(): i32 { return 0; }",
+    "",
+  ].join("\n"));
+  const unusedTraitMapCheck = spawnSync(driver, ["build", unusedTraitMap, resolve(directory, "unused-trait-map")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(unusedTraitMapCheck.status, 1, unusedTraitMapCheck.stderr);
+  assert.ok(unusedTraitMapCheck.stderr.includes(
+    `${unusedTraitMap}:3:28: error[Z1000]: Map value type "Array<i32>" is not executable in the native compiler yet`,
+  ), unusedTraitMapCheck.stderr);
   // `if comptime` and std/build (native only; Stage 0 reports `comptime` as a
   // syntax error and std/build as an unknown module). Each build mode lowers
   // only its live branch, so the other branch's text never reaches the C;
