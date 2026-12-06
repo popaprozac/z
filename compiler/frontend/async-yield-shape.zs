@@ -1718,6 +1718,30 @@ export function functionContainsFrameSpawn(in declaration: FunctionDeclaration):
   return false;
 }
 
+// A `task f()` statement of the function's own (not a closure's): only the
+// general frame owns a spawn's slot and joins it, so no shape tier takes it.
+export function functionSpawnsTask(in declaration: FunctionDeclaration): boolean {
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let index: usize = 0;
+  while (index < declaration.body.nodes.length) {
+    if (!closureOwned[index]) {
+      match (in declaration.body.nodes[index].expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => {
+            const root = view tree.nodes[tree.root];
+            if (root.kind == ExpressionKind.spawnExpression
+              || (root.kind == ExpressionKind.executorPlacementExpression && root.value == "spawn")) return true;
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
 // A named `async scope` anywhere in the body: only the general frame owns
 // and joins its handle, so this selects it for `main` too.
 export function functionContainsNamedScope(in declaration: FunctionDeclaration): boolean {

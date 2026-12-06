@@ -19,7 +19,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -4451,7 +4451,7 @@ function validateNativeFunction(
   // frame (mirrors lowering's routing).
   const cxxFrame = nativeAsyncSignatureHoldsCxx(graph, moduleIndex, declaration)
     || nativeAsyncGeneratorBody(declaration) || functionAwaitsStreamStep(declaration)
-    || functionRunsMatchPrelude(declaration) || traitDispatched;
+    || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration);
   const firstTierSchedulerYield = !cxxFrame && functionHasFirstTierSchedulerYieldStorage(
     moduleIndex,
     modules,
