@@ -2173,6 +2173,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "true abc2 4 0\nabc6 none abc5 abc8\n9 9 5\n");
   }
+  // An expression-bodied closure propagates with `try` as its block form
+  // does (native lowering refused nested try propagation there before).
+  const closureTryProgram = resolve(directory, "closure-try");
+  const closureTryBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-closure-try.zs"), closureTryProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(closureTryBuild.status, 0, closureTryBuild.stderr);
+  const sanitizedClosureTry = resolve(directory, "closure-try-sanitized");
+  const sanitizedClosureTryBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${closureTryProgram}.c`, "-o", sanitizedClosureTry,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedClosureTryBuild.status, 0, sanitizedClosureTryBuild.stderr);
+  for (const program of [closureTryProgram, sanitizedClosureTry]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "ok 3 fail 6 ok 5 fail 7\nd4 fail 9 n5 fail -1\n"
+      + "ok 8 fail 11 ok 11 fail 13 ok 21\nok 2 fail 6 ok 2 fail 5 ok 0\n");
+  }
   // A match consumes an awaited value that owns cleanup, in main, in another
   // async function, in a loop, and with an arm that suspends: Stage 0 runs
   // the `attempt await` subjects but refuses `match (await f())` (Z0700).

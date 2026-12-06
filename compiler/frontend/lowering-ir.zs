@@ -481,6 +481,9 @@ export struct LoweredExpression {
   moveSpreadOverrides: Array<LoweredField> = Array<LoweredField>();
   threadSafe: boolean = false;
   closureBlockBody: boolean = false;
+  // A block closure lowered from an expression body: the enclosing tree with
+  // its root at that body, which completion lowers as `return <body>;`.
+  closureReturnBody: Array<ExpressionTree> = Array<ExpressionTree>();
   closureBodyLowered: boolean = false;
   closureReturnType: String = "";
   closureAsynchronous: boolean = false;
@@ -22065,7 +22068,12 @@ function lowerExpressionExpected(
           liftedBody = try lowerLiftedOperationAwait(program, importedTypes, tree, index, inout output);
           liftedAwait = true;
         }
-        if (bodyKind == "block" && !liftedAwait) {
+        // A synchronous expression body that propagates with `try` lowers as
+        // the block `{ return <body>; }`, whose statements carry the
+        // propagation (completeNativeClosureBlocks).
+        const returnsTry = bodyKind == "expression" && !closureAsynchronous
+          && bodyInput < tree.nodes.length && expressionTreeContainsTry(tree, bodyInput);
+        if ((bodyKind == "block" || returnsTry) && !liftedAwait) {
           let labels = Array<String>();
           labels.push(functionType.name.copyBytes(
             0,
@@ -22096,6 +22104,11 @@ function lowerExpressionExpected(
           );
           for (const statement of tree.nodes[index].statements) {
             output[closure].statements.push(statement);
+          }
+          if (returnsTry) {
+            let returned = copy tree;
+            returned.root = bodyInput;
+            output[closure].closureReturnBody.push(move returned);
           }
           output[closure].closureBlockBody = true;
           output[closure].closureReturnType = copy signature.returnType;
@@ -26248,6 +26261,329 @@ function mainHopMovedCaptures(in evidence: ModuleSemanticEvidence, in tree: Expr
   return moved;
 }
 
+// A copy of `arena` that ends with one more statement, `return <body>;`.
+function closureReturnArena(in arena: StatementArena, in body: ExpressionTree): StatementArena {
+  const root = view body.nodes[body.root];
+  let bodyArena = copy arena;
+  bodyArena.nodes.push(Statement({
+    kind: StatementKind.returnStatement,
+    mutableBinding: false,
+    name: "",
+    nameOffset: 0,
+    nameLine: 0,
+    nameColumn: 0,
+    typeAnnotation: Option<TypeReference>.none,
+    expression: Option.some(ExpressionSyntax({ tokens: "", assignment: false, tree: Option.some(copy body),
+      offset: root.offset, line: root.line, column: root.column })),
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings: Array<ObjectBinding>(),
+    children: Array<usize>(),
+    offset: root.offset,
+    line: root.line,
+    column: root.column,
+  }));
+  return bodyArena;
+}
+
+// Lowers a block closure's statements, read from `arena`, into the callable
+// body: its parameters, captures, and the cleanups of each invocation.
+function completeClosureBlockBody(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in enclosingContext: CallableReturnContext,
+  closureUseOffset: usize,
+  expressionIndex: usize,
+  inout expressions: Array<LoweredExpression>,
+  inout statements: Array<LoweredStatement>
+): void throws String {
+  let sourceStatements = Array<usize>();
+  for (const source of expressions[expressionIndex].statements) {
+    sourceStatements.push(source);
+  }
+  let loweredStatements = Array<usize>();
+  const bodyExpressionStart = expressions.length;
+  const bodyStatementStart = statements.length;
+  const closureResultTypeName = expressions[expressionIndex].value
+    .copyBytes(0, expressions[expressionIndex].value.byteLength);
+  let parameters = Array<LoweredClosureCapture>();
+  for (const inherited of enclosingContext.parameters) {
+    let shadowed = false;
+    let parameter: usize = 0;
+    while (parameter < expressions[expressionIndex].closureParameterCount) {
+      if (inherited.name == expressions[expressionIndex].labels[3 + parameter]) shadowed = true;
+      parameter = parameter + 1;
+    }
+    if (!shadowed) parameters.push(copy inherited);
+  }
+  let parameterIndex: usize = 0;
+  while (parameterIndex < expressions[expressionIndex].closureParameterCount) {
+    const type = copy expressions[expressionIndex].closureParameterTypes[parameterIndex];
+    const owned = moduleTypeNeedsCleanup(program, importedTypes, type);
+    parameters.push(LoweredClosureCapture({
+      name: copy expressions[expressionIndex].labels[3 + parameterIndex],
+      type, owned,
+      mutableBinding: expressions[expressionIndex].closureParameterModes[parameterIndex] == "inout",
+      scopeStatementStart: bodyStatementStart,
+    }));
+    parameterIndex = parameterIndex + 1;
+  }
+  const context = CallableReturnContext({
+    returnType: copy expressions[expressionIndex].closureReturnType,
+    resultType: copy closureResultTypeName,
+    parameters,
+  });
+  for (const source of sourceStatements) {
+    const lowered = try lowerStatementWithResult(
+      program,
+      importedTypes,
+      evidence,
+      arena,
+      ownerName,
+      context,
+      source,
+      inout expressions,
+      inout statements
+    );
+    loweredStatements.push(lowered);
+  }
+  // A block callable owns its return context. Plain `return;` exits the
+  // callable; throwing blocks preserve the Result wrappers installed by
+  // lowerStatementWithResult so `try` and `throw` propagate locally.
+  const returnTypeName = closureResultTypeName.byteLength == 0
+    ? copy expressions[expressionIndex].closureReturnType : copy closureResultTypeName;
+  const closureReturnType = try lowerModuleTypeName(
+    program, importedTypes, returnTypeName
+  );
+  rewriteCallableBlockReturns(
+    loweredStatements, closureReturnType, inout statements
+  );
+  let parameter: usize = 0;
+  let parameterNames = Array<String>();
+  let parameterUses = Array<usize>();
+  let parameterLocals = Array<String>();
+  try collectCallableStatementUses(expressions, statements,
+    loweredStatements, inout parameterLocals, inout parameterUses);
+  while (parameter < expressions[expressionIndex].closureParameterCount) {
+    const parameterName = expressions[expressionIndex].labels[
+      3 + parameter
+    ].copyBytes(
+      0,
+      expressions[expressionIndex].labels[3 + parameter].byteLength
+    );
+    parameterNames.push(copy parameterName);
+    for (const use of parameterUses) {
+      if (expressions[use].kind == LoweredExpressionKind.localValue
+        && expressions[use].value == parameterName) {
+        expressions[use].labels.push("closure-parameter");
+      }
+    }
+    if (
+      parameter >= expressions[expressionIndex]
+        .closureParameterModes.length
+      || expressions[expressionIndex].closureParameterModes[parameter]
+        != "value"
+    ) {
+      for (const use of parameterUses) {
+        if (expressions[use].kind == LoweredExpressionKind.localValue
+          && expressions[use].value == parameterName) {
+          expressions[use].kind = LoweredExpressionKind.parameterValue;
+        }
+      }
+    }
+    parameter = parameter + 1;
+  }
+  const captures = try collectCallableBlockCaptures(
+    program,
+    importedTypes,
+    evidence,
+    ownerName,
+    expressions,
+    loweredStatements,
+    parameterNames,
+    statements,
+    bodyStatementStart,
+    closureUseOffset,
+    enclosingContext.parameters
+  );
+  const bodyExpressionEnd = expressions.length;
+  if (captures.length > 0 && expressions[expressionIndex].labels[1] != "move") {
+    if (callableOwnerIsAsynchronous(program, ownerName)) {
+      throw "native borrowed block environments in async functions require suspension-stable storage; this tier supports synchronous enclosing functions";
+    }
+  }
+  for (const capture of captures) {
+    const local = pushExpression(
+      inout expressions,
+      LoweredExpressionKind.localValue,
+      capture.name,
+      Array<usize>(),
+      Array<String>()
+    );
+    let stored = local;
+    if (
+      expressions[expressionIndex].labels[1] == "move"
+      && (moduleTypeRetainsCapturedIdentity(capture.type)
+        || moduleOptionSharesPayload(program, importedTypes, capture.type))
+    ) {
+      let retainedChildren = Array<usize>();
+      retainedChildren.push(local);
+      stored = pushExpression(
+        inout expressions,
+        LoweredExpressionKind.retainValue,
+        capture.type.name,
+        retainedChildren,
+        Array<String>()
+      );
+    } else if (
+      expressions[expressionIndex].labels[1] == "move"
+      && capture.owned
+    ) {
+      let movedChildren = Array<usize>();
+      movedChildren.push(local);
+      stored = pushExpression(
+        inout expressions,
+        LoweredExpressionKind.moveValue,
+        "",
+        movedChildren,
+        Array<String>()
+      );
+    }
+    expressions[expressionIndex].children.push(stored);
+    expressions[expressionIndex].labels.push(capture.name.copyBytes(
+      0,
+      capture.name.byteLength
+    ));
+    expressions[expressionIndex].captureTypes.push(LoweredType({
+      kind: capture.type.kind,
+      name: capture.type.name.copyBytes(0, capture.type.name.byteLength),
+    }));
+    expressions[expressionIndex].closureCaptureModes.push(
+      expressions[expressionIndex].labels[1] == "move"
+        || capture.type.kind == LoweredTypeKind.cstringType
+        ? "value" : capture.view ? "view" : capture.mutableBinding ? "inout" : "in"
+    );
+  }
+  // Each invocation owns its locals, independently of the environment
+  // that owns the captures. Reuse ordinary lexical cleanup planning for
+  // return/try edges, match payloads, nested scopes, and loop exits.
+  let closureLiveFlags = Array<LoweredLiveFlag>();
+  let inherited = Array<LoweredCleanup>();
+  const loopCleanups = Array<LoweredCleanup>();
+  const closureMoveIndex = cleanupMoveIndex(
+    program, importedTypes, evidence, arena, expressions, statements
+  );
+  parameter = 0;
+  while (parameter < expressions[expressionIndex].closureParameterTypes.length) {
+    const parameterType = LoweredType({
+      kind: expressions[expressionIndex].closureParameterTypes[parameter].kind,
+      name: copy expressions[expressionIndex].closureParameterTypes[parameter].name,
+    });
+    if (expressions[expressionIndex].closureParameterModes[parameter] == "value"
+      && moduleTypeNeedsCleanup(program, importedTypes, parameterType)) {
+      const name = copy parameterNames[parameter];
+      const guard = ownerLiveFlag(name);
+      closureLiveFlags.push(LoweredLiveFlag({ owner: copy name, name: copy guard, parameter: true }));
+      inherited.push(LoweredCleanup({
+        name: copy name,
+        type: LoweredType({ kind: parameterType.kind, name: copy parameterType.name }),
+        guard: copy guard,
+      }));
+      expressions[expressionIndex].closureParameterLiveFlags.push(copy guard);
+    }
+    parameter = parameter + 1;
+  }
+  const introduced = try planCleanupSequence(
+    program, importedTypes, evidence, arena, ownerName,
+    sourceStatements, loweredStatements, inherited,
+    expressions, closureMoveIndex, inout statements,
+    inout closureLiveFlags, false, false, loopCleanups,
+    false,
+    loopCleanups
+  );
+  attachMoveLiveFlagsRange(
+    inout expressions, closureLiveFlags,
+    bodyExpressionStart, bodyExpressionEnd
+  );
+  if (expressions[expressionIndex].labels[1] == "move") {
+    attachThreadCaptureMoveFlags(
+      inout expressions, bodyExpressionStart, bodyExpressionEnd, captures, true
+    );
+  }
+  // Preserve this invocation's move guards when the enclosing function
+  // subsequently plans its own cleanup (including closure construction).
+  markWorkerOwnedMoveRange(
+    inout expressions, bodyExpressionStart, bodyExpressionEnd
+  );
+  let captureIndex: usize = 0;
+  for (const capture of captures) {
+    const mode = copy expressions[expressionIndex]
+      .closureCaptureModes[captureIndex];
+    if (mode == "inout" && capture.owned) {
+      // Replacement drops the old value in the borrowed storage, but the
+      // callback must never acquire an invocation-exit cleanup for it.
+      // Match resolved expression identities, not potentially shadowed names.
+      let statementIndex = bodyStatementStart;
+      while (statementIndex < statements.length) {
+        if (statements[statementIndex].kind == LoweredStatementKind.assignmentStatement
+          && statements[statementIndex].cleanups.length == 0) {
+          let replacesCapture = false;
+          match (in statements[statementIndex].expression) {
+            some(target) => {
+              for (const use of capture.uses) {
+                if (target == use) {
+                  replacesCapture = true;
+                  break;
+                }
+              }
+            }
+            none => {}
+          }
+          if (replacesCapture) statements[statementIndex].cleanups.push(LoweredCleanup({
+            name: "",
+            type: LoweredType({ kind: capture.type.kind, name: copy capture.type.name }),
+            guard: "",
+          }));
+        }
+        statementIndex = statementIndex + 1;
+      }
+    }
+    for (const use of capture.uses) {
+      expressions[use].kind = LoweredExpressionKind.closureCaptureValue;
+      expressions[use].labels = Array<String>(copy mode);
+    }
+    captureIndex = captureIndex + 1;
+  }
+  if (
+    (introduced.length > 0 || inherited.length > 0)
+    && sequenceFallsThrough(arena, sourceStatements)
+    && loweredSequenceFallsThrough(statements, loweredStatements)
+  ) {
+    let bodyCleanups = Array<LoweredCleanup>();
+    appendCleanupCopies(inout bodyCleanups, inherited);
+    appendCleanupCopies(inout bodyCleanups, introduced);
+    const body = statements.length;
+    statements.push(LoweredStatement({
+      kind: LoweredStatementKind.blockStatement,
+      mutableBinding: false,
+      name: "",
+      type: Option<LoweredType>.none,
+      expression: Option<usize>.none,
+      secondExpression: Option<usize>.none,
+      children: move loweredStatements,
+      cleanups: move bodyCleanups,
+      liveFlag: "",
+      labels: Array<String>(),
+      matchConsumesSubject: false,
+      matchBindingNeedsCleanup: false,
+    }));
+    loweredStatements = Array<usize>(body);
+  }
+  expressions[expressionIndex].statements = move loweredStatements;
+}
+
 function completeNativeClosureBlocks(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -26337,289 +26673,18 @@ function completeNativeClosureBlocks(
       // Recursive statement lowering can revisit the enclosing expression
       // array. Source statement indices must be translated exactly once.
       expressions[expressionIndex].closureBodyLowered = true;
-      let sourceStatements = Array<usize>();
-      for (const source of expressions[expressionIndex].statements) {
-        sourceStatements.push(source);
+      if (expressions[expressionIndex].closureReturnBody.length > 0) {
+        // An expression body that propagates with `try` lowers as
+        // `{ return <body>; }`, a statement added to a copy of the arena,
+        // which keeps every index the body's own closures name.
+        const bodyArena = closureReturnArena(arena, expressions[expressionIndex].closureReturnBody[0]);
+        expressions[expressionIndex].statements = Array<usize>(bodyArena.nodes.length - 1);
+        try completeClosureBlockBody(program, importedTypes, evidence, bodyArena, ownerName,
+          enclosingContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
+      } else {
+        try completeClosureBlockBody(program, importedTypes, evidence, arena, ownerName,
+          enclosingContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
       }
-      let loweredStatements = Array<usize>();
-      const bodyExpressionStart = expressions.length;
-      const bodyStatementStart = statements.length;
-      const closureResultTypeName = expressions[expressionIndex].value
-        .copyBytes(0, expressions[expressionIndex].value.byteLength);
-      let parameters = Array<LoweredClosureCapture>();
-      for (const inherited of enclosingContext.parameters) {
-        let shadowed = false;
-        let parameter: usize = 0;
-        while (parameter < expressions[expressionIndex].closureParameterCount) {
-          if (inherited.name == expressions[expressionIndex].labels[3 + parameter]) shadowed = true;
-          parameter = parameter + 1;
-        }
-        if (!shadowed) parameters.push(copy inherited);
-      }
-      let parameterIndex: usize = 0;
-      while (parameterIndex < expressions[expressionIndex].closureParameterCount) {
-        const type = copy expressions[expressionIndex].closureParameterTypes[parameterIndex];
-        const owned = moduleTypeNeedsCleanup(program, importedTypes, type);
-        parameters.push(LoweredClosureCapture({
-          name: copy expressions[expressionIndex].labels[3 + parameterIndex],
-          type, owned,
-          mutableBinding: expressions[expressionIndex].closureParameterModes[parameterIndex] == "inout",
-          scopeStatementStart: bodyStatementStart,
-        }));
-        parameterIndex = parameterIndex + 1;
-      }
-      const context = CallableReturnContext({
-        returnType: copy expressions[expressionIndex].closureReturnType,
-        resultType: copy closureResultTypeName,
-        parameters,
-      });
-      for (const source of sourceStatements) {
-        const lowered = try lowerStatementWithResult(
-          program,
-          importedTypes,
-          evidence,
-          arena,
-          ownerName,
-          context,
-          source,
-          inout expressions,
-          inout statements
-        );
-        loweredStatements.push(lowered);
-      }
-      // A block callable owns its return context. Plain `return;` exits the
-      // callable; throwing blocks preserve the Result wrappers installed by
-      // lowerStatementWithResult so `try` and `throw` propagate locally.
-      const returnTypeName = closureResultTypeName.byteLength == 0
-        ? copy expressions[expressionIndex].closureReturnType : copy closureResultTypeName;
-      const closureReturnType = try lowerModuleTypeName(
-        program, importedTypes, returnTypeName
-      );
-      rewriteCallableBlockReturns(
-        loweredStatements, closureReturnType, inout statements
-      );
-      let parameter: usize = 0;
-      let parameterNames = Array<String>();
-      let parameterUses = Array<usize>();
-      let parameterLocals = Array<String>();
-      try collectCallableStatementUses(expressions, statements,
-        loweredStatements, inout parameterLocals, inout parameterUses);
-      while (parameter < expressions[expressionIndex].closureParameterCount) {
-        const parameterName = expressions[expressionIndex].labels[
-          3 + parameter
-        ].copyBytes(
-          0,
-          expressions[expressionIndex].labels[3 + parameter].byteLength
-        );
-        parameterNames.push(copy parameterName);
-        for (const use of parameterUses) {
-          if (expressions[use].kind == LoweredExpressionKind.localValue
-            && expressions[use].value == parameterName) {
-            expressions[use].labels.push("closure-parameter");
-          }
-        }
-        if (
-          parameter >= expressions[expressionIndex]
-            .closureParameterModes.length
-          || expressions[expressionIndex].closureParameterModes[parameter]
-            != "value"
-        ) {
-          for (const use of parameterUses) {
-            if (expressions[use].kind == LoweredExpressionKind.localValue
-              && expressions[use].value == parameterName) {
-              expressions[use].kind = LoweredExpressionKind.parameterValue;
-            }
-          }
-        }
-        parameter = parameter + 1;
-      }
-      const captures = try collectCallableBlockCaptures(
-        program,
-        importedTypes,
-        evidence,
-        ownerName,
-        expressions,
-        loweredStatements,
-        parameterNames,
-        statements,
-        bodyStatementStart,
-        closureUseOffset,
-        enclosingContext.parameters
-      );
-      const bodyExpressionEnd = expressions.length;
-      if (captures.length > 0 && expressions[expressionIndex].labels[1] != "move") {
-        if (callableOwnerIsAsynchronous(program, ownerName)) {
-          throw "native borrowed block environments in async functions require suspension-stable storage; this tier supports synchronous enclosing functions";
-        }
-      }
-      for (const capture of captures) {
-        const local = pushExpression(
-          inout expressions,
-          LoweredExpressionKind.localValue,
-          capture.name,
-          Array<usize>(),
-          Array<String>()
-        );
-        let stored = local;
-        if (
-          expressions[expressionIndex].labels[1] == "move"
-          && (moduleTypeRetainsCapturedIdentity(capture.type)
-            || moduleOptionSharesPayload(program, importedTypes, capture.type))
-        ) {
-          let retainedChildren = Array<usize>();
-          retainedChildren.push(local);
-          stored = pushExpression(
-            inout expressions,
-            LoweredExpressionKind.retainValue,
-            capture.type.name,
-            retainedChildren,
-            Array<String>()
-          );
-        } else if (
-          expressions[expressionIndex].labels[1] == "move"
-          && capture.owned
-        ) {
-          let movedChildren = Array<usize>();
-          movedChildren.push(local);
-          stored = pushExpression(
-            inout expressions,
-            LoweredExpressionKind.moveValue,
-            "",
-            movedChildren,
-            Array<String>()
-          );
-        }
-        expressions[expressionIndex].children.push(stored);
-        expressions[expressionIndex].labels.push(capture.name.copyBytes(
-          0,
-          capture.name.byteLength
-        ));
-        expressions[expressionIndex].captureTypes.push(LoweredType({
-          kind: capture.type.kind,
-          name: capture.type.name.copyBytes(0, capture.type.name.byteLength),
-        }));
-        expressions[expressionIndex].closureCaptureModes.push(
-          expressions[expressionIndex].labels[1] == "move"
-            || capture.type.kind == LoweredTypeKind.cstringType
-            ? "value" : capture.view ? "view" : capture.mutableBinding ? "inout" : "in"
-        );
-      }
-      // Each invocation owns its locals, independently of the environment
-      // that owns the captures. Reuse ordinary lexical cleanup planning for
-      // return/try edges, match payloads, nested scopes, and loop exits.
-      let closureLiveFlags = Array<LoweredLiveFlag>();
-      let inherited = Array<LoweredCleanup>();
-      const loopCleanups = Array<LoweredCleanup>();
-      const closureMoveIndex = cleanupMoveIndex(
-        program, importedTypes, evidence, arena, expressions, statements
-      );
-      parameter = 0;
-      while (parameter < expressions[expressionIndex].closureParameterTypes.length) {
-        const parameterType = LoweredType({
-          kind: expressions[expressionIndex].closureParameterTypes[parameter].kind,
-          name: copy expressions[expressionIndex].closureParameterTypes[parameter].name,
-        });
-        if (expressions[expressionIndex].closureParameterModes[parameter] == "value"
-          && moduleTypeNeedsCleanup(program, importedTypes, parameterType)) {
-          const name = copy parameterNames[parameter];
-          const guard = ownerLiveFlag(name);
-          closureLiveFlags.push(LoweredLiveFlag({ owner: copy name, name: copy guard, parameter: true }));
-          inherited.push(LoweredCleanup({
-            name: copy name,
-            type: LoweredType({ kind: parameterType.kind, name: copy parameterType.name }),
-            guard: copy guard,
-          }));
-          expressions[expressionIndex].closureParameterLiveFlags.push(copy guard);
-        }
-        parameter = parameter + 1;
-      }
-      const introduced = try planCleanupSequence(
-        program, importedTypes, evidence, arena, ownerName,
-        sourceStatements, loweredStatements, inherited,
-        expressions, closureMoveIndex, inout statements,
-        inout closureLiveFlags, false, false, loopCleanups,
-        false,
-        loopCleanups
-      );
-      attachMoveLiveFlagsRange(
-        inout expressions, closureLiveFlags,
-        bodyExpressionStart, bodyExpressionEnd
-      );
-      if (expressions[expressionIndex].labels[1] == "move") {
-        attachThreadCaptureMoveFlags(
-          inout expressions, bodyExpressionStart, bodyExpressionEnd, captures, true
-        );
-      }
-      // Preserve this invocation's move guards when the enclosing function
-      // subsequently plans its own cleanup (including closure construction).
-      markWorkerOwnedMoveRange(
-        inout expressions, bodyExpressionStart, bodyExpressionEnd
-      );
-      let captureIndex: usize = 0;
-      for (const capture of captures) {
-        const mode = copy expressions[expressionIndex]
-          .closureCaptureModes[captureIndex];
-        if (mode == "inout" && capture.owned) {
-          // Replacement drops the old value in the borrowed storage, but the
-          // callback must never acquire an invocation-exit cleanup for it.
-          // Match resolved expression identities, not potentially shadowed names.
-          let statementIndex = bodyStatementStart;
-          while (statementIndex < statements.length) {
-            if (statements[statementIndex].kind == LoweredStatementKind.assignmentStatement
-              && statements[statementIndex].cleanups.length == 0) {
-              let replacesCapture = false;
-              match (in statements[statementIndex].expression) {
-                some(target) => {
-                  for (const use of capture.uses) {
-                    if (target == use) {
-                      replacesCapture = true;
-                      break;
-                    }
-                  }
-                }
-                none => {}
-              }
-              if (replacesCapture) statements[statementIndex].cleanups.push(LoweredCleanup({
-                name: "",
-                type: LoweredType({ kind: capture.type.kind, name: copy capture.type.name }),
-                guard: "",
-              }));
-            }
-            statementIndex = statementIndex + 1;
-          }
-        }
-        for (const use of capture.uses) {
-          expressions[use].kind = LoweredExpressionKind.closureCaptureValue;
-          expressions[use].labels = Array<String>(copy mode);
-        }
-        captureIndex = captureIndex + 1;
-      }
-      if (
-        (introduced.length > 0 || inherited.length > 0)
-        && sequenceFallsThrough(arena, sourceStatements)
-        && loweredSequenceFallsThrough(statements, loweredStatements)
-      ) {
-        let bodyCleanups = Array<LoweredCleanup>();
-        appendCleanupCopies(inout bodyCleanups, inherited);
-        appendCleanupCopies(inout bodyCleanups, introduced);
-        const body = statements.length;
-        statements.push(LoweredStatement({
-          kind: LoweredStatementKind.blockStatement,
-          mutableBinding: false,
-          name: "",
-          type: Option<LoweredType>.none,
-          expression: Option<usize>.none,
-          secondExpression: Option<usize>.none,
-          children: move loweredStatements,
-          cleanups: move bodyCleanups,
-          liveFlag: "",
-          labels: Array<String>(),
-          matchConsumesSubject: false,
-          matchBindingNeedsCleanup: false,
-        }));
-        loweredStatements = Array<usize>(body);
-      }
-      expressions[expressionIndex].statements = move loweredStatements;
       expressionIndex = expressionIndex + 1;
       continue;
     }
