@@ -1,6 +1,8 @@
 // A String a call or a template made, compared with == or !=, or read
 // with byteAt, copyBytes, byteLength, or isEmpty where it stands: each is
-// held for its statement and destroyed after it.
+// held for its statement and destroyed after it. One a template part makes
+// is freed by the template once written. A conditional with such an arm is
+// treated the same way, and a local arm moves into it.
 import console from "std/console";
 
 function made(count: i32): String {
@@ -22,5 +24,12 @@ function main(): i32 {
   const viewed = view name;
   const same = viewed == made(1);
   console.log(`hits ${hits} ${piece} ${count} ${either} ${same}`);
+  const local = made(2);
+  const parts = `${made(1)}-${`<${made(2)}>`}-${copy local}`;
+  const flag = hits > 0;
+  const moved = made(3);
+  const chosen = `${flag ? made(4) : "none"} ${(flag ? made(5) : copy local).byteLength}`;
+  const picked = (flag ? moved : made(6)) == "ab3";
+  console.log(`${parts} ${chosen} ${picked} ${local}`);
   return 0;
 }

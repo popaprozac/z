@@ -8422,6 +8422,39 @@ function markWorkerOwnedMoveRange(
   }
 }
 
+// A by-value parameter an expression body returns, directly or as the arm a
+// conditional selects, moves out of the call.
+function moveReturnedClosureParameters(
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  in flags: Array<LoweredLiveFlag>,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (tree.nodes[input].kind == ExpressionKind.identifierExpression
+    && output[value].kind == LoweredExpressionKind.localValue) {
+    for (const flag of flags) {
+      if (flag.owner != tree.nodes[input].value) continue;
+      return pushExpression(inout output, LoweredExpressionKind.moveValue, "",
+        Array<usize>(value), Array<String>());
+    }
+    return value;
+  }
+  if (tree.nodes[input].kind != ExpressionKind.conditionalExpression
+    || tree.nodes[input].children.length != 3
+    || output[value].kind != LoweredExpressionKind.conditionalValue
+    || output[value].children.length != 3) return value;
+  let branch: usize = 1;
+  while (branch < 3) {
+    const arm = tree.nodes[input].children[branch];
+    const lowered = output[value].children[branch];
+    const moved = moveReturnedClosureParameters(tree, arm, lowered, flags, inout output);
+    output[value].children[branch] = moved;
+    branch = branch + 1;
+  }
+  return value;
+}
+
 function attachMoveLiveFlags(
   inout expressions: Array<LoweredExpression>,
   in liveFlags: Array<LoweredLiveFlag>
@@ -14576,6 +14609,13 @@ function lowerExpressionNode(
           none => break;
         }
         aliasDepth = aliasDepth + 1;
+      }
+      // A String the part makes is freed by the template once written.
+      if (typeName == "String" && makesUnownedText(tree, childInput)
+        && unownedTextIsFresh(tree, childInput, child, output)) {
+        ownConditionalTextArms(tree, childInput, child, inout output);
+        labels.push("owned String");
+        continue;
       }
       // A view of a number or boolean is written as the value it looks at.
       if (stringStartsWith(typeName, "view ")) {
@@ -22148,6 +22188,29 @@ function lowerExpressionExpected(
             output[body].kind != LoweredExpressionKind.asyncFunctionAwait
           )
         ) throw "native stored async closure suspension currently requires one direct async call";
+        // Each call owns its by-value parameters, as a block body's call does
+        // (completeNativeClosureBlocks): one the body does not move on is
+        // destroyed after it, behind a live flag the body's moves clear.
+        let parameterFlags = Array<LoweredLiveFlag>();
+        if (!closureAsynchronous) {
+          let owned: usize = 0;
+          while (owned < parameterNames.length) {
+            if (signature.parameterModes[owned] == "value") {
+              const ownedType = try lowerModuleTypeName(program, importedTypes, signature.parameterTypes[owned]);
+              if (moduleTypeNeedsCleanup(program, importedTypes, ownedType)) {
+                parameterFlags.push(LoweredLiveFlag({
+                  owner: copy parameterNames[owned], name: ownerLiveFlag(parameterNames[owned]), parameter: true,
+                }));
+              }
+            }
+            owned = owned + 1;
+          }
+          if (parameterFlags.length > 0) {
+            body = moveReturnedClosureParameters(tree, bodyInput, body, parameterFlags, inout output);
+            attachMoveLiveFlagsRange(inout output, parameterFlags, bodyStart, output.length);
+            markWorkerOwnedMoveRange(inout output, bodyStart, output.length);
+          }
+        }
         // Only this callable's executable body owns its parameters. Nested
         // callable bodies have separate bindings even when names coincide.
         let bodyUses = Array<usize>();
@@ -22346,6 +22409,9 @@ function lowerExpressionExpected(
         output[closure].threadSafe = signature.threadContract == "thread.any";
         output[closure].closureAsynchronous = closureAsynchronous;
         output[closure].closureParameterCount = parameterNames.length;
+        for (const flag of parameterFlags) {
+          output[closure].closureParameterLiveFlags.push(copy flag.name);
+        }
         output[closure].closureCaptureSourceModes = move captureSourceModes;
         for (const captureType of captureTypes) {
           output[closure].captureTypes.push(LoweredType({
@@ -24617,8 +24683,70 @@ function testBorrowInput(in tree: ExpressionTree, index: usize): usize {
   return index;
 }
 
-// A String a call or a template made for an expectation has no owner: the
-// statement holds it and destroys it once it has compared.
+// Whether a String expression makes a String no place owns: a call, a
+// template, a `copy` or `move`, or a conditional with such an arm.
+function makesUnownedText(in tree: ExpressionTree, input: usize): boolean {
+  const kind = tree.nodes[input].kind;
+  if (kind == ExpressionKind.callExpression || kind == ExpressionKind.templateExpression) return true;
+  if (kind == ExpressionKind.unaryExpression) {
+    return tree.nodes[input].value == "copy" || tree.nodes[input].value == "move";
+  }
+  if (kind != ExpressionKind.conditionalExpression || tree.nodes[input].children.length != 3) return false;
+  return makesUnownedText(tree, tree.nodes[input].children[1])
+    || makesUnownedText(tree, tree.nodes[input].children[2]);
+}
+
+// Whether the lowered value of a makesUnownedText expression is still the
+// fresh value, not one a borrowed temporary or a normalized local holds.
+function unownedTextIsFresh(
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  in output: Array<LoweredExpression>
+): boolean {
+  if (output[value].kind == LoweredExpressionKind.borrowedTemporary) return false;
+  if (tree.nodes[input].kind != ExpressionKind.conditionalExpression) return true;
+  if (output[value].kind != LoweredExpressionKind.conditionalValue
+    || output[value].children.length != 3) return false;
+  let branch: usize = 1;
+  while (branch < 3) {
+    const source = tree.nodes[input].children[branch];
+    if (makesUnownedText(tree, source)
+      && !unownedTextIsFresh(tree, source, output[value].children[branch], output)) return false;
+    branch = branch + 1;
+  }
+  return true;
+}
+
+// Whichever arm a held conditional selects is destroyed with it: a local
+// arm moves into it, as it does when the conditional is stored, and an arm
+// that reads another place is copied. A literal owns no storage.
+function ownConditionalTextArms(
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): void {
+  if (tree.nodes[input].kind != ExpressionKind.conditionalExpression) return;
+  let branch: usize = 1;
+  while (branch < 3) {
+    const source = tree.nodes[input].children[branch];
+    const lowered = output[value].children[branch];
+    if (makesUnownedText(tree, source)) {
+      ownConditionalTextArms(tree, source, lowered, inout output);
+    } else if (tree.nodes[source].kind == ExpressionKind.identifierExpression) {
+      output[value].children[branch] = wrapImplicitOwnedTransfer(tree, source, lowered, inout output);
+    } else if (tree.nodes[source].kind != ExpressionKind.stringExpression) {
+      output[value].children[branch] = pushExpression(inout output, LoweredExpressionKind.copyValue,
+        "String", Array<usize>(lowered), Array<String>());
+    }
+    branch = branch + 1;
+  }
+}
+
+// A String a call, a template, or a conditional of them made for an
+// expectation or a read has no owner: the statement holds it and destroys it
+// once it is done.
 function lendTestText(
   in tree: ExpressionTree,
   input: usize,
@@ -24627,9 +24755,8 @@ function lendTestText(
   inout output: Array<LoweredExpression>
 ): usize {
   if (typeName != "String") return value;
-  if (tree.nodes[input].kind != ExpressionKind.callExpression
-    && tree.nodes[input].kind != ExpressionKind.templateExpression) return value;
-  if (output[value].kind == LoweredExpressionKind.borrowedTemporary) return value;
+  if (!makesUnownedText(tree, input) || !unownedTextIsFresh(tree, input, value, output)) return value;
+  ownConditionalTextArms(tree, input, value, inout output);
   return pushExpression(
     inout output, LoweredExpressionKind.borrowedTemporary,
     "String", Array<usize>(value), Array<String>()

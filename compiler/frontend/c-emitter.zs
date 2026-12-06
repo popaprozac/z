@@ -5970,6 +5970,8 @@ function appendExpression(
         || declaration.expressions[index].labels[part] == "view String"
       ) {
         output.append("Z_TEMPLATE_STRING, .value = { .string_value = ");
+      } else if (declaration.expressions[index].labels[part] == "owned String") {
+        output.append("Z_TEMPLATE_OWNED_STRING, .value = { .string_value = ");
       } else if (declaration.expressions[index].labels[part] == "cstring") {
         // C text is written as the bytes up to its NUL, or `null`.
         output.append("Z_TEMPLATE_STRING, .value = { .string_value = z_stage1_cstring_part(");
@@ -10994,6 +10996,32 @@ function collectFunctionFormatDemands(
       if (target.byteLength > 0) appendFormatDemand(program, target, inout demanded);
     }
   }
+}
+
+function functionUsesOwnedTemplateParts(in declaration: LoweredFunction): boolean {
+  for (const expression of declaration.expressions) {
+    if (expression.kind != LoweredExpressionKind.templateValue) continue;
+    for (const label of expression.labels) {
+      if (label == "owned String") return true;
+    }
+  }
+  return false;
+}
+
+// Whether some template frees a String part it was given (a call's result).
+function programUsesOwnedTemplateParts(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    if (functionUsesOwnedTemplateParts(declaration)) return true;
+  }
+  for (const aggregate of program.structs) {
+    match (in aggregate.initializer) {
+      some(declaration) => {
+        if (functionUsesOwnedTemplateParts(declaration)) return true;
+      }
+      none => {}
+    }
+  }
+  return false;
 }
 
 // Every type some template or console call writes, with the types its
@@ -18929,12 +18957,17 @@ function appendCallableOwnerHelpers(
         && expression.children.length > 0
       ) {
         borrowedBody = expression.children[0];
+        // A by-value parameter is destroyed after the body, so the result
+        // is computed first, as for a borrowed temporary.
         borrowedExpressionBody = containsBorrowedTemporary(
           owner,
           borrowedBody
-        );
+        ) || expression.closureParameterLiveFlags.length > 0;
       }
       if (borrowedExpressionBody) {
+        for (const flag of expression.closureParameterLiveFlags) {
+          output.append(`  bool ${flag} = true;\n`);
+        }
         try appendBorrowedTemporaryInitializers(
           inout output,
           owner,
@@ -18962,6 +18995,23 @@ function appendCallableOwnerHelpers(
           borrowedBody,
           1
         );
+        let owned: usize = 0;
+        while (owned < functionType.parameters.length) {
+          const ownedName = copy expression.labels[parameterLabelStart + owned];
+          const guard = callableCaptureLiveFlag(ownedName);
+          for (const flag of expression.closureParameterLiveFlags) {
+            if (flag != guard) continue;
+            appendCleanup(inout output, LoweredCleanup({
+              name: copy ownedName,
+              type: LoweredType({
+                kind: functionType.parameters[owned].type.kind,
+                name: copy functionType.parameters[owned].type.name,
+              }),
+              guard: copy guard,
+            }), 1);
+          }
+          owned = owned + 1;
+        }
         appendIndent(inout output, 1);
         if (functionType.returnType.kind == LoweredTypeKind.voidType) {
           output.append("return;\n");
@@ -32034,9 +32084,11 @@ function emitLoweredC(
   // A part written by its type's generated formatter (appendFormatRuntime).
   const formatDemands = programFormatDemands(program);
   const usesFormatters = formatDemands.length > 0;
-  if (usesFormatters) output.append("  Z_TEMPLATE_F64,\n  Z_TEMPLATE_FORMAT\n");
-  else output.append("  Z_TEMPLATE_F64\n");
-  output.append("} Z_TemplatePartKind;\n\n");
+  const usesOwnedParts = programUsesOwnedTemplateParts(program);
+  output.append("  Z_TEMPLATE_F64");
+  if (usesFormatters) output.append(",\n  Z_TEMPLATE_FORMAT");
+  if (usesOwnedParts) output.append(",\n  Z_TEMPLATE_OWNED_STRING");
+  output.append("\n} Z_TemplatePartKind;\n\n");
   output.append("typedef struct Z_TemplatePart {\n");
   output.append("  Z_TemplatePartKind kind;\n");
   output.append("  union {\n");
@@ -32297,6 +32349,12 @@ function emitLoweredC(
   output.append("      if (length < 0) abort();\n");
   output.append("      z_string_append_bytes(&result, buffer, (size_t)length);\n");
   if (usesFormatters) output.append("    } else if (part.kind == Z_TEMPLATE_FORMAT) {\n      part.value.format_value.format(&result, part.value.format_value.value);\n");
+  if (usesOwnedParts) {
+    output.append("    } else if (part.kind == Z_TEMPLATE_OWNED_STRING) {\n");
+    output.append("      Z_String owned = part.value.string_value;\n");
+    output.append("      z_string_append_bytes(&result, owned.data != NULL ? owned.data : \"\", owned.length);\n");
+    output.append("      Z_String_deinit(&owned);\n");
+  }
   output.append("    }\n");
   output.append("  }\n");
   output.append("  return result;\n");
