@@ -18957,12 +18957,17 @@ function appendCallableOwnerHelpers(
         && expression.children.length > 0
       ) {
         borrowedBody = expression.children[0];
+        // A by-value parameter is destroyed after the body, so the result
+        // is computed first, as for a borrowed temporary.
         borrowedExpressionBody = containsBorrowedTemporary(
           owner,
           borrowedBody
-        );
+        ) || expression.closureParameterLiveFlags.length > 0;
       }
       if (borrowedExpressionBody) {
+        for (const flag of expression.closureParameterLiveFlags) {
+          output.append(`  bool ${flag} = true;\n`);
+        }
         try appendBorrowedTemporaryInitializers(
           inout output,
           owner,
@@ -18990,6 +18995,23 @@ function appendCallableOwnerHelpers(
           borrowedBody,
           1
         );
+        let owned: usize = 0;
+        while (owned < functionType.parameters.length) {
+          const ownedName = copy expression.labels[parameterLabelStart + owned];
+          const guard = callableCaptureLiveFlag(ownedName);
+          for (const flag of expression.closureParameterLiveFlags) {
+            if (flag != guard) continue;
+            appendCleanup(inout output, LoweredCleanup({
+              name: copy ownedName,
+              type: LoweredType({
+                kind: functionType.parameters[owned].type.kind,
+                name: copy functionType.parameters[owned].type.name,
+              }),
+              guard: copy guard,
+            }), 1);
+          }
+          owned = owned + 1;
+        }
         appendIndent(inout output, 1);
         if (functionType.returnType.kind == LoweredTypeKind.voidType) {
           output.append("return;\n");

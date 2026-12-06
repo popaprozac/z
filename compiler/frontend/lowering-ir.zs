@@ -8422,6 +8422,39 @@ function markWorkerOwnedMoveRange(
   }
 }
 
+// A by-value parameter an expression body returns, directly or as the arm a
+// conditional selects, moves out of the call.
+function moveReturnedClosureParameters(
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  in flags: Array<LoweredLiveFlag>,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (tree.nodes[input].kind == ExpressionKind.identifierExpression
+    && output[value].kind == LoweredExpressionKind.localValue) {
+    for (const flag of flags) {
+      if (flag.owner != tree.nodes[input].value) continue;
+      return pushExpression(inout output, LoweredExpressionKind.moveValue, "",
+        Array<usize>(value), Array<String>());
+    }
+    return value;
+  }
+  if (tree.nodes[input].kind != ExpressionKind.conditionalExpression
+    || tree.nodes[input].children.length != 3
+    || output[value].kind != LoweredExpressionKind.conditionalValue
+    || output[value].children.length != 3) return value;
+  let branch: usize = 1;
+  while (branch < 3) {
+    const arm = tree.nodes[input].children[branch];
+    const lowered = output[value].children[branch];
+    const moved = moveReturnedClosureParameters(tree, arm, lowered, flags, inout output);
+    output[value].children[branch] = moved;
+    branch = branch + 1;
+  }
+  return value;
+}
+
 function attachMoveLiveFlags(
   inout expressions: Array<LoweredExpression>,
   in liveFlags: Array<LoweredLiveFlag>
@@ -22155,6 +22188,29 @@ function lowerExpressionExpected(
             output[body].kind != LoweredExpressionKind.asyncFunctionAwait
           )
         ) throw "native stored async closure suspension currently requires one direct async call";
+        // Each call owns its by-value parameters, as a block body's call does
+        // (completeNativeClosureBlocks): one the body does not move on is
+        // destroyed after it, behind a live flag the body's moves clear.
+        let parameterFlags = Array<LoweredLiveFlag>();
+        if (!closureAsynchronous) {
+          let owned: usize = 0;
+          while (owned < parameterNames.length) {
+            if (signature.parameterModes[owned] == "value") {
+              const ownedType = try lowerModuleTypeName(program, importedTypes, signature.parameterTypes[owned]);
+              if (moduleTypeNeedsCleanup(program, importedTypes, ownedType)) {
+                parameterFlags.push(LoweredLiveFlag({
+                  owner: copy parameterNames[owned], name: ownerLiveFlag(parameterNames[owned]), parameter: true,
+                }));
+              }
+            }
+            owned = owned + 1;
+          }
+          if (parameterFlags.length > 0) {
+            body = moveReturnedClosureParameters(tree, bodyInput, body, parameterFlags, inout output);
+            attachMoveLiveFlagsRange(inout output, parameterFlags, bodyStart, output.length);
+            markWorkerOwnedMoveRange(inout output, bodyStart, output.length);
+          }
+        }
         // Only this callable's executable body owns its parameters. Nested
         // callable bodies have separate bindings even when names coincide.
         let bodyUses = Array<usize>();
@@ -22353,6 +22409,9 @@ function lowerExpressionExpected(
         output[closure].threadSafe = signature.threadContract == "thread.any";
         output[closure].closureAsynchronous = closureAsynchronous;
         output[closure].closureParameterCount = parameterNames.length;
+        for (const flag of parameterFlags) {
+          output[closure].closureParameterLiveFlags.push(copy flag.name);
+        }
         output[closure].closureCaptureSourceModes = move captureSourceModes;
         for (const captureType of captureTypes) {
           output[closure].captureTypes.push(LoweredType({

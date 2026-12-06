@@ -2154,6 +2154,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "hits 11111 ab 3 true true\nab1-<ab2>-ab2 ab4 3 true ab2\n");
   }
+  // An expression-bodied closure destroys a by-value parameter it does not
+  // move on, as a block body does (each such parameter leaked before), and
+  // never one it returns or passes on.
+  const closureParametersProgram = resolve(directory, "closure-owned-parameters");
+  const closureParametersBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-closure-owned-parameters.zs"), closureParametersProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(closureParametersBuild.status, 0, closureParametersBuild.stderr);
+  const sanitizedClosureParameters = resolve(directory, "closure-owned-parameters-sanitized");
+  const sanitizedClosureParametersBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${closureParametersProgram}.c`, "-o", sanitizedClosureParameters,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedClosureParametersBuild.status, 0, sanitizedClosureParametersBuild.stderr);
+  for (const program of [closureParametersProgram, sanitizedClosureParameters]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "true abc2 4 0\nabc6 none abc5 abc8\n9 9 5\n");
+  }
   // An Option of a class, a Weak, a function value, or a sending channel
   // endpoint is shared like what it holds: read, aliased, spread, matched, passed from a field, and captured
   // by move closures, each Signal released once. Stage 0 refuses reading the
