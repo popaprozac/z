@@ -2554,6 +2554,23 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.equal(run.stdout, expected);
     }
   }
+  // A closure's type reads as its signature in a mismatch, not as the
+  // checker's internal marker.
+  const closureMismatch = resolve(directory, "closure-mismatch.zs");
+  writeFileSync(closureMismatch, [
+    "struct Holder { run: () => i32; }",
+    "function main(): i32 {",
+    "  const text = move () => \"s\";",
+    "  const holder = Holder({ run: text });",
+    "  return holder.run();",
+    "}",
+    "",
+  ].join("\n"));
+  const closureMismatchCheck = spawnSync(driver, ["check", closureMismatch],
+    { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(closureMismatchCheck.status, 1, closureMismatchCheck.stderr);
+  assert.ok(closureMismatchCheck.stderr.includes("4:32: error: expected () => i32, found () => String"),
+    closureMismatchCheck.stderr);
   // An unimplemented trait's requirement types meet the same native type
   // boundary as a field's.
   const unusedTraitMap = resolve(directory, "unused-trait-map.zs");
