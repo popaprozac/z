@@ -584,6 +584,17 @@ function patternFieldName(in statement: LoweredStatement, in label: String): Str
   return imported ? field : cFieldName(field);
 }
 
+// A class's `in this` is a const object pointer. Lent by address to a helper
+// that takes a class `in` binding (`T *const *`), it needs a cast.
+function lendsConstClassReceiver(in declaration: LoweredFunction, value: usize): boolean {
+  if (declaration.expressions[value].kind != LoweredExpressionKind.receiverValue) return false;
+  match (in declaration.receiverType) {
+    some(type) => return type.kind == LoweredTypeKind.classType
+      && declaration.receiverMode != LoweredParameterMode.inputOutput;
+    none => return false;
+  }
+}
+
 function appendMutexWithLockHelperName(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
@@ -5838,7 +5849,8 @@ function appendExpression(
         // An Objective-C capture is typed by its first use, which is the
         // proved class when `instanceof` narrowed it: the binding's storage,
         // of its declared class, is passed as that class.
-        if (declaration.expressions[index].captureTypes[modeIndex].kind == LoweredTypeKind.foreignObjCType) {
+        if (declaration.expressions[index].captureTypes[modeIndex].kind == LoweredTypeKind.foreignObjCType
+          || (pointer && lendsConstClassReceiver(declaration, value))) {
           output.append("(");
           output.append(try callableCaptureCType(declaration.expressions[index], modeIndex));
           output.append(")");
@@ -8095,8 +8107,10 @@ function appendExpression(
     while (
       captureChild < declaration.expressions[index].children.length
     ) {
-      output.append(ownedCaptures ? ", " : ", &(");
       const capture = declaration.expressions[index].children[captureChild];
+      output.append(", ");
+      if (!ownedCaptures && lendsConstClassReceiver(declaration, capture)) output.append("(void *)");
+      if (!ownedCaptures) output.append("&(");
       try appendExpression(inout output, declaration, capture);
       if (!ownedCaptures) output.append(")");
       captureChild = captureChild + 1;

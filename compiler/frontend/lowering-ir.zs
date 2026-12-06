@@ -10,6 +10,7 @@ import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs
 import { isContextualNumericLiteral, isContextualNumericOperand } from "./semantic-expression-types.zs";
 
 import {
+  AggregateDeclaration,
   ArrayBinding,
   ArrayBindingKind,
   ConstructorDeclaration,
@@ -10488,7 +10489,8 @@ function rewriteClosureParameterValues(
   let index = start;
   while (index < expressions.length) {
     if (
-      expressions[index].kind == LoweredExpressionKind.localValue
+      (expressions[index].kind == LoweredExpressionKind.localValue
+        || expressions[index].kind == LoweredExpressionKind.receiverValue)
       && expressions[index].value == parameterName
     ) {
       expressions[index].kind = LoweredExpressionKind.parameterValue;
@@ -10614,7 +10616,7 @@ function pushThreadCaptureValue(
 ): usize {
   const local = pushExpression(
     inout expressions,
-    LoweredExpressionKind.localValue,
+    capture.name == "this" ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue,
     capture.name,
     Array<usize>(),
     Array<String>()
@@ -10657,11 +10659,9 @@ function collectMutexClosureCaptures(
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
-    if (expressions[index].kind == LoweredExpressionKind.receiverValue) {
-      throw "native Mutex.withLock closures cannot capture `this` yet";
-    }
     if (
-      expressions[index].kind != LoweredExpressionKind.localValue
+      (expressions[index].kind != LoweredExpressionKind.localValue
+        && expressions[index].kind != LoweredExpressionKind.receiverValue)
       || expressions[index].value == parameterName
     ) {
       index = index + 1;
@@ -10749,8 +10749,9 @@ function pushMutexCaptureValue(
     return pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
   }
   const local = pushExpression(
-    inout expressions, LoweredExpressionKind.localValue, capture.name,
-    Array<usize>(), Array<String>()
+    inout expressions,
+    capture.name == "this" ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue,
+    capture.name, Array<usize>(), Array<String>()
   );
   return pushExpression(
     inout expressions, LoweredExpressionKind.retainValue, capture.type.name,
@@ -10771,10 +10772,8 @@ function collectObjCPoolClosureCaptures(
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
-    if (expressions[index].kind == LoweredExpressionKind.receiverValue) {
-      throw "native objc.pool closures cannot capture `this` yet";
-    }
-    if (expressions[index].kind != LoweredExpressionKind.localValue) {
+    if (expressions[index].kind != LoweredExpressionKind.localValue
+      && expressions[index].kind != LoweredExpressionKind.receiverValue) {
       index = index + 1;
       continue;
     }
@@ -10870,10 +10869,8 @@ function collectThreadClosureCaptures(
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
-    if (expressions[index].kind == LoweredExpressionKind.receiverValue) {
-      throw "native thread.spawn closures cannot capture `this` yet";
-    }
-    if (expressions[index].kind != LoweredExpressionKind.localValue) {
+    if (expressions[index].kind != LoweredExpressionKind.localValue
+      && expressions[index].kind != LoweredExpressionKind.receiverValue) {
       index = index + 1;
       continue;
     }
@@ -11028,11 +11025,10 @@ function collectCallableExpressionUses(
   walkStatements: boolean
 ): void throws String {
   const expression = view expressions[index];
-  if (expression.kind == LoweredExpressionKind.receiverValue) {
-    throw "native block callable closures cannot capture `this` yet";
-  }
+  // `this` is a use like a parameter's; no local can shadow it.
   if (expression.kind == LoweredExpressionKind.localValue
-    || expression.kind == LoweredExpressionKind.parameterValue) {
+    || expression.kind == LoweredExpressionKind.parameterValue
+    || expression.kind == LoweredExpressionKind.receiverValue) {
     for (const name of locals) {
       if (name == expression.value) return;
     }
@@ -11136,6 +11132,46 @@ function collectCallableBlockCaptures(
     ownerName, expressions, uses, statements, statementStart, useOffset, hints);
 }
 
+function ownerReceiverAggregate(in ownerName: String, in aggregate: AggregateDeclaration): boolean {
+  for (const method of aggregate.methods) {
+    if (semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) return true;
+  }
+  return false;
+}
+
+// A closure captures `this` as a parameter with the owning method's receiver
+// mode: its storage is mutable only under `inout this`.
+function ownerReceiverCapture(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in ownerName: String,
+  in use: LoweredExpression
+): LoweredClosureCapture throws String {
+  for (const aggregate of program.aggregates) {
+    // A constructor initializes its `this`.
+    if (ownerName == `${aggregate.name}.constructor`) {
+      const type = try lowerModuleTypeName(program, importedTypes, aggregate.name);
+      return LoweredClosureCapture({
+        name: "this", owned: moduleTypeNeedsCleanup(program, importedTypes, type),
+        mutableBinding: true, type,
+      });
+    }
+    for (const method of aggregate.methods) {
+      if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
+      const typeName = use.labels.length > 0 && use.labels[0].byteLength > 0
+        ? copy use.labels[0] : copy aggregate.name;
+      const type = try lowerModuleTypeName(program, importedTypes, typeName);
+      return LoweredClosureCapture({
+        name: "this",
+        owned: moduleTypeNeedsCleanup(program, importedTypes, type),
+        mutableBinding: method.receiverMode == ReceiverMode.inputOutput,
+        type,
+      });
+    }
+  }
+  throw `native closure cannot resolve the receiver of ${ownerName}`;
+}
+
 function resolveCallableCaptures(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -11164,6 +11200,12 @@ function resolveCallableCaptures(
       captureIndex = captureIndex + 1;
     }
     if (exists) continue;
+    if (expressions[index].kind == LoweredExpressionKind.receiverValue) {
+      let receiver = try ownerReceiverCapture(program, importedTypes, ownerName, expressions[index]);
+      receiver.uses.push(index);
+      captures.push(move receiver);
+      continue;
+    }
     let viewBinding = false;
     match (namedValueTypeName(program, evidence, ownerName, captureName, useOffset)) {
       some(typeName) => viewBinding = isPointerViewTypeName(typeName);
@@ -11993,6 +12035,9 @@ function namedValueTypeName(
     }
     let methodType = "";
     for (const aggregate of program.aggregates) {
+      // A method's or constructor's receiver is a parameter named `this`.
+      if (name == "this" && (ownerName == `${aggregate.name}.constructor`
+        || ownerReceiverAggregate(ownerName, aggregate))) return Option.some(copy aggregate.name);
       if (ownerName == `${aggregate.name}.constructor`) {
         match (in aggregate.constructorDeclaration) {
           some(initializer) => for (const parameter of initializer.parameters) {
@@ -12061,7 +12106,7 @@ function namedValueTypeName(
           ) {
             scopedOwnerFound = true;
             scopedOwnerOffset = initializer.offset;
-            scopedParameterType = "";
+            scopedParameterType = name == "this" ? copy aggregate.name : "";
             for (const parameter of initializer.parameters) {
               if (parameter.name == name) {
                 scopedParameterType = parameter.type.name.copyBytes(
@@ -12084,7 +12129,8 @@ function namedValueTypeName(
         ) continue;
         scopedOwnerFound = true;
         scopedOwnerOffset = method.offset;
-        scopedParameterType = "";
+        // A method's receiver is a parameter named `this`.
+        scopedParameterType = name == "this" ? copy aggregate.name : "";
         for (const parameter of method.parameters) {
           if (parameter.name == name) {
             scopedParameterType = parameter.type.name.copyBytes(
@@ -22350,7 +22396,7 @@ function lowerExpressionExpected(
         while (capture < captureNames.length) {
           const local = pushExpression(
             inout output,
-            LoweredExpressionKind.localValue,
+            captureNames[capture] == "this" ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue,
             captureNames[capture],
             Array<usize>(),
             Array<String>(loweredTypeIdentity(captureTypes[capture]))
@@ -24880,6 +24926,28 @@ function threadCaptureBindingOffset(
       if (parameter.name == name) return parameter.offset;
     }
   }
+  // A method's or constructor's parameter is identified by its declaration,
+  // and its receiver `this` by the method or constructor itself.
+  for (const aggregate of program.aggregates) {
+    if (ownerName == `${aggregate.name}.constructor`) {
+      match (in aggregate.constructorDeclaration) {
+        some(initializer) => {
+          if (name == "this") return initializer.offset;
+          for (const parameter of initializer.parameters) {
+            if (parameter.name == name) return parameter.offset;
+          }
+        }
+        none => {}
+      }
+    }
+    for (const method of aggregate.methods) {
+      if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
+      if (name == "this") return method.offset;
+      for (const parameter of method.parameters) {
+        if (parameter.name == name) return parameter.offset;
+      }
+    }
+  }
   throw `native thread.spawn cannot resolve binding identity for capture ${name}`;
 }
 
@@ -26417,7 +26485,7 @@ function completeClosureBlockBody(
   for (const capture of captures) {
     const local = pushExpression(
       inout expressions,
-      LoweredExpressionKind.localValue,
+      capture.name == "this" ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue,
       capture.name,
       Array<usize>(),
       Array<String>()
@@ -27138,7 +27206,7 @@ function completeNativeClosureBlocks(
         expressions[expressionIndex].labels.push(captureTypeIdentity(capture.type));
         const captureValue = pushExpression(
           inout expressions,
-          LoweredExpressionKind.localValue,
+          capture.name == "this" ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue,
           capture.name,
           Array<usize>(),
           Array<String>()

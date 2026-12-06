@@ -2192,6 +2192,56 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.stdout, "ok 3 fail 6 ok 5 fail 7\nd4 fail 9 n5 fail -1\n"
       + "ok 8 fail 11 ok 11 fail 13 ok 21\nok 2 fail 6 ok 2 fail 5 ok 0\n");
   }
+  // Closures capture `this` as a parameter named `this` with the method's
+  // receiver mode (native lowering stopped with an internal error at each
+  // closure form before). Stage 0 refuses every `this` capture.
+  const closureThisProgram = resolve(directory, "closure-this");
+  const closureThisBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-closure-this.zs"), closureThisProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(closureThisBuild.status, 0, closureThisBuild.stderr);
+  const sanitizedClosureThis = resolve(directory, "closure-this-sanitized");
+  const sanitizedClosureThisBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${closureThisProgram}.c`, "-o", sanitizedClosureThis,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedClosureThisBuild.status, 0, sanitizedClosureThisBuild.stderr);
+  for (const program of [closureThisProgram, sanitizedClosureThis]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "scaled 17", "shifted 6", "frozen 604 now 0", "ab1 ab2 ", "extended ab12", "shown 24",
+      "helped ab12++", "nested 36", "checked 6", "owned ab12++", "read 5", "count 4", "t=14",
+      "added 19", "temp=7", "generic 21", "weak ok", "seed 9 lock 13 14 27", "spawn 42 zed! cfg:15", "",
+    ].join("\n"));
+  }
+  // The receiver's mode bounds what a closure may do with `this`.
+  const thisCapture = resolve(directory, "this-capture.zs");
+  for (const [kind, members, expected] of [
+    ["class", "  function reader(): () => i32 { return (): i32 => this.x; }",
+      /Z0212\]: a borrowed capturing closure cannot become a function value/],
+    ["class", "  function grow(): void { each((v: i32): void => { this.x = this.x + v; }); }",
+      /cannot mutate storage through immutable binding "this"/],
+    ["class", "  function bump(inout this): void { this.x = this.x + 1; }\n"
+      + "  function bumper(): () => void { return move (): void => { this.bump(); }; }",
+      /mutable method "bump" cannot be called through immutable binding "this"/],
+    ["struct", "  function label(): () => usize { return move (): usize => this.name.byteLength; }",
+      /cannot move borrowed capture "this"/],
+  ]) {
+    writeFileSync(thisCapture, [
+      "function each(in run: (value: i32) => void): void { run(1); }",
+      `${kind} Holder {`,
+      "  x: i32;",
+      "  name: String;",
+      members,
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const checked = spawnSync(driver, ["check", thisCapture], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(checked.status, 1, checked.stderr);
+    assert.match(checked.stderr, expected);
+  }
   // A match consumes an awaited value that owns cleanup, in main, in another
   // async function, in a loop, and with an arm that suspends: Stage 0 runs
   // the `attempt await` subjects but refuses `match (await f())` (Z0700).
@@ -3082,8 +3132,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // A captured class lost its kind on the way to the lock helper (an
       // internal compiler error), and a captured `in` parameter was read as
       // the reference though the helper holds its address. Stage 0 emits C
-      // that clang refuses.
-      ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n"],
+      // that clang refuses. The last line captures `this` in pool callbacks.
+      ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n6 c!\n"],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
