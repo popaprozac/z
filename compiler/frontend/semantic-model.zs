@@ -159,6 +159,8 @@ export struct ModuleSemanticEvidence {
     Array<ModuleObjCRegistrationResolution>();
   objectiveCAdapters: Array<ModuleObjCAdapterResolution> =
     Array<ModuleObjCAdapterResolution>();
+  objectiveCBindings: Array<ModuleObjCBindingResolution> =
+    Array<ModuleObjCBindingResolution>();
   objectiveCSelectors: Array<ModuleObjCSelectorResolution> = Array<ModuleObjCSelectorResolution>();
   objectiveCSubclasses: Array<ModuleObjCSubclassPlan> =
     Array<ModuleObjCSubclassPlan>();
@@ -261,6 +263,23 @@ export struct ModuleObjCAdapterResolution {
   protocolType: String;
   protocolNativeNames: Array<String>;
   protocolMethods: Array<ModuleObjCProtocolMethodResolution>;
+}
+
+// One `objc.bind(object, { property: owner })` entry: the property's setter
+// and the stored owner binding whose adapter it receives.
+export struct ModuleObjCBoundProperty {
+  setter: String;
+  ownerName: String;
+  adapter: ModuleObjCAdapterResolution;
+}
+
+export struct ModuleObjCBindingResolution {
+  moduleIndex: usize;
+  offset: usize;
+  line: usize;
+  column: usize;
+  objectNativeType: String;
+  properties: Array<ModuleObjCBoundProperty>;
 }
 
 export struct ModuleObjCSelectorResolution {

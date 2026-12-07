@@ -3362,6 +3362,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // defaults and no trait box, which clang refused.
       ["tests/fixtures/native-objc-alias-type-name/main.zs",
         "a zoom=1 tint=none title=none\nb zoom=1 tint=0.5 title=home\n"],
+      // objc.bind: one adapter answers both weak protocol properties until the
+      // binding is released, then both read nil.
+      ["tests/fixtures/native-objc-bind.zs", "3 7 -1 false\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -3464,6 +3467,91 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(adapterCallCheck.stderr.includes(
       "type objc.Adapter<AppKit.NSMenuDelegate> has no method menuNeedsUpdate",
     ), adapterCallCheck.stderr);
+    // objc.bind has Stage 0's Z0810 rules and words. Native reports an
+    // object-literal entry at its value: the parser keeps no key position yet.
+    const bindHeader = resolve(projectRoot, "tests/fixtures/native-objc-bind.h");
+    const bindProgram = (statement: string) => [
+      `import native from "${bindHeader}";`,
+      'import objc from "std/objc";',
+      "class Counter implements native.ZBindSource, native.ZBindDelegate {",
+      "  rows: i32;",
+      '  function count(): i32 as "count" { return this.rows; }',
+      '  function changed(value: i32): void as "changed:" {}',
+      "}",
+      "class Plain { rows: i32; }",
+      "function main(): i32 {",
+      "  const owner = native.ZBindOwner.alloc().init();",
+      "  const counter = new Counter({ rows: 3 });",
+      "  const plain = new Plain({ rows: 1 });",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n");
+    const bindErrors: [string, RegExp][] = [
+      ["const binding = objc.bind(owner);",
+        /:13:28: error\[Z0810\]: objc\.bind expects an Objective-C object and a protocol-binding object literal/],
+      ["const binding = objc.bind(owner, { source: counter, source: counter });",
+        /:13:\d+: error\[Z0810\]: duplicate Objective-C protocol binding "source"/],
+      ["const binding = objc.bind(owner, { missing: counter });",
+        /:13:\d+: error\[Z0810\]: Objective-C ZBindOwner property "missing" is not a writable protocol property/],
+      ["const binding = objc.bind(owner, { source: new Counter({ rows: 1 }) });",
+        /:13:46: error\[Z0810\]: objc\.bind protocol owners must be stored Z class bindings/],
+      ["const binding = objc.bind(owner, { source: plain });",
+        /:13:46: error\[Z0810\]: "source" requires a Z class implementing ZBindSource/],
+      ["const binding = objc.bind(owner, {});",
+        /:13:36: error\[Z0810\]: objc\.bind requires at least one protocol property/],
+      ["const binding = objc.bind(counter, { source: counter });",
+        /:13:29: error\[Z0810\]: objc\.bind requires a non-null Objective-C instance/],
+    ];
+    const bindReject = resolve(directory, "bind-reject.zs");
+    for (const [statement, message] of bindErrors) {
+      writeFileSync(bindReject, bindProgram(statement));
+      const result = spawnSync(driver, ["check", bindReject], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(result.status, 1, `${statement}: ${result.stderr}`);
+      assert.match(result.stderr, message, statement);
+    }
+    // A class implementing some Objective-C protocols names the missing one.
+    writeFileSync(bindReject, [
+      `import native from "${bindHeader}";`,
+      'import objc from "std/objc";',
+      "class Half implements native.ZBindDelegate {",
+      '  function changed(value: i32): void as "changed:" {}',
+      "}",
+      "function main(): i32 {",
+      "  const owner = native.ZBindOwner.alloc().init();",
+      "  const half = new Half({});",
+      "  const binding = objc.bind(owner, { source: half });",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const halfBind = spawnSync(driver, ["check", bindReject], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(halfBind.status, 1, halfBind.stderr);
+    assert.match(halfBind.stderr, /:9:46: error\[Z0810\]: Half does not implement Objective-C protocol ZBindSource/);
+    // An assign (unsafe_unretained) protocol property would dangle.
+    writeFileSync(bindReject, [
+      `import native from "${resolve(projectRoot, "tests/fixtures/objc-unsafe-binding.h")}";`,
+      'import objc from "std/objc";',
+      "class Controller implements native.ZUnsafeBindingDelegate {}",
+      "function main(): i32 {",
+      "  const owner = native.ZUnsafeBindingOwner.alloc().init();",
+      "  const controller = new Controller({});",
+      "  const binding = objc.bind(owner, { delegate: controller });",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const unsafeBind = spawnSync(driver, ["check", bindReject], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(unsafeBind.status, 1, unsafeBind.stderr);
+    assert.match(unsafeBind.stderr,
+      /:7:\d+: error\[Z0810\]: objc\.bind currently requires a zeroing weak protocol property; ZUnsafeBindingOwner\.delegate is unsafeUnretained/);
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
@@ -3687,7 +3775,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(importedAliasRun.status, 0, importedAliasRun.stderr);
   // Native tier limits are located diagnostics, not lowering failures.
   const tierLimits: [string, RegExp][] = [
-    ["examples/interop/objc/protocol-conformance.zs", /error\[Z1000\]: objc\.bind is not executable in the native compiler yet/],
+    // objc.bind checks natively; writing an Objective-C value is a separate tier.
+    ["examples/interop/objc/protocol-conformance.zs",
+      /33:15: error\[Z1000\]: console formatting of "objc\.Binding" is not executable in the native compiler yet/],
     ["tests/fixtures/objc-autorelease-pool-async.zs", /error\[Z1000\]: objc\.pool with an expression-bodied closure is not executable in the native compiler yet/],
     ["examples/async/member-affinity.zs", /error\[Z1000\]: thread\.spawn cannot carry main-isolated capture "application" of type Application in the native compiler yet/],
     // A synchronous worker's context is C storage, which cannot hold a C++ value.

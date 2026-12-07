@@ -96,6 +96,7 @@ import {
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
+import { identifierLookupName } from "./semantic-expression-ownership.zs";
 import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
@@ -751,6 +752,18 @@ export struct LoweredObjCAdapterFactory {
   protocolNativeName: String;
 }
 
+// `objc.bind`: a helper that gives each distinct owner one adapter, sets
+// each property to its owner's adapter, and returns the ZObjCBinding that
+// retains the object and adapters.
+export struct LoweredObjCBinding {
+  helperName: String;
+  objectNativeType: String;
+  adapterNames: Array<String>;
+  ownerTypes: Array<String>;
+  setters: Array<String>;
+  setterOwners: Array<usize>;
+}
+
 export struct LoweredObjCRegistration {
   offset: usize;
   helperName: String;
@@ -787,6 +800,7 @@ export struct LoweredProgram {
   objectiveCProtocolAdapters: Array<LoweredObjCProtocolAdapter>;
   objectiveCAdapterFactories: Array<LoweredObjCAdapterFactory>;
   objectiveCRegistrations: Array<LoweredObjCRegistration>;
+  objectiveCBindings: Array<LoweredObjCBinding> = Array<LoweredObjCBinding>();
   embeddedBytes: Array<LoweredEmbeddedBytes>;
   constants: Array<LoweredConstant>;
   fixedArrays: Array<LoweredFixedArray>;
@@ -857,6 +871,10 @@ export function userMethodTarget(in owner: String, in method: String, in suffix:
   return protectedName ? `Z_${owner}___z_method_${method}${suffix}` : `Z_${owner}_${method}${suffix}`;
 }
 
+function objectiveCBindingHelperName(moduleIndex: usize, offset: usize): String {
+  return `z_stage1_objc_bind_${moduleIndex}_${offset}`;
+}
+
 function objectiveCAdapterHelperName(
   moduleIndex: usize,
   offset: usize
@@ -888,8 +906,33 @@ function collectObjectiveCProtocolAdapter(
     ? emittedPrivateTypeName(ownerModuleIndex, ownerSourceName)
     : ownerSourceName.copyBytes(0, ownerSourceName.byteLength);
   const adapterName = `ZObjCProtocolAdapter_${ownerEmittedName}`;
-  for (const existing of adapters) {
-    if (existing.name == adapterName) return adapterName;
+  // One adapter per owner class conforms to every protocol it is adapted to
+  // (a table controller is both data source and delegate).
+  let existingIndex: usize = 0;
+  while (existingIndex < adapters.length) {
+    if (adapters[existingIndex].name == adapterName) {
+      for (const protocol of protocolNativeNames) {
+        let present = false;
+        for (const known of adapters[existingIndex].protocolNativeNames) {
+          if (known == protocol) present = true;
+        }
+        if (!present) adapters[existingIndex].protocolNativeNames.push(copy protocol);
+      }
+      for (const method of protocolMethods) {
+        let present = false;
+        for (const known of adapters[existingIndex].methods) {
+          if (known.selector == method.selector) present = true;
+        }
+        if (!present) adapters[existingIndex].methods.push(LoweredObjCProtocolMethod({
+          selector: copy method.selector,
+          nativeReturnType: copy method.nativeReturnType,
+          nativeParameterTypes: copy method.nativeParameterTypes,
+          targetName: userMethodTarget(ownerEmittedName, method.targetName, ""),
+        }));
+      }
+      return adapterName;
+    }
+    existingIndex = existingIndex + 1;
   }
   let protocols = Array<String>();
   for (const protocol of protocolNativeNames) {
@@ -930,8 +973,44 @@ function collectObjectiveCRegistrations(
   moduleIndex: usize,
   inout adapters: Array<LoweredObjCProtocolAdapter>,
   inout adapterFactories: Array<LoweredObjCAdapterFactory>,
-  inout registrations: Array<LoweredObjCRegistration>
+  inout registrations: Array<LoweredObjCRegistration>,
+  inout objectBindings: Array<LoweredObjCBinding>
 ): void throws String {
+  for (const plan of graph.modules[moduleIndex].semanticEvidence.objectiveCBindings) {
+    let ownerNames = Array<String>();
+    let adapterNames = Array<String>();
+    let ownerTypes = Array<String>();
+    let setters = Array<String>();
+    let setterOwners = Array<usize>();
+    for (const property of plan.properties) {
+      const adapterName = try collectObjectiveCProtocolAdapter(parsed, graph, privateTypeCollisionNames,
+        property.adapter.ownerModuleIndex, property.adapter.ownerSymbolIndex,
+        property.adapter.protocolNativeNames, property.adapter.protocolMethods, inout adapters);
+      let owner: usize = 0;
+      while (owner < ownerNames.length && ownerNames[owner] != property.ownerName) {
+        owner = owner + 1;
+      }
+      if (owner == ownerNames.length) {
+        const ownerSourceName = view graph.modules[property.adapter.ownerModuleIndex].symbols[
+          property.adapter.ownerSymbolIndex].name;
+        ownerNames.push(copy property.ownerName);
+        adapterNames.push(copy adapterName);
+        ownerTypes.push(privateTypeNeedsMangle(privateTypeCollisionNames, ownerSourceName)
+          ? emittedPrivateTypeName(property.adapter.ownerModuleIndex, ownerSourceName)
+          : copy ownerSourceName);
+      }
+      setters.push(copy property.setter);
+      setterOwners.push(owner);
+    }
+    objectBindings.push(LoweredObjCBinding({
+      helperName: objectiveCBindingHelperName(plan.moduleIndex, plan.offset),
+      objectNativeType: copy plan.objectNativeType,
+      adapterNames,
+      ownerTypes,
+      setters,
+      setterOwners,
+    }));
+  }
   for (const plan of graph.modules[moduleIndex].semanticEvidence
     .objectiveCRegistrations) {
     if (
@@ -4007,6 +4086,9 @@ function lowerTypeName(
       name: "ZObjCRegistration",
     });
   }
+  if (name == "objc.Binding" || name == "ZObjCBinding") {
+    return LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: "ZObjCBinding" });
+  }
   if (
     name == "objc.Connection"
     || name == "__z_std_objc_Connection"
@@ -4454,6 +4536,9 @@ function lowerModuleTypeName(
       kind: LoweredTypeKind.foreignObjCType,
       name: "ZObjCRegistration",
     });
+  }
+  if (name == "objc.Binding" || name == "ZObjCBinding") {
+    return LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: "ZObjCBinding" });
   }
   if (
     name == "objc.Connection"
@@ -16499,6 +16584,46 @@ function lowerExpressionNode(
     };
     if (resolvedCallIsAsynchronous(evidence, tree, index) && !stringStartsWith(callTypeName, "AsyncGenerator<")) {
       throw "native lowering requires an explicit supported placement for async function calls";
+    }
+    // `objc.bind(object, { ... })` calls its helper with the object, then
+    // each distinct owner in the order the plan first names it.
+    let bindingPlanIndex: usize = 0;
+    while (bindingPlanIndex < evidence.objectiveCBindings.length
+      && (evidence.objectiveCBindings[bindingPlanIndex].offset != tree.nodes[index].offset
+        || evidence.objectiveCBindings[bindingPlanIndex].line != tree.nodes[index].line
+        || evidence.objectiveCBindings[bindingPlanIndex].column != tree.nodes[index].column)) {
+      bindingPlanIndex = bindingPlanIndex + 1;
+    }
+    if (bindingPlanIndex < evidence.objectiveCBindings.length) {
+      const plan = view evidence.objectiveCBindings[bindingPlanIndex];
+      if (tree.nodes[index].children.length != 3) throw "native Objective-C binding lowering lost its arguments";
+      const descriptor = tree.nodes[index].children[2];
+      let children = Array<usize>();
+      children.push(try lowerExpression(program, importedTypes, evidence, tree, tree.nodes[index].children[1],
+        inout output));
+      let lowered = Array<String>();
+      for (const property of plan.properties) {
+        let seen = false;
+        for (const name of lowered) {
+          if (name == property.ownerName) seen = true;
+        }
+        if (seen) continue;
+        lowered.push(copy property.ownerName);
+        let ownerNode = tree.nodes.length;
+        let field: usize = 0;
+        while (field < tree.nodes[descriptor].children.length) {
+          const candidate = tree.nodes[descriptor].children[field];
+          if (ownerNode == tree.nodes.length && tree.nodes[candidate].kind == ExpressionKind.identifierExpression
+            && identifierLookupName(tree.nodes[candidate].value) == property.ownerName) ownerNode = candidate;
+          field = field + 1;
+        }
+        if (ownerNode == tree.nodes.length) throw "native Objective-C binding lowering lost an owner";
+        children.push(try lowerExpression(program, importedTypes, evidence, tree, ownerNode, inout output));
+      }
+      // Emitted like a registration: the helper applied to its inputs.
+      const bindingHelper = objectiveCBindingHelperName(plan.moduleIndex, plan.offset);
+      return pushExpression(inout output, LoweredExpressionKind.objectiveCRegistration,
+        bindingHelper, children, Array<String>());
     }
     const adapterPlanIndex = objectiveCAdapterResolutionIndex(
       evidence,
@@ -42503,6 +42628,7 @@ function lowerProgramUnchecked(
   let objectiveCProtocolAdapters = Array<LoweredObjCProtocolAdapter>();
   let objectiveCAdapterFactories = Array<LoweredObjCAdapterFactory>();
   let objectiveCRegistrations = Array<LoweredObjCRegistration>();
+  let objectiveCBindings = Array<LoweredObjCBinding>();
   let embeddedBytes = Array<LoweredEmbeddedBytes>();
   let importedTypes = Array<LoweredImportedType>();
   let nativeCExportNames = Array<String>();
@@ -42556,6 +42682,7 @@ function lowerProgramUnchecked(
     objectiveCProtocolAdapters,
     objectiveCAdapterFactories,
     objectiveCRegistrations,
+    objectiveCBindings,
     embeddedBytes,
     constants,
     fixedArrays,
@@ -43517,6 +43644,7 @@ function lowerModulesIncludingTests(
   let objectiveCProtocolAdapters = Array<LoweredObjCProtocolAdapter>();
   let objectiveCAdapterFactories = Array<LoweredObjCAdapterFactory>();
   let objectiveCRegistrations = Array<LoweredObjCRegistration>();
+  let objectiveCBindings = Array<LoweredObjCBinding>();
   let embeddedBytes = Array<LoweredEmbeddedBytes>();
   const nativeCExportNames = nativeCExportNamesInGraph(
     parsed,
@@ -43639,7 +43767,8 @@ function lowerModulesIncludingTests(
         moduleIndex,
         inout objectiveCProtocolAdapters,
         inout objectiveCAdapterFactories,
-        inout objectiveCRegistrations
+        inout objectiveCRegistrations,
+        inout objectiveCBindings
       );
       failure(message) => {
         const path = parsed[moduleIndex].path.copyBytes(
@@ -43881,6 +44010,7 @@ function lowerModulesIncludingTests(
     objectiveCProtocolAdapters,
     objectiveCAdapterFactories,
     objectiveCRegistrations,
+    objectiveCBindings,
     objectiveCSubclasses,
     embeddedBytes,
     constants,

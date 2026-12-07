@@ -11,6 +11,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   LoweredObjCAdapterFactory,
   LoweredObjCProtocolAdapter,
   LoweredObjCProtocolMethod,
+  LoweredObjCBinding,
   LoweredObjCRegistration,
   LoweredCleanup,
   LoweredLiveFlag,
@@ -9295,7 +9296,7 @@ function appendLocalStatementStorage(
   };
   const preciseObjCRegistration = match (in declaration.statements[index].type) {
     some(storageType) => storageType.kind == LoweredTypeKind.foreignObjCType
-      && storageType.name == "ZObjCRegistration";
+      && (storageType.name == "ZObjCRegistration" || storageType.name == "ZObjCBinding");
     none => false;
   };
   const preciseObjCConnection = match (in declaration.statements[index].type) {
@@ -31292,6 +31293,37 @@ function appendObjCProtocolAdapter(
   output.append("_release(_z_owner);\n}\n@end\n\n");
 }
 
+// One objc.bind call: an adapter per distinct owner, each property set to
+// its owner's adapter, and the binding that retains the object and adapters.
+function appendObjCBinding(inout output: TextBuffer, in binding: LoweredObjCBinding): void {
+  output.append(`static ZObjCBinding *${binding.helperName}(${binding.objectNativeType} *object`);
+  let owner: usize = 0;
+  while (owner < binding.ownerTypes.length) {
+    output.append(`, Z_${binding.ownerTypes[owner]} *owner${owner}`);
+    owner = owner + 1;
+  }
+  output.append(") {\n");
+  owner = 0;
+  while (owner < binding.adapterNames.length) {
+    const adapter = view binding.adapterNames[owner];
+    output.append(`  ${adapter} *adapter${owner} = [[${adapter} alloc] initWithOwner:owner${owner}];\n`);
+    owner = owner + 1;
+  }
+  let setter: usize = 0;
+  while (setter < binding.setters.length) {
+    output.append(`  [object ${binding.setters[setter]}adapter${binding.setterOwners[setter]}];\n`);
+    setter = setter + 1;
+  }
+  output.append("  return [[ZObjCBinding alloc] initWithObject:object adapters:@[");
+  owner = 0;
+  while (owner < binding.adapterNames.length) {
+    if (owner > 0) output.append(", ");
+    output.append(`adapter${owner}`);
+    owner = owner + 1;
+  }
+  output.append("]];\n}\n\n");
+}
+
 function appendObjCAdapterFactory(
   inout output: TextBuffer,
   in factory: LoweredObjCAdapterFactory
@@ -31852,6 +31884,7 @@ function emitLoweredC(
   if (program.objectiveCRegistrations.length > 0) {
     output.append("@class ZObjCRegistration;\n\n");
   }
+  if (program.objectiveCBindings.length > 0) output.append("@class ZObjCBinding;\n\n");
   if (
     embeddedRuntimeName.byteLength > 0
     || usesExecutorBoundClasses
@@ -33074,6 +33107,16 @@ function emitLoweredC(
     output.append("@interface ZObjCRegistration : NSObject\n@end\n\n@implementation ZObjCRegistration\n@end\n\n");
     for (const registration of program.objectiveCRegistrations) {
       try appendObjCRegistration(inout output, registration);
+    }
+  }
+  if (program.objectiveCBindings.length > 0) {
+    output.append("@interface ZObjCBinding : NSObject {\n@public\n  id _z_object;\n  NSArray *_z_adapters;\n}\n");
+    output.append("- (instancetype)initWithObject:(id)object adapters:(NSArray *)adapters;\n@end\n\n");
+    output.append("@implementation ZObjCBinding\n- (instancetype)initWithObject:(id)object adapters:(NSArray *)adapters {\n");
+    output.append("  self = [super init];\n  if (self != nil) {\n    _z_object = object;\n    _z_adapters = adapters;\n  }\n");
+    output.append("  return self;\n}\n@end\n\n");
+    for (const binding of program.objectiveCBindings) {
+      appendObjCBinding(inout output, binding);
     }
   }
   for (const declaration of program.arrays) {
