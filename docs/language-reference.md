@@ -3959,6 +3959,26 @@ dynamic, raw, and deferred forwarding remain conservative: use an owned `move`
 closure when the call cannot be proven bounded. This proof is attached to the
 known implementation, not to the structural function type.
 
+The same proof carries executor isolation. A closure literal passed to a proven
+non-escaping callback parameter runs only during the call, on the caller's
+executor, so its body receives the caller's executor proof. A thread-free helper
+can therefore take a callback from `on thread.main` code that uses main-isolated
+state:
+
+```z
+function measure(in run: () => i32): i32 { return run(); }
+
+function render(in box: Box): i32 on thread.main {
+  return measure(move (): i32 => box.get()); // Box is `on thread.main`
+}
+```
+
+A callee that keeps or returns the callback grants nothing, and a closure nested
+inside the callback gets proof only from its own destination. Stage 0 grants the
+caller's executor to every closure passed to an `in` parameter. That is sound
+only while executor-local function values cannot cross threads, so the native
+compiler requires the nonescape proof.
+
 `in` does **not** promise that every callable can never be retained. An already
 owned callback can be copied safely; an inline stack-backed environment cannot:
 

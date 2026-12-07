@@ -7250,6 +7250,27 @@ function inferSignatureCallType(
     );
     accessIndex = accessIndex + 1;
   }
+  // A closure literal lent to a proven non-escaping callback parameter of a Z
+  // callee runs only during this call, on the caller's executor, so its body
+  // gets the caller's executor proof. Keyed by the literal: closures nested in
+  // it gain nothing.
+  const callerExecutor = currentExecutorContext(bindings);
+  if (
+    callerExecutor.byteLength > 0
+    && (callKind == "function" || callKind == "method" || callKind == "staticMethod" || callKind == "constructor")
+    && !(targetModuleIndex < modules.length
+      && targetSymbolIndex < modules[targetModuleIndex].symbols.length
+      && modules[targetModuleIndex].symbols[targetSymbolIndex].foreignHeader.byteLength > 0)
+  ) {
+    for (const parameter of signature.nonEscapingParameters) {
+      if (parameter < argumentNodes.length
+        && tree.nodes[argumentNodes[parameter]].kind == ExpressionKind.closureExpression) {
+        addValueBinding(inout bindings,
+          `__z_native_inherited_callback_executor_${tree.nodes[argumentNodes[parameter]].offset}`,
+          callerExecutor);
+      }
+    }
+  }
   let substitutions = copyValueBindings(initialSubstitutions);
   let explicitTypeArguments = false;
   match (explicitCallTypeArguments(tree, calleeIndex)) {
@@ -11238,6 +11259,9 @@ function inferExpressionNodeKind(
     const objectiveCCallbackExecutor = valueBindingType(
       bindings, `__z_native_objc_callback_executor_${node.offset}`
     );
+    const inheritedCallbackExecutor = valueBindingType(
+      bindings, `__z_native_inherited_callback_executor_${node.offset}`
+    );
     const closureExecutorContext = closureSignature.threadContract
       == "thread.any"
       ? ""
@@ -11245,6 +11269,8 @@ function inferExpressionNodeKind(
         ? "thread.main"
         : objectiveCCallbackExecutor.byteLength > 0
           ? objectiveCCallbackExecutor.copyBytes(0, objectiveCCallbackExecutor.byteLength)
+          : inheritedCallbackExecutor.byteLength > 0
+            ? copy inheritedCallbackExecutor
           : valueBindingType(
           bindings,
           "__z_native_closure_executor_context"
