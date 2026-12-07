@@ -361,7 +361,8 @@ test("keeps raw native bodies opaque across native lexer and parser parity", () 
   const authoritativeExpressions = native.stdout.match(
     /uses (\d+) expression native-authoritative contracts/,
   )?.[1];
-  assert.equal(observedExpressions, "7");
+  // Native checks the two raw expressions too, so their resolutions count.
+  assert.equal(observedExpressions, "11");
   assert.equal(authoritativeExpressions, observedExpressions);
 
   const rawEmissionDirectory = mkdtempSync("/tmp/z-native-raw-emission-");

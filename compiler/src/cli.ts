@@ -1068,6 +1068,19 @@ function flattenExpression(
     const binding = appendAt("argumentBinding", expression.name, [], [], expression.nameLocation);
     return append("argumentReference", expression.access, [binding], []);
   }
+  // The native parser reads each raw operand as a capability argument; the
+  // native source stays one opaque value.
+  if (expression.kind === "raw") {
+    const operands = expression.captures.map((capture) => {
+      const binding = appendAt("argumentBinding", capture.name, [], [], capture.nameLocation);
+      return appendAt("argumentReference", capture.mode, [binding], [], capture.location);
+    });
+    return append("raw", expression.body.source, operands, [
+      expression.language,
+      String(expression.body.location.line),
+      String(expression.body.location.column),
+    ]);
+  }
   if (expression.kind === "variantExpression") {
     const marker = appendAt("variantMarker", expression.variantName, [], [], variantMarkerLocation(expression, tokens));
     const payload = flattenExpression(expression.payload, nodes, tokens);
