@@ -2663,6 +2663,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(comptimeCheck.status, 1, comptimeCheck.stderr);
     assert.ok(comptimeCheck.stderr.includes(`${comptimeSource}${expected}`), comptimeCheck.stderr);
   });
+  // A syntax error inside an expression is reported at the bad token, as in
+  // Stage 0 (native reported Z1000 at the expression's start); a standalone
+  // raw native expression is valid but not native yet, so it stays Z1000.
+  const expressionSyntaxErrors: [string, string][] = [
+    ["const a = sum(,);", ":3:17: error: expected an expression, found ,"],
+    ["const a = 1 2;", ":3:15: error: expected `;`, found 2"],
+    ["if (1 2 > 0) { return 1; }", ":3:9: error: expected `)`, found 2"],
+    ["const v = raw c using (): i32 { return 1; };", ":3:13: error[Z1000]: a standalone raw native expression"],
+  ];
+  expressionSyntaxErrors.forEach(([statement, expected], position) => {
+    const source = resolve(directory, `expression-syntax-error-${position}.zs`);
+    writeFileSync(source, `function sum(a: i32, b: i32): i32 { return a + b; }\nfunction main(): i32 {\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${source}${expected}`), check.stderr);
+  });
   // Default parameter values (native only; Stage 0 does not parse them): a
   // call leaves off trailing arguments and each runs its default's hidden
   // function in the declaring module, across modules, for methods, static
