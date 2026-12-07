@@ -2549,6 +2549,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // Raw native expressions: each operand kind, a cstring operand, a void
     // result, a closure, a method, and a raw operand of an operator.
     ["native-raw-expression", "45 22 44 114 15 5 2.5 15 24\n"],
+    // embed.bytes inside bodies, generic instances included, reads its file
+    // relative to its own module (native emitted the call itself as C).
+    ["native-embed-expression", "12 12 3 97 12 84 7\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
@@ -2697,6 +2700,23 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     const check = spawnSync(driver, ["check", cstringSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${cstringSource}${expected}`), check.stderr);
+  });
+  // An embed.bytes path that names no file is Stage 0's diagnostic, not an
+  // internal error, wherever the call is.
+  const embedErrors: [string, string][] = [
+    ["const MISSING = embed.bytes(\"./missing.txt\");\nfunction main(): i32 { return 0; }",
+      ':2:29: error[Z0602]: could not embed file "./missing.txt"'],
+    ["function main(): i32 {\n  const b = embed.bytes(\"./\");\n  return 0;\n}",
+      ':3:25: error[Z0602]: could not embed file "./"'],
+    ["function main(): i32 {\n  const p = \"./x\";\n  const b = embed.bytes(p);\n  return 0;\n}",
+      ":4:19: error[Z0501]: embed.bytes expects one compile-time string literal path"],
+  ];
+  embedErrors.forEach(([source, expected], position) => {
+    const embedSource = resolve(directory, `embed-error-${position}.zs`);
+    writeFileSync(embedSource, `import embed from "std/embed";\n${source}\n`);
+    const check = spawnSync(driver, ["check", embedSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${embedSource}${expected}`), check.stderr);
   });
   // A raw native expression follows Stage 0's raw boundary rules, with its
   // codes; `raw cpp` source makes the program C++.

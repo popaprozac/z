@@ -5135,7 +5135,8 @@ const data = Foundation.NSData.borrow(INDEX_HTML);
 ```
 
 `embed.bytes` requires a string literal and resolves it relative to the module
-containing the declaration. A missing path or a directory is a compile error.
+containing the call, which may be any expression, including one inside a
+function body. A missing path or a directory is a compile error.
 The bytes are emitted directly into the native binary, and the compiler records
 the canonical source path in `NativeArtifact.embeddedFiles` for build tooling.
 
@@ -5148,10 +5149,7 @@ implicit immutable `Slice<u8>` borrow for synchronous calls.
 lifetime and asks Foundation not to free the storage. It accepts only
 `embed.StaticBytes`. Runtime storage must use `NSData.copy(bytes)`, preserving
 the distinction between a statically proven lifetime and an ordinary scoped
-borrow. A future consuming runtime transfer remains a separate operation. This
-compile-time embedding intrinsic is currently implemented by Stage 0; the
-fixed-point native frontend reports its existing first-tier module-constant
-boundary rather than silently changing the asset contract.
+borrow. A future consuming runtime transfer remains a separate operation.
 
 An owned opaque C handle with a complete `.zd` release contract is nameable
 through its import namespace:

@@ -1,7 +1,12 @@
-import { Program } from "./parser.zs";
+import fs from "std/fs";
+import { ExpressionKind, ExpressionTree, Program } from "./parser.zs";
+import { directoryName, normalizedModulePath } from "./module-paths.zs";
 import {
   ModuleFunctionSignature,
+  ModuleResolveError,
+  ModuleResolveErrorKind,
   ModuleTypeParameterConstraint,
+  codedModuleResolutionError,
 } from "./semantic-model.zs";
 
 export struct NativeStandardCallShape {
@@ -287,6 +292,27 @@ function embedCall(
       ""
     ),
   }));
+}
+
+// `embed.bytes("./file")` takes one string literal naming, relative to the
+// module containing the call, a file that exists when the program compiles.
+// `children` are the call's children: the callee, then the arguments.
+export function requireEmbeddedFile(
+  in modulePath: String,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in children: Array<usize>
+): void throws ModuleResolveError {
+  if (children.length != 2 || tree.nodes[children[1]].kind != ExpressionKind.stringExpression) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", modulePath,
+      "embed.bytes expects one compile-time string literal path",
+      tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, 1);
+  }
+  const literal = view tree.nodes[children[1]];
+  const requested = normalizedModulePath(`${directoryName(modulePath)}/${literal.value}`);
+  if (fs.exists(requested) && !fs.isDirectory(requested)) return;
+  throw codedModuleResolutionError(ModuleResolveErrorKind.missingModule, "Z0602", modulePath,
+    `could not embed file "${literal.value}"`, literal.line, literal.column, literal.value.byteLength + 2);
 }
 
 function mathCall(

@@ -96,7 +96,7 @@ import {
   collectionHasCapacity,
   throwingGeneratorHandleType,
 } from "./semantic-intrinsics.zs";
-import { NativeStandardCallShape, nativeStandardCall } from "./semantic-standard-library.zs";
+import { NativeStandardCallShape, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
 import {
   substituteConstructorDeclaration,
   substituteDeinitDeclaration,
@@ -5346,6 +5346,9 @@ function standardCallShape(
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): Option<NativeStandardCallShape> throws ModuleResolveError {
+  if (memberName == "bytes" && importedStandardNamespace(module, namespaceName, "std/embed")) {
+    try requireEmbeddedFile(module.path, tree, calleeIndex, children);
+  }
   let standardArgumentType = "";
   if (
     (memberName == "trunc" || memberName == "floor" || memberName == "toF32")

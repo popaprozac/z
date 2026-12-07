@@ -1,5 +1,6 @@
 import { requireNumericLiteralRange } from "./semantic-expression-types.zs";
 import { numberLiteralType } from "./semantic-intrinsics.zs";
+import { requireEmbeddedFile } from "./semantic-standard-library.zs";
 import {
   AggregateDeclaration,
   ConstructorDeclaration,
@@ -1913,6 +1914,7 @@ function validateModuleConstantTypes(
           continue;
         }
         if (embeddedBytes) {
+          try requireEmbeddedFile(module.path, tree, root.children[0], root.children);
           if (
             expected.byteLength > 0
             && expected != "embed.StaticBytes"

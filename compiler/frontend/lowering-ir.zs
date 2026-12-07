@@ -14251,6 +14251,87 @@ function appendRawExpressionHelpers(
   }
 }
 
+// `embed.bytes("./file")`, which the checker proved names a file.
+function isEmbedBytesCall(in program: Program, in tree: ExpressionTree, index: usize): boolean {
+  const node = view tree.nodes[index];
+  if (node.kind != ExpressionKind.callExpression || node.children.length != 2) return false;
+  const callee = view tree.nodes[node.children[0]];
+  return callee.kind == ExpressionKind.memberExpression
+    && callee.value == "bytes"
+    && callee.children.length == 1
+    && tree.nodes[callee.children[0]].kind == ExpressionKind.identifierExpression
+    && isImportedStandardNamespace(program, "std/embed", tree.nodes[callee.children[0]].value)
+    && tree.nodes[node.children[1]].kind == ExpressionKind.stringExpression;
+}
+
+// The static bytes an `embed.bytes` call inside a body produces: one
+// constant per call, which appendEmbeddedBytesValues defines and names
+// from the module's index. Until then the value carries the literal path.
+function lowerEmbedBytesCall(
+  in tree: ExpressionTree,
+  index: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  let labels = Array<String>();
+  labels.push(copy tree.nodes[tree.nodes[index].children[1]].value);
+  return pushExpression(inout output, LoweredExpressionKind.localValue,
+    `_z_embedded_bytes_${tree.nodes[index].offset}`, Array<usize>(), move labels);
+}
+
+// Reads the file each `embed.bytes` lowered since `firstFunction` names,
+// relative to this module, into the binary, once per call even when a
+// body is lowered twice.
+function appendEmbeddedBytesValues(
+  in sourcePath: String,
+  moduleIndex: usize,
+  firstFunction: usize,
+  inout functions: Array<LoweredFunction>,
+  inout embeddedBytes: Array<LoweredEmbeddedBytes>,
+  inout constants: Array<LoweredConstant>
+): void throws String {
+  const prefix = "_z_embedded_bytes_";
+  let functionIndex = firstFunction;
+  while (functionIndex < functions.length) {
+    let expressionIndex: usize = 0;
+    while (expressionIndex < functions[functionIndex].expressions.length) {
+      const value = copy functions[functionIndex].expressions[expressionIndex];
+      expressionIndex = expressionIndex + 1;
+      if (
+        value.kind != LoweredExpressionKind.localValue
+        || !stringStartsWith(value.value, prefix)
+        || value.labels.length != 1
+      ) continue;
+      const offset = value.value.copyBytes(prefix.byteLength, value.value.byteLength);
+      const name = `${prefix}${moduleIndex}_${offset}`;
+      functions[functionIndex].expressions[expressionIndex - 1].value = copy name;
+      functions[functionIndex].expressions[expressionIndex - 1].labels = Array<String>();
+      let defined = false;
+      for (const constant of constants) {
+        if (constant.name == name) defined = true;
+      }
+      if (defined) continue;
+      const requested = normalizedModulePath(`${directoryName(sourcePath)}/${value.labels[0]}`);
+      const canonical = try fs.realPath(requested);
+      const bytes = try fs.readBytes(canonical);
+      const storageName = `z_stage1_embedded_bytes_${moduleIndex}_${offset}`;
+      const embeddedLength = bytes.length;
+      embeddedBytes.push(LoweredEmbeddedBytes({
+        name: copy storageName,
+        sourcePath: move canonical,
+        bytes: move bytes,
+      }));
+      constants.push(LoweredConstant({
+        name,
+        type: LoweredType({ kind: LoweredTypeKind.staticBytesType, name: "StaticBytes" }),
+        initializerKind: LoweredExpressionKind.emptyValue,
+        value: move storageName,
+        embeddedLength,
+      }));
+    }
+    functionIndex = functionIndex + 1;
+  }
+}
+
 function lowerExpressionNode(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -14273,6 +14354,7 @@ function lowerExpressionNode(
   if (tree.nodes[index].kind == ExpressionKind.rawExpression) {
     return try lowerRawExpression(program, importedTypes, evidence, tree, index, inout output);
   }
+  if (isEmbedBytesCall(program, tree, index)) return lowerEmbedBytesCall(tree, index, inout output);
   // A bare `{ ... }` checked as the struct its context expects: that
   // struct's construction, spelled without its name.
   if (tree.nodes[index].kind == ExpressionKind.objectExpression) {
@@ -42032,6 +42114,7 @@ function appendLoweredProgramBody(
     functions.push(move loweredFunction);
   }
   try appendRawExpressionHelpers(program, importedTypes, sourcePath, moduleIndex, firstFunction, inout functions);
+  try appendEmbeddedBytesValues(sourcePath, moduleIndex, firstFunction, inout functions, inout embeddedBytes, inout constants);
 }
 
 // A generic instance names function types its module never spells
@@ -43629,6 +43712,7 @@ function lowerModulesIncludingTests(
       genericStructUses, genericOwnerModuleIndex, inout importedTypes);
     appendPrivateTypeAliases(parsed[genericOwnerModuleIndex].program, privateTypeCollisionNames,
       genericOwnerModuleIndex, inout importedTypes);
+    const firstDeferred = functions.length;
     let methodUseIndex: usize = 0;
     while (methodUseIndex < genericMethodUses.length) {
       const use = view genericMethodUses[methodUseIndex];
@@ -43685,6 +43769,11 @@ function lowerModulesIncludingTests(
           `${parsed[genericOwnerModuleIndex].path}: ${message}`;
       }
     }
+    // Deferred instances hold their owner module's raw expressions and embedded files too.
+    try appendRawExpressionHelpers(parsed[genericOwnerModuleIndex].program, importedTypes,
+      parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex, firstDeferred, inout functions);
+    try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
+      firstDeferred, inout functions, inout embeddedBytes, inout constants);
   }
   let loweredGenericFunctionOwners = Array<boolean>();
   let genericFunctionOwnerSlot: usize = 0;
@@ -43718,6 +43807,7 @@ function lowerModulesIncludingTests(
       genericStructUses, genericOwnerModuleIndex, inout importedTypes);
     appendPrivateTypeAliases(parsed[genericOwnerModuleIndex].program, privateTypeCollisionNames,
       genericOwnerModuleIndex, inout importedTypes);
+    const firstDeferred = functions.length;
     let functionUseIndex: usize = 0;
     while (functionUseIndex < genericFunctionUses.length) {
       const use = view genericFunctionUses[functionUseIndex];
@@ -43772,6 +43862,10 @@ function lowerModulesIncludingTests(
           `${parsed[genericOwnerModuleIndex].path}: ${message}`;
       }
     }
+    try appendRawExpressionHelpers(parsed[genericOwnerModuleIndex].program, importedTypes,
+      parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex, firstDeferred, inout functions);
+    try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
+      firstDeferred, inout functions, inout embeddedBytes, inout constants);
   }
   try rewriteCheckedCallTargets(parsed, graph, nativeCExportNames, inout functions, inout structs);
   rewriteNativeCExportCallTargets(inout functions);
