@@ -2543,6 +2543,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A list closed by `)` or `>` takes a trailing comma natively; Stage 0
     // refuses it outside literals, imports, patterns, and enums.
     ["native-trailing-comma", "7 2 7 2 9 3 5 12\n"],
+    // A raw function initializes its own `out` parameters (native refused
+    // them as possibly uninitialized).
+    ["native-raw-out-parameter", "45 22 44\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
@@ -2678,6 +2681,21 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     const check = spawnSync(driver, ["check", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${source}${expected}`), check.stderr);
+  });
+  // cstring is already a borrowed C string, so a parameter cannot add a
+  // capability to it (native accepted one and passed a pointer to it).
+  const cstringCapabilityErrors: [string, string][] = [
+    ["function label(in text: cstring): i32 = raw c {\n  return text[0] == 0;\n}\nfunction main(): i32 { return 0; }",
+      ":1:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
+    ["function main(): i32 {\n  const f = (inout text: cstring): i32 => 0;\n  return 0;\n}",
+      ":2:20: error: cstring already represents a borrowed C string; it cannot use in or inout"],
+  ];
+  cstringCapabilityErrors.forEach(([source, expected], position) => {
+    const cstringSource = resolve(directory, `cstring-capability-${position}.zs`);
+    writeFileSync(cstringSource, `${source}\n`);
+    const check = spawnSync(driver, ["check", cstringSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${cstringSource}${expected}`), check.stderr);
   });
   // Default parameter values (native only; Stage 0 does not parse them): a
   // call leaves off trailing arguments and each runs its default's hidden

@@ -11291,6 +11291,16 @@ function inferExpressionNodeKind(
         0,
         closureSignature.parameterTypes[parameterIndex].byteLength
       );
+      if (mode == "in" || mode == "inout") {
+        const passedType = transparentTypeName(modules, moduleIndex, parameterType);
+        if (passedType == "cstring") throw resolutionError(
+          ModuleResolveErrorKind.typeMismatch,
+          module.path,
+          "cstring already represents a borrowed C string; it cannot use in or inout",
+          tree.nodes[child].line,
+          tree.nodes[child].column
+        );
+      }
       if (mode == "inout") {
         addBorrowedValueBinding(inout closureBindings, parameterName, parameterType, true);
       } else if (mode == "out") {
@@ -17899,7 +17909,8 @@ function inferFunctionExpressions(
       "a native override must return a value on every continuing path",
       declaration.line, declaration.column, 1);
   }
-  try requireInitializedOutputParameters(
+  // A raw body is native code, which initializes its `out` parameters itself.
+  if (declaration.rawLanguage.byteLength == 0) try requireInitializedOutputParameters(
     module,
     declaration.line,
     declaration.column,
