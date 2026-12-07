@@ -757,6 +757,19 @@ test("holds in arguments to stored values and the temporaries a call can lend", 
     function apply(handler: (in value: u32) => u32): u32 { return handler(7); }
     function main(): i32 { return 0; }
   `, stored("handler"), stored("handler"), ["self-host-resolve"]);
+  // A std function's `in` parameter lends storage too; these once reached C
+  // as the address of an rvalue.
+  const stdProgram = (statement: string) => `import fs from "std/fs";
+    function name(): String { return "made"; }
+    function main(): i32 {
+      const folder = "made";
+      ${statement}
+      return 0;
+    }
+  `;
+  rejects(stdProgram("const made = attempt fs.createDirectories(copy folder);"), stored("createDirectories"),
+    stored("createDirectories"), ["self-host-resolve"]);
+  rejects(stdProgram("const found = fs.exists(name());"), stored("exists"), stored("exists"), ["self-host-resolve"]);
 }, 240_000);
 
 test("rejects calling a local value that shadows a function", () => {

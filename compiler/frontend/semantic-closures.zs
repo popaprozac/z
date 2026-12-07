@@ -20,6 +20,7 @@ import {
   moduleResolutionError,
 } from "./semantic-model.zs";
 import { ParsedModule } from "./module-symbols.zs";
+import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import {
   ExpressionKind,
   ExpressionTree,
@@ -169,16 +170,19 @@ export function resolveClosureSignature(
           parameterType.byteLength
         ));
       }
+      // A position naming the infer sentinel (a generic call's unsettled
+      // type parameter, or Mutex.withLock's result) is the closure's own.
+      const inferredReturn = typeMentionsParameter(signature.returnType, "__z_native_infer_return");
       if (
         returnType.byteLength == 0
-        && signature.returnType != "__z_native_infer_return"
+        && !inferredReturn
       ) {
         returnType = signature.returnType.copyBytes(
           0,
           signature.returnType.byteLength
         );
       } else if (
-        signature.returnType != "__z_native_infer_return"
+        !inferredReturn
         &&
         !equivalentTypes(
           modules,
@@ -195,7 +199,9 @@ export function resolveClosureSignature(
           tree.nodes[index].column
         );
       }
-      if (resolvedErrorType.byteLength == 0) {
+      if (typeMentionsParameter(signature.errorType, "__z_native_infer_return")) {
+        // The closure's own `throws` clause, or none, settles the error type.
+      } else if (resolvedErrorType.byteLength == 0) {
         resolvedErrorType = signature.errorType.copyBytes(
           0,
           signature.errorType.byteLength
@@ -274,7 +280,9 @@ export function resolveClosureSignature(
         0,
         contextualParameterTypes[parameterIndex].byteLength
       );
-      if (parameterType.byteLength == 0) {
+      if (typeMentionsParameter(expectedParameterType, "__z_native_infer_return")) {
+        // An unsettled parameter type is the closure's own annotation.
+      } else if (parameterType.byteLength == 0) {
         parameterType = expectedParameterType;
       } else if (
         !equivalentTypes(
