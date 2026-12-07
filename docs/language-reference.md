@@ -2233,6 +2233,25 @@ completes as `void`; any other status is preserved as the failure value.
 exception. Owned `out` storage becomes cleanup-active immediately after the
 native call and is therefore destroyed even if that call returns failure.
 
+### Trailing commas
+
+A comma-separated list closed by `)`, `]`, `}`, or `>` may end with one comma
+(native compiler only, except where noted). That covers call and constructor
+arguments; function, constructor, closure, and function-type parameters; type
+parameter and type argument lists; and struct literals, array literals,
+selective imports, object patterns, and enum variants. Stage 0 accepts the
+trailing comma only in the last five.
+
+```z
+const total = sum(
+  first,
+  second,
+);
+```
+
+Array destructuring is the exception: it refuses a trailing position, and `_`
+skips an element explicitly.
+
 ### Default parameter values
 
 A trailing parameter may declare a default value (native compiler only). A call
@@ -3860,6 +3879,22 @@ function load(): Option<i32> {
 An unannotated `const local = absent();` remains ambiguous and requires either a
 destination type or explicit type arguments. Context narrows inference; it does
 not create a default generic argument.
+
+A closure or named function passed where a function type is expected binds the
+type parameters that type mentions, from its parameter, result, and error
+types. This covers call arguments and the fields of a generic struct literal:
+
+```z
+struct Computed<T> { compute: () => T; }
+function wrap<T>(run: () => T): Computed<T> { return Computed<T>({ compute: run }); }
+
+const wrapped = wrap(move () => "x");               // Computed<String>
+const counted = Computed({ compute: move (): i32 => 42 }); // Computed<i32>
+```
+
+A closure's own parameter types still come from its annotations or from
+settled context, never from an unbound type parameter. Stage 0 refuses this
+inference and requires explicit type arguments.
 
 An instance of a generic owner may also call a separately generic instance
 method. A static method whose owner and method both introduce independent type
