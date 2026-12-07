@@ -658,6 +658,11 @@ An `on thread.any` callable may satisfy this destination, but a main-only value
 cannot be weakened to an ordinary local callable or transferred to a worker.
 Suspending and method-valued callables remain later tiers.
 
+A closure literal lent to a callee's proven non-escaping `in` callback
+parameter needs no qualifier. It runs during the call on the caller's executor,
+so it receives the caller's proof; see
+[closures and function values](language-reference.md#closures-and-function-values).
+
 ## Member-level isolation
 
 The same suffix may follow a stored field type:

@@ -2553,6 +2553,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // relative to its own module (native emitted the call itself as C).
     ["native-embed-expression", "12 12 3 97 12 84 7\n"],
     ["native-generic-closure-executor", "2 2 2 3 10 4\n"],
+    // A closure lent to a proven non-escaping callback runs on its caller's executor.
+    ["native-callback-executor", "3 6 12 4\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
@@ -2718,6 +2720,29 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     const check = spawnSync(driver, ["check", embedSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${embedSource}${expected}`), check.stderr);
+  });
+  // A callback inherits its caller's executor only when the callee provably
+  // runs it during the call; a kept callback, a nested closure, or a caller
+  // without proof gains nothing.
+  const callbackExecutorPrelude = "import { thread } from \"std/thread\";\nclass Box on thread.main {\n  value: i32;\n"
+    + "  function get(): i32 { return this.value; }\n}\nfunction measure(in run: () => i32): i32 { return run(); }\n";
+  const callbackExecutorErrors: [string, string][] = [
+    ["function keep(in run: () => i32): () => i32 { return run; }\nfunction main(): i32 on thread.main {\n"
+      + "  const box = new Box({ value: 3 });\n  const kept = keep(move (): i32 => box.get());\n  return kept();\n}",
+      ':10:44: error[Z0711]: method "Box.get" requires thread.main executor context'],
+    ["function main(): i32 on thread.main {\n  const box = new Box({ value: 3 });\n  return measure(move (): i32 => {\n"
+      + "    const later = move (): i32 => box.get();\n    return later();\n  });\n}",
+      ':10:42: error[Z0711]: method "Box.get" requires thread.main executor context'],
+    ["function helper(in box: Box): i32 {\n  return measure(move (): i32 => box.get());\n}\n"
+      + "function main(): i32 on thread.main {\n  const box = new Box({ value: 3 });\n  return helper(box);\n}",
+      ':8:41: error[Z0711]: method "Box.get" requires thread.main executor context'],
+  ];
+  callbackExecutorErrors.forEach(([source, expected], position) => {
+    const callbackSource = resolve(directory, `callback-executor-error-${position}.zs`);
+    writeFileSync(callbackSource, `${callbackExecutorPrelude}${source}\n`);
+    const check = spawnSync(driver, ["check", callbackSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${callbackSource}${expected}`), check.stderr);
   });
   // A raw native expression follows Stage 0's raw boundary rules, with its
   // codes; `raw cpp` source makes the program C++.
