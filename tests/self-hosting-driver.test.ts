@@ -2552,6 +2552,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // embed.bytes inside bodies, generic instances included, reads its file
     // relative to its own module (native emitted the call itself as C).
     ["native-embed-expression", "12 12 3 97 12 84 7\n"],
+    ["native-generic-closure-executor", "2 2 2 3 10 4\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);

@@ -7512,6 +7512,25 @@ function inferSignatureCallType(
         0,
         expectedArgumentType.byteLength
       );
+      if (inferenceExpectedType.byteLength == 0
+        && tree.nodes[inferredNode].kind == ExpressionKind.closureExpression) {
+        // A closure that settles a type parameter is still checked against the
+        // rest of its function type (arity, modes, executor); each unsettled
+        // position is the closure's own.
+        let partialSubstitutions = copyValueBindings(substitutions);
+        for (const typeParameter of signature.typeParameters) {
+          const settled = valueBindingType(substitutions, typeParameter);
+          if (settled.byteLength == 0) {
+            addValueBinding(inout partialSubstitutions, typeParameter, "__z_native_infer_return");
+          }
+        }
+        const partialType = substituteGenericType(signature.parameterTypes[argumentIndex], partialSubstitutions);
+        const partialShape = transparentTypeName(modules, moduleIndex, partialType);
+        match (nativeFunctionSignature(partialShape)) {
+          some(_) => inferenceExpectedType = move partialType;
+          none => {}
+        }
+      }
       if (mode == "in" && !signature.asynchronous
         && tree.nodes[inferredNode].kind == ExpressionKind.closureExpression) {
         inferenceExpectedType = nativeBorrowedCallbackType(
@@ -7590,10 +7609,12 @@ function inferSignatureCallType(
         try recordChildTaskBorrowLoan(module, modules, moduleIndex, tree, callIndex, nodeIndex, spawnNode,
           mode == "in", inout bindings);
       }
-      // Z declarations only: a foreign callee's `in` is its own contract.
+      // Z declarations and std functions only: a foreign callee's `in` is its
+      // own contract, and console formats its arguments by value.
       if (
         mode == "in"
-        && (callKind == "function" || callKind == "method" || callKind == "staticMethod" || callKind == "constructor")
+        && (callKind == "function" || callKind == "method" || callKind == "staticMethod" || callKind == "constructor"
+          || (callKind == "standard" && !stringStartsWith(functionName, "console.")))
         && !(targetModuleIndex < modules.length
           && targetSymbolIndex < modules[targetModuleIndex].symbols.length
           && modules[targetModuleIndex].symbols[targetSymbolIndex].foreignHeader.byteLength > 0)
