@@ -50,6 +50,7 @@ import {
   ModuleSource,
 } from "../frontend/semantic-model.zs";
 import { ParsedModule } from "../frontend/module-symbols.zs";
+import { FunctionDeclaration, RawExpressionSource, appendRawExpressionSources } from "../frontend/parser.zs";
 import {
   NativeForeignModuleContract,
 } from "../frontend/semantic-foreign.zs";
@@ -647,7 +648,44 @@ function emitProjectStandardOutput(
   return 0;
 }
 
+// A raw native body or expression in `language`, in any function, method,
+// or constructor, as Stage 0 collects them.
+function projectUsesRawLanguage(in project: NativeProject, in language: String): boolean {
+  for (const module of project.modules) {
+    for (const declaration of module.program.functions) {
+      if (functionUsesRawLanguage(declaration, language)) return true;
+    }
+    for (const aggregate of module.program.aggregates) {
+      for (const method of aggregate.methods) {
+        if (functionUsesRawLanguage(method, language)) return true;
+      }
+      match (in aggregate.constructorDeclaration) {
+        some(initializer) => {
+          let sources = Array<RawExpressionSource>();
+          appendRawExpressionSources(initializer.body, inout sources);
+          for (const raw of sources) {
+            if (raw.language == language) return true;
+          }
+        }
+        none => {}
+      }
+    }
+  }
+  return false;
+}
+
+function functionUsesRawLanguage(in declaration: FunctionDeclaration, in language: String): boolean {
+  if (declaration.rawLanguage == language) return true;
+  let sources = Array<RawExpressionSource>();
+  appendRawExpressionSources(declaration.body, inout sources);
+  for (const raw of sources) {
+    if (raw.language == language) return true;
+  }
+  return false;
+}
+
 function projectUsesObjectiveC(in project: NativeProject): boolean {
+  if (projectUsesRawLanguage(project, "objc")) return true;
   for (const module of project.graph.modules) {
     for (const resolution of module.semanticEvidence.callResolutions) {
       if (resolution.objectiveCSelector.byteLength > 0) return true;
@@ -664,23 +702,13 @@ function projectUsesObjectiveC(in project: NativeProject): boolean {
   return false;
 }
 
-// A C++ header import or a `raw cpp` body makes the program C++, as in
+// A C++ header import or `raw cpp` source makes the program C++, as in
 // Stage 0; the emitted translation unit is valid as both C11 and C++20.
 function projectUsesCPlusPlus(in project: NativeProject): boolean {
   for (const foreignModule of project.foreignModules) {
     if (foreignModule.contracts.cPlusPlus) return true;
   }
-  for (const module of project.modules) {
-    for (const declaration of module.program.functions) {
-      if (declaration.rawLanguage == "cpp") return true;
-    }
-    for (const aggregate of module.program.aggregates) {
-      for (const method of aggregate.methods) {
-        if (method.rawLanguage == "cpp") return true;
-      }
-    }
-  }
-  return false;
+  return projectUsesRawLanguage(project, "cpp");
 }
 
 function projectNativeCompiler(in project: NativeProject): String {

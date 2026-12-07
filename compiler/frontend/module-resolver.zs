@@ -156,6 +156,7 @@ import {
   valueBindingNarrowedFrom,
   endValueBindingNarrowing,
   valueBindingIsMutable,
+  hasValueBinding,
   valueBindingOwnership,
   valueBindingType,
   valueBindingViewOwner,
@@ -8516,6 +8517,121 @@ function inferExpressionNodeType(
   return inferred;
 }
 
+// Stage 0's raw boundary: ABI-stable scalars, cstring, and imported native
+// types (`void` only as a result), never Z-owned storage.
+function rawBoundaryTypeAllowed(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String,
+  result: boolean
+): boolean {
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  if (actual == "boolean" || actual == "cstring" || isIntegerTypeName(actual) || isFloatTypeName(actual)) return true;
+  if (result && actual == "void") return true;
+  if (typeIsNativeObjCReference(modules, moduleIndex, actual)) return true;
+  match (typeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => return signature.foreignKind.byteLength > 0;
+      none => {}
+    }
+    none => {}
+  }
+  return false;
+}
+
+function rawBoundaryTypeError(
+  in module: ParsedModule,
+  in typeName: String,
+  line: usize,
+  column: usize
+): ModuleResolveError {
+  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0821", module.path,
+    `type "${typeName}" cannot cross a raw native boundary in the first tier; raw boundaries accept ABI-stable scalars, cstring, and imported native types`,
+    line, column, 1);
+}
+
+// `raw c using (in a, inout b, out c): T { ... }`, checked as Stage 0 checks
+// it. Each operand is a local passed with its capability, and an `out`
+// operand is initialized afterwards. Lowering calls a hidden raw function.
+function inferRawExpression(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const node = view tree.nodes[index];
+  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+  if (asyncContext.byteLength > 0) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0820",
+    module.path, "raw native expressions are not executable in async functions in the first tier",
+    node.line, node.column, 3);
+  const resultType = view node.typeReferences[0];
+  if (!rawBoundaryTypeAllowed(modules, moduleIndex, resultType.name, true)) {
+    throw rawBoundaryTypeError(module, resultType.name, resultType.line, resultType.column);
+  }
+  let operandNames = Array<String>();
+  for (const operand of node.children) {
+    const mode = view tree.nodes[operand].value;
+    const bindingIndex = tree.nodes[operand].children[0];
+    const nameNode = view tree.nodes[bindingIndex];
+    const name = view nameNode.value;
+    for (const earlier of operandNames) {
+      if (earlier == name) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0820",
+        module.path, `duplicate raw operand "${name}"`, nameNode.line, nameNode.column, name.byteLength);
+    }
+    if (!hasValueBinding(bindings, name)) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch,
+      "Z0820", module.path, `unknown raw operand "${name}"; name a binding visible before the raw expression`,
+      nameNode.line, nameNode.column, name.byteLength);
+    const type = valueBindingType(bindings, name);
+    if (type.byteLength == 0) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0821",
+      module.path, `raw operand "${name}" requires an explicit type; annotate its \`let\` declaration`,
+      nameNode.line, nameNode.column, name.byteLength);
+    if (!rawBoundaryTypeAllowed(modules, moduleIndex, type, false)) {
+      throw rawBoundaryTypeError(module, type, nameNode.line, nameNode.column);
+    }
+    const passedType = transparentTypeName(modules, moduleIndex, type);
+    if (passedType == "cstring" && mode != "in") throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch,
+      "Z0821", module.path, "cstring is already a borrowed native string and only supports `in` at a raw boundary",
+      nameNode.line, nameNode.column, name.byteLength);
+    const initialization = valueBindingInitialization(bindings, name);
+    if (mode != "out" && initialization != NativeInitializationState.initialized) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0303", module.path,
+        `${mode} raw operand "${name}" must be initialized before the native call`,
+        nameNode.line, nameNode.column, name.byteLength);
+    }
+    const ownership = valueBindingOwnership(bindings, name);
+    if (mode != "out" && ownership != NativeOwnershipState.available) {
+      const message = ownership == NativeOwnershipState.moved
+        ? `use of moved value "${name}"`
+        : `value "${name}" may have moved on another control-flow path`;
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, message, nameNode.line, nameNode.column);
+    }
+    if (mode != "in" && !valueBindingIsMutable(bindings, name)) {
+      const code = mode == "inout" ? "Z0301" : "Z0302";
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, code,
+        module.path, `${mode} raw operand "${name}" requires a mutable let binding`,
+        nameNode.line, nameNode.column, name.byteLength);
+    }
+    if (
+      mode == "out"
+      && initialization == NativeInitializationState.initialized
+      && typeIsNativeObjCReference(modules, moduleIndex, type)
+    ) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0302", module.path,
+      `out raw operand "${name}" cannot overwrite an initialized owner; use a fresh uninitialized let binding`,
+      nameNode.line, nameNode.column, name.byteLength);
+    if (mode == "out") {
+      setValueBindingInitialization(inout bindings, name, NativeInitializationState.initialized);
+    }
+    recordExpressionResolution(modules, moduleIndex, tree, bindingIndex, type, inout evidence);
+    recordExpressionResolution(modules, moduleIndex, tree, operand, type, inout evidence);
+    operandNames.push(copy name);
+  }
+  recordExpressionResolution(modules, moduleIndex, tree, index, resultType.name, inout evidence);
+  return copy resultType.name;
+}
+
 function inferExpressionNodeKind(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -10288,6 +10404,9 @@ function inferExpressionNodeKind(
     );
     return result;
   }
+  if (kind == ExpressionKind.rawExpression) {
+    return try inferRawExpression(module, modules, moduleIndex, tree, index, inout bindings, inout evidence);
+  }
   if (kind == ExpressionKind.valueBlockExpression || kind == ExpressionKind.unsafeExpression) {
     const statements = copyIndices(node.statements);
     if (statements.length == 0) {
@@ -11291,6 +11410,16 @@ function inferExpressionNodeKind(
         0,
         closureSignature.parameterTypes[parameterIndex].byteLength
       );
+      if (mode == "in" || mode == "inout") {
+        const passedType = transparentTypeName(modules, moduleIndex, parameterType);
+        if (passedType == "cstring") throw resolutionError(
+          ModuleResolveErrorKind.typeMismatch,
+          module.path,
+          "cstring already represents a borrowed C string; it cannot use in or inout",
+          tree.nodes[child].line,
+          tree.nodes[child].column
+        );
+      }
       if (mode == "inout") {
         addBorrowedValueBinding(inout closureBindings, parameterName, parameterType, true);
       } else if (mode == "out") {
@@ -17899,7 +18028,8 @@ function inferFunctionExpressions(
       "a native override must return a value on every continuing path",
       declaration.line, declaration.column, 1);
   }
-  try requireInitializedOutputParameters(
+  // A raw body is native code, which initializes its `out` parameters itself.
+  if (declaration.rawLanguage.byteLength == 0) try requireInitializedOutputParameters(
     module,
     declaration.line,
     declaration.column,

@@ -471,6 +471,16 @@ export function liveViewBindingForOwner(
   return liveViewBindingForStoragePath(bindings, owner, "");
 }
 
+export function hasValueBinding(
+  in bindings: Array<NativeValueBinding>,
+  in name: String
+): boolean {
+  for (const binding of bindings) {
+    if (binding.name == name) return true;
+  }
+  return false;
+}
+
 export function valueBindingType(
   in bindings: Array<NativeValueBinding>,
   in name: String

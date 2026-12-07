@@ -2543,6 +2543,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A list closed by `)` or `>` takes a trailing comma natively; Stage 0
     // refuses it outside literals, imports, patterns, and enums.
     ["native-trailing-comma", "7 2 7 2 9 3 5 12\n"],
+    // A raw function initializes its own `out` parameters (native refused
+    // them as possibly uninitialized).
+    ["native-raw-out-parameter", "45 22 44\n"],
+    // Raw native expressions: each operand kind, a cstring operand, a void
+    // result, a closure, a method, and a raw operand of an operator.
+    ["native-raw-expression", "45 22 44 114 15 5 2.5 15 24\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
@@ -2664,13 +2670,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(comptimeCheck.stderr.includes(`${comptimeSource}${expected}`), comptimeCheck.stderr);
   });
   // A syntax error inside an expression is reported at the bad token, as in
-  // Stage 0 (native reported Z1000 at the expression's start); a standalone
-  // raw native expression is valid but not native yet, so it stays Z1000.
+  // Stage 0 (native reported Z1000 at the expression's start).
   const expressionSyntaxErrors: [string, string][] = [
     ["const a = sum(,);", ":3:17: error: expected an expression, found ,"],
     ["const a = 1 2;", ":3:15: error: expected `;`, found 2"],
     ["if (1 2 > 0) { return 1; }", ":3:9: error: expected `)`, found 2"],
-    ["const v = raw c using (): i32 { return 1; };", ":3:13: error[Z1000]: a standalone raw native expression"],
   ];
   expressionSyntaxErrors.forEach(([statement, expected], position) => {
     const source = resolve(directory, `expression-syntax-error-${position}.zs`);
@@ -2679,6 +2683,53 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${source}${expected}`), check.stderr);
   });
+  // cstring is already a borrowed C string, so a parameter cannot add a
+  // capability to it (native accepted one and passed a pointer to it).
+  const cstringCapabilityErrors: [string, string][] = [
+    ["function label(in text: cstring): i32 = raw c {\n  return text[0] == 0;\n}\nfunction main(): i32 { return 0; }",
+      ":1:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
+    ["function main(): i32 {\n  const f = (inout text: cstring): i32 => 0;\n  return 0;\n}",
+      ":2:20: error: cstring already represents a borrowed C string; it cannot use in or inout"],
+  ];
+  cstringCapabilityErrors.forEach(([source, expected], position) => {
+    const cstringSource = resolve(directory, `cstring-capability-${position}.zs`);
+    writeFileSync(cstringSource, `${source}\n`);
+    const check = spawnSync(driver, ["check", cstringSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${cstringSource}${expected}`), check.stderr);
+  });
+  // A raw native expression follows Stage 0's raw boundary rules, with its
+  // codes; `raw cpp` source makes the program C++.
+  const rawExpressionErrors: [string, string][] = [
+    ["async function work(): i32 {\n  return raw c using (): i32 { return 1; };\n}\nfunction main(): i32 { return 0; }",
+      ":2:10: error[Z0820]: raw native expressions are not executable in async functions in the first tier"],
+    ["function main(): i32 {\n  const a: i32 = 1;\n  return raw c using (in a, in a): i32 { return 0; };\n}",
+      ':3:32: error[Z0820]: duplicate raw operand "a"'],
+    ["function main(): i32 {\n  let x;\n  const r = raw c using (out x): i32 { return 0; };\n  return r;\n}",
+      ':3:30: error[Z0821]: raw operand "x" requires an explicit type'],
+    ["function main(): i32 {\n  const s = \"text\";\n  return raw c using (in s): i32 { return 0; };\n}",
+      ':3:26: error[Z0821]: type "String" cannot cross a raw native boundary in the first tier'],
+    ["function main(): i32 {\n  let s: cstring = \"a\";\n  return raw c using (inout s): i32 { return 0; };\n}",
+      ":3:29: error[Z0821]: cstring is already a borrowed native string and only supports `in` at a raw boundary"],
+    ["function main(): i32 {\n  let a: i32;\n  return raw c using (in a): i32 { return 0; };\n}",
+      ':3:26: error[Z0303]: in raw operand "a" must be initialized before the native call'],
+    ["function main(): i32 {\n  const a: i32 = 1;\n  return raw c using (inout a): i32 { return 0; };\n}",
+      ':3:29: error[Z0301]: inout raw operand "a" requires a mutable let binding'],
+  ];
+  rawExpressionErrors.forEach(([source, expected], position) => {
+    const rawSource = resolve(directory, `raw-expression-error-${position}.zs`);
+    writeFileSync(rawSource, `${source}\n`);
+    const check = spawnSync(driver, ["check", rawSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${rawSource}${expected}`), check.stderr);
+  });
+  const rawCpp = resolve(directory, "raw-cpp-expression.zs");
+  writeFileSync(rawCpp, "import console from \"std/console\";\nfunction main(): i32 {\n  const width: i32 = 3;\n"
+    + "  const doubled = raw cpp using (in width): i32 {\n    return static_cast<int32_t>(*width * 2);\n  };\n"
+    + "  console.log(`${doubled}`);\n  return 0;\n}\n");
+  const rawCppRun = spawnSync(driver, ["run", rawCpp], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(rawCppRun.status, 0, rawCppRun.stderr);
+  assert.match(rawCppRun.stdout, /^6$/m);
   // Default parameter values (native only; Stage 0 does not parse them): a
   // call leaves off trailing arguments and each runs its default's hidden
   // function in the declaring module, across modules, for methods, static

@@ -172,6 +172,10 @@ export enum ExpressionKind {
   executorPlacementExpression,
   executorOnExpression,
   executorCaptureExpression,
+  // `raw c using (in a, inout b, out c): T { source }`: value is the native
+  // source; labels are the language and the source's line and column;
+  // children are the operands as capability arguments; the type is T.
+  rawExpression,
   // `async scope [name] { ... select value; }` as a value.
   asyncScopeExpression,
   // Added after checking, never parsed: an argument a call left off, as a
@@ -410,9 +414,6 @@ export struct ParserError {
   offset: usize;
   line: usize;
   column: usize;
-  // Valid syntax native does not lower yet (a standalone raw native
-  // expression): the expression keeps no tree, and lowering reports Z1000.
-  unsupported: boolean = false;
 }
 
 function snapshot(in token: Token): Token {
@@ -432,12 +433,6 @@ function fail(in token: Token, in message: String): ParserError {
     line: token.line,
     column: token.column,
   });
-}
-
-function unsupported(in token: Token, in message: String): ParserError {
-  let error = fail(token, message);
-  error.unsupported = true;
-  return error;
 }
 
 function expect(
@@ -1629,6 +1624,71 @@ function parseExecutorPlacementTree(
   );
 }
 
+// `raw c using (in a, inout b, out c): T { source }`. Each operand is the
+// capability argument a call would take for it.
+function parseRawExpressionTree(
+  in tokens: Array<Token>,
+  inout current: usize,
+  inout nodes: Array<ExpressionNode>
+): usize throws ParserError {
+  const start = snapshot(tokens[current]);
+  const language = tokens[current + 1].text.copyBytes(0, tokens[current + 1].text.byteLength);
+  current = current + 2;
+  const boundary = try expect(tokens, inout current, TokenKind.identifier, "`using` after the raw native language");
+  if (boundary.text != "using") throw fail(boundary, "a raw expression requires an explicit `using` boundary");
+  try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `using`");
+  let children = Array<usize>();
+  while (tokens[current].kind != TokenKind.rightParen) {
+    const capability = snapshot(tokens[current]);
+    if (
+      capability.kind != TokenKind.inKeyword
+      && capability.kind != TokenKind.inoutKeyword
+      && capability.kind != TokenKind.outKeyword
+    ) throw fail(capability, "raw operands require `in`, `inout`, or `out`");
+    current = current + 1;
+    const name = try expect(tokens, inout current, TokenKind.identifier, "a captured binding name");
+    const binding = pushExpressionNode(
+      inout nodes,
+      ExpressionKind.argumentBindingExpression,
+      name.text.copyBytes(0, name.text.byteLength),
+      Array<usize>(),
+      Array<String>(),
+      name
+    );
+    children.push(pushExpressionNode(
+      inout nodes,
+      ExpressionKind.argumentReferenceExpression,
+      capability.text.copyBytes(0, capability.text.byteLength),
+      Array<usize>(binding),
+      Array<String>(),
+      capability
+    ));
+    if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+  }
+  try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after raw captures");
+  try expectKind(tokens, inout current, TokenKind.colon, "`:` before a raw expression result type");
+  let pendingGreater: usize = 0;
+  const resultType = try parseType(tokens, inout current, inout pendingGreater);
+  try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` starting a raw native body");
+  const body = try expect(tokens, inout current, TokenKind.rawBody, "raw native source");
+  try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` ending a raw native body");
+  let labels = Array<String>();
+  labels.push(language);
+  labels.push(`${body.line}`);
+  labels.push(`${body.column}`);
+  let types = Array<TypeReference>();
+  types.push(resultType);
+  return pushExpressionNodeWithTypes(
+    inout nodes,
+    ExpressionKind.rawExpression,
+    body.text.copyBytes(0, body.text.byteLength),
+    children,
+    labels,
+    types,
+    start
+  );
+}
+
 function parsePrimaryTree(
   in tokens: Array<Token>,
   inout current: usize,
@@ -1644,7 +1704,7 @@ function parsePrimaryTree(
     && current + 1 < end
     && tokens[current + 1].kind == TokenKind.identifier
     && (tokens[current + 1].text == "c" || tokens[current + 1].text == "cpp" || tokens[current + 1].text == "objc")
-  ) throw unsupported(start, "a standalone raw native expression");
+  ) return try parseRawExpressionTree(tokens, inout current, inout nodes);
   if (
     start.kind == TokenKind.inKeyword
     || start.kind == TokenKind.outKeyword
@@ -2482,11 +2542,7 @@ function projectExpressionRange(
     output.append(";");
     cursor = cursor + 1;
   }
-  let tree = Option<ExpressionTree>.none;
-  match (attempt parseExpressionTree(tokens, startIndex, end, inout statementNodes)) {
-    success(parsed) => tree = Option.some(parsed);
-    failure(error) => if (!error.unsupported) throw error;
-  }
+  const tree = Option.some(try parseExpressionTree(tokens, startIndex, end, inout statementNodes));
   return ExpressionSyntax({
     tokens: output.finish(),
     assignment,
@@ -4277,6 +4333,59 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   return Program({ declarations, imports, constants, typeAliases, functions, aggregates, traits, enums });
 }
 
+// The decimal a label holds, such as a raw expression's source line.
+export function decimalLabelValue(in text: String): usize {
+  let value: usize = 0;
+  let index: usize = 0;
+  while (index < text.byteLength) {
+    value = value * 10 + usize(text.byteAt(index)) - 48;
+    index = index + 1;
+  }
+  return value;
+}
+
+// A raw expression's native source, where it starts, and its language.
+export struct RawExpressionSource {
+  language: String;
+  source: String;
+  line: usize;
+  column: usize;
+}
+
+// The raw expressions in a body; its closures' statements share its arena.
+export function appendRawExpressionSources(
+  in body: StatementArena,
+  inout sources: Array<RawExpressionSource>
+): void {
+  for (const statement of body.nodes) {
+    appendSyntaxRawExpressionSources(statement.expression, inout sources);
+    appendSyntaxRawExpressionSources(statement.secondExpression, inout sources);
+  }
+}
+
+function appendSyntaxRawExpressionSources(
+  in syntax: Option<ExpressionSyntax>,
+  inout sources: Array<RawExpressionSource>
+): void {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        for (const node of tree.nodes) {
+          if (node.kind != ExpressionKind.rawExpression) continue;
+          sources.push(RawExpressionSource({
+            language: copy node.labels[0],
+            source: copy node.value,
+            line: decimalLabelValue(node.labels[1]),
+            column: decimalLabelValue(node.labels[2]),
+          }));
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
 export function expressionKindName(kind: ExpressionKind): String {
   return match (kind) {
     identifierExpression => "identifier";
@@ -4319,6 +4428,7 @@ export function expressionKindName(kind: ExpressionKind): String {
     executorPlacementExpression => "executorPlacement";
     executorOnExpression => "executorOn";
     executorCaptureExpression => "executorCapture";
+    rawExpression => "raw";
     asyncScopeExpression => "asyncScope";
     defaultArgumentExpression => "defaultArgument";
   };

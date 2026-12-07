@@ -996,6 +996,16 @@ function validateFunctionTypes(
       "a cold generator cannot retain borrowed parameter storage",
       parameter.line, parameter.column, 1
     );
+    if (parameter.mode != ParameterMode.value) {
+      const passedType = transparentTypeName(modules, moduleIndex, parameter.type.name);
+      if (passedType == "cstring") throw validationError(
+        ModuleResolveErrorKind.typeMismatch,
+        module.path,
+        "cstring already represents a borrowed C string; it cannot use in, inout, or out",
+        parameter.line,
+        parameter.column
+      );
+    }
     if (
       parameter.mode == ParameterMode.output
       && typeContainsMoveOnlyNative(modules, moduleIndex, parameter.type.name, 0)
