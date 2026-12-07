@@ -410,9 +410,9 @@ export struct ParserError {
   offset: usize;
   line: usize;
   column: usize;
-  // Syntax the native expression parser does not read yet, not a syntax
-  // error: the statement keeps no expression tree (a Z1000 boundary later).
-  outsideSlice: boolean = false;
+  // Valid syntax native does not lower yet (a standalone raw native
+  // expression): the expression keeps no tree, and lowering reports Z1000.
+  unsupported: boolean = false;
 }
 
 function snapshot(in token: Token): Token {
@@ -434,9 +434,9 @@ function fail(in token: Token, in message: String): ParserError {
   });
 }
 
-function outsideSlice(in token: Token, in message: String): ParserError {
+function unsupported(in token: Token, in message: String): ParserError {
   let error = fail(token, message);
-  error.outsideSlice = true;
+  error.unsupported = true;
   return error;
 }
 
@@ -1639,6 +1639,13 @@ function parsePrimaryTree(
   if (current >= end) throw fail(tokens[current], "expected a primary expression");
   const start = snapshot(tokens[current]);
   if (
+    start.kind == TokenKind.identifier
+    && start.text == "raw"
+    && current + 1 < end
+    && tokens[current + 1].kind == TokenKind.identifier
+    && (tokens[current + 1].text == "c" || tokens[current + 1].text == "cpp" || tokens[current + 1].text == "objc")
+  ) throw unsupported(start, "a standalone raw native expression");
+  if (
     start.kind == TokenKind.inKeyword
     || start.kind == TokenKind.outKeyword
     || start.kind == TokenKind.inoutKeyword
@@ -2165,7 +2172,7 @@ function parsePrimaryTree(
       start
     );
   }
-  throw outsideSlice(start, `primary expression ${start.text} is not in the first expression-tree slice`);
+  throw fail(start, `expected an expression, found ${start.text}`);
 }
 
 function parsePostfixTree(
@@ -2450,7 +2457,7 @@ function parseExpressionTree(
   let current = start;
   let nodes = Array<ExpressionNode>();
   const root = try parseConditionalTree(tokens, inout current, end, inout nodes, inout statementNodes);
-  if (current != end) throw outsideSlice(tokens[current], `expression token ${tokens[current].text} is not in the first expression-tree slice`);
+  if (current != end) throw fail(tokens[current], `expected \`${tokens[end].text}\`, found ${tokens[current].text}`);
   return ExpressionTree({ nodes, root });
 }
 
@@ -2475,12 +2482,10 @@ function projectExpressionRange(
     output.append(";");
     cursor = cursor + 1;
   }
-  // A syntax error inside the expression is the program's error, as in
-  // Stage 0; syntax outside the parser's slice leaves no tree.
   let tree = Option<ExpressionTree>.none;
   match (attempt parseExpressionTree(tokens, startIndex, end, inout statementNodes)) {
     success(parsed) => tree = Option.some(parsed);
-    failure(error) => if (!error.outsideSlice) throw error;
+    failure(error) => if (!error.unsupported) throw error;
   }
   return ExpressionSyntax({
     tokens: output.finish(),

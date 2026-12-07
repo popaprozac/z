@@ -2889,7 +2889,7 @@ function validateNativeExpression(
     none => throw loweringBoundary(
       path,
       "Z1000",
-      "expression is outside the current native expression-tree tier",
+      "a standalone raw native expression (`raw c using (...)`) is not supported by the native compiler yet; a raw function body (`= raw c { ... }`) is",
       expression.line,
       expression.column,
       1
