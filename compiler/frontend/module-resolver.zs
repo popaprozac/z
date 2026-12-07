@@ -312,6 +312,8 @@ import {
   ModuleDefaultArguments,
   ModuleObjCProtocolMethodResolution,
   ModuleObjCAdapterResolution,
+  ModuleObjCBindingResolution,
+  ModuleObjCBoundProperty,
   ModuleObjCRegistrationResolution,
   ModuleResolveError,
   ModuleResolveErrorKind,
@@ -3838,6 +3840,17 @@ function objcRegistrationError(
   );
 }
 
+function objcCodedError(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in code: String,
+  in message: String
+): ModuleResolveError {
+  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, code, module.path, message,
+    tree.nodes[index].line, tree.nodes[index].column, 1);
+}
+
 function objcAdapterError(
   in module: ParsedModule,
   in tree: ExpressionTree,
@@ -4527,6 +4540,125 @@ function inferObjCRegistration(
   return `${namespaceName}.Registration`;
 }
 
+// The methods a Z class's generated Objective-C adapter forwards for one
+// imported protocol, appended with that protocol's native name. objc.adapt
+// and objc.bind share it; `operation` and `code` name the caller.
+function appendObjCProtocolAdapterPlan(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  ownerNode: usize,
+  protocolNode: usize,
+  in ownerType: String,
+  in ownerLocation: ModuleSymbolLocation,
+  in protocolType: String,
+  in operation: String,
+  in code: String,
+  inout protocolNativeNames: Array<String>,
+  inout protocolMethods: Array<ModuleObjCProtocolMethodResolution>
+): void throws ModuleResolveError {
+  const protocolLocation = match (typeSymbolLocation(
+    modules,
+    moduleIndex,
+    protocolType
+  )) {
+    some(location) => location;
+    none => throw objcCodedError(module, tree, protocolNode, code, `${operation} cannot resolve Objective-C protocol ${protocolType}`
+    );
+  };
+  const protocolSymbol = view modules[protocolLocation.moduleIndex].symbols[
+    protocolLocation.symbolIndex
+  ];
+  if (!typeSatisfiesTrait(
+    modules,
+    moduleIndex,
+    ownerType,
+    protocolType
+  )) throw objcCodedError(module, tree, ownerNode, code, `${ownerType} does not implement Objective-C protocol ${protocolType}`
+  );
+
+  let protocolNativeName = protocolSymbol.importedName.copyBytes(
+    0,
+    protocolSymbol.importedName.byteLength
+  );
+  let protocolMetadataPresent = false;
+  let protocolMetadataValid = false;
+  match (in protocolSymbol.typeSignature) {
+    some(protocolSignature) => {
+      protocolMetadataPresent = true;
+      protocolMetadataValid = protocolSignature.foreignKind == "objcProtocol";
+      if (protocolSignature.foreignNativeName.byteLength > 0) {
+        protocolNativeName = protocolSignature.foreignNativeName.copyBytes(
+          0,
+          protocolSignature.foreignNativeName.byteLength
+        );
+      }
+      for (const requirement of protocolSignature.methods) {
+        if (
+          requirement.staticMethod
+          || requirement.objectiveCSelector.byteLength == 0
+        ) continue;
+        let targetName = "";
+        match (in modules[ownerLocation.moduleIndex].symbols[
+          ownerLocation.symbolIndex
+        ].typeSignature) {
+          some(ownerSignature) => {
+            for (const method of ownerSignature.methods) {
+              if (
+                !method.staticMethod
+                && (
+                  method.objectiveCImplementationSelector
+                    == requirement.objectiveCSelector
+                  || (
+                    method.objectiveCImplementationSelector.byteLength == 0
+                    && method.name == requirement.name
+                  )
+                )
+              ) targetName = method.name.copyBytes(0, method.name.byteLength);
+            }
+          }
+          none => {}
+        }
+        if (targetName.byteLength == 0) {
+          if (requirement.objectiveCRequired) throw objcCodedError(module, tree, ownerNode, code, `${ownerType} does not provide Objective-C protocol method ${requirement.name}`
+          );
+          continue;
+        }
+        let nativeParameterTypes = Array<String>();
+        for (const nativeType of requirement.objectiveCParameterNativeTypes) {
+          nativeParameterTypes.push(nativeType.copyBytes(
+            0,
+            nativeType.byteLength
+          ));
+        }
+        protocolMethods.push(ModuleObjCProtocolMethodResolution({
+          protocolNativeName: protocolNativeName.copyBytes(
+            0,
+            protocolNativeName.byteLength
+          ),
+          targetName,
+          selector: requirement.objectiveCSelector.copyBytes(
+            0,
+            requirement.objectiveCSelector.byteLength
+          ),
+          nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
+            0,
+            requirement.objectiveCNativeReturnType.byteLength
+          ),
+          nativeParameterTypes,
+        }));
+      }
+    }
+    none => {}
+  }
+  if (!protocolMetadataPresent) throw objcCodedError(module, tree, protocolNode, code, `${operation} lost Objective-C protocol metadata for ${protocolType}`
+  );
+  if (!protocolMetadataValid) throw objcCodedError(module, tree, protocolNode, code, `${operation} requires an imported Objective-C protocol, found ${protocolType}`
+  );
+  protocolNativeNames.push(move protocolNativeName);
+}
+
 function inferObjCAdapter(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -4624,126 +4756,12 @@ function inferObjCAdapter(
     0,
     explicit.arguments[0].byteLength
   );
-  const protocolLocation = match (typeSymbolLocation(
-    modules,
-    moduleIndex,
-    protocolType
-  )) {
-    some(location) => location;
-    none => throw objcAdapterError(
-      module,
-      tree,
-      calleeIndex,
-      `objc.adapt cannot resolve Objective-C protocol ${protocolType}`
-    );
-  };
-  const protocolSymbol = view modules[protocolLocation.moduleIndex].symbols[
-    protocolLocation.symbolIndex
-  ];
-  if (!typeSatisfiesTrait(
-    modules,
-    moduleIndex,
-    ownerType,
-    protocolType
-  )) throw objcAdapterError(
-    module,
-    tree,
-    ownerNode,
-    `${ownerType} does not implement Objective-C protocol ${protocolType}`
-  );
-
-  const requiredAffinity = "thread.main";
-  let protocolNativeName = protocolSymbol.importedName.copyBytes(
-    0,
-    protocolSymbol.importedName.byteLength
-  );
-  let protocolMetadataPresent = false;
-  let protocolMetadataValid = false;
+  let protocolNativeNames = Array<String>();
   let protocolMethods = Array<ModuleObjCProtocolMethodResolution>();
-  match (in protocolSymbol.typeSignature) {
-    some(protocolSignature) => {
-      protocolMetadataPresent = true;
-      protocolMetadataValid = protocolSignature.foreignKind == "objcProtocol";
-      if (protocolSignature.foreignNativeName.byteLength > 0) {
-        protocolNativeName = protocolSignature.foreignNativeName.copyBytes(
-          0,
-          protocolSignature.foreignNativeName.byteLength
-        );
-      }
-      for (const requirement of protocolSignature.methods) {
-        if (
-          requirement.staticMethod
-          || requirement.objectiveCSelector.byteLength == 0
-        ) continue;
-        let targetName = "";
-        match (in modules[ownerLocation.moduleIndex].symbols[
-          ownerLocation.symbolIndex
-        ].typeSignature) {
-          some(ownerSignature) => {
-            for (const method of ownerSignature.methods) {
-              if (
-                !method.staticMethod
-                && (
-                  method.objectiveCImplementationSelector
-                    == requirement.objectiveCSelector
-                  || (
-                    method.objectiveCImplementationSelector.byteLength == 0
-                    && method.name == requirement.name
-                  )
-                )
-              ) targetName = method.name.copyBytes(0, method.name.byteLength);
-            }
-          }
-          none => {}
-        }
-        if (targetName.byteLength == 0) {
-          if (requirement.objectiveCRequired) throw objcAdapterError(
-            module,
-            tree,
-            ownerNode,
-            `${ownerType} does not provide Objective-C protocol method ${requirement.name}`
-          );
-          continue;
-        }
-        let nativeParameterTypes = Array<String>();
-        for (const nativeType of requirement.objectiveCParameterNativeTypes) {
-          nativeParameterTypes.push(nativeType.copyBytes(
-            0,
-            nativeType.byteLength
-          ));
-        }
-        protocolMethods.push(ModuleObjCProtocolMethodResolution({
-          protocolNativeName: protocolNativeName.copyBytes(
-            0,
-            protocolNativeName.byteLength
-          ),
-          targetName,
-          selector: requirement.objectiveCSelector.copyBytes(
-            0,
-            requirement.objectiveCSelector.byteLength
-          ),
-          nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
-            0,
-            requirement.objectiveCNativeReturnType.byteLength
-          ),
-          nativeParameterTypes,
-        }));
-      }
-    }
-    none => {}
-  }
-  if (!protocolMetadataPresent) throw objcAdapterError(
-    module,
-    tree,
-    calleeIndex,
-    `objc.adapt lost Objective-C protocol metadata for ${protocolType}`
-  );
-  if (!protocolMetadataValid) throw objcAdapterError(
-    module,
-    tree,
-    calleeIndex,
-    `objc.adapt requires an imported Objective-C protocol, found ${protocolType}`
-  );
+  try appendObjCProtocolAdapterPlan(module, modules, moduleIndex, tree, ownerNode, calleeIndex,
+    ownerType, ownerLocation, protocolType, "objc.adapt", "Z0817",
+    inout protocolNativeNames, inout protocolMethods);
+  const requiredAffinity = "thread.main";
   try requireMainExecutorContext(
     module,
     tree,
@@ -4752,11 +4770,6 @@ function inferObjCAdapter(
     requiredAffinity,
     `Objective-C protocol adapter for ${protocolType}`
   );
-  let protocolNativeNames = Array<String>();
-  protocolNativeNames.push(protocolNativeName.copyBytes(
-    0,
-    protocolNativeName.byteLength
-  ));
   evidence.objectiveCAdapters.push(ModuleObjCAdapterResolution({
     moduleIndex,
     offset: tree.nodes[callIndex].offset,
@@ -4770,6 +4783,180 @@ function inferObjCAdapter(
     protocolMethods,
   }));
   return `${namespaceName}.Adapter<${protocolType}>`;
+}
+
+// `objc.bind(object, { property: owner })`: each property is a zeroing weak
+// protocol property of a non-null Objective-C object, and each owner a stored
+// Z class implementing that property's protocols. The returned binding
+// retains the object, the generated adapters, and through them each owner.
+// The rules and Z0810 messages are Stage 0's.
+function inferObjCBinding(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in namespaceName: String,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const arguments = callArgumentNodes(tree.nodes[callIndex].children);
+  if (arguments.length != 2 || tree.nodes[arguments[1]].kind != ExpressionKind.objectExpression) {
+    throw objcCodedError(module, tree, callIndex, "Z0810",
+      "objc.bind expects an Objective-C object and a protocol-binding object literal");
+  }
+  const objectNode = arguments[0];
+  const descriptor = arguments[1];
+  const objectType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, objectNode,
+    inout bindings, inout evidence);
+  try requireSettledExpressionType(module, tree, objectNode, objectType);
+  recordExpressionResolution(modules, moduleIndex, tree, objectNode, objectType, inout evidence);
+  const nullableTarget = nullableTargetType(objectType);
+  if (nullableTarget.byteLength > 0) throw objcCodedError(module, tree, objectNode, "",
+    `nullable Objective-C ${nullableTarget} must be checked before member access`);
+  const objectLocation = match (typeSymbolLocation(modules, moduleIndex, objectType)) {
+    some(location) => location;
+    none => throw objcCodedError(module, tree, objectNode, "Z0810", "objc.bind requires a non-null Objective-C instance");
+  };
+  const objectSymbol = view modules[objectLocation.moduleIndex].symbols[objectLocation.symbolIndex];
+  let className = copy objectSymbol.importedName;
+  let objectInterface = false;
+  match (in objectSymbol.typeSignature) {
+    some(signature) => {
+      objectInterface = signature.foreignKind == "objcInterface";
+      if (signature.foreignNativeName.byteLength > 0) className = copy signature.foreignNativeName;
+    }
+    none => {}
+  }
+  if (!objectInterface) throw objcCodedError(module, tree, objectNode, "Z0810",
+    "objc.bind requires a non-null Objective-C instance");
+  let seen = Array<String>();
+  let properties = Array<ModuleObjCBoundProperty>();
+  let fieldIndex: usize = 0;
+  while (fieldIndex < tree.nodes[descriptor].labels.length) {
+    const name = copy tree.nodes[descriptor].labels[fieldIndex];
+    const valueNode = tree.nodes[descriptor].children[fieldIndex];
+    fieldIndex = fieldIndex + 1;
+    for (const earlier of seen) {
+      if (earlier == name) throw objcCodedError(module, tree, valueNode, "Z0810",
+        `duplicate Objective-C protocol binding "${name}"`);
+    }
+    seen.push(copy name);
+    let setter = "";
+    let ownership = "";
+    let protocols = Array<String>();
+    match (in objectSymbol.typeSignature) {
+      some(signature) => {
+        for (const field of signature.fields) {
+          if (field.name != name || field.classProperty || field.readonlyField) continue;
+          setter = copy field.objectiveCSetter;
+          ownership = copy field.objectiveCOwnership;
+          for (const protocol of field.objectiveCProtocols) {
+            protocols.push(rebaseTypeName(modules, objectLocation.moduleIndex, moduleIndex, protocol));
+          }
+        }
+      }
+      none => {}
+    }
+    if (setter.byteLength == 0 || protocols.length == 0) throw objcCodedError(module, tree, valueNode, "Z0810",
+      `Objective-C ${className} property "${name}" is not a writable protocol property`);
+    if (ownership != "weak") throw objcCodedError(module, tree, valueNode, "Z0810",
+      `objc.bind currently requires a zeroing weak protocol property; ${className}.${name} is ${ownership}`);
+    if (tree.nodes[valueNode].kind != ExpressionKind.identifierExpression) throw objcCodedError(module, tree,
+      valueNode, "Z0810", "objc.bind protocol owners must be stored Z class bindings");
+    const ownerName = identifierLookupName(tree.nodes[valueNode].value);
+    try requireInitializedBinding(module, tree, valueNode, bindings, ownerName);
+    const ownerType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, valueNode,
+      inout bindings, inout evidence);
+    try requireSettledExpressionType(module, tree, valueNode, ownerType);
+    recordExpressionResolution(modules, moduleIndex, tree, valueNode, ownerType, inout evidence);
+    // Stage 0's wording names the Objective-C protocols.
+    let required = "";
+    for (const protocol of protocols) {
+      let protocolNativeName = copy protocol;
+      match (typeSymbolLocation(modules, moduleIndex, protocol)) {
+        some(location) => protocolNativeName = copy modules[location.moduleIndex].symbols[location.symbolIndex].importedName;
+        none => {}
+      }
+      required = required.byteLength == 0 ? move protocolNativeName : `${required} & ${protocolNativeName}`;
+    }
+    const ownerLocation = match (typeSymbolLocation(modules, moduleIndex, ownerType)) {
+      some(location) => location;
+      none => throw objcCodedError(module, tree, valueNode, "Z0810",
+        `"${name}" requires a Z class implementing ${required}`);
+    };
+    if (modules[ownerLocation.moduleIndex].symbols[ownerLocation.symbolIndex].kind != ModuleSymbolKind.classSymbol) {
+      throw objcCodedError(module, tree, valueNode, "Z0810",
+        `"${name}" requires a Z class implementing ${required}`);
+    }
+    // A class implementing no Objective-C protocol is not a controller;
+    // otherwise the first missing protocol is named.
+    let missing = "";
+    for (const protocol of protocols) {
+      if (missing.byteLength > 0 || typeSatisfiesTrait(modules, moduleIndex, ownerType, protocol)) continue;
+      missing = copy protocol;
+      match (typeSymbolLocation(modules, moduleIndex, protocol)) {
+        some(location) => missing = copy modules[location.moduleIndex].symbols[location.symbolIndex].importedName;
+        none => {}
+      }
+    }
+    let implementsObjCProtocol = false;
+    match (in modules[ownerLocation.moduleIndex].symbols[ownerLocation.symbolIndex].typeSignature) {
+      some(ownerSignature) => {
+        for (const implemented of ownerSignature.implementedTraits) {
+          match (typeSymbolLocation(modules, ownerLocation.moduleIndex, implemented)) {
+            some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+              some(traitSignature) => {
+                if (traitSignature.foreignKind == "objcProtocol") implementsObjCProtocol = true;
+              }
+              none => {}
+            }
+            none => {}
+          }
+        }
+      }
+      none => {}
+    }
+    if (!implementsObjCProtocol) throw objcCodedError(module, tree, valueNode, "Z0810",
+      `"${name}" requires a Z class implementing ${required}`);
+    if (missing.byteLength > 0) throw objcCodedError(module, tree, valueNode, "Z0810",
+      `${ownerType} does not implement Objective-C protocol ${missing}`);
+    let protocolNativeNames = Array<String>();
+    let protocolMethods = Array<ModuleObjCProtocolMethodResolution>();
+    for (const protocol of protocols) {
+      try appendObjCProtocolAdapterPlan(module, modules, moduleIndex, tree, valueNode, valueNode,
+        ownerType, ownerLocation, protocol, "objc.bind", "Z0810",
+        inout protocolNativeNames, inout protocolMethods);
+    }
+    properties.push(ModuleObjCBoundProperty({
+      setter,
+      ownerName,
+      adapter: ModuleObjCAdapterResolution({
+        moduleIndex,
+        offset: tree.nodes[callIndex].offset,
+        line: tree.nodes[callIndex].line,
+        column: tree.nodes[callIndex].column,
+        ownerType: copy ownerType,
+        ownerModuleIndex: ownerLocation.moduleIndex,
+        ownerSymbolIndex: ownerLocation.symbolIndex,
+        protocolType: copy protocols[0],
+        protocolNativeNames,
+        protocolMethods,
+      }),
+    }));
+  }
+  if (properties.length == 0) throw objcCodedError(module, tree, descriptor, "Z0810",
+    "objc.bind requires at least one protocol property");
+  evidence.objectiveCBindings.push(ModuleObjCBindingResolution({
+    moduleIndex,
+    offset: tree.nodes[callIndex].offset,
+    line: tree.nodes[callIndex].line,
+    column: tree.nodes[callIndex].column,
+    objectNativeType: move className,
+    properties,
+  }));
+  return `${namespaceName}.Binding`;
 }
 
 function hasNativeObjCRegistrationMetadata(
@@ -13206,6 +13393,12 @@ function inferExpressionNodeKind(
           inout bindings,
           inout evidence
         );
+        if (
+          memberName == "bind"
+          && importedStandardNamespace(module, namespaceName, "std/objc")
+          && hasNativeObjCRegistrationMetadata(modules)
+        ) return try inferObjCBinding(module, modules, moduleIndex, arena, tree, index, namespaceName,
+          inout bindings, inout evidence);
         if (
           memberName == "register"
           && importedStandardNamespace(

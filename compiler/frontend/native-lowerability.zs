@@ -2421,14 +2421,6 @@ function validateNativeObjCCall(
     if (declaration.header == "std/objc" && declaration.moduleName == receiver.value) objcNamespace = true;
   }
   if (!objcNamespace) return;
-  if (callee.value == "bind") throw loweringBoundary(
-    path,
-    "Z1000",
-    "objc.bind is not executable in the native compiler yet; Stage 0 compiles Objective-C protocol bindings",
-    callee.line,
-    callee.column,
-    4
-  );
   if (callee.value != "pool" || node.children.length != 2) return;
   const operation = view tree.nodes[node.children[1]];
   if (operation.kind != ExpressionKind.closureExpression) return;
