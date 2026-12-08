@@ -12566,6 +12566,35 @@ function reorderClassConstructionFields(
   labels = move orderedLabels;
 }
 
+// `new Box(...)` that inferred its type arguments names only the generic.
+// The checker recorded the instance it builds: on the constructor call, or on
+// the object literal of a synthesized initializer.
+function newExpressionTypeName(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): String {
+  const named = view tree.nodes[index].value;
+  let instance = Option<String>.none;
+  if (resolvedCallKind(evidence, tree, index) == "constructor") {
+    instance = resolvedCallReturnTypeName(evidence, tree, index);
+  } else if (tree.nodes[index].children.length == 1) {
+    const literal = tree.nodes[index].children[0];
+    const constructed = evidenceResolutionAt(evidence, constructedTypeKey(tree.nodes[literal].offset));
+    if (constructed < evidence.expressionResolutions.length) {
+      instance = Option.some(copy evidence.expressionResolutions[constructed].typeName);
+    }
+  }
+  match (in instance) {
+    some(name) => match (genericTypeShape(name)) {
+      some(generic) => if (generic.base == named) return copy name;
+      none => {}
+    }
+    none => {}
+  }
+  return copy named;
+}
+
 function staticallyResolvedExpressionTypeName(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -12691,10 +12720,7 @@ function staticallyResolvedExpressionTypeName(
     }
   }
   if (tree.nodes[index].kind == ExpressionKind.newExpression) {
-    return Option.some(tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    ));
+    return Option.some(newExpressionTypeName(evidence, tree, index));
   }
   if (
     tree.nodes[index].kind == ExpressionKind.callExpression
@@ -15155,11 +15181,9 @@ function lowerExpressionNode(
     );
   }
   if (tree.nodes[index].kind == ExpressionKind.newExpression) {
-    let className = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    match (importedStructTarget(importedTypes, tree.nodes[index].value)) {
+    const constructedName = newExpressionTypeName(evidence, tree, index);
+    let className = copy constructedName;
+    match (importedStructTarget(importedTypes, constructedName)) {
       some(target) => {
         className = move target;
       }
@@ -15168,7 +15192,7 @@ function lowerExpressionNode(
     const classType = try lowerModuleTypeName(
       program,
       importedTypes,
-      tree.nodes[index].value
+      constructedName
     );
     if (classType.kind == LoweredTypeKind.taskScopeType) {
       if (tree.nodes[index].children.length != 0) {
@@ -15283,7 +15307,7 @@ function lowerExpressionNode(
       match (fieldTypeNameForOwner(
         program,
         importedTypes,
-        tree.nodes[index].value,
+        constructedName,
         fieldName
       )) {
         some(name) => fieldType = move name;
@@ -15327,7 +15351,7 @@ function lowerExpressionNode(
       program,
       importedTypes,
       className,
-      tree.nodes[index].value,
+      constructedName,
       inout children,
       inout labels
     );
@@ -22094,7 +22118,7 @@ function traitImplementorType(
     none => {}
   }
   if (!constructionTyped && tree.nodes[index].kind == ExpressionKind.newExpression) {
-    actualType = Option.some(copy tree.nodes[index].value);
+    actualType = Option.some(newExpressionTypeName(evidence, tree, index));
   } else if (!constructionTyped && tree.nodes[index].kind == ExpressionKind.callExpression
     && tree.nodes[index].children.length > 0) {
     const callee = tree.nodes[index].children[0];
