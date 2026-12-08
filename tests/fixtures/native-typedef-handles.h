@@ -1,0 +1,82 @@
+#ifndef Z_TEST_NATIVE_TYPEDEF_HANDLES_H
+#define Z_TEST_NATIVE_TYPEDEF_HANDLES_H
+
+#include <stdlib.h>
+#include <string.h>
+
+/* Core Foundation's shape: a const struct pointer typedef, released through
+   an untyped `const void *` function like CFRelease(CFTypeRef). */
+typedef const void *ZTypedefAnyRef;
+typedef const struct ZTypedefAllocator *ZTypedefAllocatorRef;
+typedef const struct ZTypedefText *ZTypedefTextRef;
+
+/* free's shape: a mutable struct pointer typedef released through `void *`. */
+typedef struct ZTypedefBuffer *ZTypedefBufferRef;
+
+struct ZTypedefText {
+  int length;
+};
+
+struct ZTypedefBuffer {
+  int capacity;
+};
+
+static int z_typedef_released = 0;
+
+static inline ZTypedefTextRef z_typedef_text_create(
+  ZTypedefAllocatorRef allocator,
+  const char *text
+) {
+  (void)allocator;
+  struct ZTypedefText *value = (struct ZTypedefText *)malloc(sizeof(struct ZTypedefText));
+  if (value == NULL) return NULL;
+  value->length = (int)strlen(text);
+  return value;
+}
+
+static inline int z_typedef_text_length(ZTypedefTextRef text) {
+  return text->length;
+}
+
+/* The same C type spelled without its typedef is the same Z handle. */
+static inline int z_typedef_text_spelled_length(const struct ZTypedefText *text) {
+  return text->length;
+}
+
+static inline void z_typedef_release(ZTypedefAnyRef value) {
+  z_typedef_released += 1;
+  free((void *)value);
+}
+
+static inline ZTypedefBufferRef z_typedef_buffer_create(int capacity) {
+  ZTypedefBufferRef buffer = (ZTypedefBufferRef)malloc(sizeof(struct ZTypedefBuffer));
+  if (buffer == NULL) return NULL;
+  buffer->capacity = capacity;
+  return buffer;
+}
+
+static inline int z_typedef_buffer_open(int capacity, ZTypedefBufferRef *output) {
+  if (capacity < 0) return -1;
+  *output = z_typedef_buffer_create(capacity);
+  return *output == NULL ? -2 : 0;
+}
+
+static inline int z_typedef_buffer_capacity(ZTypedefBufferRef buffer) {
+  return buffer->capacity;
+}
+
+static inline void z_typedef_buffer_free(void *buffer) {
+  z_typedef_released += 10;
+  free(buffer);
+}
+
+/* Native parameter names spelled like Z keywords. */
+static inline int z_typedef_register(ZTypedefTextRef in, int scope, int select) {
+  return in->length * 100 + scope * 10 + select;
+}
+
+static inline int z_typedef_released_count(void) {
+  return z_typedef_released;
+}
+
+#endif

@@ -354,11 +354,22 @@ export function loadForeignModuleContract(
     }
     contracts.moduleSpecifier = header.copyBytes(0, header.byteLength);
   }
-  const normalized = try normalizeForeignContracts(
+  const normalizedOutcome = attempt normalizeForeignContracts(
     contracts,
     declarations,
     header
   );
+  const normalized = match (normalizedOutcome) {
+    success(value) => value;
+    // Contract checks name the declaration; the import says where it came from.
+    failure(message) => throw sourceDiagnostic(
+      modulePath,
+      line,
+      column,
+      message,
+      moduleSource
+    );
+  };
   sharedContractKeys.push(move sharedContractKey);
   sharedContracts.push(normalized);
   return NativeForeignModuleContract({

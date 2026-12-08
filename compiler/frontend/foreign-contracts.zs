@@ -11,6 +11,7 @@ import {
 import {
   Token,
   TokenKind,
+  keywordKind,
   tokenize,
 } from "./lexer.zs";
 import {
@@ -354,16 +355,38 @@ function expectIdentifier(
   return value;
 }
 
+// A native name is a C, C++, or Objective-C identifier, so it may be spelled
+// like a Z keyword (`scope`, `select`). It never becomes a Z binding.
+function expectNativeName(
+  inout cursor: ForeignContractCursor,
+  in description: String
+): String throws String {
+  const kind = cursor.tokens[cursor.index].kind;
+  const keyword = match (keywordKind(cursor.tokens[cursor.index].text)) {
+    some(keywordTokenKind) => keywordTokenKind == kind;
+    none => false;
+  };
+  if (kind != TokenKind.identifier && !keyword) {
+    throw contractError(cursor, `expected ${description} in Z declaration file`);
+  }
+  const value = cursor.tokens[cursor.index].text.copyBytes(
+    0,
+    cursor.tokens[cursor.index].text.byteLength
+  );
+  cursor.index = cursor.index + 1;
+  return value;
+}
+
 function parseQualifiedName(
   inout cursor: ForeignContractCursor
 ): String throws String {
-  let name = try expectIdentifier(
+  let name = try expectNativeName(
     inout cursor,
     "a native declaration name"
   );
   while (atText(cursor, ".")) {
     cursor.index = cursor.index + 1;
-    const member = try expectIdentifier(
+    const member = try expectNativeName(
       inout cursor,
       "a native declaration name after `.`"
     );
@@ -435,22 +458,22 @@ function parseParameter(
   inout cursor: ForeignContractCursor
 ): RawForeignContractParameter throws String {
   let capability = "value";
-  if (atText(cursor, "in")) {
-    capability = "in";
-    cursor.index = cursor.index + 1;
-  } else if (atText(cursor, "inout")) {
-    capability = "inout";
-    cursor.index = cursor.index + 1;
-  } else if (atText(cursor, "out")) {
-    capability = "out";
-    cursor.index = cursor.index + 1;
-  } else if (atText(cursor, "move")) {
-    capability = "move";
+  // `in: _` declares a native parameter named `in`; a mode is followed by the name.
+  const mode = cursor.tokens[cursor.index].text.copyBytes(
+    0,
+    cursor.tokens[cursor.index].text.byteLength
+  );
+  if (
+    (mode == "in" || mode == "inout" || mode == "out" || mode == "move")
+    && cursor.index + 1 < cursor.tokens.length
+    && cursor.tokens[cursor.index + 1].text != ":"
+  ) {
+    capability = move mode;
     cursor.index = cursor.index + 1;
   }
   const line = cursor.tokens[cursor.index].line;
   const column = cursor.tokens[cursor.index].column;
-  const name = try expectIdentifier(inout cursor, "a native parameter name");
+  const name = try expectNativeName(inout cursor, "a native parameter name");
   try expectText(inout cursor, ":");
   let nullOnly = false;
   let nullable = false;
@@ -478,7 +501,7 @@ function parseParameter(
             `foreign parameter "${name}" cannot declare fixed more than once`
           );
         }
-        fixedValue = try expectIdentifier(
+        fixedValue = try expectNativeName(
           inout cursor,
           "a native constant after `fixed`"
         );
@@ -625,7 +648,7 @@ function parseSelectorCallbackSignature(
     else if (atText(cursor, "inout") || atText(cursor, "out") || atText(cursor, "move")) {
       throw contractError(cursor, "selector callback parameters support value or in capabilities only");
     }
-    const name = try expectIdentifier(inout cursor, "a selector callback parameter name");
+    const name = try expectNativeName(inout cursor, "a selector callback parameter name");
     for (const existing of names) {
       if (existing == name) throw contractError(cursor, `duplicate selector callback parameter "${name}"`);
     }
@@ -744,7 +767,7 @@ function parseFunction(
               `foreign function "${name}" cannot declare more than one async callback`
             );
           }
-          asyncCallback = try expectIdentifier(
+          asyncCallback = try expectNativeName(
             inout cursor,
             "a terminal callback parameter name after async"
           );
@@ -849,7 +872,7 @@ function parseFunction(
             cursor.index = cursor.index + 1;
             if (callbackFact == "target") {
               if (target.byteLength > 0) throw contractError(cursor, `callback "${callbackParameter}" cannot declare target more than once`);
-              target = try expectIdentifier(inout cursor, "a native object parameter name after target");
+              target = try expectNativeName(inout cursor, "a native object parameter name after target");
             } else if (callbackFact == "type") {
               match (in selectorSignature) {
                 some(_) => throw contractError(cursor, `callback "${callbackParameter}" cannot declare more than one native type`);
@@ -1181,7 +1204,7 @@ function parseUnionDiscriminant(
   inout fallback: String
 ): void throws String {
   try expectText(inout cursor, "discriminant");
-  discriminantMember = try expectIdentifier(
+  discriminantMember = try expectNativeName(
     inout cursor,
     "a native union discriminator member"
   );
@@ -1234,7 +1257,7 @@ function parseUnionDiscriminant(
             `discriminated-union variant "${name}" cannot declare more than one native member`
           );
         }
-        member = try expectIdentifier(
+        member = try expectNativeName(
           inout cursor,
           "a native union member after `member`"
         );
@@ -1243,7 +1266,7 @@ function parseUnionDiscriminant(
       }
       if (atText(cursor, "when")) {
         cursor.index = cursor.index + 1;
-        const value = try expectIdentifier(
+        const value = try expectNativeName(
           inout cursor,
           "a header constant after `when`"
         );
@@ -2673,6 +2696,17 @@ function rawForeignCanonicalRecordNameByNativeName(
   return nativeName.copyBytes(0, nativeName.byteLength);
 }
 
+// Pointer depth through typedefs: CFAllocatorRef is one pointer.
+function canonicalPointerDepth(
+  in nativeType: String,
+  in canonicalNativeType: Option<String>
+): usize {
+  match (in canonicalNativeType) {
+    some(canonical) => return pointerStarCount(canonical);
+    none => return pointerStarCount(nativeType);
+  }
+}
+
 function pointerStarCount(in nativeType: String): usize {
   let count: usize = 0;
   let index: usize = 0;
@@ -2802,16 +2836,52 @@ function opaqueHandleName(in pointerType: String): String throws String {
   return pointerType.copyBytes(end, wordEnd);
 }
 
+function optionalNativeType(in value: Option<String>): String {
+  match (in value) {
+    some(text) => return text.copyBytes(0, text.byteLength);
+    none => return "";
+  }
+}
+
+// The canonical pointer behind a handle typedef such as CFStringRef
+// (`const struct __CFString *`), or "" when the spelling is not one. The
+// typedef spelling stays the handle's Z name and its C spelling.
+function typedefHandleCanonical(
+  in nativeType: String,
+  in canonicalNativeType: String
+): String {
+  if (pointerStarCount(nativeType) != 0) return "";
+  if (pointerStarCount(canonicalNativeType) != 1) return "";
+  if (
+    !stringStartsWith(canonicalNativeType, "struct ")
+    && !stringStartsWith(canonicalNativeType, "const struct ")
+  ) return "";
+  return canonicalNativeType.copyBytes(0, canonicalNativeType.byteLength);
+}
+
+// Spellings name one handle when they share a C type: `thing_ref` and
+// `struct thing *` after `typedef struct thing *thing_ref`.
 function normalizedHandleTypeIndex(
   in types: Array<NativeForeignTypeContract>,
-  in nativeType: String
+  in nativeType: String,
+  in canonicalNativeType: String
 ): Option<usize> {
   let index: usize = 0;
   while (index < types.length) {
-    if (
-      types[index].kind == "handle"
-      && types[index].nativeName == nativeType
-    ) return Option.some(index);
+    if (types[index].kind == "handle") {
+      const canonical = view types[index].canonicalNativeName;
+      if (
+        types[index].nativeName == nativeType
+        || (canonical.byteLength > 0 && canonical == nativeType)
+        || (
+          canonicalNativeType.byteLength > 0
+          && (
+            types[index].nativeName == canonicalNativeType
+            || canonical == canonicalNativeType
+          )
+        )
+      ) return Option.some(index);
+    }
     index = index + 1;
   }
   return Option<usize>.none;
@@ -2820,9 +2890,10 @@ function normalizedHandleTypeIndex(
 function handleSourceTypeName(
   in types: Array<NativeForeignTypeContract>,
   in nativeType: String,
+  in canonicalNativeType: String,
   nullable: boolean
 ): String {
-  match (normalizedHandleTypeIndex(types, nativeType)) {
+  match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
     some(index) => {
       const name = types[index].name.copyBytes(
         0,
@@ -2838,6 +2909,7 @@ function handleSourceTypeName(
 function validateHandleRelease(
   in declarations: RawForeignModuleDeclarations,
   in nativeType: String,
+  in canonicalNativeType: String,
   in release: String
 ): void throws String {
   const releaseIndex = try findRawFunction(declarations, release);
@@ -2856,12 +2928,29 @@ function validateHandleRelease(
     throw `native handle deinit "${release}" must take one pointer value`;
   }
   const parameter = view declarations.parameters[overload.parameterStart];
-  let matches = parameter.nativeType == nativeType;
-  match (in parameter.canonicalNativeType) {
-    some(canonical) => {
-      if (canonical == nativeType) matches = true;
-    }
-    none => {}
+  const parameterCanonical = optionalNativeType(parameter.canonicalNativeType);
+  let matches = parameter.nativeType == nativeType
+    || parameterCanonical == nativeType
+    || (
+      canonicalNativeType.byteLength > 0
+      && (
+        parameter.nativeType == canonicalNativeType
+        || parameterCanonical == canonicalNativeType
+      )
+    );
+  // An untyped release such as CFRelease(CFTypeRef) or free(void *) takes
+  // any handle C converts implicitly: `void *` drops no const.
+  let released = parameter.nativeType.copyBytes(0, parameter.nativeType.byteLength);
+  if (parameterCanonical.byteLength > 0) {
+    released = parameterCanonical.copyBytes(0, parameterCanonical.byteLength);
+  }
+  let handleType = nativeType.copyBytes(0, nativeType.byteLength);
+  if (canonicalNativeType.byteLength > 0) {
+    handleType = canonicalNativeType.copyBytes(0, canonicalNativeType.byteLength);
+  }
+  if (released == "const void *") matches = true;
+  if (released == "void *" && !stringStartsWith(handleType, "const ")) {
+    matches = true;
   }
   if (!matches) {
     throw `native handle deinit "${release}" consumes ${parameter.nativeType}, expected ${nativeType}`;
@@ -2871,13 +2960,15 @@ function validateHandleRelease(
 function appendOwnedHandleType(
   in declarations: RawForeignModuleDeclarations,
   in nativeType: String,
+  in canonicalNativeType: String,
   in release: String,
   inout types: Array<NativeForeignTypeContract>
 ): void throws String {
-  if (pointerStarCount(nativeType) != 1) {
-    throw `owned native handle ${nativeType} requires exactly one pointer indirection`;
+  const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
+  if (pointerStarCount(nativeType) != 1 && typedefCanonical.byteLength == 0) {
+    throw `owned native handle ${nativeType} requires a pointer to a C struct`;
   }
-  match (normalizedHandleTypeIndex(types, nativeType)) {
+  match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
     some(index) => {
       if (types[index].resourceRelease != release) {
         throw `native handle ${nativeType} has conflicting cleanup functions`;
@@ -2886,8 +2977,9 @@ function appendOwnedHandleType(
     }
     none => {}
   }
-  try validateHandleRelease(declarations, nativeType, release);
-  const name = try opaqueHandleName(nativeType);
+  try validateHandleRelease(declarations, nativeType, canonicalNativeType, release);
+  let name = nativeType.copyBytes(0, nativeType.byteLength);
+  if (typedefCanonical.byteLength == 0) name = try opaqueHandleName(nativeType);
   let replaceIndex = types.length;
   let typeIndex: usize = 0;
   while (typeIndex < types.length) {
@@ -2901,6 +2993,7 @@ function appendOwnedHandleType(
     kind: "handle",
     name: name.copyBytes(0, name.byteLength),
     nativeName: nativeType.copyBytes(0, nativeType.byteLength),
+    canonicalNativeName: typedefCanonical,
     underlyingType: "",
     layout: "opaque",
     resourceRelease: release.copyBytes(0, release.byteLength),
@@ -2929,9 +3022,11 @@ function collectOwnedHandleTypes(
       declarations.functions[functionIndex].overloadStart
     ];
     if (contract.resultRelease.byteLength > 0) {
+      const returnCanonical = optionalNativeType(overload.returnCanonicalNativeType);
       try appendOwnedHandleType(
         declarations,
         overload.returnNativeType,
+        returnCanonical,
         contract.resultRelease,
         inout types
       );
@@ -2949,13 +3044,21 @@ function collectOwnedHandleTypes(
         const raw = view declarations.parameters[
           overload.parameterStart + parameterIndex
         ];
-        if (pointerStarCount(raw.nativeType) != 2) {
+        const rawCanonical = optionalNativeType(raw.canonicalNativeType);
+        const typedefOutput = pointerStarCount(raw.nativeType) == 1
+          && pointerStarCount(rawCanonical) == 2;
+        if (pointerStarCount(raw.nativeType) != 2 && !typedefOutput) {
           throw `owned native handle output "${parameter.name}" requires a C pointer-to-pointer`;
         }
         const producedType = try removeTrailingPointer(raw.nativeType);
+        let producedCanonical = "";
+        if (rawCanonical.byteLength > 0) {
+          producedCanonical = try removeTrailingPointer(rawCanonical);
+        }
         try appendOwnedHandleType(
           declarations,
           producedType,
+          producedCanonical,
           parameter.release,
           inout types
         );
@@ -2967,14 +3070,17 @@ function collectOwnedHandleTypes(
 
 function appendBorrowedHandleType(
   in nativeType: String,
+  in canonicalNativeType: String,
   inout types: Array<NativeForeignTypeContract>
 ): void throws String {
-  if (pointerStarCount(nativeType) != 1) return;
-  match (normalizedHandleTypeIndex(types, nativeType)) {
+  const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
+  if (pointerStarCount(nativeType) != 1 && typedefCanonical.byteLength == 0) return;
+  match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
     some(_) => return;
     none => {}
   }
-  const name = try opaqueHandleName(nativeType);
+  let name = nativeType.copyBytes(0, nativeType.byteLength);
+  if (typedefCanonical.byteLength == 0) name = try opaqueHandleName(nativeType);
   let replaceIndex = types.length;
   let typeIndex: usize = 0;
   while (typeIndex < types.length) {
@@ -2988,6 +3094,7 @@ function appendBorrowedHandleType(
     kind: "handle",
     name: name.copyBytes(0, name.byteLength),
     nativeName: nativeType.copyBytes(0, nativeType.byteLength),
+    canonicalNativeName: typedefCanonical,
     underlyingType: "",
     layout: "opaque",
     resourceRelease: "",
@@ -3016,22 +3123,36 @@ function collectBorrowedHandleTypes(
     const overload = view declarations.overloads[
       declarations.functions[functionIndex].overloadStart
     ];
-    try appendBorrowedHandleType(overload.returnNativeType, inout types);
+    const returnCanonical = optionalNativeType(overload.returnCanonicalNativeType);
+    try appendBorrowedHandleType(
+      overload.returnNativeType,
+      returnCanonical,
+      inout types
+    );
   }
 }
 
 function normalizedHandleParameter(
   in parameter: RawForeignContractParameter,
   in nativeType: String,
+  in canonicalNativeType: String,
   in types: Array<NativeForeignTypeContract>
 ): Option<NativeForeignParameterContract> throws String {
   let handleNativeType = nativeType.copyBytes(0, nativeType.byteLength);
+  let handleCanonicalType = canonicalNativeType.copyBytes(
+    0,
+    canonicalNativeType.byteLength
+  );
   if (parameter.release.byteLength > 0) {
     handleNativeType = try removeTrailingPointer(nativeType);
+    if (canonicalNativeType.byteLength > 0) {
+      handleCanonicalType = try removeTrailingPointer(canonicalNativeType);
+    }
   }
   const typeName = handleSourceTypeName(
     types,
     handleNativeType,
+    handleCanonicalType,
     parameter.nullable
   );
   if (typeName.byteLength == 0) {
@@ -4558,8 +4679,9 @@ export function normalizeForeignContracts(
       }
       if (contract.parameters[parameterIndex].nullOnly) {
         if (
-          pointerStarCount(
-            declarations.parameters[rawParameterIndex].nativeType
+          canonicalPointerDepth(
+            declarations.parameters[rawParameterIndex].nativeType,
+            declarations.parameters[rawParameterIndex].canonicalNativeType
           ) == 0
         ) {
           throw `null-only foreign parameter "${contract.parameters[parameterIndex].name}" requires a C pointer parameter`;
@@ -4709,9 +4831,13 @@ export function normalizeForeignContracts(
         }
         none => {}
       }
+      const parameterCanonical = optionalNativeType(
+        declarations.parameters[rawParameterIndex].canonicalNativeType
+      );
       const handleParameter = try normalizedHandleParameter(
         contract.parameters[parameterIndex],
         declarations.parameters[rawParameterIndex].nativeType,
+        parameterCanonical,
         types
       );
       match (handleParameter) {
@@ -4790,6 +4916,16 @@ export function normalizeForeignContracts(
           }
           if (capability == "in") abiMode = "inValue";
         } else {
+          const untypedSpelling = optionalNativeType(
+            declarations.parameters[rawParameterIndex].canonicalNativeType
+          );
+          const untyped = untypedSpelling == "void *"
+            || untypedSpelling == "const void *"
+            || declarations.parameters[rawParameterIndex].nativeType == "void *"
+            || declarations.parameters[rawParameterIndex].nativeType == "const void *";
+          if (capability == "move" && untyped) {
+            throw `native Z declaration move parameter "${contract.parameters[parameterIndex].name}" of "${contract.name}" is an untyped C pointer; name a release like this with deinit and leave it undeclared`;
+          }
           let pointerTypeIndex = declarations.types.length;
           let mutablePointer = false;
           match (rawRecordPointer(
@@ -4877,7 +5013,10 @@ export function normalizeForeignContracts(
         if (
           contract.parameters[candidateIndex].capability == "in"
           && !contract.parameters[candidateIndex].nullable
-          && pointerStarCount(rawParameter.nativeType) == 1
+          && canonicalPointerDepth(
+            rawParameter.nativeType,
+            rawParameter.canonicalNativeType
+          ) == 1
         ) {
           inferredOwner = candidateIndex;
           inferredCount = inferredCount + 1;
@@ -4937,9 +5076,13 @@ export function normalizeForeignContracts(
       }
       nativeReturnType = "cstring";
     } else if (contract.resultRelease.byteLength > 0) {
+      const returnCanonical = optionalNativeType(
+        declarations.overloads[overloadIndex].returnCanonicalNativeType
+      );
       nativeReturnType = handleSourceTypeName(
         types,
         declarations.overloads[overloadIndex].returnNativeType,
+        returnCanonical,
         contract.returnNullable
       );
       if (nativeReturnType.byteLength == 0) {
@@ -4947,9 +5090,13 @@ export function normalizeForeignContracts(
       }
     } else {
       if (contract.resultOwnership == "borrowed") {
+        const returnCanonical = optionalNativeType(
+          declarations.overloads[overloadIndex].returnCanonicalNativeType
+        );
         nativeReturnType = handleSourceTypeName(
           types,
           declarations.overloads[overloadIndex].returnNativeType,
+          returnCanonical,
           contract.returnNullable
         );
         borrowedHandleResult = nativeReturnType.byteLength > 0;

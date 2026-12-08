@@ -626,6 +626,17 @@ function readHeader(
   )) {
     if (!constants.has(name)) constants.set(name, constant);
   }
+  // Clang desugars only top-level sugar, so a typedef handle such as
+  // CFStringRef, or a pointer to one, can arrive without a canonical spelling.
+  // Recover the struct pointer behind it; other typedefs keep their mapping.
+  const typedefHandleCanonical = (spelling: string): string | undefined => {
+    const match = /^(\w+)((?:\s*\*)?)$/.exec(
+      spelling.replace(/\b(?:_Nullable|_Nonnull|_Null_unspecified)\b/g, "").trim(),
+    );
+    const target = match ? explicitMacroCastTypes.get(match[1]!) : undefined;
+    if (!target || !/^(?:const\s+)?struct\s+\w+\s*\*$/.test(target)) return undefined;
+    return match![2] ? `${target}*` : target;
+  };
   const functionDeclarations = new Map<string, ForeignFunctionDeclaration>();
   visitWithNamespaces(root, (node, namespaces) => {
     if (node.kind !== "FunctionDecl" || !node.name || !node.type?.qualType) return;
@@ -636,7 +647,7 @@ function readHeader(
       const nativeName = qualifyNativeTypeSpelling(child.type!.qualType!, namespaces, imported.byCName);
       const canonicalNativeName = child.type!.desugaredQualType
         ? qualifyNativeTypeSpelling(child.type!.desugaredQualType, namespaces, imported.byCName)
-        : undefined;
+        : typedefHandleCanonical(child.type!.qualType!);
       return {
         name: child.name ?? null,
         type: { nativeName, canonicalNativeName },
@@ -664,7 +675,7 @@ function readHeader(
               namespaces,
               imported.byCName,
             )
-          : undefined,
+          : typedefHandleCanonical(returnTypeOf(cSignature)),
       },
       parameters,
       variadic: node.variadic === true,

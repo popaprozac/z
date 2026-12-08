@@ -1,0 +1,21 @@
+declare module "native-typedef-handles.h" {
+  export function z_typedef_text_create(allocator: null, text: _): _ | null {
+    deinit z_typedef_release;
+  }
+  export function z_typedef_text_length(in text: _): _;
+  export function z_typedef_text_spelled_length(in text: _): _;
+  export function z_typedef_buffer_create(capacity: _): _ | null {
+    deinit z_typedef_buffer_free;
+  }
+  export function z_typedef_buffer_open(
+    capacity: _,
+    out output: _ | null {
+      deinit z_typedef_buffer_free;
+    }
+  ): void throws _ {
+    success 0;
+  }
+  export function z_typedef_buffer_capacity(in buffer: _): _;
+  export function z_typedef_register(in in: _, scope: _, select: _): _;
+  export function z_typedef_released_count(): _;
+}

@@ -444,8 +444,15 @@ function validateReleaseContracts(
       const release = releaseKey ? functions.get(releaseKey) : null;
       const validRelease = release?.overloads.some((candidate) => {
         const released = candidate.parameters[0]?.type;
-        return candidate.parameters.length === 1
-          && released?.kind === "pointer"
+        if (candidate.parameters.length !== 1 || !released) return false;
+        // An untyped release (free, CFRelease) is named only by deinit and
+        // takes any handle C converts implicitly: `void *` drops no const.
+        const releasedSpelling = "cName" in released
+          ? released.cName.replace(/\b(?:_Nonnull|_Nullable|_Null_unspecified)\b/g, "").trim()
+          : "";
+        if (/^const\s+void\s*\*$/.test(releasedSpelling)) return true;
+        if (/^void\s*\*$/.test(releasedSpelling)) return !overload.returnType.identity.startsWith("const ");
+        return released.kind === "pointer"
           && released.ownership === "consuming"
           && released.identity === overload.returnType.identity;
       }) ?? false;

@@ -6871,6 +6871,59 @@ function main(): i32 {
   );
 }, 300_000);
 
+test("owns typedef handles with untyped releases and keyword-named native parameters natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const project = resolve(directory, "typedef-handle-project");
+  mkdirSync(project);
+  const source = resolve(project, "main.zs");
+  for (const fixtureName of [
+    "native-typedef-handles.zs",
+    "native-typedef-handles.h",
+    "native-typedef-handles.h.zd",
+  ]) {
+    writeFileSync(
+      resolve(project, fixtureName.endsWith(".zs") ? "main.zs" : fixtureName),
+      readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"),
+    );
+  }
+  writeFileSync(
+    resolve(project, "z.json"),
+    `${JSON.stringify({ target: { name: "typedef-handle-project", entry: "main.zs" } })}\n`,
+  );
+  const run = spawnSync(driver, ["run", source], {
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  // Every created handle is released: 3 texts through `const void *`, 2 buffers through `void *`.
+  assert.equal(run.stdout.split("\n").at(-2), "4 234 5 7 9 23");
+
+  const contractPath = resolve(project, "native-typedef-handles.h.zd");
+  const contractSource = readFileSync(contractPath, "utf8");
+  for (const [contract, expected] of [
+    [
+      contractSource.replace(
+        "  export function z_typedef_released_count(): _;",
+        "  export function z_typedef_released_count(): _;\n  export function z_typedef_release(move value: _): _;",
+      ),
+      /main\.zs:2:1: error: native Z declaration move parameter "value" of "z_typedef_release" is an untyped C pointer; name a release like this with deinit and leave it undeclared/,
+    ],
+    [
+      // `void *` would drop the handle's const.
+      contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_buffer_free;"),
+      /main\.zs:2:1: error: native handle deinit "z_typedef_buffer_free" consumes void \*, expected ZTypedefTextRef/,
+    ],
+  ] as const) {
+    writeFileSync(contractPath, contract);
+    const check = spawnSync(driver, ["check", source], {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    });
+    assert.equal(check.status, 1, check.stdout);
+    assert.match(check.stderr, expected);
+  }
+}, 300_000);
+
 test("compiles a multi-module Z application through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const applicationSource = resolve(
