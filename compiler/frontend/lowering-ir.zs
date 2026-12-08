@@ -10946,6 +10946,7 @@ function collectObjCPoolClosureCaptures(
   in expressions: Array<LoweredExpression>,
   in statements: Array<LoweredStatement>,
   start: usize,
+  statementStart: usize,
   useOffset: usize
 ): Array<LoweredClosureCapture> throws String {
   let captures = Array<LoweredClosureCapture>();
@@ -10974,7 +10975,23 @@ function collectObjCPoolClosureCaptures(
       0,
       expressions[index].value.byteLength
     );
-    let exists = false;
+    // A local, for...of, or match binding of the pool body's own.
+    let declaredInside = false;
+    let scanStatement = statementStart;
+    while (scanStatement < statements.length) {
+      if (
+        (statements[scanStatement].kind == LoweredStatementKind.localStatement
+          || statements[scanStatement].kind == LoweredStatementKind.forStatement)
+        && statements[scanStatement].name == captureName
+      ) declaredInside = true;
+      if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
+        for (const binding of statements[scanStatement].labels) {
+          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
+        }
+      }
+      scanStatement = scanStatement + 1;
+    }
+    let exists = declaredInside;
     for (const capture of captures) {
       if (capture.name == captureName) exists = true;
     }
@@ -27769,6 +27786,7 @@ function completeNativeClosureBlocks(
         expressions,
         statements,
         bodyExpressionStart,
+        bodyStatementStart,
         useOffset
       );
       for (const capture of captures) {
