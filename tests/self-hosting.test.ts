@@ -7911,7 +7911,7 @@ test("requests native worker cancellation and joins owned cleanup", () => {
         // and cancelling the worker cancels the hopped frame on main.
         assert.match(emission.stdout, /frame->child = z_stage1_async_hop_start\(task->executor, /);
         assert.match(emission.stdout, /z_stage1_async_cancel_from_thread\(hop->target, hop->child\.task\)/);
-        assert.match(emission.stdout, /z_stage1_sleep\(10\);/);
+        if (!fixture.endsWith("-match.zs")) assert.match(emission.stdout, /z_stage1_sleep\(10\);/);
       }
 
       const executable = resolve(directory, fixture.replace(/\.zs$/, ""));
@@ -7937,12 +7937,12 @@ test("requests native worker cancellation and joins owned cleanup", () => {
       // starts and is cancelled at its first suspension, or is withdrawn
       // before it starts: which one is a race between the two threads, and
       // both are correct. The first exercises the frame's cleanup and is the
-      // usual one (about 19 runs in 20), so it has to show up.
-      const outcomes: Record<string, [string, string]> = {
+      // usual one (about 19 runs in 20), so it has to show up. The match
+      // fixture waits on a channel until its arm has started, so it has only
+      // the first outcome.
+      const outcomes: Record<string, [string, string?]> = {
         "self-host-emit-thread-cancel-main.zs": ["entered main segment\nreleased pending main request\n", ""],
-        "self-host-emit-thread-cancel-main-match.zs": [
-          "entered match main segment\nreleased match payload frame\n", "released match payload frame\n",
-        ],
+        "self-host-emit-thread-cancel-main-match.zs": ["entered match main segment\nreleased match payload frame\n"],
         "self-host-emit-thread-cancel-main-while.zs": ["entered loop main segment\nreleased loop frame 1\n", ""],
       };
       // The first fixture cancels a worker that places nothing: one run.
@@ -7953,7 +7953,7 @@ test("requests native worker cancellation and joins owned cleanup", () => {
         assert.equal(execution.status, 0, execution.stderr);
         if (expected === undefined) continue;
         if (execution.stdout === expected[0]) sawStarted = true;
-        else assert.equal(execution.stdout, expected[1], fixture);
+        else assert.equal(execution.stdout, expected[1] ?? expected[0], fixture);
       }
       assert.ok(sawStarted, `${fixture}: the placed call never started before its cancellation`);
     }
