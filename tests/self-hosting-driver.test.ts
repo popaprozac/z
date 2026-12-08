@@ -3021,6 +3021,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "inner", "two", "outer", "else", "inside 112 100", "text one",
     "text else", "ownedArm made one | made else", "two", "else", "suspendedArm 2 0", "",
   ].join("\n"));
+  // A block closure inside an expression-bodied closure captures that
+  // closure's parameter. Stage 0 rejects function-typed parameters and
+  // closures that do not initialize a const, so the native output is recorded.
+  const enclosingParametersRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-enclosing-expression-parameters.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(enclosingParametersRun.status, 0, enclosingParametersRun.stderr);
+  assert.equal(enclosingParametersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "read item moved owned 4\n");
+  // A generic class's constructor, methods, and deinit call generic callees
+  // with its type parameter; only those bodies name the callee instances.
+  // Stage 0 never generates them, so the native output is recorded.
+  const instanceBodyCallsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-instance-body-calls.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(instanceBodyCallsRun.status, 0, instanceBodyCallsRun.stderr);
+  assert.equal(instanceBodyCallsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "5 6 7 1\nreleased 1\n");
   // A constructor that throws, called from an async function's frame.
   const asyncConstructorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-throwing-constructor.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",

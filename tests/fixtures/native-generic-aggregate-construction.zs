@@ -57,6 +57,16 @@ class Outer<T> {
   }
 }
 
+// `new` that infers its type arguments: from a constructor's parameter, and
+// from a synthesized initializer's literal or destination.
+class Tagged<T> {
+  value: T;
+
+  constructor(value: T) {
+    this.value = value;
+  }
+}
+
 function measure<U>(value: U): usize {
   const held = new Cell<U>({ value: value });
   const boxed = Box<Cell<U>>({ value: held });
@@ -123,5 +133,10 @@ function main(): i32 {
   const first = describe("text", "first");
   const second = describe(7, "second");
   console.log(`${outerCount} ${first} ${second}`);
+  const tagged = new Tagged("tagged");
+  let cells = Array<Cell<i32>>();
+  cells.push(new Cell({ value: 4 }));
+  const inferred = new Cell({ value: "inferred" });
+  console.log(`${tagged.value} ${cells[0].value} ${inferred.value}`);
   return 0;
 }

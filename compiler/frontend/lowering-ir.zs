@@ -505,6 +505,11 @@ export struct LoweredExpression {
   closureParameterModes: Array<String> = Array<String>();
   closureParameterTypes: Array<LoweredType> = Array<LoweredType>();
   closureParameterLiveFlags: Array<String> = Array<String>();
+  // A block closure written in expression-bodied closures: their parameters,
+  // outermost first, with their modes. The block may capture them, though no
+  // block or function scope declares them.
+  closureEnclosingParameters: Array<LoweredClosureCapture> = Array<LoweredClosureCapture>();
+  closureEnclosingParameterModes: Array<String> = Array<String>();
   closureCaptureModes: Array<String> = Array<String>();
   // Nonempty entries identify a capture of an enclosing closure parameter.
   // These lexical bindings are not enclosing function locals or parameters.
@@ -2900,7 +2905,8 @@ function consumerSpelledArguments(
 function collectGenericFunctionUses(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph,
-  in genericMethodUses: Array<LoweredGenericMethodUse>
+  in genericMethodUses: Array<LoweredGenericMethodUse>,
+  in genericStructUses: Array<LoweredGenericStructUse>
 ): Array<LoweredGenericFunctionUse> throws String {
   let uses = Array<LoweredGenericFunctionUse>();
   let consumerModuleIndex: usize = 0;
@@ -3036,6 +3042,13 @@ function collectGenericFunctionUses(
     }
   }
 
+  const instanceBodyCalls = genericInstanceBodyCalls(parsed, graph, genericStructUses);
+  for (const call of instanceBodyCalls) {
+    const resolution = view graph.modules[call.ownerModuleIndex].semanticEvidence.callResolutions[call.resolutionIndex];
+    if (resolution.kind != "function") continue;
+    try appendGenericFunctionUse(graph, call.consumerModuleIndex, call.ownerModuleIndex, resolution,
+      call.arguments, inout uses);
+  }
   // Close the demand graph. A generic body may call another generic function
   // with its own type parameter; substitute the concrete outer demand and add
   // the resulting callee specialization. Recursion naturally deduplicates.
@@ -3297,12 +3310,90 @@ function collectGenericMethodUses(
   return uses;
 }
 
+// A call in an ordinary body of a demanded generic aggregate instance: a
+// method without type parameters of its own, the constructor, or the deinit.
+// Holder<T>.first calling make<T> demands make<Todo> for Holder<Todo>. A
+// generic method's own demand covers that method's body.
+struct LoweredInstanceBodyCall {
+  ownerModuleIndex: usize;
+  consumerModuleIndex: usize;
+  resolutionIndex: usize;
+  arguments: Array<String>;
+}
+
+function aggregateInstanceBodyContains(
+  in aggregate: AggregateDeclaration,
+  in resolution: ModuleCallResolution
+): boolean {
+  for (const method of aggregate.methods) {
+    if (method.typeParameters.length == 0 && bodyContainsCallResolution(method.body, resolution)) return true;
+  }
+  match (in aggregate.constructorDeclaration) {
+    some(initializer) => if (bodyContainsCallResolution(initializer.body, resolution)) return true;
+    none => {}
+  }
+  match (in aggregate.deinitializer) {
+    some(deinitializer) => if (bodyContainsCallResolution(deinitializer.body, resolution)) return true;
+    none => {}
+  }
+  return false;
+}
+
+function genericInstanceBodyCalls(
+  in parsed: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  in structs: Array<LoweredGenericStructUse>
+): Array<LoweredInstanceBodyCall> {
+  let calls = Array<LoweredInstanceBodyCall>();
+  for (const use of structs) {
+    if (use.ownerModuleIndex >= parsed.length) continue;
+    for (const aggregate of parsed[use.ownerModuleIndex].program.aggregates) {
+      if (aggregate.name != use.ownerName || aggregate.typeParameters.length == 0) continue;
+      // An aggregate use spells its arguments as its consumer does; the body
+      // names types as its owner module does.
+      const ownerArguments = ownerSpelledArguments(graph, use.consumerModuleIndex, use.ownerModuleIndex, use.typeArguments);
+      let substitutions = Array<NativeValueBinding>();
+      let parameterIndex: usize = 0;
+      while (parameterIndex < aggregate.typeParameters.length && parameterIndex < ownerArguments.length) {
+        addValueBinding(inout substitutions, aggregate.typeParameters[parameterIndex].name, ownerArguments[parameterIndex]);
+        parameterIndex = parameterIndex + 1;
+      }
+      const resolutions = view graph.modules[use.ownerModuleIndex].semanticEvidence.callResolutions;
+      let resolutionIndex: usize = 0;
+      while (resolutionIndex < resolutions.length) {
+        if (
+          resolutions[resolutionIndex].callableTypeParameterCount > 0
+          && aggregateInstanceBodyContains(aggregate, resolutions[resolutionIndex])
+        ) {
+          calls.push(LoweredInstanceBodyCall({
+            ownerModuleIndex: use.ownerModuleIndex,
+            consumerModuleIndex: use.consumerModuleIndex,
+            resolutionIndex,
+            arguments: consumerSpelledArguments(graph, use.ownerModuleIndex, use.consumerModuleIndex,
+              resolutions[resolutionIndex].typeArguments, substitutions),
+          }));
+        }
+        resolutionIndex = resolutionIndex + 1;
+      }
+    }
+  }
+  return calls;
+}
+
 function closeGenericMethodDemandGraph(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph,
   in functionUses: Array<LoweredGenericFunctionUse>,
+  in structUses: Array<LoweredGenericStructUse>,
   inout methodUses: Array<LoweredGenericMethodUse>
 ): void throws String {
+  const instanceBodyCalls = genericInstanceBodyCalls(parsed, graph, structUses);
+  for (const call of instanceBodyCalls) {
+    const resolution = view graph.modules[call.ownerModuleIndex].semanticEvidence.callResolutions[call.resolutionIndex];
+    if (resolution.kind != "method" && resolution.kind != "staticMethod") continue;
+    try appendGenericMethodUseForResolution(graph, call.consumerModuleIndex, resolution, call.arguments,
+      inout methodUses);
+  }
   for (const functionUse of functionUses) {
     const ownerModuleIndex = functionUse.ownerModuleIndex;
     if (ownerModuleIndex >= parsed.length) {
@@ -12480,6 +12571,35 @@ function reorderClassConstructionFields(
   labels = move orderedLabels;
 }
 
+// `new Box(...)` that inferred its type arguments names only the generic.
+// The checker recorded the instance it builds: on the constructor call, or on
+// the object literal of a synthesized initializer.
+function newExpressionTypeName(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): String {
+  const named = view tree.nodes[index].value;
+  let instance = Option<String>.none;
+  if (resolvedCallKind(evidence, tree, index) == "constructor") {
+    instance = resolvedCallReturnTypeName(evidence, tree, index);
+  } else if (tree.nodes[index].children.length == 1) {
+    const literal = tree.nodes[index].children[0];
+    const constructed = evidenceResolutionAt(evidence, constructedTypeKey(tree.nodes[literal].offset));
+    if (constructed < evidence.expressionResolutions.length) {
+      instance = Option.some(copy evidence.expressionResolutions[constructed].typeName);
+    }
+  }
+  match (in instance) {
+    some(name) => match (genericTypeShape(name)) {
+      some(generic) => if (generic.base == named) return copy name;
+      none => {}
+    }
+    none => {}
+  }
+  return copy named;
+}
+
 function staticallyResolvedExpressionTypeName(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -12605,10 +12725,7 @@ function staticallyResolvedExpressionTypeName(
     }
   }
   if (tree.nodes[index].kind == ExpressionKind.newExpression) {
-    return Option.some(tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    ));
+    return Option.some(newExpressionTypeName(evidence, tree, index));
   }
   if (
     tree.nodes[index].kind == ExpressionKind.callExpression
@@ -15069,11 +15186,9 @@ function lowerExpressionNode(
     );
   }
   if (tree.nodes[index].kind == ExpressionKind.newExpression) {
-    let className = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    match (importedStructTarget(importedTypes, tree.nodes[index].value)) {
+    const constructedName = newExpressionTypeName(evidence, tree, index);
+    let className = copy constructedName;
+    match (importedStructTarget(importedTypes, constructedName)) {
       some(target) => {
         className = move target;
       }
@@ -15082,7 +15197,7 @@ function lowerExpressionNode(
     const classType = try lowerModuleTypeName(
       program,
       importedTypes,
-      tree.nodes[index].value
+      constructedName
     );
     if (classType.kind == LoweredTypeKind.taskScopeType) {
       if (tree.nodes[index].children.length != 0) {
@@ -15197,7 +15312,7 @@ function lowerExpressionNode(
       match (fieldTypeNameForOwner(
         program,
         importedTypes,
-        tree.nodes[index].value,
+        constructedName,
         fieldName
       )) {
         some(name) => fieldType = move name;
@@ -15241,7 +15356,7 @@ function lowerExpressionNode(
       program,
       importedTypes,
       className,
-      tree.nodes[index].value,
+      constructedName,
       inout children,
       inout labels
     );
@@ -22008,7 +22123,7 @@ function traitImplementorType(
     none => {}
   }
   if (!constructionTyped && tree.nodes[index].kind == ExpressionKind.newExpression) {
-    actualType = Option.some(copy tree.nodes[index].value);
+    actualType = Option.some(newExpressionTypeName(evidence, tree, index));
   } else if (!constructionTyped && tree.nodes[index].kind == ExpressionKind.callExpression
     && tree.nodes[index].children.length > 0) {
     const callee = tree.nodes[index].children[0];
@@ -22665,6 +22780,37 @@ function lowerExpressionExpected(
             }
           }
           callableParameter = callableParameter + 1;
+        }
+        // A block closure in the body is completed later, apart from this
+        // tree; it learns these parameters here. Outer closures stamp after
+        // inner ones, so theirs go first.
+        let stamped = bodyStart;
+        while (stamped < output.length) {
+          if (output[stamped].kind == LoweredExpressionKind.closureValue
+            && output[stamped].closureBlockBody && !output[stamped].closureBodyLowered) {
+            let enclosing = Array<LoweredClosureCapture>();
+            let enclosingModes = Array<String>();
+            let stampedParameter: usize = 0;
+            while (stampedParameter < parameterNames.length) {
+              const type = try lowerModuleTypeName(program, importedTypes, signature.parameterTypes[stampedParameter]);
+              const owned = moduleTypeNeedsCleanup(program, importedTypes, type);
+              enclosing.push(LoweredClosureCapture({
+                name: copy parameterNames[stampedParameter], type, owned,
+                mutableBinding: signature.parameterModes[stampedParameter] == "inout",
+              }));
+              enclosingModes.push(copy signature.parameterModes[stampedParameter]);
+              stampedParameter = stampedParameter + 1;
+            }
+            for (const inner of output[stamped].closureEnclosingParameters) {
+              enclosing.push(copy inner);
+            }
+            for (const innerMode of output[stamped].closureEnclosingParameterModes) {
+              enclosingModes.push(copy innerMode);
+            }
+            output[stamped].closureEnclosingParameters = move enclosing;
+            output[stamped].closureEnclosingParameterModes = move enclosingModes;
+          }
+          stamped = stamped + 1;
         }
         let captureNames = Array<String>();
         let captureTypes = Array<LoweredType>();
@@ -27030,6 +27176,52 @@ function completeClosureBlockBody(
   expressions[expressionIndex].statements = move loweredStatements;
 }
 
+// The environment of a block closure reads an enclosing expression closure's
+// parameter in that closure's body, which marked its own reads before this
+// block existed: mark these the same way, and let a move of a by-value
+// parameter clear that closure's live flag.
+function markEnclosingParameterEnvironment(
+  closure: usize,
+  inout expressions: Array<LoweredExpression>,
+  in statements: Array<LoweredStatement>
+): void throws String {
+  const enclosing = copy expressions[closure].closureEnclosingParameters;
+  if (enclosing.length == 0) return;
+  const modes = copy expressions[closure].closureEnclosingParameterModes;
+  let flags = Array<LoweredLiveFlag>();
+  let parameter: usize = 0;
+  while (parameter < enclosing.length) {
+    if (modes[parameter] == "value" && enclosing[parameter].owned) {
+      flags.push(LoweredLiveFlag({
+        owner: copy enclosing[parameter].name, name: ownerLiveFlag(enclosing[parameter].name), parameter: true,
+      }));
+    }
+    parameter = parameter + 1;
+  }
+  const emptyLocals = Array<String>();
+  const environment = copy expressions[closure].children;
+  for (const stored of environment) {
+    let uses = Array<usize>();
+    try collectCallableExpressionUses(expressions, statements, stored, emptyLocals, inout uses, false);
+    for (const use of uses) {
+      // The innermost closure's parameter of a name is the one in scope.
+      let mode = "";
+      parameter = 0;
+      while (parameter < enclosing.length) {
+        if (enclosing[parameter].name == expressions[use].value) mode = copy modes[parameter];
+        parameter = parameter + 1;
+      }
+      if (mode.byteLength == 0) continue;
+      if (!expressionHasLabel(expressions[use], "closure-parameter")) expressions[use].labels.push("closure-parameter");
+      if (mode != "value") expressions[use].kind = LoweredExpressionKind.parameterValue;
+    }
+    if (flags.length > 0) {
+      attachMoveLiveFlagsRange(inout expressions, flags, stored, stored + 1);
+      markWorkerOwnedMoveRange(inout expressions, stored, stored + 1);
+    }
+  }
+}
+
 function completeNativeClosureBlocks(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -27119,6 +27311,13 @@ function completeNativeClosureBlocks(
       // Recursive statement lowering can revisit the enclosing expression
       // array. Source statement indices must be translated exactly once.
       expressions[expressionIndex].closureBodyLowered = true;
+      // Parameters of expression-bodied closures around it are in scope.
+      let blockContext = copy enclosingContext;
+      for (const parameter of expressions[expressionIndex].closureEnclosingParameters) {
+        let hint = copy parameter;
+        hint.scopeStatementStart = statements.length;
+        blockContext.parameters.push(move hint);
+      }
       if (expressions[expressionIndex].closureReturnBody.length > 0) {
         // An expression body that propagates with `try` lowers as
         // `{ return <body>; }`, a statement added to a copy of the arena,
@@ -27126,11 +27325,12 @@ function completeNativeClosureBlocks(
         const bodyArena = closureReturnArena(arena, expressions[expressionIndex].closureReturnBody[0]);
         expressions[expressionIndex].statements = Array<usize>(bodyArena.nodes.length - 1);
         try completeClosureBlockBody(program, importedTypes, evidence, bodyArena, ownerName,
-          enclosingContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
+          blockContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
       } else {
         try completeClosureBlockBody(program, importedTypes, evidence, arena, ownerName,
-          enclosingContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
+          blockContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
       }
+      try markEnclosingParameterEnvironment(expressionIndex, inout expressions, statements);
       expressionIndex = expressionIndex + 1;
       continue;
     }
@@ -43153,16 +43353,19 @@ function closeGenericBodyStructDemands(
 function collectGenericDemands(in parsed: Array<ParsedModule>, in graph: ModuleGraph): LoweredGenericDemands throws String {
   let structs = collectGenericStructUses(parsed, graph);
   let methods = try collectGenericMethodUses(parsed, graph);
-  let functions = try collectGenericFunctionUses(parsed, graph, methods);
+  let functions = try collectGenericFunctionUses(parsed, graph, methods, structs);
   let changed = true;
   while (changed) {
     const methodCount = methods.length;
     const functionCount = functions.length;
-    try closeGenericMethodDemandGraph(parsed, graph, functions, inout methods);
-    functions = try collectGenericFunctionUses(parsed, graph, methods);
-    changed = methods.length != methodCount || functions.length != functionCount;
+    const structCount = structs.length;
+    try closeGenericMethodDemandGraph(parsed, graph, functions, structs, inout methods);
+    functions = try collectGenericFunctionUses(parsed, graph, methods, structs);
+    // An aggregate instance a generic body builds has bodies of its own.
+    try closeGenericBodyStructDemands(parsed, graph, functions, methods, inout structs);
+    changed = methods.length != methodCount || functions.length != functionCount
+      || structs.length != structCount;
   }
-  try closeGenericBodyStructDemands(parsed, graph, functions, methods, inout structs);
   return LoweredGenericDemands({ structs, methods, functions });
 }
 
