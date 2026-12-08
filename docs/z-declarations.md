@@ -250,7 +250,7 @@ still use the Stage-0 compiler.
 | --- | --- | --- |
 | `declare module "header"` | Bind this contract to one imported header | Specifier and resolved header must match |
 | `lifetime name;` | Name runtime-owned native storage whose validity can span several values or calls | Compile-time-only `.zd` identity. It emits no storage and is not ordinary Z lifetime syntax |
-| `export function name(...)` | Refine an existing native function | Name, parameter count/order, and native types come from Clang |
+| `export function name(...)` | Refine an existing native function | Name, parameter count/order, and native types come from Clang. Native names keep their header spelling even when it is a Z keyword, such as `scope: _` or `in in: _` |
 | `export function Type.method(...)` | Refine an existing Objective-C method | The class, selector base name, parameter names, and types must match Clang; static and instance methods share this declaration shape |
 | `export type Name { ... }` | Refine an existing C record resource or C++/generated value type | C resources use `move; deinit release;`; Clang proves C++ lifecycle operations |
 | `discriminant tag { ... }` in a C union type | Define the native tag member used for checked borrowed matching | The target must be an imported union and `tag` must be an integer scalar or nominal enum member |
@@ -443,6 +443,21 @@ released—but its owner is determined by location:
 `deinit` does not guess ownership. The surrounding result, output, native value,
 or escaping callback contract must establish an owner first.
 
+A handle's release takes the handle's own C type or an untyped pointer.
+`const void *` takes any handle, as `CFRelease(CFTypeRef)` does; `void *`, as
+`free` takes, accepts only a handle whose pointee is not `const`. An untyped
+release is named by `deinit` only and is not itself declared, because no single
+Z type fits its parameter:
+
+```zs
+declare module "CoreText/CoreText.h" {
+  export function CFStringCreateWithCString(alloc: null, cStr: _, encoding: _): _ | null {
+    deinit CFRelease;
+  }
+  export function CTFontManagerRegisterFontsForURL(in fontURL: _, scope: _, error: null): _;
+}
+```
+
 ## Ordinary byte buffers
 
 A native pointer and its adjacent length are one logical value in safe Z:
@@ -573,6 +588,7 @@ These are semantic mappings, not textual rewrites:
 | C mutable `T *` input | `inout value: _` | Exclusive mutable call borrow |
 | C `T **` output | `out value: _` plus optional `deinit` | Definitely initialized owned result |
 | C opaque returned handle | Return `_ \| null { deinit close; }` | Nullable owned handle with deterministic cleanup |
+| C pointer typedef handle (`CFStringRef`, `CGContextRef`) | Return `_ \| null { deinit CFRelease; }` | The typedef names the Z handle; other spellings of the same C pointer type, including `T *` outputs, are the same handle |
 | C borrowed opaque handle | Return `_ \| null { borrowed; }` | Exact header-derived pointer identity as a nullable local view; null-check and pass to `in`, but do not store, capture, return, consume, or lift into owned `Option` storage |
 | C child pointer borrowed from a handle | Return `_ \| null { borrowed from owner; }` | Owner-provenanced nullable view; it may be forwarded as `Option<view T>`, while the owner remains immovable and live for every use |
 | Pointer-bearing discriminated-union payload | `lifetime storage;`, an `export type` field `project ... { borrowed from storage; }`, and `invalidates storage;` on replacing calls | View-only native payload: safe fields plus the contracted borrowed text projection are readable without allocation; raw pointers and by-value use remain unavailable |

@@ -164,7 +164,7 @@ function isWhitespace(byte: u8): boolean {
   return byte == 9 || byte == 10 || byte == 11 || byte == 12 || byte == 13 || byte == 32;
 }
 
-function keywordKind(in text: String): Option<TokenKind> {
+export function keywordKind(in text: String): Option<TokenKind> {
   if (text == "import") return Option.some(TokenKind.importKeyword);
   if (text == "export") return Option.some(TokenKind.exportKeyword);
   if (text == "internal") return Option.some(TokenKind.internalKeyword);

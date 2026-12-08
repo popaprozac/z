@@ -228,12 +228,22 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
     if (token.kind !== "identifier") fail(token, `expected ${description} in Z declaration file, found ${JSON.stringify(token.text)}`);
     return take();
   };
+  // A native name is a C, C++, or Objective-C identifier, so it may be spelled
+  // like a Z keyword (`scope`, `select`). It never becomes a Z binding.
+  const expectNativeName = (description: string): Token => {
+    const token = peek();
+    const keyword = token.kind === token.text && /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.text);
+    if (token.kind !== "identifier" && !keyword) {
+      fail(token, `expected ${description} in Z declaration file, found ${JSON.stringify(token.text)}`);
+    }
+    return take();
+  };
   const parseQualifiedName = (): { readonly name: string; readonly location: SourceLocation } => {
-    const first = expectIdentifier("a native declaration name");
+    const first = expectNativeName("a native declaration name");
     let name = first.text;
     while (at(".")) {
       take();
-      name += `.${expectIdentifier("a native declaration name after `.`").text}`;
+      name += `.${expectNativeName("a native declaration name after `.`").text}`;
     }
     return { name, location: first.location };
   };
@@ -336,17 +346,17 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       if (at("data")) {
         if (data) fail(fact, `projection ${JSON.stringify(name.text)} cannot declare native data more than once`);
         dataKeyword = take();
-        data = expectIdentifier("a native buffer parameter after `data`");
+        data = expectNativeName("a native buffer parameter after `data`");
         expectText(";");
         continue;
       }
       if (at("length")) {
         if (factors) fail(fact, `projection ${JSON.stringify(name.text)} cannot declare native length more than once`);
         lengthKeyword = take();
-        factors = [expectIdentifier("a native length parameter after `length`")];
+        factors = [expectNativeName("a native length parameter after `length`")];
         while (at("*")) {
           take();
-          factors.push(expectIdentifier("a native length factor after `*`"));
+          factors.push(expectNativeName("a native length factor after `*`"));
         }
         expectText(";");
         continue;
@@ -373,8 +383,11 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
   };
   const parseParameter = (): ContractParameter => {
     let mode: ContractParameter["mode"] = "value";
-    if (["in", "inout", "out", "move"].includes(peek().text)) mode = take().text as ContractParameter["mode"];
-    const name = expectIdentifier("a native parameter name");
+    // `in: _` declares a native parameter named `in`; a mode is followed by the name.
+    if (["in", "inout", "out", "move"].includes(peek().text) && tokens[index + 1]?.text !== ":") {
+      mode = take().text as ContractParameter["mode"];
+    }
+    const name = expectNativeName("a native parameter name");
     expectText(":");
     const nullOnly = at("null");
     let explicitType: "cstring" | "clong" | null = null;
@@ -387,7 +400,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       explicitType = token.text as "cstring" | "clong";
       type = { nullable: false, location: token.location };
     } else if (!at("_")) {
-      const token = expectIdentifier("`_`, a supported C ABI type, or a header constant");
+      const token = expectNativeName("`_`, a supported C ABI type, or a header constant");
       literal = token.text;
       type = { nullable: false, location: token.location };
     } else {
@@ -405,7 +418,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         if (at("fixed")) {
           if (fixed) fail(contract, `foreign parameter ${JSON.stringify(name.text)} cannot declare more than one fixed native value`);
           take();
-          const expression = expectIdentifier("a header-defined fixed native value");
+          const expression = expectNativeName("a header-defined fixed native value");
           fixed = expression.text;
           fixedLocation = contract.location;
           fixedValueLocation = expression.location;
@@ -516,7 +529,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
   };
   const parseUnionDiscriminant = (): ForeignUnionDiscriminantContract => {
     const start = expectText("discriminant");
-    const member = expectIdentifier("a native union discriminator member");
+    const member = expectNativeName("a native union discriminator member");
     expectText("{");
     const variants: ForeignUnionDiscriminantContract["variants"][number][] = [];
     const names = new Set<string>();
@@ -543,13 +556,13 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         if (at("member")) {
           const fact = take();
           if (nativeMember) fail(fact, `discriminated-union variant ${JSON.stringify(name.text)} cannot declare more than one native member`);
-          nativeMember = expectIdentifier("a native union member after `member`");
+          nativeMember = expectNativeName("a native union member after `member`");
           expectText(";");
           continue;
         }
         if (at("when")) {
           take();
-          const value = expectIdentifier("a header constant after `when`");
+          const value = expectNativeName("a header constant after `when`");
           if (values.has(value.text)) fail(value, `native discriminator value ${JSON.stringify(value.text)} is already assigned to another variant`);
           values.add(value.text);
           whenValues.push(value);
@@ -795,7 +808,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         if (at("async")) {
           if (asyncCallback) fail(contract, `foreign function ${JSON.stringify(name)} cannot declare more than one async callback`);
           asyncLocation = take().location;
-          const callback = expectIdentifier("a terminal callback parameter name after `async`");
+          const callback = expectNativeName("a terminal callback parameter name after `async`");
           asyncCallback = callback.text;
           asyncCallbackLocation = callback.location;
           if (at(";")) {
@@ -852,7 +865,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         }
         if (at("callback")) {
           take();
-          const callback = expectIdentifier("a native callback parameter name");
+          const callback = expectNativeName("a native callback parameter name");
           if (callbacks.some((entry) => entry.parameter === callback.text)) {
             fail(callback, `foreign function ${JSON.stringify(name)} cannot declare callback ${JSON.stringify(callback.text)} more than once`);
           }
@@ -893,7 +906,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
                   let mode: "value" | "in" = "value";
                   if (at("in")) { take(); mode = "in"; }
                   else if (at("inout") || at("out") || at("move")) fail(peek(), "selector callback parameters support value or in capabilities only");
-                  const parameter = expectIdentifier("a selector callback parameter name");
+                  const parameter = expectNativeName("a selector callback parameter name");
                   if (parameters.some((entry) => entry.name === parameter.text)) fail(parameter, `duplicate selector callback parameter ${JSON.stringify(parameter.text)}`);
                   expectText(":");
                   const type = expectIdentifier("an explicit selector callback type");
@@ -913,14 +926,14 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
                 expectText(";");
                 continue;
               }
-              nativeType = expectIdentifier("a native callback typedef name");
+              nativeType = expectNativeName("a native callback typedef name");
               expectText(";");
               continue;
             }
             if (at("target")) {
               if (target) fail(callbackFact, `callback ${JSON.stringify(callback.text)} cannot declare target more than once`);
               take();
-              target = expectIdentifier("a native object parameter name after target");
+              target = expectNativeName("a native object parameter name after target");
               expectText(";");
               continue;
             }
@@ -929,9 +942,9 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
               take();
               if (at("option")) {
                 take();
-                contextOption = expectIdentifier("a native context option constant");
+                contextOption = expectNativeName("a native context option constant");
               } else {
-                context = expectIdentifier("a native callback context parameter name");
+                context = expectNativeName("a native callback context parameter name");
               }
               expectText(";");
               continue;
@@ -939,7 +952,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
             if (at("owner")) {
               if (callbackOwner) fail(callbackFact, `callback ${JSON.stringify(callback.text)} cannot declare more than one owner`);
               take();
-              callbackOwner = expectIdentifier("an owner parameter name");
+              callbackOwner = expectNativeName("an owner parameter name");
               expectText(";");
               continue;
             }
@@ -967,7 +980,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
             if (at("deinit")) {
               if (callbackRelease) fail(callbackFact, `callback ${JSON.stringify(callback.text)} cannot declare more than one deinit parameter`);
               take();
-              callbackRelease = expectIdentifier("a native callback release parameter name");
+              callbackRelease = expectNativeName("a native callback release parameter name");
               expectText(";");
               continue;
             }
@@ -1066,7 +1079,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
           resultOwnershipLocation = contract.location;
           if (resultOwnership === "borrowed" && at("from")) {
             take();
-            const owner = expectIdentifier("an owner parameter name after `borrowed from`");
+            const owner = expectNativeName("an owner parameter name after `borrowed from`");
             resultBorrowedFrom = owner.text;
             resultBorrowedFromLocation = owner.location;
           }
@@ -1075,7 +1088,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         }
         if (at("invalidates")) {
           const invalidatesToken = take();
-          const parameter = expectIdentifier("an owner parameter name after `invalidates`");
+          const parameter = expectNativeName("an owner parameter name after `invalidates`");
           if (invalidates.some((candidate) => candidate.parameter === parameter.text)) {
             fail(parameter, `foreign function ${JSON.stringify(name)} cannot invalidate parameter ${JSON.stringify(parameter.text)} more than once`);
           }
