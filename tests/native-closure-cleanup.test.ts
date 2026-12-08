@@ -99,7 +99,7 @@ for (const [fixture, expected] of [
   ["weak-array-storage.zs", "released observed item\n"],
   ["parenthesized-conditional-arms.zs", ""],
   ["nested-owned-callback-assignment.zs", "token\nrealm\nclosed pending\n"],
-  ["closure-parameter-captures.zs", "owned parameter\nupdated parameter\n42\nouter parameter\n"],
+  ["closure-parameter-captures.zs", "owned parameter\nupdated parameter\n42\nouter parameter\naccent\n"],
   ["weak-inline-receiver.zs", "released owner\n"],
   ["weak-temporary-transfer.zs", "released item\n"],
   ["embedded-constant-inference.zs", ""],
