@@ -6003,6 +6003,18 @@ function requireThreadSpawnClassCapture(
             reason = `: ${captureType} has mutable field "${field.name}"`;
           }
         }
+        // A main-isolated callable field gave the class main lifecycle above.
+        for (const field of signature.fields) {
+          if (reason.byteLength > 0) continue;
+          match (nativeFunctionSignature(field.typeName)) {
+            some(callable) => {
+              if (callable.threadContract.byteLength == 0) {
+                reason = `: ${captureType}.${field.name} contains an executor-local function value`;
+              }
+            }
+            none => {}
+          }
+        }
       }
       if (reason.byteLength == 0) return;
       throw codedModuleResolutionError(
