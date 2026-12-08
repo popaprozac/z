@@ -505,6 +505,11 @@ export struct LoweredExpression {
   closureParameterModes: Array<String> = Array<String>();
   closureParameterTypes: Array<LoweredType> = Array<LoweredType>();
   closureParameterLiveFlags: Array<String> = Array<String>();
+  // A block closure written in expression-bodied closures: their parameters,
+  // outermost first, with their modes. The block may capture them, though no
+  // block or function scope declares them.
+  closureEnclosingParameters: Array<LoweredClosureCapture> = Array<LoweredClosureCapture>();
+  closureEnclosingParameterModes: Array<String> = Array<String>();
   closureCaptureModes: Array<String> = Array<String>();
   // Nonempty entries identify a capture of an enclosing closure parameter.
   // These lexical bindings are not enclosing function locals or parameters.
@@ -22776,6 +22781,37 @@ function lowerExpressionExpected(
           }
           callableParameter = callableParameter + 1;
         }
+        // A block closure in the body is completed later, apart from this
+        // tree; it learns these parameters here. Outer closures stamp after
+        // inner ones, so theirs go first.
+        let stamped = bodyStart;
+        while (stamped < output.length) {
+          if (output[stamped].kind == LoweredExpressionKind.closureValue
+            && output[stamped].closureBlockBody && !output[stamped].closureBodyLowered) {
+            let enclosing = Array<LoweredClosureCapture>();
+            let enclosingModes = Array<String>();
+            let stampedParameter: usize = 0;
+            while (stampedParameter < parameterNames.length) {
+              const type = try lowerModuleTypeName(program, importedTypes, signature.parameterTypes[stampedParameter]);
+              const owned = moduleTypeNeedsCleanup(program, importedTypes, type);
+              enclosing.push(LoweredClosureCapture({
+                name: copy parameterNames[stampedParameter], type, owned,
+                mutableBinding: signature.parameterModes[stampedParameter] == "inout",
+              }));
+              enclosingModes.push(copy signature.parameterModes[stampedParameter]);
+              stampedParameter = stampedParameter + 1;
+            }
+            for (const inner of output[stamped].closureEnclosingParameters) {
+              enclosing.push(copy inner);
+            }
+            for (const innerMode of output[stamped].closureEnclosingParameterModes) {
+              enclosingModes.push(copy innerMode);
+            }
+            output[stamped].closureEnclosingParameters = move enclosing;
+            output[stamped].closureEnclosingParameterModes = move enclosingModes;
+          }
+          stamped = stamped + 1;
+        }
         let captureNames = Array<String>();
         let captureTypes = Array<LoweredType>();
         let captureSourceModes = Array<String>();
@@ -27140,6 +27176,52 @@ function completeClosureBlockBody(
   expressions[expressionIndex].statements = move loweredStatements;
 }
 
+// The environment of a block closure reads an enclosing expression closure's
+// parameter in that closure's body, which marked its own reads before this
+// block existed: mark these the same way, and let a move of a by-value
+// parameter clear that closure's live flag.
+function markEnclosingParameterEnvironment(
+  closure: usize,
+  inout expressions: Array<LoweredExpression>,
+  in statements: Array<LoweredStatement>
+): void throws String {
+  const enclosing = copy expressions[closure].closureEnclosingParameters;
+  if (enclosing.length == 0) return;
+  const modes = copy expressions[closure].closureEnclosingParameterModes;
+  let flags = Array<LoweredLiveFlag>();
+  let parameter: usize = 0;
+  while (parameter < enclosing.length) {
+    if (modes[parameter] == "value" && enclosing[parameter].owned) {
+      flags.push(LoweredLiveFlag({
+        owner: copy enclosing[parameter].name, name: ownerLiveFlag(enclosing[parameter].name), parameter: true,
+      }));
+    }
+    parameter = parameter + 1;
+  }
+  const emptyLocals = Array<String>();
+  const environment = copy expressions[closure].children;
+  for (const stored of environment) {
+    let uses = Array<usize>();
+    try collectCallableExpressionUses(expressions, statements, stored, emptyLocals, inout uses, false);
+    for (const use of uses) {
+      // The innermost closure's parameter of a name is the one in scope.
+      let mode = "";
+      parameter = 0;
+      while (parameter < enclosing.length) {
+        if (enclosing[parameter].name == expressions[use].value) mode = copy modes[parameter];
+        parameter = parameter + 1;
+      }
+      if (mode.byteLength == 0) continue;
+      if (!expressionHasLabel(expressions[use], "closure-parameter")) expressions[use].labels.push("closure-parameter");
+      if (mode != "value") expressions[use].kind = LoweredExpressionKind.parameterValue;
+    }
+    if (flags.length > 0) {
+      attachMoveLiveFlagsRange(inout expressions, flags, stored, stored + 1);
+      markWorkerOwnedMoveRange(inout expressions, stored, stored + 1);
+    }
+  }
+}
+
 function completeNativeClosureBlocks(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -27229,6 +27311,13 @@ function completeNativeClosureBlocks(
       // Recursive statement lowering can revisit the enclosing expression
       // array. Source statement indices must be translated exactly once.
       expressions[expressionIndex].closureBodyLowered = true;
+      // Parameters of expression-bodied closures around it are in scope.
+      let blockContext = copy enclosingContext;
+      for (const parameter of expressions[expressionIndex].closureEnclosingParameters) {
+        let hint = copy parameter;
+        hint.scopeStatementStart = statements.length;
+        blockContext.parameters.push(move hint);
+      }
       if (expressions[expressionIndex].closureReturnBody.length > 0) {
         // An expression body that propagates with `try` lowers as
         // `{ return <body>; }`, a statement added to a copy of the arena,
@@ -27236,11 +27325,12 @@ function completeNativeClosureBlocks(
         const bodyArena = closureReturnArena(arena, expressions[expressionIndex].closureReturnBody[0]);
         expressions[expressionIndex].statements = Array<usize>(bodyArena.nodes.length - 1);
         try completeClosureBlockBody(program, importedTypes, evidence, bodyArena, ownerName,
-          enclosingContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
+          blockContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
       } else {
         try completeClosureBlockBody(program, importedTypes, evidence, arena, ownerName,
-          enclosingContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
+          blockContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
       }
+      try markEnclosingParameterEnvironment(expressionIndex, inout expressions, statements);
       expressionIndex = expressionIndex + 1;
       continue;
     }
