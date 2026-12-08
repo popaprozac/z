@@ -4101,12 +4101,12 @@ test("joins and cancels hopped work without racing the executor that reports it"
   // Both showed up within a few sanitizer runs.
   const directory = mkdtempSync("/tmp/z-native-hop-races-");
   try {
-    // The match fixture cancels a hop parked on main; the plain one sleeps
-    // before cancelling, so its cancel can still land before the hop starts.
+    // The match fixture cancels a hop parked on main; the race fixture's
+    // cancel lands while the hop is queued or just starting.
     for (const fixture of [
       "native-main-task-hops.zs",
       "self-host-emit-thread-cancel-main-match.zs",
-      "self-host-emit-thread-cancel-main.zs",
+      "self-host-emit-thread-cancel-main-race.zs",
     ]) {
       const input = resolve(projectRoot, "tests/fixtures", fixture);
       const emission = spawnSync(process.execPath, [cli, "self-host-emit", input], {
