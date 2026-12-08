@@ -117,6 +117,33 @@ test("checks thread.spawn captures and results in both compilers", () => {
     return resource.value;
   `), /thread\.spawn result type "Resource" cannot cross a native thread boundary yet/,
     undefined, ["self-host-resolve"]);
+  // A callable not `on thread.any` keeps its captures on its executor.
+  rejects(program(`
+    class Counter { value: i32; }
+    function make(counter: Counter): () => i32 {
+      return move (): i32 => {
+        counter.value = counter.value + 1;
+        return counter.value;
+      };
+    }
+  `, `
+    const f = make(new Counter({ value: 0 }));
+    const worker = thread.spawn(move (): i32 => f());
+    return await worker;
+  `), /capture "f" of type \S+ cannot cross a native thread boundary yet/,
+    /capture "f" of type \(\) => i32 cannot cross a native thread boundary yet/, ["self-host-resolve"]);
+  rejects(program(`
+    function two(): i32 { return 2; }
+    readonly class Box { readonly run: () => i32; }
+  `, `
+    const box = new Box({ run: two });
+    const worker = thread.spawn(move (): i32 => {
+      const run = box.run;
+      return run();
+    });
+    return await worker;
+  `), /capture "box" of type Box cannot cross a native thread boundary: Box\.run contains an executor-local function value/,
+    undefined, ["self-host-resolve"]);
   // A captured value is held to the same rule in a synchronous or an async
   // worker: no custom deinit of unknown thread affinity and no unshareable
   // class identity anywhere in its storage.
@@ -128,6 +155,8 @@ test("checks thread.spawn captures and results in both compilers", () => {
       "held.inner.label.byteLength", "Holder"],
     ["class Mutable { value: i32; }\n    struct WithMutable { target: Mutable; }",
       "const held = WithMutable({ target: new Mutable({ value: 1 }) });", "usize(held.target.value)", "WithMutable"],
+    ["function two(): usize { return 2; }\n    struct Calls { run: () => usize; }",
+      "const held = Calls({ run: two });", "held.run()", "Calls"],
   ]) {
     for (const [modifier, pause] of [["", ""], ["async ", "await delay(1);"]]) {
       rejects(program(`

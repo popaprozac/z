@@ -464,9 +464,10 @@ export function typeIsThreadTransferable(
 }
 
 // Whether a value of this type certainly cannot move to another thread: its
-// storage holds a custom deinit of unknown thread affinity, or a class that
-// is not shareable for a reason this can name (such a deinit, a mutable
-// field, an `inout` method). Types this cannot classify (foreign types,
+// storage holds a custom deinit of unknown thread affinity, a callable not
+// `on thread.any`, or a class that is not shareable for a reason this can
+// name (such a deinit, a mutable field, an `inout` method). Types this cannot
+// classify (foreign types,
 // standard handles under any import name) answer false: other checks and
 // native lowering decide them.
 export function typeHoldsThreadBoundStorage(
@@ -486,6 +487,12 @@ export function typeHoldsThreadBoundStorage(
   }
   match (fixedArrayShape(actual)) {
     some(array) => return typeHoldsThreadBoundStorage(modules, moduleIndex, array.elementType, visiting);
+    none => {}
+  }
+  // A callable carries captures whose thread it does not state, unless it is
+  // `on thread.any`, as in Stage 0.
+  match (nativeFunctionSignature(actual)) {
+    some(callable) => return callable.threadContract != "thread.any";
     none => {}
   }
   let arguments = Array<String>();
