@@ -60,8 +60,10 @@ async function main(): i32 {
   await scheduler.yield();
   const value = await first;
   console.log(`value ${value}`);
+  // Job 3's wait dwarfs the inner scope's run time, so job 5 finishes first
+  // even on a loaded machine; the scope still releases in spawn order.
   async scope {
-    task finish(Job({ id: 3 }), 2);
+    task finish(Job({ id: 3 }), 200);
     async scope {
       task quick(Job({ id: 4 }));
     }
