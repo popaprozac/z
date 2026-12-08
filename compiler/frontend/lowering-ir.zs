@@ -2900,7 +2900,8 @@ function consumerSpelledArguments(
 function collectGenericFunctionUses(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph,
-  in genericMethodUses: Array<LoweredGenericMethodUse>
+  in genericMethodUses: Array<LoweredGenericMethodUse>,
+  in genericStructUses: Array<LoweredGenericStructUse>
 ): Array<LoweredGenericFunctionUse> throws String {
   let uses = Array<LoweredGenericFunctionUse>();
   let consumerModuleIndex: usize = 0;
@@ -3036,6 +3037,13 @@ function collectGenericFunctionUses(
     }
   }
 
+  const instanceBodyCalls = genericInstanceBodyCalls(parsed, graph, genericStructUses);
+  for (const call of instanceBodyCalls) {
+    const resolution = view graph.modules[call.ownerModuleIndex].semanticEvidence.callResolutions[call.resolutionIndex];
+    if (resolution.kind != "function") continue;
+    try appendGenericFunctionUse(graph, call.consumerModuleIndex, call.ownerModuleIndex, resolution,
+      call.arguments, inout uses);
+  }
   // Close the demand graph. A generic body may call another generic function
   // with its own type parameter; substitute the concrete outer demand and add
   // the resulting callee specialization. Recursion naturally deduplicates.
@@ -3297,12 +3305,90 @@ function collectGenericMethodUses(
   return uses;
 }
 
+// A call in an ordinary body of a demanded generic aggregate instance: a
+// method without type parameters of its own, the constructor, or the deinit.
+// Holder<T>.first calling make<T> demands make<Todo> for Holder<Todo>. A
+// generic method's own demand covers that method's body.
+struct LoweredInstanceBodyCall {
+  ownerModuleIndex: usize;
+  consumerModuleIndex: usize;
+  resolutionIndex: usize;
+  arguments: Array<String>;
+}
+
+function aggregateInstanceBodyContains(
+  in aggregate: AggregateDeclaration,
+  in resolution: ModuleCallResolution
+): boolean {
+  for (const method of aggregate.methods) {
+    if (method.typeParameters.length == 0 && bodyContainsCallResolution(method.body, resolution)) return true;
+  }
+  match (in aggregate.constructorDeclaration) {
+    some(initializer) => if (bodyContainsCallResolution(initializer.body, resolution)) return true;
+    none => {}
+  }
+  match (in aggregate.deinitializer) {
+    some(deinitializer) => if (bodyContainsCallResolution(deinitializer.body, resolution)) return true;
+    none => {}
+  }
+  return false;
+}
+
+function genericInstanceBodyCalls(
+  in parsed: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  in structs: Array<LoweredGenericStructUse>
+): Array<LoweredInstanceBodyCall> {
+  let calls = Array<LoweredInstanceBodyCall>();
+  for (const use of structs) {
+    if (use.ownerModuleIndex >= parsed.length) continue;
+    for (const aggregate of parsed[use.ownerModuleIndex].program.aggregates) {
+      if (aggregate.name != use.ownerName || aggregate.typeParameters.length == 0) continue;
+      // An aggregate use spells its arguments as its consumer does; the body
+      // names types as its owner module does.
+      const ownerArguments = ownerSpelledArguments(graph, use.consumerModuleIndex, use.ownerModuleIndex, use.typeArguments);
+      let substitutions = Array<NativeValueBinding>();
+      let parameterIndex: usize = 0;
+      while (parameterIndex < aggregate.typeParameters.length && parameterIndex < ownerArguments.length) {
+        addValueBinding(inout substitutions, aggregate.typeParameters[parameterIndex].name, ownerArguments[parameterIndex]);
+        parameterIndex = parameterIndex + 1;
+      }
+      const resolutions = view graph.modules[use.ownerModuleIndex].semanticEvidence.callResolutions;
+      let resolutionIndex: usize = 0;
+      while (resolutionIndex < resolutions.length) {
+        if (
+          resolutions[resolutionIndex].callableTypeParameterCount > 0
+          && aggregateInstanceBodyContains(aggregate, resolutions[resolutionIndex])
+        ) {
+          calls.push(LoweredInstanceBodyCall({
+            ownerModuleIndex: use.ownerModuleIndex,
+            consumerModuleIndex: use.consumerModuleIndex,
+            resolutionIndex,
+            arguments: consumerSpelledArguments(graph, use.ownerModuleIndex, use.consumerModuleIndex,
+              resolutions[resolutionIndex].typeArguments, substitutions),
+          }));
+        }
+        resolutionIndex = resolutionIndex + 1;
+      }
+    }
+  }
+  return calls;
+}
+
 function closeGenericMethodDemandGraph(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph,
   in functionUses: Array<LoweredGenericFunctionUse>,
+  in structUses: Array<LoweredGenericStructUse>,
   inout methodUses: Array<LoweredGenericMethodUse>
 ): void throws String {
+  const instanceBodyCalls = genericInstanceBodyCalls(parsed, graph, structUses);
+  for (const call of instanceBodyCalls) {
+    const resolution = view graph.modules[call.ownerModuleIndex].semanticEvidence.callResolutions[call.resolutionIndex];
+    if (resolution.kind != "method" && resolution.kind != "staticMethod") continue;
+    try appendGenericMethodUseForResolution(graph, call.consumerModuleIndex, resolution, call.arguments,
+      inout methodUses);
+  }
   for (const functionUse of functionUses) {
     const ownerModuleIndex = functionUse.ownerModuleIndex;
     if (ownerModuleIndex >= parsed.length) {
@@ -43153,16 +43239,19 @@ function closeGenericBodyStructDemands(
 function collectGenericDemands(in parsed: Array<ParsedModule>, in graph: ModuleGraph): LoweredGenericDemands throws String {
   let structs = collectGenericStructUses(parsed, graph);
   let methods = try collectGenericMethodUses(parsed, graph);
-  let functions = try collectGenericFunctionUses(parsed, graph, methods);
+  let functions = try collectGenericFunctionUses(parsed, graph, methods, structs);
   let changed = true;
   while (changed) {
     const methodCount = methods.length;
     const functionCount = functions.length;
-    try closeGenericMethodDemandGraph(parsed, graph, functions, inout methods);
-    functions = try collectGenericFunctionUses(parsed, graph, methods);
-    changed = methods.length != methodCount || functions.length != functionCount;
+    const structCount = structs.length;
+    try closeGenericMethodDemandGraph(parsed, graph, functions, structs, inout methods);
+    functions = try collectGenericFunctionUses(parsed, graph, methods, structs);
+    // An aggregate instance a generic body builds has bodies of its own.
+    try closeGenericBodyStructDemands(parsed, graph, functions, methods, inout structs);
+    changed = methods.length != methodCount || functions.length != functionCount
+      || structs.length != structCount;
   }
-  try closeGenericBodyStructDemands(parsed, graph, functions, methods, inout structs);
   return LoweredGenericDemands({ structs, methods, functions });
 }
 
