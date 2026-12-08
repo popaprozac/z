@@ -41,5 +41,7 @@ function main(): i32 {
   if (scopedProperty(base) != 72 || base.writableValue != 73) return 9;
   if (nullableValue(null) != -1 || nullableValue(base) != 11) return 10;
   if (nullableReverse(null) != -2 || nullableReverse(base) != 11) return 11;
+  base.toggled = 81;
+  if (base.toggled != 81) return 12;
   return 0;
 }

@@ -436,6 +436,7 @@ function objcInterfaceTypeSignature(
     else unrepresentableMethods.push(move signature);
   }
   let fields = Array<ModuleFieldSignature>();
+  let fieldLevels = Array<usize>();
   let hierarchy = Array<usize>();
   let currentName = interface_.name.copyBytes(0, interface_.name.byteLength);
   while (currentName.byteLength > 0) {
@@ -520,8 +521,20 @@ function objcInterfaceTypeSignature(
       ) {
         fieldIndex = fieldIndex + 1;
       }
-      if (fieldIndex < fields.length) fields[fieldIndex] = move field;
-      else fields.push(move field);
+      if (fieldIndex >= fields.length) {
+        fields.push(move field);
+        fieldLevels.push(hierarchyIndex);
+      } else if (
+        // A class body and its categories may declare one property more than
+        // once (NSSlider's `vertical`); a setter in any of them makes it
+        // writable. A subclass's declaration replaces its superclass's.
+        fieldLevels[fieldIndex] != hierarchyIndex
+        || !field.readonlyField
+        || fields[fieldIndex].readonlyField
+      ) {
+        fields[fieldIndex] = move field;
+        fieldLevels[fieldIndex] = hierarchyIndex;
+      }
     }
   }
   let superName = "";
