@@ -200,6 +200,18 @@ function nativeExplicitCopyTypeSupported(
     || name == "f64"
     || isIntegerTypeName(name)
   ) return true;
+  // A shared value copies by retaining it.
+  if (
+    typeIsNativeObjCReference(graph.modules, moduleIndex, name)
+    || stringStartsWith(name, "Weak<")
+    || stringStartsWith(name, "Sender<")
+    || stringStartsWith(name, "SyncSender<")
+    || stringStartsWith(name, "__z_native_function:")
+  ) return true;
+  match (nativeFunctionSignature(name)) {
+    some(_) => return true;
+    none => {}
+  }
   match (genericTypeShape(name)) {
     some(generic) => {
       if (
@@ -222,7 +234,8 @@ function nativeExplicitCopyTypeSupported(
         location.symbolIndex
       ].kind;
       return kind == ModuleSymbolKind.structSymbol
-        || kind == ModuleSymbolKind.enumSymbol;
+        || kind == ModuleSymbolKind.enumSymbol
+        || kind == ModuleSymbolKind.classSymbol;
     }
     none => return false;
   }

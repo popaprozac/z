@@ -1414,6 +1414,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/native-async-inout-methods.zs",
     "tests/fixtures/native-generic-inferred-types/main.zs",
     "tests/fixtures/native-generic-private-argument/main.zs",
+    // A consumer's own types inside an argument of another module's generic
+    // aggregate (Cell<Array<Todo>>): the declaring module lays them out too.
+    "tests/fixtures/native-generic-nested-argument-modules/main.zs",
     // A Mutex passed on by value moves to the callee, which drops it; a
     // channel sender is shared, and the channel is released with its last
     // holder.
@@ -1904,8 +1907,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${functionFieldVariant}:15:${column}: error: a cleanup-bearing temporary must be bound before calling one of its function fields`,
     ), `${statement}: ${check.stderr}`);
   }
-  // A struct copy does not retain a function field's environment, so a
-  // struct that holds a function value moves, and has no explicit copy.
+  // A struct that holds a function value moves; its explicit copy shares
+  // (retains) the function's environment.
   const functionOwnerVariant = resolve(directory, "function-owner-variant.zs");
   const functionOwnerTypes = [
     "function double(value: i32): i32 { return value * 2; }",
@@ -1923,7 +1926,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   for (const [statement, column, message] of [
     ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "use of moved value \"a\""],
     ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "value \"a\" may have moved on another control-flow path"],
-    ["const a = Plain({ run: double }); const b = copy a;", 47, "type Plain cannot be explicitly copied"],
+    ["const a = make(\"hello\"); const b = copy a; const got = a.run(2) + b.run(2);", 0, ""],
     ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "use of moved value \"a\""],
     ["const a = make(\"hello\"); const b = a; const got = b.run(2);", 0, ""],
   ] as const) {
@@ -2083,6 +2086,34 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // `copy` of a class reference, an Option of one, a Weak, a function value,
+  // or a sending channel endpoint shares it, as assignment does, alone or
+  // inside a struct, Array, or generic T: Stage 0 rejects these copies.
+  const copySharedRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-copy-shared-values.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(copySharedRun.status, 0, copySharedRun.stderr);
+  assert.equal(copySharedRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "class true true 1", "struct true held", "generic true held", "spread true spread", "shared true true 9",
+    "array 2 true true", "",
+  ].join("\n"));
+  // A receiving endpoint has one owner, so it still cannot be copied.
+  const copyReceiver = resolve(directory, "copy-receiver.zs");
+  writeFileSync(copyReceiver, [
+    'import { Channel } from "std/channel";',
+    "function main(): i32 {",
+    "  const { sender, receiver } = Channel<i32>.bounded(1);",
+    "  const shared = copy sender;",
+    "  const twin = copy receiver;",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const copyReceiverCheck = spawnSync(driver, ["check", copyReceiver], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(copyReceiverCheck.status, 1, copyReceiverCheck.stderr);
+  assert.ok(copyReceiverCheck.stderr.includes(
+    `${copyReceiver}:5:16: error: type Receiver<i32> cannot be explicitly copied`,
+  ), copyReceiverCheck.stderr);
   // A void expression closure runs its body as a statement.
   const voidClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-void-expression-closure.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
