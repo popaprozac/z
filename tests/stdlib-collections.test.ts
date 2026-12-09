@@ -597,6 +597,9 @@ test("reads files, exposes program arguments, and runs child processes through s
 test("owns exclusive filesystem locks and releases them deterministically", async () => {
   const directory = mkdtempSync("/tmp/z-fs-lock-");
   const lockPath = resolve(directory, "shared.lock");
+  const releasePath = resolve(directory, "release");
+  // The owner holds the lock until the test creates the release file, so the
+  // second process cannot acquire it while the test is still checking.
   const source = `
     import console from "std/console";
     import fs from "std/fs";
@@ -605,7 +608,9 @@ test("owns exclusive filesystem locks and releases them deterministically", asyn
     function holdLock(): i32 throws String {
       const lock: fs.Lock = try fs.lock(${JSON.stringify(lockPath)});
       console.log("acquired");
-      sleep(250);
+      while (!fs.exists(${JSON.stringify(releasePath)})) {
+        sleep(5);
+      }
       return 0;
     }
 
@@ -632,7 +637,14 @@ test("owns exclusive filesystem locks and releases them deterministically", asyn
   );
   assert.equal(compilation.status, 0, compilation.stderr);
 
+  // Each exit is awaited from spawn time: once released, a holder can exit
+  // before the test gets to awaiting it.
+  const exitOf = (child: ReturnType<typeof spawn>) => new Promise<number | null>((resolveExit, reject) => {
+    child.once("error", reject);
+    child.once("close", resolveExit);
+  });
   const first = spawn(executable, [], { stdio: ["ignore", "pipe", "pipe"] });
+  const firstClosed = exitOf(first);
   let firstOutput = "";
   let firstError = "";
   first.stdout.on("data", (chunk) => { firstOutput += chunk.toString(); });
@@ -645,23 +657,20 @@ test("owns exclusive filesystem locks and releases them deterministically", asyn
   });
 
   const second = spawn(executable, [], { stdio: ["ignore", "pipe", "pipe"] });
+  const secondClosed = exitOf(second);
   let secondOutput = "";
   let secondError = "";
   second.stdout.on("data", (chunk) => { secondOutput += chunk.toString(); });
   second.stderr.on("data", (chunk) => { secondError += chunk.toString(); });
-  await new Promise((resolveDelay) => setTimeout(resolveDelay, 75));
-  assert.equal(secondOutput, "", "the second process must wait for the first lock owner");
+  try {
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 75));
+    assert.equal(secondOutput, "", "the second process must wait for the first lock owner");
+  } finally {
+    writeFileSync(releasePath, "");
+  }
 
-  const firstExit = await new Promise<number | null>((resolveExit, reject) => {
-    first.once("error", reject);
-    first.once("close", resolveExit);
-  });
-  assert.equal(firstExit, 0, firstError);
-  const secondExit = await new Promise<number | null>((resolveExit, reject) => {
-    second.once("error", reject);
-    second.once("close", resolveExit);
-  });
-  assert.equal(secondExit, 0, secondError);
+  assert.equal(await firstClosed, 0, firstError);
+  assert.equal(await secondClosed, 0, secondError);
   assert.equal(firstOutput, "acquired\n");
   assert.equal(secondOutput, "acquired\n");
 
