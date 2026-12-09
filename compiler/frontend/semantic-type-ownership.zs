@@ -1644,28 +1644,33 @@ export function typeSupportsExplicitCopy(
     );
   }
   if (actual == "String") return true;
+  // A value that ordinary assignment shares (an ARC class, an Objective-C
+  // identity, a Weak, a sending endpoint, a function value) copies by
+  // sharing: the copy is a new reference to the same object, never a clone.
+  if (
+    typeIsNativeObjCReference(modules, moduleIndex, actual)
+    || stringStartsWith(actual, "Weak<")
+    || stringStartsWith(actual, "Sender<")
+    || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "__z_native_function:")
+  ) return true;
+  match (nativeFunctionSignature(actual)) {
+    some(_) => return true;
+    none => {}
+  }
   if (
     actual == "TextBuffer"
     || actual == "Arena"
     || actual == "fs.Lock"
     || actual == "__z_std_fs_Lock"
-    || stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Mutex<")
     || stringStartsWith(actual, "OnceLifetime<")
     || stringStartsWith(actual, "Channel<")
-    || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "Receiver<")
-    || stringStartsWith(actual, "SyncSender<")
     || stringStartsWith(actual, "SyncReceiver<")
     || stringStartsWith(actual, "ChannelClosed<")
     || stringStartsWith(actual, "Channel.Endpoints<")
-    || stringStartsWith(actual, "__z_native_function:")
   ) return false;
-  // A function value may own an environment, which a copy cannot duplicate.
-  match (nativeFunctionSignature(actual)) {
-    some(_) => return false;
-    none => {}
-  }
   match (fixedArrayShape(actual)) {
     some(array) => return typeSupportsExplicitCopy(
       modules,
@@ -1701,7 +1706,7 @@ export function typeSupportsExplicitCopy(
       if (
         modules[location.moduleIndex].symbols[location.symbolIndex].kind
         == ModuleSymbolKind.classSymbol
-      ) return false;
+      ) return true;
       // No trait requires copyable implementors yet, so a trait value moves.
       if (symbolIsZTrait(modules[location.moduleIndex].symbols[location.symbolIndex])) return false;
       const identity = semanticTypeIdentity(modules, moduleIndex, actual);

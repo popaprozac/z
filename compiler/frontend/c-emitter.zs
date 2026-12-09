@@ -27331,6 +27331,13 @@ function collectCopyHelperType(
     && type.kind != LoweredTypeKind.structType
     && type.kind != LoweredTypeKind.enumType
   ) return;
+  // A class reference is shared, not cloned: it has no copy helper.
+  if (type.kind == LoweredTypeKind.structType) {
+    match (loweredStructIndex(program, type.name)) {
+      some(index) => if (program.structs[index].referenceType) return;
+      none => {}
+    }
+  }
   if (copyHelperTypePresent(types, type.name)) return;
   types.push(LoweredType({
     kind: type.kind,
@@ -27361,9 +27368,6 @@ function collectCopyHelperType(
   if (type.kind == LoweredTypeKind.structType) {
     match (loweredStructIndex(program, type.name)) {
       some(index) => {
-        if (program.structs[index].referenceType) {
-          throw `native copy emission cannot copy class ${type.name}`;
-        }
         for (const field of program.structs[index].fields) {
           try collectCopyHelperType(program, field.type, inout types);
         }
@@ -27439,6 +27443,37 @@ function programCopyHelperTypes(
   return types;
 }
 
+function loweredTypeCopiesByRetain(
+  in program: LoweredProgram,
+  in type: LoweredType
+): boolean {
+  if (
+    type.kind == LoweredTypeKind.classType
+    || type.kind == LoweredTypeKind.weakType
+    || type.kind == LoweredTypeKind.functionType
+  ) return true;
+  if (type.kind == LoweredTypeKind.channelEndpointType) {
+    const kind = channelIdentityKind(type.name);
+    return channelKindRetains(kind);
+  }
+  if (type.kind == LoweredTypeKind.structType) {
+    return match (loweredStructIndex(program, type.name)) {
+      some(index) => program.structs[index].referenceType;
+      none => false;
+    };
+  }
+  if (type.kind == LoweredTypeKind.enumType) {
+    match (loweredEnumIndex(program, type.name)) {
+      some(index) => {
+        const payload = optionSharedPayloadName(program.enums[index]);
+        return payload.byteLength > 0;
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
 function appendCopiedValue(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -27447,6 +27482,22 @@ function appendCopiedValue(
 ): void throws String {
   if (type.kind == LoweredTypeKind.stringType) {
     output.append("z_string_copy(");
+    output.append(value);
+    output.append(")");
+    return;
+  }
+  // A shared value (a class, a Weak, a function value, a sending endpoint,
+  // an Option of one) is copied by retaining it.
+  if (loweredTypeCopiesByRetain(program, type)) {
+    output.append("Z_");
+    output.append(type.name);
+    output.append("_retain(");
+    output.append(value);
+    output.append(")");
+    return;
+  }
+  if (type.kind == LoweredTypeKind.foreignObjCType) {
+    output.append("z_stage1_objc_owned_copy(");
     output.append(value);
     output.append(")");
     return;
@@ -27659,6 +27710,15 @@ function appendCopyHelpers(
     output.append(" source);\n");
   }
   if (types.length > 0) output.append("\n");
+}
+
+// Bodies follow every ARC and shared-Option lifecycle prototype, since a
+// copy shares (retains) each shared value it reaches.
+function appendCopyHelperBodies(
+  inout output: TextBuffer,
+  in program: LoweredProgram
+): void throws String {
+  const types = try programCopyHelperTypes(program);
   for (const type of types) {
     try appendCopyHelper(inout output, program, type);
   }
@@ -32646,6 +32706,7 @@ function emitLoweredC(
   try appendMutexWithLockHelpers(inout output, program, true);
   try appendChannelRuntime(inout output, program, true);
   try appendClassAndOnceRuntime(inout output, program);
+  try appendCopyHelperBodies(inout output, program);
   try appendTraitRuntime(inout output, program);
   for (const declaration of program.slices) {
     const elementType = try cType(declaration.elementType);

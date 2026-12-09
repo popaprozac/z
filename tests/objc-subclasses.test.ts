@@ -277,7 +277,6 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       ["move imported base alias", overrideBody("const alias: native.ZWireBase = this; const other = move alias; return other.value();"), /no unique ownership to move/],
       ["move nullable base alias", overrideBody("const alias: native.ZWireBase | null = this; const other = move alias; return 42;"), /no unique ownership to move/],
       ["move transparent native alias", overrideBody("const alias: CounterAlias = this; const other = move alias; return 42;") + "\ntype CounterAlias = Counter;", /no unique ownership to move/],
-      ["copy native receiver", overrideBody("const alias = copy this; return alias.value();"), /cannot be explicitly copied/],
       ["moved String use", overrideBody('const message = "hello"; const moved = move message; return i32(message.byteLength);'), /use of moved value/],
       ["owned String capture use", overrideBody('const message = "hello"; const callback: () => i32 = move (): i32 => i32(message.byteLength); return i32(message.byteLength);'), /use of moved value/],
       ["borrowed String move inside callback", overrideBody('const text = "hello"; const take = (): String => { return move text; }; return 42;'), /cannot transfer ownership|cannot move borrowed/],
@@ -289,6 +288,12 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       assert.match(checked.stdout, expected, name);
       assert.throws(() => compileToNative(source, decoder), undefined, `Stage 0: ${name}`);
     }
+    // `copy this` shares the receiver, as assignment does natively; Stage 0 is
+    // frozen rejecting it.
+    const copyReceiver = overrideBody("const alias = copy this; return alias.value();");
+    const copiedReceiver = runDeclaration(copyReceiver, "types");
+    assert.equal(copiedReceiver.status, 0, `copy native receiver: ${copiedReceiver.stdout}${copiedReceiver.stderr}`);
+    assert.throws(() => compileToNative(copyReceiver, decoder), undefined, "Stage 0: copy native receiver");
     for (const [name, source] of [
       ["native this dispatch", overrideBody("return this.add(20, to: 22);")],
       ["native base conversion", overrideBody("const base: native.ZWireBase = this; return base.add(20, to: 22);")],

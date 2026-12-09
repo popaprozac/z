@@ -15480,6 +15480,17 @@ function lowerExpressionNode(
         importedTypes,
         operandTypeName
       );
+      // A shared value copies as ordinary assignment shares it: a stored one
+      // is retained, a fresh one is already owned. Objective-C ARC retains
+      // an identity wherever it is stored.
+      if (operandType.kind == LoweredTypeKind.foreignObjCType) return operand;
+      if (moduleTypeSharesOnTransfer(program, importedTypes, operandType)) {
+        if (!expressionBorrowsStoredReference(tree, operandInput)) return operand;
+        let retained = Array<usize>();
+        retained.push(operand);
+        return pushExpression(inout output, LoweredExpressionKind.retainValue,
+          operandType.name, move retained, Array<String>());
+      }
       if (
         operandType.kind == LoweredTypeKind.booleanType
         || operandType.kind == LoweredTypeKind.i8Type
@@ -19755,7 +19766,9 @@ function lowerExpressionNode(
                   fieldChildren,
                   Array<String>()
                 );
-                if (spreadMode == "copy") {
+                // A shared identity is retained for the new value, as `copy` of it is.
+                const sharedField = moduleTypeSharesOnTransfer(program, importedTypes, fieldType);
+                if (spreadMode == "copy" && !sharedField) {
                   if (moduleTypeNeedsCleanup(
                     program,
                     importedTypes,
@@ -19778,10 +19791,8 @@ function lowerExpressionNode(
                     throw `native copy struct-spread lowering does not support field "${field.name}" of type ${field.type.name} yet`;
                   }
                 } else if (
-                  spreadMode.byteLength == 0
-                  && moduleTypeSharesOnTransfer(program, importedTypes, fieldType)
+                  (spreadMode.byteLength == 0 || spreadMode == "copy") && sharedField
                 ) {
-                  // A shared identity is retained for the new value, as a stored read is.
                   value = pushExpression(inout output, LoweredExpressionKind.retainValue,
                     fieldType.name, Array<usize>(value), Array<String>());
                 } else if (
@@ -19922,7 +19933,9 @@ function lowerExpressionNode(
                   fieldChildren,
                   Array<String>()
                 );
-                if (spreadMode == "copy") {
+                // A shared identity is retained for the new value, as `copy` of it is.
+                const sharedField = moduleTypeSharesOnTransfer(program, importedTypes, field.type);
+                if (spreadMode == "copy" && !sharedField) {
                   if (moduleTypeNeedsCleanup(
                     program,
                     importedTypes,
@@ -19946,10 +19959,8 @@ function lowerExpressionNode(
                     throw `native copy struct-spread lowering does not support field "${field.name}" of type ${fieldTypeName} yet`;
                   }
                 } else if (
-                  spreadMode.byteLength == 0
-                  && moduleTypeSharesOnTransfer(program, importedTypes, field.type)
+                  (spreadMode.byteLength == 0 || spreadMode == "copy") && sharedField
                 ) {
-                  // A shared identity is retained for the new value, as a stored read is.
                   value = pushExpression(inout output, LoweredExpressionKind.retainValue,
                     field.type.name, Array<usize>(value), Array<String>());
                 } else if (
@@ -40128,6 +40139,49 @@ function appendOwnedStructArgumentTypes(
       use.typeArgumentSymbols,
       inout types
     );
+    // An argument can name a consumer's type inside another one
+    // (`Array<Todo>`, `Option<Todo>`): the owner lays that type out too.
+    let nested = Set<String>();
+    let nests = false;
+    for (const argument of use.typeArguments) {
+      match (genericTypeShape(argument)) {
+        some(_) => {
+          collectRequiredHiddenTypeNames(argument, inout nested);
+          nests = true;
+        }
+        none => {}
+      }
+    }
+    if (!nests) continue;
+    let nestedModuleIndex: usize = 0;
+    while (nestedModuleIndex < graph.modules.length) {
+      let symbolIndex: usize = 0;
+      while (symbolIndex < graph.modules[nestedModuleIndex].symbols.length) {
+        const symbol = view graph.modules[nestedModuleIndex].symbols[symbolIndex];
+        const identityName = `__z_module_${nestedModuleIndex}_${symbol.name}`;
+        const generic = match (in symbol.typeSignature) {
+          some(signature) => signature.typeParameters.length > 0;
+          none => false;
+        };
+        if (nested.has(identityName) && !generic) {
+          try appendGenericDemandArgumentTypes(
+            parsed,
+            graph,
+            structs,
+            enums,
+            privateTypeCollisionNames,
+            genericStructUses,
+            moduleIndex,
+            Array<String>(copy identityName),
+            Array<usize>(nestedModuleIndex),
+            Array<usize>(symbolIndex),
+            inout types
+          );
+        }
+        symbolIndex = symbolIndex + 1;
+      }
+      nestedModuleIndex = nestedModuleIndex + 1;
+    }
   }
 }
 

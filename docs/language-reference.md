@@ -1086,8 +1086,9 @@ source is a complete value, defaults do not run during spread construction.
 Capability checks apply only to retained fields. Overriding a move-only field
 therefore does not prevent `copy ...source`, because that source field is never
 copied. Explicit copy follows Z's ordinary copy semantics, so a shared class
-identity is not silently deep-cloned: a retained class field rejects
-`copy ...source` unless that field is explicitly overridden. A move spread is
+identity is never deep-cloned: `copy ...source` retains a class field's
+identity, as `...source` does. (Stage 0 rejects that field unless it is
+overridden.) A move spread is
 intentionally whole-source consumption rather than a partial move: retained
 fields transfer, while overridden cleanup-bearing source fields are destroyed
 exactly once. Cleanup also remains correct if evaluating a later override exits
@@ -2500,11 +2501,14 @@ const selected = view library.documents[index];
 The compiler currently synthesizes recursive copies for `String`, fixed and
 growable arrays, and Z structs/enums whose entire value graph is copyable.
 Cleanup-free values use their ordinary value copy. A `.zd` native value must
-explicitly declare `copy`; ARC classes and Objective-C identities do not use
-this operator because ordinary assignment already shares their identity. The
-same holds for an `Option` of an ARC class, a `Weak<T>`, a function value, or a
-sending channel endpoint, which ordinary assignment shares in the native
-compiler.
+explicitly declare `copy`. A value that ordinary assignment shares (an ARC
+class or Objective-C identity, an `Option` of an ARC class, a `Weak<T>`, a
+function value, or a sending channel endpoint) is copied by sharing it the same
+way: `copy` retains the identity and never deep-clones the object. A struct,
+array, or generic `T` that holds one is therefore copyable, and its copy refers
+to the same objects. A receiving channel endpoint and other uniquely owned
+values still reject `copy`. The native compiler implements these shared copies;
+Stage 0 rejects them.
 
 `move value` transfers an existing unique owner and makes the source binding
 unavailable. It applies to cleanup-bearing Z values, ARC owners, and native
