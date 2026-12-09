@@ -1549,8 +1549,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A OnceLifetime stored in a class and in a struct closes its cell when
     // the aggregate is destroyed.
     "tests/fixtures/once-lifetime-fields.zs",
-    // An expression-bodied void closure that propagates with `try` succeeds
-    // with no value.
+    // An expression-bodied void closure that propagates with `try`, or that
+    // a throwing closure type takes without one, succeeds with no value.
     "tests/fixtures/native-void-throwing-expression-closure.zs",
     // A generic class method calling a function value whose result is a
     // generic struct instance: the call is not a struct literal.

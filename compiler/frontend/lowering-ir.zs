@@ -22632,9 +22632,12 @@ function lowerExpressionExpected(
         }
         // A synchronous expression body that propagates with `try` lowers as
         // the block `{ return <body>; }`, whose statements carry the
-        // propagation (completeNativeClosureBlocks).
+        // propagation (completeNativeClosureBlocks). So does a void body of a
+        // closure that may throw: its Result has no success value to hold
+        // the body, which runs as a statement before the empty success.
         const returnsTry = bodyKind == "expression" && !closureAsynchronous
-          && bodyInput < tree.nodes.length && expressionTreeContainsTry(tree, bodyInput);
+          && bodyInput < tree.nodes.length && (expressionTreeContainsTry(tree, bodyInput)
+            || (signature.errorType.byteLength > 0 && signature.returnType == "void"));
         if ((bodyKind == "block" || returnsTry) && !liftedAwait) {
           let labels = Array<String>();
           labels.push(functionType.name.copyBytes(

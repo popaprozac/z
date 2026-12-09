@@ -20,13 +20,23 @@ function report(in outcome: Result<void, NotReady>): void {
   }
 }
 
-// An expression-bodied void closure that propagates with `try`: the body is
-// the whole statement, and the closure succeeds with no value.
+function runs(body: () => void throws NotReady): void {
+  const outcome = attempt body();
+  report(outcome);
+}
+
+// An expression-bodied void closure that propagates with `try`, or that a
+// throwing closure type takes without one: the body is the whole statement,
+// and the closure succeeds with no value.
 function main(): i32 {
   const add: (ok: boolean) => void throws NotReady = move (ok: boolean): void => sink(try read(ok));
   const first = attempt add(true);
   report(first);
   const second = attempt add(false);
   report(second);
+  runs(() => sink(3));
+  const plain: () => void throws NotReady = () => sink(4);
+  const third = attempt plain();
+  report(third);
   return 0;
 }
