@@ -178,9 +178,13 @@ function nativeFunctionSignaturesCompatible(
               expectedSignature.errorType.byteLength == 0
               && actualSignature.errorType.byteLength > 0
             )
+            // A synchronous function that cannot fail widens to one that
+            // may; lowering adapts it to the Result-returning ABI. An async
+            // callable keeps its exact Task contract.
             || (
               expectedSignature.errorType.byteLength > 0
               && actualSignature.errorType.byteLength == 0
+              && (expectedSignature.asynchronous || actualSignature.asynchronous)
             )
             || (
               expectedSignature.threadContract
@@ -208,7 +212,10 @@ function nativeFunctionSignaturesCompatible(
             expectedSignature.returnType,
             actualSignature.returnType
           )) return false;
-          if (expectedSignature.errorType.byteLength == 0) return true;
+          if (
+            expectedSignature.errorType.byteLength == 0
+            || actualSignature.errorType.byteLength == 0
+          ) return true;
           return equivalentTypes(
             modules,
             moduleIndex,

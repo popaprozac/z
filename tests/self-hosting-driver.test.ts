@@ -2126,6 +2126,35 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(voidClosureRun.status, 0, voidClosureRun.stderr);
   assert.equal(voidClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "applied\nannounced\n");
+  // A function that cannot fail widens to its type plus `throws E`; Stage 0
+  // requires the exact type.
+  const wideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-widening/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(wideningRun.status, 0, wideningRun.stderr);
+  assert.equal(wideningRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "sink", "plain", "element", "field", "made", "plain", "captured 5", "plain", "captured 5", "captured 5",
+    "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12", "failures 0", "",
+  ].join("\n"));
+  // Only the error effect may be added: no other function type conversion.
+  for (const [name, body, expected] of [
+    ["widen-other-error", "function f(g: () => void throws A): void { const h: () => void throws B = g; }",
+      "2:75: error: expected () => void throws B, found () => void throws A"],
+    ["widen-drop-error", "function f(g: () => void throws A): void { const h: () => void = g; }",
+      "2:66: error: expected () => void, found () => void throws A"],
+    ["widen-async", "async function f(g: async () => void): void { const h: async () => void throws A = g; }",
+      "2:84: error: expected async () => void throws A, found async () => void"],
+    ["widen-array", "function f(g: Array<() => void>): void { const h: Array<() => void throws A> = g; }",
+      "2:80: error: expected Array<() => void throws A>, found Array<() => void>"],
+    ["widen-result", "function f(g: () => i32): void { const h: () => i64 throws A = g; }",
+      "2:64: error: expected () => i64 throws A, found () => i32"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, ["enum A { a }", body, "enum B { b }", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // math.floor rounds toward negative infinity: Stage 0 is frozen without it.
   const mathFloorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-floor.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
