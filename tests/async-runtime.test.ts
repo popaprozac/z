@@ -2660,20 +2660,42 @@ test("cancels and joins a named async scope left by a failed try or by cancellat
     writeFileSync(input, `
       import console from "std/console";
       import { TaskControl, TaskScope } from "std/async";
+      import { Channel, Sender } from "std/channel";
       import { thread } from "std/thread";
       import { delay } from "std/time";
 
       enum Failure { broken }
 
+      // An operation outlives the program unless cancelled, so the program
+      // does not race its timers. The release line shows the scope cancelled
+      // and joined it before the function failed; a leaked operation has none.
+      struct Operation {
+        value: i32;
+
+        deinit {
+          console.log(\`operation \${this.value} released\`);
+        }
+      }
+
       async function announce(value: i32, wait: u64): void {
-        console.log(\`operation \${value} started\`);
+        const operation = Operation({ value });
+        console.log(\`operation \${operation.value} started\`);
         await delay(wait);
-        console.log(\`operation \${value} finished\`);
+        console.log(\`operation \${operation.value} finished\`);
       }
 
       function submit(updates: TaskScope, value: i32, wait: u64): boolean {
         const control: TaskControl = updates.schedule(thread.main, async move (): void => await announce(value, wait));
         return control.accepted;
+      }
+
+      // Reports that it started, so cancels() throws only once it is running.
+      async function announceStarted(started: Sender<i32>): void {
+        const operation = Operation({ value: 3 });
+        console.log(\`operation \${operation.value} started\`);
+        attempt await started.send(operation.value);
+        await delay(5000);
+        console.log(\`operation \${operation.value} finished\`);
       }
 
       async function fails(): i32 throws Failure {
@@ -2683,9 +2705,9 @@ test("cancels and joins a named async scope left by a failed try or by cancellat
 
       async function propagates(): i32 throws Failure {
         async scope outer {
-          const first = submit(outer, 1, 20);
+          const first = submit(outer, 1, 5000);
           async scope inner {
-            const second = submit(inner, 2, 20);
+            const second = submit(inner, 2, 5000);
             const value = try await fails();
             console.log(\`propagates should not continue \${first} \${second} \${value}\`);
           }
@@ -2693,18 +2715,20 @@ test("cancels and joins a named async scope left by a failed try or by cancellat
         return 9;
       }
 
-      async function holder(): void {
+      async function holder(started: Sender<i32>): void {
         async scope updates {
-          const accepted = submit(updates, 3, 20);
+          const control: TaskControl = updates.schedule(thread.main, async move (): void => await announceStarted(move started));
+          const accepted = control.accepted;
           await delay(5000);
           console.log(\`holder should not continue \${accepted}\`);
         }
       }
 
       async function cancels(): i32 throws Failure {
+        const { sender, receiver } = Channel<i32>.bounded(1);
         async scope {
-          task holder();
-          await delay(5);
+          task holder(move sender);
+          const started = await receiver.receive();
           throw Failure.broken;
         }
       }
@@ -2720,8 +2744,6 @@ test("cancels and joins a named async scope left by a failed try or by cancellat
           success(value) => console.log(\`cancels returned \${value}\`);
           failure(_) => console.log("cancels failed");
         }
-        // Long enough for an operation left running to report that it finished.
-        await delay(100);
         return 0;
       }
     `);
@@ -2732,8 +2754,11 @@ test("cancels and joins a named async scope left by a failed try or by cancellat
       [
         "operation 1 started",
         "operation 2 started",
+        "operation 2 released",
+        "operation 1 released",
         "propagates failed",
         "operation 3 started",
+        "operation 3 released",
         "cancels failed",
         "",
       ].join("\n"),
