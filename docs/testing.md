@@ -26,7 +26,8 @@ Run one tier while developing:
 |---|---|
 | `bun run test:language` | Core syntax, semantics, ownership, collections, generators, errors, standard modules, documentation links, and editor smoke tests |
 | `bun run test:native-interop` | C ABI export, C/C++ imports, `.zd`, callbacks, `unsafe`, and `raw` |
-| `bun run test:objc-interop` | Objective-C, AppKit, application pressure tests, ARC, and callback lifetimes |
+| `bun run test:objc-interop` | Objective-C imports, AppKit, application pressure tests, ARC, and callback, adapter, and string lifetimes |
+| `bun run test:objc-subclasses` | Native Objective-C subclasses, optional overrides, selector contracts and execution, header composition, and Objective-C storage in async frames |
 | `bun run test:swift-interop` | Generated Objective-C/C++ Swift interfaces, task projection, and current ABI boundaries |
 | `bun run test:self-hosting` | Native lexer, parser, resolver, semantic evidence, emission, fixed point, and standalone driver |
 | `bun run test:async` | Async expressions, tasks, cancellation, executor placement, native threads, and ownership across suspension |
