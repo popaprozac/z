@@ -3499,6 +3499,10 @@ function inferMatchExpressionNodeType(
     );
   }
   if (!borrowedMatch) {
+    // A shared Option is not moved by other owned uses, but a by-value match
+    // on a local consumes it (lowering hands the payload to the arm).
+    const consumesSharedLocal = subjectKind == ExpressionKind.identifierExpression
+      && typeIsSharedOption(modules, moduleIndex, subjectType);
     try consumeOwnedExpressionNode(
       module,
       modules,
@@ -3506,7 +3510,7 @@ function inferMatchExpressionNodeType(
       tree,
       subjectIndex,
       subjectType,
-      false,
+      consumesSharedLocal,
       inout bindings
     );
   }

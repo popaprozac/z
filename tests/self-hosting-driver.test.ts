@@ -1546,6 +1546,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A function type spelled with a type parameter inside a generic function
     // or method: no module names its concrete form, the instance does.
     "tests/fixtures/native-generic-function-type-arguments.zs",
+    // A OnceLifetime stored in a class and in a struct closes its cell when
+    // the aggregate is destroyed.
+    "tests/fixtures/once-lifetime-fields.zs",
     // A generic function, method, or static method calling a generic function
     // whose type parameter has a different name.
     "tests/fixtures/native-generic-relay-calls.zs",
@@ -2313,6 +2316,26 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "2 2 2 2 3 4 0", "5 5 6 6", "7 7 14", "2 42",
     "released 7", "released 6", "released 5", "released 4", "released 3", "released 2", "released 1", "",
   ].join("\n"));
+  // A by-value match consumes a local shared Option: its arm owns and
+  // releases the payload, so matching the local again is a use after move.
+  const sharedOptionReuse = resolve(directory, "shared-option-reuse.zs");
+  writeFileSync(sharedOptionReuse, [
+    "function read(watch: Option<() => i32>): i32 {",
+    "  const value = watch;",
+    "  const missing = match (value) { some(_) => false; none => true; };",
+    "  if (missing) return -1;",
+    "  return match (value) { some(action) => action(); none => -1; };",
+    "}",
+    "function main(): i32 { return read(Option.some((): i32 => 0)); }",
+    "",
+  ].join("\n"));
+  const sharedOptionReuseCheck = spawnSync(driver, ["check", sharedOptionReuse], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedOptionReuseCheck.status, 1, sharedOptionReuseCheck.stderr);
+  assert.ok(sharedOptionReuseCheck.stderr.includes(
+    `${sharedOptionReuse}:5:17: error: use of moved value "value"`,
+  ), sharedOptionReuseCheck.stderr);
   // A Weak type naming a non-class is Stage 0's diagnostic, not a lowering
   // internal compiler error.
   const weakNonClass = resolve(directory, "weak-non-class.zs");

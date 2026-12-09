@@ -4905,6 +4905,18 @@ function appendClassAndOnceRuntime(
     output.append(" *mutex);\n");
   }
   if (mutexNames.length > 0) output.append("\n");
+  // A OnceLifetime field is released by finalizers emitted before the Once
+  // runtime below.
+  const onceNames = programOnceTypeNames(program);
+  for (const onceName of onceNames) {
+    const lifetimeValueName = onceName.copyBytes(5, onceName.byteLength);
+    output.append("static __attribute__((unused)) void Z_OnceLifetime_");
+    output.append(lifetimeValueName);
+    output.append("_deinit(Z_OnceLifetime_");
+    output.append(lifetimeValueName);
+    output.append(" *lifetime);\n");
+  }
+  if (onceNames.length > 0) output.append("\n");
   // Generic classes can be emitted before an ordinary ARC class stored in one
   // of their fields. Declare every ARC lifecycle helper before any constructor
   // or finalizer body so aggregate order never becomes C declaration order.
@@ -5028,7 +5040,6 @@ function appendClassAndOnceRuntime(
     }
     output.append("}\n\n");
   }
-  const onceNames = programOnceTypeNames(program);
   for (const onceName of onceNames) {
     const prefix = "Once_";
     const valueName = onceName.copyBytes(
@@ -28608,9 +28619,13 @@ function appendTypeDefinitions(
     output.append(onceName);
     output.append(" Z_");
     output.append(onceName);
+    // A class or struct field stores the guard by value, and the guard holds
+    // only a pointer, so it is complete before any aggregate.
     output.append(";\ntypedef struct Z_OnceLifetime_");
     output.append(valueName);
-    output.append(" Z_OnceLifetime_");
+    output.append(" {\n  Z_");
+    output.append(onceName);
+    output.append(" *cell;\n} Z_OnceLifetime_");
     output.append(valueName);
     output.append(";\n");
   }
@@ -28886,13 +28901,6 @@ function appendTypeDefinitions(
     output.append(valueName);
     output.append(" *value;\n  uint8_t state;\n} Z_");
     output.append(onceName);
-    output.append(";\n\n");
-    output.append("typedef struct Z_OnceLifetime_");
-    output.append(valueName);
-    output.append(" {\n  Z_");
-    output.append(onceName);
-    output.append(" *cell;\n} Z_OnceLifetime_");
-    output.append(valueName);
     output.append(";\n\n");
   }
   try appendTraitVtableTypes(inout output, program);
