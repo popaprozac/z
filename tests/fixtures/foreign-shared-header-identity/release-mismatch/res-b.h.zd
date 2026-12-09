@@ -1,0 +1,8 @@
+declare module "res-b.h" {
+  export type ZRes {
+    move;
+    deinit b_free;
+  }
+  export function b_id(in res: _): _;
+  export function b_free(move res: _): _;
+}
