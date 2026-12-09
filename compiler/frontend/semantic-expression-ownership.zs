@@ -124,6 +124,23 @@ export function expressionStorageRootName(
   return "";
 }
 
+// Plain member reads from a call or `new`: `make().box.n`. The checker lets
+// the first read through only from a class, which lives to the end of its
+// statement, so the path borrows as a named binding's path does.
+export function expressionIsTemporaryMemberPath(
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  let at = index;
+  if (tree.nodes[at].kind != ExpressionKind.memberExpression) return false;
+  while (tree.nodes[at].kind == ExpressionKind.memberExpression) {
+    if (tree.nodes[at].optionalAccess || tree.nodes[at].children.length != 1) return false;
+    at = tree.nodes[at].children[0];
+  }
+  return tree.nodes[at].kind == ExpressionKind.callExpression
+    || tree.nodes[at].kind == ExpressionKind.newExpression;
+}
+
 export function requireOwnedClosureEnvironment(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,

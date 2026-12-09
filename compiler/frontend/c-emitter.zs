@@ -8622,7 +8622,8 @@ function appendBorrowedTemporaryInitializers(
           == LoweredExpressionKind.traitValue))
     && !(declaration.expressions[index].labels.length == 1
       && (declaration.expressions[index].labels[0] == "discarded"
-        || declaration.expressions[index].labels[0] == "cleanup-free"))
+        || declaration.expressions[index].labels[0] == "cleanup-free"
+        || declaration.expressions[index].labels[0] == "class"))
   ) {
     throw "native C emission received an unsupported borrowed temporary type";
   }
@@ -8632,7 +8633,7 @@ function appendBorrowedTemporaryInitializers(
   appendIndent(inout output, depth);
   output.append("Z_");
   output.append(declaration.expressions[index].value);
-  output.append(" ");
+  output.append(labelsContain(declaration.expressions[index].labels, "class") ? " *" : " ");
   output.append(`_z_stage1_borrow_${index}`);
   output.append(" = ");
   const initializer = declaration.expressions[index].children[0];
@@ -8670,6 +8671,8 @@ function appendBorrowedTemporaryCleanups(
       // The typed helper releases a Z class's or an Objective-C class's handle.
       const weakValue = declaration.expressions[index].children[0];
       output.append(`Z_${declaration.expressions[weakValue].value}_weak_deinit(&`);
+    } else if (labelsContain(declaration.expressions[index].labels, "class")) {
+      output.append(`Z_${declaration.expressions[index].value}_release(`);
     } else {
       output.append("Z_");
       output.append(declaration.expressions[index].value);
