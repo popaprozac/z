@@ -11724,8 +11724,12 @@ function inferExpressionNodeKind(
         );
         // A bare captured parameter can be the whole expression body. Preserve
         // its checked lexical type instead of asking lowering to guess by name
-        // across the enclosing block's separate expression tree.
-        recordExpressionResolution(modules, moduleIndex, tree, child, actual, inout evidence);
+        // across the enclosing block's separate expression tree. A conditional
+        // starts where its condition does, and that offset is the condition's
+        // (`mine ? a : b` would make `mine` the selected type).
+        if (tree.nodes[child].kind != ExpressionKind.conditionalExpression) {
+          recordExpressionResolution(modules, moduleIndex, tree, child, actual, inout evidence);
+        }
         if (returnType.byteLength == 0) {
           returnType = actual.copyBytes(0, actual.byteLength);
         } else {

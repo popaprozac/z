@@ -5,6 +5,9 @@ struct Saved { callback: Thunk; }
 type Factory = (payload: String) => Saved;
 type Edit = (inout text: String) => void;
 
+struct Tint { red: f64; }
+enum Shade { label, accent, custom Tint }
+
 function increment(inout value: i32): i32 {
   value = value + 1;
   return value;
@@ -52,5 +55,16 @@ function main(): i32 {
   };
   let count = 41;
   if (withMutableExpression(inout count) != 42 || count != 42) return 2;
+
+  // A conditional body starts where its captured condition does. A payload
+  // enum is a struct in C, so a capture typed as the result cannot compile.
+  const mine = count == 42;
+  const pick: () => Shade = move (): Shade => mine ? Shade.accent : Shade.label;
+  const picked = pick();
+  match (in picked) {
+    label => console.log("label");
+    accent => console.log("accent");
+    custom(tint) => console.log("custom");
+  }
   return 0;
 }
