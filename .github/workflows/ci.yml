@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # Branch pushes run through their pull request; a push trigger on every
+  # branch would run each pull request commit twice.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
