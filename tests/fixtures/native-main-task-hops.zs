@@ -29,13 +29,16 @@ async function main(): i32 {
   console.log(`first ${firstValue}`);
 
   // An async worker spawns a main child, keeps working, and joins it on exit.
+  // The worker prints before it spawns the child, so the child's line always
+  // follows the worker's, and the join puts it before "second 8".
   const second = thread.spawn(async (): i32 => {
+    const noted = await note(7);
+    console.log(`worker noted ${noted}`);
     task on thread.main {
       await delay(2);
       console.log("async child done");
     }
-    const noted = await note(7);
-    console.log(`worker noted ${noted}`);
+    await delay(1);
     return noted;
   });
   const secondValue = await second;
