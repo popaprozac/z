@@ -3762,6 +3762,16 @@ declaring module while its semantic type identity and cleanup contract come
 from the consumer. This works for generic free functions and independently
 generic methods.
 
+A type argument may be `void` where it names only a result. In the fixed-point
+native compiler, a call such as `around((): void => { ... })` infers `R = void`
+for `function around<R>(body: () => R): R`. A `void` local
+(`const result = body();`) has no storage: its initializer runs as a statement.
+In a function returning `void`, `return result;` and `return body();` run the
+value, then return. `void` is still not a value type, so a parameter or field
+whose type is `void`, or becomes `void` through a type argument, is rejected
+("void is not a value type"). Stage 0 cannot infer `R = void` and rejects
+returning a `void` value.
+
 ### Trait values
 
 A trait name used as a type is a trait value: it holds any implementor, and a

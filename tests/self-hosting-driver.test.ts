@@ -2154,6 +2154,31 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
   }
+  // A generic result instantiated as void has no storage, and returning it
+  // runs it. Stage 0 cannot infer R = void.
+  const voidResultsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-void-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(voidResultsRun.status, 0, voidResultsRun.stderr);
+  assert.equal(voidResultsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "enter void", "void body", "leave void", "enter i32", "leave i32", "enter explicit", "block body",
+    "leave explicit", "direct", "within", "note", "note", "value 7 8 kept 0", "",
+  ].join("\n"));
+  // A parameter or field still cannot hold void, declared or through a type
+  // argument, as in Stage 0.
+  for (const [name, lines, expected] of [
+    ["void-generic-parameter", ["function id<T>(value: T): T {", "  return value;", "}", "function f(): void {}",
+      "function main(): i32 {", "  id(f());", "  return 0;", "}"], "6:7"],
+    ["void-generic-field", ["struct Cell<T> {", "  value: T;", "}", "function hold(cell: Cell<void>): void {}",
+      "function main(): i32 {", "  return 0;", "}"], "4:21"],
+    ["void-parameter", ["function take(value: void): void {}", "function main(): i32 {", "  return 0;", "}"], "1:22"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [...lines, ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}: error: void is not a value type`), check.stderr);
+  }
   // A void expression closure runs its body as a statement.
   const voidClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-void-expression-closure.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
