@@ -464,6 +464,8 @@ export enum LoweredExpressionKind {
   textBufferAppendAscii,
   textBufferAppendCodePoint,
   hasherAdd,
+  // A function value that cannot fail, held where one that may is expected.
+  functionValueAdapter,
 }
 
 export struct LoweredExpression {
@@ -8948,6 +8950,12 @@ function lendTemporaryArgument(
       closureType, Array<usize>(value), Array<String>()
     );
   }
+  // So is a widening adapter made for the call.
+  if (output[value].kind == LoweredExpressionKind.functionValueAdapter) {
+    const adapterType = copy output[value].value;
+    return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+      adapterType, Array<usize>(value), Array<String>());
+  }
   // A trait value made for the call is held, and dropped, by the caller.
   if (output[value].kind == LoweredExpressionKind.traitValue && output[value].labels.length == 3
     && output[value].labels[1] == "owned") {
@@ -9540,7 +9548,10 @@ function wrapOwnedStorageZType(
     // `Option.none` is a member expression too, but a new value, not a place.
     && output[value].kind != LoweredExpressionKind.enumValue
   ) {
-    if (output[value].kind == LoweredExpressionKind.retainValue) {
+    if (
+      output[value].kind == LoweredExpressionKind.retainValue
+      || output[value].kind == LoweredExpressionKind.functionValueAdapter
+    ) {
       return value;
     }
     let children = Array<usize>();
@@ -20887,9 +20898,19 @@ function lowerExpressionNode(
         && tree.nodes[argumentInput].children.length == 1
         && tree.nodes[tree.nodes[argumentInput].children[0]].kind == ExpressionKind.identifierExpression
         && tree.nodes[tree.nodes[argumentInput].children[0]].value == "Option";
+      // A function place whose type gains `throws E` lends an adapter.
+      let widenedPlace = false;
+      if (parameterTypes.length >= argument) {
+        match (throwingWideningSource(program, importedTypes, evidence, tree, argumentInput,
+          parameterTypes[argument - 1])) {
+          some(_) => widenedPlace = true;
+          none => {}
+        }
+      }
       const borrowedPlace = parameterModes.length >= argument
         && parameterModes[argument - 1] != "value"
         && !contextualNone
+        && !widenedPlace
         && expressionBorrowsStoredReference(tree, argumentInput);
       if (parameterTypes.length >= argument && !borrowedPlace) value = try lowerExpressionExpected(
         program,
@@ -22239,6 +22260,44 @@ function lendTraitView(
   return value;
 }
 
+// The signature of a synchronous function that cannot fail, given where the
+// same function type plus `throws E` is expected: the one widening semantic
+// analysis admits between function types.
+function throwingWideningSource(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  in expectedTypeName: String
+): Option<ModuleFunctionSignature> {
+  const expectedCallable = moduleCallableAliasTarget(program, importedTypes, expectedTypeName);
+  const expected = match (nativeFunctionSignature(expectedCallable)) {
+    some(signature) => signature;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  if (expected.errorType.byteLength == 0 || expected.asynchronous) return Option<ModuleFunctionSignature>.none;
+  // A call shares its callee's offset; its own result type is the call's.
+  const evidenceName = tree.nodes[index].kind == ExpressionKind.callExpression
+    ? resolvedCallReturnTypeName(evidence, tree, index)
+    : loweringExpressionTypeName(program, evidence, tree, index);
+  let actualName = match (evidenceName) {
+    some(name) => name;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  if (stringStartsWith(actualName, "view ")) {
+    const target = actualName.copyBytes(5, actualName.byteLength);
+    actualName = move target;
+  }
+  const actualCallable = moduleCallableAliasTarget(program, importedTypes, actualName);
+  const actual = match (nativeFunctionSignature(actualCallable)) {
+    some(signature) => signature;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  if (actual.errorType.byteLength > 0 || actual.asynchronous) return Option<ModuleFunctionSignature>.none;
+  return Option.some(actual);
+}
+
 function lowerExpressionExpected(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22535,6 +22594,37 @@ function lowerExpressionExpected(
         move children,
         Array<String>()
       );
+    }
+  }
+  // A synchronous function value that cannot fail, where one that may fail is
+  // expected, is held by an adapter that returns its result as success. A
+  // named function keeps its own callable helper, which the emitter makes
+  // return the function's result as success.
+  let namedFunction = false;
+  if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
+    const name = copy tree.nodes[index].value;
+    match (namedValueTypeName(program, evidence, "", name, tree.nodes[index].offset)) {
+      some(_) => {}
+      none => namedFunction = true;
+    }
+  }
+  if (
+    expectedCallableIdentity.byteLength > 0
+    && !namedFunction
+    && tree.nodes[index].kind != ExpressionKind.closureExpression
+  ) {
+    match (throwingWideningSource(program, importedTypes, evidence, tree, index, expectedTypeName)) {
+      some(source) => {
+        const sourceIdentity = try moduleFunctionTypeIdentity(program, importedTypes, source);
+        let held = try lowerExpression(program, importedTypes, evidence, tree, index, inout output);
+        if (expressionBorrowsStoredReference(tree, index)) {
+          held = pushExpression(inout output, LoweredExpressionKind.retainValue,
+            sourceIdentity, Array<usize>(held), Array<String>());
+        }
+        return pushExpression(inout output, LoweredExpressionKind.functionValueAdapter,
+          expectedCallableIdentity, Array<usize>(held), Array<String>(move sourceIdentity));
+      }
+      none => {}
     }
   }
   // Imported methods can expose an already-lowered callable identity rather
