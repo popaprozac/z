@@ -2195,6 +2195,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "sink", "plain", "element", "field", "made", "plain", "captured 5", "plain", "captured 5", "captured 5",
     "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12", "failures 0", "",
   ].join("\n"));
+  // A throwing function type defines its Result even where only `try` calls
+  // it, or nothing does. Stage 0 refuses the closures in the struct literal.
+  const valueResultsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-value-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(valueResultsRun.status, 0, valueResultsRun.stderr);
+  assert.equal(valueResultsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hello 12.5 primary true 0.5 3 2 b\n21\n");
   // Only the error effect may be added: no other function type conversion.
   for (const [name, body, expected] of [
     ["widen-other-error", "function f(g: () => void throws A): void { const h: () => void throws B = g; }",

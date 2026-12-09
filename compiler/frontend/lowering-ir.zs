@@ -37167,6 +37167,13 @@ function collectIntrinsicTypeName(
       if (signature.errorType.byteLength > 0) {
         try collectIntrinsicTypeName(program, importedTypes, signature.errorType,
           inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+        // A synchronous throwing callable returns this Result, so its type
+        // needs the definition even where no `attempt` names it.
+        if (!signature.asynchronous) {
+          const resultName = `Result<${signature.returnType}, ${signature.errorType}>`;
+          try collectIntrinsicTypeName(program, importedTypes, resultName,
+            inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+        }
       }
       return;
     }
