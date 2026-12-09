@@ -98,7 +98,6 @@ hostToolchainTest("compares class identity without consuming owners and cleans c
       "const a = new Item({ id: 1 }); return a == null;",
       "const a = new Item({ id: 1 }); const b = move a; return a == b;",
       "const a = Value({ id: 1 }); return a == a;",
-      "const a = new Item({ id: 1 }); return holder().item == a;",
     ]) {
       const source = declarations + `class Other { id: i32; } struct Value { id: i32; }
         function invalid(): boolean { ${body} } function main(): i32 { return 0; }`;
@@ -107,6 +106,26 @@ hostToolchainTest("compares class identity without consuming owners and cleans c
       const result = spawnSync(oracle, [temporary, input], { encoding: "utf8", timeout: 15_000, killSignal: "SIGKILL" });
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /operands|moved|consumed|temporary must be bound/);
+    }
+    // A class a call made lives to the end of its statement natively, so its
+    // field compares by identity there and can be kept; Stage 0 still requires
+    // a named owner first.
+    {
+      const source = declarations + `function main(): i32 {
+        const a = new Item({ id: 1 });
+        if (holder().item == a) return 1;
+        const kept = holder().item;
+        console.log(\`compared \${kept.id}\`);
+        return 0;
+      }`;
+      assert.throws(() => compileToNative(source, input), /temporary must be bound/);
+      writeFileSync(input, source);
+      const generated = resolve(temporary, "main.c");
+      writeFileSync(generated, command(oracle, [temporary, input], undefined, 30_000));
+      const executable = resolve(temporary, "probe");
+      command("clang", ["-O0", "-std=c11", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=undefined", "-fno-sanitize-recover=all", generated, "-o", executable]);
+      assert.equal(command(executable, [], undefined, 5_000), "99\ncompared 99\n99\n1\n");
     }
     if (process.platform === "darwin") {
       const fixtures = resolve(projectRoot, "tests/fixtures");

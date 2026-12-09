@@ -6964,6 +6964,17 @@ function appendExpression(
     output.append(")){}");
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.functionValueAdapter) {
+    if (
+      declaration.expressions[index].children.length != 1
+      || declaration.expressions[index].labels.length != 1
+    ) throw "native C emission received a malformed function value adapter";
+    output.append(functionValueAdapterName(declaration.expressions[index]));
+    output.append("(");
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append(")");
+    return;
+  }
   if (declaration.expressions[index].kind == LoweredExpressionKind.retainValue) {
     if (declaration.expressions[index].children.length != 1) {
       throw "native C emission received a malformed retain expression";
@@ -8622,7 +8633,8 @@ function appendBorrowedTemporaryInitializers(
           == LoweredExpressionKind.traitValue))
     && !(declaration.expressions[index].labels.length == 1
       && (declaration.expressions[index].labels[0] == "discarded"
-        || declaration.expressions[index].labels[0] == "cleanup-free"))
+        || declaration.expressions[index].labels[0] == "cleanup-free"
+        || declaration.expressions[index].labels[0] == "class"))
   ) {
     throw "native C emission received an unsupported borrowed temporary type";
   }
@@ -8632,7 +8644,7 @@ function appendBorrowedTemporaryInitializers(
   appendIndent(inout output, depth);
   output.append("Z_");
   output.append(declaration.expressions[index].value);
-  output.append(" ");
+  output.append(labelsContain(declaration.expressions[index].labels, "class") ? " *" : " ");
   output.append(`_z_stage1_borrow_${index}`);
   output.append(" = ");
   const initializer = declaration.expressions[index].children[0];
@@ -8670,6 +8682,8 @@ function appendBorrowedTemporaryCleanups(
       // The typed helper releases a Z class's or an Objective-C class's handle.
       const weakValue = declaration.expressions[index].children[0];
       output.append(`Z_${declaration.expressions[weakValue].value}_weak_deinit(&`);
+    } else if (labelsContain(declaration.expressions[index].labels, "class")) {
+      output.append(`Z_${declaration.expressions[index].value}_release(`);
     } else {
       output.append("Z_");
       output.append(declaration.expressions[index].value);
@@ -19113,6 +19127,24 @@ function appendCallableOwnerHelpers(
           output.append("  return ");
         }
         if (expression.kind == LoweredExpressionKind.directFunctionValue) {
+          // A function that cannot fail, given a type that may: its result
+          // is the success (a void call is sequenced before it).
+          let addsSuccess = false;
+          let voidSuccess = false;
+          if (stringStartsWith(functionType.returnType.name, "__z_Result_")) {
+            for (const target of program.functions) {
+              if (
+                target.name != expression.value
+                || target.throwsError
+                || target.returnType.name == functionType.returnType.name
+              ) continue;
+              addsSuccess = true;
+              voidSuccess = target.returnType.kind == LoweredTypeKind.voidType;
+            }
+          }
+          const successResult = `(${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success`;
+          if (voidSuccess) output.append("(");
+          else if (addsSuccess) output.append(`${successResult}, .payload = { .success = `);
           appendCBindingName(inout output, expression.value);
           output.append("(");
           parameter = 0;
@@ -19125,6 +19157,8 @@ function appendCallableOwnerHelpers(
             parameter = parameter + 1;
           }
           output.append(")");
+          if (voidSuccess) output.append(`, ${successResult} })`);
+          else if (addsSuccess) output.append(" } }");
         } else if (!expression.closureBlockBody) {
           if (expression.children.length == 0) {
             throw "native closure helper lost its body";
@@ -28198,6 +28232,76 @@ function appendFunctionTypeLayout(
   output.append(";\n\n");
 }
 
+function functionValueAdapterName(in expression: LoweredExpression): String {
+  return `z_stage1_adapt_${expression.labels[0]}_${expression.value}`;
+}
+
+// A function that cannot fail, held where one that may is expected: the
+// adapter owns the source callable and returns each result as success. One
+// definition serves every conversion between the same two function types.
+function appendFunctionValueAdapters(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+  let emitted = Array<String>();
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind != LoweredExpressionKind.functionValueAdapter || expression.labels.length != 1) continue;
+      const name = functionValueAdapterName(expression);
+      let seen = false;
+      for (const prior of emitted) {
+        if (prior == name) seen = true;
+      }
+      if (seen) continue;
+      try appendFunctionValueAdapter(inout output, program, expression.labels[0], expression.value, name);
+      emitted.push(name);
+    }
+  }
+}
+
+function appendFunctionValueAdapter(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in source: String,
+  in target: String,
+  in name: String
+): void throws String {
+  let sourceVoid = false;
+  let sourceFound = false;
+  for (const declaration of program.functionTypes) {
+    if (declaration.name != source) continue;
+    sourceFound = true;
+    sourceVoid = declaration.returnType.kind == LoweredTypeKind.voidType;
+  }
+  if (!sourceFound) throw `native function value adapter lost its source type ${source}`;
+  for (const declaration of program.functionTypes) {
+    if (declaration.name != target) continue;
+    const returnType = try cType(declaration.returnType);
+    const success = `(${returnType}){ .tag = Z_${declaration.returnType.name}Tag_success`;
+    output.append(`typedef struct ${name}_box {\n  size_t _z_refcount;\n  Z_${source} inner;\n} ${name}_box;\n\n`);
+    output.append(`static void ${name}_retain(void *context) {\n  (void)__atomic_add_fetch(&((${name}_box *)context)->_z_refcount, 1, __ATOMIC_RELAXED);\n}\n\n`);
+    output.append(`static void ${name}_release(void *context) {\n  ${name}_box *adapter = (${name}_box *)context;\n`);
+    output.append("  if (__atomic_sub_fetch(&adapter->_z_refcount, 1, __ATOMIC_ACQ_REL) != 0) return;\n");
+    output.append(`  Z_${source}_deinit(&adapter->inner);\n  free(adapter);\n}\n\n`);
+    output.append(`static ${returnType} ${name}_call(void *context`);
+    for (const parameter of declaration.parameters) {
+      output.append(", ");
+      try appendCallableParameterDeclaration(inout output, parameter, parameter.name);
+    }
+    output.append(`) {\n  ${name}_box *adapter = (${name}_box *)context;\n  `);
+    if (sourceVoid) output.append(`Z_${source}_call(adapter->inner`);
+    else output.append(`return ${success}, .payload = { .success = Z_${source}_call(adapter->inner`);
+    for (const parameter of declaration.parameters) {
+      output.append(", ");
+      appendForwardedArgument(inout output, program, parameter);
+    }
+    if (sourceVoid) output.append(`);\n  return ${success} };\n}\n\n`);
+    else output.append(") } };\n}\n\n");
+    output.append(`static Z_${target} ${name}(Z_${source} inner) {\n  ${name}_box *adapter = (${name}_box *)malloc(sizeof(*adapter));\n`);
+    output.append("  if (adapter == NULL) abort();\n  adapter->_z_refcount = 1;\n  adapter->inner = inner;\n");
+    output.append(`  return (Z_${target}){ .call = ${name}_call, .context = adapter, .retain = ${name}_retain, .release = ${name}_release };\n}\n\n`);
+    return;
+  }
+  throw `native function value adapter lost its target type ${target}`;
+}
+
 // A parameter forwarded to another call: a by-value C++ argument moves (it
 // may be move-only).
 function appendForwardedArgument(
@@ -28952,6 +29056,7 @@ function appendTypeDefinitions(
   for (const declaration of program.functionTypes) {
     try appendFunctionTypeHelpers(inout output, program, declaration);
   }
+  try appendFunctionValueAdapters(inout output, program);
   for (const declaration of program.maps) {
     const keyType = try cType(declaration.keyType);
     const valueType = try cType(declaration.valueType);

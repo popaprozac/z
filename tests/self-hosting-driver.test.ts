@@ -2120,6 +2120,40 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(copyReceiverCheck.stderr.includes(
     `${copyReceiver}:5:16: error: type Receiver<i32> cannot be explicitly copied`,
   ), copyReceiverCheck.stderr);
+  // A member of a class a call or `new` made reads as a named class's member
+  // does, to the end of the statement, and destructuring a class reads its
+  // fields without consuming it. Stage 0 rejects both.
+  const classFieldRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-class-field-reads.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(classFieldRun.status, 0, classFieldRun.stderr);
+  assert.equal(classFieldRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "member 1 7 4 t5 2 true 2 3", "t6", "borrowed t7 2 9", "conditions 3 4 false 0", "named true 10 t10",
+    "temporary 11 2", "copy t10 true t10", "more 13 t13 3", "",
+  ].join("\n"));
+  // An owned field leaves a class only as a copy, a class's fields are never
+  // moved out, and a temporary is not a place to assign into.
+  for (const [name, statement, expected] of [
+    ["class-field-owned", "const title = make().title;", "5:24: error: cannot move an ownership-bearing field or element out of its owner"],
+    ["class-destructure-owned", "const { title } = make();", '5:11: error[Z0220]: destructuring owned field "title" of class Holder requires explicit copy'],
+    ["class-destructure-move", "const { box } = move make();", "5:19: error[Z0220]: cannot move fields out of class Holder, which is shared; destructure it without move, or with copy"],
+    ["class-temporary-assign", "make().box.n = 5;", "5:7: error: a cleanup-bearing temporary must be bound before borrowing one of its members"],
+  ]) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [
+      "class Box { n: i32; }",
+      "class Holder { box: Box; title: String; }",
+      'function make(): Holder { return new Holder({ box: new Box({ n: 1 }), title: "t" }); }',
+      "function main(): i32 {",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // A generic result instantiated as void has no storage, and returning it
   // runs it. Stage 0 cannot infer R = void.
   const voidResultsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-void-results.zs")], {
@@ -2151,6 +2185,35 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(voidClosureRun.status, 0, voidClosureRun.stderr);
   assert.equal(voidClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "applied\nannounced\n");
+  // A function that cannot fail widens to its type plus `throws E`; Stage 0
+  // requires the exact type.
+  const wideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-widening/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(wideningRun.status, 0, wideningRun.stderr);
+  assert.equal(wideningRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "sink", "plain", "element", "field", "made", "plain", "captured 5", "plain", "captured 5", "captured 5",
+    "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12", "failures 0", "",
+  ].join("\n"));
+  // Only the error effect may be added: no other function type conversion.
+  for (const [name, body, expected] of [
+    ["widen-other-error", "function f(g: () => void throws A): void { const h: () => void throws B = g; }",
+      "2:75: error: expected () => void throws B, found () => void throws A"],
+    ["widen-drop-error", "function f(g: () => void throws A): void { const h: () => void = g; }",
+      "2:66: error: expected () => void, found () => void throws A"],
+    ["widen-async", "async function f(g: async () => void): void { const h: async () => void throws A = g; }",
+      "2:84: error: expected async () => void throws A, found async () => void"],
+    ["widen-array", "function f(g: Array<() => void>): void { const h: Array<() => void throws A> = g; }",
+      "2:80: error: expected Array<() => void throws A>, found Array<() => void>"],
+    ["widen-result", "function f(g: () => i32): void { const h: () => i64 throws A = g; }",
+      "2:64: error: expected () => i64 throws A, found () => i32"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, ["enum A { a }", body, "enum B { b }", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // math.floor rounds toward negative infinity: Stage 0 is frozen without it.
   const mathFloorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-floor.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",

@@ -179,6 +179,7 @@ import {
   consumeOwnedExpressionNode,
   consumeOwnedExpressionSyntax,
   expressionStorageRootName,
+  expressionIsTemporaryMemberPath,
   identifierLookupName,
   requireInitializedBinding,
   requireInitializedOutputParameters,
@@ -298,6 +299,7 @@ import {
   typeNameIsArena,
   typeMovesOnOwnedUse,
   typeIsSharedOption,
+  typeSharesOnAssignment,
   typeSupportsExplicitCopy,
   typeContainsMoveOnlyNative,
 } from "./semantic-type-ownership.zs";
@@ -5645,6 +5647,7 @@ function requireNativeConsoleFormattable(
       kind == ExpressionKind.stringExpression
       || kind == ExpressionKind.templateExpression
       || root.byteLength > 0
+      || expressionIsTemporaryMemberPath(tree, argument)
     ) return;
     throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
@@ -5662,7 +5665,7 @@ function requireNativeConsoleFormattable(
   if (typeIsNativeFormattable(modules, moduleIndex, valueType, formatVisiting)) {
     const root = expressionStorageRootName(tree, argument);
     const cleanupVisiting = Array<String>();
-    if (root.byteLength > 0 || !typeHasCleanup(modules, moduleIndex, valueType, cleanupVisiting)) return;
+    if (root.byteLength > 0 || expressionIsTemporaryMemberPath(tree, argument) || !typeHasCleanup(modules, moduleIndex, valueType, cleanupVisiting)) return;
     throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
       "Z0402",
@@ -5868,6 +5871,7 @@ function requireStoredBorrowedArgument(
   const root = expressionStorageRootName(tree, nodeIndex);
   if (
     root.byteLength > 0
+    || expressionIsTemporaryMemberPath(tree, nodeIndex)
     || kind == ExpressionKind.closureExpression
     || kind == ExpressionKind.stringExpression
     || kind == ExpressionKind.templateExpression
@@ -10151,7 +10155,15 @@ function inferExpressionNodeKind(
       some(field) => {
         let receiverCleanupVisiting = Array<String>();
         const receiverRoot = expressionStorageRootName(tree, children[0]);
-        if (receiverRoot.byteLength == 0 && !typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)
+        // A class a call or `new` made lives to the end of its statement, so
+        // its members, and theirs, read as a named binding's do.
+        const classTemporary = !node.optionalAccess && (
+          ((tree.nodes[children[0]].kind == ExpressionKind.callExpression
+            || tree.nodes[children[0]].kind == ExpressionKind.newExpression)
+            && typeIsClassReference(module, modules, moduleIndex, receiverValueType))
+          || expressionIsTemporaryMemberPath(tree, children[0]));
+        if (receiverRoot.byteLength == 0 && !classTemporary
+          && !typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)
           && typeHasCleanup(modules, moduleIndex, receiverValueType, receiverCleanupVisiting)) {
           // `temporary?.field` reads the field and then destroys the
           // temporary, so the field must not need a view of it.
@@ -16268,6 +16280,9 @@ function inferStatement(
     let inferred = "";
     let sourceType = "";
     let retainedViewOwner = "";
+    // "plain" or "copy" when the source is a Z class: each field is read as
+    // `source.field` is, and `copy` copies the owned ones.
+    let classDestructure = "";
     match (in arena.nodes[index].typeAnnotation) {
       some(type) => sourceType = type.name.copyBytes(0, type.name.byteLength);
       none => {}
@@ -16332,6 +16347,33 @@ function inferStatement(
           }
         }
         if (arena.nodes[index].arrayBindings.length == 0) {
+          match (in expression.tree) {
+            some(tree) => {
+              const sourceRoot = tree.root;
+              let mode = "plain";
+              if (tree.nodes[sourceRoot].kind == ExpressionKind.unaryExpression
+                && tree.nodes[sourceRoot].children.length == 1
+                && (tree.nodes[sourceRoot].value == "copy" || tree.nodes[sourceRoot].value == "move")) {
+                mode = copy tree.nodes[sourceRoot].value;
+              }
+              let classType = copy sourceType;
+              if (stringStartsWith(classType, "view ") && classType.byteLength > 5) {
+                classType = classType.copyBytes(5, classType.byteLength);
+              }
+              if (typeIsClassReference(module, modules, moduleIndex, classType)
+                && !typeIsNativeObjCReference(modules, moduleIndex, classType)) {
+                if (mode == "move") throw codedModuleResolutionError(
+                  ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+                  `cannot move fields out of class ${classType}, which is shared; destructure it without move, or with copy`,
+                  tree.nodes[sourceRoot].line, tree.nodes[sourceRoot].column, 1
+                );
+                classDestructure = mode;
+              }
+            }
+            none => {}
+          }
+        }
+        if (arena.nodes[index].arrayBindings.length == 0 && classDestructure.byteLength == 0) {
           try requireObjectDestructureCleanup(
             module, modules, moduleIndex, sourceType,
             arena.nodes[index].line, arena.nodes[index].column
@@ -16505,6 +16547,28 @@ function inferStatement(
       const bindingOffset = binding.bindingOffset;
       const bindingLine = binding.bindingLine;
       const bindingColumn = binding.bindingColumn;
+      if (classDestructure == "copy") {
+        let copyVisiting = Array<String>();
+        if (!typeSupportsExplicitCopy(modules, moduleIndex, fieldType, copyVisiting)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch, "Z0217", module.path,
+            `type ${fieldType} cannot be explicitly copied`,
+            bindingLine, bindingColumn, 1
+          );
+        }
+      } else if (classDestructure == "plain") {
+        // A shared field is retained and a plain one copied; an owned one
+        // would leave the class without it.
+        let ownedVisiting = Array<String>();
+        if (typeHasCleanup(modules, moduleIndex, fieldType, ownedVisiting)
+          && !typeSharesOnAssignment(modules, moduleIndex, fieldType)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+            `destructuring owned field "${binding.fieldName}" of class ${sourceType} requires explicit copy`,
+            bindingLine, bindingColumn, 1
+          );
+        }
+      }
       const bindingName = binding.bindingName.copyBytes(
         0,
         binding.bindingName.byteLength
@@ -16565,6 +16629,34 @@ function inferStatement(
                   tree.nodes[targetStep].line, tree.nodes[targetStep].column);
               }
               targetStep = tree.nodes[targetStep].children[0];
+            }
+            // A member read of a class a call made may borrow it to the end of
+            // the statement, but nothing keeps a write into it: each receiver
+            // on a path from a call keeps the bound-owner rule.
+            if (targetStep != root && (tree.nodes[targetStep].kind == ExpressionKind.callExpression
+              || tree.nodes[targetStep].kind == ExpressionKind.newExpression)) {
+              // Innermost first, where reading the path would have stopped.
+              let receivers = Array<usize>();
+              let step = root;
+              while (step != targetStep) {
+                step = tree.nodes[step].children[0];
+                receivers.push(step);
+              }
+              let remaining = receivers.length;
+              while (remaining > 0) {
+                remaining = remaining - 1;
+                const receiver = receivers[remaining];
+                let receiverType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree,
+                  receiver, inout bindings, inout evidence);
+                if (stringStartsWith(receiverType, "view ")) receiverType = receiverType.copyBytes(5, receiverType.byteLength);
+                let receiverVisiting = Array<String>();
+                if (!typeIsNativeObjCReference(modules, moduleIndex, receiverType)
+                  && typeHasCleanup(modules, moduleIndex, receiverType, receiverVisiting)) {
+                  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+                    "a cleanup-bearing temporary must be bound before borrowing one of its members",
+                    tree.nodes[receiver].line, tree.nodes[receiver].column);
+                }
+              }
             }
             const mutationRoot = expressionStorageRootName(tree, root);
             const mutationPath = expressionOwnedMutationPath(
