@@ -1,0 +1,10 @@
+declare module "res-a.h" {
+  export type ZRes {
+    move;
+    deinit a_free;
+  }
+  export function a_make(): _ {
+    owned;
+  }
+  export function a_free(move res: _): _;
+}

@@ -1549,6 +1549,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A OnceLifetime stored in a class and in a struct closes its cell when
     // the aggregate is destroyed.
     "tests/fixtures/once-lifetime-fields.zs",
+    // Two header imports reaching one C struct, nested struct, and enum see
+    // one type each.
+    "tests/fixtures/foreign-shared-header-identity/main.zs",
     // A generic function, method, or static method calling a generic function
     // whose type parameter has a different name.
     "tests/fixtures/native-generic-relay-calls.zs",
@@ -2095,6 +2098,20 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
   assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
+  // An Array of one header's C struct is an Array of the other's: Stage 0
+  // says "expected Array<b.ZPoint>, found Array<a.ZPoint>".
+  const sharedHeaderArrayRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/arrays.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedHeaderArrayRun.status, 0, sharedHeaderArrayRun.stderr);
+  assert.equal(sharedHeaderArrayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "3\n");
+  // One C record that two imports release differently stays two types.
+  const releaseMismatch = resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/release-mismatch/main.zs");
+  const releaseMismatchCheck = spawnSync(driver, ["check", releaseMismatch], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(releaseMismatchCheck.status, 1, releaseMismatchCheck.stderr);
+  assert.ok(releaseMismatchCheck.stderr.includes(`${releaseMismatch}:8:25: error: expected b.ZRes, found a.ZRes`), releaseMismatchCheck.stderr);
   // An element of an Array of function values called where it stands
   // (`items[0]()`), and a closure literal given to the Array constructor:
   // Stage 0 says "this expression is not callable".
