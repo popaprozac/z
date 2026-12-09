@@ -73,6 +73,10 @@ jobs:
             name: Objective-C interop
             script: test:objc-interop
             swift_cache: false
+          - id: objc-subclasses
+            name: Objective-C subclasses and selectors
+            script: test:objc-subclasses
+            swift_cache: false
           - id: swift-interop
             name: Swift interop
             script: test:swift-interop
