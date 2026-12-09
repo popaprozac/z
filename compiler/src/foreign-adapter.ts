@@ -22,7 +22,7 @@ import { foreignDeclarationProtocolVersion } from "./foreign-declaration-protoco
 // Bump when producer semantics change without changing the ZFDCL wire shape.
 // Cached declaration evidence must be regenerated even when an older artifact
 // remains structurally decodable by the native frontend.
-const foreignDeclarationProducerRevision = 11;
+const foreignDeclarationProducerRevision = 12;
 
 function adjacentContract(
   sourcePath: string,
@@ -152,6 +152,9 @@ export function writeForeignDeclarationArtifact(
     .update("\0")
     // ZFDCL contains qualified type names; never share between import aliases.
     .update(declaration.moduleName)
+    .update("\0")
+    // The driver keys contracts on this key; they carry the import's spelling.
+    .update(declaration.header)
     .update("\0")
     .update(contract.path ?? "")
     .update("\0")

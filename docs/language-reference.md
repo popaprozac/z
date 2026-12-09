@@ -22,7 +22,10 @@ import { sum as total } from "./geometry.zs";
 
 Relative `.zs` imports form a source-module graph. Native headers use the same
 surface (`import C from "library.h"`) but bind declarations supplied by the
-foreign interface rather than redeclaring their ABI.
+foreign interface rather than redeclaring their ABI. A header import resolves
+from the importing module's directory, then the configured include directories,
+then the toolchain's system headers; the directory the compiler runs in is never
+searched.
 
 A reusable Z source package declares its identity and library surface in
 `z.json`:
