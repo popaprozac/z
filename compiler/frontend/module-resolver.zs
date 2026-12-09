@@ -8020,6 +8020,9 @@ function inferSignatureCallType(
       signature.parameterTypes[parameterIndex],
       substitutions
     );
+    // A parameter the call makes `void` has no value to take.
+    if (expected == "void") throw genericCallError(module, tree, argumentNodes[parameterIndex],
+      "void is not a value type");
     let requiredExpected = expected.copyBytes(0, expected.byteLength);
     if (signature.parameterModes[parameterIndex] == "in" && !signature.asynchronous
       && tree.nodes[argumentNodes[parameterIndex]].kind == ExpressionKind.closureExpression) {

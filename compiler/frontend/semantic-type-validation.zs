@@ -648,6 +648,20 @@ function validateTypeNameShape(
                 line,
                 column
               );
+              // A field of a type parameter holds its argument, and `void`
+              // has no value to hold.
+              let voidIndex: usize = 0;
+              while (voidIndex < signature.typeParameters.length && voidIndex < generic.arguments.length) {
+                if (generic.arguments[voidIndex] == "void") {
+                  for (const field of signature.fields) {
+                    if (!field.classProperty && field.typeName == signature.typeParameters[voidIndex]) {
+                      throw validationError(ModuleResolveErrorKind.typeMismatch, module.path,
+                        "void is not a value type", line, column);
+                    }
+                  }
+                }
+                voidIndex = voidIndex + 1;
+              }
             }
             none => {}
           }
@@ -709,6 +723,21 @@ function validateTypeReferenceMode(
     typeLine,
     typeColumn,
     allowInferredGeneric
+  );
+}
+
+// `void` has no value to hold, so a parameter or field cannot have it (Stage
+// 0's rule). A return type, and a generic result, may.
+function requireValueTypeReference(
+  in module: ParsedModule,
+  in type: TypeReference
+): void throws ModuleResolveError {
+  if (type.name == "void") throw validationError(
+    ModuleResolveErrorKind.typeMismatch,
+    module.path,
+    "void is not a value type",
+    type.line,
+    type.column
   );
 }
 
@@ -992,6 +1021,7 @@ function validateFunctionTypes(
   try requireDistinctParameters(module, declaration.parameters);
   for (const parameter of declaration.parameters) {
     try validateTypeReference(module, modules, moduleIndex, bindings, parameter.type);
+    try requireValueTypeReference(module, parameter.type);
     if (yields && parameter.mode != ParameterMode.value) throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch, "Z0206", module.path,
       "a cold generator cannot retain borrowed parameter storage",
@@ -1167,6 +1197,7 @@ function validateConstructorTypes(
   try requireDistinctParameters(module, declaration.parameters);
   for (const parameter of declaration.parameters) {
     try validateTypeReference(module, modules, moduleIndex, typeBindings, parameter.type);
+    try requireValueTypeReference(module, parameter.type);
     let parameterViewVisiting = Array<String>();
     if (typeContainsStoredView(
       modules,
@@ -1388,6 +1419,7 @@ function validateAggregateTypes(
   }
   for (const field of declaration.fields) {
     try validateTypeReference(module, modules, moduleIndex, bindings, field.type);
+    try requireValueTypeReference(module, field.type);
     if (
       declaration.kind == DeclarationKind.classDeclaration
       && typeContainsMoveOnlyNative(modules, moduleIndex, field.type.name, 0)

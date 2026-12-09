@@ -9139,6 +9139,22 @@ function appendTestFormattedValue(
   throw `native C emission cannot format test value type ${target}`;
 }
 
+// A void value has no storage: evaluating it is the whole statement, and
+// reading a void local evaluates nothing.
+function appendVoidValueStatement(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  expression: usize,
+  depth: usize
+): void throws String {
+  if (declaration.expressions[expression].kind == LoweredExpressionKind.localValue) return;
+  try appendBorrowedTemporaryInitializers(inout output, declaration, expression, depth);
+  appendIndent(inout output, depth);
+  try appendExpression(inout output, declaration, expression);
+  output.append(";\n");
+  appendBorrowedTemporaryCleanups(inout output, declaration, expression, depth);
+}
+
 function appendLocalStatementStorage(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
@@ -9149,6 +9165,13 @@ function appendLocalStatementStorage(
     some(type) => try cType(type);
     none => throw "native C emission received an untyped local";
   };
+  if (type == "void") {
+    match (in declaration.statements[index].expression) {
+      some(expression) => try appendVoidValueStatement(inout output, declaration, expression, depth);
+      none => {}
+    }
+    return;
+  }
   const asyncTry = declaration.statements[index].labels.length == 3
     && declaration.statements[index].labels[0] == "async-try";
   if (asyncTry) {
@@ -10075,6 +10098,23 @@ function appendStatement(
     return;
   }
   if (declaration.statements[index].kind == LoweredStatementKind.returnStatement) {
+    let returnedType = "";
+    match (in declaration.statements[index].type) {
+      some(type) => returnedType = try cType(type);
+      none => returnedType = try cType(declaration.returnType);
+    }
+    if (returnedType == "void" && !declaration.returnsView) {
+      match (in declaration.statements[index].expression) {
+        some(expression) => {
+          try appendVoidValueStatement(inout output, declaration, expression, depth);
+          appendCleanups(inout output, declaration.statements[index].cleanups, depth);
+          appendIndent(inout output, depth);
+          output.append("return;\n");
+          return;
+        }
+        none => {}
+      }
+    }
     let returnExpression = Option<usize>.none;
     match (in declaration.statements[index].expression) {
       some(expression) => {
