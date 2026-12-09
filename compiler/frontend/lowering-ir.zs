@@ -19434,8 +19434,14 @@ function lowerExpressionNode(
           // base, but semantic analysis intentionally leaves no callable
           // resolution for aggregate construction. Ordinary function calls do,
           // so only that construction-shaped case may adopt the resolved type.
+          // A call of a function value has no callable resolution either, but
+          // its callee is a value with a type.
           const callKind = resolvedCallKind(evidence, tree, index);
-          if (callKind.byteLength == 0) match (importedStructTarget(
+          const calleeIsValue = match (resolvedExpressionTypeName(evidence, tree, calleeInput)) {
+            some(_) => true;
+            none => false;
+          };
+          if (callKind.byteLength == 0 && !calleeIsValue) match (importedStructTarget(
             importedTypes,
             resolvedTypeName
           )) {
@@ -26871,11 +26877,12 @@ function mainHopMovedCaptures(in evidence: ModuleSemanticEvidence, in tree: Expr
 }
 
 // A copy of `arena` that ends with one more statement, `return <body>;`.
-function closureReturnArena(in arena: StatementArena, in body: ExpressionTree): StatementArena {
+function closureReturnArena(in arena: StatementArena, in body: ExpressionTree, returnsValue: boolean): StatementArena {
   const root = view body.nodes[body.root];
   let bodyArena = copy arena;
+  // A void body has no value to return: it is the whole statement.
   bodyArena.nodes.push(Statement({
-    kind: StatementKind.returnStatement,
+    kind: returnsValue ? StatementKind.returnStatement : StatementKind.expressionStatement,
     mutableBinding: false,
     name: "",
     nameOffset: 0,
@@ -27339,7 +27346,8 @@ function completeNativeClosureBlocks(
         // An expression body that propagates with `try` lowers as
         // `{ return <body>; }`, a statement added to a copy of the arena,
         // which keeps every index the body's own closures name.
-        const bodyArena = closureReturnArena(arena, expressions[expressionIndex].closureReturnBody[0]);
+        const bodyArena = closureReturnArena(arena, expressions[expressionIndex].closureReturnBody[0],
+          expressions[expressionIndex].closureReturnType != "void");
         expressions[expressionIndex].statements = Array<usize>(bodyArena.nodes.length - 1);
         try completeClosureBlockBody(program, importedTypes, evidence, bodyArena, ownerName,
           blockContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
