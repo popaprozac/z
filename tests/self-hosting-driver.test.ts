@@ -2120,6 +2120,40 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(copyReceiverCheck.stderr.includes(
     `${copyReceiver}:5:16: error: type Receiver<i32> cannot be explicitly copied`,
   ), copyReceiverCheck.stderr);
+  // A member of a class a call or `new` made reads as a named class's member
+  // does, to the end of the statement, and destructuring a class reads its
+  // fields without consuming it. Stage 0 rejects both.
+  const classFieldRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-class-field-reads.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(classFieldRun.status, 0, classFieldRun.stderr);
+  assert.equal(classFieldRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "member 1 7 4 t5 2 true 2 3", "t6", "borrowed t7 2 9", "conditions 3 4 false 0", "named true 10 t10",
+    "temporary 11 2", "copy t10 true t10", "more 13 t13 3", "",
+  ].join("\n"));
+  // An owned field leaves a class only as a copy, a class's fields are never
+  // moved out, and a temporary is not a place to assign into.
+  for (const [name, statement, expected] of [
+    ["class-field-owned", "const title = make().title;", "5:24: error: cannot move an ownership-bearing field or element out of its owner"],
+    ["class-destructure-owned", "const { title } = make();", '5:11: error[Z0220]: destructuring owned field "title" of class Holder requires explicit copy'],
+    ["class-destructure-move", "const { box } = move make();", "5:19: error[Z0220]: cannot move fields out of class Holder, which is shared; destructure it without move, or with copy"],
+    ["class-temporary-assign", "make().box.n = 5;", "5:7: error: a cleanup-bearing temporary must be bound before borrowing one of its members"],
+  ]) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [
+      "class Box { n: i32; }",
+      "class Holder { box: Box; title: String; }",
+      'function make(): Holder { return new Holder({ box: new Box({ n: 1 }), title: "t" }); }',
+      "function main(): i32 {",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // A void expression closure runs its body as a statement.
   const voidClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-void-expression-closure.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",

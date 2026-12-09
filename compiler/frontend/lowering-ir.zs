@@ -21798,7 +21798,7 @@ function lowerExpressionNode(
         none => {}
       }
     }
-    const receiver = try lowerExpression(
+    let receiver = try lowerExpression(
       program,
       importedTypes,
       evidence,
@@ -21806,6 +21806,23 @@ function lowerExpressionNode(
       receiverInput,
       inout output
     );
+    // A class a call or `new` made lives to the end of the statement: a
+    // hidden owner holds it and releases it after, as a lent argument is.
+    if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+      || tree.nodes[receiverInput].kind == ExpressionKind.newExpression) {
+      match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+        some(receiverTypeName) => {
+          match (attempt lowerModuleTypeName(program, importedTypes, receiverTypeName)) {
+            success(type) => if (type.kind == LoweredTypeKind.classType) {
+              receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+                type.name, Array<usize>(receiver), Array<String>("class"));
+            }
+            failure(_) => {}
+          }
+        }
+        none => {}
+      }
+    }
     let children = Array<usize>();
     children.push(receiver);
     let labels = Array<String>();
@@ -32246,23 +32263,31 @@ function lowerStatementCore(
           importedTypes,
           sourceTypeName
         );
-        const sourceNeedsCleanup = moduleTypeNeedsCleanup(
-          program,
-          importedTypes,
-          sourceType
-        );
+        // A class is shared: its fields are read, never moved out. A named
+        // source is only aliased; one a call made is released after.
+        const classSource = sourceType.kind == LoweredTypeKind.classType;
+        let sourceRoot = root;
+        let classCopy = false;
+        if (classSource && tree.nodes[root].kind == ExpressionKind.unaryExpression
+          && tree.nodes[root].value == "copy" && tree.nodes[root].children.length == 1) {
+          sourceRoot = tree.nodes[root].children[0];
+          classCopy = true;
+        }
+        const sourceNeedsCleanup = classSource
+          ? !expressionBorrowsStoredReference(tree, sourceRoot)
+          : moduleTypeNeedsCleanup(program, importedTypes, sourceType);
         const sourceRead = try lowerExpressionExpected(
           program,
           importedTypes,
           evidence,
           tree,
-          root,
+          sourceRoot,
           sourceTypeName,
           inout expressions
         );
         // The hidden owner takes the value: a value held in a statement
         // temporary or a frame slot moves, so its first holder lets go.
-        const sourceValue = try wrapOwnedStorage(program, importedTypes, tree, root,
+        const sourceValue = classSource ? sourceRead : try wrapOwnedStorage(program, importedTypes, tree, root,
           sourceTypeName, sourceRead, inout expressions);
         const temporaryName = `_z_destructure_${arena.nodes[index].offset}`;
         let flattened = Array<usize>();
@@ -32316,6 +32341,7 @@ function lowerStatementCore(
           let fieldChildren = Array<usize>();
           fieldChildren.push(receiver);
           let fieldLabels = Array<String>();
+          if (classSource) fieldLabels.push("class");
           if (stringStartsWith(bindingTypeName, "view ")) {
             fieldLabels.push("resultView");
           }
@@ -32327,7 +32353,19 @@ function lowerStatementCore(
             fieldLabels
           );
           const borrowedView = stringStartsWith(bindingTypeName, "view ");
-          const bindingNeedsCleanup = !borrowedView && moduleTypeNeedsCleanup(
+          if (classSource) {
+            if (moduleTypeSharesOnTransfer(program, importedTypes, bindingType)) {
+              fieldValue = pushExpression(inout expressions, LoweredExpressionKind.retainValue,
+                bindingType.name, Array<usize>(fieldValue), Array<String>());
+            } else if (classCopy && moduleTypeNeedsCleanup(program, importedTypes, bindingType)) {
+              if (!loweredTypeSupportsCopyHelper(bindingType)) {
+                throw `native class destructuring cannot copy field ${objectBinding.fieldName} of type ${bindingTypeName} yet`;
+              }
+              fieldValue = pushExpression(inout expressions, LoweredExpressionKind.copyValue,
+                bindingType.name, Array<usize>(fieldValue), Array<String>());
+            }
+          }
+          const bindingNeedsCleanup = !classSource && !borrowedView && moduleTypeNeedsCleanup(
             program,
             importedTypes,
             bindingType

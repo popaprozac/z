@@ -1620,6 +1620,42 @@ export function typeIsArenaOwnerBundle(
   return fieldName.byteLength > 0;
 }
 
+// A value ordinary assignment shares rather than moves: an ARC class, an
+// Objective-C identity, a Weak, a sending endpoint, a function value, or an
+// Option of one. Reading one out of a class leaves the class whole.
+export function typeSharesOnAssignment(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): boolean {
+  const nullableTarget = nullableTargetType(typeName);
+  if (nullableTarget.byteLength > 0) return typeSharesOnAssignment(modules, moduleIndex, nullableTarget);
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  if (actual != typeName) return typeSharesOnAssignment(modules, moduleIndex, actual);
+  if (
+    typeIsNativeObjCReference(modules, moduleIndex, actual)
+    || stringStartsWith(actual, "Weak<")
+    || stringStartsWith(actual, "Sender<")
+    || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "__z_native_function:")
+  ) return true;
+  match (nativeFunctionSignature(actual)) {
+    some(_) => return true;
+    none => {}
+  }
+  match (genericTypeShape(actual)) {
+    some(generic) => if (generic.base == "Option" && generic.arguments.length == 1) {
+      return typeSharesOnAssignment(modules, moduleIndex, generic.arguments[0]);
+    }
+    none => {}
+  }
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      == ModuleSymbolKind.classSymbol;
+    none => false;
+  };
+}
+
 export function typeSupportsExplicitCopy(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,

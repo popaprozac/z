@@ -519,7 +519,11 @@ inline fields is rejected before transfer, including through aliases and
 concrete generic payloads. A named owner of Z-owned storage is destructured
 only through an explicit `copy` or `move` (`Z0220`), as in Stage 0. Ordinary owned String/Array/Option fields and ARC
 aliases retain their supported behavior; this does not add partial custom-
-destructor relocation.
+destructor relocation. The native compiler also destructures a class without
+consuming it: shared fields are retained, cleanup-free ones copied, and owned
+ones taken only under `copy`; `move` of a class is `Z0220`. A member of a class
+a call or `new` made reads as a named class's member does, with the class held
+to the end of the statement. Stage 0 rejects both.
 
 | Area | Status | Current boundary |
 | --- | --- | --- |

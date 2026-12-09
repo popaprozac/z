@@ -695,12 +695,28 @@ A cleanup-free struct may be destructured directly. Destructuring a named
 cleanup-bearing struct requires `copy record` to preserve the source or
 `move record` to consume it. Selected fields become independent bindings and
 unselected owned fields are destroyed. Private fields are accessible only from
-the declaring type. The current tier rejects classes, custom-`deinit` or foreign
-RAII storage, and nested, object-rest, default, and parameter patterns.
+the declaring type. The current tier rejects custom-`deinit` or foreign RAII
+struct storage, and nested, object-rest, default, and parameter patterns.
 The fixed-point native compiler implements the same rule for recursively
 copyable Z-owned fields, including `String`, `Array<T>`, structs, and enums. It
 evaluates the source once, clears every transferred slot, and destroys the
 remaining temporary, so early returns cannot double-destroy or leak fields.
+
+The fixed-point native compiler also destructures a class. A class is shared,
+so each binding reads its field as `holder.field` does and the source stays
+usable: a shared field (a class, an `Option` of one, a `Weak<T>`, a function
+value, or a sending endpoint) is retained, and a cleanup-free one is copied. An
+owned field such as a `String` or `Array<T>` needs `copy holder`, which copies
+each selected field and still shares the shared ones; without it the binding is
+`Z0220`. `move holder` is `Z0220`, since the class's other holders keep its
+fields. A class a call made (`const { box } = make();`) is released once the
+bindings are made. Stage 0 rejects class destructuring.
+
+```zs
+const { box, count } = holder;      // box retained, count copied
+const { title } = copy holder;      // title is a copy; holder keeps its own
+const { box: fresh } = makeHolder(); // the made Holder is released after
+```
 
 Stage 0 also executes value-struct patterns in async frames. The initializer is
 evaluated once, including `try` and `await`; selected owned fields survive later
@@ -1281,6 +1297,14 @@ them and report that execution is deferred.
 const session = new Session({ id: 42 });
 const same = session;
 ```
+
+A class a call or `new` made lives until the end of its statement, so its
+members read as a named binding's members do: a cleanup-free or shared field is
+read directly (`make().count`, `make().box.n`), and an owned field may be
+borrowed for the statement (`console.log(make().title)`) or copied out
+(`copy make().title`) but not moved out. The fixed-point native compiler
+implements this; Stage 0 requires a named binding first. A struct a call made
+still has to be bound before one of its cleanup-bearing members is borrowed.
 
 Field visibility is separate from storage and ownership: struct and class fields
 are public unless marked `internal` or `private`. `internal` grants the owning
