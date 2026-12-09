@@ -8,6 +8,13 @@
 @property(nonatomic, readonly) NSRange span;
 @property(nonatomic, readonly, nullable) NSString *caption;
 @property(class, readonly, nonnull) ZPropertyScopeBase *shared;
+@property(nonatomic) int toggled;
+@end
+
+// A category redeclares a writable property readonly, as NSSlider.h does for
+// `vertical`; the setter from the class body still applies.
+@interface ZPropertyScopeBase (ZPropertyScopeReadonly)
+@property(nonatomic, readonly) int toggled;
 @end
 
 @interface ZPropertyScopeChild : ZPropertyScopeBase

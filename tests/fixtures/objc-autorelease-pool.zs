@@ -23,6 +23,14 @@ function main(): i32 {
     success => 1;
     failure(error) => error.code == 9 ? 0 : 2;
   };
+  // A local the pool body declares and reads, narrowed from null, is the
+  // body's own, not a capture.
+  const readInside = objc.pool((): i32 => {
+    const maybe: native.ZObjCAutoreleaseProbe | null = native.ZObjCAutoreleaseProbe.makeAutoreleased();
+    if (maybe != null) return maybe.currentLive();
+    return 0;
+  });
+  const readStatus = readInside == 1 ? 0 : 4;
   const retained = objc.pool((): native.ZObjCAutoreleaseProbe => {
     return native.ZObjCAutoreleaseProbe.makeAutoreleased();
   });
@@ -30,5 +38,6 @@ function main(): i32 {
   return liveInside - 1
     + liveAfter
     + failureStatus
+    + readStatus
     + retainedStatus;
 }
