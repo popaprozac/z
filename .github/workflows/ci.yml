@@ -85,6 +85,10 @@ jobs:
             name: self-hosting
             script: test:self-hosting
             swift_cache: false
+          - id: native-execution
+            name: native execution
+            script: test:native-execution
+            swift_cache: false
           - id: async
             name: async and threads
             script: test:async

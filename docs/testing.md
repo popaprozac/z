@@ -29,7 +29,8 @@ Run one tier while developing:
 | `bun run test:objc-interop` | Objective-C imports, AppKit, application pressure tests, ARC, and callback, adapter, and string lifetimes |
 | `bun run test:objc-subclasses` | Native Objective-C subclasses, optional overrides, selector contracts and execution, header composition, and Objective-C storage in async frames |
 | `bun run test:swift-interop` | Generated Objective-C/C++ Swift interfaces, task projection, and current ABI boundaries |
-| `bun run test:self-hosting` | Native lexer, parser, resolver, semantic evidence, emission, fixed point, and standalone driver |
+| `bun run test:self-hosting` | Native lexer, parser, resolver, semantic evidence, emission, and fixed point |
+| `bun run test:native-execution` | Standalone native driver and its Stage 0 parity runs, and programs built by the native emitter: async yield frames, channels, cleanup, and symbol hygiene |
 | `bun run test:async` | Async expressions, tasks, cancellation, executor placement, native threads, and ownership across suspension |
 
 The tier manifest lives in `scripts/test-tiers.ts`. Run `bun run test:tiers`
