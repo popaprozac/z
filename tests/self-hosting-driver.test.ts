@@ -2251,6 +2251,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "idle job ran", "dropping an idle scope", "idle dropped",
     "control accepted", "dropping a scope with a control kept", "nothing left to cancel", "",
   ].join("\n"));
+  // With `await on thread.main`, main's scopes share its one executor: a drop
+  // waits by running it, so a worker's queued hop to main runs instead of
+  // hanging, and a drop from inside main-thread work does not wait.
+  const mainHopDropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mainHopDropRun.status, 0, mainHopDropRun.stderr);
+  assert.equal(mainHopDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "dropping with a hop queued", "worker hopped to main", "dropped",
+    "dropping the waiter", "worker hopped to main", "short job got 7", "late job ran", "",
+  ].join("\n"));
   if (process.platform === "darwin") {
     // Under AppKit's run loop, including a scope dropped by its own job while
     // a run-loop wake drives the scope's executor.

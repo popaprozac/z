@@ -19445,16 +19445,20 @@ function appendAsyncCallableRuntime(
   z_stage1_main_executor = &z_stage1_main_executor_storage;
 }
 
-// A blocking wait on the main thread drives the main executor, so work posted
-// to main keeps running; never from inside one of its polls, which would run
-// a frame that is still executing.
-static __attribute__((unused)) bool z_stage1_async_main_thread_waits(void) {
-  if (z_stage1_main_executor == NULL || z_stage1_main_executor_polls != 0) return false;
+static __attribute__((unused)) bool z_stage1_async_is_main_thread(void) {
+  if (z_stage1_main_executor == NULL) return false;
 #if defined(_WIN32)
   return GetCurrentThreadId() == z_stage1_main_thread;
 #else
   return pthread_equal(pthread_self(), z_stage1_main_thread) != 0;
 #endif
+}
+
+// A blocking wait on the main thread drives the main executor, so work posted
+// to main keeps running; never from inside one of its polls, which would run
+// a frame that is still executing.
+static __attribute__((unused)) bool z_stage1_async_main_thread_waits(void) {
+  return z_stage1_main_executor_polls == 0 && z_stage1_async_is_main_thread();
 }
 
 static __attribute__((unused)) Z_AsyncExecutor *z_stage1_async_main_executor(void) {
@@ -19718,6 +19722,7 @@ function appendTaskScopeRuntime(
   if (!programUsesTaskScope(program)) return;
   const usesDelay = programUsesMainDelay(program);
   const usesExternalCompletion = programUsesAsyncExternalCompletion(program);
+  const usesHop = programUsesExecutorHop(program);
   output.append("static void z_stage1_task_scope_lock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  EnterCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_lock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
   output.append("static void z_stage1_task_scope_unlock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  LeaveCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_unlock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
   // A borrowed handle is const; retain takes it as a class retain does.
@@ -19743,7 +19748,13 @@ function appendTaskScopeRuntime(
   if (usesExternalCompletion) {
     output.append("#if defined(__APPLE__)\nstatic __attribute__((unused)) void z_stage1_task_scope_retain_owner(void *scope) { z_stage1_task_scope_retain_ref((Z_TaskScope *)scope); }\nstatic __attribute__((unused)) void z_stage1_task_scope_release_owner(void *scope) { z_stage1_task_scope_release_ref((Z_TaskScope *)scope); }\n#endif\n\n");
   }
-  output.append("static __attribute__((unused)) Z_TaskScope *z_stage1_task_scope_new(Z_AsyncExecutor *executor) {\n  Z_TaskScope *scope = (Z_TaskScope *)calloc(1, sizeof(*scope));\n  if (scope == NULL) abort();\n  scope->refcount = 1;\n  scope->owners = 1;\n#if defined(_WIN32)\n  scope->thread = GetCurrentThreadId();\n#else\n  scope->thread = pthread_self();\n#endif\n  scope->executor = executor != NULL ? executor : &scope->local_executor;\n");
+  output.append("static __attribute__((unused)) Z_TaskScope *z_stage1_task_scope_new(Z_AsyncExecutor *executor) {\n  Z_TaskScope *scope = (Z_TaskScope *)calloc(1, sizeof(*scope));\n  if (scope == NULL) abort();\n  scope->refcount = 1;\n  scope->owners = 1;\n#if defined(_WIN32)\n  scope->thread = GetCurrentThreadId();\n#else\n  scope->thread = pthread_self();\n#endif\n  scope->outside_task = executor == NULL;\n");
+  if (usesHop) {
+    // One executor per thread: a scope made on main outside any task runs on
+    // the main executor, so joining it also runs work posted to main.
+    output.append("  if (executor == NULL && z_stage1_async_is_main_thread()) executor = z_stage1_main_executor;\n");
+  }
+  output.append("  scope->executor = executor != NULL ? executor : &scope->local_executor;\n");
   if (usesExternalCompletion) {
     output.append("  if (executor == NULL) z_stage1_async_executor_init_external(scope->executor);\n");
     // A host wake that runs the embedded executor holds the scope meanwhile.
@@ -19769,7 +19780,17 @@ function appendTaskScopeRuntime(
   }
   output.append("  z_stage1_task_scope_release_ref(scope);\n}\n\n");
   output.append("#if defined(__APPLE__)\nstatic void z_stage1_task_scope_dispatch_perform(void *context) {\n  Z_TaskScope *scope = (Z_TaskScope *)context;\n  z_stage1_task_scope_perform(scope);\n  z_stage1_task_scope_release_ref(scope);\n}\n#endif\n\n");
-  output.append("static void z_stage1_task_scope_schedule_perform(Z_TaskScope *scope) {\n  if (z_stage1_current_executor != NULL && scope->executor == z_stage1_current_executor) {\n    z_stage1_task_scope_drain_external(scope);\n    return;\n  }\n#if defined(__APPLE__)\n  if (pthread_main_np() != 0) z_stage1_task_scope_perform(scope);\n  else dispatch_async_f(dispatch_get_main_queue(), z_stage1_task_scope_retain_ref(scope), z_stage1_task_scope_dispatch_perform);\n#else\n  z_stage1_task_scope_perform(scope);\n#endif\n}\n\n");
+  if (usesHop) {
+    // Posting under the scope's lock: a join that finds no unposted job finds
+    // it posted, so the main executor waits for it instead of giving up.
+    output.append("static void z_stage1_task_scope_post_external(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  Z_TaskScopeJob *job = scope->external_head;\n  scope->external_head = NULL;\n  scope->external_tail = NULL;\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->external_next;\n    job->external_next = NULL;\n    z_stage1_async_post(scope->executor, &job->task);\n    job = next;\n  }\n  z_stage1_task_scope_unlock(scope);\n}\n\n");
+  }
+  output.append("static void z_stage1_task_scope_schedule_perform(Z_TaskScope *scope) {\n  if (z_stage1_current_executor != NULL && scope->executor == z_stage1_current_executor) {\n    z_stage1_task_scope_drain_external(scope);\n    return;\n  }\n");
+  if (usesHop) {
+    // Main-executor work runs only on main, and never inside a main poll.
+    output.append("  if (scope->executor == z_stage1_main_executor) {\n    if (!z_stage1_async_is_main_thread()) z_stage1_task_scope_post_external(scope);\n    else if (z_stage1_main_executor_polls != 0) z_stage1_task_scope_drain_external(scope);\n    else z_stage1_task_scope_perform(scope);\n    return;\n  }\n");
+  }
+  output.append("#if defined(__APPLE__)\n  if (pthread_main_np() != 0) z_stage1_task_scope_perform(scope);\n  else dispatch_async_f(dispatch_get_main_queue(), z_stage1_task_scope_retain_ref(scope), z_stage1_task_scope_dispatch_perform);\n#else\n  z_stage1_task_scope_perform(scope);\n#endif\n}\n\n");
   output.append("static Z_TaskControl *z_stage1_task_scope_spawn_job(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void (*call)(void *), void *context, void (*release)(void *)) {\n  if (scope == NULL || (start == NULL) == (call == NULL)) abort();\n  Z_TaskControl *control = z_stage1_task_control_new(true);\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)calloc(1, sizeof(*job));\n  if (job == NULL) abort();\n  job->task.poll = z_stage1_task_scope_job_poll;\n  job->task.request_cancel = z_stage1_task_scope_job_cancel;\n  job->task.retire = z_stage1_task_scope_job_retire;\n  job->task.executor = scope->executor;\n  job->start = start;\n  job->call = call;\n  job->context = context;\n  job->release = release;\n  job->scope = scope;\n  z_stage1_task_scope_lock(scope);\n  if (scope->closing) {\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_release_callable(job);\n    free(job);\n    control->accepted = false;\n    return control;\n  }\n  control->scope = z_stage1_task_scope_retain_ref(scope);\n  control->job = job;\n  job->control = Z_TaskControl_retain(control);\n  job->scope_next = scope->jobs;\n  scope->jobs = job;\n  if (scope->external_tail == NULL) scope->external_head = job;\n  else scope->external_tail->external_next = job;\n  scope->external_tail = job;\n  scope->pending += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_schedule_perform(scope);\n  return control;\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn_async(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, start, NULL, context, release);\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn(Z_TaskScope *scope, void (*call)(void *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, NULL, call, context, release);\n}\n\n");
@@ -19779,7 +19800,11 @@ function appendTaskScopeRuntime(
   // Dropping a scope is cancelling and joining it. Only its own thread, outside
   // the scope's own work, can wait for the jobs; from a job of the scope or
   // another thread, they are cancelled and unwind where they run.
-  output.append("static void z_stage1_task_scope_abandon(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  const bool idle = scope->pending == 0;\n  scope->closing = true;\n  z_stage1_task_scope_unlock(scope);\n  if (idle) return;\n#if defined(_WIN32)\n  const bool owning_thread = GetCurrentThreadId() == scope->thread;\n#else\n  const bool owning_thread = pthread_equal(pthread_self(), scope->thread) != 0;\n#endif\n  if (owning_thread && scope->polling == 0\n    && !(scope->executor == &scope->local_executor && z_stage1_current_executor == scope->executor)) {\n    z_stage1_task_scope_join(scope, true);\n    return;\n  }\n  z_stage1_task_scope_begin_join(scope, true);\n  z_stage1_task_scope_schedule_perform(scope);\n}\n\n");
+  output.append("static void z_stage1_task_scope_abandon(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  const bool idle = scope->pending == 0;\n  scope->closing = true;\n  z_stage1_task_scope_unlock(scope);\n  if (idle) return;\n#if defined(_WIN32)\n  const bool owning_thread = GetCurrentThreadId() == scope->thread;\n#else\n  const bool owning_thread = pthread_equal(pthread_self(), scope->thread) != 0;\n#endif\n  if (owning_thread && scope->polling == 0\n    && !(scope->executor == &scope->local_executor && z_stage1_current_executor == scope->executor)");
+  // Inside a main poll, a main-executor scope made outside a task may be
+  // dropped by its own work: cancel it without waiting, as a job does.
+  if (usesHop) output.append("\n    && !(scope->outside_task && scope->executor == z_stage1_main_executor && z_stage1_main_executor_polls != 0)");
+  output.append(") {\n    z_stage1_task_scope_join(scope, true);\n    return;\n  }\n  z_stage1_task_scope_begin_join(scope, true);\n  z_stage1_task_scope_schedule_perform(scope);\n}\n\n");
 }
 
 function appendAsyncCallableAwaitHelpers(
@@ -28835,7 +28860,7 @@ function appendTypeDefinitions(
     output.append("  Z_AsyncExecutor local_executor;\n");
     output.append("  Z_AsyncExecutor *executor;\n");
     output.append("#if defined(_WIN32)\n  CRITICAL_SECTION mutex;\n#else\n  pthread_mutex_t mutex;\n#endif\n");
-    output.append("  bool closing;\n  bool cancelling;\n  size_t pending;\n");
+    output.append("  bool closing;\n  bool cancelling;\n  bool outside_task;\n  size_t pending;\n");
     output.append("  Z_TaskScopeJoin *join_waiters;\n");
     output.append("  Z_TaskScopeJob *jobs;\n  Z_TaskScopeJob *external_head;\n  Z_TaskScopeJob *external_tail;\n");
     output.append("};\n");
