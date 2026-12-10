@@ -19716,8 +19716,9 @@ function appendTaskScopeRuntime(
   const usesExternalCompletion = programUsesAsyncExternalCompletion(program);
   output.append("static void z_stage1_task_scope_lock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  EnterCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_lock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
   output.append("static void z_stage1_task_scope_unlock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  LeaveCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_unlock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
-  output.append("static Z_TaskScope *Z_TaskScope_retain(Z_TaskScope *scope) {\n  if (scope != NULL) __atomic_add_fetch(&scope->refcount, 1, __ATOMIC_RELAXED);\n  return scope;\n}\n\n");
-  output.append("static Z_TaskControl *Z_TaskControl_retain(Z_TaskControl *control) {\n  if (control != NULL) __atomic_add_fetch(&control->refcount, 1, __ATOMIC_RELAXED);\n  return control;\n}\n\n");
+  // A borrowed handle is const; retain takes it as a class retain does.
+  output.append("static Z_TaskScope *Z_TaskScope_retain(const Z_TaskScope *borrowed) {\n  Z_TaskScope *scope = (Z_TaskScope *)borrowed;\n  if (scope != NULL) __atomic_add_fetch(&scope->refcount, 1, __ATOMIC_RELAXED);\n  return scope;\n}\n\n");
+  output.append("static Z_TaskControl *Z_TaskControl_retain(const Z_TaskControl *borrowed) {\n  Z_TaskControl *control = (Z_TaskControl *)borrowed;\n  if (control != NULL) __atomic_add_fetch(&control->refcount, 1, __ATOMIC_RELAXED);\n  return control;\n}\n\n");
   output.append("static void z_stage1_task_scope_release_invocation(Z_AsyncInvocation *invocation) {\n  if (invocation == NULL || invocation->task == NULL) return;\n  if (invocation->destroy != NULL) invocation->destroy(invocation->task);\n  if (invocation->release_context != NULL) invocation->release_context(invocation->callable_context);\n  *invocation = (Z_AsyncInvocation){};\n}\n\n");
   output.append("static void z_stage1_task_scope_discard_jobs(Z_TaskScope *scope) {\n  Z_TaskScopeJob *job = scope->jobs;\n  scope->jobs = NULL;\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->scope_next;\n    if (job->child.task != NULL) abort();\n    free(job);\n    job = next;\n  }\n}\n\n");
   output.append("static void Z_TaskScope_release(Z_TaskScope *scope) {\n  if (scope == NULL) return;\n  if (__atomic_fetch_sub(&scope->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  if (scope->pending != 0 || scope->external_head != NULL) abort();\n  z_stage1_task_scope_discard_jobs(scope);\n");
@@ -26507,15 +26508,47 @@ function appendObjCAutoreleasePoolSignature(
       output.append(try cType(captureType));
       output.append(" const __strong *");
     } else {
-      if (!mutable) output.append("const ");
-      output.append(try cType(captureType));
-      output.append(" *");
+      match (try placedReadOnlyHandleType(program, expression, (captureLabel - 4) / 2)) {
+        some(_) => {
+          output.append("const void *");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append("_z_address");
+          captureLabel = captureLabel + 2;
+          continue;
+        }
+        none => {
+          if (!mutable) output.append("const ");
+          output.append(try cType(captureType));
+          output.append(" *");
+        }
+      }
     }
     appendCBindingName(inout output, expression.labels[captureLabel]);
     captureLabel = captureLabel + 2;
   }
   if (captureLabel == 4) output.append("void");
   output.append(")");
+}
+
+// A read-only capture of a handle (a class or TaskScope pointer) is passed by
+// untyped address: the caller may hold the pointer as `T`, `T const`, or a
+// borrowed `const` pointee, and C converts none of those addresses to the
+// others. The helper reads it back as `T const *`, const on the pointer.
+function placedReadOnlyHandleType(
+  in program: LoweredProgram,
+  in expression: LoweredExpression,
+  capture: usize
+): Option<String> throws String {
+  const nameLabel = 4 + capture * 2;
+  if (nameLabel + 1 >= expression.labels.length) return Option<String>.none;
+  for (const name of expression.placedMutableCaptures) {
+    if (name == expression.labels[nameLabel]) return Option<String>.none;
+  }
+  const captureType = try loweredTypeForIdentity(program, expression.labels[nameLabel + 1]);
+  if (captureType.kind == LoweredTypeKind.foreignObjCType) return Option<String>.none;
+  const spelled = try cType(captureType);
+  if (spelled.byteLength == 0 || spelled.byteAt(spelled.byteLength - 1) != 42) return Option<String>.none;
+  return Option.some(spelled);
 }
 
 // Frames call placed-block helpers before their bodies are emitted.
@@ -26559,7 +26592,22 @@ function appendObjCAutoreleasePoolHelpers(
         expression.labels[0]
       );
       try appendObjCAutoreleasePoolSignature(inout output, program, declaration, expressionIndex);
-      output.append(expression.placedInline ? " {\n  {\n" : " {\n  @autoreleasepool {\n");
+      output.append(" {\n");
+      let handleCapture: usize = 0;
+      while (4 + handleCapture * 2 + 1 < expression.labels.length) {
+        match (try placedReadOnlyHandleType(program, expression, handleCapture)) {
+          some(handle) => {
+            output.append(`  ${handle} const *`);
+            appendCBindingName(inout output, expression.labels[4 + handleCapture * 2]);
+            output.append(` = (${handle} const *)`);
+            appendCBindingName(inout output, expression.labels[4 + handleCapture * 2]);
+            output.append("_z_address;\n");
+          }
+          none => {}
+        }
+        handleCapture = handleCapture + 1;
+      }
+      output.append(expression.placedInline ? "  {\n" : "  @autoreleasepool {\n");
       for (const root of expression.statements) {
         try appendStatement(inout output, declaration, root, 2);
       }
@@ -33292,9 +33340,10 @@ function emitLoweredC(
   try appendMapRuntime(inout output, program);
   try appendSetRuntime(inout output, program);
   try appendFormatRuntime(inout output, program);
-  try appendClassConstructors(inout output, program);
   appendAsyncCallableRuntime(inout output, program);
   appendTaskScopeRuntime(inout output, program);
+  // A constructor may retain or make a TaskScope field.
+  try appendClassConstructors(inout output, program);
   // Callable bodies can pass another closure to a native Objective-C block
   // parameter. Emit these adapters before every body that can reference them.
   try appendObjCBlockArgumentHelpers(inout output, program);

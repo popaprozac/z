@@ -33709,6 +33709,11 @@ function lowerStatementCore(
                       && moduleTypeNeedsCleanup(program, importedTypes, resultType)) {
                       loweredValue = pushExpression(inout expressions, LoweredExpressionKind.borrowedTemporary,
                         resultType.name, Array<usize>(loweredValue), Array<String>("discarded"));
+                    } else if (resultType.kind == LoweredTypeKind.taskControlType) {
+                      // A TaskControl may be discarded: the scope still owns
+                      // the work, so its handle is only released.
+                      loweredValue = pushExpression(inout expressions, LoweredExpressionKind.borrowedTemporary,
+                        resultType.name, Array<usize>(loweredValue), Array<String>("class"));
                     }
                   }
                   none => {}

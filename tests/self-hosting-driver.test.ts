@@ -2230,6 +2230,33 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "direct 7", "ordered 7 7", "param 8", "deep 9", "blocky 10", "try 7", "shadow parameter", "owned 7 owned 7",
     "borrowing 7", "",
   ].join("\n"));
+  // A class field holds a TaskScope; work scheduled from main may capture a
+  // callable that runs on main; a placed block lends the scope on; a
+  // TaskControl may be discarded.
+  const appSchedulingRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-app-scheduling.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(appSchedulingRun.status, 0, appSchedulingRun.stderr);
+  assert.equal(appSchedulingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "held job ran\nowned job ran\nowned accepted\nAda\nfailed: no such user\n");
+  // A callable bound to the submitting executor still may not be captured.
+  const localCallableCapture = resolve(directory, "local-callable-capture.zs");
+  writeFileSync(localCallableCapture, [
+    'import { TaskScope } from "std/async";',
+    'import { thread } from "std/thread";',
+    "function spawnIn(tasks: TaskScope, work: async () => void): void on thread.main {",
+    "  tasks.schedule(thread.main, async move (): void => await work());",
+    "}",
+    "function main(): i32 { return 0; }",
+    "",
+  ].join("\n"));
+  const localCallableCheck = spawnSync(driver, ["check", localCallableCapture], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(localCallableCheck.status, 1, localCallableCheck.stderr);
+  assert.ok(localCallableCheck.stderr.includes(
+    `${localCallableCapture}:4:31: error[Z0704]: capture "work" of type async () => void cannot cross to the scope executor`,
+  ), localCallableCheck.stderr);
   // A function that cannot fail widens to its type plus `throws E`; Stage 0
   // requires the exact type.
   const wideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-widening/main.zs")], {
