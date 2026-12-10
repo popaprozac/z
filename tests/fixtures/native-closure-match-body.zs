@@ -18,6 +18,10 @@ enum Kind {
   sized i32,
 }
 
+struct Label {
+  read: () => String;
+}
+
 function check(n: i32): i32 throws String {
   if (n < 0) throw "negative";
   return n * 2;
@@ -32,6 +36,18 @@ function main(): i32 {
   };
   const text = read();
   console.log(text);
+
+  // The same read as a prop a builder closure makes: the outer closure
+  // forwards what the match body captures.
+  const waiting = new Source({ ready: false });
+  const build = move (): Label => Label({ read: move (): String => match (attempt waiting.get()) {
+    success(value) => value;
+    failure(reason) => `waiting: ${reason}`;
+  } });
+  const built = build();
+  const readLabel = built.read;
+  const labelRead = readLabel();
+  console.log(labelRead);
 
   // Parameters, payload arms, and a block arm.
   const size = (kind: Kind): i32 => match (kind) {

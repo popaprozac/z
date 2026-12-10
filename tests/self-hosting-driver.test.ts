@@ -2192,7 +2192,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(closureMatchRun.status, 0, closureMatchRun.stderr);
   assert.equal(closureMatchRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
-    "value", "0 8", "state sized 2", "12 -1", "named", "announce plain", "announce 5", "require 6", "negative", "",
+    "value", "waiting: not ready", "0 8", "state sized 2", "12 -1", "named", "announce plain", "announce 5",
+    "require 6", "negative", "",
   ].join("\n"));
   // An asynchronous closure's expression body has no statement to run it in.
   const asyncClosureMatch = resolve(directory, "async-closure-match.zs");
