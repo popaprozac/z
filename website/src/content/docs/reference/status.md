@@ -105,6 +105,8 @@ production or compatibility-sensitive use.
   Direct RHS `match` assignments work for locals and fields, including captured
   class state, with scalar selected-arm ordering and exact-once owned
   replacement. Fallible subjects and early-exit arms preserve the old owner.
+  A synchronous closure's expression body may be a match value; an
+  asynchronous closure's expression body still rejects with `Z1000`.
   Custom constructor fields distinguish first initialization from replacement
   rather than invoking cleanup on zeroed storage.
   Owned captures retain their separate environment lifetime. Borrowed expression
@@ -207,7 +209,12 @@ production or compatibility-sensitive use.
   `close()` joins or cancels them exactly once. A scope with no enclosing Z task
   owns a serial fallback executor on the current thread; it does not create an
   OS thread. Z Notes now runs this complete path through the standalone native
-  driver without a Stage 0 override.
+  driver without a Stage 0 override. A class field may hold the scope, whether
+  passed in or made by the constructor, and an `await on thread.main using
+  (in ...)` block may lend it on. An operation scheduled from main may capture
+  a function value typed `on thread.main`, and a `schedule` call may discard
+  its `TaskControl`. Dropping the last reference to an unclosed scope cancels
+  its operations and, on its own thread outside its own work, joins them.
 - The native launch-listener prerequisite now retains a `TaskScope` captured by
   an ordinary `thread.spawn(async move ...)` closure. A terminal await of a named
   nonthrowing `void`/`i32` yielding helper propagates worker cancellation into its

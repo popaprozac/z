@@ -185,10 +185,21 @@ an arm of `?:` or the right operand of `&&` or `||` it runs only when that
 branch does. `return`, `throw`, `break`, and `continue` in an arm keep their
 meaning, and what the expression had already computed is released.
 
-Three positions are rejected with `Z1000`: a `while` condition, a closure's
-expression body, and inside the value of another value-producing match's arm
-(anywhere but that whole value). Bind the match with `const` or `let` first.
-In an async function the arms of such a match may not suspend.
+A synchronous closure's expression body is a statement of its own, so a match
+may be the whole body:
+
+```z
+const read = move (): String => match (attempt source.get()) {
+  success(value) => value;
+  failure(_) => "fallback";
+};
+```
+
+Three positions are rejected with `Z1000`: a `while` condition, an
+asynchronous closure's expression body, and inside the value of another
+value-producing match's arm (anywhere but that whole value). Bind the match
+with `const` or `let` first. In an async function the arms of such a match may
+not suspend.
 
 Payload-free enums support nominal `==` and `!=`. Payload-bearing enums use
 `match`; Z does not invent equality semantics for arbitrary payload graphs.

@@ -225,6 +225,31 @@ closes.
 This advanced form is especially useful for native callbacks. Ordinary lexical
 child work should prefer unnamed `async scope` and the `task` keyword.
 
+In the native compiler, `new TaskScope()` also works outside an async function,
+for example in the constructor of an object that owns the scope for its whole
+life. Such a scope runs its operations on the thread that created it:
+
+```z
+class App on thread.main {
+  tasks: TaskScope;
+  constructor() { this.tasks = new TaskScope(); }
+}
+
+function spawnIn(tasks: TaskScope, work: async () => void on thread.main): void on thread.main {
+  tasks.schedule(thread.main, async move (): void => await work());
+}
+```
+
+An operation scheduled from main may capture a main-isolated value or a
+function value typed `on thread.main`. A `schedule` call may stand alone as a
+statement: discarding its `TaskControl` never cancels the operation.
+
+Dropping the last reference to a scope that was not closed cancels it. Every
+accepted operation is cancelled, and the thread that dropped the scope waits
+for them to finish, so releasing the `App` above at quit also ends its work.
+Dropped by one of its own operations or from another thread, the scope cancels
+its operations without waiting; they unwind where they run.
+
 :::note[Cost model]
 Suspending async functions use owned task frames. Directly completed operations
 can finish without suspension; live locals that cross an await reside in the
