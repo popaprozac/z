@@ -3071,10 +3071,11 @@ function markMatchArmValues(in body: StatementArena, statement: usize, second: b
 // A `match` value runs wherever an expression may: as its statement's whole
 // value, or ahead of the statement as a prelude, after the operands written
 // before it (lowering's appendNestedMatchPreludes); in a branch that may not
-// run, inside that branch. What has no place to run a prelude is still out: a
-// loop condition, which runs again each pass; a closure's expression body;
-// and the value of an arm of another value-producing match, where only the
-// whole value may be a match.
+// run, inside that branch; in a synchronous closure's expression body, in the
+// `return <body>;` that body lowers as. What has no place to run a prelude is
+// still out: a loop condition, which runs again each pass; an asynchronous
+// closure's expression body; and the value of an arm of another
+// value-producing match, where only the whole value may be a match.
 function validateMatchValuePosition(
   in path: String,
   in graph: ModuleGraph,
@@ -3132,6 +3133,28 @@ function matchValueHasPlace(
   second: boolean,
   armValue: boolean
 ): boolean {
+  // Inside a closure the nearest closure decides: its body is a statement of
+  // its own.
+  let enclosing = site;
+  while (enclosing != tree.root) {
+    let parent = tree.nodes.length;
+    let candidate: usize = 0;
+    while (candidate < tree.nodes.length) {
+      for (const child of tree.nodes[candidate].children) {
+        if (child == enclosing) parent = candidate;
+      }
+      candidate = candidate + 1;
+    }
+    if (parent >= tree.nodes.length) return false;
+    if (tree.nodes[parent].kind == ExpressionKind.closureExpression) {
+      const labels = view tree.nodes[parent].labels;
+      const expressionBody = labels.length > 2 && labels[2] == "expression";
+      const asynchronous = labels.length > 3 && labels[3] == "async";
+      return expressionBody && !asynchronous
+        && tree.nodes[enclosing].kind != ExpressionKind.closureParameterExpression;
+    }
+    enclosing = parent;
+  }
   if (armValue) {
     // The whole value, or the payload of enum constructors that are.
     let payload = tree.root;
@@ -3145,23 +3168,7 @@ function matchValueHasPlace(
     }
     return site == tree.root || site == payload;
   }
-  if (kind == StatementKind.whileStatement && !second) return false;
-  // Every node from the site up to the root must let a prelude stand for it.
-  let current = site;
-  while (current != tree.root) {
-    let parent = tree.nodes.length;
-    let candidate: usize = 0;
-    while (candidate < tree.nodes.length) {
-      for (const child of tree.nodes[candidate].children) {
-        if (child == current) parent = candidate;
-      }
-      candidate = candidate + 1;
-    }
-    if (parent >= tree.nodes.length) return false;
-    if (tree.nodes[parent].kind == ExpressionKind.closureExpression) return false;
-    current = parent;
-  }
-  return true;
+  return !(kind == StatementKind.whileStatement && !second);
 }
 
 // The first `select` a statement holds of its own, or the node count.

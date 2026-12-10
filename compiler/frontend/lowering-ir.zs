@@ -22763,11 +22763,14 @@ function lowerExpressionExpected(
         }
         // A synchronous expression body that propagates with `try` lowers as
         // the block `{ return <body>; }`, whose statements carry the
-        // propagation (completeNativeClosureBlocks). So does a void body of a
-        // closure that may throw: its Result has no success value to hold
-        // the body, which runs as a statement before the empty success.
+        // propagation (completeNativeClosureBlocks). So does one holding a
+        // `match` value, which runs ahead of that return as a prelude, and a
+        // void body of a closure that may throw: its Result has no success
+        // value to hold the body, which runs as a statement before the empty
+        // success.
         const returnsTry = bodyKind == "expression" && !closureAsynchronous
           && bodyInput < tree.nodes.length && (expressionTreeContainsTry(tree, bodyInput)
+            || expressionTreeContainsMatch(tree, bodyInput)
             || (signature.errorType.byteLength > 0 && signature.returnType == "void"));
         if ((bodyKind == "block" || returnsTry) && !liftedAwait) {
           let labels = Array<String>();
@@ -27083,9 +27086,14 @@ function mainHopMovedCaptures(in evidence: ModuleSemanticEvidence, in tree: Expr
 function closureReturnArena(in arena: StatementArena, in body: ExpressionTree, returnsValue: boolean): StatementArena {
   const root = view body.nodes[body.root];
   let bodyArena = copy arena;
-  // A void body has no value to return: it is the whole statement.
+  // A void body has no value to return: it is the whole statement, and a
+  // void `match` one a match statement.
+  let kind = StatementKind.returnStatement;
+  if (!returnsValue) {
+    kind = root.kind == ExpressionKind.matchExpression ? StatementKind.matchStatement : StatementKind.expressionStatement;
+  }
   bodyArena.nodes.push(Statement({
-    kind: returnsValue ? StatementKind.returnStatement : StatementKind.expressionStatement,
+    kind,
     mutableBinding: false,
     name: "",
     nameOffset: 0,
@@ -28251,6 +28259,18 @@ function expressionTreeContainsTry(
   if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
   for (const child of tree.nodes[index].children) {
     if (expressionTreeContainsTry(tree, child)) return true;
+  }
+  return false;
+}
+
+function expressionTreeContainsMatch(
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.matchExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (expressionTreeContainsMatch(tree, child)) return true;
   }
   return false;
 }
