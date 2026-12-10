@@ -4555,7 +4555,12 @@ its `accepted` property is `false` if close has won the submission race. The
 explicit form is `new TaskScope()`, followed by
 direct `await scope.close()` or `await scope.cancel()` when an earlier boundary
 is useful. Its owning async function otherwise closes it on return and cancels
-it on throw. `TaskScope` owns lifetime; `thread.main` selects placement.
+it on throw. In the native compiler, dropping the last reference to a scope
+that was not closed, such as one held in a class field, cancels it: every
+accepted operation is cancelled, and the thread that dropped it waits for them
+to finish. Dropped by one of its own operations or from another thread, the
+scope cancels its operations without waiting; they unwind where they run.
+`TaskScope` owns lifetime; `thread.main` selects placement.
 `schedule` accepts nonthrowing synchronous `(): void` or explicitly async
 `async (): void` operations. An async operation can suspend and start
 structured children. It handles fallible work locally with `attempt await`;

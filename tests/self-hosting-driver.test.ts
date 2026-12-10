@@ -2239,6 +2239,30 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(appSchedulingRun.status, 0, appSchedulingRun.stderr);
   assert.equal(appSchedulingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "held job ran\nowned job ran\nowned accepted\nAda\nfailed: no such user\n");
+  // Dropping a TaskScope's last reference cancels and joins it: the slow jobs
+  // would outlast the timeout, so finishing proves each drop cancelled them.
+  const dropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(dropRun.status, 0, dropRun.stderr);
+  assert.equal(dropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "quick job ran", "dropping a local scope", "local dropped",
+    "dropping a holder", "holder dropped",
+    "idle job ran", "dropping an idle scope", "idle dropped",
+    "control accepted", "dropping a scope with a control kept", "nothing left to cancel", "",
+  ].join("\n"));
+  if (process.platform === "darwin") {
+    // Under AppKit's run loop, including a scope dropped by its own job while
+    // a run-loop wake drives the scope's executor.
+    const appKitDropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop-appkit.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(appKitDropRun.status, 0, appKitDropRun.stderr);
+    assert.equal(appKitDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+      "dropping a scope with a pending job", "dropped", "short job got 7", "late job ran",
+      "stopping", "run returned", "",
+    ].join("\n"));
+  }
   // A callable bound to the submitting executor still may not be captured.
   const localCallableCapture = resolve(directory, "local-callable-capture.zs");
   writeFileSync(localCallableCapture, [
