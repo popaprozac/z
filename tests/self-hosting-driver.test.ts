@@ -2185,6 +2185,39 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(voidClosureRun.status, 0, voidClosureRun.stderr);
   assert.equal(voidClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "applied\nannounced\n");
+  // A match value runs as, or in, a synchronous closure's expression body.
+  // Stage 0 runs a match only as the direct value of a statement.
+  const closureMatchRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-match-body.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureMatchRun.status, 0, closureMatchRun.stderr);
+  assert.equal(closureMatchRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "value", "0 8", "state sized 2", "12 -1", "named", "announce plain", "announce 5", "require 6", "negative", "",
+  ].join("\n"));
+  // An asynchronous closure's expression body has no statement to run it in.
+  const asyncClosureMatch = resolve(directory, "async-closure-match.zs");
+  writeFileSync(asyncClosureMatch, [
+    "enum Kind {",
+    "  plain,",
+    "  sized i32,",
+    "}",
+    "async function main(): i32 {",
+    "  const kind = Kind.plain;",
+    "  const read = async (): i32 => match (kind) {",
+    "    plain => 0;",
+    "    sized(n) => n;",
+    "  };",
+    "  return await read();",
+    "}",
+    "",
+  ].join("\n"));
+  const asyncClosureMatchBuild = spawnSync(driver, ["build", asyncClosureMatch, resolve(directory, "async-closure-match")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncClosureMatchBuild.status, 1, asyncClosureMatchBuild.stderr);
+  assert.ok(asyncClosureMatchBuild.stderr.includes(
+    `${asyncClosureMatch}:7:33: error[Z1000]: a match value is not executable here in the native compiler yet`,
+  ), asyncClosureMatchBuild.stderr);
   // A function that cannot fail widens to its type plus `throws E`; Stage 0
   // requires the exact type.
   const wideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-widening/main.zs")], {
