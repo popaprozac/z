@@ -618,8 +618,12 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
   if (!context) return syntacticSemanticTokens(source, fileName);
   const classifications = new Map<number, { readonly type: number; readonly modifiers: number }>();
   const bindings = collectBindings(context);
+  // Only this document's bindings classify its tokens; filtered once here
+  // rather than for every token.
+  const documentFileName = resolve(fileName);
   const bindingsByName = new Map<string, Binding[]>();
   for (const binding of bindings) {
+    if (binding.fileName && resolve(binding.fileName) !== documentFileName) continue;
     const named = bindingsByName.get(binding.name) ?? [];
     named.push(binding);
     bindingsByName.set(binding.name, named);
@@ -926,9 +930,7 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
       classifications.set(token.location.offset, { type: semanticTokenTypes.indexOf("method"), modifiers: 0 });
       continue;
     }
-    const namedBindings = (bindingsByName.get(token.text) ?? []).filter((candidate) => (
-      !candidate.fileName || resolve(candidate.fileName) === resolve(fileName)
-    ));
+    const namedBindings = bindingsByName.get(token.text) ?? [];
     const binding = namedBindings.filter((candidate) => candidate.offset <= token.location.offset).at(-1);
     if (binding) {
       const declaration = token.location.offset === binding.offset ? 1 : 0;
@@ -3528,8 +3530,6 @@ function objcProtocolMethodCompletions(
   const prefix = source.slice(0, offset).match(/([A-Za-z_][A-Za-z0-9_]*)$/)?.[1] ?? "";
   const start = offset - prefix.length;
   const sanitized = source.slice(0, start) + source.slice(offset);
-  const context = safeAnalysis(sanitized, fileName) ?? importAnalysis(sanitized, fileName);
-  if (!context) return null;
   let sourceProgram: Program;
   try {
     sourceProgram = parse(lex(sanitized, fileName), fileName);
@@ -3538,6 +3538,10 @@ function objcProtocolMethodCompletions(
   }
   const owner = enclosingAggregateAt(sanitized, fileName, start, sourceProgram);
   if (!owner || owner.kind !== "class" || owner.implements.length === 0) return null;
+  // Only a class that implements protocols needs the analysis, which also
+  // replaces the document's cached one, so check the syntax first.
+  const context = safeAnalysis(sanitized, fileName) ?? importAnalysis(sanitized, fileName);
+  if (!context) return null;
   const protocols = owner.implements.flatMap((reference) => {
     const protocolName = parseObjCProtocolType(reference.name)?.protocol ?? reference.name;
     const protocol = context.semanticInfo.foreignProtocols.get(protocolName);
@@ -5115,34 +5119,42 @@ type Binding = {
   readonly fileName?: string;
 };
 
+// Authored type names by declaration offset, built once per program:
+// completion asks for every binding before the cursor, and walking the whole
+// program for each one made large files quadratic.
+const sourceBindingTypeNames = new WeakMap<Program, Map<number, string>>();
+
 function sourceBindingTypeName(program: Program, offset: number): string | null {
-  let result: string | null = null;
-  const visit = (value: unknown): void => {
-    if (result || !value || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item);
-      return;
-    }
-    const record = value as {
-      readonly nameLocation?: SourceLocation;
-      readonly location?: SourceLocation;
-      readonly name?: string;
-      readonly type?: TypeReference | null;
+  let names = sourceBindingTypeNames.get(program);
+  if (!names) {
+    const collected = new Map<number, string>();
+    // The first declaration in source order wins, as the per-offset search did.
+    const add = (key: number | undefined, name: string): void => {
+      if (key !== undefined && !collected.get(key)) collected.set(key, name);
     };
-    if (
-      record.type
-      && (
-        record.nameLocation?.offset === offset
-        || (record.name !== undefined && record.location?.offset === offset)
-      )
-    ) {
-      result = record.type.name;
-      return;
-    }
-    for (const child of Object.values(value as Record<string, unknown>)) visit(child);
-  };
-  visit(program);
-  return result;
+    const visit = (value: unknown): void => {
+      if (!value || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item);
+        return;
+      }
+      const record = value as {
+        readonly nameLocation?: SourceLocation;
+        readonly location?: SourceLocation;
+        readonly name?: string;
+        readonly type?: TypeReference | null;
+      };
+      if (record.type) {
+        add(record.nameLocation?.offset, record.type.name);
+        if (record.name !== undefined) add(record.location?.offset, record.type.name);
+      }
+      for (const child of Object.values(value as Record<string, unknown>)) visit(child);
+    };
+    visit(program);
+    names = collected;
+    sourceBindingTypeNames.set(program, names);
+  }
+  return names.get(offset) ?? null;
 }
 
 function sourceAliasDisplayType(context: AnalyzedSource, typeName: string): string | null {
@@ -8010,9 +8022,22 @@ function objCDataBorrowHover(
   );
 }
 
+// Reads back from the owner for `<objc binding>.selector(` instead of
+// matching the whole preceding source: semantic tokens ask once per member
+// token, so a prefix match made large files quadratic.
 function inObjCSelectorReference(source: string, ownerStart: number, context: AnalyzedSource): boolean {
-  const match = source.slice(0, ownerStart).match(/([A-Za-z_][A-Za-z0-9_]*)\.selector\s*\(\s*$/);
-  return Boolean(match && context.semanticInfo.standardModuleBindings.get(match[1]) === "objc");
+  let end = ownerStart;
+  while (end > 0 && /\s/.test(source[end - 1])) end -= 1;
+  if (source[end - 1] !== "(") return false;
+  end -= 1;
+  while (end > 0 && /\s/.test(source[end - 1])) end -= 1;
+  const selector = ".selector";
+  if (end < selector.length || !source.startsWith(selector, end - selector.length)) return false;
+  end -= selector.length;
+  let start = end;
+  while (start > 0 && /[A-Za-z0-9_]/.test(source[start - 1])) start -= 1;
+  while (start < end && /[0-9]/.test(source[start])) start += 1;
+  return start < end && context.semanticInfo.standardModuleBindings.get(source.slice(start, end)) === "objc";
 }
 
 function selectorMethodCompletions(declaration: StructDeclaration, context: AnalyzedSource, source: string, fileName: string, offset: number): CompletionItem[] {
