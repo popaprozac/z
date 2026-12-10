@@ -14,6 +14,7 @@ enum Failure {
 type Counter = async (step: i32) => i32;
 type Doubler = async (value: i32) => i32;
 type Reporter = async () => void;
+type Idle = async () => void;
 type Risky = async (value: i32) => i32 throws Failure;
 
 function makeCounter(base: i32): Counter {
@@ -54,6 +55,11 @@ function makeReporter(base: i32): Reporter {
     }
     console.log(`small ${tripled}`);
   };
+}
+
+// An empty block is a frame that does nothing.
+function makeIdle(): Idle {
+  return async move (): void => {};
 }
 
 async function relay(operation: Counter, step: i32): i32 {
@@ -134,6 +140,9 @@ async function main(): i32 {
   await small();
   const large = makeReporter(5);
   await large();
+  const idle = makeIdle();
+  await idle();
+  console.log("idle ran");
   const relayed = await relay(makeCounter(100), 5);
   console.log(`relayed ${relayed}`);
   const risky = makeRisky(10);
