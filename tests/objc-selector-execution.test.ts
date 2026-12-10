@@ -54,6 +54,17 @@ hostToolchainTest("checks selector declaration evidence and surfaces the intrins
     assert.ok(tokens.some((token) => token.line === position.line && token.character === position.character
       && token.length === word.length && semanticTokenTypes[token.type] === kind), `${word} must be highlighted as ${kind}`);
   }
+  // The selector reference is found by reading back from its owner, across
+  // spacing and line breaks, through whatever name binds std/objc.
+  for (const variant of [
+    source.replace("objc.selector(Receiver.receive)", "objc.selector(\n    Receiver.receive)"),
+    source.replace("objc.selector(Receiver.receive)", "objc.selector ( Receiver.receive)"),
+    source.replace('import objc from "std/objc";', 'import runtime from "std/objc";').replaceAll("objc.selector(", "runtime.selector("),
+  ]) {
+    const position = positionForOffset(variant, variant.indexOf("Receiver.receive") + "Receiver.".length);
+    assert.ok(decodeSemanticTokens(semanticTokens(variant, fixture).data).some((token) => token.line === position.line
+      && token.character === position.character && semanticTokenTypes[token.type] === "method"), `receive must be highlighted as method in:\n${variant.slice(variant.indexOf("selector") - 8, variant.indexOf("Receiver.receive") + 16)}`);
+  }
   for (const [name, candidate, expected] of cases) assert.throws(() => compileToNative(candidate, fixture), expected, name);
 });
 
