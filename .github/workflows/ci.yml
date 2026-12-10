@@ -129,12 +129,20 @@ jobs:
           key: z-toolchain-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.key }}-${{ matrix.id }}
 
       - name: Restore native frontend
+        id: native-frontend
         uses: actions/cache@v4
         with:
           path: |
             .z-cache/stage1-parser-library-*.dylib
             .z-cache/stage1-self-hosted-strings-*.dylib
           key: z-stage1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('compiler/src/**/*.ts', 'compiler/frontend/**/*.zs', 'package.json') }}
+
+      # A runner on another macOS image than the prepare job's has another
+      # toolchain key and misses its cache. Build here, so the build is not
+      # charged to the first test's timeout.
+      - name: Build native frontend
+        if: steps.native-frontend.outputs.cache-hit != 'true'
+        run: bun run z check examples/language/basics/first.zs --native-frontend
 
       - name: Restore generated Swift compatibility targets
         if: matrix.swift_cache
