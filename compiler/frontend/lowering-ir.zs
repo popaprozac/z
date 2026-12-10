@@ -490,6 +490,8 @@ export struct LoweredExpression {
   // its root at that body, which completion lowers as `return <body>;`.
   closureReturnBody: Array<ExpressionTree> = Array<ExpressionTree>();
   closureBodyLowered: boolean = false;
+  // The source closure's offset, for a closure completed apart from its tree.
+  closureSourceOffset: usize = 0;
   closureReturnType: String = "";
   closureAsynchronous: boolean = false;
   // An objc.pool-style block helper without an autorelease pool: a placed
@@ -22315,6 +22317,17 @@ function throwingWideningSource(
   return Option.some(actual);
 }
 
+// The closures an expression holds directly, not those inside them.
+function collectDirectClosures(in tree: ExpressionTree, index: usize, inout found: Array<usize>): void {
+  for (const child of tree.nodes[index].children) {
+    if (tree.nodes[child].kind == ExpressionKind.closureExpression) {
+      found.push(child);
+      continue;
+    }
+    collectDirectClosures(tree, child, inout found);
+  }
+}
+
 function lowerExpressionExpected(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22797,6 +22810,7 @@ function lowerExpressionExpected(
             output[closure].closureReturnBody.push(move returned);
           }
           output[closure].closureBlockBody = true;
+          output[closure].closureSourceOffset = tree.nodes[index].offset;
           output[closure].closureReturnType = copy signature.returnType;
           output[closure].closureParameterCount = parameterNames.length;
           for (const parameterMode of signature.parameterModes) {
@@ -23019,6 +23033,74 @@ function lowerExpressionExpected(
           };
           captureNames.push(candidate.copyBytes(0, candidate.byteLength));
           captureTypes.push(move captureType);
+        }
+        // A closure in the body lowered as a block (a block body, or one
+        // that propagates with `try`) is completed later, apart from this
+        // tree, so its uses are not among these. What it captures from
+        // outside this closure, this closure captures too: its environment
+        // is made in this closure's body. One inside a nested expression
+        // closure is that closure's to forward.
+        let completedLater = Array<usize>();
+        let lowered = bodyStart;
+        while (lowered < output.length) {
+          if (output[lowered].kind == LoweredExpressionKind.closureValue
+            && output[lowered].closureBlockBody && !output[lowered].closureBodyLowered) {
+            completedLater.push(output[lowered].closureSourceOffset);
+          }
+          lowered = lowered + 1;
+        }
+        let nestedClosures = Array<usize>();
+        if (bodyInput < tree.nodes.length) {
+          if (tree.nodes[bodyInput].kind == ExpressionKind.closureExpression) {
+            nestedClosures.push(bodyInput);
+          } else collectDirectClosures(tree, bodyInput, inout nestedClosures);
+        }
+        for (const nested of nestedClosures) {
+          let later = false;
+          for (const offset of completedLater) {
+            if (offset == tree.nodes[nested].offset) later = true;
+          }
+          if (!later) continue;
+          for (const entry of evidence.closureCaptures) {
+            if (entry.offset != tree.nodes[nested].offset) continue;
+            for (const candidate of entry.names) {
+              let known = false;
+              for (const parameterName of parameterNames) {
+                if (parameterName == candidate) known = true;
+              }
+              for (const captureName of captureNames) {
+                if (captureName == candidate) known = true;
+              }
+              if (known) continue;
+              let sourceMode = "";
+              let forwardedType = LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
+              let resolved = false;
+              const enclosingParameter = try enclosingClosureParameterCapture(
+                program, importedTypes, evidence, tree, index, candidate
+              );
+              match (in enclosingParameter) {
+                some(parameterCapture) => {
+                  sourceMode = parameterCapture.mutableBinding ? "inout" : "in";
+                  forwardedType = LoweredType({
+                    kind: parameterCapture.type.kind,
+                    name: copy parameterCapture.type.name,
+                  });
+                  resolved = true;
+                }
+                none => match (namedValueTypeName(program, evidence, "", candidate, tree.nodes[index].offset)) {
+                  some(typeName) => {
+                    forwardedType = try lowerModuleTypeName(program, importedTypes, typeName);
+                    resolved = true;
+                  }
+                  none => {}
+                }
+              }
+              if (!resolved) continue;
+              captureSourceModes.push(move sourceMode);
+              captureTypes.push(move forwardedType);
+              captureNames.push(copy candidate);
+            }
+          }
         }
         // A capture lent to the awaited call is lent from the environment
         // itself: the copy a poll makes of it does not outlive that poll.
@@ -27436,23 +27518,35 @@ function completeNativeClosureBlocks(
       const captures = try resolveCallableCaptures(program, importedTypes,
         evidence, ownerName, expressions, uses, statements, statementCount,
         closureUseOffset, hints);
-      if (captures.length != expressions[expressionIndex].captureTypes.length) {
+      const captureCount = expressions[expressionIndex].captureTypes.length;
+      if (captures.length != captureCount) {
         throw "native expression callable lost its lexical capture identity";
       }
-      let captureIndex: usize = 0;
+      const captureLabelStart = 3 + expressions[expressionIndex].closureParameterCount;
+      let modes = Array<String>();
+      while (modes.length < captureCount) {
+        modes.push("");
+      }
       for (const capture of captures) {
-        if (capture.name != expressions[expressionIndex].labels[
-          3 + expressions[expressionIndex].closureParameterCount + captureIndex]) {
-          throw "native expression callable changed its lexical capture order";
+        let position = captureCount;
+        let candidate: usize = 0;
+        while (candidate < captureCount) {
+          if (expressions[expressionIndex].labels[captureLabelStart + candidate] == capture.name) position = candidate;
+          candidate = candidate + 1;
+        }
+        if (position == captureCount || modes[position].byteLength > 0) {
+          throw "native expression callable changed its lexical capture identity";
         }
         const mode = ownsEnvironment || capture.type.kind == LoweredTypeKind.cstringType
           ? "value" : capture.view ? "view" : capture.mutableBinding ? "inout" : "in";
-        expressions[expressionIndex].closureCaptureModes.push(copy mode);
+        modes[position] = copy mode;
         for (const use of capture.uses) {
           expressions[use].kind = LoweredExpressionKind.closureCaptureValue;
           expressions[use].labels = Array<String>(copy mode);
         }
-        captureIndex = captureIndex + 1;
+      }
+      for (const mode of modes) {
+        expressions[expressionIndex].closureCaptureModes.push(copy mode);
       }
     }
     if (

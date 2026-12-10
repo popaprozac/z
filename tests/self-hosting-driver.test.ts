@@ -2218,6 +2218,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(asyncClosureMatchBuild.stderr.includes(
     `${asyncClosureMatch}:7:33: error[Z1000]: a match value is not executable here in the native compiler yet`,
   ), asyncClosureMatchBuild.stderr);
+  // A closure lowered as a block inside an expression closure keeps its
+  // captures: the outer closure forwards them. Stage 0 refuses closures in
+  // struct literals.
+  const nestedBlockRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-nested-block-closure-captures.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(nestedBlockRun.status, 0, nestedBlockRun.stderr);
+  assert.equal(nestedBlockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "direct 7", "ordered 7 7", "param 8", "deep 9", "blocky 10", "try 7", "shadow parameter", "owned 7 owned 7",
+    "borrowing 7", "",
+  ].join("\n"));
   // A function that cannot fail widens to its type plus `throws E`; Stage 0
   // requires the exact type.
   const wideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-widening/main.zs")], {
