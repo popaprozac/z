@@ -1810,6 +1810,31 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(stringMethodRejection.status, 1, `${call}: ${stringMethodRejection.stderr}`);
     assert.ok(stringMethodRejection.stderr.includes(`${stringMethodVariant}:${message}`), `${call}: ${stringMethodRejection.stderr}`);
   }
+  // A TaskControl property reads as boolean, so an inferred local of one
+  // lowers (it failed to find the local's type); any other is rejected.
+  const controlPropertyVariant = resolve(directory, "control-property-variant.zs");
+  for (const [read, message] of [
+    ["const ok = control.accepted;\n  if (ok) console.log(\"accepted\");", ""],
+    ["const flagged = control.isCancellationRequested;\n  if (flagged) console.log(\"flagged\");", ""],
+    ["const nope = control.finished;", '8:24: error: TaskControl has no property "finished"; call requestCancel instead'],
+  ]) {
+    writeFileSync(controlPropertyVariant, [
+      "import console from \"std/console\";",
+      "import { TaskScope } from \"std/async\";",
+      "import { thread } from \"std/thread\";",
+      "",
+      "function main(): i32 {",
+      "  const tasks = new TaskScope();",
+      "  const control = tasks.schedule(thread.main, (): void => console.log(\"ran\"));",
+      `  ${read}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", controlPropertyVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${read}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${controlPropertyVariant}:${message}`), `${read}: ${check.stderr}`);
+  }
   // A struct or enum that holds itself by value has no size. `Option`, a
   // fixed array, and a generic struct's fields are inline; a class, an
   // Array, and a Map are not.

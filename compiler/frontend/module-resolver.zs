@@ -10151,6 +10151,17 @@ function inferExpressionNodeKind(
       recordExpressionResolution(modules, moduleIndex, tree, index, propertyType, inout evidence);
       return propertyType;
     }
+    if (receiverValueType == "TaskControl"
+      || importedStandardType(module, receiverValueType, "std/async", "TaskControl")) {
+      if (memberName != "accepted" && memberName != "isCancellationRequested") {
+        throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+          `TaskControl has no property "${memberName}"; call requestCancel instead`,
+          node.line, node.column);
+      }
+      const propertyType = memberAccessType(tree, index, "boolean", inout evidence);
+      recordExpressionResolution(modules, moduleIndex, tree, index, propertyType, inout evidence);
+      return propertyType;
+    }
     match (aggregateFieldShape(modules, moduleIndex, receiverValueType, memberName)) {
       some(field) => {
         let receiverCleanupVisiting = Array<String>();
