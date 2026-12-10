@@ -2470,10 +2470,21 @@ and what the expression had already computed is released. A value-producing
 `try`, `await`, or `async scope` in the same statement keeps its own rule and
 runs ahead of the statement.
 
+A synchronous closure's expression body is a statement of its own,
+`return <body>;`, or the body itself when the closure returns `void`, so a
+match runs in it as it would in a function:
+
+```z
+const read = move (): String => match (attempt source.get()) {
+  success(value) => value;
+  failure(_) => "fallback";
+};
+```
+
 Three positions remain `Z1000`, with the same way out (bind the match with
-`const` or `let` first): a `while` condition, which runs again on each pass; a
-closure's expression body; and, inside the value of an arm of another
-value-producing match, anywhere but that whole value. In an async function
+`const` or `let` first): a `while` condition, which runs again on each pass; an
+asynchronous closure's expression body; and, inside the value of an arm of
+another value-producing match, anywhere but that whole value. In an async function
 the arms of such a match may not suspend. Stage 0 keeps its original rule that
 a match value is the direct value of a binding, return, assignment, or
 expression statement, so the compiler's own source does not use the wider
