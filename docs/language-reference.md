@@ -4619,7 +4619,9 @@ not a completion flag. Dropping a `TaskControl` does not detach or cancel work.
 The owning `TaskScope` still rejects, cancels, and joins safely at its boundary.
 In the native compiler a `schedule` call may therefore be a statement of its
 own, discarding the control (`updates.schedule(thread.main, move () => save());`);
-Stage 0 asks for a binding, as for other ownership-bearing values.
+Stage 0 asks for a binding, as for other ownership-bearing values. A control
+read where the call returns it (`updates.schedule(...).accepted`) lives to the
+end of that statement.
 
 CPU work that must leave the inherited executor uses the explicitly imported
 native-thread launcher:

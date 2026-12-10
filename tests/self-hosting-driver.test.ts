@@ -2274,6 +2274,27 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "stopping", "run returned", "",
     ].join("\n"));
   }
+  // A TaskControl read or cancelled where a call returned it is released at
+  // the end of its statement (each leaked before).
+  const controlTemporariesProgram = resolve(directory, "taskcontrol-temporaries");
+  const controlTemporariesBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-taskcontrol-temporaries.zs"), controlTemporariesProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(controlTemporariesBuild.status, 0, controlTemporariesBuild.stderr);
+  const sanitizedControlTemporaries = resolve(directory, "taskcontrol-temporaries-sanitized");
+  const sanitizedControlTemporariesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${controlTemporariesProgram}.c`, "-o", sanitizedControlTemporaries,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedControlTemporariesBuild.status, 0, sanitizedControlTemporariesBuild.stderr);
+  for (const program of [controlTemporariesProgram, sanitizedControlTemporaries]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "read job ran", "accepted", "helper job ran", "helper accepted", "cancel asked",
+      "flag job ran", "not flagged", "nested accepted", "nested job ran", "",
+    ].join("\n"));
+  }
   // A callable bound to the submitting executor still may not be captured.
   const localCallableCapture = resolve(directory, "local-callable-capture.zs");
   writeFileSync(localCallableCapture, [

@@ -16714,7 +16714,7 @@ function lowerExpressionNode(
         none => "";
       };
       if (importedAsyncHandleBinding(program, receiverTypeName, "TaskControl")) {
-        const receiver = try lowerExpression(
+        let receiver = try lowerExpression(
           program,
           importedTypes,
           evidence,
@@ -16722,6 +16722,12 @@ function lowerExpressionNode(
           receiverInput,
           inout output
         );
+        // A control a call made lives to the end of the statement, as a
+        // class temporary does, and is released after.
+        if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression) {
+          receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+            "TaskControl", Array<usize>(receiver), Array<String>("class"));
+        }
         let children = Array<usize>();
         children.push(receiver);
         return pushExpression(
@@ -21463,7 +21469,7 @@ function lowerExpressionNode(
             || tree.nodes[index].value == "isCancellationRequested"
           )
         ) {
-          const receiver = try lowerExpression(
+          let receiver = try lowerExpression(
             program,
             importedTypes,
             evidence,
@@ -21471,6 +21477,11 @@ function lowerExpressionNode(
             receiverInput,
             inout output
           );
+          // A control a call made lives to the end of the statement.
+          if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression) {
+            receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+              "TaskControl", Array<usize>(receiver), Array<String>("class"));
+          }
           let children = Array<usize>();
           children.push(receiver);
           let labels = Array<String>();
