@@ -568,6 +568,7 @@ export function substituteGenericType(
   match (nativeFunctionSignature(name)) {
     some(signature) => {
       let output = TextBuffer();
+      if (signature.asynchronous) output.append("async ");
       output.append("(");
       let index: usize = 0;
       while (index < signature.parameterTypes.length) {

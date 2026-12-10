@@ -14057,14 +14057,18 @@ function inferExpressionNodeKind(
                 || importedStandardType(module, capturedType, "std/async", "TaskScope")
                 || importedStandardType(module, capturedType, "std/async", "TaskControl")
                 || typeIsThreadShareable(modules, moduleIndex, capturedType)) continue;
-              // A main-isolated value scheduled from main stays on main.
+              // A main-isolated value scheduled from main stays on main, and
+              // so does a callable that runs on main, as in Stage 0.
               let remainsOnMain = false;
               if (currentExecutorContext(bindings) == "thread.main") {
                 const expanded = transparentTypeName(modules, moduleIndex, capturedType);
-                match (typeSymbolLocation(modules, moduleIndex, expanded)) {
-                  some(location) => remainsOnMain = aggregateExecutorAffinity(
-                    modules, location.moduleIndex, location.symbolIndex) == "thread.main";
-                  none => {}
+                match (nativeFunctionSignature(expanded)) {
+                  some(signature) => remainsOnMain = signature.threadContract == "thread.main";
+                  none => match (typeSymbolLocation(modules, moduleIndex, expanded)) {
+                    some(location) => remainsOnMain = aggregateExecutorAffinity(
+                      modules, location.moduleIndex, location.symbolIndex) == "thread.main";
+                    none => {}
+                  }
                 }
               }
               if (remainsOnMain) continue;
