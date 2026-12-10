@@ -65,7 +65,7 @@ int main(void) {
   for (int phase = 0; phase < 3; ++phase) {
     Z_TaskScope *scope = z_stage1_task_scope_new(NULL);
     Z_AsyncInvocation invocation = ${nativeYieldStart(source, "listen")}(&executor, Z_TaskScope_retain(scope), 2);
-    if (scope->refcount != 2) return 1;
+    if (scope->owners != 2) return 1;
     if (phase != 0) {
       z_stage1_async_enqueue(&executor, invocation.task);
       if (phase == 2 && !z_stage1_async_drive_one(&executor)) return 2;
@@ -73,7 +73,7 @@ int main(void) {
       if (!z_stage1_async_drive_one(&executor) || !invocation.task->cancelled) return 3;
     }
     invocation.destroy(invocation.task);
-    if (scope->refcount != 1 || executor.head != NULL) return 4;
+    if (scope->owners != 1 || executor.head != NULL) return 4;
     z_stage1_task_scope_join(scope, true);
     Z_TaskScope_release(scope);
 

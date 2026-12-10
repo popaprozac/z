@@ -14,6 +14,10 @@ struct Z_AsyncHostWake {
   bool scheduled;
   uint64_t timer_generation;
   uint64_t timer_deadline;
+  // What embeds the executor, held while a wake runs it (a TaskScope's).
+  void *owner;
+  void (*retain_owner)(void *owner);
+  void (*release_owner)(void *owner);
 };
 static bool z_stage1_async_run_one(Z_AsyncExecutor *executor);
 static void z_stage1_async_external_lock(Z_AsyncExecutor *executor);
@@ -31,11 +35,15 @@ static void z_stage1_async_host_perform(void *context) {
   if (!pthread_main_np()) abort();
   Z_AsyncExecutor *executor = wake->executor;
   if (executor != NULL) {
+    void *owner = wake->owner;
+    void (*release_owner)(void *) = wake->release_owner;
+    if (owner != NULL) wake->retain_owner(owner);
     z_stage1_async_external_lock(executor);
     wake->scheduled = false;
     z_stage1_async_external_unlock(executor);
     while (z_stage1_async_run_one(executor)) {}
     z_stage1_async_host_arm_timer(executor);
+    if (owner != NULL) release_owner(owner);
   }
   z_stage1_async_host_release(wake);
 }
