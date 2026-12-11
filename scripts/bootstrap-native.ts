@@ -86,6 +86,7 @@ try {
       "-Wall",
       "-Wextra",
       "-Werror",
+      ...windowsStackArguments(),
       seedCPath,
       "-o",
       generationOnePath,
@@ -168,6 +169,15 @@ try {
   process.exitCode = 1;
 } finally {
   rmSync(stageDirectory, { recursive: true, force: true });
+}
+
+// A Windows executable reserves 1 MB of main-thread stack unless it asks for
+// more, and z needs what macOS and Linux give (the native driver asks the same
+// 8 MB for every executable it links). MinGW's and MSVC's linkers differ.
+function windowsStackArguments(): string[] {
+  if (process.platform !== "win32") return [];
+  const machine = spawnSync("clang", ["-dumpmachine"], { encoding: "utf8" }).stdout ?? "";
+  return [machine.includes("-windows-gnu") ? "-Wl,--stack,8388608" : "-Wl,/STACK:8388608"];
 }
 
 function executableName(name: string): string {

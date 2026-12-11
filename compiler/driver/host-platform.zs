@@ -19,3 +19,17 @@ export function compilerHostPlatform(): String {
   if (code == 3) return "linux";
   return "";
 }
+
+// The Windows toolchain that built this compiler, and so the `clang` it runs:
+// MinGW's linker and the MSVC linker spell a stack reservation differently.
+function compilerHostMinGWCode(): i32 = raw c {
+#if defined(__MINGW32__)
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+export function compilerHostUsesMinGW(): boolean {
+  return compilerHostMinGWCode() == 1;
+}
