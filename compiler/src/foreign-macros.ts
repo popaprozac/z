@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-import { devNull } from "node:os";
 import { basename, resolve } from "node:path";
 import type { ImportDeclaration } from "./ast.ts";
 import type {
@@ -7,7 +6,7 @@ import type {
   ForeignScalarTypeName,
   ForeignSourceLocation,
 } from "./foreign-ir.ts";
-import { runWithBufferedStdoutOrSpill } from "./process-output.ts";
+import { emptyClangInput, runWithBufferedStdoutOrSpill } from "./process-output.ts";
 
 export function collectIntegerMacroConstants(
   declaration: ImportDeclaration,
@@ -22,7 +21,7 @@ export function collectIntegerMacroConstants(
     "-include", declaration.header,
     "-E",
     "-dD",
-    devNull,
+    emptyClangInput,
   ];
   const result = runWithBufferedStdoutOrSpill(
     objectiveC ? "xcrun" : "clang",
@@ -53,7 +52,6 @@ export function collectIntegerMacroConstants(
       if (
         !primaryFile
         && currentFile
-        && currentFile !== devNull
         && (
           (expectedFile !== null && currentFile === expectedFile)
           || basename(currentFile) === expectedBasename

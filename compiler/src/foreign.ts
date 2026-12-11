@@ -1,8 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
-// Clang reads an empty translation unit from it; Windows spells it \\.\nul.
-import { devNull } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import type { ImportDeclaration } from "./ast.ts";
 import { DiagnosticError } from "./diagnostics.ts";
@@ -19,7 +17,7 @@ import { sliceTypeName } from "./array-types.ts";
 import { deploymentTargetFlags, type DeploymentTarget } from "./project.ts";
 import { collectIntegerMacroConstants } from "./foreign-macros.ts";
 import { encodeForeignFunctionDeclarationStream } from "./foreign-declaration-protocol.ts";
-import { runWithBufferedStdoutOrSpill } from "./process-output.ts";
+import { emptyClangInput, runWithBufferedStdoutOrSpill } from "./process-output.ts";
 import type {
   ForeignCallbackType,
   ForeignCallbackTypedef,
@@ -315,7 +313,7 @@ function parseClangDependencies(
   }
   if (current.length > 0) tokens.push(current);
   return [...new Set(tokens.flatMap((path) => {
-    if (path === devNull) return [];
+    if (path === emptyClangInput) return [];
     const candidates = path.startsWith("/")
       ? [path]
       : [
@@ -371,7 +369,7 @@ export function fingerprintForeignFunctionDeclarations(
     // Macro-only edits and Clang's predefined toolchain macros also affect
     // declaration evidence, even when no declaration expands those macros.
     "-dD",
-    devNull,
+    emptyClangInput,
   ];
   const command = objectiveC ? "xcrun" : "clang";
   const fingerprintArguments = objectiveC
@@ -539,7 +537,7 @@ function readHeader(
     "-include", declaration.header,
     "-Xclang", "-ast-dump=json",
     "-fsyntax-only",
-    devNull,
+    emptyClangInput,
   ];
   const clangCommand = objectiveC ? "xcrun" : "clang";
   const clangCommandArguments = objectiveC ? ["clang", ...clangArguments] : clangArguments;
@@ -2809,7 +2807,10 @@ let cachedTargetWidths: { long: number; pointer: number } | null = null;
 
 function targetIntegerWidths(): { long: number; pointer: number } {
   if (cachedTargetWidths) return cachedTargetWidths;
-  const result = spawnSync("clang", ["-dM", "-E", "-x", "c", devNull], { encoding: "utf8" });
+  const result = spawnSync("clang", ["-dM", "-E", "-x", "c", emptyClangInput], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   const longMatch = result.status === 0 ? /^#define __SIZEOF_LONG__ (\d+)$/m.exec(result.stdout) : null;
   const pointerMatch = result.status === 0 ? /^#define __SIZEOF_POINTER__ (\d+)$/m.exec(result.stdout) : null;
   const fallbackPointer = process.arch.includes("64") ? 8 : 4;
