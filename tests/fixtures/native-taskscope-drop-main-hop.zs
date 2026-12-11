@@ -18,11 +18,29 @@ function sleepMs(ms: i32): void = raw c {
 #endif
 }
 
+// Test pacing: each worker marks its slot when its thread starts. Cancelling
+// a worker before its thread starts skips it, so a drop that must wait for a
+// worker first waits for the mark instead of guessing with a sleep.
+function workerStarted(slot: i32, mark: i32): i32 = raw c {
+  static int started[3];
+  if (mark) __atomic_store_n(&started[slot], 1, __ATOMIC_SEQ_CST);
+  return __atomic_load_n(&started[slot], __ATOMIC_SEQ_CST);
+}
+
+function waitForWorker(slot: i32): void {
+  let waited = 0;
+  while (workerStarted(slot, 0) == 0 && waited < 10000) {
+    sleepMs(1);
+    waited = waited + 1;
+  }
+}
+
 function hello(): void on thread.main {
   console.log("worker hopped to main");
 }
 
-async function hopToMain(): i32 {
+async function hopToMain(slot: i32): i32 {
+  workerStarted(slot, 1);
   sleepMs(30);
   await on thread.main hello();
   return 7;
@@ -33,10 +51,11 @@ async function hopToMain(): i32 {
 function dropWithQueuedHop(): void on thread.main {
   const tasks = new TaskScope();
   tasks.schedule(thread.main, async move (): void => {
-    const worker = thread.spawn(async move (): i32 => await hopToMain());
+    const worker = thread.spawn(async move (): i32 => await hopToMain(0));
     const value = await worker;
     console.log(`worker job got ${value}`);
   });
+  waitForWorker(0);
   sleepMs(150);
   console.log("dropping with a hop queued");
 }
@@ -56,7 +75,7 @@ function dropFromOwnJob(): void on thread.main {
     console.log("long job finished");
   });
   holder.tasks.schedule(thread.main, async move (): void => {
-    const worker = thread.spawn(async move (): i32 => await hopToMain());
+    const worker = thread.spawn(async move (): i32 => await hopToMain(1));
     const value = await worker;
     const late = holder.tasks.schedule(thread.main, (): void => console.log("late job ran"));
     if (late.accepted) console.log(`short job got ${value}`);
@@ -72,6 +91,7 @@ function main(): i32 {
   const waiter = new TaskScope();
   waiter.schedule(thread.main, async move (): void => {
     const worker = thread.spawn((): i32 => {
+      workerStarted(2, 1);
       sleepMs(400);
       return 1;
     });
@@ -79,7 +99,7 @@ function main(): i32 {
     console.log(`waiter got ${value}`);
   });
   // Cancelling a worker before its thread starts skips it: let it start.
-  sleepMs(50);
+  waitForWorker(2);
   console.log("dropping the waiter");
   return 0;
 }
