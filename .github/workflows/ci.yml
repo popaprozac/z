@@ -59,7 +59,9 @@ jobs:
     name: macOS / ${{ matrix.name }}
     needs: native-frontend-cache
     runs-on: macos-latest
-    timeout-minutes: 30
+    # The slowest tier (Objective-C interop) takes 11-24 minutes on hosted
+    # runners, and a cache miss adds the native frontend build.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
