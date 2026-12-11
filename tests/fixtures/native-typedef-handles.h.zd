@@ -17,5 +17,10 @@ declare module "native-typedef-handles.h" {
   }
   export function z_typedef_buffer_capacity(in buffer: _): _;
   export function z_typedef_register(in in: _, scope: _, select: _): _;
+  export function z_typedef_node_create(value: _): _ | null {
+    deinit z_typedef_node_free;
+  }
+  export function z_typedef_node_value(in node: _): _;
+  export function z_typedef_node_free(move node: _): _;
   export function z_typedef_released_count(): _;
 }

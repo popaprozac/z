@@ -7219,8 +7219,9 @@ test("owns typedef handles with untyped releases and keyword-named native parame
     env: foreignAdapterEnvironment,
   });
   assert.equal(run.status, 0, run.stderr);
-  // Every created handle is released: 3 texts through `const void *`, 2 buffers through `void *`.
-  assert.equal(run.stdout.split("\n").at(-2), "4 234 5 7 9 23");
+  // Every created handle is released: 3 texts through `const void *`, 2 buffers
+  // through `void *`, and 1 node through its typed release.
+  assert.equal(run.stdout.split("\n").at(-2), "4 234 5 7 9 6 123");
 
   const contractPath = resolve(project, "native-typedef-handles.h.zd");
   const contractSource = readFileSync(contractPath, "utf8");
@@ -7236,6 +7237,11 @@ test("owns typedef handles with untyped releases and keyword-named native parame
       // `void *` would drop the handle's const.
       contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_buffer_free;"),
       /main\.zs:2:1: error: native handle deinit "z_typedef_buffer_free" consumes void \*, expected ZTypedefTextRef/,
+    ],
+    [
+      // A typed release must be declared `move`; the error shows the line.
+      contractSource.replace("  export function z_typedef_node_free(move node: _): _;\n", ""),
+      /require "z_typedef_node_free" to consume exactly one ZTypedefNode \*; declare its parameter `move` to state that it does: export function z_typedef_node_free\(move node: _\): _;/,
     ],
   ] as const) {
     writeFileSync(contractPath, contract);
