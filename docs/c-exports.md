@@ -385,11 +385,15 @@ the host-native dynamic artifact:
 | --- | --- |
 | macOS | `build/lib<name>.dylib` |
 | Linux | `build/lib<name>.so` |
-| Windows | `build/<name>.dll` |
+| Windows | `build/<name>.dll`, plus the import library `build/<name>.lib` |
+
+On Windows a consumer links the DLL through its import library: pass
+`build/<name>.lib`, or `-Lbuild -l<name>`; MinGW and MSVC toolchains both
+accept that name. Native `z` asks the linker for it; Stage 0 does not.
 
 [`examples/interop/c/z-shared-export`](../examples/interop/c/z-shared-export)
-builds and runs the dynamic form. Versioned sonames/install names, installation
-layout, and Windows import-library publication remain packaging work. An
+builds and runs the dynamic form. Versioned sonames/install names and
+installation layout remain packaging work. An
 inspectable project-level `z emit` prints the complete generated translation
 unit selected by `target.entry` without writing an artifact. Header publication
 remains part of `z build`; a separate header-emission command is not yet
