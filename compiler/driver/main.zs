@@ -1165,6 +1165,15 @@ function buildSharedLibrary(
     inout compilerArguments
   );
   appendExtraCompilerArguments(extraFlags, inout compilerArguments);
+  // A consumer links a DLL through its import library; MinGW and MSVC both
+  // find `<name>.lib` for `-l<name>`.
+  const windows = projectPlatform(project.config) == "windows";
+  const importLibraryPath = `${outputDirectory}/${targetName}.lib`;
+  if (windows) {
+    compilerArguments.push(compilerHostUsesMinGW()
+      ? `-Wl,--out-implib,${importLibraryPath}`
+      : `-Wl,/IMPLIB:${importLibraryPath}`);
+  }
   compilerArguments.push("-o");
   compilerArguments.push(copy libraryPath);
   const compiler = projectNativeCompiler(project);
@@ -1172,6 +1181,7 @@ function buildSharedLibrary(
   if (compilationExitCode != 0) return compilationExitCode;
   try fs.writeText(headerPath, header);
   console.log(`built ${libraryPath}`);
+  if (windows) console.log(`built ${importLibraryPath}`);
   console.log(`generated ${headerPath}`);
   return 0;
 }
@@ -1623,7 +1633,11 @@ function buildArtifactsPresent(
   if (config.targetKind == "shared-library") {
     const prefix = sharedLibraryPrefix(config);
     const extension = sharedLibraryExtension(config);
-    return fs.exists(`${outputDirectory}/${prefix}${targetName}${extension}`);
+    const libraryPath = `${outputDirectory}/${prefix}${targetName}${extension}`;
+    if (!fs.exists(libraryPath)) return false;
+    if (projectPlatform(config) != "windows") return true;
+    const importLibraryPath = `${outputDirectory}/${targetName}.lib`;
+    return fs.exists(importLibraryPath);
   }
   return false;
 }
