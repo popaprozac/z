@@ -2,6 +2,7 @@
 
 import { execFile, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import {
   completions,
@@ -196,7 +197,7 @@ function findNativeCompiler(): string | undefined {
   if (process.env.Z_COMPILER_PATH) return process.env.Z_COMPILER_PATH;
   const onPath = Bun.which("z");
   if (onPath) return onPath;
-  const bootstrap = resolve(dirname(new URL(import.meta.url).pathname), "../../.z-cache/bootstrap/z");
+  const bootstrap = resolve(import.meta.dir, "../../.z-cache/bootstrap/z");
   return existsSync(bootstrap) ? bootstrap : undefined;
 }
 
@@ -285,7 +286,7 @@ function write(message: unknown): void {
 }
 
 function fileName(uri: string): string {
-  return uri.startsWith("file://") ? decodeURIComponent(new URL(uri).pathname) : uri;
+  return uri.startsWith("file://") ? fileURLToPath(uri) : uri;
 }
 
 function completionTriggerCharacters(): string[] {

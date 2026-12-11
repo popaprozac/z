@@ -30,7 +30,7 @@ import { lex } from "./lexer.ts";
 import { parse } from "./parser.ts";
 import { displayArrayType, parseDynamicArrayType, parseFixedArrayType, parseSliceType } from "./array-types.ts";
 import { genericTypeName, parseGenericType } from "./generic-types.ts";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, resolve } from "node:path";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import {
@@ -10096,5 +10096,5 @@ function diagnosticUri(fileName: string): string {
 
 function uriToFileName(uri: string): string {
   if (!uri.startsWith("file://")) return uri;
-  return decodeURIComponent(new URL(uri).pathname);
+  return fileURLToPath(uri);
 }

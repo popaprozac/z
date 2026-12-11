@@ -306,7 +306,7 @@ function runStage1Resolver(
   discoveredSourceBatch?: SourceModuleBatch,
   suppliedProject?: ProjectBuild,
 ): Stage1ResolverRun {
-  const projectRoot = resolve(dirname(new URL(import.meta.url).pathname), "../..");
+  const projectRoot = resolve(import.meta.dir, "../..");
   const entryPath = realpathSync(inputPath);
   const loadingStarted = performance.now();
   const sourceBatch = discoveredSourceBatch ?? (() => {
@@ -428,7 +428,7 @@ function verifyStage1Resolver(inputPath: string, timings: boolean): void {
 }
 
 function verifyStage1Parser(inputPaths: readonly string[], timings: boolean): void {
-  const projectRoot = resolve(dirname(new URL(import.meta.url).pathname), "../..");
+  const projectRoot = resolve(import.meta.dir, "../..");
   const bridgePath = join(projectRoot, "compiler/frontend/parser-library.zs");
   const boundary = prepareSelfHostedStage1StringLibrary(projectRoot, bridgePath);
   const executionStarted = performance.now();
@@ -510,7 +510,7 @@ function verifyStage1Parser(inputPaths: readonly string[], timings: boolean): vo
 }
 
 function emitWithStage1(inputPath: string): void {
-  const projectRoot = resolve(dirname(new URL(import.meta.url).pathname), "../..");
+  const projectRoot = resolve(import.meta.dir, "../..");
   const entryPath = realpathSync(inputPath);
   const entrySource = readFileSync(entryPath, "utf8");
   const entryProgram = parse(lex(entrySource, entryPath), entryPath);
@@ -1962,7 +1962,7 @@ function buildSelfHostedNativeLibrary(
   wrapper: string,
   outputStem: string,
 ): string {
-  const projectRoot = resolve(dirname(new URL(import.meta.url).pathname), "../..");
+  const projectRoot = resolve(import.meta.dir, "../..");
   const cacheDirectory = join(projectRoot, ".z-cache");
   mkdirSync(cacheDirectory, { recursive: true });
   const sourcePath = join(cacheDirectory, `${outputStem}.c`);
@@ -1993,7 +1993,7 @@ function buildSelfHostedNativeLibrary(
 }
 
 function buildNativeLibrary(inputPath: string, artifact: NativeArtifact, outputStem: string): string {
-  const projectRoot = resolve(dirname(new URL(import.meta.url).pathname), "../..");
+  const projectRoot = resolve(import.meta.dir, "../..");
   const cacheDirectory = join(projectRoot, ".z-cache");
   mkdirSync(cacheDirectory, { recursive: true });
   const sourcePath = join(cacheDirectory, `${outputStem}.${nativeExtension(artifact.language)}`);
@@ -4140,7 +4140,7 @@ function formatMilliseconds(value: number): string {
 }
 
 function verifyStage1Lexer(inputPaths: readonly string[]): void {
-  const projectRoot = resolve(dirname(new URL(import.meta.url).pathname), "../..");
+  const projectRoot = resolve(import.meta.dir, "../..");
   const bridgePath = join(projectRoot, "examples/applications/source-inspector/token-stream.zs");
   const bridgeSource = readFileSync(bridgePath, "utf8");
   const artifact = compileToNative(bridgeSource, bridgePath);

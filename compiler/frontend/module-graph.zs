@@ -68,7 +68,8 @@ export function parseModule(
     }
   };
   const module = ParsedModule({
-    path: source.path.copyBytes(0, source.path.byteLength),
+    // Entries and imports are found by normalized path; Windows paths arrive with backslashes.
+    path: normalizedModulePath(source.path),
     packageIdentity: source.packageIdentity.copyBytes(0, source.packageIdentity.byteLength),
     targetPlatform: copy source.targetPlatform,
     targetMinimumVersion: copy source.targetMinimumVersion,
