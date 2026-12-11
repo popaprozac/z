@@ -7248,6 +7248,35 @@ test("owns typedef handles with untyped releases and keyword-named native parame
   }
 }, 300_000);
 
+test("resolves header imports from the importing module, not the working directory, natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // Clang looks up `-include` in its working directory before any -I path, so
+  // these same-named headers beside the compiler's cwd used to win.
+  const workingDirectory = resolve(directory, "module-relative-headers");
+  const project = resolve(workingDirectory, "project");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(workingDirectory, "probe.h"), "int z_probe_from_working_directory(void);\n");
+  writeFileSync(resolve(workingDirectory, "stdio.h"), "int z_probe_shadowed_stdio(void);\n");
+  writeFileSync(resolve(project, "probe.h"), "static inline int z_probe_from_module(void) { return 7; }\n");
+  writeFileSync(resolve(project, "main.zs"), [
+    'import probe from "./probe.h";',
+    'import stdio from "stdio.h";',
+    "",
+    "function main(): i32 {",
+    '  stdio.printf("module %d\\n", probe.z_probe_from_module());',
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const run = spawnSync(driver, ["run", "project/main.zs"], {
+    cwd: workingDirectory,
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.split("\n").at(-2), "module 7");
+}, 300_000);
+
 test("compiles a multi-module Z application through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const applicationSource = resolve(
