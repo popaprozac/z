@@ -32098,7 +32098,8 @@ function emitLoweredC(
     || usesMainDelay
     || programUsesDerivedJson(program)
   ) {
-    output.append("#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    // Defining _POSIX_C_SOURCE turns off glibc's default set, which declares realpath.
+    output.append("#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#if !defined(_DEFAULT_SOURCE)\n#define _DEFAULT_SOURCE 1\n#endif\n#endif\n");
   }
   output.append("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
   if (programUsesCxxMoves(program)) {

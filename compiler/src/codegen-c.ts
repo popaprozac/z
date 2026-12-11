@@ -341,6 +341,10 @@ export function generateC(
     lines.push(
       "#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)",
       "#define _POSIX_C_SOURCE 200809L",
+      // Defining _POSIX_C_SOURCE turns off glibc's default set, which declares realpath.
+      "#if !defined(_DEFAULT_SOURCE)",
+      "#define _DEFAULT_SOURCE 1",
+      "#endif",
       "#endif",
     );
   }
