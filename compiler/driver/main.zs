@@ -1,5 +1,5 @@
 import console from "std/console";
-import { compilerHostPlatform } from "./host-platform.zs";
+import { compilerHostPlatform, compilerHostUsesMinGW } from "./host-platform.zs";
 import { Set } from "std/collections";
 import fs from "std/fs";
 import process from "std/process";
@@ -747,6 +747,18 @@ function appendExtraCompilerArguments(
   }
 }
 
+// A Windows executable reserves 1 MB of main-thread stack unless it asks for
+// more; macOS and Linux give 8 MB. Every Z executable asks for the same 8 MB.
+function appendExecutableLinkArguments(inout arguments: Array<String>): void {
+  if (compilerHostPlatform() != "windows") return;
+  arguments.push(compilerHostUsesMinGW() ? "-Wl,--stack,8388608" : "-Wl,/STACK:8388608");
+}
+
+// Windows starts a program by its full name: it assumes no `.exe`.
+function hostExecutablePath(in path: String): String {
+  return compilerHostPlatform() == "windows" ? `${path}.exe` : copy path;
+}
+
 function compileEmittedProject(
   in project: NativeProject,
   in emitted: String,
@@ -774,6 +786,7 @@ function compileEmittedProject(
     inout compilerArguments
   );
   appendExtraCompilerArguments(extraFlags, inout compilerArguments);
+  appendExecutableLinkArguments(inout compilerArguments);
   compilerArguments.push("-o");
   compilerArguments.push(copy outputPath);
   const compiler = projectNativeCompiler(project);
@@ -818,7 +831,7 @@ function testProject(
   const emitted = try emitTestModulesC(project.modules, project.graph);
   const outputDirectory = `${project.config.directory}/.z-cache/test`;
   try fs.createDirectories(outputDirectory);
-  const outputPath = `${outputDirectory}/tests`;
+  const outputPath = hostExecutablePath(`${outputDirectory}/tests`);
   const compilationExitCode = try compileEmittedProject(
     project,
     emitted,
@@ -1169,8 +1182,8 @@ function buildExecutableTarget(
   );
   try fs.createDirectories(outputDirectory);
   try fs.createDirectories(cacheDirectory);
-  const cachedOutputPath = `${cacheDirectory}/${targetName}`;
-  const outputPath = `${outputDirectory}/${targetName}`;
+  const cachedOutputPath = hostExecutablePath(`${cacheDirectory}/${targetName}`);
+  const outputPath = hostExecutablePath(`${outputDirectory}/${targetName}`);
   const exitCode = try compileEmittedProject(
     project,
     emitted,
@@ -1807,7 +1820,7 @@ function runProject(
   }
   const outputDirectory = `${project.config.directory}/.z-cache/run`;
   try fs.createDirectories(outputDirectory);
-  const outputPath = `${outputDirectory}/program`;
+  const outputPath = hostExecutablePath(`${outputDirectory}/program`);
   const sourceExtension = projectNativeSourceExtension(project);
   const cPath = `${outputPath}${sourceExtension}`;
   const metadataPath = `${outputPath}.meta`;
