@@ -164,3 +164,88 @@ jobs:
 
       - name: Run ${{ matrix.name }} tier
         run: bun run ${{ matrix.script }}
+
+  # The test tiers assume macOS. These jobs prove the fixed-point bootstrap on
+  # the other hosts, then use the native z it produced.
+  portable-bootstrap:
+    name: ${{ matrix.name }} / bootstrap and native z
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            runner: ubuntu-latest
+          - name: Linux arm64
+            runner: ubuntu-24.04-arm
+          - name: Windows x64
+            runner: windows-latest
+            llvm_mingw: llvm-mingw-20261202-ucrt-x86_64
+            llvm_mingw_sha256: 89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158
+          - name: Windows arm64
+            runner: windows-11-arm
+            llvm_mingw: llvm-mingw-20261202-ucrt-aarch64
+            llvm_mingw_sha256: cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a
+    steps:
+      # The fixed point compares emitted C byte for byte; keep sources as committed.
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out Z
+        uses: actions/checkout@v6
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      # The runner's own LLVM targets MSVC; Z's Windows support is proven with MinGW.
+      - name: Install llvm-mingw
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "${{ matrix.llvm_mingw }}.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/${{ matrix.llvm_mingw }}.zip" -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "${{ matrix.llvm_mingw_sha256 }}") { throw "llvm-mingw checksum mismatch: $hash" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP "${{ matrix.llvm_mingw }}\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Report toolchain
+        shell: bash
+        run: |
+          bun --version
+          clang --version
+
+      - name: Bootstrap native z
+        run: bun run bootstrap
+
+      - name: Run, test, and export C libraries with native z
+        shell: bash
+        run: |
+          set -euo pipefail
+          z="$PWD/.z-cache/bootstrap/z"
+          (cd examples/language/basics && "$z" run first.zs | tee "$RUNNER_TEMP/run.txt")
+          grep -q "Z says 42" "$RUNNER_TEMP/run.txt"
+          (cd tests/fixtures && "$z" test test-numeric-context.zs)
+
+          cd examples/interop/c/z-export
+          "$z" build .
+          clang -std=c11 -Wall -Wextra -Werror -I build consumer.c -L build -lzmath -o build/consumer
+          build/consumer | tee "$RUNNER_TEMP/static.txt"
+          grep -q "sum=42" "$RUNNER_TEMP/static.txt"
+
+          # A Windows program finds the DLL beside it; Linux needs an rpath.
+          cd ../z-shared-export
+          "$z" build .
+          rpath=()
+          if [ "$RUNNER_OS" = Linux ]; then rpath=(-Wl,-rpath,"$PWD/build"); fi
+          clang -std=c11 -Wall -Wextra -Werror -I build consumer.c -L build -lzshared "${rpath[@]}" -o build/consumer
+          build/consumer | tee "$RUNNER_TEMP/shared.txt"
+          grep -q "shared=42" "$RUNNER_TEMP/shared.txt"
