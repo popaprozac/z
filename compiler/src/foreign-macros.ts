@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { devNull } from "node:os";
 import { basename, resolve } from "node:path";
 import type { ImportDeclaration } from "./ast.ts";
 import type {
@@ -21,7 +22,7 @@ export function collectIntegerMacroConstants(
     "-include", declaration.header,
     "-E",
     "-dD",
-    "/dev/null",
+    devNull,
   ];
   const result = runWithBufferedStdoutOrSpill(
     objectiveC ? "xcrun" : "clang",
@@ -52,7 +53,7 @@ export function collectIntegerMacroConstants(
       if (
         !primaryFile
         && currentFile
-        && currentFile !== "/dev/null"
+        && currentFile !== devNull
         && (
           (expectedFile !== null && currentFile === expectedFile)
           || basename(currentFile) === expectedBasename
