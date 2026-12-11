@@ -2053,7 +2053,12 @@ function bindStage1WrapperFunctions(wrapper: string, source: string): string {
 // compiling entry point runs on a joined thread with a reserved stack instead;
 // pages are committed only as the recursion touches them.
 function stage1LargeStackRunner(): string {
-  return `#if !defined(_WIN32)
+  return `#if defined(_WIN32)
+#if !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
 #endif
 
@@ -2064,7 +2069,13 @@ typedef struct {
   void *context;
 } Z_Stage1StackCall;
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+static DWORD WINAPI z_stage1_stack_entry(LPVOID pointer) {
+  Z_Stage1StackCall *call = (Z_Stage1StackCall *)pointer;
+  call->run(call->context);
+  return 0;
+}
+#else
 static void *z_stage1_stack_entry(void *pointer) {
   Z_Stage1StackCall *call = (Z_Stage1StackCall *)pointer;
   call->run(call->context);
@@ -2073,10 +2084,14 @@ static void *z_stage1_stack_entry(void *pointer) {
 #endif
 
 static void z_stage1_on_large_stack(void (*run)(void *), void *context) {
-#if defined(_WIN32)
-  run(context);
-#else
   Z_Stage1StackCall call = { run, context };
+#if defined(_WIN32)
+  HANDLE thread = CreateThread(NULL, Z_STAGE1_STACK_BYTES, z_stage1_stack_entry, &call,
+    STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+  if (thread == NULL) abort();
+  if (WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0) abort();
+  CloseHandle(thread);
+#else
   pthread_attr_t attributes;
   pthread_t thread;
   if (pthread_attr_init(&attributes) != 0) abort();
