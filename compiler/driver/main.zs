@@ -1019,7 +1019,7 @@ function buildStaticLibrary(
   const sourceExtension = projectNativeSourceExtension(project);
   const cPath = `${cacheDirectory}/${targetName}${sourceExtension}`;
   const objectPath = `${cacheDirectory}/${targetName}.o`;
-  const libraryPath = `${outputDirectory}/lib${targetName}.a`;
+  const libraryPath = `${outputDirectory}/${staticLibraryFileName(project.config, targetName)}`;
   const headerPath = `${outputDirectory}/${targetName}.h`;
   try fs.writeText(cPath, emitted);
 
@@ -1051,7 +1051,9 @@ function buildStaticLibrary(
   archiveArguments.push("rcs");
   archiveArguments.push(copy libraryPath);
   archiveArguments.push(copy objectPath);
-  const archiveExitCode = try process.run("ar", archiveArguments);
+  // llvm-mingw and MSVC toolchains ship llvm-ar, not ar.
+  const archiver = compilerHostPlatform() == "windows" ? "llvm-ar" : "ar";
+  const archiveExitCode = try process.run(archiver, archiveArguments);
   if (archiveExitCode != 0) return archiveExitCode;
   try fs.writeText(headerPath, header);
   console.log(`built ${libraryPath}`);
@@ -1059,33 +1061,36 @@ function buildStaticLibrary(
   return 0;
 }
 
+// Artifacts follow the platform the manifest names, else the host's.
+function projectPlatform(in config: NativeProjectConfig): String {
+  return match (in config.platform) {
+    some(platform) => copy platform;
+    none => compilerHostPlatform();
+  };
+}
+
 function sharedLibraryExtension(
   in config: NativeProjectConfig
 ): String {
-  let extension = ".dylib";
-  match (in config.platform) {
-    some(platform) => {
-      if (platform == "windows") extension = ".dll";
-      else if (platform != "macos") extension = ".so";
-    }
-    // The fixed-point bootstrap is currently proven on macOS. The future
-    // std/target layer will make this host default intrinsic.
-    none => {}
-  }
-  return extension;
+  const platform = projectPlatform(config);
+  if (platform == "windows") return ".dll";
+  if (platform == "macos") return ".dylib";
+  return ".so";
 }
 
 function sharedLibraryPrefix(
   in config: NativeProjectConfig
 ): String {
-  let prefix = "lib";
-  match (in config.platform) {
-    some(platform) => {
-      if (platform == "windows") prefix = "";
-    }
-    none => {}
-  }
-  return prefix;
+  return projectPlatform(config) == "windows" ? "" : "lib";
+}
+
+function staticLibraryFileName(
+  in config: NativeProjectConfig,
+  in targetName: String
+): String {
+  return projectPlatform(config) == "windows"
+    ? `${targetName}.lib`
+    : `lib${targetName}.a`;
 }
 
 function buildSharedLibrary(
@@ -1135,11 +1140,16 @@ function buildSharedLibrary(
   let compilerArguments = Array<String>();
   appendProjectLanguageArguments(project, inout compilerArguments);
   compilerArguments.push("-shared");
-  compilerArguments.push("-fPIC");
-  compilerArguments.push("-fvisibility=hidden");
-  compilerArguments.push(
-    "-DZ_API=__attribute__((visibility(\"default\")))"
-  );
+  if (projectPlatform(project.config) == "windows") {
+    // A DLL exports what is marked dllexport; visibility does not apply.
+    compilerArguments.push("-DZ_API=__declspec(dllexport)");
+  } else {
+    compilerArguments.push("-fPIC");
+    compilerArguments.push("-fvisibility=hidden");
+    compilerArguments.push(
+      "-DZ_API=__attribute__((visibility(\"default\")))"
+    );
+  }
   if (release) {
     compilerArguments.push("-O2");
     compilerArguments.push("-DNDEBUG");
@@ -1602,12 +1612,13 @@ function buildArtifactsPresent(
 ): boolean {
   const outputDirectory = normalizedModulePath(`${config.directory}/build`);
   if (config.targetKind == "executable") {
-    return fs.exists(`${outputDirectory}/${targetName}`);
+    const executablePath = hostExecutablePath(`${outputDirectory}/${targetName}`);
+    return fs.exists(executablePath);
   }
   const headerPath = `${outputDirectory}/${targetName}.h`;
   if (!fs.exists(headerPath)) return false;
   if (config.targetKind == "static-library") {
-    return fs.exists(`${outputDirectory}/lib${targetName}.a`);
+    return fs.exists(`${outputDirectory}/${staticLibraryFileName(config, targetName)}`);
   }
   if (config.targetKind == "shared-library") {
     const prefix = sharedLibraryPrefix(config);
