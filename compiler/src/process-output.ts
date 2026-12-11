@@ -40,6 +40,10 @@ export function runWithSpilledStdout(
   }
 }
 
+// Clang reads an empty translation unit from "-": these children get an empty
+// stdin, and Windows has no /dev/null that Clang can open as an input file.
+export const emptyClangInput = "-";
+
 export function runWithBufferedStdoutOrSpill(
   command: string,
   arguments_: readonly string[],
@@ -47,6 +51,7 @@ export function runWithBufferedStdoutOrSpill(
 ): SpilledProcessResult {
   const buffered = spawnSync(command, [...arguments_], {
     encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: stdoutMaxBuffer,
   });
   const overflowed = isProcessOutputOverflowError(buffered.error);

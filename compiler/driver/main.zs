@@ -318,8 +318,10 @@ function loadModule(
     const foreignKey = `${canonical}\n${header}`;
     if (!loadedForeign.has(foreignKey)) {
       loadedForeign.add(copy foreignKey);
+      // Keyed like the graph: parsed.path is normalized, while realPath
+      // answers with backslashes on Windows.
       const foreignModule = try loadForeignModuleContract(
-        canonical,
+        parsed.path,
         moduleSource.source,
         declaration.moduleName,
         header,
