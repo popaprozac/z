@@ -26070,8 +26070,15 @@ function liftedClosureDeclaration(
   in name: String
 ): FunctionDeclaration {
   const sourceStatements = copy tree.nodes[closure].statements;
-  const first = view arena.nodes[sourceStatements[0]];
-  const bodyOffset = first.offset;
+  // An empty body has no first statement: its frame takes the closure's place.
+  let bodyOffset = tree.nodes[closure].offset;
+  let bodyLine = tree.nodes[closure].line;
+  let bodyColumn = tree.nodes[closure].column;
+  if (sourceStatements.length > 0) {
+    bodyOffset = arena.nodes[sourceStatements[0]].offset;
+    bodyLine = arena.nodes[sourceStatements[0]].line;
+    bodyColumn = arena.nodes[sourceStatements[0]].column;
+  }
   let body = extractStatementArena(arena, sourceStatements);
   // The body may run off the main executor: its placed blocks hop there.
   const threadNames = mainPlacementThreadNames(program);
@@ -26084,8 +26091,8 @@ function liftedClosureDeclaration(
       name: copy capture.name,
       mode: modes[captureIndex],
       type: TypeReference({ name: loweredTypeIdentity(capture.type), references: Array<TypeNameReference>(),
-        offset: bodyOffset, line: first.line, column: first.column }),
-      offset: bodyOffset, line: first.line, column: first.column,
+        offset: bodyOffset, line: bodyLine, column: bodyColumn }),
+      offset: bodyOffset, line: bodyLine, column: bodyColumn,
     }));
     captureIndex = captureIndex + 1;
   }
@@ -26111,7 +26118,7 @@ function liftedClosureDeclaration(
   let errorType = Option<TypeReference>.none;
   if (errorName.byteLength > 0) {
     errorType = Option.some(TypeReference({ name: errorName, references: Array<TypeNameReference>(),
-      offset: bodyOffset, line: first.line, column: first.column }));
+      offset: bodyOffset, line: bodyLine, column: bodyColumn }));
   }
   return FunctionDeclaration({
     name: copy name,
@@ -26125,15 +26132,15 @@ function liftedClosureDeclaration(
     receiverMode: ReceiverMode.none,
     parameters,
     returnType: TypeReference({ name: resultName, references: Array<TypeNameReference>(),
-      offset: bodyOffset, line: first.line, column: first.column }),
+      offset: bodyOffset, line: bodyLine, column: bodyColumn }),
     errorType,
     executorAffinity: "",
     threadContract: "",
     liftedFromOffset: closureOffset,
     body,
     offset: bodyOffset,
-    line: first.line,
-    column: first.column,
+    line: bodyLine,
+    column: bodyColumn,
   });
 }
 
@@ -26501,7 +26508,7 @@ function collectLiftedTreeClosures(
     const node = view tree.nodes[closure];
     closure = closure + 1;
     if (node.kind != ExpressionKind.closureExpression || node.labels.length < 4 || node.labels[2] != "block"
-      || node.labels[3] != "async" || node.statements.length == 0) continue;
+      || node.labels[3] != "async") continue;
     const index = closure - 1;
     let once = false;
     for (const candidate of scheduled) { if (candidate == index) once = true; }
