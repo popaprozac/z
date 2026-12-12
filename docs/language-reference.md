@@ -4695,8 +4695,11 @@ calls schedule the callee frame itself, so their result is `T`/`Result<T, E>`
 when awaited or `Task<T, E>` when forked—never a nested task. Code already
 proven to run on main accesses isolated state directly; there is no bare
 `on thread.main { ... }` proof block. A native worker can
-create a placed main child without blocking main; Darwin wakes the executor
-through a CFRunLoop source. A placement used as a statement is a block statement
+create a placed main child without blocking main. While a loop the program
+handed the main thread to owns it, main still runs that work: AppKit and Win32
+message loops do so on their own, and a Linux loop watches
+`thread.mainWakeDescriptor()` and calls `thread.drainMain()`
+([Executor placement](executor-placement.md) has the details). A placement used as a statement is a block statement
 and does not require a trailing semicolon; bindings and other value expressions
 still do. Other ownership shapes and platform UI-loop adapters remain bounded
 work. See

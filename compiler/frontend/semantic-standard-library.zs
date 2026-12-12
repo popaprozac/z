@@ -52,6 +52,43 @@ function namespaceHeader(
   return "";
 }
 
+// `thread` is imported by name (`import { thread } from "std/thread"`).
+function threadBinding(
+  in program: Program,
+  in localName: String
+): boolean {
+  for (const declaration of program.imports) {
+    if (!declaration.selective || declaration.header != "std/thread") continue;
+    for (const binding of declaration.bindings) {
+      if (binding.importedName == "thread" && binding.localName == localName) return true;
+    }
+  }
+  return false;
+}
+
+// Host-loop integration for the main executor: a loop that owns the main
+// thread runs its ready work (drainMain) and, on Linux, watches its wake
+// descriptor.
+function threadCall(
+  in memberName: String,
+  argumentCount: usize
+): Option<NativeStandardCallShape> {
+  if (argumentCount != 0) return Option<NativeStandardCallShape>.none;
+  if (memberName == "drainMain") {
+    return Option.some(NativeStandardCallShape({
+      name: "thread.drainMain",
+      signature: standardSignature(Array<String>(), Array<String>(), "Option<u64>", ""),
+    }));
+  }
+  if (memberName == "mainWakeDescriptor") {
+    return Option.some(NativeStandardCallShape({
+      name: "thread.mainWakeDescriptor",
+      signature: standardSignature(Array<String>(), Array<String>(), "Option<i32>", ""),
+    }));
+  }
+  return Option<NativeStandardCallShape>.none;
+}
+
 function fsCall(in memberName: String): Option<NativeStandardCallShape> {
   let parameterModes = Array<String>();
   let parameterTypes = Array<String>();
@@ -369,5 +406,6 @@ export function nativeStandardCall(
     return mathCall(memberName, argumentType, argumentCount);
   }
   if (header == "std/console") return consoleCall(memberName, argumentCount);
+  if (threadBinding(program, namespaceName)) return threadCall(memberName, argumentCount);
   return Option<NativeStandardCallShape>.none;
 }
