@@ -3132,6 +3132,13 @@ function collectBorrowedHandleTypes(
   }
 }
 
+function withoutLeadingConst(in nativeType: String): String {
+  if (stringStartsWith(nativeType, "const ")) {
+    return nativeType.copyBytes(6, nativeType.byteLength);
+  }
+  return nativeType.copyBytes(0, nativeType.byteLength);
+}
+
 function normalizedHandleParameter(
   in parameter: RawForeignContractParameter,
   in nativeType: String,
@@ -3149,12 +3156,28 @@ function normalizedHandleParameter(
       handleCanonicalType = try removeTrailingPointer(canonicalNativeType);
     }
   }
-  const typeName = handleSourceTypeName(
+  let typeName = handleSourceTypeName(
     types,
     handleNativeType,
     handleCanonicalType,
     parameter.nullable
   );
+  // A borrow may spell the handle `const T *`; C adds the qualifier when the
+  // handle's `T *` is passed.
+  if (
+    typeName.byteLength == 0
+    && parameter.capability == "in"
+    && parameter.release.byteLength == 0
+  ) {
+    const borrowedType = withoutLeadingConst(nativeType);
+    const borrowedCanonical = withoutLeadingConst(canonicalNativeType);
+    typeName = handleSourceTypeName(
+      types,
+      borrowedType,
+      borrowedCanonical,
+      parameter.nullable
+    );
+  }
   if (typeName.byteLength == 0) {
     return Option<NativeForeignParameterContract>.none;
   }
