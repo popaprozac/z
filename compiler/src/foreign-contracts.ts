@@ -457,10 +457,22 @@ function validateReleaseContracts(
           && released.identity === overload.returnType.identity;
       }) ?? false;
       if (!validRelease) {
+        // A typed release matching the handle that is not declared `move` is
+        // the common mistake: its signature alone cannot tell it from a reader.
+        const undeclared = release?.overloads.find((candidate) => {
+          const released = candidate.parameters[0]?.type;
+          if (candidate.parameters.length !== 1 || !released || !("cName" in released)) return false;
+          const spelling = released.cName.replace(/\b(?:_Nonnull|_Nullable|_Null_unspecified)\b/g, "").trim();
+          return spelling === overload.returnType.identity
+            || (released.kind === "pointer" && released.identity === overload.returnType.identity);
+        });
+        const hint = undeclared
+          ? `; declare its parameter \`move\` to state that it does: export function ${releaseName}(move ${undeclared.parameters[0]!.name}: _): _;`
+          : "";
         throw contractError(
           fileName,
           location,
-          `API notes for ${JSON.stringify(target.name)} require ${JSON.stringify(releaseName)} to consume exactly one ${overload.returnType.cName}`,
+          `API notes for ${JSON.stringify(target.name)} require ${JSON.stringify(releaseName)} to consume exactly one ${overload.returnType.cName}${hint}`,
         );
       }
     }

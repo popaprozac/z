@@ -91,6 +91,8 @@ declare module "vendor.h" {
     success VENDOR_OK;
   }
 
+  export function vendor_close(move handle: _): _;
+
   export function vendor_position(
     out x: _,
     out y: _
@@ -443,7 +445,12 @@ released—but its owner is determined by location:
 `deinit` does not guess ownership. The surrounding result, output, native value,
 or escaping callback contract must establish an owner first.
 
-A handle's release takes the handle's own C type or an untyped pointer.
+A handle's release takes the handle's own C type or an untyped pointer. A
+typed release is declared with its parameter `move`
+(`export function vendor_close(move handle: _): _;`): that states it consumes
+the handle, which its C signature alone cannot, since a reader such as
+`int vendor_read(Vendor *handle)` has the same shape. `deinit` naming a typed
+function not declared that way is an error.
 `const void *` takes any handle, as `CFRelease(CFTypeRef)` does; `void *`, as
 `free` takes, accepts only a handle whose pointee is not `const`. An untyped
 release is named by `deinit` only and is not itself declared, because no single

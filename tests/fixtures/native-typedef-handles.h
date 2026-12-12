@@ -75,6 +75,27 @@ static inline int z_typedef_register(ZTypedefTextRef in, int scope, int select) 
   return in->length * 100 + scope * 10 + select;
 }
 
+/* A plain struct typedef with a typed release, whose reader borrows
+   `const ZTypedefNode *`. */
+typedef struct ZTypedefNode {
+  int value;
+} ZTypedefNode;
+
+static inline ZTypedefNode *z_typedef_node_create(int value) {
+  ZTypedefNode *node = (ZTypedefNode *)malloc(sizeof(ZTypedefNode));
+  if (node != NULL) node->value = value;
+  return node;
+}
+
+static inline int z_typedef_node_value(const ZTypedefNode *node) {
+  return node->value;
+}
+
+static inline void z_typedef_node_free(ZTypedefNode *node) {
+  z_typedef_released += 100;
+  free(node);
+}
+
 static inline int z_typedef_released_count(void) {
   return z_typedef_released;
 }

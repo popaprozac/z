@@ -25,6 +25,12 @@ function bufferCapacity(): i32 {
   return native.z_typedef_buffer_capacity(in buffer);
 }
 
+function nodeValue(): i32 {
+  const node = native.z_typedef_node_create(6);
+  if (node == null) return -1;
+  return native.z_typedef_node_value(in node);
+}
+
 function openedCapacity(): i32 throws i32 {
   let buffer;
   try native.z_typedef_buffer_open(9, out buffer);
@@ -44,6 +50,7 @@ function main(): i32 {
     spelledLength(),
     bufferCapacity(),
     capacity,
+    nodeValue(),
     native.z_typedef_released_count()
   );
   return 0;
