@@ -5,8 +5,10 @@ structured task frames. Async direct calls use the callee frame without nesting
 `Task`; plain values, String copies, Z ARC classes, and Objective-C identity
 from an owning async task are supported. Placement blocks accept explicit
 `using (in value, inout state, move owner)` capture contracts. Native-worker
-handoff and Darwin CFRunLoop wakeups are implemented. `out` capture, executors
-beyond `thread.main`, and Windows/Linux UI-loop adapters are not implemented.
+handoff and main-thread work inside a loop that owns the main thread (AppKit, a
+Win32 message loop, or a Linux loop through `thread.drainMain()`) are
+implemented. `out` capture and executors beyond `thread.main` are not
+implemented.
 
 This document describes how executor placement relates to structured
 concurrency, task results, and explicit operating-system threads. Native
@@ -709,16 +711,35 @@ an unrestricted requirement.
 - Leaving a structured scope joins placed children just like inherited-executor
   children.
 
-The Darwin adapter registers a `CFRunLoopSource` in common modes. A native
-worker publishes placed frames through a mutex-protected inbound queue, signals
-the source, and wakes the main run loop. The source drains ready Z tasks on the
-actual main thread, including while AppKit owns the surrounding run loop.
+A native worker publishes placed frames through a mutex-protected inbound
+queue and wakes the main executor. While a loop the program handed the main
+thread to owns it, that work still runs there:
 
-The portable command-line executor and native-worker handoff also run on
-Windows and POSIX hosts. Windows UI integration still needs a message-loop
-adapter; Linux has no single system UI loop, so a GUI toolkit or application
-will bind an executor capability. These are runtime adapters behind the same
-`thread.main` semantics, not source-language forks.
+- **macOS:** native `z` queues one ticket on the main dispatch queue, which
+  AppKit's run loop and `CFRunLoopRun` service in common modes, and arms main's
+  next timer with `dispatch_after`. Stage 0 registers a `CFRunLoopSource`.
+- **Windows:** the main executor owns a message-only window. A wake posts a
+  message to it, and main's next timer is a `SetTimer` on it, so any loop that
+  dispatches messages runs main's work, modal loops included (menus, window
+  move and resize, `MessageBox`).
+- **Linux:** there is no single system loop. `thread.mainWakeDescriptor()`
+  returns one descriptor, readable while main has ready work or a due timer
+  (an eventfd and a timerfd in an epoll set). A loop watches it
+  (`g_unix_fd_add`, `QSocketNotifier`, `poll`) and calls `thread.drainMain()`
+  when it is readable.
+
+`thread.drainMain(): Option<u64>` runs main's ready work and returns the
+milliseconds until main's next timer, or `none`. It works on every platform,
+so a loop that polls once per frame can call it instead of watching a
+descriptor. It must run on the main thread. Inside a poll of main's executor,
+such as a nested loop a main-thread task opened for a modal dialog, it runs
+nothing, as a main-queue block nested in another does on macOS; main's work
+resumes when that poll returns. `thread.mainWakeDescriptor(): Option<i32>` is
+`none` off Linux, where the platform wakes the loop itself. Using either
+function gives the program a main executor.
+
+These are runtime adapters behind the same `thread.main` semantics, not
+source-language forks.
 
 Platform-specific imports will eventually be selected with a small compile-time
 target facility exposed through `std/target`. The precise `comptime`/branch

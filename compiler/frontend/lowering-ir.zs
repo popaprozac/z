@@ -20709,6 +20709,8 @@ function lowerExpressionNode(
           || target == "process.args"
           || target == "process.executablePath"
           || target == "process.run"
+          || target == "thread.drainMain"
+          || target == "thread.mainWakeDescriptor"
           || target == "math.trunc.f32"
           || target == "math.trunc.f64"
           || target == "math.floor.f32"
