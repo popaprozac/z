@@ -240,6 +240,12 @@ jobs:
           grep -q "Z says 42" "$RUNNER_TEMP/run.txt"
           (cd tests/fixtures && "$z" test test-numeric-context.zs)
 
+          # Main's work runs inside a loop that owns the main thread: a Win32
+          # message loop on Windows, the wake descriptor and drainMain on Linux.
+          (cd tests/fixtures && timeout 60 "$z" run native-main-host-loop.zs | tr -d '\r' | tee "$RUNNER_TEMP/host-loop.txt")
+          printf 'worker hopped to main\nnested drain returned\nworker got 7\ndelay fired\nhost loop returned\n' > "$RUNNER_TEMP/host-loop-expected.txt"
+          grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/host-loop.txt" | diff "$RUNNER_TEMP/host-loop-expected.txt" -
+
           cd examples/interop/c/z-export
           "$z" build .
           clang -std=c11 -Wall -Wextra -Werror -I build consumer.c -L build -lzmath -o build/consumer
