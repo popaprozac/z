@@ -22,6 +22,7 @@ import {
   ParsedModuleBatch,
   moduleSymbolIndex,
   moduleBindingName as bindingName,
+  reexportSymbolIndex,
 } from "./module-symbols.zs";
 import {
   isPublicCAbiReservedWord,
@@ -5503,6 +5504,7 @@ function requireNamespaceMember(
   match (in symbol.targetModule) {
     some(target) => {
       if (moduleSymbolIndex(modules[target], memberName) < modules[target].symbols.length) return;
+      if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
       throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
         `module "${namespaceName}" has no export "${memberName}"`,
         tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);

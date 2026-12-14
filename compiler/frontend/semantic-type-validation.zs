@@ -23,6 +23,7 @@ import {
   ParsedModule,
   embedBytesInitializer,
   moduleSymbolIndex,
+  reexportSymbolIndex,
 } from "./module-symbols.zs";
 import {
   equivalentTypes,
@@ -124,6 +125,17 @@ function moduleHasVisibleType(
     && isTypeSymbolKind(owner.symbols[index].kind);
 }
 
+// Whether `owner` re-exports a type as `name`.
+function reexportsType(in modules: Array<ResolvedModule>, owner: usize, in name: String): boolean {
+  const index = reexportSymbolIndex(modules[owner], name);
+  if (index >= modules[owner].reexports.length) return false;
+  const originName = copy modules[owner].reexports[index].importedName;
+  return match (in modules[owner].reexports[index].targetModule) {
+    some(origin) => moduleHasVisibleType(modules[origin], modules[origin], originName);
+    none => false;
+  };
+}
+
 function hasTypeName(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -155,7 +167,7 @@ function hasTypeName(
           modules[target],
           modules[moduleIndex],
           member
-        );
+        ) || reexportsType(modules, target, member);
         none => true;
       };
     }

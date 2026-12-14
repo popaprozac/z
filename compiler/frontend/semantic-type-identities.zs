@@ -1,5 +1,5 @@
 import { TextBuffer } from "std/text";
-import { moduleSymbolIndex } from "./module-symbols.zs";
+import { moduleSymbolIndex, reexportSymbolIndex } from "./module-symbols.zs";
 import { substituteTypeParameterNames } from "./semantic-generic-instances.zs";
 import {
   fixedArrayShape,
@@ -118,6 +118,17 @@ function visibleTypeLocation(
     moduleIndex: ownerModuleIndex,
     symbolIndex,
   }));
+  // A re-export resolves where its chain ends (reexportSymbol).
+  const reexported = reexportSymbolIndex(modules[ownerModuleIndex], name);
+  if (reexported < modules[ownerModuleIndex].reexports.length) {
+    match (in modules[ownerModuleIndex].reexports[reexported].targetModule) {
+      some(origin) => {
+        const originName = copy modules[ownerModuleIndex].reexports[reexported].importedName;
+        if (origin != ownerModuleIndex) return visibleTypeLocation(modules, origin, origin, originName);
+      }
+      none => {}
+    }
+  }
   return Option<ModuleSymbolLocation>.none;
 }
 

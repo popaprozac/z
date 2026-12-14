@@ -7,7 +7,7 @@ import {
   collectTypeIdentities,
 } from "./semantic-type-identities.zs";
 import { substituteGenericType } from "./semantic-type-ownership.zs";
-import { moduleSymbolIndex } from "./module-symbols.zs";
+import { moduleSymbolIndex, reexportSymbolIndex } from "./module-symbols.zs";
 import {
   ModuleBindingResolution,
   ModuleCallResolution,
@@ -70,6 +70,17 @@ function visibleFunctionLocation(
     moduleIndex: ownerModuleIndex,
     symbolIndex,
   }));
+  // A re-export resolves where its chain ends (reexportSymbol).
+  const reexported = reexportSymbolIndex(modules[ownerModuleIndex], name);
+  if (reexported < modules[ownerModuleIndex].reexports.length) {
+    match (in modules[ownerModuleIndex].reexports[reexported].targetModule) {
+      some(origin) => {
+        const originName = copy modules[ownerModuleIndex].reexports[reexported].importedName;
+        if (origin != ownerModuleIndex) return visibleFunctionLocation(modules, origin, origin, originName);
+      }
+      none => {}
+    }
+  }
   return Option<ModuleSymbolLocation>.none;
 }
 
@@ -94,6 +105,17 @@ function visibleValueLocation(
     moduleIndex: ownerModuleIndex,
     symbolIndex,
   }));
+  // A re-export resolves where its chain ends (reexportSymbol).
+  const reexported = reexportSymbolIndex(modules[ownerModuleIndex], name);
+  if (reexported < modules[ownerModuleIndex].reexports.length) {
+    match (in modules[ownerModuleIndex].reexports[reexported].targetModule) {
+      some(origin) => {
+        const originName = copy modules[ownerModuleIndex].reexports[reexported].importedName;
+        if (origin != ownerModuleIndex) return visibleValueLocation(modules, origin, origin, originName);
+      }
+      none => {}
+    }
+  }
   return Option<ModuleSymbolLocation>.none;
 }
 

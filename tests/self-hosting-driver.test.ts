@@ -2983,6 +2983,92 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(comptimeCheck.status, 1, comptimeCheck.stderr);
     assert.ok(comptimeCheck.stderr.includes(`${comptimeSource}${expected}`), comptimeCheck.stderr);
   });
+  // Re-exports (native only): `export { name as alias } from "module";`
+  // passes another module's declaration through as itself, by selective
+  // import, namespace, chain, and package entry, and binds nothing where it
+  // is written.
+  const reexportRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-reexports/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(reexportRun.status, 0, reexportRun.stderr);
+  assert.equal(reexportRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "area 12 sum 7 limit 7\ntally 12\npoints 1 code 3 facade 7\nnamespace 30 7 1 2\n");
+  const reexportPackage = resolve(directory, "reexport-shelf");
+  const reexportProject = resolve(directory, "reexport-project");
+  mkdirSync(resolve(reexportPackage, "src"), { recursive: true });
+  mkdirSync(reexportProject, { recursive: true });
+  writeFileSync(resolve(reexportPackage, "src/parts.zs"), [
+    "export struct Part { size: i32; }",
+    "export function partCount(): i32 { return 3; }",
+    "internal function secret(): i32 { return 9; }",
+    "",
+  ].join("\n"));
+  // The entry re-exports a file the package does not expose as a subpath.
+  writeFileSync(resolve(reexportPackage, "src/shelf.zs"), 'export { Part, partCount as count } from "./parts.zs";\n');
+  writeFileSync(resolve(reexportPackage, "src/leak.zs"), 'export { secret } from "./parts.zs";\n');
+  writeFileSync(resolve(reexportPackage, "z.json"), `${JSON.stringify({
+    package: { name: "shelf", version: "0.1.0" },
+    library: { entry: "src/shelf.zs", exports: { "./leak": "src/leak.zs" } },
+  }, null, 2)}\n`);
+  writeFileSync(resolve(reexportProject, "main.zs"), [
+    'import console from "std/console";',
+    'import { Part, count } from "shelf";',
+    'import shelf from "shelf";',
+    "function main(): i32 {",
+    "  const part: shelf.Part = Part({ size: 4 });",
+    "  console.log(`${part.size + count()} ${shelf.count()}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(reexportProject, "z.json"), `${JSON.stringify({
+    dependencies: { shelf: { path: "../reexport-shelf" } },
+    target: { name: "reexport-project", entry: "main.zs" },
+  }, null, 2)}\n`);
+  const reexportPackageRun = spawnSync(driver, ["run", reexportProject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(reexportPackageRun.status, 0, reexportPackageRun.stderr);
+  assert.equal(reexportPackageRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "7 3\n");
+  // A re-export publishes its name, so an internal declaration cannot pass.
+  writeFileSync(resolve(reexportProject, "main.zs"), 'import { secret } from "shelf/leak";\nfunction main(): i32 { return secret(); }\n');
+  const reexportInternal = spawnSync(driver, ["check", reexportProject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(reexportInternal.status, 1, reexportInternal.stderr);
+  assert.ok(reexportInternal.stderr.includes(
+    "leak.zs:1:10: error: declaration secret is internal to its package and cannot be re-exported",
+  ), reexportInternal.stderr);
+  writeFileSync(resolve(directory, "reexport-origin.zs"), "export function area(): i32 { return 1; }\n");
+  writeFileSync(resolve(directory, "reexport-loop-a.zs"), 'export { thing } from "./reexport-loop-b.zs";\n');
+  writeFileSync(resolve(directory, "reexport-loop-b.zs"), 'export { thing } from "./reexport-loop-a.zs";\n');
+  const reexportMain = "function main(): i32 { return 0; }";
+  const reexportErrors: [string, string][] = [
+    [`export { nope } from "./reexport-origin.zs";\n${reexportMain}`,
+      ":1:10: error: module ./reexport-origin.zs has no export nope"],
+    [`export { area } from "./reexport-origin.zs";\nexport { area } from "./reexport-origin.zs";\n${reexportMain}`,
+      ":2:10: error: duplicate re-export area"],
+    [`export { area } from "./reexport-origin.zs";\nfunction area(): i32 { return 3; }\n${reexportMain}`,
+      ":1:10: error: re-export area conflicts with this module's declaration area"],
+    ['export { area } from "./reexport-origin.zs";\nfunction main(): i32 { return area(); }',
+      ":2:31: error: unknown name area"],
+    [`export { thread } from "std/thread";\n${reexportMain}`,
+      ":1:1: error: re-exports name a Z source module; std/thread is a standard module"],
+    [`export { puts } from "stdio.h";\n${reexportMain}`,
+      ":1:1: error: re-exports name a Z source module; stdio.h is not one"],
+    [`export {} from "./reexport-origin.zs";\n${reexportMain}`,
+      ":1:9: error: a re-export requires at least one name"],
+    [`export { area };\n${reexportMain}`,
+      ':1:16: error: a re-export names its module: `export { name } from "./module.zs";`'],
+  ];
+  reexportErrors.forEach(([source, expected], position) => {
+    const reexportSource = resolve(directory, `reexport-error-${position}.zs`);
+    writeFileSync(reexportSource, `${source}\n`);
+    const reexportCheck = spawnSync(driver, ["check", reexportSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(reexportCheck.status, 1, reexportCheck.stderr);
+    assert.ok(reexportCheck.stderr.includes(`${reexportSource}${expected}`), reexportCheck.stderr);
+  });
+  const reexportCycleSource = resolve(directory, "reexport-cycle.zs");
+  writeFileSync(reexportCycleSource, `import { thing } from "./reexport-loop-a.zs";\n${reexportMain}\n`);
+  const reexportCycle = spawnSync(driver, ["check", reexportCycleSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(reexportCycle.status, 1, reexportCycle.stderr);
+  assert.match(reexportCycle.stderr, /circular Z module import through .*reexport-loop-a\.zs/);
   // A syntax error inside an expression is reported at the bad token, as in
   // Stage 0 (native reported Z1000 at the expression's start).
   const expressionSyntaxErrors: [string, string][] = [

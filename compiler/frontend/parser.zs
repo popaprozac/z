@@ -380,6 +380,9 @@ export struct ImportDeclaration {
   // Set only by validated driver call adaptation, never by source parsing.
   // Name/visibility resolution includes the link; initialization order does not.
   generatedAdapterLink: boolean = false;
+  // `export { name as alias } from "module";`: each binding's localName is
+  // the name this module exports. It binds nothing in this module.
+  reexport: boolean = false;
   moduleName: String;
   bindings: Array<ImportBinding>;
   selective: boolean;
@@ -401,6 +404,9 @@ export struct ModuleConstantDeclaration {
 export struct Program {
   declarations: Array<Declaration>;
   imports: Array<ImportDeclaration>;
+  // `export { ... } from` declarations: dependencies that bind nothing here,
+  // kept apart so no pass that reads `imports` treats them as bindings.
+  reexports: Array<ImportDeclaration>;
   constants: Array<ModuleConstantDeclaration>;
   typeAliases: Array<TypeAliasDeclaration>;
   functions: Array<FunctionDeclaration>;
@@ -3521,6 +3527,58 @@ function parseImport(
   });
 }
 
+// `export { name, other as alias } from "module";` after `export`.
+function parseReexport(
+  in tokens: Array<Token>,
+  inout current: usize,
+  inout reexportCounter: usize,
+  startOffset: usize,
+  startLine: usize,
+  startColumn: usize
+): ImportDeclaration throws ParserError {
+  try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` after `export`");
+  if (tokens[current].kind == TokenKind.rightBrace) {
+    throw fail(tokens[current], "a re-export requires at least one name");
+  }
+  let bindings = Array<ImportBinding>();
+  while (true) {
+    const exported = try expect(tokens, inout current, TokenKind.identifier, "a re-exported name");
+    let localName = exported.text.copyBytes(0, exported.text.byteLength);
+    if (takeIf(tokens, inout current, TokenKind.asKeyword)) {
+      const alias = try expect(tokens, inout current, TokenKind.identifier, "a re-export alias");
+      localName = alias.text.copyBytes(0, alias.text.byteLength);
+    }
+    bindings.push(ImportBinding({
+      importedName: exported.text.copyBytes(0, exported.text.byteLength),
+      localName,
+      offset: exported.offset,
+      line: exported.line,
+      column: exported.column,
+    }));
+    if (!takeIf(tokens, inout current, TokenKind.comma)) break;
+    if (tokens[current].kind == TokenKind.rightBrace) break;
+  }
+  try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` after re-exported names");
+  if (tokens[current].kind != TokenKind.fromKeyword) {
+    throw fail(tokens[current], "a re-export names its module: `export { name } from \"./module.zs\";`");
+  }
+  current = current + 1;
+  const header = try expect(tokens, inout current, TokenKind.string, "a module path");
+  try expectKind(tokens, inout current, TokenKind.semicolon, "`;` after a re-export");
+  const moduleName = `__z_reexport_${reexportCounter}`;
+  reexportCounter = reexportCounter + 1;
+  return ImportDeclaration({
+    reexport: true,
+    moduleName,
+    bindings,
+    selective: true,
+    header: header.text.copyBytes(0, header.text.byteLength),
+    offset: startOffset,
+    line: startLine,
+    column: startColumn,
+  });
+}
+
 function parseFunctionDeclaration(
   in tokens: Array<Token>,
   inout current: usize,
@@ -4068,6 +4126,7 @@ function parseEnumDeclaration(
 export function parseProgram(in tokens: Array<Token>): Program throws ParserError {
   let declarations = Array<Declaration>();
   let imports = Array<ImportDeclaration>();
+  let reexports = Array<ImportDeclaration>();
   let constants = Array<ModuleConstantDeclaration>();
   let typeAliases = Array<TypeAliasDeclaration>();
   let functions = Array<FunctionDeclaration>();
@@ -4076,11 +4135,22 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   let enums = Array<EnumDeclaration>();
   let current: usize = 0;
   let selectiveImportCounter: usize = 0;
+  let reexportCounter: usize = 0;
   while (tokens[current].kind != TokenKind.eof) {
     let exported = false;
     if (tokens[current].kind == TokenKind.exportKeyword) {
       exported = true;
       current = current + 1;
+      if (tokens[current].kind == TokenKind.leftBrace) {
+        const startOffset = tokens[current - 1].offset;
+        const startLine = tokens[current - 1].line;
+        const startColumn = tokens[current - 1].column;
+        const reexport = try parseReexport(
+          tokens, inout current, inout reexportCounter, startOffset, startLine, startColumn
+        );
+        reexports.push(reexport);
+        continue;
+      }
     }
     let packageVisible = false;
     if (tokens[current].kind == TokenKind.internalKeyword) {
@@ -4330,7 +4400,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       throw fail(tokens[current], "expected an import, export, internal, const, type, function, struct, class, trait, enum, or test declaration");
     }
   }
-  return Program({ declarations, imports, constants, typeAliases, functions, aggregates, traits, enums });
+  return Program({ declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums });
 }
 
 // The decimal a label holds, such as a raw expression's source line.
