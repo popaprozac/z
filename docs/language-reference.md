@@ -5203,9 +5203,18 @@ source surface:
 the library whenever it is consumed. Paths resolve relative to the package's
 own `z.json`; transitive include directories, library search directories,
 library names, and frameworks are merged and deduplicated with the consuming
-target. The first tier is unconditional. Platform-specific package clauses
-will follow Z's target/comptime design rather than introducing a separate
-manifest-only condition language.
+target.
+
+Requirements that differ by platform go under `platforms`, in `target` and in
+`library.native`, keyed by `macos`, `linux`, and `windows`; each entry takes
+`includeDirectories` and `link`. The entry for the platform being built, which
+is `target.platform` or else the compiler's own, joins the common requirements
+and composes through dependencies like them. Other entries are not applied, so
+their directories need not exist. An unknown platform key, a repeated one, or
+an unknown field is a manifest error. Frameworks are Apple's: one listed for
+`linux` or `windows`, or a common one in a build for either, is a manifest
+error naming the framework. Source that differs by platform uses
+`if comptime` over `std/target` facts instead.
 
 Every manifest target also supplies a portable `target.name` and a `.zs`
 `target.entry`. Omitting `target.kind` selects an executable; `static-library`

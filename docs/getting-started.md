@@ -439,6 +439,33 @@ subtarget. Reusable libraries declare the corresponding requirements under
 `library.native.includeDirectories` and `library.native.link`; consumers gain
 them automatically through the checked dependency graph.
 
+Requirements that differ by platform go under `platforms`, in `target` and in
+`library.native`. Its keys are `macos`, `linux`, and `windows`, and each entry
+takes `includeDirectories` and `link`:
+
+```json
+{
+  "library": {
+    "entry": "src/host.zs",
+    "native": {
+      "platforms": {
+        "macos": { "link": { "frameworks": ["AppKit", "WebKit"] } },
+        "windows": { "link": { "libraries": ["ole32", "user32"] } }
+      }
+    }
+  }
+}
+```
+
+The entry for the platform being built joins the common requirements, and a
+dependency's entry composes like its common ones. The other entries are not
+applied, so their directories need not exist on this machine. The platform is
+`target.platform` when set, and otherwise the compiler's own. Frameworks exist
+only on Apple platforms: a framework listed for `linux` or `windows` is a
+manifest error, and so is a common one when building for either, which names
+the manifest and the framework rather than leaving it to the linker. Stage 0
+does not read `platforms`.
+
 Run the macOS probe in project mode:
 
 ```sh
