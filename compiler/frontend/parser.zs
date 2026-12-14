@@ -401,6 +401,43 @@ export struct ModuleConstantDeclaration {
   column: usize;
 }
 
+// How long each of a Program's lists was at one point in parsing, so a
+// module-level `if comptime` branch names its items as ranges.
+export struct ProgramMark {
+  declarations: usize;
+  imports: usize;
+  reexports: usize;
+  constants: usize;
+  typeAliases: usize;
+  functions: usize;
+  aggregates: usize;
+  traits: usize;
+  enums: usize;
+}
+
+// One branch of a module-level `if comptime` chain; `else` has no condition.
+export struct ModuleBranch {
+  condition: Option<ExpressionSyntax>;
+  start: ProgramMark;
+  end: ProgramMark;
+}
+
+// A module-level `if comptime` chain. Loading keeps the live branch's items
+// and drops the others before any import resolves.
+export struct ModuleConditional {
+  branches: Array<ModuleBranch>;
+  // The chain and branch this one sits in, when it is nested.
+  parent: Option<usize>;
+  parentBranch: usize;
+}
+
+struct ModuleBlockFrame {
+  conditional: usize;
+  condition: Option<ExpressionSyntax>;
+  start: ProgramMark;
+  opening: Token;
+}
+
 export struct Program {
   declarations: Array<Declaration>;
   imports: Array<ImportDeclaration>;
@@ -413,6 +450,9 @@ export struct Program {
   aggregates: Array<AggregateDeclaration>;
   traits: Array<TraitDeclaration>;
   enums: Array<EnumDeclaration>;
+  // Module-level `if comptime` chains, an outer chain before those inside it.
+  // Their branches' items sit in the lists above until loading prunes them.
+  conditionals: Array<ModuleConditional> = Array<ModuleConditional>();
 }
 
 export struct ParserError {
@@ -4123,6 +4163,41 @@ function parseEnumDeclaration(
   });
 }
 
+function programMark(
+  in declarations: Array<Declaration>,
+  in imports: Array<ImportDeclaration>,
+  in reexports: Array<ImportDeclaration>,
+  in constants: Array<ModuleConstantDeclaration>,
+  in typeAliases: Array<TypeAliasDeclaration>,
+  in functions: Array<FunctionDeclaration>,
+  in aggregates: Array<AggregateDeclaration>,
+  in traits: Array<TraitDeclaration>,
+  in enums: Array<EnumDeclaration>
+): ProgramMark {
+  return ProgramMark({
+    declarations: declarations.length,
+    imports: imports.length,
+    reexports: reexports.length,
+    constants: constants.length,
+    typeAliases: typeAliases.length,
+    functions: functions.length,
+    aggregates: aggregates.length,
+    traits: traits.length,
+    enums: enums.length,
+  });
+}
+
+function parseModuleCondition(in tokens: Array<Token>, inout current: usize): ExpressionSyntax throws ParserError {
+  try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `if comptime`");
+  const conditionStart = current;
+  const conditionEnd = try parenthesizedExpressionEnd(tokens, current, "an if condition");
+  let nodes = Array<Statement>();
+  const condition = try projectExpressionRange(tokens, conditionStart, conditionEnd, inout nodes);
+  current = conditionEnd + 1;
+  try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` after a module-level `if comptime` condition");
+  return condition;
+}
+
 export function parseProgram(in tokens: Array<Token>): Program throws ParserError {
   let declarations = Array<Declaration>();
   let imports = Array<ImportDeclaration>();
@@ -4136,7 +4211,78 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   let current: usize = 0;
   let selectiveImportCounter: usize = 0;
   let reexportCounter: usize = 0;
+  let conditionals = Array<ModuleConditional>();
+  let openBlocks = Array<ModuleBlockFrame>();
   while (tokens[current].kind != TokenKind.eof) {
+    if (tokens[current].kind == TokenKind.ifKeyword) {
+      const opening = snapshot(tokens[current]);
+      current = current + 1;
+      if (tokens[current].kind != TokenKind.comptimeKeyword) {
+        throw fail(opening, "module scope holds declarations, not statements: choose declarations with `if comptime (...)`, or move a run-time `if` into a function");
+      }
+      current = current + 1;
+      const condition = try parseModuleCondition(tokens, inout current);
+      let parent = Option<usize>.none;
+      let parentBranch: usize = 0;
+      if (openBlocks.length > 0) {
+        const enclosing = openBlocks[openBlocks.length - 1].conditional;
+        parent = Option.some(enclosing);
+        parentBranch = conditionals[enclosing].branches.length;
+      }
+      conditionals.push(ModuleConditional({
+        branches: Array<ModuleBranch>(),
+        parent,
+        parentBranch,
+      }));
+      openBlocks.push(ModuleBlockFrame({
+        conditional: conditionals.length - 1,
+        condition: Option.some(condition),
+        start: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
+        opening,
+      }));
+      continue;
+    }
+    if (tokens[current].kind == TokenKind.rightBrace && openBlocks.length > 0) {
+      const closing = snapshot(tokens[current]);
+      current = current + 1;
+      const frame = match (openBlocks.pop()) {
+        some(frame) => frame;
+        none => throw fail(closing, "unexpected `}`");
+      };
+      let conditional = copy conditionals[frame.conditional];
+      conditional.branches.push(ModuleBranch({
+        condition: copy frame.condition,
+        start: copy frame.start,
+        end: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
+      }));
+      conditionals[frame.conditional] = conditional;
+      const elseBranch = match (in frame.condition) {
+        some(_) => false;
+        none => true;
+      };
+      if (!elseBranch && tokens[current].kind == TokenKind.elseKeyword) {
+        const elseToken = snapshot(tokens[current]);
+        current = current + 1;
+        let next = Option<ExpressionSyntax>.none;
+        if (tokens[current].kind == TokenKind.ifKeyword) {
+          if (tokens[current + 1].kind != TokenKind.comptimeKeyword) {
+            throw fail(tokens[current], "a module-level `if comptime` chain continues with `else if comptime (...)` or `else`");
+          }
+          current = current + 2;
+          const condition = try parseModuleCondition(tokens, inout current);
+          next = Option.some(condition);
+        } else {
+          try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` after `else`");
+        }
+        openBlocks.push(ModuleBlockFrame({
+          conditional: frame.conditional,
+          condition: next,
+          start: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
+          opening: elseToken,
+        }));
+      }
+      continue;
+    }
     let exported = false;
     if (tokens[current].kind == TokenKind.exportKeyword) {
       exported = true;
@@ -4159,6 +4305,9 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     }
     if (exported && packageVisible) {
       throw fail(tokens[current], "a declaration cannot be both `export` and `internal`");
+    }
+    if ((exported || packageVisible) && tokens[current].kind == TokenKind.ifKeyword) {
+      throw fail(tokens[current], "mark the declarations inside a module-level `if comptime` block, not the block");
     }
     let nativeCModifier = false;
     if (tokens[current].kind == TokenKind.identifier && tokens[current].text == "c") {
@@ -4400,7 +4549,11 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       throw fail(tokens[current], "expected an import, export, internal, const, type, function, struct, class, trait, enum, or test declaration");
     }
   }
-  return Program({ declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums });
+  match (openBlocks.pop()) {
+    some(frame) => throw fail(frame.opening, "this module-level `if comptime` block is missing its closing `}`");
+    none => {}
+  }
+  return Program({ declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums, conditionals });
 }
 
 // The decimal a label holds, such as a raw expression's source line.

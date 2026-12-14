@@ -3,6 +3,7 @@ import {
   AggregateDeclaration,
   ArrayBinding,
   ConstructorDeclaration,
+  Declaration,
   DeinitDeclaration,
   EnumDeclaration,
   ExpressionKind,
@@ -14,6 +15,7 @@ import {
   ModuleConstantDeclaration,
   ObjectBinding,
   Program,
+  ProgramMark,
   StatementArena,
   StatementKind,
   TraitDeclaration,
@@ -36,10 +38,12 @@ import { identifierLookupName } from "./semantic-expression-ownership.zs";
 // (docs/language-reference.md, "Compile-time conditions"). Target facts are
 // known when a module loads, so `pruneTargetBranches` drops the dead branch
 // of an `if comptime` they decide before anything resolves or checks it: that
-// branch may name what exists only on another platform. Checking sees every
-// other branch; once the build mode is known, `foldCompileTimeBranches` gives
-// each fact read its value and keeps only the live branch of each
-// `if comptime`, before lowering.
+// branch may name what exists only on another platform. Before that,
+// `pruneModuleConditionals` keeps one branch of each module-level chain, so a
+// dropped branch's imports never resolve. Checking sees every other branch;
+// once the build mode is known, `foldCompileTimeBranches` gives each fact read
+// its value and keeps only the live branch of each `if comptime`, before
+// lowering.
 
 // The facts std/build provides.
 export function buildFactKnown(in name: String): boolean {
@@ -474,6 +478,206 @@ function keepLiveBranch(inout arena: StatementArena, index: usize, live: boolean
   arena.nodes[index].children = kept;
 }
 
+// Keeps the live branch of each module-level `if comptime` chain and drops
+// the others, so the live items read as if written at top level. This runs
+// before any import resolves, so a condition may read only target facts,
+// `true`, `false`, and this module's boolean constants that target facts
+// decide; a constant inside a chain counts once that chain keeps it.
+export function pruneModuleConditionals(
+  inout program: Program,
+  in path: String,
+  in platform: String,
+  in architecture: String
+): void throws ModuleResolveError {
+  if (program.conditionals.length == 0) return;
+  let decided = Array<boolean>();
+  let live = Array<usize>();
+  for (const _ of program.conditionals) {
+    decided.push(false);
+    live.push(0);
+  }
+  let index: usize = 0;
+  while (index < program.conditionals.length) {
+    const conditional = view program.conditionals[index];
+    // A chain inside a dropped branch is dropped with it, unread.
+    const active = match (conditional.parent) {
+      some(parent) => decided[parent] && live[parent] == conditional.parentBranch;
+      none => true;
+    };
+    if (active) {
+      const visibleNames = moduleConditionScope(program, decided, live);
+      // Every condition in the chain is checked, so a mistake in another
+      // platform's branch is reported on this one too.
+      let chosen = conditional.branches.length;
+      let branchIndex: usize = 0;
+      for (const branch of conditional.branches) {
+        let holds = true;
+        match (in branch.condition) {
+          some(condition) => {
+            holds = try moduleConditionValue(visibleNames, path, condition, platform, architecture);
+          }
+          none => {}
+        }
+        if (holds && chosen == conditional.branches.length) chosen = branchIndex;
+        branchIndex = branchIndex + 1;
+      }
+      decided[index] = true;
+      live[index] = chosen;
+    }
+    index = index + 1;
+  }
+  const declarations = visibleItems(program, decided, live, 0, program.declarations.length);
+  const imports = visibleItems(program, decided, live, 1, program.imports.length);
+  const reexports = visibleItems(program, decided, live, 2, program.reexports.length);
+  const constants = visibleItems(program, decided, live, 3, program.constants.length);
+  const typeAliases = visibleItems(program, decided, live, 4, program.typeAliases.length);
+  const functions = visibleItems(program, decided, live, 5, program.functions.length);
+  const aggregates = visibleItems(program, decided, live, 6, program.aggregates.length);
+  const traits = visibleItems(program, decided, live, 7, program.traits.length);
+  const enums = visibleItems(program, decided, live, 8, program.enums.length);
+  let pruned = Program({
+    declarations: Array<Declaration>(),
+    imports: Array<ImportDeclaration>(),
+    reexports: Array<ImportDeclaration>(),
+    constants: Array<ModuleConstantDeclaration>(),
+    typeAliases: Array<TypeAliasDeclaration>(),
+    functions: Array<FunctionDeclaration>(),
+    aggregates: Array<AggregateDeclaration>(),
+    traits: Array<TraitDeclaration>(),
+    enums: Array<EnumDeclaration>(),
+  });
+  for (const item of declarations) {
+    pruned.declarations.push(copy program.declarations[item]);
+  }
+  for (const item of imports) {
+    pruned.imports.push(copy program.imports[item]);
+  }
+  for (const item of reexports) {
+    pruned.reexports.push(copy program.reexports[item]);
+  }
+  for (const item of constants) {
+    pruned.constants.push(copy program.constants[item]);
+  }
+  for (const item of typeAliases) {
+    pruned.typeAliases.push(copy program.typeAliases[item]);
+  }
+  for (const item of functions) {
+    pruned.functions.push(copy program.functions[item]);
+  }
+  for (const item of aggregates) {
+    pruned.aggregates.push(copy program.aggregates[item]);
+  }
+  for (const item of traits) {
+    pruned.traits.push(copy program.traits[item]);
+  }
+  for (const item of enums) {
+    pruned.enums.push(copy program.enums[item]);
+  }
+  program = pruned;
+}
+
+function markLength(in mark: ProgramMark, list: usize): usize {
+  if (list == 0) return mark.declarations;
+  if (list == 1) return mark.imports;
+  if (list == 2) return mark.reexports;
+  if (list == 3) return mark.constants;
+  if (list == 4) return mark.typeAliases;
+  if (list == 5) return mark.functions;
+  if (list == 6) return mark.aggregates;
+  if (list == 7) return mark.traits;
+  return mark.enums;
+}
+
+// The indexes of one of a Program's lists whose items every enclosing chain
+// keeps; an item in a chain not yet decided is left out.
+function visibleItems(
+  in program: Program,
+  in decided: Array<boolean>,
+  in live: Array<usize>,
+  list: usize,
+  count: usize
+): Array<usize> {
+  let visible = Array<usize>();
+  let item: usize = 0;
+  while (item < count) {
+    let kept = true;
+    let conditionalIndex: usize = 0;
+    while (kept && conditionalIndex < program.conditionals.length) {
+      let branchIndex: usize = 0;
+      for (const branch of program.conditionals[conditionalIndex].branches) {
+        if (markLength(branch.start, list) <= item && item < markLength(branch.end, list)
+          && !(decided[conditionalIndex] && live[conditionalIndex] == branchIndex)) {
+          kept = false;
+        }
+        branchIndex = branchIndex + 1;
+      }
+      conditionalIndex = conditionalIndex + 1;
+    }
+    if (kept) visible.push(item);
+    item = item + 1;
+  }
+  return visible;
+}
+
+// The module-scope names a chain's condition can read so far.
+function moduleConditionScope(
+  in program: Program,
+  in decided: Array<boolean>,
+  in live: Array<usize>
+): Program {
+  let visibleNames = Program({
+    declarations: Array<Declaration>(),
+    imports: Array<ImportDeclaration>(),
+    reexports: Array<ImportDeclaration>(),
+    constants: Array<ModuleConstantDeclaration>(),
+    typeAliases: Array<TypeAliasDeclaration>(),
+    functions: Array<FunctionDeclaration>(),
+    aggregates: Array<AggregateDeclaration>(),
+    traits: Array<TraitDeclaration>(),
+    enums: Array<EnumDeclaration>(),
+  });
+  const declarations = visibleItems(program, decided, live, 0, program.declarations.length);
+  for (const item of declarations) {
+    visibleNames.declarations.push(copy program.declarations[item]);
+  }
+  const imports = visibleItems(program, decided, live, 1, program.imports.length);
+  for (const item of imports) {
+    visibleNames.imports.push(copy program.imports[item]);
+  }
+  const constants = visibleItems(program, decided, live, 3, program.constants.length);
+  for (const item of constants) {
+    visibleNames.constants.push(copy program.constants[item]);
+  }
+  return visibleNames;
+}
+
+// A module-level condition must be decided now: its form is checked like any
+// `if comptime` condition's, and then target facts must settle it.
+function moduleConditionValue(
+  in visibleNames: Program,
+  in path: String,
+  in condition: ExpressionSyntax,
+  in platform: String,
+  in architecture: String
+): boolean throws ModuleResolveError {
+  match (in condition.tree) {
+    some(tree) => {
+      try requireTargetConditionForm(visibleNames, path, tree, tree.root, true);
+      let readsTarget = false;
+      const value = targetConditionValue(visibleNames, platform, architecture, tree, tree.root, inout readsTarget, 0);
+      return match (value) {
+        some(known) => known;
+        none => throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
+          "a module-level `if comptime` is decided when the module loads, and this condition is not known then: it may read target facts, `true`, `false`, and boolean constants of this module that those decide, but not imported constants",
+          condition.line, condition.column, 1);
+      };
+    }
+    none => throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
+      "a module-level `if comptime` needs a condition known when the module loads",
+      condition.line, condition.column, 1);
+  }
+}
+
 // When a module loads: each `if comptime` whose condition reads a target fact,
 // and which target facts decide, keeps only its live branch. The dead branch
 // is parsed but never resolved or checked, since it may name what exists only
@@ -606,7 +810,7 @@ function pruneArena(
               match (value) {
                 some(live) => {
                   // The checker never sees this condition, so its form is checked here.
-                  try requireTargetConditionForm(program, path, tree, tree.root);
+                  try requireTargetConditionForm(program, path, tree, tree.root, false);
                   decided = Option.some(live);
                 }
                 none => {}
@@ -698,12 +902,15 @@ function targetConditionValue(
 }
 
 // The checker's rules for an `if comptime` condition that target facts decide
-// before checking: the same forms, and known facts.
+// before checking: the same forms, and known facts. A module-level condition
+// keeps one branch's declarations, so it cannot read build facts, whose
+// conditions check both branches.
 function requireTargetConditionForm(
   in program: Program,
   in path: String,
   in tree: ExpressionTree,
-  index: usize
+  index: usize,
+  moduleLevel: boolean
 ): void throws ModuleResolveError {
   const node = view tree.nodes[index];
   if (node.kind == ExpressionKind.booleanExpression) return;
@@ -712,13 +919,13 @@ function requireTargetConditionForm(
     return;
   }
   if (node.kind == ExpressionKind.unaryExpression && node.value == "!" && node.children.length == 1) {
-    try requireTargetConditionForm(program, path, tree, node.children[0]);
+    try requireTargetConditionForm(program, path, tree, node.children[0], moduleLevel);
     return;
   }
   if (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||")
     && node.children.length == 2) {
-    try requireTargetConditionForm(program, path, tree, node.children[0]);
-    try requireTargetConditionForm(program, path, tree, node.children[1]);
+    try requireTargetConditionForm(program, path, tree, node.children[0], moduleLevel);
+    try requireTargetConditionForm(program, path, tree, node.children[1], moduleLevel);
     return;
   }
   if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
@@ -731,11 +938,21 @@ function requireTargetConditionForm(
       throw codedModuleResolutionError(ModuleResolveErrorKind.unknownMember, "Z0501", path,
         `std/target has no fact "${fact}"; ${targetFactList()}`, node.line, node.column, 1);
     }
+    if (moduleLevel && programNamesBuildFacts(program, owner)) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
+        "a module-level `if comptime` cannot read build facts: it keeps one branch's declarations, while a build condition checks both branches; read `build.release` in an `if comptime` inside a function",
+        node.line, node.column, 1);
+    }
     if (programNamesBuildFacts(program, owner) && !buildFactKnown(fact)) {
       throw codedModuleResolutionError(ModuleResolveErrorKind.unknownMember, "Z0501", path,
         `std/build has no fact "${fact}"; it provides \`build.release\``, node.line, node.column, 1);
     }
     return;
+  }
+  if (moduleLevel) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
+      "a module-level `if comptime` needs a condition known when the module loads, and this part is not: the condition may use only target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses",
+      node.line, node.column, 1);
   }
   throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
     "`if comptime` needs a condition known at compile time, and this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses",
