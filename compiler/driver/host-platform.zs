@@ -33,3 +33,21 @@ function compilerHostMinGWCode(): i32 = raw c {
 export function compilerHostUsesMinGW(): boolean {
   return compilerHostMinGWCode() == 1;
 }
+
+function compilerHostArchitectureCode(): i32 = raw c {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return 1;
+#elif defined(__x86_64__) || defined(_M_X64)
+  return 2;
+#else
+  return 0;
+#endif
+}
+
+// The architecture this compiler runs on, which is the one it builds for.
+export function compilerHostArchitecture(): String {
+  const code = compilerHostArchitectureCode();
+  if (code == 1) return "arm64";
+  if (code == 2) return "x64";
+  return "";
+}

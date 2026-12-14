@@ -1,18 +1,23 @@
 import { Set } from "std/collections";
 import {
+  AggregateDeclaration,
   ArrayBinding,
   ConstructorDeclaration,
   DeinitDeclaration,
+  EnumDeclaration,
   ExpressionKind,
   ExpressionNode,
   ExpressionSyntax,
   ExpressionTree,
   FunctionDeclaration,
+  ImportDeclaration,
   ModuleConstantDeclaration,
   ObjectBinding,
   Program,
   StatementArena,
   StatementKind,
+  TraitDeclaration,
+  TypeAliasDeclaration,
   TypeReference,
 } from "./parser.zs";
 import { ParsedModule, moduleSymbolIndex } from "./module-symbols.zs";
@@ -23,13 +28,18 @@ import {
   ModuleSymbolKind,
   ResolvedModule,
   codedModuleResolutionError,
+  moduleResolutionError,
 } from "./semantic-model.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
 
-// `if comptime` and the facts of std/build (docs/language-reference.md,
-// "Compile-time conditions"). Checking sees every branch; once the build mode
-// is known, `foldCompileTimeBranches` gives each `build.<fact>` its value and
-// keeps only the live branch of each `if comptime`, before lowering.
+// `if comptime` and the facts of std/build and std/target
+// (docs/language-reference.md, "Compile-time conditions"). Target facts are
+// known when a module loads, so `pruneTargetBranches` drops the dead branch
+// of an `if comptime` they decide before anything resolves or checks it: that
+// branch may name what exists only on another platform. Checking sees every
+// other branch; once the build mode is known, `foldCompileTimeBranches` gives
+// each fact read its value and keeps only the live branch of each
+// `if comptime`, before lowering.
 
 // The facts std/build provides.
 export function buildFactKnown(in name: String): boolean {
@@ -38,7 +48,11 @@ export function buildFactKnown(in name: String): boolean {
 
 // Whether `localName` is this module's import of `build` from std/build.
 export function namesBuildFacts(in module: ParsedModule, in localName: String): boolean {
-  for (const declaration of module.program.imports) {
+  return programNamesBuildFacts(module.program, localName);
+}
+
+function programNamesBuildFacts(in program: Program, in localName: String): boolean {
+  for (const declaration of program.imports) {
     if (declaration.header != "std/build" || !declaration.selective) continue;
     for (const binding of declaration.bindings) {
       if (binding.localName == localName && binding.importedName == "build") return true;
@@ -47,19 +61,61 @@ export function namesBuildFacts(in module: ParsedModule, in localName: String): 
   return false;
 }
 
-// std/build is imported by name, and provides only `build`.
-export function validateBuildImports(in module: ParsedModule): void throws ModuleResolveError {
+// The facts std/target provides: the operating system the module is built
+// for, and the architecture of the machine building it.
+export function targetFactKnown(in name: String): boolean {
+  return name == "macos" || name == "linux" || name == "windows" || name == "arm64" || name == "x64";
+}
+
+// Whether `localName` is this program's import of `target` from std/target.
+export function namesTargetFacts(in program: Program, in localName: String): boolean {
+  for (const declaration of program.imports) {
+    if (declaration.header != "std/target" || !declaration.selective) continue;
+    for (const binding of declaration.bindings) {
+      if (binding.localName == localName && binding.importedName == "target") return true;
+    }
+  }
+  return false;
+}
+
+function importsTargetFacts(in program: Program): boolean {
+  for (const declaration of program.imports) {
+    if (declaration.header == "std/target") return true;
+  }
+  return false;
+}
+
+// One std/target fact for a module built for `platform` on `architecture`.
+export function targetFactValue(in platform: String, in architecture: String, in name: String): boolean {
+  if (name == "macos") return platform == "macos" || platform == "macosx" || platform == "darwin";
+  if (name == "linux") return platform == "linux";
+  if (name == "windows") return platform == "windows" || platform == "win32";
+  if (name == "arm64" || name == "x64") return architecture == name;
+  return false;
+}
+
+// std/build and std/target are imported by name, and each provides one name.
+export function validateFactImports(in module: ParsedModule): void throws ModuleResolveError {
+  try validateFactImport(module, "std/build", "build");
+  try validateFactImport(module, "std/target", "target");
+}
+
+function validateFactImport(
+  in module: ParsedModule,
+  in header: String,
+  in exported: String
+): void throws ModuleResolveError {
   for (const declaration of module.program.imports) {
-    if (declaration.header != "std/build") continue;
+    if (declaration.header != header) continue;
     if (!declaration.selective) {
       throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
-        "std/build requires a selective import: `import { build } from \"std/build\";`",
+        `${header} requires a selective import: \`import { ${exported} } from "${header}";\``,
         declaration.line, declaration.column, 1);
     }
     for (const binding of declaration.bindings) {
-      if (binding.importedName != "build") {
+      if (binding.importedName != exported) {
         throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
-          `std/build has no export "${binding.importedName}"; it exports \`build\``,
+          `${header} has no export "${binding.importedName}"; it exports \`${exported}\``,
           binding.line, binding.column, binding.importedName.byteLength);
       }
     }
@@ -139,6 +195,7 @@ function compileTimeInitializer(
     const owner = identifierLookupName(tree.nodes[node.children[0]].value);
     const member = identifierLookupName(node.value);
     if (namesBuildFacts(module, owner)) return buildFactKnown(member);
+    if (namesTargetFacts(module.program, owner)) return targetFactKnown(member);
     return compileTimeNamespaceMember(modules, moduleIndex, owner, member);
   }
   return false;
@@ -184,9 +241,13 @@ function buildFactValue(in name: String, release: boolean): boolean {
 }
 
 struct CompileTimeFold {
-  // Offsets of the `build` names of this module's checked fact reads.
+  // Offsets of the `build` and `target` names of this module's checked fact
+  // reads; `targetReads` holds the `target` ones.
   reads: Set<usize>;
+  targetReads: Set<usize>;
   release: boolean;
+  platform: String;
+  architecture: String;
   moduleIndex: usize;
 }
 
@@ -201,13 +262,26 @@ export function foldCompileTimeBranches(
   let moduleIndex: usize = 0;
   while (moduleIndex < modules.length && moduleIndex < graph.modules.length) {
     const evidence = view graph.modules[moduleIndex].semanticEvidence;
-    if (evidence.buildFactReads.length > 0 || evidence.compileTimeBranches
+    if (evidence.buildFactReads.length > 0 || evidence.targetFactReads.length > 0
+      || evidence.compileTimeBranches
       || foldsConstants(modules[moduleIndex], graph.modules[moduleIndex])) {
       let reads = Set<usize>();
+      let targetReads = Set<usize>();
       for (const offset of evidence.buildFactReads) {
         reads.add(offset);
       }
-      const fold = CompileTimeFold({ reads, release, moduleIndex });
+      for (const offset of evidence.targetFactReads) {
+        reads.add(offset);
+        targetReads.add(offset);
+      }
+      const fold = CompileTimeFold({
+        reads,
+        targetReads,
+        release,
+        platform: copy modules[moduleIndex].targetPlatform,
+        architecture: copy modules[moduleIndex].targetArchitecture,
+        moduleIndex,
+      });
       let program = copy modules[moduleIndex].program;
       foldProgram(inout program, fold, modules, graph);
       modules[moduleIndex].program = program;
@@ -375,23 +449,326 @@ function foldArena(
         }
         none => {}
       }
-      const branches = copy arena.nodes[index].children;
-      let kept = Array<usize>();
-      let dropped = Array<usize>();
-      let branch: usize = 0;
-      while (branch < branches.length) {
-        if ((branch == 0) == live) kept.push(branches[branch]);
-        else dropped.push(branches[branch]);
-        branch = branch + 1;
-      }
-      clearStatements(inout arena, dropped);
-      arena.nodes[index].kind = StatementKind.blockStatement;
-      arena.nodes[index].expression = Option<ExpressionSyntax>.none;
-      arena.nodes[index].compileTime = false;
-      arena.nodes[index].children = kept;
+      keepLiveBranch(inout arena, index, live);
     }
     index = index + 1;
   }
+}
+
+// The `if comptime` at `index` becomes a block of its live branch, and the
+// other branch is emptied.
+function keepLiveBranch(inout arena: StatementArena, index: usize, live: boolean): void {
+  const branches = copy arena.nodes[index].children;
+  let kept = Array<usize>();
+  let dropped = Array<usize>();
+  let branch: usize = 0;
+  while (branch < branches.length) {
+    if ((branch == 0) == live) kept.push(branches[branch]);
+    else dropped.push(branches[branch]);
+    branch = branch + 1;
+  }
+  clearStatements(inout arena, dropped);
+  arena.nodes[index].kind = StatementKind.blockStatement;
+  arena.nodes[index].expression = Option<ExpressionSyntax>.none;
+  arena.nodes[index].compileTime = false;
+  arena.nodes[index].children = kept;
+}
+
+// When a module loads: each `if comptime` whose condition reads a target fact,
+// and which target facts decide, keeps only its live branch. The dead branch
+// is parsed but never resolved or checked, since it may name what exists only
+// on another platform. A condition target facts leave open, such as
+// `target.linux && build.release` on Linux, stays for checking and folding.
+export function pruneTargetBranches(
+  inout program: Program,
+  in path: String,
+  in platform: String,
+  in architecture: String
+): void throws ModuleResolveError {
+  if (!importsTargetFacts(program)) return;
+  // A condition reads only module-scope names, so those are all the scope it
+  // needs while the bodies change.
+  const facts = Program({
+    declarations: copy program.declarations,
+    imports: copy program.imports,
+    reexports: Array<ImportDeclaration>(),
+    constants: copy program.constants,
+    typeAliases: Array<TypeAliasDeclaration>(),
+    functions: Array<FunctionDeclaration>(),
+    aggregates: Array<AggregateDeclaration>(),
+    traits: Array<TraitDeclaration>(),
+    enums: Array<EnumDeclaration>(),
+  });
+  let functionIndex: usize = 0;
+  while (functionIndex < program.functions.length) {
+    let declaration = copy program.functions[functionIndex];
+    try pruneFunction(inout declaration, facts, path, platform, architecture);
+    program.functions[functionIndex] = declaration;
+    functionIndex = functionIndex + 1;
+  }
+  let aggregateIndex: usize = 0;
+  while (aggregateIndex < program.aggregates.length) {
+    let aggregate = copy program.aggregates[aggregateIndex];
+    let fieldIndex: usize = 0;
+    while (fieldIndex < aggregate.fields.length) {
+      let defaultStatements = copy aggregate.fields[fieldIndex].defaultStatements;
+      try pruneArena(inout defaultStatements, facts, path, platform, architecture);
+      aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
+      fieldIndex = fieldIndex + 1;
+    }
+    let constructorPruned = Option<ConstructorDeclaration>.none;
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        let pruned = copy initializer;
+        try pruneArena(inout pruned.body, facts, path, platform, architecture);
+        constructorPruned = Option.some(pruned);
+      }
+      none => {}
+    }
+    match (constructorPruned) {
+      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
+      none => {}
+    }
+    let methodIndex: usize = 0;
+    while (methodIndex < aggregate.methods.length) {
+      let method = copy aggregate.methods[methodIndex];
+      try pruneFunction(inout method, facts, path, platform, architecture);
+      aggregate.methods[methodIndex] = method;
+      methodIndex = methodIndex + 1;
+    }
+    let deinitializer = Option<DeinitDeclaration>.none;
+    match (in aggregate.deinitializer) {
+      some(source) => {
+        let pruned = copy source;
+        try pruneArena(inout pruned.body, facts, path, platform, architecture);
+        deinitializer = Option.some(pruned);
+      }
+      none => {}
+    }
+    match (deinitializer) {
+      some(source) => aggregate.deinitializer = Option.some(source);
+      none => {}
+    }
+    program.aggregates[aggregateIndex] = aggregate;
+    aggregateIndex = aggregateIndex + 1;
+  }
+  let traitIndex: usize = 0;
+  while (traitIndex < program.traits.length) {
+    let declaration = copy program.traits[traitIndex];
+    let methodIndex: usize = 0;
+    while (methodIndex < declaration.methods.length) {
+      let method = copy declaration.methods[methodIndex];
+      try pruneFunction(inout method, facts, path, platform, architecture);
+      declaration.methods[methodIndex] = method;
+      methodIndex = methodIndex + 1;
+    }
+    program.traits[traitIndex] = declaration;
+    traitIndex = traitIndex + 1;
+  }
+}
+
+function pruneFunction(
+  inout declaration: FunctionDeclaration,
+  in program: Program,
+  in path: String,
+  in platform: String,
+  in architecture: String
+): void throws ModuleResolveError {
+  let body = copy declaration.body;
+  try pruneArena(inout body, program, path, platform, architecture);
+  declaration.body = body;
+  let parameterIndex: usize = 0;
+  while (parameterIndex < declaration.parameters.length) {
+    let defaultStatements = copy declaration.parameters[parameterIndex].defaultStatements;
+    try pruneArena(inout defaultStatements, program, path, platform, architecture);
+    declaration.parameters[parameterIndex].defaultStatements = defaultStatements;
+    parameterIndex = parameterIndex + 1;
+  }
+}
+
+function pruneArena(
+  inout arena: StatementArena,
+  in program: Program,
+  in path: String,
+  in platform: String,
+  in architecture: String
+): void throws ModuleResolveError {
+  let index: usize = 0;
+  while (index < arena.nodes.length) {
+    if (arena.nodes[index].kind == StatementKind.ifStatement && arena.nodes[index].compileTime) {
+      let decided = Option<boolean>.none;
+      match (in arena.nodes[index].expression) {
+        some(condition) => match (in condition.tree) {
+          some(tree) => {
+            let readsTarget = false;
+            const value = targetConditionValue(program, platform, architecture, tree, tree.root, inout readsTarget, 0);
+            if (readsTarget) {
+              match (value) {
+                some(live) => {
+                  // The checker never sees this condition, so its form is checked here.
+                  try requireTargetConditionForm(program, path, tree, tree.root);
+                  decided = Option.some(live);
+                }
+                none => {}
+              }
+            }
+          }
+          none => {}
+        }
+        none => {}
+      }
+      match (decided) {
+        some(live) => keepLiveBranch(inout arena, index, live);
+        none => {}
+      }
+    }
+    index = index + 1;
+  }
+}
+
+// What target facts alone make of a condition: `none` when something else,
+// such as a build fact, decides it. A name is read at module scope, through
+// this module's boolean constants; an imported constant is left open.
+function targetConditionValue(
+  in program: Program,
+  in platform: String,
+  in architecture: String,
+  in tree: ExpressionTree,
+  index: usize,
+  inout readsTarget: boolean,
+  depth: usize
+): Option<boolean> {
+  if (depth > 64) return Option<boolean>.none;
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.booleanExpression) return Option.some(node.value == "true");
+  if (node.kind == ExpressionKind.unaryExpression && node.value == "!" && node.children.length == 1) {
+    return match (targetConditionValue(program, platform, architecture, tree, node.children[0], inout readsTarget, depth)) {
+      some(value) => Option.some(!value);
+      none => Option<boolean>.none;
+    };
+  }
+  if (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||")
+    && node.children.length == 2) {
+    const left = targetConditionValue(program, platform, architecture, tree, node.children[0], inout readsTarget, depth);
+    const right = targetConditionValue(program, platform, architecture, tree, node.children[1], inout readsTarget, depth);
+    // `false && x` and `true || x` are decided whatever x is.
+    const absorbing = node.value == "||";
+    const leftAbsorbs = match (left) {
+      some(value) => value == absorbing;
+      none => false;
+    };
+    const rightAbsorbs = match (right) {
+      some(value) => value == absorbing;
+      none => false;
+    };
+    if (leftAbsorbs || rightAbsorbs) return Option.some(absorbing);
+    const leftKnown = match (left) {
+      some(_) => true;
+      none => false;
+    };
+    const rightKnown = match (right) {
+      some(_) => true;
+      none => false;
+    };
+    if (leftKnown && rightKnown) return Option.some(!absorbing);
+    return Option<boolean>.none;
+  }
+  if (node.kind == ExpressionKind.identifierExpression) {
+    const name = identifierLookupName(node.value);
+    for (const constant of program.constants) {
+      if (constant.name != name) continue;
+      return match (in constant.initializer.tree) {
+        some(initializer) => targetConditionValue(program, platform, architecture, initializer, initializer.root,
+          inout readsTarget, depth + 1);
+        none => Option<boolean>.none;
+      };
+    }
+    return Option<boolean>.none;
+  }
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression) {
+    const owner = identifierLookupName(tree.nodes[node.children[0]].value);
+    const member = identifierLookupName(node.value);
+    if (namesTargetFacts(program, owner) && targetFactKnown(member)) {
+      readsTarget = true;
+      return Option.some(targetFactValue(platform, architecture, member));
+    }
+  }
+  return Option<boolean>.none;
+}
+
+// The checker's rules for an `if comptime` condition that target facts decide
+// before checking: the same forms, and known facts.
+function requireTargetConditionForm(
+  in program: Program,
+  in path: String,
+  in tree: ExpressionTree,
+  index: usize
+): void throws ModuleResolveError {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.booleanExpression) return;
+  if (node.kind == ExpressionKind.identifierExpression) {
+    try requireModuleScopeName(program, path, node.value, node.line, node.column);
+    return;
+  }
+  if (node.kind == ExpressionKind.unaryExpression && node.value == "!" && node.children.length == 1) {
+    try requireTargetConditionForm(program, path, tree, node.children[0]);
+    return;
+  }
+  if (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||")
+    && node.children.length == 2) {
+    try requireTargetConditionForm(program, path, tree, node.children[0]);
+    try requireTargetConditionForm(program, path, tree, node.children[1]);
+    return;
+  }
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression) {
+    const ownerNode = view tree.nodes[node.children[0]];
+    try requireModuleScopeName(program, path, ownerNode.value, ownerNode.line, ownerNode.column);
+    const owner = identifierLookupName(ownerNode.value);
+    const fact = identifierLookupName(node.value);
+    if (namesTargetFacts(program, owner) && !targetFactKnown(fact)) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.unknownMember, "Z0501", path,
+        `std/target has no fact "${fact}"; ${targetFactList()}`, node.line, node.column, 1);
+    }
+    if (programNamesBuildFacts(program, owner) && !buildFactKnown(fact)) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.unknownMember, "Z0501", path,
+        `std/build has no fact "${fact}"; it provides \`build.release\``, node.line, node.column, 1);
+    }
+    return;
+  }
+  throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
+    "`if comptime` needs a condition known at compile time, and this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses",
+    node.line, node.column, 1);
+}
+
+// A name in a decided condition must exist, though what it names is checked
+// only where target facts leave the condition open.
+function requireModuleScopeName(
+  in program: Program,
+  in path: String,
+  in spelling: String,
+  line: usize,
+  column: usize
+): void throws ModuleResolveError {
+  const name = identifierLookupName(spelling);
+  for (const declaration of program.declarations) {
+    if (declaration.name == name) return;
+  }
+  for (const constant of program.constants) {
+    if (constant.name == name) return;
+  }
+  for (const declaration of program.imports) {
+    if (!declaration.selective && declaration.moduleName == name) return;
+    for (const binding of declaration.bindings) {
+      if (binding.localName == name) return;
+    }
+  }
+  throw moduleResolutionError(ModuleResolveErrorKind.unknownName, path, `unknown name ${name}`, line, column);
+}
+
+export function targetFactList(): String {
+  return "it provides `target.macos`, `target.linux`, `target.windows`, `target.arm64`, and `target.x64`";
 }
 
 // Empties each statement under `roots`, with those of the closures and value
@@ -484,7 +861,9 @@ function foldSyntaxFacts(inout syntax: ExpressionSyntax, in fold: CompileTimeFol
   while (index < tree.nodes.length) {
     if (nodeReadsFact(tree, index, fold.reads)) {
       const fact = identifierLookupName(tree.nodes[index].value);
-      const value = buildFactValue(fact, fold.release);
+      const value = fold.targetReads.has(tree.nodes[tree.nodes[index].children[0]].offset)
+        ? targetFactValue(fold.platform, fold.architecture, fact)
+        : buildFactValue(fact, fold.release);
       tree.nodes[index].kind = ExpressionKind.booleanExpression;
       tree.nodes[index].value = value ? "true" : "false";
       tree.nodes[index].children = Array<usize>();
@@ -526,6 +905,9 @@ function compileTimeValue(
     const owner = identifierLookupName(tree.nodes[node.children[0]].value);
     const member = identifierLookupName(node.value);
     if (namesBuildFacts(modules[moduleIndex], owner)) return buildFactValue(member, release);
+    if (namesTargetFacts(modules[moduleIndex].program, owner)) {
+      return targetFactValue(modules[moduleIndex].targetPlatform, modules[moduleIndex].targetArchitecture, member);
+    }
     const symbolIndex = moduleSymbolIndex(graph.modules[moduleIndex], owner);
     if (symbolIndex >= graph.modules[moduleIndex].symbols.length) return false;
     return match (in graph.modules[moduleIndex].symbols[symbolIndex].targetModule) {
