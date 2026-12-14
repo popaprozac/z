@@ -1,3 +1,4 @@
+import { pruneTargetBranches } from "./comptime.zs";
 import { tokenize } from "./lexer.zs";
 import { inferCallbackNonescape } from "./semantic-callback-nonescape.zs";
 import { Arena } from "std/memory";
@@ -56,7 +57,7 @@ export function parseModule(
     }
   };
   const programOutcome = attempt parseProgram(tokens);
-  const program = match (programOutcome) {
+  let program = match (programOutcome) {
     success(program) => program;
     failure(error) => {
       const line = error.line;
@@ -70,11 +71,13 @@ export function parseModule(
       );
     }
   };
+  try pruneTargetBranches(inout program, source.path, source.targetPlatform, source.targetArchitecture);
   const module = ParsedModule({
     // Entries and imports are found by normalized path; Windows paths arrive with backslashes.
     path: normalizedModulePath(source.path),
     packageIdentity: source.packageIdentity.copyBytes(0, source.packageIdentity.byteLength),
     targetPlatform: copy source.targetPlatform,
+    targetArchitecture: copy source.targetArchitecture,
     targetMinimumVersion: copy source.targetMinimumVersion,
     packageSpecifiers: copy source.packageSpecifiers,
     program,

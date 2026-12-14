@@ -2969,7 +2969,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     [`${comptimeHeader}function main(): i32 {\n  const quick = true;\n  if comptime (quick) { return 1; }\n  return 0;\n}`,
       ':4:16: error[Z0620]: `if comptime` needs a condition known at compile time, and "quick" is a local value'],
     [`${comptimeHeader}function pick(): boolean { return true; }\nfunction main(): i32 {\n  if comptime (build.release && pick()) { return 1; }\n  return 0;\n}`,
-      ":4:37: error[Z0620]: `if comptime` needs a condition known at compile time, and this part is not: the condition may use only build facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses"],
+      ":4:37: error[Z0620]: `if comptime` needs a condition known at compile time, and this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses"],
     [`${comptimeHeader}function main(): i32 {\n  if comptime (false) {\n    const x: i32 = "s";\n  }\n  return 0;\n}`,
       ":4:20: error: expected i32, found String"],
     [`${comptimeHeader}function main(): i32 {\n  const n = 2;\n  if comptime (build.release) { return 1; } else if (n > 1) { return 2; }\n  return 0;\n}`,
@@ -3078,6 +3078,59 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   const reexportCycle = spawnSync(driver, ["check", reexportCycleSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(reexportCycle.status, 1, reexportCycle.stderr);
   assert.match(reexportCycle.stderr, /circular Z module import through .*reexport-loop-a\.zs/);
+  // std/target (native only). Target facts decide an `if comptime` when the
+  // module loads, so its dead branch is parsed but never checked, and its
+  // text never reaches the C; a build fact the target leaves open is checked
+  // and folded as before.
+  const targetOs = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+  const targetArch = process.arch === "arm64" ? "arm64" : "x64";
+  for (const mode of ["debug", "release"]) {
+    const targetProgram = resolve(directory, `target-facts-${mode}`);
+    const targetArguments = ["build", resolve(projectRoot, "tests/fixtures/native-target-facts/main.zs"), targetProgram];
+    if (mode === "release") targetArguments.push("--release");
+    const targetBuild = spawnSync(driver, targetArguments, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(targetBuild.status, 0, targetBuild.stderr);
+    const targetC = readFileSync(`${targetProgram}.c`, "utf8");
+    const deadBranch = targetOs === "windows" ? "unix-branch" : "windows-branch";
+    for (const absent of [deadBranch, "windowsArmOnly", "neverDeclared"]) {
+      assert.ok(!targetC.includes(absent), `target facts ${mode} emitted ${absent}`);
+    }
+    const targetRun = spawnSync(targetProgram, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(targetRun.status, 0, targetRun.stderr);
+    const openLine = targetOs !== "windows" || mode === "release" ? "open-or-decided\n" : "";
+    const hostBranch = targetOs === "windows" ? "windows-branch" : "unix-branch";
+    assert.equal(targetRun.stdout,
+      `${openLine}${targetOs} ${targetArch}\nhost ${hostBranch}\nunix ${targetOs !== "windows"} next 2\n`);
+  }
+  // A condition that target facts decide is still held to the condition
+  // rules, and its names must exist; std/target exports only `target`, whose
+  // facts are read by name. `target.windows && target.macos` is false on
+  // every platform.
+  const targetHeader = "import { target } from \"std/target\";\n";
+  const neverTarget = "target.windows && target.macos";
+  const targetErrors: [string, string][] = [
+    [`${targetHeader}function main(): i32 {\n  if comptime (${neverTarget} && target.linxu) { return 1; }\n  return 0;\n}`,
+      ':3:57: error[Z0501]: std/target has no fact "linxu"; it provides `target.macos`, `target.linux`, `target.windows`, `target.arm64`, and `target.x64`'],
+    [`${targetHeader}function main(): i32 {\n  const linux = target.linxu;\n  return 0;\n}`,
+      ':3:24: error[Z0501]: std/target has no fact "linxu"'],
+    [`${targetHeader}function pick(): boolean { return true; }\nfunction main(): i32 {\n  if comptime (${neverTarget} && pick()) { return 1; }\n  return 0;\n}`,
+      ":4:54: error[Z0620]: `if comptime` needs a condition known at compile time, and this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses"],
+    [`${targetHeader}function main(): i32 {\n  if comptime (${neverTarget} && missing) { return 1; }\n  return 0;\n}`,
+      ":3:50: error: unknown name missing"],
+    [`${targetHeader}function main(): i32 {\n  const t = target;\n  return 0;\n}`,
+      ":3:13: error[Z0501]: `target` from std/target is not a value; read one of its facts, such as `target.linux`"],
+    ["import { os } from \"std/target\";\nfunction main(): i32 { return 0; }",
+      ':1:10: error[Z0501]: std/target has no export "os"; it exports `target`'],
+    ["import target from \"std/target\";\nfunction main(): i32 { return 0; }",
+      ':1:1: error[Z0501]: std/target requires a selective import: `import { target } from "std/target";`'],
+  ];
+  targetErrors.forEach(([source, expected], position) => {
+    const targetSource = resolve(directory, `target-error-${position}.zs`);
+    writeFileSync(targetSource, `${source}\n`);
+    const targetCheck = spawnSync(driver, ["check", targetSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(targetCheck.status, 1, targetCheck.stderr);
+    assert.ok(targetCheck.stderr.includes(`${targetSource}${expected}`), targetCheck.stderr);
+  });
   // A syntax error inside an expression is reported at the bad token, as in
   // Stage 0 (native reported Z1000 at the expression's start).
   const expressionSyntaxErrors: [string, string][] = [

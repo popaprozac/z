@@ -5,6 +5,7 @@ export struct ModuleSource {
   source: String;
   packageIdentity: String = "";
   targetPlatform: String = "";
+  targetArchitecture: String = "";
   targetMinimumVersion: String = "";
   packageSpecifiers: Array<String>;
 }
@@ -144,10 +145,11 @@ export struct ModuleSemanticEvidence {
   // this module's `Type.method` methods that implement one of any module's.
   traitAsyncDispatches: Array<String> = Array<String>();
   traitDispatchedMethods: Array<String> = Array<String>();
-  // Each checked `build.<fact>` read, by the offset of its `build` name, and
-  // whether any `if comptime` was checked: the build mode folds both away
-  // before lowering (comptime.zs).
+  // Each checked `build.<fact>` and `target.<fact>` read, by the offset of its
+  // `build` or `target` name, and whether any `if comptime` was checked: they
+  // are folded away before lowering (comptime.zs).
   buildFactReads: Array<usize> = Array<usize>();
+  targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.
   expressionResolutionIndices: Map<usize, usize> = Map<usize, usize>();

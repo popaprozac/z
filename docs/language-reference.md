@@ -2713,9 +2713,31 @@ being compiled. Its one fact is `build.release: boolean`: `true` under
 including `z test` and `z check`. Outside `if comptime`, `build.release` is an
 ordinary boolean value.
 
+`std/target` exports `target` (by name only), whose facts describe the
+platform being compiled for:
+
+- `target.macos`, `target.linux`, `target.windows`: the operating system named
+  by `target.platform` in `z.json`, or the compiler's own when there is none;
+- `target.arm64`, `target.x64`: the architecture of the compiler's machine,
+  which is the one it builds for.
+
+Each is a `boolean`, and outside `if comptime` an ordinary boolean value.
+
+```zs
+import { target } from "std/target";
+
+function lineEnding(): String {
+  if comptime (target.windows) {
+    return "\r\n";
+  } else {
+    return "\n";
+  }
+}
+```
+
 The condition must be known at compile time. It may use:
 
-- build facts, `true`, and `false`;
+- build facts, target facts, `true`, and `false`;
 - boolean module constants whose initializers use only these forms, declared
   in the module or imported by name or through a namespace (`cfg.TRACE`);
 - `!`, `&&`, `||`, and parentheses.
@@ -2730,14 +2752,22 @@ A chain continues with `else if comptime (...)`. A plain `else { ... }` may hold
 any statements, including a run-time `if`; `else if (...)` directly after an
 `if comptime` branch is a syntax error.
 
-Both branches are parsed and fully checked, like an ordinary `if`, so each must
-be valid in every build mode; ownership and definite-assignment rules treat the
-statement as an ordinary `if`. Once checking passes, the compiler keeps only the
-live branch: native lowering and C emission never see the other. The build mode
-is part of the build cache key.
+When target facts decide the condition, the dead branch is dropped as soon as
+the module is parsed: it is never resolved or checked, so it may call functions
+and name types that exist only on another platform. Such a condition reads
+target facts directly or through boolean constants of the same module (an
+imported constant does not count), is still held to the forms above, and every
+name in it must exist. `target.linux && build.release` is decided on macOS
+(false) but not on Linux, where it behaves as a build condition.
+
+Otherwise both branches are parsed and fully checked, like an ordinary `if`,
+so each must be valid in every build mode; ownership and definite-assignment
+rules treat the statement as an ordinary `if`. Once checking passes, the
+compiler keeps only the live branch: native lowering and C emission never see
+the other. The build mode is part of the build cache key.
 
 Stage 0 does not implement compile-time conditions: it reports `comptime` as a
-syntax error and `std/build` as an unknown standard module.
+syntax error and `std/build` and `std/target` as unknown standard modules.
 
 ### Wrapping left shift
 

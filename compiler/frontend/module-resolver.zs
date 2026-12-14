@@ -37,7 +37,10 @@ import {
   compileTimeSymbol,
   markCompileTimeConstants,
   namesBuildFacts,
-  validateBuildImports,
+  namesTargetFacts,
+  targetFactKnown,
+  targetFactList,
+  validateFactImports,
 } from "./comptime.zs";
 import {
   NativeCallAccess,
@@ -2106,6 +2109,19 @@ function namesBuildImport(
   return shadow.byteLength == 0 && namesBuildFacts(module, name);
 }
 
+// `target` from std/target, where no local shadows it.
+function namesTargetImport(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  if (tree.nodes[index].kind != ExpressionKind.identifierExpression) return false;
+  const name = identifierLookupName(tree.nodes[index].value);
+  const shadow = valueBindingType(bindings, name);
+  return shadow.byteLength == 0 && namesTargetFacts(module.program, name);
+}
+
 function compileTimeConditionError(
   in module: ParsedModule,
   in tree: ExpressionTree,
@@ -2117,7 +2133,7 @@ function compileTimeConditionError(
     tree.nodes[index].line, tree.nodes[index].column, 1);
 }
 
-// `if comptime (condition)`: the condition may use only build facts, `true`,
+// `if comptime (condition)`: the condition may use only build and target facts, `true`,
 // `false`, boolean module constants whose values are known at compile time,
 // `!`, `&&`, `||`, and parentheses.
 function requireCompileTimeCondition(
@@ -2155,13 +2171,14 @@ function requireCompileTimeCondition(
     const owner = identifierLookupName(tree.nodes[node.children[0]].value);
     const member = identifierLookupName(node.value);
     if (namesBuildImport(module, tree, node.children[0], bindings)) return;
+    if (namesTargetImport(module, tree, node.children[0], bindings)) return;
     const local = valueBindingType(bindings, owner);
     if (local.byteLength == 0 && compileTimeNamespaceMember(modules, moduleIndex, owner, member)) return;
     throw compileTimeConditionError(module, tree, index,
-      `"${owner}.${member}" is neither a build fact nor a boolean module constant whose value is known at compile time`);
+      `"${owner}.${member}" is neither a build or target fact nor a boolean module constant whose value is known at compile time`);
   }
   throw compileTimeConditionError(module, tree, index,
-    "this part is not: the condition may use only build facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses");
+    "this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses");
 }
 
 function importedStandardNamespace(
@@ -9091,6 +9108,11 @@ function inferExpressionNodeKind(
         "`build` from std/build is not a value; read one of its facts, such as `build.release`",
         node.line, node.column, lookup.byteLength);
     }
+    if (namesTargetImport(module, tree, index, bindings)) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+        "`target` from std/target is not a value; read one of its facts, such as `target.linux`",
+        node.line, node.column, lookup.byteLength);
+    }
     try requireInitializedBinding(module, tree, index, bindings, lookup);
     return "";
   }
@@ -9942,6 +9964,17 @@ function inferExpressionNodeKind(
           node.line, node.column, 1);
       }
       evidence.buildFactReads.push(tree.nodes[children[0]].offset);
+      return "boolean";
+    }
+    // `target.<fact>`: a boolean the module's target decides (comptime.zs).
+    if (namesTargetImport(module, tree, children[0], bindings)) {
+      const fact = identifierLookupName(value);
+      if (!targetFactKnown(fact)) {
+        throw codedModuleResolutionError(ModuleResolveErrorKind.unknownMember, "Z0501", module.path,
+          `std/target has no fact "${fact}"; ${targetFactList()}`,
+          node.line, node.column, 1);
+      }
+      evidence.targetFactReads.push(tree.nodes[children[0]].offset);
       return "boolean";
     }
     match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
@@ -19760,7 +19793,7 @@ export function resolveParsedModulesWithForeignContracts(
   try validateNativeCExports(parsed, modules);
   let index: usize = 0;
   while (index < parsed.length) {
-    try validateBuildImports(parsed[index]);
+    try validateFactImports(parsed[index]);
     try validateModuleTypes(parsed[index], modules, index);
     try validateModuleNames(parsed[index], modules[index].symbols);
     index = index + 1;

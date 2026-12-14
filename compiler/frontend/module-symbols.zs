@@ -35,6 +35,7 @@ export struct ParsedModule {
   path: String;
   packageIdentity: String;
   targetPlatform: String = "";
+  targetArchitecture: String = "";
   targetMinimumVersion: String = "";
   packageSpecifiers: Array<String>;
   program: Program;

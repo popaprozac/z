@@ -1,5 +1,5 @@
 import console from "std/console";
-import { compilerHostPlatform, compilerHostUsesMinGW } from "./host-platform.zs";
+import { compilerHostArchitecture, compilerHostPlatform, compilerHostUsesMinGW } from "./host-platform.zs";
 import { Set } from "std/collections";
 import fs from "std/fs";
 import process from "std/process";
@@ -273,6 +273,7 @@ function loadModule(
     source,
     packageIdentity: sourcePackageIdentity(config, canonical),
     targetPlatform,
+    targetArchitecture: compilerHostArchitecture(),
     targetMinimumVersion,
     packageSpecifiers,
   });
