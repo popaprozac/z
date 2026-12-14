@@ -50,7 +50,7 @@ import { internalBackendFailure } from "./native-backend-errors.zs";
 import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from "./channel-shapes.zs";
 import { channelHandleDefinitions, channelRuntimeDeclarations, channelRuntimeDefinitions } from "./channel-runtime.zs";
 import { taskScopeJoinRuntime } from "./task-scope-join-runtime.zs";
-import { asyncHostWakeRuntime } from "./async-host-wake-runtime.zs";
+import { asyncHostWakeRuntime, hostWakePlatforms } from "./async-host-wake-runtime.zs";
 import { asyncExecutorWaitRuntime } from "./async-executor-wait-runtime.zs";
 
 function labelsContain(in labels: Array<String>, in candidate: String): boolean {
@@ -7727,6 +7727,16 @@ function appendExpression(
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "process.run"
     ) output.append("z_stage1_process_run");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "thread.drainMain"
+    ) output.append("z_stage1_thread_drain_main");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "thread.mainWakeDescriptor"
+    ) output.append("z_stage1_thread_main_wake_descriptor");
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
@@ -19414,7 +19424,7 @@ function appendAsyncCallableRuntime(
     output.append("static __attribute__((unused)) void z_stage1_async_remove_timer(Z_AsyncTask *task) {\n  if (task == NULL || !task->timer_scheduled) return;\n  if (task->executor == NULL) abort();\n  Z_AsyncTask **link = &task->executor->timers;\n  while (*link != NULL && *link != task) link = &(*link)->timer_next;\n  if (*link == NULL) abort();\n  *link = task->timer_next;\n  task->timer_scheduled = false;\n  task->timer_next = NULL;\n}\n\n");
   }
   if (usesExternalCompletion) {
-    output.append(asyncHostWakeRuntime(usesDelay));
+    output.append(asyncHostWakeRuntime(usesDelay, usesHop));
     output.append("static void z_stage1_async_external_lock(Z_AsyncExecutor *executor) {\n#if defined(_WIN32)\n  EnterCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_lock(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n");
     output.append("static void z_stage1_async_external_unlock(Z_AsyncExecutor *executor) {\n#if defined(_WIN32)\n  LeaveCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_unlock(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n");
     output.append(asyncExecutorWaitRuntime(usesDelay, usesHop));
@@ -19434,9 +19444,10 @@ function appendAsyncCallableRuntime(
     output.append(`static __attribute__((unused)) void z_stage1_async_main_executor_start(void) {
   if (z_stage1_main_executor != NULL) return;
   z_stage1_async_executor_init_external(&z_stage1_main_executor_storage);
-  // On Apple hosts, work posted to main also wakes the main queue, so it
-  // runs while main is inside the host's run loop.
-  z_stage1_async_host_enable(&z_stage1_main_executor_storage);
+  // Work posted to main also wakes the host's loop (the main queue on Apple,
+  // a message-only window on Windows, a descriptor on Linux), so it runs
+  // while main is inside a loop the program handed the thread to.
+  z_stage1_async_host_attach_main(&z_stage1_main_executor_storage);
 #if defined(_WIN32)
   z_stage1_main_thread = GetCurrentThreadId();
 #else
@@ -19592,6 +19603,9 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   if (usesHop) output.append("    const bool main_poll = executor == z_stage1_main_executor;\n    if (main_poll) z_stage1_main_executor_polls += 1;\n");
   output.append("    task->poll(task);\n");
   if (usesHop) output.append("    if (main_poll) z_stage1_main_executor_polls -= 1;\n");
+  if (usesHop && usesExternalCompletion) {
+    output.append(`#if ${hostWakePlatforms()}\n    if (main_poll && z_stage1_main_executor_polls == 0) z_stage1_async_host_resume(executor);\n#endif\n`);
+  }
   if (usesTaskScope) {
     output.append("    z_stage1_current_executor = previous_executor;\n");
   }
@@ -19612,6 +19626,52 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
     output.append("  if (executor == NULL || executor->timers == NULL) return false;\n  z_stage1_async_wait_for_timer(executor);\n  return z_stage1_async_run_one(executor);\n}\n\n");
   } else {
     output.append("static __attribute__((unused)) bool z_stage1_async_drive_one(Z_AsyncExecutor *executor) { return z_stage1_async_run_one(executor); }\n\n");
+  }
+  if (usesHop && programUsesStandardCall(program, "thread.drainMain")) {
+    // A loop that owns the main thread runs main's ready work through this,
+    // and learns how long until main's next timer.
+    output.append(`static __attribute__((unused)) Z___z_Option_u64 z_stage1_thread_drain_main(void) {
+  if (!z_stage1_async_is_main_thread()) {
+    fputs("thread.drainMain() must run on the main thread\\n", stderr);
+    abort();
+  }
+  Z_AsyncExecutor *executor = z_stage1_main_executor;
+#if ${hostWakePlatforms()}
+#if defined(__linux__)
+  if (executor->host_wake != NULL) z_stage1_async_host_clear(executor->host_wake);
+#endif
+  if (executor->host_wake != NULL) z_stage1_async_host_drain(executor->host_wake);
+#else
+  if (z_stage1_main_executor_polls == 0) {
+    while (z_stage1_async_run_one(executor)) {}
+  }
+#endif
+`);
+    if (usesDelay) {
+      output.append(`  if (executor->timers != NULL) {
+    const uint64_t now = z_stage1_async_now_ms();
+    const uint64_t deadline = executor->timers->wake_at_ms;
+    return (Z___z_Option_u64){ .tag = Z___z_Option_u64Tag_some, .payload = { .some = deadline > now ? deadline - now : 0 } };
+  }
+`);
+    }
+    output.append(`  return (Z___z_Option_u64){ .tag = Z___z_Option_u64Tag_none };
+}
+
+`);
+  }
+  if (usesHop && programUsesStandardCall(program, "thread.mainWakeDescriptor")) {
+    // Readable while main has ready work or a due timer; only Linux has one.
+    output.append(`static __attribute__((unused)) Z___z_Option_i32 z_stage1_thread_main_wake_descriptor(void) {
+#if defined(__linux__)
+  if (z_stage1_main_executor != NULL && z_stage1_main_executor->host_wake != NULL) {
+    return (Z___z_Option_i32){ .tag = Z___z_Option_i32Tag_some, .payload = { .some = z_stage1_main_executor->host_wake->poll_fd } };
+  }
+#endif
+  return (Z___z_Option_i32){ .tag = Z___z_Option_i32Tag_none };
+}
+
+`);
   }
   if (usesHop) appendExecutorHopRuntime(inout output);
 }
@@ -19774,7 +19834,7 @@ function appendTaskScopeRuntime(
   if (usesExternalCompletion) output.append("  z_stage1_async_host_enable(scope->executor);\n");
   output.append("  z_stage1_task_scope_drain_external(scope);\n  while (z_stage1_async_run_one(scope->executor)) {}\n");
   if (usesDelay && usesExternalCompletion) {
-    output.append("#if defined(__APPLE__)\n  z_stage1_async_host_arm_timer(scope->executor);\n#endif\n");
+    output.append(`#if ${hostWakePlatforms()}\n  z_stage1_async_host_arm_timer(scope->executor);\n#endif\n`);
   } else if (usesDelay) {
     output.append("#if defined(__APPLE__)\n  if (scope->executor->timers != NULL) {\n    const uint64_t now = z_stage1_async_now_ms();\n    const uint64_t remaining = scope->executor->timers->wake_at_ms > now ? scope->executor->timers->wake_at_ms - now : 0;\n    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * UINT64_C(1000000))), dispatch_get_main_queue(), z_stage1_task_scope_retain_ref(scope), z_stage1_task_scope_dispatch_perform);\n  }\n#endif\n");
   }
@@ -28819,7 +28879,7 @@ function appendTypeDefinitions(
     if (usesAsyncDelay) output.append("  Z_AsyncTask *timers;\n");
     if (usesExternalCompletion) {
       output.append("  Z_AsyncTask *external_completions;\n");
-      output.append("#if defined(__APPLE__)\n  struct Z_AsyncHostWake *host_wake;\n#endif\n");
+      output.append(`#if ${hostWakePlatforms()}\n  struct Z_AsyncHostWake *host_wake;\n#endif\n`);
       output.append("  size_t active_external_callbacks;\n");
       if (usesExecutorHop) output.append("  Z_AsyncTask *posted_head;\n  Z_AsyncTask *posted_tail;\n  Z_AsyncTask *cancellations;\n");
       output.append("#if defined(_WIN32)\n  CRITICAL_SECTION external_mutex;\n  CONDITION_VARIABLE external_condition;\n#else\n  pthread_mutex_t external_mutex;\n  pthread_cond_t external_condition;\n#endif\n");
@@ -28835,7 +28895,7 @@ function appendTypeDefinitions(
     output.append("  void (*release_context)(void *context);\n");
     output.append("} Z_AsyncInvocation;\n\n");
     if (usesExternalCompletion) {
-      output.append("#if defined(__APPLE__)\ntypedef struct Z_AsyncHostWake Z_AsyncHostWake;\n#endif\n");
+      output.append(`#if ${hostWakePlatforms()}\ntypedef struct Z_AsyncHostWake Z_AsyncHostWake;\n#endif\n`);
       output.append("static void z_stage1_async_begin_external_completion(Z_AsyncTask *task);\n");
       output.append("static void z_stage1_async_report_external_completion(Z_AsyncTask *task);\n");
       output.append("static __attribute__((unused)) void z_stage1_async_wake_executor(Z_AsyncExecutor *executor);\n\n");
@@ -31866,7 +31926,9 @@ function programUsesExecutorHop(in program: LoweredProgram): boolean {
       if (expression.placedExecutor.byteLength > 0) return true;
     }
   }
-  return false;
+  // A host loop that drives main needs the main executor to exist.
+  return programUsesStandardCall(program, "thread.drainMain")
+    || programUsesStandardCall(program, "thread.mainWakeDescriptor");
 }
 
 // Completions that arrive from another thread: Objective-C callbacks, worker

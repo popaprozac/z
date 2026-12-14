@@ -2287,6 +2287,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "dropping with a hop queued", "worker hopped to main", "dropped",
     "dropping the waiter", "worker hopped to main", "short job got 7", "late job ran", "",
   ].join("\n"));
+  // A loop the program hands the main thread to runs main's work: a Win32
+  // message loop on Windows, a loop calling thread.drainMain() elsewhere.
+  const hostLoopRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-main-host-loop.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(hostLoopRun.status, 0, hostLoopRun.stderr);
+  assert.equal(hostLoopRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "worker hopped to main", "nested drain returned", "worker got 7", "delay fired", "host loop returned", "",
+  ].join("\n"));
   if (process.platform === "darwin") {
     // Under AppKit's run loop, including a scope dropped by its own job while
     // a run-loop wake drives the scope's executor.
