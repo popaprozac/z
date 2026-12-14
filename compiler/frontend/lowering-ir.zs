@@ -39097,6 +39097,14 @@ function graphObjectiveCTypesForLowering(
   return types;
 }
 
+// A struct, class, enum, or type alias: a type a namespace member names.
+function namedTypeKind(kind: ModuleSymbolKind): boolean {
+  return kind == ModuleSymbolKind.structSymbol
+    || kind == ModuleSymbolKind.classSymbol
+    || kind == ModuleSymbolKind.enumSymbol
+    || kind == ModuleSymbolKind.typeAliasSymbol;
+}
+
 function importedTypesForModule(
   in program: Program,
   in graph: ModuleGraph,
@@ -40339,14 +40347,26 @@ function importedTypesForModule(
       none => {}
     }
     if (targetModule >= graph.modules.length) continue;
+    // The target's type names: its own, and those it re-exports, named by
+    // the kind of the declaration each re-export ends at.
+    let memberTypeNames = Array<String>();
     for (const symbol of graph.modules[targetModule].symbols) {
-      if (
-        symbol.kind != ModuleSymbolKind.structSymbol
-        && symbol.kind != ModuleSymbolKind.classSymbol
-        && symbol.kind != ModuleSymbolKind.enumSymbol
-        && symbol.kind != ModuleSymbolKind.typeAliasSymbol
-      ) continue;
-      const qualifiedName = `${namespaceSymbol.name}.${symbol.name}`;
+      if (namedTypeKind(symbol.kind)) memberTypeNames.push(copy symbol.name);
+    }
+    for (const reexport of graph.modules[targetModule].reexports) {
+      match (in reexport.targetModule) {
+        some(origin) => {
+          const originIndex = moduleSymbolIndex(graph.modules[origin], reexport.importedName);
+          if (originIndex < graph.modules[origin].symbols.length
+            && namedTypeKind(graph.modules[origin].symbols[originIndex].kind)) {
+            memberTypeNames.push(copy reexport.name);
+          }
+        }
+        none => {}
+      }
+    }
+    for (const memberName of memberTypeNames) {
+      const qualifiedName = `${namespaceSymbol.name}.${memberName}`;
       if (importedLocalIndices.has(qualifiedName)) continue;
       match (typeSymbolLocation(graph.modules, moduleIndex, qualifiedName)) {
         some(location) => {

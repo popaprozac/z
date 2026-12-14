@@ -24,6 +24,23 @@ Relative `.zs` imports form a source-module graph. Native headers use the same
 surface (`import C from "library.h"`) but bind declarations supplied by the
 foreign interface rather than redeclaring their ABI.
 
+A module can export another module's declarations without redeclaring them
+(native compiler only):
+
+```z
+// shapes.zs
+export { Point, sum as total } from "./geometry.zs";
+```
+
+A re-export is the original declaration: the same type, function, or constant,
+with no wrapper and no copy, so `shapes.Point` and `geometry.Point` are one
+type. Importers reach it by selective import or through a namespace, and a
+re-export of a re-export ends at the original. It binds nothing in the module
+that writes it; to use the name there as well, import it too. Only public
+exports of Z source modules can be re-exported: an `internal` declaration, a
+standard module, or a native header is an error, as is a name the module
+already declares or re-exports. There is no `export *`; each name is listed.
+
 A reusable Z source package declares its identity and library surface in
 `z.json`:
 

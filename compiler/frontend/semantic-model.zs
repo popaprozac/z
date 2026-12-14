@@ -79,6 +79,9 @@ export struct ResolvedModule {
   dependencies: Array<usize>;
   symbols: Array<ModuleSymbol>;
   symbolIndices: Map<String, usize>;
+  // `export { ... } from` entries (reexportSymbol): exports of this module
+  // that are not names in it, so no lookup of `symbols` sees them.
+  reexports: Array<ModuleSymbol>;
   semanticEvidence: ModuleSemanticEvidence;
 }
 
@@ -368,6 +371,9 @@ export enum ModuleSymbolKind {
   enumSymbol,
   namespaceSymbol,
   importedSymbol,
+  // `export { name } from "module";` in ResolvedModule.reexports:
+  // targetModule and importedName name the original declaration.
+  reexportSymbol,
 }
 
 export struct ModuleSymbol {

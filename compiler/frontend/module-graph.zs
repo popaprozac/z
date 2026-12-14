@@ -1,7 +1,9 @@
 import { tokenize } from "./lexer.zs";
 import { inferCallbackNonescape } from "./semantic-callback-nonescape.zs";
 import { Arena } from "std/memory";
+import { stringStartsWith } from "./semantic-type-shapes.zs";
 import {
+  ImportDeclaration,
   parseProgram,
 } from "./parser.zs";
 import {
@@ -11,6 +13,7 @@ import {
 import {
   ParsedModule,
   ParsedModuleBatch,
+  buildModuleReexports,
   buildModuleSymbolIndices,
   buildModuleSymbols,
   findModule,
@@ -126,57 +129,93 @@ export function findEntryModule(
   };
 }
 
+// The module an import or re-export names, checked: it exists, and exports
+// each selected name to this module (a re-export: publicly).
+function resolveDependency(
+  in modules: Array<ParsedModule>,
+  in module: ParsedModule,
+  in declaration: ImportDeclaration,
+  inout dependencies: Array<usize>
+): void throws ModuleResolveError {
+  if (declaration.reexport && stringStartsWith(declaration.header, "std/")) {
+    throw moduleResolutionError(
+      ModuleResolveErrorKind.missingModule,
+      module.path,
+      `re-exports name a Z source module; ${declaration.header} is a standard module`,
+      declaration.line,
+      declaration.column
+    );
+  }
+  const target = importTarget(modules, module, declaration);
+  const dependency = match (target) {
+    some(dependency) => dependency;
+    none => {
+      if (declaration.reexport && !isLocalModuleHeader(declaration.header)) {
+        throw moduleResolutionError(
+          ModuleResolveErrorKind.missingModule,
+          module.path,
+          `re-exports name a Z source module; ${declaration.header} is not one`,
+          declaration.line,
+          declaration.column
+        );
+      }
+      if (!isLocalModuleHeader(declaration.header)) return;
+      const line = declaration.line;
+      const column = declaration.column;
+      throw moduleResolutionError(
+        ModuleResolveErrorKind.missingModule,
+        module.path,
+        `could not find Z module ${declaration.header}`,
+        line,
+        column
+      );
+    }
+  };
+  if (declaration.selective) {
+    for (const binding of declaration.bindings) {
+      // A re-export publishes the name, so only a public export qualifies.
+      const requesterPackage = declaration.reexport ? "" : copy module.packageIdentity;
+      if (!moduleExports(
+        modules[dependency],
+        binding.importedName,
+        requesterPackage
+      )) {
+        const line = binding.line;
+        const column = binding.column;
+        if (moduleHasInternal(modules[dependency], binding.importedName)) {
+          const reason = declaration.reexport ? " and cannot be re-exported" : "";
+          const message = `declaration ${binding.importedName} is internal to its package${reason}`;
+          throw moduleResolutionError(
+            ModuleResolveErrorKind.missingExport,
+            module.path,
+            message,
+            line,
+            column
+          );
+        }
+        throw moduleResolutionError(
+          ModuleResolveErrorKind.missingExport,
+          module.path,
+          `module ${declaration.header} has no export ${binding.importedName}`,
+          line,
+          column
+        );
+      }
+    }
+  }
+  dependencies.push(dependency);
+}
+
 function resolveDependencies(
   in modules: Array<ParsedModule>,
   in module: ParsedModule
 ): Array<usize> throws ModuleResolveError {
   let dependencies = Array<usize>();
   for (const declaration of module.program.imports) {
-    const target = importTarget(modules, module, declaration);
-    const dependency = match (target) {
-      some(dependency) => dependency;
-      none => {
-        if (!isLocalModuleHeader(declaration.header)) continue;
-        const line = declaration.line;
-        const column = declaration.column;
-        throw moduleResolutionError(
-          ModuleResolveErrorKind.missingModule,
-          module.path,
-          `could not find Z module ${declaration.header}`,
-          line,
-          column
-        );
-      }
-    };
-    if (declaration.selective) {
-      for (const binding of declaration.bindings) {
-        if (!moduleExports(
-          modules[dependency],
-          binding.importedName,
-          module.packageIdentity
-        )) {
-          const line = binding.line;
-          const column = binding.column;
-          if (moduleHasInternal(modules[dependency], binding.importedName)) {
-            throw moduleResolutionError(
-              ModuleResolveErrorKind.missingExport,
-              module.path,
-              `declaration ${binding.importedName} is internal to its package`,
-              line,
-              column
-            );
-          }
-          throw moduleResolutionError(
-            ModuleResolveErrorKind.missingExport,
-            module.path,
-            `module ${declaration.header} has no export ${binding.importedName}`,
-            line,
-            column
-          );
-        }
-      }
-    }
-    dependencies.push(dependency);
+    try resolveDependency(modules, module, declaration, inout dependencies);
+  }
+  for (const declaration of module.program.reexports) {
+    try resolveDependency(modules, module, declaration, inout dependencies);
   }
   return dependencies;
 }
@@ -190,12 +229,14 @@ export function buildResolvedModules(
     const dependencies = try resolveDependencies(parsed, parsed[index]);
     const symbols = buildModuleSymbols(parsed, parsed[index]);
     const symbolIndices = buildModuleSymbolIndices(symbols);
+    const reexports = buildModuleReexports(parsed, parsed[index]);
     modules.push(ResolvedModule({
       path: parsed[index].path.copyBytes(0, parsed[index].path.byteLength),
       packageIdentity: parsed[index].packageIdentity.copyBytes(0, parsed[index].packageIdentity.byteLength),
       dependencies,
       symbols,
       symbolIndices,
+      reexports,
       semanticEvidence: ModuleSemanticEvidence({
         callResolutions: Array<ModuleCallResolution>(),
         bindingResolutions: Array<ModuleBindingResolution>(),
@@ -229,6 +270,17 @@ function visitModule(
   states[index] = 1;
   for (const declaration of parsed[index].program.imports) {
     if (declaration.generatedAdapterLink) continue;
+    const target = importTarget(parsed, parsed[index], declaration);
+    match (target) {
+      some(dependency) => {
+        try visitModule(dependency, parsed, modules, inout states, inout order);
+      }
+      none => {}
+    }
+  }
+  // A re-exported declaration's module is ordered before the modules that
+  // reach it, as an import's is.
+  for (const declaration of parsed[index].program.reexports) {
     const target = importTarget(parsed, parsed[index], declaration);
     match (target) {
       some(dependency) => {

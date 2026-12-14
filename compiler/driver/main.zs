@@ -283,6 +283,39 @@ function loadModule(
   };
 
   let dependencies = Array<String>();
+  // A re-export names a Z source module; the module graph reports one that
+  // names a standard module.
+  for (const declaration of parsed.program.reexports) {
+    if (isLocalModuleHeader(declaration.header)) {
+      dependencies.push(importedModulePath(canonical, declaration.header));
+      continue;
+    }
+    if (isStandardModuleHeader(declaration.header)) {
+      match (sourceStandardModulePath(declaration.header)) {
+        some(path) => dependencies.push(path);
+        none => {}
+      }
+      continue;
+    }
+    match (sourcePackageModulePath(config, declaration.header)) {
+      some(path) => {
+        dependencies.push(path);
+        continue;
+      }
+      none => {}
+    }
+    match (sourcePackageRootForHeader(config, declaration.header)) {
+      some(packageRoot) => {
+        const subpath = declaration.header.copyBytes(
+          packageRoot.byteLength + 1,
+          declaration.header.byteLength
+        );
+        throw `${canonical}:${declaration.line}:${declaration.column}: package "${packageRoot}" does not export subpath "./${subpath}"`;
+      }
+      none => {}
+    }
+    throw `${canonical}:${declaration.line}:${declaration.column}: error: re-exports name a Z source module; ${declaration.header} is not one`;
+  }
   for (const declaration of parsed.program.imports) {
     if (isLocalModuleHeader(declaration.header)) {
       dependencies.push(importedModulePath(canonical, declaration.header));

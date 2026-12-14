@@ -83,7 +83,51 @@ export function moduleExports(
       requesterPackageIdentity
     )) return true;
   }
+  return moduleReexports(module, name);
+}
+
+// Whether `export { ... } from` in this module exports `name`.
+export function moduleReexports(in module: ParsedModule, in name: String): boolean {
+  for (const declaration of module.program.reexports) {
+    for (const binding of declaration.bindings) {
+      if (binding.localName == name) return true;
+    }
+  }
   return false;
+}
+
+export struct ReexportOrigin {
+  moduleIndex: usize;
+  name: String;
+}
+
+// The declaration a module's export `name` names: its own exported
+// declaration, or the one a re-export chain ends at. None for a missing name
+// or a chain longer than any module graph (a cycle, which the import-cycle
+// check reports).
+export function reexportOrigin(
+  in modules: Array<ParsedModule>,
+  moduleIndex: usize,
+  in name: String,
+  depth: usize
+): Option<ReexportOrigin> {
+  if (moduleIndex >= modules.length || depth > modules.length) return Option<ReexportOrigin>.none;
+  for (const declaration of modules[moduleIndex].program.declarations) {
+    if (declaration.kind != DeclarationKind.importDeclaration && declaration.name == name && declaration.exported) {
+      return Option.some(ReexportOrigin({ moduleIndex, name: copy name }));
+    }
+  }
+  for (const declaration of modules[moduleIndex].program.reexports) {
+    for (const binding of declaration.bindings) {
+      if (binding.localName != name) continue;
+      const target = importTarget(modules, modules[moduleIndex], declaration);
+      return match (target) {
+        some(index) => reexportOrigin(modules, index, binding.importedName, depth + 1);
+        none => Option<ReexportOrigin>.none;
+      };
+    }
+  }
+  return Option<ReexportOrigin>.none;
 }
 
 export function moduleHasInternal(
@@ -284,11 +328,27 @@ export function buildModuleSymbols(
         const offset = binding.offset;
         const line = binding.line;
         const column = binding.column;
+        // An import of a re-exported name points straight at the original
+        // declaration, so no later pass sees the re-export.
+        let symbolTarget = target;
+        let originName = copy binding.importedName;
+        match (target) {
+          some(index) => {
+            match (reexportOrigin(modules, index, binding.importedName, 0)) {
+              some(origin) => {
+                symbolTarget = Option.some(origin.moduleIndex);
+                originName = copy origin.name;
+              }
+              none => {}
+            }
+          }
+          none => {}
+        }
         let symbol = importedSymbol(
           binding.localName,
-          binding.importedName,
+          originName,
           ModuleSymbolKind.importedSymbol,
-          target,
+          symbolTarget,
           offset,
           line,
           column
@@ -320,6 +380,46 @@ export function buildModuleSymbols(
   return symbols;
 }
 
+// This module's `export { ... } from` entries, each naming the declaration
+// its chain ends at.
+export function buildModuleReexports(
+  in modules: Array<ParsedModule>,
+  in module: ParsedModule
+): Array<ModuleSymbol> {
+  let reexports = Array<ModuleSymbol>();
+  for (const declaration of module.program.reexports) {
+    const target = importTarget(modules, module, declaration);
+    for (const binding of declaration.bindings) {
+      let originTarget = target;
+      let originName = copy binding.importedName;
+      match (target) {
+        some(index) => {
+          match (reexportOrigin(modules, index, binding.importedName, 0)) {
+            some(origin) => {
+              originTarget = Option.some(origin.moduleIndex);
+              originName = copy origin.name;
+            }
+            none => {}
+          }
+        }
+        none => {}
+      }
+      let symbol = importedSymbol(
+        binding.localName,
+        originName,
+        ModuleSymbolKind.reexportSymbol,
+        originTarget,
+        binding.offset,
+        binding.line,
+        binding.column
+      );
+      symbol.exported = true;
+      reexports.push(move symbol);
+    }
+  }
+  return reexports;
+}
+
 export function moduleSymbolKindName(kind: ModuleSymbolKind): String {
   if (kind == ModuleSymbolKind.constantSymbol) return "const";
   if (kind == ModuleSymbolKind.functionSymbol) return "function";
@@ -329,6 +429,7 @@ export function moduleSymbolKindName(kind: ModuleSymbolKind): String {
   if (kind == ModuleSymbolKind.typeAliasSymbol) return "type";
   if (kind == ModuleSymbolKind.enumSymbol) return "enum";
   if (kind == ModuleSymbolKind.namespaceSymbol) return "namespace";
+  if (kind == ModuleSymbolKind.reexportSymbol) return "re-export";
   return "imported";
 }
 
@@ -368,6 +469,38 @@ export function validateModuleBindings(
       line,
       column
     );
+  }
+  // A re-export's name is an export, not a local binding: it must differ
+  // from every declaration and from other re-exports, but may match an
+  // import that brings the same or another name into local scope.
+  let declaredNames = Set<String>();
+  for (const declaration of module.program.declarations) {
+    if (declaration.kind == DeclarationKind.importDeclaration) continue;
+    declaredNames.add(copy declaration.name);
+  }
+  let reexportedNames = Set<String>();
+  for (const declaration of module.program.reexports) {
+    for (const binding of declaration.bindings) {
+      if (declaredNames.has(binding.localName)) {
+        throw moduleResolutionError(
+          ModuleResolveErrorKind.duplicateBinding,
+          module.path,
+          `re-export ${binding.localName} conflicts with this module's declaration ${binding.localName}`,
+          binding.line,
+          binding.column
+        );
+      }
+      if (reexportedNames.has(binding.localName)) {
+        throw moduleResolutionError(
+          ModuleResolveErrorKind.duplicateBinding,
+          module.path,
+          `duplicate re-export ${binding.localName}`,
+          binding.line,
+          binding.column
+        );
+      }
+      reexportedNames.add(copy binding.localName);
+    }
   }
   for (const declaration of module.program.imports) {
     if (declaration.selective) {
@@ -410,6 +543,17 @@ export function buildModuleSymbolIndices(
     index = index + 1;
   }
   return indices;
+}
+
+// The index in `module.reexports` of the re-export named `name`, or
+// reexports.length.
+export function reexportSymbolIndex(in module: ResolvedModule, in name: String): usize {
+  let index: usize = 0;
+  while (index < module.reexports.length) {
+    if (module.reexports[index].name == name) return index;
+    index = index + 1;
+  }
+  return module.reexports.length;
 }
 
 export function moduleSymbolIndex(in module: ResolvedModule, in name: String): usize {
