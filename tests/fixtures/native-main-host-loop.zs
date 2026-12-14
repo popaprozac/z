@@ -53,6 +53,12 @@ function waitForMain(descriptor: i32, timeout: i32): void = raw c {
 #if defined(__linux__)
   struct epoll_event event;
   if (epoll_wait(descriptor, &event, 1, timeout) < 0 && errno != EINTR) abort();
+#elif defined(_WIN32)
+  // Not reached: Windows runs the message loop. MinGW's nanosleep needs
+  // libwinpthread, which programs don't link.
+  (void)descriptor;
+  (void)timeout;
+  Sleep(1);
 #else
   (void)descriptor;
   (void)timeout;
