@@ -3131,6 +3131,58 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(targetCheck.status, 1, targetCheck.stderr);
     assert.ok(targetCheck.stderr.includes(`${targetSource}${expected}`), targetCheck.stderr);
   });
+  // Module-level `if comptime` (native only) keeps one branch's imports and
+  // declarations when the module loads; the other platforms' files are never
+  // loaded, and a block dead everywhere names a missing file and header.
+  const moduleProgram = resolve(directory, "module-comptime");
+  const moduleBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-module-comptime/main.zs"), moduleProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(moduleBuild.status, 0, moduleBuild.stderr);
+  assert.match(moduleBuild.stdout, /compiled 3 Z modules/);
+  const moduleC = readFileSync(`${moduleProgram}.c`, "utf8");
+  const hostFiles: Record<string, string> = { macos: "mac", linux: "linux", windows: "windows" };
+  const hostClasses = { macos: "MacHost", linux: "LinuxHost", windows: "WindowsHost" };
+  for (const [os, name] of Object.entries(hostClasses)) {
+    assert.equal(moduleC.includes(name), os === targetOs, `module comptime emitted ${name}: ${os === targetOs}`);
+  }
+  assert.ok(!moduleC.includes("neverDeclared"), "module comptime emitted the dead block");
+  const moduleRun = spawnSync(moduleProgram, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(moduleRun.status, 0, moduleRun.stderr);
+  const separator = targetOs === "windows" ? "\\" : "/";
+  assert.equal(moduleRun.stdout, `host on ${hostFiles[targetOs]}\nseparator ${separator} arch ${targetArch} chained 7\n`);
+  // A module-level condition is decided before imports resolve, so it reads
+  // only target facts, literals, and this module's constants; every branch's
+  // condition is checked.
+  const moduleMain = "function main(): i32 { return 0; }";
+  const moduleErrors: [string, string][] = [
+    [`${targetHeader}if (target.linux) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
+      ":2:1: error: module scope holds declarations, not statements: choose declarations with `if comptime (...)`, or move a run-time `if` into a function"],
+    [`${targetHeader}export if comptime (target.linux) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
+      ":2:8: error: mark the declarations inside a module-level `if comptime` block, not the block"],
+    [`${targetHeader}if comptime (target.linux) {\n  const A: i32 = 1;\n} else if (target.macos) {\n  const A: i32 = 2;\n}\n${moduleMain}`,
+      ":4:8: error: a module-level `if comptime` chain continues with `else if comptime (...)` or `else`"],
+    [`${targetHeader}if comptime (target.linux) {\n  const A: i32 = 1;\n${moduleMain}`,
+      ":2:1: error: this module-level `if comptime` block is missing its closing `}`"],
+    [`${targetHeader}import { build } from "std/build";\nif comptime (target.linux && build.release) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
+      ":3:36: error[Z0620]: a module-level `if comptime` cannot read build facts"],
+    [`${targetHeader}import { UNIX } from "./target-facts-platform.zs";\nif comptime (UNIX) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
+      ":3:14: error[Z0620]: a module-level `if comptime` is decided when the module loads, and this condition is not known then"],
+    [`${targetHeader}if comptime (target.macos) {\n  const A: i32 = 1;\n} else if comptime (target.linxu) {\n  const A: i32 = 2;\n}\n${moduleMain}`,
+      ':4:28: error[Z0501]: std/target has no fact "linxu"'],
+    [`${targetHeader}function pick(): boolean { return true; }\nif comptime (pick()) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
+      ":3:18: error[Z0620]: a module-level `if comptime` needs a condition known when the module loads"],
+    [`${targetHeader}if comptime (LATER) {\n  const A: i32 = 1;\n}\nif comptime (true) {\n  const LATER: boolean = true;\n}\n${moduleMain}`,
+      ":2:14: error: unknown name LATER"],
+    [`${targetHeader}const A: i32 = 0;\nif comptime (true) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
+      ":4:3: error: duplicate module binding A"],
+  ];
+  writeFileSync(resolve(directory, "target-facts-platform.zs"), "export const UNIX: boolean = true;\n");
+  moduleErrors.forEach(([source, expected], position) => {
+    const moduleSource = resolve(directory, `module-comptime-error-${position}.zs`);
+    writeFileSync(moduleSource, `${source}\n`);
+    const moduleCheck = spawnSync(driver, ["check", moduleSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(moduleCheck.status, 1, moduleCheck.stderr);
+    assert.ok(moduleCheck.stderr.includes(`${moduleSource}${expected}`), moduleCheck.stderr);
+  });
   // A syntax error inside an expression is reported at the bad token, as in
   // Stage 0 (native reported Z1000 at the expression's start).
   const expressionSyntaxErrors: [string, string][] = [

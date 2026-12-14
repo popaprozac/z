@@ -2766,6 +2766,36 @@ rules treat the statement as an ordinary `if`. Once checking passes, the
 compiler keeps only the live branch: native lowering and C emission never see
 the other. The build mode is part of the build cache key.
 
+At module scope, `if comptime` chooses imports and declarations:
+
+```zs
+import { target } from "std/target";
+
+if comptime (target.windows) {
+  export { WindowsHost as Host } from "./windows/host.zs";
+} else if comptime (target.linux) {
+  export { LinuxHost as Host } from "./linux/host.zs";
+} else {
+  export { MacHost as Host } from "./macos/host.zs";
+}
+```
+
+The live branch's items behave as if written at top level, and the other
+branches are dropped as soon as the module is parsed: their imports never
+resolve, so a file or C header that exists only on another platform is never
+opened, and their declarations are never checked. A branch holds only what
+module scope may hold, and chains may nest. `export` and `internal` go on the
+declarations inside a branch, not on the block. A plain `if` at module scope
+is a syntax error.
+
+A module-level condition is decided when the module loads, before its imports
+resolve. It may use target facts, `true`, `false`, boolean constants of the
+same module that these decide, and the forms above; build facts and imported
+constants are `Z0620`. A constant declared inside a chain counts only once
+that chain keeps it: a later chain may read it, an earlier one may not. Every
+condition in a chain is checked, so a misspelled fact in another platform's
+branch is reported on this one.
+
 Stage 0 does not implement compile-time conditions: it reports `comptime` as a
 syntax error and `std/build` and `std/target` as unknown standard modules.
 

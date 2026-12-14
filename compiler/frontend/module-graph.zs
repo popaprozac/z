@@ -1,4 +1,4 @@
-import { pruneTargetBranches } from "./comptime.zs";
+import { pruneModuleConditionals, pruneTargetBranches } from "./comptime.zs";
 import { tokenize } from "./lexer.zs";
 import { inferCallbackNonescape } from "./semantic-callback-nonescape.zs";
 import { Arena } from "std/memory";
@@ -71,6 +71,7 @@ export function parseModule(
       );
     }
   };
+  try pruneModuleConditionals(inout program, source.path, source.targetPlatform, source.targetArchitecture);
   try pruneTargetBranches(inout program, source.path, source.targetPlatform, source.targetArchitecture);
   const module = ParsedModule({
     // Entries and imports are found by normalized path; Windows paths arrive with backslashes.
