@@ -545,6 +545,7 @@ export function pruneModuleConditionals(
     aggregates: Array<AggregateDeclaration>(),
     traits: Array<TraitDeclaration>(),
     enums: Array<EnumDeclaration>(),
+    threadAttributes: program.threadAttributes,
   });
   for (const item of declarations) {
     pruned.declarations.push(copy program.declarations[item]);

@@ -49,6 +49,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "./support/bootstrap.ts";
+import { threadAttributeMisuse } from "./support/thread-attribute-misuse.ts";
 
 test("executes checked floating-point arithmetic in async frames", () => {
   const directory = mkdtempSync("/tmp/z-async-float-");
@@ -432,6 +433,41 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   const capabilityDiagnostic = diagnostics(missingCapability, "executor-affinity-missing-import.zs")[0];
   assert.equal(capabilityDiagnostic.code, "Z0710");
   assert.match(capabilityDiagnostic.message, /requires the thread\.main executor capability/);
+});
+
+test("reads `@thread` attributes as declaration-header executor affinity", () => {
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const attributes = readFileSync(resolve(fixtures, "thread-attributes.zs"), "utf8");
+  const suffixes = readFileSync(resolve(fixtures, "thread-attributes-on-suffix.zs"), "utf8");
+  const analysis = analyzeSource(attributes, "thread-attributes.zs");
+  assert.deepEqual(analysis.semanticInfo.aggregateExecutorAffinities.get("Window"), {
+    executor: "main",
+    declared: true,
+    originType: "Window",
+    fieldPath: [],
+  });
+  // Closure names carry source offsets, which differ between the spellings.
+  const normalized = (source: string): string => compileToC(source, "thread-attributes.zs")
+    .replace(/(closure_call|inline_function)_\d+/g, "$1");
+  assert.equal(normalized(attributes), normalized(suffixes));
+
+  const offMain = attributes.replace("@thread(main)\nfunction rename", "function rename");
+  const diagnostic = diagnostics(offMain, "thread-attributes-off-main.zs")[0];
+  assert.equal(diagnostic.code, "Z0711");
+
+  const file = readFileSync(resolve(fixtures, "thread-attribute-file.zs"), "utf8");
+  assert.equal(
+    analyzeSource(file, "thread-attribute-file.zs").semanticInfo.aggregateExecutorAffinities.get("Window")?.executor,
+    "main",
+  );
+  // Without its opt-out, Size takes the file's main default, so the any-thread
+  // function cannot read it.
+  const unpinned = file.replace("@thread(any)\nstruct Size", "struct Size");
+  assert.equal(diagnostics(unpinned, "thread-attribute-file-unpinned.zs")[0]?.code, "Z0711");
+
+  for (const [source, expected] of threadAttributeMisuse) {
+    assert.match(diagnostics(source, "thread-attribute-misuse.zs")[0]?.message ?? "", expected, source);
+  }
 });
 
 test("treats executor affinity contravariantly in trait method requirements", () => {

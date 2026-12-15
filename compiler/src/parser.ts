@@ -66,10 +66,96 @@ export function parse(tokens: Token[], fileName: string): Program {
     return expect("greater", "`>`");
   };
 
+  // `@thread(main)` or `@thread(any)` before a declaration or a function type.
+  // The argument names a built-in thread, so it needs no `std/thread` import.
+  type ThreadAttribute = { readonly value: "main" | "any"; readonly location: SourceLocation };
+  const parseThreadAttribute = (): ThreadAttribute | null => {
+    let result: ThreadAttribute | null = null;
+    while (match("at")) {
+      const attributeLocation = previous().location;
+      const name = expect("identifier", "an attribute name after `@`");
+      if (name.text !== "thread") {
+        throw new DiagnosticError(fileName, name.location, `unknown attribute \`@${name.text}\`; the compiler attributes are \`@thread\``);
+      }
+      if (result) throw new DiagnosticError(fileName, attributeLocation, "a declaration can have only one `@thread` attribute");
+      expect("leftParen", "`(` after `@thread`");
+      const value = expect("identifier", "`main` or `any` in `@thread(...)`");
+      if (value.text !== "main" && value.text !== "any") {
+        throw new DiagnosticError(fileName, value.location, "`@thread` takes `main` or `any`");
+      }
+      expect("rightParen", "`)` after the `@thread` argument");
+      result = { value: value.text, location: attributeLocation };
+    }
+    return result;
+  };
+  const threadCapability = (member: "main" | "any", location: SourceLocation): Expression => ({
+    kind: "member",
+    object: { kind: "identifier", name: "thread", location },
+    property: member,
+    location,
+  });
+  const attributeAffinity = (member: "main" | "any", location: SourceLocation): NonNullable<FunctionDeclaration["executorAffinity"]> => ({
+    executor: threadCapability(member, location),
+    onLocation: location,
+    attribute: true,
+  });
+  const attributeContract = (location: SourceLocation): NonNullable<FunctionDeclaration["threadContract"]> => ({
+    thread: "any",
+    capability: threadCapability("any", location),
+    onLocation: location,
+    attribute: true,
+  });
+  const duplicateThread = (attribute: ThreadAttribute): DiagnosticError => new DiagnosticError(
+    fileName,
+    attribute.location,
+    "write the thread once: keep `@thread(...)` and remove the `on thread...` suffix",
+  );
+  const rejectThreadAttribute = (attribute: ThreadAttribute | null, target: string): void => {
+    if (attribute) throw new DiagnosticError(fileName, attribute.location, `\`@thread\` cannot modify ${target}`);
+  };
+  // A function's thread from its attribute, its `on` suffix, or the file's
+  // `@thread(main);` default (`fileDefault` is that header's location).
+  const functionThread = (
+    declaration: FunctionDeclaration,
+    attribute: ThreadAttribute | null,
+    fileDefault: SourceLocation | null,
+  ): FunctionDeclaration => {
+    const suffixed = Boolean(declaration.executorAffinity || declaration.threadContract);
+    if (!attribute) {
+      return fileDefault && !suffixed
+        ? { ...declaration, executorAffinity: attributeAffinity("main", fileDefault) }
+        : declaration;
+    }
+    if (suffixed) throw duplicateThread(attribute);
+    return attribute.value === "main"
+      ? { ...declaration, executorAffinity: attributeAffinity("main", attribute.location) }
+      : { ...declaration, threadContract: attributeContract(attribute.location) };
+  };
+  // A type's affinity. `@thread(any)` on a type means it is not pinned to a
+  // thread, which also opts it out of the file's default.
+  const typeThread = (
+    declaration: StructDeclaration,
+    attribute: ThreadAttribute | null,
+    fileDefault: SourceLocation | null,
+  ): StructDeclaration => {
+    if (!attribute) {
+      return fileDefault && !declaration.executorAffinity
+        ? { ...declaration, executorAffinity: attributeAffinity("main", fileDefault) }
+        : declaration;
+    }
+    if (declaration.executorAffinity) throw duplicateThread(attribute);
+    if (attribute.value === "main") return { ...declaration, executorAffinity: attributeAffinity("main", attribute.location) };
+    return declaration;
+  };
+
   const parseType = (): TypeReference => {
     if (match("readonly")) {
       const location = previous().location;
       return { name: readonlyTypeName(parseType().name), location };
+    }
+    const typeAttribute = at("at") ? parseThreadAttribute() : null;
+    if (typeAttribute && !at("async") && !at("leftParen")) {
+      throw new DiagnosticError(fileName, typeAttribute.location, "`@thread` in a type applies to a function type: `@thread(main) () => void`");
     }
     const asynchronous = match("async");
     if (asynchronous || match("leftParen")) {
@@ -88,8 +174,9 @@ export function parse(tokens: Token[], fileName: string): Program {
       expect("fatArrow", "`=>` in a function type");
       const returnType = parseType();
       const errorType = match("throws") ? parseType() : null;
-      let thread: "local" | "main" | "any" = "local";
+      let thread: "local" | "main" | "any" = typeAttribute?.value ?? "local";
       if (match("on")) {
+        if (typeAttribute) throw duplicateThread(typeAttribute);
         const namespace = expect("identifier", "`thread` after `on` in a function type");
         expect("dot", "`.` after `thread`");
         const member = expect("identifier", "`main` or `any` after `thread.` in a function type");
@@ -1261,6 +1348,7 @@ export function parse(tokens: Token[], fileName: string): Program {
     let constructor = null;
     let deinitializer = null;
     while (!at("rightBrace") && !at("eof")) {
+      const memberAttribute = parseThreadAttribute();
       const visibilityToken = match("public")
         ? "public"
         : match("internal")
@@ -1270,6 +1358,7 @@ export function parse(tokens: Token[], fileName: string): Program {
         : null;
       const visibility = visibilityToken ?? "public";
       if (match("constructor")) {
+        rejectThreadAttribute(memberAttribute, "a constructor; the type's attribute decides where it runs");
         const constructorToken = previous();
         if (constructor) {
           throw new DiagnosticError(fileName, constructorToken.location, `${kind} ${JSON.stringify(name)} cannot declare more than one constructor`);
@@ -1297,10 +1386,18 @@ export function parse(tokens: Token[], fileName: string): Program {
         if (deinitializer) {
           throw new DiagnosticError(fileName, deinitToken.location, `${kind} ${JSON.stringify(name)} cannot declare more than one deinit block`);
         }
-        const contract = parseFunctionExecutionContract();
+        let contract = parseFunctionExecutionContract();
         if (contract.executorAffinity) {
           throw new DiagnosticError(fileName, contract.executorAffinity.onLocation,
             "a deinit execution contract must be `on thread.any`; use aggregate affinity for thread.main cleanup");
+        }
+        if (memberAttribute) {
+          if (contract.threadContract) throw duplicateThread(memberAttribute);
+          if (memberAttribute.value !== "any") {
+            throw new DiagnosticError(fileName, memberAttribute.location,
+              "a deinit runs anywhere only as `@thread(any) deinit`; mark the type `@thread(main)` for main-thread cleanup");
+          }
+          contract = { threadContract: attributeContract(memberAttribute.location) };
         }
         const block = parseRequiredBlock("a `deinit` body");
         deinitializer = { kind: "deinit" as const, ...contract, body: block.statements, location: deinitToken.location };
@@ -1319,7 +1416,7 @@ export function parse(tokens: Token[], fileName: string): Program {
           throw new DiagnosticError(fileName, previous().location, "`readonly` applies to stored fields, not methods");
         }
         methods.push({
-          ...parseFunction(false, isAsync),
+          ...functionThread(parseFunction(false, isAsync), memberAttribute, null),
           static: isStatic,
           visibility,
           ...(isOverride ? { override: true } : {}),
@@ -1347,7 +1444,11 @@ export function parse(tokens: Token[], fileName: string): Program {
       }
       expect("colon", "`:`");
       const declaredType = parseType();
-      const fieldExecutorAffinity = parseExecutorAffinity();
+      let fieldExecutorAffinity = parseExecutorAffinity();
+      if (memberAttribute) {
+        if (fieldExecutorAffinity) throw duplicateThread(memberAttribute);
+        fieldExecutorAffinity = attributeAffinity(memberAttribute.value, memberAttribute.location);
+      }
       const type = optional
         ? { ...declaredType, name: genericTypeName("Option", [declaredType.name]) }
         : declaredType;
@@ -1407,8 +1508,9 @@ export function parse(tokens: Token[], fileName: string): Program {
     expect("leftBrace", "`{`");
     const methods: FunctionDeclaration[] = [];
     while (!at("rightBrace") && !at("eof")) {
+      const methodAttribute = parseThreadAttribute();
       const isAsync = match("async");
-      methods.push(parseFunction(true, isAsync));
+      methods.push(functionThread(parseFunction(true, isAsync), methodAttribute, null));
     }
     expect("rightBrace", "`}`");
     return {
@@ -1476,7 +1578,23 @@ export function parse(tokens: Token[], fileName: string): Program {
   const structs: StructDeclaration[] = [];
   const enums: EnumDeclaration[] = [];
   const functions: FunctionDeclaration[] = [];
+  // `@thread(main);` at the top of the file: the default thread of its
+  // functions, tests, classes, and structs.
+  let fileThread: SourceLocation | null = null;
   while (!at("eof")) {
+    const attribute = parseThreadAttribute();
+    if (attribute && at("semicolon")) {
+      const started = imports.length + constants.length + typeAliases.length + traits.length
+        + structs.length + enums.length + functions.length > 0;
+      if (started || fileThread) {
+        throw new DiagnosticError(fileName, attribute.location,
+          "a file attribute such as `@thread(main);` goes once, at the top of the file, before imports and declarations");
+      }
+      if (attribute.value !== "main") throw new DiagnosticError(fileName, attribute.location, "a file can only be marked `@thread(main);`");
+      take();
+      fileThread = attribute.location;
+      continue;
+    }
     const exportToken = match("export") ? previous() : null;
     const internalToken = match("internal") ? previous() : null;
     if (exportToken && internalToken) {
@@ -1498,8 +1616,10 @@ export function parse(tokens: Token[], fileName: string): Program {
       if (readonlyToken) throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` can only modify a struct or class declaration");
       if (exportToken) throw new DiagnosticError(fileName, exportToken.location, "imports cannot be exported; export declarations from their defining module");
       if (internalToken) throw new DiagnosticError(fileName, internalToken.location, "imports cannot be internal; apply `internal` to declarations in their defining module");
+      rejectThreadAttribute(attribute, "an import");
       imports.push(parseImport());
     } else if (at("const")) {
+      rejectThreadAttribute(attribute, "a module constant");
       if (nativeCToken) throw new DiagnosticError(fileName, nativeCToken.location, "`c` cannot modify a module constant");
       if (readonlyToken) throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` cannot modify a module constant");
       const start = expect("const", "`const`").location;
@@ -1526,12 +1646,15 @@ export function parse(tokens: Token[], fileName: string): Program {
     } else if (at("identifier") && peek().text === "type") {
       if (nativeCToken) throw new DiagnosticError(fileName, nativeCToken.location, "`c` can only modify a function, struct, or enum declaration");
       if (readonlyToken) throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` can only modify a struct or class declaration");
+      rejectThreadAttribute(attribute, "a type alias; put it on the function type: `type Refresh = @thread(main) () => void;`");
       const declaration = parseTypeAlias();
       typeAliases.push(declaration);
       publish({ name: declaration.name, declarationKind: "type", location: (exportToken ?? internalToken)?.location ?? declaration.location });
     } else if (at("trait")) {
       if (nativeCToken) throw new DiagnosticError(fileName, nativeCToken.location, "`c` can only modify a function, struct, or enum declaration");
       if (readonlyToken) throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` can only modify a struct or class declaration");
+      // Trait thread affinity exists only in the native compiler.
+      rejectThreadAttribute(attribute, "a trait in Stage 0");
       const declaration = parseTrait();
       traits.push(declaration);
       publish({ name: declaration.name, declarationKind: "trait", location: (exportToken ?? internalToken)?.location ?? declaration.location });
@@ -1539,11 +1662,16 @@ export function parse(tokens: Token[], fileName: string): Program {
       if (nativeCToken && at("class")) {
         throw new DiagnosticError(fileName, nativeCToken.location, "`c class` is not supported; use a C-layout struct or an opaque exported handle");
       }
-      const declaration = parseAggregate(Boolean(readonlyToken), nativeCToken);
+      const declaration = typeThread(
+        parseAggregate(Boolean(readonlyToken), nativeCToken),
+        attribute,
+        nativeCToken ? null : fileThread,
+      );
       structs.push(declaration);
       publish({ name: declaration.name, declarationKind: declaration.kind, location: (exportToken ?? internalToken)?.location ?? declaration.location });
     } else if (at("enum")) {
       if (readonlyToken) throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` can only modify a struct or class declaration");
+      rejectThreadAttribute(attribute, "an enum");
       const declaration = parseEnum(nativeCToken);
       enums.push(declaration);
       publish({ name: declaration.name, declarationKind: "enum", location: (exportToken ?? internalToken)?.location ?? declaration.location });
@@ -1569,7 +1697,10 @@ export function parse(tokens: Token[], fileName: string): Program {
       if (readonlyToken) {
         throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` cannot modify a test declaration");
       }
-      functions.push(parseTest());
+      if (attribute?.value === "any") {
+        throw new DiagnosticError(fileName, attribute.location, "a test can only run on the main thread: `@thread(main)`");
+      }
+      functions.push(functionThread(parseTest(), attribute, fileThread));
     } else if (at("function") || at("async") || startsOptimizationMark()) {
       if (readonlyToken) throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` can only modify a struct or class declaration");
       if (nativeCToken && !exportToken && !internalToken) {
@@ -1580,7 +1711,7 @@ export function parse(tokens: Token[], fileName: string): Program {
       }
       const optimization = parseOptimizationMark();
       const isAsync = match("async");
-      const parsedFunction = parseFunction(false, isAsync);
+      const parsedFunction = functionThread(parseFunction(false, isAsync), attribute, nativeCToken ? null : fileThread);
       const parsed = optimization ? { ...parsedFunction, optimization } : parsedFunction;
       const declaration = nativeCToken
         ? {
@@ -1600,7 +1731,11 @@ export function parse(tokens: Token[], fileName: string): Program {
       throw new DiagnosticError(fileName, peek().location, "expected an import, export, internal, const, type, trait, struct, class, enum, function, or test declaration");
     }
   }
-  return { kind: "program", imports, exports, internals, constants, typeAliases, traits, structs, enums, functions };
+  const threadAttributes = tokens.some((token) => token.kind === "at");
+  return {
+    kind: "program", imports, exports, internals, constants, typeAliases, traits, structs, enums, functions,
+    ...(threadAttributes ? { threadAttributes } : {}),
+  };
 }
 
 function startsPrimary(kind: TokenKind | undefined): boolean {

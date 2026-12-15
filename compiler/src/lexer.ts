@@ -86,6 +86,7 @@ export type TokenKind =
   | "shiftLeft"
   | "shiftRight"
   | "tilde"
+  | "at"
   | "fatArrow"
   | "plus"
   | "minus"
@@ -439,6 +440,7 @@ export function lex(
       "|": "bitOr",
       "^": "bitXor",
       "~": "tilde",
+      "@": "at",
     };
     const pairedPunctuation: Record<string, TokenKind> = {
       "=>": "fatArrow",

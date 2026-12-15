@@ -87,6 +87,7 @@ export enum TokenKind {
   shiftLeft,
   shiftRight,
   tilde,
+  at,
   fatArrow,
   plus,
   minus,
@@ -255,6 +256,7 @@ function singleSymbolKind(byte: u8): Option<TokenKind> {
   if (byte == 124) return Option.some(TokenKind.bitOr);
   if (byte == 94) return Option.some(TokenKind.bitXor);
   if (byte == 126) return Option.some(TokenKind.tilde);
+  if (byte == 64) return Option.some(TokenKind.at);
   return Option.none;
 }
 
@@ -879,6 +881,7 @@ export function tokenKindName(kind: TokenKind): String {
     shiftLeft => "shiftLeft";
     shiftRight => "shiftRight";
     tilde => "tilde";
+    at => "at";
     fatArrow => "fatArrow";
     plus => "plus";
     minus => "minus";

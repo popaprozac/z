@@ -236,7 +236,7 @@ hostToolchainTest("tokenizes real Z source with checked UTF-8 operations and Tex
     generatorResult.stdout,
     "identifier answer\nidentifier value\n"
       + "summary bytes=27 lines=2 tokens=7 identifiers=2\n"
-      + "error 1:1 unexpected source byte 64\n",
+      + "error 1:1 unexpected source byte 35\n",
   );
   const nativeGenerator = spawnSync(
     process.execPath,
