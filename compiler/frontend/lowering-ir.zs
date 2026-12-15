@@ -738,6 +738,10 @@ export struct LoweredForeignResource {
   nativeTypeName: String;
   releaseName: String;
   handle: boolean;
+  // A shared handle: a copy calls retainName; a borrowed result calls
+  // sinkName when declared, else retainName.
+  retainName: String = "";
+  sinkName: String = "";
 }
 
 export struct LoweredObjCProtocolMethod {
@@ -858,6 +862,8 @@ function collectForeignResources(
         imported.resourceRelease.byteLength
       ),
       handle: imported.kind == LoweredTypeKind.foreignHandleType,
+      retainName: imported.resourceShare.copyBytes(0, imported.resourceShare.byteLength),
+      sinkName: imported.resourceSink.copyBytes(0, imported.resourceSink.byteLength),
     }));
   }
 }
@@ -1163,6 +1169,9 @@ struct LoweredImportedType {
   cxxMoveOnly: boolean = false;
   // Any C++ value type (copyable or move-only).
   cxxValue: boolean = false;
+  // A shared handle's `share` and `sink` functions.
+  resourceShare: String = "";
+  resourceSink: String = "";
 }
 
 struct LoweredGenericStructField {
@@ -5550,7 +5559,21 @@ function moduleTypeSharesOnTransfer(
   in type: LoweredType
 ): boolean {
   return (type.kind != LoweredTypeKind.mutexType && moduleTypeRetainsCapturedIdentity(type))
+    || importedHandleShares(importedTypes, type)
     || moduleOptionSharesPayload(program, importedTypes, type);
+}
+
+// A foreign handle whose type declares `share`: passing it on takes a
+// reference, as for an ARC class.
+function importedHandleShares(
+  in importedTypes: Array<LoweredImportedType>,
+  in type: LoweredType
+): boolean {
+  if (type.kind != LoweredTypeKind.foreignHandleType) return false;
+  for (const imported of importedTypes) {
+    if (imported.targetName == type.name && imported.resourceShare.byteLength > 0) return true;
+  }
+  return false;
 }
 
 // An Option of a shared value (an ARC class, a Weak, a function value, or a
@@ -21355,13 +21378,37 @@ function lowerExpressionNode(
         none => {}
       }
     }
-    return pushExpression(
+    const call = pushExpression(
       inout output,
       LoweredExpressionKind.directCall,
       resultMode,
       children,
       callLabels
     );
+    // A borrowed result of a shared handle type: take Z's own reference.
+    const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, index);
+    if (
+      resolutionIndex < evidence.callResolutions.length
+      && evidence.callResolutions[resolutionIndex].foreignResultAcquire
+    ) {
+      let handleType = copy evidence.callResolutions[resolutionIndex].returnType;
+      if (stringEndsWithBytes(handleType, " | null")) {
+        handleType = handleType.copyBytes(0, handleType.byteLength - 7);
+      }
+      const lowered = try lowerModuleTypeName(program, importedTypes, handleType);
+      let acquireLabels = Array<String>();
+      acquireLabels.push("acquire");
+      let acquireChildren = Array<usize>();
+      acquireChildren.push(call);
+      return pushExpression(
+        inout output,
+        LoweredExpressionKind.retainValue,
+        lowered.name,
+        acquireChildren,
+        acquireLabels
+      );
+    }
+    return call;
   }
   if (tree.nodes[index].kind == ExpressionKind.indexExpression) {
     if (tree.nodes[index].children.length != 2) {
@@ -39456,6 +39503,14 @@ function importedTypesForModule(
               variants: Array<LoweredVariant>(),
               payloadBearing: false,
               underlyingType: "",
+              resourceShare: signature.foreignResourceShare.copyBytes(
+                0,
+                signature.foreignResourceShare.byteLength
+              ),
+              resourceSink: signature.foreignResourceSink.copyBytes(
+                0,
+                signature.foreignResourceSink.byteLength
+              ),
             }));
           } else if (
             symbol.kind == ModuleSymbolKind.structSymbol

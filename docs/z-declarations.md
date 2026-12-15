@@ -254,7 +254,7 @@ still use the Stage-0 compiler.
 | `lifetime name;` | Name runtime-owned native storage whose validity can span several values or calls | Compile-time-only `.zd` identity. It emits no storage and is not ordinary Z lifetime syntax |
 | `export function name(...)` | Refine an existing native function | Name, parameter count/order, and native types come from Clang. Native names keep their header spelling even when it is a Z keyword, such as `scope: _` or `in in: _` |
 | `export function Type.method(...)` | Refine an existing Objective-C method | The class, selector base name, parameter names, and types must match Clang; static and instance methods share this declaration shape |
-| `export type Name { ... }` | Refine an existing C record resource or C++/generated value type | C resources use `move; deinit release;`; Clang proves C++ lifecycle operations |
+| `export type Name { ... }` | Refine an existing C record resource, shared handle, or C++/generated value type | C resources use `move; deinit release;`; shared handles use `share retain; deinit release;` (see Shared handles); Clang proves C++ lifecycle operations |
 | `discriminant tag { ... }` in a C union type | Define the native tag member used for checked borrowed matching | The target must be an imported union and `tag` must be an integer scalar or nominal enum member |
 | `variant name { member payload; when CONSTANT; }` | Map one or more native tag constants to one Z match variant and active union member | Constants and the cleanup-free struct member are verified against the header. A pointer-bearing member is exposed only as a view-only record: safe fields remain readable, raw pointers remain hidden, and only contracted projections are added |
 | `variant name { when CONSTANT; }` | Map a tag-only native event to a payloadless Z match variant | No union member becomes readable in that arm |
@@ -272,9 +272,11 @@ still use the Stage-0 compiler.
 | `move name: _` | Transfer ownership into the native call | C by-value resource, C++ rvalue/owned parameter, or escaping callback, when the full contract proves it |
 | `view cstring` | Borrowed native text tied to the supported input owner | Copies explicitly when converted to owned Z `String` |
 | `deinit release;` | Associate owned storage with its exact cleanup operation | Meaning depends on whether it appears on a result, output, callback, or type |
-| `owned;` in a function result block | Return a new unique C value-resource owner | The return must be a record classified by `export type`; Z schedules its named cleanup |
-| `borrowed;` in a function result block | Return runtime-owned C resource storage without cleanup | C value resources and exact header-derived opaque pointer identities become lexical non-escaping views: no fields, collections, enum payloads, captures, returns, consuming calls, or owned `Option` lifting |
+| `owned;` in a function result block | Return a new unique C value-resource owner, or a shared handle reference the caller owns | The return must be a record classified by `export type`, or a shared handle; Z schedules its named cleanup |
+| `borrowed;` in a function result block | Return runtime-owned C resource storage without cleanup | C value resources and exact header-derived opaque pointer identities become lexical non-escaping views: no fields, collections, enum payloads, captures, returns, consuming calls, or owned `Option` lifting. A shared handle instead becomes an owned value that takes its own reference |
 | `borrowed from owner;` in a function result block | Return a non-owning C pointer whose lifetime is tied to one input handle | `owner` must name a non-null immutable `in` pointer parameter. Z may preserve the result as `view T` or `Option<view T>` while preventing the owner from moving or dying first |
+| `share retain;` in an `export type` block | Make `T *` a reference-counted handle that a copy shares by taking a reference | `retain` takes one pointer, typed or `void *`; the type also names its release with `deinit` |
+| `sink take;` in an `export type` block | Take a floating reference when a `borrowed;` result arrives | Requires `share`; without it a borrowed result takes a reference with `share` |
 | `project field: view cstring { borrowed from lifetime; }` in an `export type` block | Expose one otherwise-hidden `const char *` record field as a non-null borrowed text view | Clang proves the field and pointer shape; the declaration names the native lifetime that keeps its bytes valid |
 | `project field: view cstring \| null { borrowed from lifetime; }` in an `export type` block | Expose one otherwise-hidden nullable `const char *` field | Access produces `view cstring | null`; null must be narrowed and persistence requires `String.from(view)` |
 | `invalidates owner;` in a function contract block | Declare that the native call may invalidate outstanding views derived from one input handle | `owner` must name a non-null immutable `in` pointer parameter. The call is rejected while any such view is live; the native ABI remains the original `T *`, not `T **` |
@@ -438,7 +440,7 @@ released—but its owner is determined by location:
 | --- | --- | --- |
 | Function result block | Returned native handle | `(): _ \| null { deinit vendor_close; }` |
 | `out` parameter block | Handle written into caller storage | `out handle: _ \| null { deinit vendor_close; }` |
-| `export type` block | C++/generated value storage | `export type Lease { move; deinit; }` |
+| `export type` block | C++/generated value storage, or every reference to a shared handle | `export type Lease { move; deinit; }` |
 | C `callback` block | Escaping callback environment | `deinit release;` names the native destroy-callback parameter; ARC-owned Objective-C blocks omit it |
 | `thread` block | Cross-thread destruction permission | `deinit;` has no name because the ordinary owner already carries its destructor |
 
@@ -464,6 +466,53 @@ declare module "CoreText/CoreText.h" {
   export function CTFontManagerRegisterFontsForURL(in fontURL: _, scope: _, error: null): _;
 }
 ```
+
+## Shared handles
+
+A reference-counted C object, such as a GObject, is declared once by its type.
+Its values are ordinary owned Z values: they can be copied, stored in fields
+and collections, and passed on. Each copy takes a reference, and each owner
+releases its own:
+
+```zs
+declare module "gtk/gtk.h" {
+  export type GtkWidget {
+    share g_object_ref;
+    sink g_object_ref_sink;
+    deinit g_object_unref;
+  }
+  export function gtk_label_new(str: _): _ {
+    borrowed;
+  }
+  export function gtk_widget_get_parent(in widget: _): _ | null {
+    borrowed;
+  }
+  export function gtk_widget_set_visible(in widget: _, visible: _): _;
+}
+```
+
+- `share` names the function that takes another reference. Z calls it for
+  each copy.
+- `deinit` names the release. Z calls it when an owner is dropped.
+- `sink` is optional. It names the function that takes a floating reference,
+  as `g_object_ref_sink` does: a floating reference becomes the caller's own,
+  and any other gets a new reference.
+- Each takes one pointer, either the handle's own C type or an untyped
+  `void *` such as GLib's `gpointer`. A result is ignored.
+
+C does not say whether a result carries a reference for the caller, so every
+result of a shared type declares it:
+
+| Result fact | C convention | Z behavior |
+| --- | --- | --- |
+| `owned;` | The caller owns a reference ("transfer full") | Z adopts it |
+| `borrowed;` | Another owner holds the reference ("transfer none"), including a floating reference | Z takes its own, with `sink` when the type declares it, else `share` |
+
+A shared result without one of them is an error, and so is `deinit` on the
+result, since the type names the release. An `in` parameter borrows the
+handle for the call without taking a reference. A shared type accepts only
+`share`, `sink`, `deinit`, and `on thread.main`. A shared handle cannot yet be
+produced through an `out` parameter or held in an async function's frame.
 
 ## Ordinary byte buffers
 
@@ -595,6 +644,7 @@ These are semantic mappings, not textual rewrites:
 | C mutable `T *` input | `inout value: _` | Exclusive mutable call borrow |
 | C `T **` output | `out value: _` plus optional `deinit` | Definitely initialized owned result |
 | C opaque returned handle | Return `_ \| null { deinit close; }` | Nullable owned handle with deterministic cleanup |
+| C reference-counted object (GObject) | `export type T { share ref; sink ref_sink; deinit unref; }` plus `owned;` or `borrowed;` results | Copyable owned handle: each copy takes a reference, each owner releases one |
 | C pointer typedef handle (`CFStringRef`, `CGContextRef`) | Return `_ \| null { deinit CFRelease; }` | The typedef names the Z handle; other spellings of the same C pointer type, including `T *` outputs, are the same handle |
 | C borrowed opaque handle | Return `_ \| null { borrowed; }` | Exact header-derived pointer identity as a nullable local view; null-check and pass to `in`, but do not store, capture, return, consume, or lift into owned `Option` storage |
 | C child pointer borrowed from a handle | Return `_ \| null { borrowed from owner; }` | Owner-provenanced nullable view; it may be forwarded as `Option<view T>`, while the owner remains immovable and live for every use |

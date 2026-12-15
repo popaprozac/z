@@ -1256,12 +1256,34 @@ export function typeIsNativeObjCReference(
   };
 }
 
+// A foreign handle whose .zd type declares `share`: a reference-counted
+// identity that ordinary use shares by taking another reference, as an
+// Objective-C object does.
+export function typeIsSharedForeignHandle(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  let actual = transparentTypeName(modules, moduleIndex, typeName);
+  const nullableTarget = nullableTargetType(actual);
+  if (nullableTarget.byteLength > 0) actual = nullableTarget;
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignKind == "handle"
+        && signature.foreignResourceShare.byteLength > 0;
+      none => false;
+    }
+    none => false;
+  };
+}
+
 export function typeMovesOnOwnedUse(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in typeName: String
 ): boolean {
-  if (typeIsNativeObjCReference(modules, moduleIndex, typeName)) return false;
+  if (
+    typeIsNativeObjCReference(modules, moduleIndex, typeName)
+    || typeIsSharedForeignHandle(modules, moduleIndex, typeName)
+  ) return false;
   let managedType = typeName.copyBytes(0, typeName.byteLength);
   const nullableTarget = nullableTargetType(typeName);
   if (nullableTarget.byteLength > 0) {
@@ -1635,6 +1657,7 @@ export function typeSharesOnAssignment(
   if (actual != typeName) return typeSharesOnAssignment(modules, moduleIndex, actual);
   if (
     typeIsNativeObjCReference(modules, moduleIndex, actual)
+    || typeIsSharedForeignHandle(modules, moduleIndex, actual)
     || stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "SyncSender<")
@@ -1686,6 +1709,7 @@ export function typeSupportsExplicitCopy(
   // sharing: the copy is a new reference to the same object, never a clone.
   if (
     typeIsNativeObjCReference(modules, moduleIndex, actual)
+    || typeIsSharedForeignHandle(modules, moduleIndex, actual)
     || stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "SyncSender<")

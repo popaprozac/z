@@ -141,9 +141,9 @@ The outer `move` and `deinit` describe ordinary value lifetime. Inside
 native facts: Z verifies their shape and enforces them, but cannot prove a
 vendor library's thread guarantees from its ABI. The first executable tier
 requires both facts and supports move-only C++ RAII values plus owned C handles.
-`share` is reserved and parsed for a future retained/shared native identity; it
-is rejected at `thread.spawn` until a concrete retain/release representation is
-available.
+`share` inside `thread` is reserved and parsed for native identity shared
+across threads; it is rejected at `thread.spawn`. A type-level `share` (Shared
+handles in `docs/z-declarations.md`) counts references on one thread.
 
 The move-only tier covers direct synchronous locals, owned parameters and
 returns, whole Z value structs, dynamic arrays, named enum payloads, and
