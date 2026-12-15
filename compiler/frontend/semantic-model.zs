@@ -363,6 +363,8 @@ export struct ModuleForeignArgument {
   thread: String;
   // A C callback adapter's native signature (NativeForeignCallbackContract).
   adapter: String = "";
+  // The string argument that chooses this declaration of the function.
+  literal: String = "";
 }
 
 export enum ModuleSymbolKind {

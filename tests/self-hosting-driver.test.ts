@@ -1660,20 +1660,18 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
   assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "number\nstring\nclass\nmethod number\nmethod class\n");
+  // An async frame awaits a function value held in a parameter or local,
+  // generic or not. Stage 0 refuses named async function values here.
+  const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(functionValueRun.status, 0, functionValueRun.stderr);
+  assert.equal(functionValueRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "last 4\n12\nhi!!\n11\nok failed no input\n");
   // What a native async frame cannot do yet is a located error, in generic
-  // code too: awaiting a function value, and an async block closure in a
-  // generic function (both once stopped with an internal compiler error).
+  // code too: an async block closure in a generic function (once stopped with
+  // an internal compiler error).
   const frameLimit = resolve(directory, "frame-limit.zs");
   for (const [source, message] of [
-    [[
-      'import { scheduler } from "std/async";',
-      'import { thread } from "std/thread";',
-      "async function b<T>(run: async (in x: T) => T on thread.main, value: T): void on thread.main {",
-      "  const got = await run(in value);",
-      "}",
-      "async function double(in x: i32): i32 on thread.main { await scheduler.yield(); return x * 2; }",
-      "async function main(): i32 { await b<i32>(double, 2); return 0; }",
-    ], '4:21: error[Z0700]: native async frame cannot await the function value "run" yet; it awaits named functions and methods'],
     [[
       'import { TaskScope } from "std/async";',
       'import { thread } from "std/thread";',
@@ -3909,6 +3907,44 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(result.status, 1, `${declaration}: ${result.stderr}`);
     assert.match(result.stderr, message, declaration);
     assert.doesNotMatch(result.stderr, /internal compiler error/, declaration);
+  }
+  // Declarations of one C function chosen by a string argument, as GObject
+  // signals: the literal picks the instance and handler types.
+  const signalRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-signal-overloads.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(signalRun.status, 0, signalRun.stderr);
+  assert.equal(signalRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "14 23 2\n");
+  const signalProject = resolve(directory, "signal-overload-errors");
+  mkdirSync(signalProject);
+  const signalHeader = "native-c-callback-signal-overloads.h";
+  copyFileSync(resolve(projectRoot, `tests/fixtures/${signalHeader}`), resolve(signalProject, signalHeader));
+  const signalDeclarations = readFileSync(resolve(projectRoot, `tests/fixtures/${signalHeader}.zd`), "utf8");
+  for (const [declarations, call, message] of [
+    [signalDeclarations, 'native.z_so_signal_connect(button, "destroy", move (b) => {}, 0);',
+      /main\.zs:4:\d+: error\[Z0803\]: a call to "z_so_signal_connect" chooses its declaration by a string literal: one of "clicked", "close-request"/],
+    [signalDeclarations, 'const name = "clicked";\n  native.z_so_signal_connect(button, name, move (b) => {}, 0);',
+      /error\[Z0803\]: a call to "z_so_signal_connect" chooses its declaration by a string literal/],
+    [signalDeclarations, 'native.z_so_signal_connect(native.z_so_window(), "clicked", move (b) => {}, 0);',
+      /error: expected native\.ZSoButton, found view native\.ZSoWindow/],
+    [signalDeclarations.replace('"close-request"', '"clicked"'), "native.z_so_emit_clicked();",
+      /error: two declarations of "z_so_signal_connect" take "clicked" for "detailed_signal"/],
+    [signalDeclarations.replace('detailed_signal: "close-request"', "detailed_signal: _"), "native.z_so_emit_clicked();",
+      /error: declarations of "z_so_signal_connect" must choose by the same string-literal parameter/],
+    [signalDeclarations.replace("in button: _): _;", "in button: ZSoWindow): _;"), "native.z_so_emit_clicked();",
+      /error: handle-typed parameter "button" requires a C void \* parameter, found ZSoButton \*/],
+    [signalDeclarations.replace("flags: _): _ {", 'flags: "x"): _ {'), "native.z_so_emit_clicked();",
+      /error: string-literal parameter "flags" requires C text, found int32_t/],
+  ] as const) {
+    writeFileSync(resolve(signalProject, `${signalHeader}.zd`), declarations);
+    writeFileSync(resolve(signalProject, "main.zs"),
+      `import native from "./${signalHeader}";\nfunction main(): i32 {\n  const button = native.z_so_button();\n  ${call}\n  return 0;\n}\n`);
+    const result = spawnSync(driver, ["check", resolve(signalProject, "main.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${call}: ${result.stderr}`);
+    assert.match(result.stderr, message, call);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, call);
   }
   // The borrowed handle lives for one invocation: it cannot be stored or
   // captured by an escaping closure.

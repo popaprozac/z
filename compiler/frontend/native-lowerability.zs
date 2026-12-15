@@ -3929,6 +3929,11 @@ function nativeYieldFrameStorageSupported(
   if (nullable.byteLength > 0) {
     return nativeYieldFrameStorageSupported(modules, graph, moduleIndex, nullable, visiting);
   }
+  // A function value owns a retained context and releases it as a frame owner.
+  match (nativeFunctionSignature(name)) {
+    some(_) => return true;
+    none => {}
+  }
   // A fixed array is inline storage of its elements.
   match (fixedArrayShape(name)) {
     some(shape) => return nativeYieldFrameStorageSupported(modules, graph, moduleIndex, shape.elementType, visiting);
@@ -4035,42 +4040,6 @@ function validateNativeChannelExpression(
   }
 }
 
-// A frame awaits a named function or method; awaiting a function value held
-// in a parameter or local (`await run(x)`) is not executable in it yet.
-function validateFrameAwaitTargets(
-  in path: String,
-  in declaration: FunctionDeclaration
-): void throws ModuleResolveError {
-  let names = Array<String>();
-  for (const parameter of declaration.parameters) { names.push(copy parameter.name); }
-  for (const statement of declaration.body.nodes) {
-    if (statement.kind == StatementKind.variableStatement) names.push(copy statement.name);
-  }
-  for (const statement of declaration.body.nodes) {
-    match (in statement.expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => {
-          for (const node of tree.nodes) {
-            if (node.kind != ExpressionKind.awaitExpression || node.children.length != 1) continue;
-            const call = view tree.nodes[node.children[0]];
-            if (call.kind != ExpressionKind.callExpression || call.children.length == 0) continue;
-            const callee = view tree.nodes[call.children[0]];
-            if (callee.kind != ExpressionKind.identifierExpression) continue;
-            for (const name of names) {
-              if (name != callee.value) continue;
-              throw loweringBoundary(path, "Z0700",
-                `native async frame cannot await the function value "${callee.value}" yet; it awaits named functions and methods`,
-                callee.line, callee.column, callee.value.byteLength);
-            }
-          }
-        }
-        none => {}
-      }
-      none => {}
-    }
-  }
-}
-
 // A generic template's types that name its type parameters have no storage
 // until an instance gives them one, so the template check leaves them out.
 function validateYieldFrameStorage(
@@ -4093,7 +4062,6 @@ function validateYieldFrameStorage(
     }
     none => {}
   }
-  try validateFrameAwaitTargets(path, declaration);
   for (const parameter of declaration.parameters) {
     // A borrowed parameter is a pointer in the frame; its value stays put.
     // A Slice parameter views caller storage the suspended caller keeps alive.
@@ -4141,13 +4109,31 @@ function validateYieldFrameStorage(
       if (!matches) continue;
       if (typeMentionsAnyParameter(binding.typeName, typeParameters)) continue;
       const visiting = Array<String>();
-      if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)) {
+      // A closure without `move` borrows its environment, which the frame
+      // cannot hold across a suspension; a moved closure owns it.
+      if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)
+        || (statement.kind == StatementKind.variableStatement && initializesBorrowingClosure(statement))) {
         throw loweringBoundary(path, "Z0700",
           `native yield-frame local "${binding.name}" requires supported owned frame storage; borrowed views and other native storage remain outside this tier`,
           binding.line, binding.column, binding.name.byteLength);
       }
     }
   }
+}
+
+function initializesBorrowingClosure(in statement: Statement): boolean {
+  match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        if (tree.root >= tree.nodes.length) return false;
+        return tree.nodes[tree.root].kind == ExpressionKind.closureExpression
+          && tree.nodes[tree.root].value != "move";
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return false;
 }
 
 // An await the frame hoists ahead of its statement holds its result in a
