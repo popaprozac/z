@@ -6796,6 +6796,12 @@ function selectForeignOverload(
   let tied = false;
   let bestScore: usize = 0;
   let bestIndex = modules[owner].symbols.length;
+  // Declarations chosen by a string argument, such as a signal name: the
+  // literals they take, and the one this call's literal chose.
+  let literals = Array<String>();
+  let literalChosen = false;
+  let literalError = Option<ModuleResolveError>.none;
+  let literalNode = callIndex;
   let candidateIndex: usize = 0;
   while (candidateIndex < modules[owner].symbols.length) {
     const candidate = view modules[owner].symbols[candidateIndex];
@@ -6803,6 +6809,24 @@ function selectForeignOverload(
       candidateIndex = candidateIndex + 1;
       continue;
     }
+    let literalMatches = true;
+    let literalCandidate = false;
+    for (const argument of candidate.foreignArguments) {
+      if (argument.literal.byteLength == 0) continue;
+      literalCandidate = true;
+      literals.push(argument.literal.copyBytes(0, argument.literal.byteLength));
+      if (argument.source < argumentNodes.length) literalNode = argumentNodes[argument.source];
+      if (
+        argument.source >= argumentNodes.length
+        || tree.nodes[argumentNodes[argument.source]].kind != ExpressionKind.stringExpression
+        || tree.nodes[argumentNodes[argument.source]].value != argument.literal
+      ) literalMatches = false;
+    }
+    if (!literalMatches) {
+      candidateIndex = candidateIndex + 1;
+      continue;
+    }
+    if (literalCandidate) literalChosen = true;
     match (in candidate.functionSignature) {
       some(signature) => {
         const callable = rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature);
@@ -6826,12 +6850,36 @@ function selectForeignOverload(
               bestIndex = candidateIndex;
             } else if (score == bestScore) tied = true;
           }
-          failure(_) => {}
+          failure(error) => {
+            if (literalCandidate) literalError = Option.some(error);
+          }
         }
       }
       none => {}
     }
     candidateIndex = candidateIndex + 1;
+  }
+  if (!matched && literals.length > 0) {
+    match (literalError) {
+      some(error) => throw error;
+      none => {}
+    }
+    if (!literalChosen) {
+      let declared = TextBuffer();
+      let first = true;
+      for (const literal of literals) {
+        if (!first) declared.append(", ");
+        first = false;
+        const quoted = `"${literal}"`;
+        declared.append(quoted);
+      }
+      const choices = declared.finish();
+      throw codedModuleResolutionError(
+        ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+        `a call to "${qualifiedName}" chooses its declaration by a string literal: one of ${choices}`,
+        tree.nodes[literalNode].line, tree.nodes[literalNode].column, 1
+      );
+    }
   }
   const role = view modules[owner].symbols[found.symbolIndex].foreignMemberRole;
   const subject = role == "constructor"
