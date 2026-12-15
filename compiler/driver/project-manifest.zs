@@ -1,5 +1,6 @@
 import fs from "std/fs";
 import { TextBuffer } from "std/text";
+import { compilerHostPlatform } from "./host-platform.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -37,6 +38,16 @@ export struct NativeGeneratedCallAdapter {
   adapterExport: String;
 }
 
+// One platform's native requirements under `platforms` in `target` or
+// `library.native`; they join the common ones when building for it.
+export struct NativePlatformEntry {
+  platform: String;
+  includeDirectories: Array<String>;
+  linkDirectories: Array<String>;
+  linkLibraries: Array<String>;
+  linkFrameworks: Array<String>;
+}
+
 export struct NativeProjectConfig {
   manifestPath: Option<String>;
   directory: String;
@@ -68,6 +79,8 @@ export struct NativeProjectConfig {
   linkLibraries: Array<String>;
   linkFrameworks: Array<String>;
   hasSwiftTarget: boolean;
+  targetPlatforms: Array<NativePlatformEntry> = Array<NativePlatformEntry>();
+  libraryPlatforms: Array<NativePlatformEntry> = Array<NativePlatformEntry>();
 }
 
 struct JsonCursor {
@@ -254,6 +267,8 @@ function parseLibraryNative(
       );
     } else if (key == "link") {
       try parseLibraryNativeLink(inout cursor, inout config);
+    } else if (key == "platforms") {
+      config.libraryPlatforms = try parsePlatforms(inout cursor, "library.native.platforms");
     } else {
       throw jsonError(
         cursor,
@@ -721,6 +736,133 @@ function parseLink(
   }
 }
 
+function parsePlatforms(
+  inout cursor: JsonCursor,
+  in field: String
+): Array<NativePlatformEntry> throws String {
+  let entries = Array<NativePlatformEntry>();
+  try expectByte(inout cursor, 123, `an object for ${field}`);
+  skipWhitespace(inout cursor);
+  if (
+    cursor.offset < cursor.source.byteLength
+    && cursor.source.byteAt(cursor.offset) == 125
+  ) {
+    cursor.offset = cursor.offset + 1;
+    return entries;
+  }
+  while (true) {
+    const platform = try parseJsonString(inout cursor);
+    try expectByte(inout cursor, 58, "\":\"");
+    if (platform != "macos" && platform != "linux" && platform != "windows") {
+      throw jsonError(
+        cursor,
+        `z.json ${field} contains unknown platform "${platform}"; use "macos", "linux", or "windows"`
+      );
+    }
+    for (const existing of entries) {
+      if (existing.platform == platform) {
+        throw jsonError(cursor, `z.json ${field} lists "${platform}" twice`);
+      }
+    }
+    let entry = NativePlatformEntry({
+      platform: copy platform,
+      includeDirectories: Array<String>(),
+      linkDirectories: Array<String>(),
+      linkLibraries: Array<String>(),
+      linkFrameworks: Array<String>(),
+    });
+    try parsePlatformEntry(inout cursor, inout entry, `${field}.${platform}`);
+    entries.push(entry);
+    skipWhitespace(inout cursor);
+    if (
+      cursor.offset < cursor.source.byteLength
+      && cursor.source.byteAt(cursor.offset) == 44
+    ) {
+      cursor.offset = cursor.offset + 1;
+      continue;
+    }
+    try expectByte(inout cursor, 125, "\"}\"");
+    break;
+  }
+  return entries;
+}
+
+function parsePlatformEntry(
+  inout cursor: JsonCursor,
+  inout entry: NativePlatformEntry,
+  in field: String
+): void throws String {
+  try expectByte(inout cursor, 123, `an object for ${field}`);
+  skipWhitespace(inout cursor);
+  if (
+    cursor.offset < cursor.source.byteLength
+    && cursor.source.byteAt(cursor.offset) == 125
+  ) {
+    cursor.offset = cursor.offset + 1;
+    return;
+  }
+  while (true) {
+    const key = try parseJsonString(inout cursor);
+    try expectByte(inout cursor, 58, "\":\"");
+    if (key == "includeDirectories") {
+      entry.includeDirectories = try parseStringArray(inout cursor, `${field}.includeDirectories`);
+    } else if (key == "link") {
+      try parsePlatformLink(inout cursor, inout entry, `${field}.link`);
+    } else {
+      throw jsonError(cursor, `z.json ${field} contains unknown field "${key}"`);
+    }
+    skipWhitespace(inout cursor);
+    if (
+      cursor.offset < cursor.source.byteLength
+      && cursor.source.byteAt(cursor.offset) == 44
+    ) {
+      cursor.offset = cursor.offset + 1;
+      continue;
+    }
+    try expectByte(inout cursor, 125, "\"}\"");
+    return;
+  }
+}
+
+function parsePlatformLink(
+  inout cursor: JsonCursor,
+  inout entry: NativePlatformEntry,
+  in field: String
+): void throws String {
+  try expectByte(inout cursor, 123, `an object for ${field}`);
+  skipWhitespace(inout cursor);
+  if (
+    cursor.offset < cursor.source.byteLength
+    && cursor.source.byteAt(cursor.offset) == 125
+  ) {
+    cursor.offset = cursor.offset + 1;
+    return;
+  }
+  while (true) {
+    const key = try parseJsonString(inout cursor);
+    try expectByte(inout cursor, 58, "\":\"");
+    if (key == "directories") {
+      entry.linkDirectories = try parseStringArray(inout cursor, `${field}.directories`);
+    } else if (key == "libraries") {
+      entry.linkLibraries = try parseStringArray(inout cursor, `${field}.libraries`);
+    } else if (key == "frameworks") {
+      entry.linkFrameworks = try parseStringArray(inout cursor, `${field}.frameworks`);
+    } else {
+      throw jsonError(cursor, `z.json ${field} contains unknown field "${key}"`);
+    }
+    skipWhitespace(inout cursor);
+    if (
+      cursor.offset < cursor.source.byteLength
+      && cursor.source.byteAt(cursor.offset) == 44
+    ) {
+      cursor.offset = cursor.offset + 1;
+      continue;
+    }
+    try expectByte(inout cursor, 125, "\"}\"");
+    return;
+  }
+}
+
 function parseRuntime(
   inout cursor: JsonCursor,
   inout config: NativeProjectConfig
@@ -806,6 +948,8 @@ function parseTarget(
       try parseRuntime(inout cursor, inout config);
     } else if (key == "link") {
       try parseLink(inout cursor, inout config);
+    } else if (key == "platforms") {
+      config.targetPlatforms = try parsePlatforms(inout cursor, "target.platforms");
     } else if (key == "swift") {
       config.hasSwiftTarget = true;
       try skipJsonValue(inout cursor);
@@ -1233,15 +1377,74 @@ function appendPackageIdentity(
   }));
 }
 
+// The entries for the platform being built join the common requirements, so
+// only that platform's directories must exist here. Frameworks are Apple's, so
+// one listed for another platform, or listed in common for a build that is not
+// Apple's, is this manifest's error rather than the linker's.
+function applyPlatformEntries(
+  inout config: NativeProjectConfig,
+  in manifestPath: String,
+  in platform: String
+): void throws String {
+  const targetEntries = copy config.targetPlatforms;
+  for (const entry of targetEntries) {
+    try requireAppleFrameworks(entry, manifestPath, "target.platforms");
+    if (entry.platform != platform) continue;
+    const field = `target.platforms.${platform}`;
+    const includes = try resolveDirectories(entry.includeDirectories, config.directory, manifestPath,
+      `${field}.includeDirectories`);
+    appendUniqueStrings(inout config.includeDirectories, includes);
+    const linkDirectories = try resolveDirectories(entry.linkDirectories, config.directory, manifestPath,
+      `${field}.link.directories`);
+    appendUniqueStrings(inout config.linkDirectories, linkDirectories);
+    appendUniqueStrings(inout config.linkLibraries, entry.linkLibraries);
+    appendUniqueStrings(inout config.linkFrameworks, entry.linkFrameworks);
+  }
+  const libraryEntries = copy config.libraryPlatforms;
+  for (const entry of libraryEntries) {
+    try requireAppleFrameworks(entry, manifestPath, "library.native.platforms");
+    if (entry.platform != platform) continue;
+    const field = `library.native.platforms.${platform}`;
+    const includes = try resolveDirectories(entry.includeDirectories, config.directory, manifestPath,
+      `${field}.includeDirectories`);
+    appendUniqueStrings(inout config.libraryIncludeDirectories, includes);
+    const linkDirectories = try resolveDirectories(entry.linkDirectories, config.directory, manifestPath,
+      `${field}.link.directories`);
+    appendUniqueStrings(inout config.libraryLinkDirectories, linkDirectories);
+    appendUniqueStrings(inout config.libraryLinkLibraries, entry.linkLibraries);
+    appendUniqueStrings(inout config.libraryLinkFrameworks, entry.linkFrameworks);
+  }
+  if (platform == "macos") return;
+  if (config.linkFrameworks.length > 0) {
+    throw `${manifestPath}:1:1: error: z.json target.link.frameworks lists "${config.linkFrameworks[0]}", but frameworks exist only on Apple platforms and this build is for ${platform}; list it under target.platforms.macos.link.frameworks`;
+  }
+  if (config.libraryLinkFrameworks.length > 0) {
+    throw `${manifestPath}:1:1: error: z.json library.native.link.frameworks lists "${config.libraryLinkFrameworks[0]}", but frameworks exist only on Apple platforms and this build is for ${platform}; list it under library.native.platforms.macos.link.frameworks`;
+  }
+}
+
+function requireAppleFrameworks(
+  in entry: NativePlatformEntry,
+  in manifestPath: String,
+  in field: String
+): void throws String {
+  if (entry.platform == "macos") return;
+  if (entry.linkFrameworks.length > 0) {
+    throw `${manifestPath}:1:1: error: z.json ${field}.${entry.platform}.link.frameworks lists "${entry.linkFrameworks[0]}", but frameworks exist only on Apple platforms; list it under ${field}.macos.link.frameworks`;
+  }
+}
+
 function validateProjectConfigRecursive(
   inout config: NativeProjectConfig,
-  in ancestors: Array<String>
+  in ancestors: Array<String>,
+  in platform: String
 ): void throws String {
   let manifestPath = "";
   match (in config.manifestPath) {
     some(path) => manifestPath = copy path;
     none => return;
   }
+  try applyPlatformEntries(inout config, manifestPath, platform);
   config.includeDirectories = try resolveDirectories(
     config.includeDirectories,
     config.directory,
@@ -1422,7 +1625,7 @@ function validateProjectConfigRecursive(
     if (actualName != dependency.name) {
       throw `${manifestPath}:1:1: error: z.json dependency "${dependency.name}" points to package "${actualName}"`;
     }
-    try validateProjectConfigRecursive(inout dependencyConfig, active);
+    try validateProjectConfigRecursive(inout dependencyConfig, active, platform);
     for (const identity of dependencyConfig.packageIdentities) {
       appendPackageIdentity(inout config, identity);
     }
@@ -1520,10 +1723,10 @@ function validateProjectConfigRecursive(
     none => throw `${manifestPath}:1:1: error: z.json ${config.targetKind} target requires target.entry`;
   }
 
-  let platform = "";
+  let configuredPlatform = "";
   let minimumVersion = "";
   match (in config.platform) {
-    some(value) => platform = normalizedPlatform(value);
+    some(value) => configuredPlatform = normalizedPlatform(value);
     none => {}
   }
   match (in config.minimumVersion) {
@@ -1531,16 +1734,16 @@ function validateProjectConfigRecursive(
     none => {}
   }
   if (
-    (platform.byteLength == 0 && minimumVersion.byteLength > 0)
-    || (platform.byteLength > 0 && minimumVersion.byteLength == 0)
+    (configuredPlatform.byteLength == 0 && minimumVersion.byteLength > 0)
+    || (configuredPlatform.byteLength > 0 && minimumVersion.byteLength == 0)
   ) {
     throw `${manifestPath}:1:1: error: z.json target.platform and target.minimumVersion must be specified together`;
   }
   if (minimumVersion.byteLength > 0 && !validVersion(minimumVersion)) {
     throw `${manifestPath}:1:1: error: z.json target.minimumVersion must be a numeric version such as "13.0"`;
   }
-  if (platform.byteLength > 0) {
-    config.platform = Option.some(platform);
+  if (configuredPlatform.byteLength > 0) {
+    config.platform = Option.some(configuredPlatform);
   }
 }
 
@@ -1548,7 +1751,12 @@ function validateProjectConfig(
   inout config: NativeProjectConfig
 ): void throws String {
   const ancestors = Array<String>();
-  try validateProjectConfigRecursive(inout config, ancestors);
+  // Dependencies are built for the same platform as the project.
+  const platform = match (in config.platform) {
+    some(value) => normalizedPlatform(value);
+    none => compilerHostPlatform();
+  };
+  try validateProjectConfigRecursive(inout config, ancestors, platform);
 }
 
 function parseGeneratedModuleDeclaration(

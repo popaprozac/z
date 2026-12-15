@@ -7738,6 +7738,76 @@ test("builds manifest and package projects through the standalone native driver"
     { encoding: "utf8" },
   );
   assert.equal(manifestFileCheck.status, 0, manifestFileCheck.stderr);
+  // Per-platform native requirements (native only): the entry for the platform
+  // being built joins the common ones, in a dependency's library.native too.
+  // The other platforms' entries name directories and libraries that do not
+  // exist, so applying one would fail the build.
+  const platformsHost = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+  const platformsProject = resolve(directory, "platforms-project");
+  const platformsDependency = resolve(platformsProject, "dep");
+  mkdirSync(resolve(platformsProject, "lib"), { recursive: true });
+  mkdirSync(resolve(platformsDependency, "lib"), { recursive: true });
+  for (const [folder, name, value] of [[platformsProject, "zplatform", 40], [platformsDependency, "zplatformdep", 2]] as const) {
+    const source = resolve(folder, `${name}.c`);
+    const object = resolve(folder, `${name}.o`);
+    writeFileSync(source, `int ${name}_value(void) { return ${value}; }\n`);
+    const compiled = spawnSync("clang", ["-c", source, "-o", object], { encoding: "utf8" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const archived = spawnSync("ar", ["rcs", resolve(folder, "lib", `lib${name}.a`), object], { encoding: "utf8" });
+    assert.equal(archived.status, 0, archived.stderr);
+  }
+  const platformEntries = (real: object, missing: (platform: string) => object) =>
+    Object.fromEntries(["macos", "linux", "windows"].map((platform) => [platform, platform === platformsHost ? real : missing(platform)]));
+  writeFileSync(resolve(platformsDependency, "index.zs"), "function zplatformdep_value(): i32 = raw c {\n  extern int zplatformdep_value(void);\n  return zplatformdep_value();\n}\nexport function answer(): i32 {\n  return zplatformdep_value();\n}\n");
+  writeFileSync(resolve(platformsDependency, "z.json"), `${JSON.stringify({
+    package: { name: "platformdep", version: "1.0.0" },
+    library: { entry: "index.zs", native: { platforms: platformEntries(
+      { link: { directories: ["lib"], libraries: ["zplatformdep"] } },
+      (platform) => ({ includeDirectories: [`missing-${platform}`], link: { libraries: [`zplatformdep_${platform}_missing`] } }),
+    ) } },
+  })}\n`);
+  writeFileSync(resolve(platformsProject, "main.zs"), "import { answer } from \"platformdep\";\nfunction zplatform_value(): i32 = raw c {\n  extern int zplatform_value(void);\n  return zplatform_value();\n}\nfunction main(): i32 {\n  return zplatform_value() + answer();\n}\n");
+  writeFileSync(resolve(platformsProject, "z.json"), `${JSON.stringify({
+    target: { name: "platforms-application", entry: "main.zs", platforms: platformEntries(
+      { link: { directories: ["lib"], libraries: ["zplatform"], ...(platformsHost === "macos" ? { frameworks: ["Foundation"] } : {}) } },
+      (platform) => ({ link: { directories: [`missing-${platform}`], libraries: [`zplatform_${platform}_missing`] } }),
+    ) },
+    dependencies: { platformdep: { path: "./dep" } },
+  })}\n`);
+  const platformsApplication = resolve(directory, "platforms-application");
+  const platformsBuild = spawnSync(driver, ["build", resolve(platformsProject, "main.zs"), platformsApplication], { encoding: "utf8" });
+  assert.equal(platformsBuild.status, 0, platformsBuild.stderr);
+  const platformsRun = spawnSync(platformsApplication, [], { encoding: "utf8" });
+  assert.equal(platformsRun.status, 42, platformsRun.stderr);
+  // Frameworks are Apple's: one listed for another platform is an error on
+  // every machine, and a common one is an error when building for another
+  // platform (here a manifest's target.platform).
+  const platformsBase = { name: "app", entry: "main.zs" };
+  const platformsErrors: [string, string][] = [
+    [JSON.stringify({ target: { ...platformsBase, platforms: { freebsd: {} } } }),
+      ':1:66: error: z.json target.platforms contains unknown platform "freebsd"; use "macos", "linux", or "windows"'],
+    ['{ "target": { "name": "app", "entry": "main.zs", "platforms": { "macos": {}, "macos": {} } } }',
+      ':1:86: error: z.json target.platforms lists "macos" twice'],
+    [JSON.stringify({ target: { ...platformsBase, platforms: { linux: { link: { flags: [] } } } } }),
+      ':1:81: error: z.json target.platforms.linux.link contains unknown field "flags"'],
+    [JSON.stringify({ target: { ...platformsBase, platforms: { linux: { link: { frameworks: ["AppKit"] } } } } }),
+      ':1:1: error: z.json target.platforms.linux.link.frameworks lists "AppKit", but frameworks exist only on Apple platforms; list it under target.platforms.macos.link.frameworks'],
+    [JSON.stringify({ target: { ...platformsBase, platform: "linux", minimumVersion: "6.0", link: { frameworks: ["AppKit"] } } }),
+      ':1:1: error: z.json target.link.frameworks lists "AppKit", but frameworks exist only on Apple platforms and this build is for linux; list it under target.platforms.macos.link.frameworks'],
+    [JSON.stringify({ package: { name: "p", version: "1.0.0" }, library: { entry: "main.zs", native: { platforms: { windows: { link: { frameworks: ["Cocoa"] } } } } } }),
+      ':1:1: error: z.json library.native.platforms.windows.link.frameworks lists "Cocoa", but frameworks exist only on Apple platforms; list it under library.native.platforms.macos.link.frameworks'],
+    [JSON.stringify({ target: { ...platformsBase, platforms: { [platformsHost]: { includeDirectories: ["nope"] } } } }),
+      `:1:1: error: z.json target.platforms.${platformsHost}.includeDirectories directory `],
+  ];
+  platformsErrors.forEach(([manifestText, expected], position) => {
+    const errorProject = resolve(directory, `platforms-error-${position}`);
+    mkdirSync(errorProject);
+    writeFileSync(resolve(errorProject, "main.zs"), "function main(): i32 { return 0; }\n");
+    writeFileSync(resolve(errorProject, "z.json"), manifestText);
+    const errorCheck = spawnSync(driver, ["check"], { cwd: errorProject, encoding: "utf8" });
+    assert.equal(errorCheck.status, 1, errorCheck.stderr);
+    assert.ok(errorCheck.stderr.includes(`z.json${expected}`), errorCheck.stderr);
+  });
 
   const packageImportProject = resolve(directory, "package-import-project");
   const packageRoot = resolve(directory, "package-import-zapp");
