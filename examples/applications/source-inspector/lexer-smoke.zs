@@ -59,7 +59,7 @@ function main(): i32 {
   };
   if (commentStatus != 0) return commentStatus;
 
-  const invalid = attempt tokenize("@");
+  const invalid = attempt tokenize("#");
   return match (invalid) {
     success(tokens) => 29;
     failure(error) => error.line == 1 && error.column == 1 ? 0 : 30;
