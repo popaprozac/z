@@ -1,6 +1,7 @@
 import fs from "std/fs";
 import { TextBuffer } from "std/text";
 import { compilerHostPlatform } from "./host-platform.zs";
+import { runPkgConfig } from "./pkg-config.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -46,6 +47,7 @@ export struct NativePlatformEntry {
   linkDirectories: Array<String>;
   linkLibraries: Array<String>;
   linkFrameworks: Array<String>;
+  pkgConfig: Array<String> = Array<String>();
 }
 
 export struct NativeProjectConfig {
@@ -81,6 +83,15 @@ export struct NativeProjectConfig {
   hasSwiftTarget: boolean;
   targetPlatforms: Array<NativePlatformEntry> = Array<NativePlatformEntry>();
   libraryPlatforms: Array<NativePlatformEntry> = Array<NativePlatformEntry>();
+  targetPkgConfig: Array<String> = Array<String>();
+  libraryPkgConfig: Array<String> = Array<String>();
+  // Settings only pkg-config supplies; the library ones reach consumers.
+  defines: Array<String> = Array<String>();
+  libraryDefines: Array<String> = Array<String>();
+  runtimeSearchPaths: Array<String> = Array<String>();
+  libraryRuntimeSearchPaths: Array<String> = Array<String>();
+  pthread: boolean = false;
+  libraryPthread: boolean = false;
 }
 
 struct JsonCursor {
@@ -269,6 +280,8 @@ function parseLibraryNative(
       try parseLibraryNativeLink(inout cursor, inout config);
     } else if (key == "platforms") {
       config.libraryPlatforms = try parsePlatforms(inout cursor, "library.native.platforms");
+    } else if (key == "pkgConfig") {
+      config.libraryPkgConfig = try parsePkgConfigPackages(inout cursor, "library.native.pkgConfig");
     } else {
       throw jsonError(
         cursor,
@@ -808,6 +821,8 @@ function parsePlatformEntry(
       entry.includeDirectories = try parseStringArray(inout cursor, `${field}.includeDirectories`);
     } else if (key == "link") {
       try parsePlatformLink(inout cursor, inout entry, `${field}.link`);
+    } else if (key == "pkgConfig") {
+      entry.pkgConfig = try parsePkgConfigPackages(inout cursor, `${field}.pkgConfig`);
     } else {
       throw jsonError(cursor, `z.json ${field} contains unknown field "${key}"`);
     }
@@ -861,6 +876,21 @@ function parsePlatformLink(
     try expectByte(inout cursor, 125, "\"}\"");
     return;
   }
+}
+
+// pkg-config package names follow the library-name rule, so none can be read
+// as an option or carry a space or quote.
+function parsePkgConfigPackages(
+  inout cursor: JsonCursor,
+  in field: String
+): Array<String> throws String {
+  let packages = try parseStringArray(inout cursor, field);
+  for (const packageName of packages) {
+    if (!validLibraryName(packageName)) {
+      throw jsonError(cursor, `z.json ${field} must contain pkg-config package names such as "gtk4"`);
+    }
+  }
+  return packages;
 }
 
 function parseRuntime(
@@ -950,6 +980,8 @@ function parseTarget(
       try parseLink(inout cursor, inout config);
     } else if (key == "platforms") {
       config.targetPlatforms = try parsePlatforms(inout cursor, "target.platforms");
+    } else if (key == "pkgConfig") {
+      config.targetPkgConfig = try parsePkgConfigPackages(inout cursor, "target.pkgConfig");
     } else if (key == "swift") {
       config.hasSwiftTarget = true;
       try skipJsonValue(inout cursor);
@@ -1423,6 +1455,162 @@ function applyPlatformEntries(
   }
 }
 
+// What pkg-config's flags for one manifest list's packages map to.
+struct PkgConfigFlags {
+  includeDirectories: Array<String> = Array<String>();
+  defines: Array<String> = Array<String>();
+  linkDirectories: Array<String> = Array<String>();
+  linkLibraries: Array<String> = Array<String>();
+  linkFrameworks: Array<String> = Array<String>();
+  runtimeSearchPaths: Array<String> = Array<String>();
+  pthread: boolean = false;
+}
+
+function appendUniqueString(inout target: Array<String>, in value: String): void {
+  if (!containsString(target, value)) target.push(copy value);
+}
+
+function hasComma(in text: String): boolean {
+  let index: usize = 0;
+  while (index < text.byteLength) {
+    if (text.byteAt(index) == 44) return true;
+    index = index + 1;
+  }
+  return false;
+}
+
+function hasPrefix(in text: String, in prefix: String): boolean {
+  if (text.byteLength < prefix.byteLength) return false;
+  return text.copyBytes(0, prefix.byteLength) == prefix;
+}
+
+// Maps one package's `--cflags` or `--libs` output onto Z's settings. Z takes
+// no raw flags: compiler tuning and warning flags in `--cflags` are skipped,
+// since Z chooses how it compiles C, and any other flag is an error.
+function appendPackageFlags(
+  inout flags: PkgConfigFlags,
+  in packageName: String,
+  compileFlags: boolean,
+  in field: String,
+  in manifestPath: String,
+  in platform: String
+): void throws String {
+  const context = `${manifestPath}:1:1: error: z.json ${field} lists "${packageName}"`;
+  let option = "--libs";
+  if (compileFlags) option = "--cflags";
+  const output = runPkgConfig(packageName, compileFlags);
+  if (output.status == 127) {
+    throw `${context}, but pkg-config could not be run; install it or set PKG_CONFIG to its path`;
+  }
+  if (output.status != 0) {
+    throw `${context}, but "pkg-config ${option} ${packageName}" exited with code ${output.status}`;
+  }
+  let index: usize = 0;
+  while (index < output.flags.length) {
+    const word = copy output.flags[index];
+    let kind = "";
+    let value = "";
+    index = index + 1;
+    if (
+      (word == "-I" || word == "-isystem" || word == "-D" || word == "-L" || word == "-l" || word == "-framework")
+      && index < output.flags.length
+    ) {
+      kind = copy word;
+      value = copy output.flags[index];
+      index = index + 1;
+    } else if (hasPrefix(word, "-isystem")) {
+      kind = "-isystem";
+      value = word.copyBytes(8, word.byteLength);
+    } else if (hasPrefix(word, "-I") || hasPrefix(word, "-D") || hasPrefix(word, "-L") || hasPrefix(word, "-l")) {
+      kind = word.copyBytes(0, 2);
+      value = word.copyBytes(2, word.byteLength);
+    } else if (hasPrefix(word, "-Wl,-framework,")) {
+      kind = "-framework";
+      value = word.copyBytes(15, word.byteLength);
+    } else if (hasPrefix(word, "-Wl,-rpath,") || hasPrefix(word, "-Wl,-rpath=")) {
+      kind = "-rpath";
+      value = word.copyBytes(11, word.byteLength);
+    } else if (word == "-pthread") {
+      flags.pthread = true;
+      continue;
+    } else if (
+      compileFlags
+      && !hasPrefix(word, "-Wl,")
+      && (hasPrefix(word, "-m") || hasPrefix(word, "-f") || hasPrefix(word, "-W"))
+    ) {
+      continue;
+    }
+    // A linker option list such as "-Wl,-rpath,/a,-rpath,/b" holds more than
+    // one setting; only single ones are mapped.
+    let accepted = value.byteLength > 0 && !((kind == "-framework" || kind == "-rpath") && hasComma(value));
+    if (accepted && (kind == "-I" || kind == "-isystem")) {
+      appendUniqueString(inout flags.includeDirectories, value);
+    } else if (accepted && kind == "-D") {
+      appendUniqueString(inout flags.defines, value);
+    } else if (accepted && kind == "-L") {
+      appendUniqueString(inout flags.linkDirectories, value);
+    } else if (accepted && kind == "-l" && validLibraryName(value)) {
+      appendUniqueString(inout flags.linkLibraries, value);
+    } else if (accepted && kind == "-framework" && platform == "macos" && validZIdentifier(value)) {
+      appendUniqueString(inout flags.linkFrameworks, value);
+    } else if (accepted && kind == "-rpath") {
+      appendUniqueString(inout flags.runtimeSearchPaths, value);
+    } else {
+      throw `${context}, but pkg-config gives it the flag "${word}", which Z does not accept`;
+    }
+  }
+}
+
+// The flags of a manifest list's packages and of the matching platform entry's.
+function pkgConfigFlags(
+  in packages: Array<String>,
+  in platforms: Array<NativePlatformEntry>,
+  in field: String,
+  in manifestPath: String,
+  in platform: String
+): PkgConfigFlags throws String {
+  let flags = PkgConfigFlags({});
+  for (const packageName of packages) {
+    try appendPackageFlags(inout flags, packageName, true, `${field}.pkgConfig`, manifestPath, platform);
+    try appendPackageFlags(inout flags, packageName, false, `${field}.pkgConfig`, manifestPath, platform);
+  }
+  for (const entry of platforms) {
+    if (entry.platform != platform) continue;
+    const entryField = `${field}.platforms.${platform}.pkgConfig`;
+    for (const packageName of entry.pkgConfig) {
+      try appendPackageFlags(inout flags, packageName, true, entryField, manifestPath, platform);
+      try appendPackageFlags(inout flags, packageName, false, entryField, manifestPath, platform);
+    }
+  }
+  return flags;
+}
+
+// pkg-config describes the libraries of the machine it runs on, so it runs
+// only when building for that machine.
+function applyPkgConfig(
+  inout config: NativeProjectConfig,
+  in manifestPath: String,
+  in platform: String
+): void throws String {
+  if (platform != compilerHostPlatform()) return;
+  const target = try pkgConfigFlags(config.targetPkgConfig, config.targetPlatforms, "target", manifestPath, platform);
+  appendUniqueStrings(inout config.includeDirectories, target.includeDirectories);
+  appendUniqueStrings(inout config.defines, target.defines);
+  appendUniqueStrings(inout config.linkDirectories, target.linkDirectories);
+  appendUniqueStrings(inout config.linkLibraries, target.linkLibraries);
+  appendUniqueStrings(inout config.linkFrameworks, target.linkFrameworks);
+  appendUniqueStrings(inout config.runtimeSearchPaths, target.runtimeSearchPaths);
+  if (target.pthread) config.pthread = true;
+  const library = try pkgConfigFlags(config.libraryPkgConfig, config.libraryPlatforms, "library.native", manifestPath, platform);
+  appendUniqueStrings(inout config.libraryIncludeDirectories, library.includeDirectories);
+  appendUniqueStrings(inout config.libraryDefines, library.defines);
+  appendUniqueStrings(inout config.libraryLinkDirectories, library.linkDirectories);
+  appendUniqueStrings(inout config.libraryLinkLibraries, library.linkLibraries);
+  appendUniqueStrings(inout config.libraryLinkFrameworks, library.linkFrameworks);
+  appendUniqueStrings(inout config.libraryRuntimeSearchPaths, library.runtimeSearchPaths);
+  if (library.pthread) config.libraryPthread = true;
+}
+
 function requireAppleFrameworks(
   in entry: NativePlatformEntry,
   in manifestPath: String,
@@ -1469,6 +1657,7 @@ function validateProjectConfigRecursive(
     manifestPath,
     "library.native.link.directories"
   );
+  try applyPkgConfig(inout config, manifestPath, platform);
   let libraryLibraries = Array<String>();
   for (const library of config.libraryLinkLibraries) {
     if (!validLibraryName(library)) {
@@ -1645,6 +1834,11 @@ function validateProjectConfigRecursive(
     appendUniqueStrings(inout config.libraryLinkLibraries, dependencyLibraries);
     const dependencyFrameworks = copy dependencyConfig.libraryLinkFrameworks;
     appendUniqueStrings(inout config.libraryLinkFrameworks, dependencyFrameworks);
+    const dependencyDefines = copy dependencyConfig.libraryDefines;
+    appendUniqueStrings(inout config.libraryDefines, dependencyDefines);
+    const dependencySearchPaths = copy dependencyConfig.libraryRuntimeSearchPaths;
+    appendUniqueStrings(inout config.libraryRuntimeSearchPaths, dependencySearchPaths);
+    if (dependencyConfig.libraryPthread) config.libraryPthread = true;
   }
 
   const allLibraryIncludes = copy config.libraryIncludeDirectories;
@@ -1655,6 +1849,11 @@ function validateProjectConfigRecursive(
   appendUniqueStrings(inout config.linkLibraries, allLibraryLibraries);
   const allLibraryFrameworks = copy config.libraryLinkFrameworks;
   appendUniqueStrings(inout config.linkFrameworks, allLibraryFrameworks);
+  const allLibraryDefines = copy config.libraryDefines;
+  appendUniqueStrings(inout config.defines, allLibraryDefines);
+  const allLibrarySearchPaths = copy config.libraryRuntimeSearchPaths;
+  appendUniqueStrings(inout config.runtimeSearchPaths, allLibrarySearchPaths);
+  if (config.libraryPthread) config.pthread = true;
 
   let libraries = Array<String>();
   for (const library of config.linkLibraries) {
@@ -2239,6 +2438,10 @@ export function appendProjectCompileArguments(
     arguments.push("-I");
     arguments.push(copy directory);
   }
+  for (const define of config.defines) {
+    arguments.push(`-D${define}`);
+  }
+  if (config.pthread) arguments.push("-pthread");
   match (in config.platform) {
     some(platform) => {
       if (platform != "macos") {
@@ -2272,5 +2475,11 @@ export function appendProjectCompilerArguments(
   for (const framework of config.linkFrameworks) {
     arguments.push("-framework");
     arguments.push(copy framework);
+  }
+  // Windows has no runtime search path; its loader looks beside the program.
+  if (compilerHostPlatform() != "windows") {
+    for (const directory of config.runtimeSearchPaths) {
+      arguments.push(`-Wl,-rpath,${directory}`);
+    }
   }
 }
