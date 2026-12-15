@@ -720,6 +720,35 @@ reviewed `.zd` metadata. A release callback must return void and take one
 are accepted and ignored by an adapter with the header's exact signature.
 Stage 0 does not apply a C callback's `type` line.
 
+When the types depend on a string argument, as a GObject signal's handler
+depends on the signal name, the `.zd` declares the function once per string,
+with the string in place of the parameter's type:
+
+```zs
+export function g_signal_connect_data(in instance: GtkButton, detailed_signal: "clicked",
+    move c_handler: _, data: _, destroy_data: _, connect_flags: _): _ {
+  callback c_handler {
+    context data;
+    deinit destroy_data;
+    thread caller;
+    invoked repeatedly;
+    type (in button: GtkButton, data: _) => void;
+  }
+}
+```
+
+A call passes one of the declared strings as a literal, and that literal
+chooses the declaration whose types the call is checked against:
+`native.g_signal_connect_data(button, "clicked", move (button) => { ... }, 0)`.
+Every declaration of the function names its string at the same C text
+parameter, no two name the same string, and a call that passes another string,
+or a string that is not a literal, is an error listing the declared ones. A
+handle type written for an `in` parameter, as `in instance: GtkButton` above,
+types a `void *` parameter, such as GObject's `gpointer` instance, as that
+handle; the handle must be one another declaration in the module uses. Like
+an erased callback signature, both are unchecked claims about the C library.
+Stage 0 does not apply either.
+
 A closure written at the call may capture by borrow, an `inout` parameter or a
 local it assigns included. The call-only lifetime is the proof that the borrow
 ends with the call, the same proof a Z callee's body gives for a non-escaping

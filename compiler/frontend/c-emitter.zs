@@ -13059,10 +13059,9 @@ function yieldFrameAwaitType(
     }
     throw "native yield frame lost its method child result type";
   }
-  if (awaited.children.length == 0
-    || declaration.expressions[awaited.children[0]].kind != LoweredExpressionKind.directFunctionValue) {
-    throw "native yield frames currently await direct named functions or methods only";
-  }
+  // A named function or a function value: either starts through its
+  // callable type's `start`, and the frame keeps the value alive meanwhile.
+  if (awaited.children.length == 0) throw "native yield frame lost its awaited callable";
   for (const functionType of program.functionTypes) {
     if (functionType.name != awaited.value) continue;
     if (!functionType.asynchronous || functionType.parameters.length + 1 != awaited.children.length) {

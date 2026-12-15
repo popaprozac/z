@@ -908,6 +908,7 @@ function foreignArgumentPlan(
       mode,
       thread,
       adapter,
+      literal: parameter.literal.copyBytes(0, parameter.literal.byteLength),
     }));
     nativeIndex = nativeIndex + 1;
   }

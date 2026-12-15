@@ -39,6 +39,10 @@ export type ContractParameter = {
   readonly fixedValueLocation: SourceLocation | null;
   readonly explicitType: "cstring" | "clong" | null;
   readonly literal: string | null;
+  // Native only: a string argument that chooses this declaration of the
+  // function, and a handle type for a `void *` parameter.
+  readonly textLiteral: string | null;
+  readonly handleType: string | null;
 };
 
 export type ContractStatusValue = {
@@ -395,6 +399,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
     const nullOnly = at("null");
     let explicitType: "cstring" | "clong" | null = null;
     let literal: string | null = null;
+    let textLiteral: string | null = null;
+    let handleType: string | null = null;
     let type: { readonly nullable: boolean; readonly location: SourceLocation };
     if (nullOnly) {
       type = { nullable: true, location: take().location };
@@ -402,6 +408,20 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       const token = take();
       explicitType = token.text as "cstring" | "clong";
       type = { nullable: false, location: token.location };
+    } else if (peek().kind === "string") {
+      const token = take();
+      textLiteral = token.text;
+      type = { nullable: false, location: token.location };
+    } else if (mode === "in" && !at("_")) {
+      const token = expectNativeName("a handle type name");
+      handleType = token.text;
+      let nullable = false;
+      if (at("|")) {
+        take();
+        expectText("null");
+        nullable = true;
+      }
+      type = { nullable, location: token.location };
     } else if (!at("_")) {
       const token = expectNativeName("`_`, a supported C ABI type, or a header constant");
       literal = token.text;
@@ -455,6 +475,12 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
     if (literal && mode !== "value") {
       fail(name, "a native literal discriminant cannot declare in, inout, out, or move");
     }
+    if (textLiteral !== null && mode !== "value") {
+      fail(name, "a string-literal parameter cannot declare in, inout, out, or move");
+    }
+    if ((textLiteral !== null || handleType) && (release || fixed || nullOnly)) {
+      fail(name, "a string-literal or handle-typed parameter cannot also declare null, fixed, or deinit");
+    }
     if (explicitType && mode !== "value" && mode !== "in") {
       fail(name, "an explicit variadic parameter supports value or in access");
     }
@@ -475,6 +501,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       fixedValueLocation,
       explicitType,
       literal,
+      textLiteral,
+      handleType,
     };
   };
   const emptyThreadContract = (): {
@@ -1542,6 +1570,9 @@ export function foreignDeclarationApiNotes(
       objcMethods[method.key] = objectiveCMethodApiNote(contract, method.method, namedTypes, interfaces, fileName);
       continue;
     }
+    // A declaration chosen by a string argument, or one that types a
+    // `void *` parameter as a handle, is checked by the native compiler only.
+    if (contract.parameters.some((parameter) => parameter.textLiteral !== null || parameter.handleType)) continue;
     // A C function's callback may carry a type line, which the native
     // compiler checks against the header; only a SEL takes a target.
     const selectorContract = contract.callbacks.find((callback) => callback.target);

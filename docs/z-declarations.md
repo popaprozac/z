@@ -660,6 +660,8 @@ These are semantic mappings, not textual rewrites:
 | C callback type erased to `void (*)(void)` (GLib's `GCallback`) | `type (in button: GtkButton, data: _) => gboolean;`, with the context named as in `context` | Native only: the stated signature, unchecked against the header; the adapter is passed cast to the header's type |
 | C release callback with more than the context (`GClosureNotify`) | `deinit destroy_data;` as usual | Extra parameters are accepted and ignored |
 | C pointer to an opaque struct that takes NULL | `in context: _ \| null` | Native only: a borrowed handle or `null` |
+| C function whose types depend on a string argument (`g_signal_connect_data`'s signal name) | One declaration per string, with the string as the parameter's type: `detailed_signal: "clicked"` | Native only: the call's string literal chooses the declaration it is checked against |
+| C `void *` parameter that takes a known handle (`gpointer instance`) | `in instance: GtkButton`, or `GtkButton \| null` | Native only: a borrowed view of that handle, unchecked against the header |
 | C escaping callback | `move operation: _` plus context, release, and an explicit `thread caller` or `thread any` fact | ARC-owned escaping Z closure; `thread any` adds atomic environment ownership, capture checking, and bounded active-runtime entry |
 | C callback/context installed by separate options | `connection throws _` plus callback `type`, `context option`, `owner`, byte projection, and `thread caller` | `try` returns a move-only `native.Connection`; cleanup unregisters the callback before releasing its owner-tied closure |
 | C++ `const T &` | `in value: _` | Borrowed value |
