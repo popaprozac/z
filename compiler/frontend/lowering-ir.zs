@@ -11802,6 +11802,23 @@ function annotatedLocalBindingTypeName(
   useOffset: usize
 ): Option<String> {
   const ownerOffset = enclosingDeclarationOffset(program, useOffset, true);
+  const found = annotatedBindingTypeInOwner(program, name, useOffset, ownerOffset);
+  if (isSomeString(found)) return found;
+  // A lifted closure body sits at the closure's position inside the
+  // declaration it was lifted from, so it is the nearest owner of every use
+  // after the closure too. A name its body does not bind is that
+  // declaration's, as for unannotated bindings.
+  const sourceOffset = enclosingDeclarationOffset(program, useOffset, false);
+  if (sourceOffset == ownerOffset) return found;
+  return annotatedBindingTypeInOwner(program, name, useOffset, sourceOffset);
+}
+
+function annotatedBindingTypeInOwner(
+  in program: Program,
+  in name: String,
+  useOffset: usize,
+  ownerOffset: usize
+): Option<String> {
   for (const declaration of program.functions) {
     if (declaration.offset != ownerOffset) continue;
     return annotatedBindingTypeInArena(

@@ -1689,6 +1689,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
+  // A block-bodied async closure in a local with a written type: uses of the
+  // local after the lifted closure still find its type (once an internal
+  // compiler error). Stage 0's C for this shape does not compile.
+  const annotatedClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-annotated-async-block-closure.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(annotatedClosureRun.status, 0, annotatedClosureRun.stderr);
+  assert.equal(annotatedClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "kept\n");
   // A field default is checked where it is declared, with no locals in
   // scope, as Stage 0 checks it.
   const fieldDefaultSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-field-default-calls.zs"), "utf8");
