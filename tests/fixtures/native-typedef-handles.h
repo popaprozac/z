@@ -96,6 +96,29 @@ static inline void z_typedef_node_free(ZTypedefNode *node) {
   free(node);
 }
 
+/* GLib's shape: a mutable handle released through a `void *` typedef, like
+   g_object_unref(gpointer). */
+typedef void *ZTypedefPointer;
+
+typedef struct ZTypedefObject {
+  int value;
+} ZTypedefObject;
+
+static inline ZTypedefObject *z_typedef_object_new(int value) {
+  ZTypedefObject *object = (ZTypedefObject *)malloc(sizeof(ZTypedefObject));
+  if (object != NULL) object->value = value;
+  return object;
+}
+
+static inline int z_typedef_object_value(ZTypedefObject *object) {
+  return object->value;
+}
+
+static inline void z_typedef_object_unref(ZTypedefPointer object) {
+  z_typedef_released += 1000;
+  free(object);
+}
+
 static inline int z_typedef_released_count(void) {
   return z_typedef_released;
 }
