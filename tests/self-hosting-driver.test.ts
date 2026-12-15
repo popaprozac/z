@@ -33,7 +33,7 @@ import type {
 import { createHash } from "node:crypto";
 import { exerciseGeneratedAdapterLinking } from "./support/generated-adapter-linking.ts";
 import { sharedTemporaryDirectory } from "./support/temporary-directories.ts";
-import { threadAttributeMisuse } from "./support/thread-attribute-misuse.ts";
+import { attributeMisuse } from "./support/attribute-misuse.ts";
 
 test("decodes versioned raw foreign function declarations in native Z", () => {
   const declarations: ForeignModuleDeclarations = {
@@ -7619,12 +7619,35 @@ function main(): i32 {
   assert.equal(traitRun.status, 0, traitRun.stderr);
 
   const misuse = resolve(project, "misuse.zs");
-  for (const [source, expected] of threadAttributeMisuse) {
+  for (const [source, expected] of attributeMisuse) {
     writeFileSync(misuse, source);
     const check = native("check", misuse);
     assert.equal(check.status, 1, source);
     assert.match(check.stderr, expected, source);
   }
+}, 300_000);
+
+test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "abi-raw-attribute-project");
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const emitted = ["abi-raw-attributes.zs", "abi-raw-attributes-old-spelling.zs"].map((fixture, index) => {
+    mkdirSync(resolve(project, `${index}`), { recursive: true });
+    const source = resolve(project, `${index}`, "main.zs");
+    writeFileSync(source, readFileSync(resolve(fixtures, fixture), "utf8"));
+    const emit = native("emit", source);
+    assert.equal(emit.status, 0, emit.stderr);
+    if (index == 0) {
+      const run = native("run", source);
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /^5 3 true 3$/m);
+    }
+    // A raw body keeps its own source position: its `#line` directive and
+    // column padding differ between the spellings.
+    return emit.stdout.replace(/^#line .*$/gm, "").replace(/^[ \t]+$/gm, "");
+  });
+  assert.equal(emitted[0], emitted[1]);
 }, 300_000);
 
 test("shares reference-counted handles natively", () => {

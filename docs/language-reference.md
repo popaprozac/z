@@ -596,6 +596,23 @@ c enum Status: i32 {
 }
 ```
 
+`@abi(c)` written before the declaration means the same as the `c` modifier,
+for a function, struct, or enum. It does not export: a function still needs
+`export`, and a declaration uses one spelling, not both:
+
+```z
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
+  return left + right;
+}
+
+@abi(c)
+struct Point {
+  x: f64;
+  y: f64;
+}
+```
+
 The implemented ABI tier accepts synchronous, non-throwing, non-generic
 signatures containing fixed-width scalars, owned `String` inputs, borrowed
 read-only `Slice<u8>` inputs, and checked
@@ -5153,6 +5170,19 @@ function add(left: i32, right: i32): i32 = raw c {
   return left + right;
 }
 ```
+
+`@raw(c)` before the function means the same, with the native source as its
+body:
+
+```z
+@raw(c)
+function add(left: i32, right: i32): i32 {
+  return left + right;
+}
+```
+
+`@raw` applies only to a top-level function, and a function uses one spelling,
+not both.
 
 The supported language tags are `c`, `cpp`, and `objc`. A raw function may
 retain an `on thread.main` declaration. The first tier rejects `async`,

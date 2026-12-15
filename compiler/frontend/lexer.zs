@@ -112,11 +112,33 @@ export struct LexerError {
   column: usize;
 }
 
+// `raw c {` and `raw c using (...) : T {` open a native body directly. After
+// `@raw(c)`, the body is the first `{` after the function's signature.
 enum RawHeaderState {
   none,
   language,
   bodyOrUsing,
   boundary,
+  attributeName,
+  attributeOpen,
+  attributeLanguage,
+  attributeClose,
+  signature,
+}
+
+// The raw-header state after a punctuation token other than a raw body's `{`.
+function rawHeaderAfterSymbol(state: RawHeaderState, kind: TokenKind): RawHeaderState {
+  if (state == RawHeaderState.none) {
+    if (kind == TokenKind.at) return RawHeaderState.attributeName;
+    return state;
+  }
+  if (state == RawHeaderState.attributeOpen && kind == TokenKind.leftParen) return RawHeaderState.attributeLanguage;
+  if (state == RawHeaderState.attributeClose && kind == TokenKind.rightParen) return RawHeaderState.signature;
+  if (state == RawHeaderState.boundary || state == RawHeaderState.signature) {
+    if (kind == TokenKind.semicolon) return RawHeaderState.none;
+    return state;
+  }
+  return RawHeaderState.none;
 }
 
 function isIdentifierStart(byte: u8): boolean {
@@ -522,6 +544,19 @@ function tokenizeInto(
         } else {
           rawHeaderState = RawHeaderState.none;
         }
+      } else if (rawHeaderState == RawHeaderState.attributeName) {
+        if (text == "raw") {
+          rawHeaderState = RawHeaderState.attributeOpen;
+        } else {
+          rawHeaderState = RawHeaderState.none;
+        }
+      } else if (rawHeaderState == RawHeaderState.attributeLanguage) {
+        rawHeaderState = RawHeaderState.attributeClose;
+      } else if (
+        rawHeaderState == RawHeaderState.attributeOpen
+        || rawHeaderState == RawHeaderState.attributeClose
+      ) {
+        rawHeaderState = RawHeaderState.none;
       }
       match (keyword) {
         some(kind) => pushToken(inout tokens, kind, text, baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
@@ -644,10 +679,7 @@ function tokenizeInto(
         offset = offset + 2;
         column = column + 2;
         pushToken(inout tokens, kind, source.copyBytes(tokenOffset, offset), baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-        if (
-          rawHeaderState == RawHeaderState.language
-          || rawHeaderState == RawHeaderState.bodyOrUsing
-        ) rawHeaderState = RawHeaderState.none;
+        rawHeaderState = rawHeaderAfterSymbol(rawHeaderState, kind);
       }
       none => {
         const single = singleSymbolKind(byte);
@@ -658,6 +690,7 @@ function tokenizeInto(
               && (
                 rawHeaderState == RawHeaderState.bodyOrUsing
                 || rawHeaderState == RawHeaderState.boundary
+                || rawHeaderState == RawHeaderState.signature
               )
             ) {
               advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
@@ -765,11 +798,7 @@ function tokenizeInto(
             }
             advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
             pushToken(inout tokens, kind, source.copyBytes(tokenOffset, offset), baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-            if (
-              kind == TokenKind.semicolon
-              || rawHeaderState == RawHeaderState.language
-              || rawHeaderState == RawHeaderState.bodyOrUsing
-            ) rawHeaderState = RawHeaderState.none;
+            rawHeaderState = rawHeaderAfterSymbol(rawHeaderState, kind);
           }
           none => throw LexerError({
             message: `unexpected source byte ${byte}`,

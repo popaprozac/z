@@ -49,7 +49,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "./support/bootstrap.ts";
-import { threadAttributeMisuse } from "./support/thread-attribute-misuse.ts";
+import { attributeMisuse } from "./support/attribute-misuse.ts";
 
 test("executes checked floating-point arithmetic in async frames", () => {
   const directory = mkdtempSync("/tmp/z-async-float-");
@@ -465,8 +465,8 @@ test("reads `@thread` attributes as declaration-header executor affinity", () =>
   const unpinned = file.replace("@thread(any)\nstruct Size", "struct Size");
   assert.equal(diagnostics(unpinned, "thread-attribute-file-unpinned.zs")[0]?.code, "Z0711");
 
-  for (const [source, expected] of threadAttributeMisuse) {
-    assert.match(diagnostics(source, "thread-attribute-misuse.zs")[0]?.message ?? "", expected, source);
+  for (const [source, expected] of attributeMisuse) {
+    assert.match(diagnostics(source, "attribute-misuse.zs")[0]?.message ?? "", expected, source);
   }
 });
 
