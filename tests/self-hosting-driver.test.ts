@@ -1651,6 +1651,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
   }
+  // An expression-bodied async closure in generic code awaits a generic async
+  // function at each instance's types (once an internal compiler error).
+  // Stage 0 has no synchronous TaskScope owner, so this runs natively only.
+  const genericClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-async-closure-await.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
+  assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "number\nstring\nclass\nmethod number\nmethod class\n");
   // An async frame awaits a function value held in a parameter or local,
   // generic or not. Stage 0 refuses named async function values here.
   const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {
@@ -1680,6 +1689,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
+  // A block-bodied async closure in a local with a written type: uses of the
+  // local after the lifted closure still find its type (once an internal
+  // compiler error). Stage 0's C for this shape does not compile.
+  const annotatedClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-annotated-async-block-closure.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(annotatedClosureRun.status, 0, annotatedClosureRun.stderr);
+  assert.equal(annotatedClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "kept\n");
   // A field default is checked where it is declared, with no locals in
   // scope, as Stage 0 checks it.
   const fieldDefaultSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-field-default-calls.zs"), "utf8");
@@ -7627,8 +7644,9 @@ test("owns typedef handles with untyped releases and keyword-named native parame
   });
   assert.equal(run.status, 0, run.stderr);
   // Every created handle is released: 3 texts through `const void *`, 2 buffers
-  // through `void *`, and 1 node through its typed release.
-  assert.equal(run.stdout.split("\n").at(-2), "4 234 5 7 9 6 123");
+  // through `void *`, 1 node through its typed release, and 1 object through a
+  // `void *` typedef (GLib's gpointer).
+  assert.equal(run.stdout.split("\n").at(-2), "4 234 5 7 9 6 8 1123");
 
   const contractPath = resolve(project, "native-typedef-handles.h.zd");
   const contractSource = readFileSync(contractPath, "utf8");
@@ -7644,6 +7662,11 @@ test("owns typedef handles with untyped releases and keyword-named native parame
       // `void *` would drop the handle's const.
       contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_buffer_free;"),
       /main\.zs:2:1: error: native handle deinit "z_typedef_buffer_free" consumes void \*, expected ZTypedefTextRef/,
+    ],
+    [
+      // A `void *` typedef drops it too.
+      contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_object_unref;"),
+      /main\.zs:2:1: error: native handle deinit "z_typedef_object_unref" consumes ZTypedefPointer, expected ZTypedefTextRef/,
     ],
     [
       // A typed release must be declared `move`; the error shows the line.
