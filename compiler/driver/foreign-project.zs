@@ -289,8 +289,21 @@ export function loadForeignModuleContract(
   adapterArguments.push(copy modulePath);
   adapterArguments.push(copy header);
   adapterArguments.push(copy artifactPath);
-  match (in config.manifestPath) {
-    some(path) => adapterArguments.push(copy path);
+  // The adapter takes these settings rather than reading z.json, so headers
+  // see exactly the directories this driver resolved, `platforms` included.
+  for (const includeDirectory of config.includeDirectories) {
+    adapterArguments.push("--include");
+    adapterArguments.push(copy includeDirectory);
+  }
+  match (in config.platform) {
+    some(platform) => match (in config.minimumVersion) {
+      some(version) => {
+        adapterArguments.push("--deployment-target");
+        adapterArguments.push(copy platform);
+        adapterArguments.push(copy version);
+      }
+      none => {}
+    }
     none => {}
   }
   const adapterProgram = foreignAdapterProgram();

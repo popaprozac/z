@@ -25,14 +25,14 @@ function fixture() {
   function astCount() {
     return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").length : 0;
   }
-  async function run(name: string, project?: string, adapter?: string) {
+  async function run(name: string, settings: string[] = [], adapter?: string) {
     const artifact = resolve(output, `${name}.zfdcl`);
     // Bound and reap the entire process group, including Clang on a failure.
     await new Promise<void>((accept, reject) => {
       const child = spawn(adapter ?? process.execPath, [
         ...(adapter ? [] : [resolve(root, "compiler/src/foreign-adapter-cli.ts")]),
         resolve(directory, `${name}.zs`), "native.h", artifact,
-        ...(project ? [project] : []),
+        ...settings,
       ], {
         detached: true,
         env: { ...process.env, PATH: `${tools}${delimiter}${process.env.PATH}` },
@@ -168,24 +168,21 @@ test("separates include search order even for identical header bytes", async () 
     }
     // Angle include searches configured directories after the source directory.
     rmSync(resolve(f.directory, "dependency.h"));
-    const manifest = resolve(f.directory, "z.json");
-    function config(order: string[], minimumVersion?: string) {
-      writeFileSync(manifest, JSON.stringify({
-        target: { name: "cache-probe", entry: "one.zs", includeDirectories: order, ...(minimumVersion ? { platform: "macos", minimumVersion } : {}) },
-      }));
+    // The native driver passes its resolved settings as adapter arguments.
+    function settings(order: string[], minimumVersion?: string) {
+      return [
+        ...order.flatMap((include) => ["--include", resolve(f.directory, include)]),
+        ...(minimumVersion ? ["--deployment-target", "macos", minimumVersion] : []),
+      ];
     }
-    config(["a", "b"]);
-    const first = await f.run("one", manifest);
-    config(["b", "a"]);
-    const second = await f.run("two", manifest);
+    const first = await f.run("one", settings(["a", "b"]));
+    const second = await f.run("two", settings(["b", "a"]));
     assert.notEqual(first.key, second.key);
     assert.equal(f.astCount(), 2);
     if (process.platform === "darwin") {
-      config(["a", "b"], "13.0");
-      const target = await f.run("three", manifest);
+      const target = await f.run("three", settings(["a", "b"], "13.0"));
       assert.notEqual(target.key, first.key);
-      config(["a", "b"], "14.0");
-      assert.notEqual((await f.run("four", manifest)).key, target.key);
+      assert.notEqual((await f.run("four", settings(["a", "b"], "14.0"))).key, target.key);
       assert.equal(f.astCount(), 4);
     }
   } finally { f.cleanup(); }
@@ -242,12 +239,12 @@ test("records the packaged producer executable as a build dependency", async () 
       "build", resolve(root, "compiler/src/foreign-adapter-cli.ts"), "--compile", "--outfile", adapter,
     ], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
     assert.equal(compiled.status, 0, compiled.stderr);
-    const first = await f.run("one", undefined, adapter);
+    const first = await f.run("one", [], adapter);
     for (const path of first.dependencies.filter(Boolean)) {
       assert.ok(existsSync(path), `dependency must exist outside the bundled producer: ${path}`);
     }
     assert.ok(first.dependencies.some((path) => path && realpathSync(path) === realpathSync(adapter)), first.dependencies.join("\n"));
-    const second = await f.run("two", undefined, adapter);
+    const second = await f.run("two", [], adapter);
     assert.equal(first.source, second.source);
     assert.equal(f.astCount(), 1);
   } finally { f.cleanup(); }
