@@ -166,7 +166,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     cPlusPlus: false,
   };
   const encoded = encodeForeignFunctionDeclarationStream(declarations, 8);
-  assert.match(encoded, /^ZFDCL0000000000000010\nM/);
+  assert.match(encoded, /^ZFDCL0000000000000011\nM/);
   assert.equal(
     encodeForeignFunctionDeclarationStream({
       ...declarations,
@@ -294,7 +294,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [directory],
   ).get("native");
   assert.ok(objcStream);
-  assert.match(objcStream, /^ZFDCL0000000000000010\nM/);
+  assert.match(objcStream, /^ZFDCL0000000000000011\nM/);
   assert.match(objcStream, /\nQ/);
   assert.match(objcStream, /\nI/);
   assert.match(objcStream, /\nJ/);
@@ -3813,6 +3813,40 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(directCallbackRun.status, 0, directCallbackRun.stderr);
+  // A C callback with a context receives opaque handles as borrowed views,
+  // enums, and its context anywhere, including through a typedef such as
+  // GLib's gpointer; the adapter takes the header's exact signature.
+  const callbackArgumentsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(callbackArgumentsRun.status, 0, callbackArgumentsRun.stderr);
+  assert.equal(callbackArgumentsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "42 1 208 1020 -2 24\n");
+  // A `_Nonnull` handle needs no check in Z; NULL from C stops the program
+  // before the closure runs.
+  const nonNullRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-nonnull.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.notEqual(nonNullRun.status, 0, nonNullRun.stderr);
+  assert.equal(nonNullRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "18\n");
+  assert.match(nonNullRun.stderr, /Z runtime error: a C callback received NULL for a non-null handle/);
+  // The borrowed handle lives for one invocation: it cannot be stored or
+  // captured by an escaping closure.
+  const callbackArgumentsHeader = resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.h");
+  const callbackEscape = resolve(directory, "callback-escape.zs");
+  for (const [body, message] of [
+    ["let saved: native.ZCbThing | null = null;\n  native.z_cb_visit((thing) => { saved = thing; });",
+      /error: a borrowed native resource cannot escape into owned storage or an owned value result/],
+    ["native.z_cb_visit((thing) => {\n    native.z_cb_watch(move (other) => { if (thing != null) return native.z_cb_thing_value(thing); return 0; });\n  });",
+      /error: borrowed native resource "thing" cannot escape into a closure/],
+  ] as const) {
+    writeFileSync(callbackEscape, `import native from "${callbackArgumentsHeader}";\nfunction main(): i32 {\n  ${body}\n  return 0;\n}\n`);
+    const result = spawnSync(driver, ["check", callbackEscape], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, body);
+    assert.match(result.stderr, /callback-escape\.zs:\d+:\d+:/, body);
+  }
   // An Objective-C method's callback is a block, which carries its own
   // captured state: its `.zd` contract names no context parameter.
   if (process.platform === "darwin") {

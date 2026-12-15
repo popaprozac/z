@@ -152,6 +152,10 @@ export struct NativeForeignCallbackContract {
   lifetime: String;
   thread: String;
   cardinality: String;
+  // The C signature the generated adapter takes: the return spelling, then
+  // `;kind:spelling` per native parameter, where kind is `c` (the context),
+  // `v` (a value), `p` (a nullable handle), or `n` (a non-null handle).
+  adapter: String = "";
 }
 
 export struct NativeForeignTypeContract {
@@ -1855,6 +1859,7 @@ struct NativeCallbackShape {
   contextIndex: usize;
   nativeParameterCount: usize;
   returnType: String;
+  adapter: String = "";
 }
 
 function compactNativeType(in nativeType: String): String {
@@ -1875,81 +1880,382 @@ function compactNativeType(in nativeType: String): String {
   return output.finish();
 }
 
+function nativeIdentifierByte(byte: u8): boolean {
+  return (byte >= 48 && byte <= 57)
+    || (byte >= 65 && byte <= 90)
+    || (byte >= 97 && byte <= 122)
+    || byte == 95;
+}
+
+function trimmedNativeSpelling(in text: String, start: usize, end: usize): String {
+  let first = start;
+  let last = end;
+  while (first < last && (text.byteAt(first) == 32 || text.byteAt(first) == 9)) {
+    first = first + 1;
+  }
+  while (last > first && (text.byteAt(last - 1) == 32 || text.byteAt(last - 1) == 9)) {
+    last = last - 1;
+  }
+  return text.copyBytes(first, last);
+}
+
+// `R (*)(A, B)` as written: the return spelling, then each parameter's, split
+// at top-level commas. A literal `(void)` list has no parameters.
+function nativeCallbackSpellings(in nativeType: String): Option<Array<String>> {
+  let index: usize = 0;
+  while (index < nativeType.byteLength) {
+    if (nativeType.byteAt(index) != 40) {
+      index = index + 1;
+      continue;
+    }
+    let cursor = index + 1;
+    while (cursor < nativeType.byteLength && nativeType.byteAt(cursor) == 32) {
+      cursor = cursor + 1;
+    }
+    if (cursor >= nativeType.byteLength || nativeType.byteAt(cursor) != 42) {
+      index = index + 1;
+      continue;
+    }
+    cursor = cursor + 1;
+    while (cursor < nativeType.byteLength && nativeType.byteAt(cursor) == 32) {
+      cursor = cursor + 1;
+    }
+    if (cursor >= nativeType.byteLength || nativeType.byteAt(cursor) != 41) {
+      index = index + 1;
+      continue;
+    }
+    cursor = cursor + 1;
+    while (cursor < nativeType.byteLength && nativeType.byteAt(cursor) == 32) {
+      cursor = cursor + 1;
+    }
+    if (cursor >= nativeType.byteLength || nativeType.byteAt(cursor) != 40) {
+      index = index + 1;
+      continue;
+    }
+    let end = nativeType.byteLength;
+    while (end > cursor && nativeType.byteAt(end - 1) == 32) {
+      end = end - 1;
+    }
+    if (end <= cursor + 1 || nativeType.byteAt(end - 1) != 41) return Option<Array<String>>.none;
+    let spellings = Array<String>();
+    spellings.push(trimmedNativeSpelling(nativeType, 0, index));
+    let start = cursor + 1;
+    let depth: usize = 0;
+    let position = start;
+    while (position < end - 1) {
+      const byte = nativeType.byteAt(position);
+      if (byte == 40) depth = depth + 1;
+      else if (byte == 41 && depth > 0) depth = depth - 1;
+      else if (byte == 44 && depth == 0) {
+        spellings.push(trimmedNativeSpelling(nativeType, start, position));
+        start = position + 1;
+      }
+      position = position + 1;
+    }
+    const last = trimmedNativeSpelling(nativeType, start, end - 1);
+    if (spellings.length > 1 || (last.byteLength > 0 && last != "void")) spellings.push(last);
+    return Option.some(spellings);
+  }
+  return Option<Array<String>>.none;
+}
+
+// A spelling with its nullability and restrict qualifiers removed and its
+// spaces collapsed, for matching C types.
+function bareNativeSpelling(in spelling: String): String {
+  let output = TextBuffer();
+  let written: usize = 0;
+  let pendingSpace = false;
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    const byte = spelling.byteAt(index);
+    if (nativeIdentifierByte(byte)) {
+      let end = index;
+      while (end < spelling.byteLength && nativeIdentifierByte(spelling.byteAt(end))) {
+        end = end + 1;
+      }
+      const word = spelling.copyBytes(index, end);
+      if (
+        word != "_Nonnull"
+        && word != "_Nullable"
+        && word != "_Null_unspecified"
+        && word != "restrict"
+        && word != "__restrict"
+      ) {
+        if (pendingSpace && written > 0) output.appendAscii(32);
+        output.append(word);
+        written = written + 1;
+        pendingSpace = false;
+      }
+      index = end;
+      continue;
+    }
+    if (byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+      pendingSpace = true;
+      index = index + 1;
+      continue;
+    }
+    if (pendingSpace && written > 0) output.appendAscii(32);
+    output.appendAscii(byte);
+    written = written + 1;
+    pendingSpace = false;
+    index = index + 1;
+  }
+  return output.finish();
+}
+
+function nativeSpellingHasWord(in spelling: String, in word: String): boolean {
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    if (!nativeIdentifierByte(spelling.byteAt(index))) {
+      index = index + 1;
+      continue;
+    }
+    let end = index;
+    while (end < spelling.byteLength && nativeIdentifierByte(spelling.byteAt(end))) {
+      end = end + 1;
+    }
+    if (spelling.copyBytes(index, end) == word) return true;
+    index = end;
+  }
+  return false;
+}
+
+// The spellings of a callback parameter's signature: as written, which names
+// handles and is what the adapter declares, and with typedefs resolved, which
+// tells a pointer typedef such as gpointer apart from a scalar.
+struct NativeCallbackSignatures {
+  written: Array<String>;
+  resolved: Array<String>;
+}
+
+function nativeCallbackSignatures(
+  in nativeType: String,
+  in resolvedNativeType: String
+): Option<NativeCallbackSignatures> {
+  let written = Array<String>();
+  match (nativeCallbackSpellings(nativeType)) {
+    some(spellings) => written = move spellings;
+    none => return Option<NativeCallbackSignatures>.none;
+  }
+  let resolved = Array<String>();
+  match (nativeCallbackSpellings(resolvedNativeType)) {
+    some(spellings) => resolved = move spellings;
+    none => {}
+  }
+  if (resolved.length != written.length) {
+    resolved = Array<String>();
+    for (const spelling of written) {
+      resolved.push(copy spelling);
+    }
+  }
+  return Option.some(NativeCallbackSignatures({ written, resolved }));
+}
+
+// A single pointer to a struct or union, directly or through a typedef.
+function callbackPointerCandidate(in resolved: String): boolean {
+  const target = withoutLeadingConst(resolved);
+  if (pointerStarCount(target) != 1) return false;
+  return stringStartsWith(target, "struct ") || stringStartsWith(target, "union ");
+}
+
+// Whether a callback's pointer parameter points to a complete C record,
+// which Z imports as a value rather than an opaque handle.
+function callbackPointerToRecord(
+  in declarations: RawForeignModuleDeclarations,
+  in written: String,
+  in resolved: String
+): boolean {
+  const writtenTarget = withoutLeadingConst(written);
+  const pointee = attempt removeTrailingPointer(writtenTarget);
+  match (pointee) {
+    success(name) => {
+      match (foreignRecordTypeIndex(declarations, name)) {
+        some(_) => return true;
+        none => {}
+      }
+    }
+    failure(_) => {}
+  }
+  const resolvedTarget = withoutLeadingConst(resolved);
+  const resolvedPointee = attempt removeTrailingPointer(resolvedTarget);
+  match (resolvedPointee) {
+    success(name) => {
+      match (foreignRecordTypeIndex(declarations, name)) {
+        some(_) => return true;
+        none => {}
+      }
+    }
+    failure(_) => {}
+  }
+  return false;
+}
+
+function callbackRawResolvedType(in parameter: RawForeignParameter): String {
+  match (in parameter.callbackCanonicalNativeType) {
+    some(typeName) => return typeName.copyBytes(0, typeName.byteLength);
+    none => return callbackNativeType(parameter);
+  }
+}
+
+function registerCallbackHandleTypes(
+  in declarations: RawForeignModuleDeclarations,
+  in signatures: NativeCallbackSignatures,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  let position: usize = 1;
+  while (position < signatures.written.length) {
+    const written = bareNativeSpelling(signatures.written[position]);
+    const resolved = bareNativeSpelling(signatures.resolved[position]);
+    if (
+      callbackPointerCandidate(resolved)
+      && !callbackPointerToRecord(declarations, written, resolved)
+    ) {
+      const handleType = withoutLeadingConst(written);
+      const handleCanonical = withoutLeadingConst(resolved);
+      try appendBorrowedHandleType(handleType, handleCanonical, inout types);
+    }
+    position = position + 1;
+  }
+}
+
+// A pointer to an incomplete struct that a C callback receives names an
+// opaque handle, as a borrowed result does: register it so the closure
+// parameter and `in` readers share one Z type. A complete record stays a
+// value unless another contract already made it a handle.
+function collectCallbackHandleTypes(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  for (const contract of contracts.functions) {
+    if (contract.callbacks.length == 0) continue;
+    if (rawObjCMethodContractExists(declarations, contract)) continue;
+    const functionIndex = try findRawFunction(declarations, contract.name);
+    if (declarations.functions[functionIndex].overloadCount != 1) continue;
+    const overload = view declarations.overloads[
+      declarations.functions[functionIndex].overloadStart
+    ];
+    for (const callback of contract.callbacks) {
+      if (callback.context.byteLength == 0) continue;
+      const callbackIndex = try contractParameterIndex(contract.parameters, callback.parameter);
+      if (callbackIndex >= overload.parameterCount) continue;
+      const raw = view declarations.parameters[overload.parameterStart + callbackIndex];
+      const writtenType = callbackNativeType(raw);
+      const resolvedType = callbackRawResolvedType(raw);
+      match (nativeCallbackSignatures(writtenType, resolvedType)) {
+        some(signatures) => try registerCallbackHandleTypes(declarations, signatures, inout types);
+        none => {}
+      }
+    }
+  }
+}
+
+// A C callback's Z signature. With a context (`requireContext`), the context
+// `void *` may sit at any position and is hidden from Z; a pointer to an
+// opaque handle arrives as a borrowed view, nullable unless Clang marks it
+// `_Nonnull`; enums keep their nominal Z type. A context-free callback takes
+// scalars and text only.
 function nativeCallbackShape(
   in declarations: RawForeignModuleDeclarations,
+  in types: Array<NativeForeignTypeContract>,
   in nativeType: String,
+  in resolvedNativeType: String,
   in thread: String,
   requireContext: boolean
 ): NativeCallbackShape throws String {
-  const compact = compactNativeType(nativeType);
-  let marker = compact.byteLength;
-  let index: usize = 0;
-  while (index + 3 < compact.byteLength) {
-    if (
-      compact.byteAt(index) == 40
-      && compact.byteAt(index + 1) == 42
-      && compact.byteAt(index + 2) == 41
-      && compact.byteAt(index + 3) == 40
-    ) {
-      marker = index;
-      break;
+  const signatures = match (nativeCallbackSignatures(nativeType, resolvedNativeType)) {
+    some(found) => found;
+    none => throw `native callback parameter must resolve to a C function pointer, found "${nativeType}"`;
+  };
+  const nativeReturn = bareNativeSpelling(signatures.written[0]);
+  let returnType = "";
+  match (foreignEnumTypeIndex(declarations, nativeReturn)) {
+    some(typeIndex) => {
+      if (requireContext) returnType = declarations.types[typeIndex].qualifiedName.copyBytes(
+        0,
+        declarations.types[typeIndex].qualifiedName.byteLength
+      );
     }
-    index = index + 1;
+    none => {}
   }
-  if (
-    marker == compact.byteLength
-    || compact.byteLength < marker + 5
-    || compact.byteAt(compact.byteLength - 1) != 41
-  ) throw `native callback parameter must resolve to a C function pointer, found "${nativeType}"`;
-  const nativeReturn = compact.copyBytes(0, marker);
-  const returnType = try scalarTypeNameWithCanonical(
+  const resolvedReturn = Option<String>.some(bareNativeSpelling(signatures.resolved[0]));
+  if (returnType.byteLength == 0) returnType = try scalarTypeNameWithCanonical(
     declarations,
     nativeReturn,
-    Option<String>.none
+    resolvedReturn
   );
+  let adapter = TextBuffer();
+  adapter.append(nativeReturn);
   let parameterTypes = Array<String>();
-  let contextIndex = compact.byteLength;
+  let contextIndex = signatures.written.length;
   let nativeParameterCount: usize = 0;
-  let start = marker + 4;
-  index = start;
-  while (index < compact.byteLength) {
-    if (compact.byteAt(index) == 44 || index + 1 == compact.byteLength) {
-      const end = index;
-      if (end <= start) {
-        throw `native callback parameter has an empty C argument in "${nativeType}"`;
-      }
-      const parameterType = compact.copyBytes(start, end);
-      if (parameterType == "void" && nativeParameterCount == 0) {
-        // A literal void parameter list carries no callback arguments.
-      } else if (parameterType == "void*" && requireContext) {
-        if (contextIndex != compact.byteLength) {
-          throw `native callback "${nativeType}" has more than one void context parameter`;
-        }
-        contextIndex = nativeParameterCount;
-      } else {
-        let zParameterType = "";
-        if (
-          parameterType == "constchar*"
-          || parameterType == "constsignedchar*"
-          || parameterType == "constunsignedchar*"
-        ) zParameterType = "cstring";
-        else zParameterType = try scalarTypeNameWithCanonical(
-          declarations,
-          parameterType,
-          Option<String>.none
-        );
-        parameterTypes.push(move zParameterType);
-      }
-      nativeParameterCount = nativeParameterCount + 1;
-      start = index + 1;
+  let position: usize = 1;
+  while (position < signatures.written.length) {
+    const writtenSpelling = view signatures.written[position];
+    if (writtenSpelling.byteLength == 0) {
+      throw `native callback parameter has an empty C argument in "${nativeType}"`;
     }
-    index = index + 1;
+    const written = bareNativeSpelling(writtenSpelling);
+    const resolved = bareNativeSpelling(signatures.resolved[position]);
+    const compactWritten = compactNativeType(written);
+    const compactResolved = compactNativeType(resolved);
+    if (requireContext && compactResolved == "void*") {
+      if (contextIndex != signatures.written.length) {
+        throw `native callback "${nativeType}" has more than one void context parameter`;
+      }
+      contextIndex = nativeParameterCount;
+      adapter.append(`;c:${written}`);
+      nativeParameterCount = nativeParameterCount + 1;
+      position = position + 1;
+      continue;
+    }
+    let zParameterType = "";
+    let kind = "v";
+    if (
+      compactWritten == "constchar*"
+      || compactWritten == "constsignedchar*"
+      || compactWritten == "constunsignedchar*"
+      || compactResolved == "constchar*"
+    ) zParameterType = "cstring";
+    if (zParameterType.byteLength == 0 && requireContext) {
+      match (foreignEnumTypeIndex(declarations, written)) {
+        some(typeIndex) => zParameterType = declarations.types[typeIndex].qualifiedName.copyBytes(
+          0,
+          declarations.types[typeIndex].qualifiedName.byteLength
+        );
+        none => {}
+      }
+    }
+    if (zParameterType.byteLength == 0 && requireContext && callbackPointerCandidate(resolved)) {
+      const nonNull = nativeSpellingHasWord(writtenSpelling, "_Nonnull");
+      const handleType = withoutLeadingConst(written);
+      const handleCanonical = withoutLeadingConst(resolved);
+      const handle = handleSourceTypeName(types, handleType, handleCanonical, !nonNull);
+      if (handle.byteLength > 0) {
+        zParameterType = `view ${handle}`;
+        kind = nonNull ? "n" : "p";
+      } else if (callbackPointerToRecord(declarations, written, resolved)) {
+        throw `native callback "${nativeType}" passes "${written}", a pointer to a C record Z imports as a value; a callback receives a record pointer only when a contract makes the record a handle`;
+      }
+    }
+    if (zParameterType.byteLength == 0) {
+      const resolvedScalar = Option<String>.some(resolved.copyBytes(0, resolved.byteLength));
+      const scalar = attempt scalarTypeNameWithCanonical(declarations, written, resolvedScalar);
+      match (scalar) {
+        success(typeName) => zParameterType = move typeName;
+        failure(message) => {
+          if (!requireContext || pointerStarCount(resolved) == 0) throw message;
+          throw `native callback "${nativeType}" passes "${written}", which a Z callback cannot receive yet; a callback with a context takes scalars, enums, text, and pointers to opaque structs`;
+        }
+      }
+    }
+    adapter.append(`;${kind}:${written}`);
+    parameterTypes.push(move zParameterType);
+    nativeParameterCount = nativeParameterCount + 1;
+    position = position + 1;
   }
-  if (requireContext && contextIndex == compact.byteLength) {
+  if (requireContext && contextIndex == signatures.written.length) {
     throw `native callback "${nativeType}" requires one void context parameter`;
-  }
-  if (requireContext && contextIndex + 1 != nativeParameterCount) {
-    throw `the first native callback tier requires the void context parameter last`;
   }
   let modes = Array<String>();
   let modeIndex: usize = 0;
@@ -1976,6 +2282,7 @@ function nativeCallbackShape(
     contextIndex,
     nativeParameterCount,
     returnType,
+    adapter: requireContext ? adapter.finish() : "",
   });
 }
 
@@ -4417,6 +4724,7 @@ export function normalizeForeignContracts(
   try validateResourceContracts(contracts, declarations, types);
   try collectOwnedHandleTypes(contracts, declarations, inout types);
   try collectBorrowedHandleTypes(contracts, declarations, inout types);
+  try collectCallbackHandleTypes(contracts, declarations, inout types);
   try attachFieldProjectionContracts(contracts, declarations, inout types);
   let constants = Array<NativeForeignConstantContract>();
   for (const declaration of declarations.constants) {
@@ -4531,9 +4839,12 @@ export function normalizeForeignContracts(
         overload.parameterStart + callbackIndex
       ];
       const rawCallbackType = callbackNativeType(rawCallback);
+      const rawCallbackTypeResolved = callbackRawResolvedType(rawCallback);
       const callbackShape = try nativeCallbackShape(
         declarations,
+        types,
         rawCallbackType,
+        rawCallbackTypeResolved,
         callback.thread,
         true
       );
@@ -4551,9 +4862,12 @@ export function normalizeForeignContracts(
             overload.parameterStart + index
           ];
           const rawReleaseType = callbackNativeType(rawRelease);
+          const rawReleaseTypeResolved = callbackRawResolvedType(rawRelease);
           const releaseShape = try nativeCallbackShape(
             declarations,
+            types,
             rawReleaseType,
+            rawReleaseTypeResolved,
             "",
             true
           );
@@ -4582,6 +4896,7 @@ export function normalizeForeignContracts(
           0,
           callback.cardinality.byteLength
         ),
+        adapter: callbackShape.adapter.copyBytes(0, callbackShape.adapter.byteLength),
       }));
     }
     let parameters = Array<NativeForeignParameterContract>();
@@ -4670,9 +4985,12 @@ export function normalizeForeignContracts(
         rawParameterIndex
       ];
       const rawDirectCallbackType = callbackNativeType(rawDirectCallback);
+      const rawDirectCallbackTypeResolved = callbackRawResolvedType(rawDirectCallback);
       const directCallback = attempt nativeCallbackShape(
         declarations,
+        types,
         rawDirectCallbackType,
+        rawDirectCallbackTypeResolved,
         "",
         false
       );

@@ -5695,6 +5695,13 @@ function appendExpression(
     if (role == "callbackAdapter") {
       output.append("z_stage1_c_callback_Z_");
       output.append(declaration.expressions[index].value);
+      if (
+        declaration.expressions[index].labels.length >= 4
+        && declaration.expressions[index].labels[3].byteLength > 0
+      ) appendCallbackAdapterSignatureSuffix(
+        inout output,
+        declaration.expressions[index].labels[3]
+      );
       return;
     }
     if (role == "callbackRelease") {
@@ -16726,6 +16733,126 @@ function programUsesThreadAnyForeignCallbacks(
   return false;
 }
 
+// A C callback adapter's name carries its native signature, so callbacks
+// that share a Z function type but differ in C get distinct, exactly typed
+// adapters. Every byte but a letter or digit is escaped, so names stay unique.
+function appendCallbackAdapterSignatureSuffix(
+  inout output: TextBuffer,
+  in adapter: String
+): void {
+  output.append("_");
+  let index: usize = 0;
+  while (index < adapter.byteLength) {
+    const byte = adapter.byteAt(index);
+    if (
+      (byte >= 48 && byte <= 57)
+      || (byte >= 65 && byte <= 90)
+      || (byte >= 97 && byte <= 122)
+    ) output.appendAscii(byte);
+    else {
+      output.appendAscii(95);
+      const high = byte / 16;
+      const low = byte % 16;
+      output.appendAscii(high < 10 ? 48 + high : 87 + high);
+      output.appendAscii(low < 10 ? 48 + low : 87 + low);
+    }
+    index = index + 1;
+  }
+}
+
+function callbackAdapterEntries(in adapter: String): Array<String> {
+  let entries = Array<String>();
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index < adapter.byteLength) {
+    if (adapter.byteAt(index) == 59) {
+      entries.push(adapter.copyBytes(start, index));
+      start = index + 1;
+    }
+    index = index + 1;
+  }
+  entries.push(adapter.copyBytes(start, adapter.byteLength));
+  return entries;
+}
+
+// The adapter C calls: declared with the header's own spellings so its type
+// is the callback's, it traps on NULL for a non-null handle, then calls the Z
+// function value with each argument in the closure's C type.
+function appendTypedForeignCallbackAdapter(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunctionType,
+  in adapter: String,
+  anyThread: boolean
+): void throws String {
+  const entries = callbackAdapterEntries(adapter);
+  const nativeReturn = entries[0].copyBytes(0, entries[0].byteLength);
+  output.append("static __attribute__((unused)) ");
+  output.append(nativeReturn);
+  output.append(" z_stage1_c_callback_Z_");
+  output.append(declaration.name);
+  appendCallbackAdapterSignatureSuffix(inout output, adapter);
+  output.append("(");
+  let values: usize = 0;
+  let position: usize = 1;
+  while (position < entries.length) {
+    const entry = view entries[position];
+    if (entry.byteLength < 3) throw "native C callback adapter has a malformed parameter";
+    if (position > 1) output.append(", ");
+    output.append(entry.copyBytes(2, entry.byteLength));
+    if (entry.byteAt(0) == 99) output.append(" callback_context");
+    else {
+      output.append(` native_argument${position}`);
+      values = values + 1;
+    }
+    position = position + 1;
+  }
+  if (entries.length == 1) output.append("void");
+  if (values != declaration.parameters.length) {
+    throw "native C callback adapter does not match its Z function type";
+  }
+  output.append(") {\n  ");
+  appendAsyncNativeEntry(inout output, program);
+  if (anyThread) {
+    output.append(`Z_${declaration.name}_c_escape_box_storage *box = (Z_${declaration.name}_c_escape_box_storage *)callback_context;\n  `);
+  } else {
+    output.append(`Z_${declaration.name} *callback = (Z_${declaration.name} *)callback_context;\n  `);
+  }
+  position = 1;
+  while (position < entries.length) {
+    if (entries[position].byteAt(0) == 110) {
+      output.append(`if (native_argument${position} == NULL) { fputs("Z runtime error: a C callback received NULL for a non-null handle\\n", stderr); abort(); }\n  `);
+    }
+    position = position + 1;
+  }
+  if (anyThread) {
+    output.append("Z_ForeignThreadEntry entry = z_foreign_thread_enter(box->runtime_context, box->runtime_enqueue);\n  ");
+  }
+  const voidReturn = declaration.returnType.kind == LoweredTypeKind.voidType;
+  if (!voidReturn) {
+    if (anyThread) output.append(`${nativeReturn} result = (${nativeReturn})`);
+    else output.append(`return (${nativeReturn})`);
+  }
+  output.append(`Z_${declaration.name}_call(`);
+  output.append(anyThread ? "box->value" : "*callback");
+  let parameter: usize = 0;
+  position = 1;
+  while (position < entries.length) {
+    if (entries[position].byteAt(0) != 99) {
+      const type = try cType(declaration.parameters[parameter].type);
+      output.append(`, (${type})native_argument${position}`);
+      parameter = parameter + 1;
+    }
+    position = position + 1;
+  }
+  output.append(");\n");
+  if (anyThread) {
+    output.append("  z_foreign_thread_leave(entry);\n");
+    if (!voidReturn) output.append("  return result;\n");
+  }
+  output.append("}\n\n");
+}
+
 function appendForeignCallbackHelpers(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -16754,6 +16881,31 @@ function appendForeignCallbackHelpers(
     output.append(declaration.name);
     output.append("_c_escape_box_storage;\n\n");
   }
+  let adapters = Array<String>();
+  let untyped = false;
+  for (const function_ of program.functions) {
+    for (const expression of function_.expressions) {
+      if (
+        expression.kind != LoweredExpressionKind.foreignCallbackValue
+        || expression.value != declaration.name
+        || expression.labels.length == 0
+        || expression.labels[0] != "callbackAdapter"
+      ) continue;
+      if (expression.labels.length < 4 || expression.labels[3].byteLength == 0) {
+        untyped = true;
+        continue;
+      }
+      let known = false;
+      for (const adapter of adapters) {
+        if (adapter == expression.labels[3]) known = true;
+      }
+      if (!known) adapters.push(copy expression.labels[3]);
+    }
+  }
+  for (const adapter of adapters) {
+    try appendTypedForeignCallbackAdapter(inout output, program, declaration, adapter, anyThread);
+  }
+  if (untyped || adapters.length == 0) {
   output.append("static __attribute__((unused)) ");
   output.append(returnType);
   output.append(" z_stage1_c_callback_Z_");
@@ -16807,6 +16959,7 @@ function appendForeignCallbackHelpers(
     }
   }
   output.append("}\n\n");
+  }
   output.append("static __attribute__((unused)) void *Z_");
   output.append(declaration.name);
   output.append("_c_escape_box(Z_");
