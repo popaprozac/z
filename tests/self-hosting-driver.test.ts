@@ -32,6 +32,7 @@ import type {
 } from "./support/bootstrap.ts";
 import { createHash } from "node:crypto";
 import { exerciseGeneratedAdapterLinking } from "./support/generated-adapter-linking.ts";
+import { sharedTemporaryDirectory } from "./support/temporary-directories.ts";
 
 test("decodes versioned raw foreign function declarations in native Z", () => {
   const declarations: ForeignModuleDeclarations = {
@@ -1112,7 +1113,7 @@ function standaloneDriver() {
 }
 function buildStandaloneDriver() {
   const driverSource = resolve(projectRoot, "compiler/driver/main.zs");
-  const directory = mkdtempSync("/tmp/z-self-host-native-compiler-");
+  const directory = sharedTemporaryDirectory("/tmp/z-self-host-native-compiler-");
   const driver = resolve(directory, "z-native");
   // Copy the bootstrap's z when it was built from these sources: its C is
   // Stage 0's emission, so it is the driver this would build. Only z, not its
