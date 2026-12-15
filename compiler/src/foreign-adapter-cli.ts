@@ -10,12 +10,16 @@ import {
 // so the adapter never reads z.json itself.
 const [sourcePath, header, outputPath, ...options] = process.argv.slice(2);
 const includeDirectories: string[] = [];
+const defines: string[] = [];
 let deploymentTarget: DeploymentTarget | null = null;
 let valid = Boolean(sourcePath && header && outputPath);
 for (let index = 0; valid && index < options.length; index += 1) {
   const option = options[index];
   if (option === "--include" && index + 1 < options.length) {
     includeDirectories.push(options[index + 1]!);
+    index += 1;
+  } else if (option === "--define" && index + 1 < options.length) {
+    defines.push(options[index + 1]!);
     index += 1;
   } else if (
     option === "--deployment-target"
@@ -34,7 +38,7 @@ for (let index = 0; valid && index < options.length; index += 1) {
 
 if (!valid) {
   console.error(
-    "usage: z-foreign-adapter <source.zs> <header> <output.zfdcl> [--include <directory>]... [--deployment-target <platform> <minimum-version>]",
+    "usage: z-foreign-adapter <source.zs> <header> <output.zfdcl> [--include <directory>]... [--define <name[=value]>]... [--deployment-target <platform> <minimum-version>]",
   );
   process.exitCode = 2;
 } else if (deploymentTarget && deploymentTarget.platform !== hostTargetPlatform()) {
@@ -48,7 +52,7 @@ if (!valid) {
       sourcePath!,
       header!,
       outputPath!,
-      { includeDirectories, deploymentTarget },
+      { includeDirectories, deploymentTarget, defines },
     );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
