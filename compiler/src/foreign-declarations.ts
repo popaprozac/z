@@ -900,6 +900,10 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
               take();
               if (at("(")) {
                 take();
+                // An Objective-C method's type states a SEL's erased signature;
+                // a C function's may also write `_` or `_ | null`, which the
+                // native compiler checks against the header.
+                const selector = name.includes(".");
                 const parameters: ForeignSelectorSignature["parameters"][number][] = [];
                 while (!at(")")) {
                   const location = peek().location;
@@ -910,18 +914,26 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
                   if (parameters.some((entry) => entry.name === parameter.text)) fail(parameter, `duplicate selector callback parameter ${JSON.stringify(parameter.text)}`);
                   expectText(":");
                   const type = expectIdentifier("an explicit selector callback type");
-                  if (type.text === "_") fail(type, "a selector callback type must be explicit because SEL erases its signature");
-                  parameters.push({ name: parameter.text, mode, typeName: type.text, location, typeLocation: type.location });
+                  if (selector && type.text === "_") fail(type, "a selector callback type must be explicit because SEL erases its signature");
+                  let typeName = type.text;
+                  if (!selector && at("|")) {
+                    take();
+                    expectText("null");
+                    typeName = `${typeName} | null`;
+                  }
+                  parameters.push({ name: parameter.text, mode, typeName, location, typeLocation: type.location });
                   if (!at(",")) break;
                   take();
                 }
                 expectText(")");
                 expectText("=>");
                 const result = expectIdentifier("an explicit selector callback return type");
-                expectText("on");
-                expectText("thread");
-                expectText(".");
-                expectText("main");
+                if (selector) {
+                  expectText("on");
+                  expectText("thread");
+                  expectText(".");
+                  expectText("main");
+                }
                 signature = { parameters, returnType: result.text, returnLocation: result.location, location: callbackFact.location };
                 expectText(";");
                 continue;
@@ -1489,7 +1501,9 @@ export function foreignDeclarationApiNotes(
       objcMethods[method.key] = objectiveCMethodApiNote(contract, method.method, namedTypes, interfaces, fileName);
       continue;
     }
-    const selectorContract = contract.callbacks.find((callback) => callback.target || callback.signature);
+    // A C function's callback may carry a type line, which the native
+    // compiler checks against the header; only a SEL takes a target.
+    const selectorContract = contract.callbacks.find((callback) => callback.target);
     if (selectorContract) throw new DiagnosticError(fileName, selectorContract.location,
       "target and inline callback type facts require an Objective-C SEL method parameter", { code: "Z0801" });
     if (contract.asyncCallback) {
@@ -1697,6 +1711,7 @@ export function foreignDeclarationApiNotes(
           releaseIndex,
           {
             ...callback,
+            signature: null,
             parameter: callback.release,
             location: callback.releaseLocation!,
           },
@@ -2724,13 +2739,42 @@ function inferCallbackContextPosition(
   contract: ForeignCallbackContract,
   fileName: string,
 ): number {
+  // A header that erases the callback type (GCallback) takes the type line's
+  // signature: the context is the parameter named as the context.
+  const erased = declaration.overloads.every((overload) => {
+    const type = overload.parameters[callbackIndex]?.type;
+    const spellings = type
+      ? callbackParameterSpellings(type.resolvedNativeName ?? type.canonicalNativeName ?? type.nativeName)
+      : null;
+    return spellings !== null && spellings.length === 0;
+  });
+  if (erased && contract.signature) {
+    const position = contract.signature.parameters.findIndex((parameter) => parameter.name === contract.context);
+    if (position < 0) {
+      throw new DiagnosticError(
+        fileName,
+        contract.signature.location,
+        `the callback type for ${JSON.stringify(contract.parameter)} must list its context ${JSON.stringify(contract.context)}`,
+        { code: "Z0801" },
+      );
+    }
+    return position;
+  }
+  if (erased && contract.parameter !== contract.release) {
+    throw new DiagnosticError(
+      fileName,
+      contract.location,
+      `callback ${JSON.stringify(contract.parameter)} on ${JSON.stringify(declaration.name)} erases its signature; state it with \`type (...) => ...;\` in the callback block`,
+      { code: "Z0801" },
+    );
+  }
   const positions = new Set<number>();
   for (const overload of declaration.overloads) {
     const type = overload.parameters[callbackIndex]?.type;
     // The resolved signature finds a context spelled through a typedef such
     // as GLib's gpointer.
     const spellings = type
-      ? callbackParameterSpellings(type.callbackCanonicalNativeName ?? type.canonicalNativeName ?? type.nativeName)
+      ? callbackParameterSpellings(type.resolvedNativeName ?? type.canonicalNativeName ?? type.nativeName)
       : null;
     const candidates = spellings
       ?.map((spelling, index) => normalizeCallbackContextType(spelling) === "void *" ? index : -1)

@@ -5693,6 +5693,10 @@ function appendExpression(
       declaration.expressions[index].labels[1].byteLength
     );
     if (role == "callbackAdapter") {
+      if (declaration.expressions[index].labels.length >= 4) {
+        const cast = callbackAdapterCast(declaration.expressions[index].labels[3]);
+        if (cast.byteLength > 0) output.append(`(${cast})`);
+      }
       output.append("z_stage1_c_callback_Z_");
       output.append(declaration.expressions[index].value);
       if (
@@ -5708,6 +5712,13 @@ function appendExpression(
       output.append("Z_");
       output.append(declaration.expressions[index].value);
       output.append("_c_escape_box_release");
+      if (
+        declaration.expressions[index].labels.length >= 4
+        && declaration.expressions[index].labels[3].byteLength > 0
+      ) appendCallbackAdapterSignatureSuffix(
+        inout output,
+        declaration.expressions[index].labels[3]
+      );
       return;
     }
     if (role == "callbackContext") {
@@ -16760,10 +16771,28 @@ function appendCallbackAdapterSignatureSuffix(
   }
 }
 
+// An adapter for a header that erases its callback type (GCallback) starts
+// `=spelling;`: the call passes the adapter cast to that spelling.
+function callbackAdapterCast(in adapter: String): String {
+  if (adapter.byteLength == 0 || adapter.byteAt(0) != 61) return "";
+  let index: usize = 1;
+  while (index < adapter.byteLength && adapter.byteAt(index) != 59) {
+    index = index + 1;
+  }
+  return adapter.copyBytes(1, index);
+}
+
 function callbackAdapterEntries(in adapter: String): Array<String> {
   let entries = Array<String>();
   let start: usize = 0;
   let index: usize = 0;
+  if (adapter.byteLength > 0 && adapter.byteAt(0) == 61) {
+    while (index < adapter.byteLength && adapter.byteAt(index) != 59) {
+      index = index + 1;
+    }
+    index = index + 1;
+    start = index;
+  }
   while (index < adapter.byteLength) {
     if (adapter.byteAt(index) == 59) {
       entries.push(adapter.copyBytes(start, index));
@@ -16773,6 +16802,58 @@ function callbackAdapterEntries(in adapter: String): Array<String> {
   }
   entries.push(adapter.copyBytes(start, adapter.byteLength));
   return entries;
+}
+
+// A release C calls with more than the context, as GClosureNotify: declared
+// with the header's spellings, it ignores the rest and frees the box.
+function appendForeignReleaseAdapters(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunctionType
+): void throws String {
+  let adapters = Array<String>();
+  for (const function_ of program.functions) {
+    for (const expression of function_.expressions) {
+      if (
+        expression.kind != LoweredExpressionKind.foreignCallbackValue
+        || expression.value != declaration.name
+        || expression.labels.length < 4
+        || expression.labels[0] != "callbackRelease"
+        || expression.labels[3].byteLength == 0
+      ) continue;
+      let known = false;
+      for (const adapter of adapters) {
+        if (adapter == expression.labels[3]) known = true;
+      }
+      if (!known) adapters.push(copy expression.labels[3]);
+    }
+  }
+  for (const adapter of adapters) {
+    const entries = callbackAdapterEntries(adapter);
+    output.append("static __attribute__((unused)) void Z_");
+    output.append(declaration.name);
+    output.append("_c_escape_box_release");
+    appendCallbackAdapterSignatureSuffix(inout output, adapter);
+    output.append("(");
+    let position: usize = 1;
+    while (position < entries.length) {
+      const entry = view entries[position];
+      if (entry.byteLength < 3) throw "native C release adapter has a malformed parameter";
+      if (position > 1) output.append(", ");
+      output.append(entry.copyBytes(2, entry.byteLength));
+      output.append(entry.byteAt(0) == 99 ? " context" : ` ignored${position}`);
+      position = position + 1;
+    }
+    output.append(") {\n");
+    position = 1;
+    while (position < entries.length) {
+      if (entries[position].byteAt(0) != 99) output.append(`  (void)ignored${position};\n`);
+      position = position + 1;
+    }
+    output.append("  Z_");
+    output.append(declaration.name);
+    output.append("_c_escape_box_release((void *)context);\n}\n\n");
+  }
 }
 
 // The adapter C calls: declared with the header's own spellings so its type
@@ -16993,6 +17074,7 @@ function appendForeignCallbackHelpers(
     output.append(declaration.name);
     output.append("_deinit(box);\n  free(box);\n}\n\n");
   }
+  try appendForeignReleaseAdapters(inout output, program, declaration);
 }
 
 function programUsesObjectiveCBlockArguments(

@@ -102,7 +102,7 @@ export struct RawForeignParameter {
   nativeType: String;
   canonicalNativeType: Option<String>;
   // A function-pointer parameter's signature with each typedef resolved.
-  callbackCanonicalNativeType: Option<String> = Option<String>.none;
+  resolvedNativeType: Option<String> = Option<String>.none;
 }
 
 export struct RawForeignOverload {
@@ -1028,7 +1028,7 @@ function appendParameter(
   const name = try readOptionalText(inout cursor);
   const nativeType = try readText(inout cursor);
   const canonicalNativeType = try readOptionalText(inout cursor);
-  const callbackCanonicalNativeType = try readOptionalText(inout cursor);
+  const resolvedNativeType = try readOptionalText(inout cursor);
   module.parameters.push(RawForeignParameter({
     functionIndex,
     overloadIndex,
@@ -1036,7 +1036,7 @@ function appendParameter(
     name,
     nativeType,
     canonicalNativeType,
-    callbackCanonicalNativeType,
+    resolvedNativeType,
   }));
   try endRecord(inout cursor);
 }
@@ -1599,7 +1599,7 @@ export function decodeRawForeignDeclarations(
   try expectLiteral(inout cursor, "ZFDCL");
   let module = emptyRawForeignModule();
   module.version = try readHexUsize(inout cursor);
-  if (module.version != 17) {
+  if (module.version != 18) {
     throw `unsupported foreign declaration stream version ${module.version}`;
   }
   try endRecord(inout cursor);

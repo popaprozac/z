@@ -646,9 +646,10 @@ function readHeader(
     if (!target || !/^(?:const\s+)?struct\s+\w+\s*\*$/.test(target)) return undefined;
     return match![2] ? `${target}*` : target;
   };
-  // A callback's parameters keep their written typedef names, which name
-  // handles; the native compiler also needs what each one resolves to, such
-  // as gpointer to void * or CFRunLoopObserverRef to a struct pointer.
+  // Parameters keep their written typedef names, which name handles; the
+  // native compiler also needs what each one resolves to, such as gpointer to
+  // void *, GMainContext * to struct _GMainContext *, or each parameter of a
+  // callback signature.
   const resolvedTypedefSpelling = (spelling: string): string => {
     let current = spelling.trim();
     for (let depth = 0; depth < 16; depth += 1) {
@@ -677,12 +678,13 @@ function readHeader(
       const canonicalNativeName = child.type!.desugaredQualType
         ? qualifyNativeTypeSpelling(child.type!.desugaredQualType, namespaces, imported.byCName)
         : typedefHandleCanonical(child.type!.qualType!);
-      const callbackCanonicalNativeName = resolvedCallbackSpelling(canonicalNativeName ?? nativeName);
+      const written = canonicalNativeName ?? nativeName;
+      const resolved = resolvedCallbackSpelling(written) ?? resolvedTypedefSpelling(written);
       return {
         name: child.name ?? null,
-        type: callbackCanonicalNativeName === undefined
+        type: resolved === nativeName
           ? { nativeName, canonicalNativeName }
-          : { nativeName, canonicalNativeName, callbackCanonicalNativeName },
+          : { nativeName, canonicalNativeName, resolvedNativeName: resolved },
       };
     });
     const cSignature = node.type.qualType;

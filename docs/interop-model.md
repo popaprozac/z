@@ -680,6 +680,46 @@ invokes its `call` entry with the owned environment. Since the lifetime is
 call-only, the caller keeps the ARC owner alive and no native retain/release
 protocol is invented.
 
+A `type` line in the callback block lists every C parameter, the context
+included, and refines the header's signature:
+
+```zs
+callback visit {
+  context data;
+  invoked once;
+  type (in item: _, data: _) => _;
+}
+```
+
+`_` keeps the header's type; on a handle it also makes the handle non-null
+(`view T`, checked on entry, as `_Nonnull` does), and `_ | null` keeps it
+nullable even when Clang marks it `_Nonnull`. A handle is written `in`, a
+value without a mode. The list must match the header's arity, and nullability
+is the only refinement: anything else is an error.
+
+A header that erases the callback type to `void (*)(void)`, as GLib's
+`GCallback` does, cannot be checked against its real signature, so the `type`
+line states it: the parameter named as the context is the `void *`, and every
+other type is named, either a handle another declaration in the module uses,
+a scalar, an enum, a scalar typedef such as `gboolean`, or `cstring`:
+
+```zs
+callback handler {
+  context data;
+  deinit destroy_data;
+  thread caller;
+  invoked repeatedly;
+  type (in button: GtkButton, data: _) => gboolean;
+}
+```
+
+The adapter has that signature and is passed cast to the header's type. The
+claim is unchecked, like an Objective-C selector's signature, so it belongs in
+reviewed `.zd` metadata. A release callback must return void and take one
+`void *` context; other parameters, such as `GClosureNotify`'s `GClosure *`,
+are accepted and ignored by an adapter with the header's exact signature.
+Stage 0 does not apply a C callback's `type` line.
+
 A closure written at the call may capture by borrow, an `inout` parameter or a
 local it assigns included. The call-only lifetime is the proof that the borrow
 ends with the call, the same proof a Z callee's body gives for a non-escaping

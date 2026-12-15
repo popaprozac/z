@@ -23,7 +23,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       header: "objc-subclass-wire.h",
       location: { fileName: decoder, offset: 0, line: 1, column: 1 },
     }], decoder, [resolve(projectRoot, "tests/fixtures")]).get("native")!;
-    assert.match(stream, /^ZFDCL0000000000000011\n/);
+    assert.match(stream, /^ZFDCL0000000000000012\n/);
     const emission = spawnSync(process.execPath, [cli, "self-host-emit", decoder], {
       encoding: "utf8", timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
     });
@@ -435,9 +435,9 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     assert.equal(incompleteAvailability.status, 1, incompleteAvailability.stdout + incompleteAvailability.stderr);
     assert.match(incompleteAvailability.stdout, /ended|expected|invalid/);
 
-    const obsolete = run(stream.replace("ZFDCL0000000000000011", "ZFDCL0000000000000010"));
+    const obsolete = run(stream.replace("ZFDCL0000000000000012", "ZFDCL0000000000000011"));
     assert.equal(obsolete.status, 1, obsolete.stderr);
-    assert.match(obsolete.stdout, /unsupported foreign declaration stream version 16/);
+    assert.match(obsolete.stdout, /unsupported foreign declaration stream version 17/);
     // Skip the J record's owner, indices, selector, and base name, then its
     // instance/instancetype booleans. The next byte is the new initializer fact.
     let flagOffset = stream.indexOf("\nJ") + 2;
