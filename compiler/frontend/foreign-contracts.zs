@@ -46,6 +46,10 @@ export struct RawForeignContractParameter {
   release: String;
   line: usize;
   column: usize;
+  // A string argument that chooses this declaration of the function.
+  literal: String = "";
+  // A handle type for a `void *` parameter (`in instance: Button`).
+  handleType: String = "";
 }
 
 export struct RawForeignFunctionContract {
@@ -130,6 +134,8 @@ export struct NativeForeignParameterContract {
   typeName: String;
   nullOnly: boolean;
   fixedValue: String;
+  // The string argument a call must pass to choose this declaration.
+  literal: String = "";
 }
 
 export struct NativeForeignFunctionContract {
@@ -491,10 +497,25 @@ function parseParameter(
   try expectText(inout cursor, ":");
   let nullOnly = false;
   let nullable = false;
+  let literal = "";
+  let handleType = "";
   if (atText(cursor, "null")) {
     nullOnly = true;
     nullable = true;
     cursor.index = cursor.index + 1;
+  } else if (cursor.tokens[cursor.index].kind == TokenKind.string) {
+    literal = cursor.tokens[cursor.index].text.copyBytes(
+      0,
+      cursor.tokens[cursor.index].text.byteLength
+    );
+    cursor.index = cursor.index + 1;
+  } else if (capability == "in" && !atText(cursor, "_")) {
+    handleType = try expectIdentifier(inout cursor, "`_` or a handle type name");
+    if (atText(cursor, "|")) {
+      cursor.index = cursor.index + 1;
+      try expectText(inout cursor, "null");
+      nullable = true;
+    }
   } else {
     nullable = try parseInferredType(inout cursor);
   }
@@ -547,6 +568,25 @@ function parseParameter(
       `null-only foreign parameter "${name}" cannot declare a capability`
     );
   }
+  if (literal.byteLength > 0 && capability != "value") {
+    throw contractErrorAt(
+      cursor,
+      line,
+      column,
+      `string-literal parameter "${name}" cannot declare in, inout, out, or move`
+    );
+  }
+  if (
+    (literal.byteLength > 0 || handleType.byteLength > 0)
+    && (fixedValue.byteLength > 0 || release.byteLength > 0)
+  ) {
+    throw contractErrorAt(
+      cursor,
+      line,
+      column,
+      `foreign parameter "${name}" cannot declare fixed or deinit with a string literal or handle type`
+    );
+  }
   if (nullOnly && release.byteLength > 0) {
     throw contractErrorAt(
       cursor,
@@ -582,6 +622,8 @@ function parseParameter(
     release,
     line,
     column,
+    literal,
+    handleType,
   });
 }
 
@@ -2254,6 +2296,65 @@ function collectParameterHandleTypes(
         try appendBorrowedHandleType(handleType, handleCanonical, inout types);
       }
     }
+  }
+}
+
+function literalParameterIndex(
+  in contract: NativeForeignFunctionContract
+): Option<usize> throws String {
+  let found = Option<usize>.none;
+  let index: usize = 0;
+  while (index < contract.parameters.length) {
+    if (contract.parameters[index].literal.byteLength > 0) {
+      match (found) {
+        some(_) => throw `a declaration of "${contract.name}" may choose itself by one string-literal parameter`;
+        none => found = Option.some(index);
+      }
+    }
+    index = index + 1;
+  }
+  return found;
+}
+
+// Declarations of one C function that a string argument chooses between,
+// such as a signal name: each names its literal at the same parameter, no
+// two name the same literal, and a call passes one of them.
+function markLiteralOverloads(
+  inout functions: Array<NativeForeignFunctionContract>
+): void throws String {
+  let index: usize = 0;
+  while (index < functions.length) {
+    const own = try literalParameterIndex(functions[index]);
+    let shared = false;
+    let other: usize = 0;
+    while (other < functions.length) {
+      if (other != index && functions[other].name == functions[index].name) {
+        shared = true;
+        const theirs = try literalParameterIndex(functions[other]);
+        match (own) {
+          some(position) => {
+            const same = match (theirs) {
+              some(theirPosition) => theirPosition == position;
+              none => false;
+            };
+            if (!same) {
+              throw `declarations of "${functions[index].name}" must choose by the same string-literal parameter`;
+            }
+            if (functions[other].parameters[position].literal == functions[index].parameters[position].literal) {
+              throw `two declarations of "${functions[index].name}" take "${functions[index].parameters[position].literal}" for "${functions[index].parameters[position].name}"`;
+            }
+          }
+          none => throw `declarations of "${functions[index].name}" share a name, so each needs a string-literal parameter that chooses it`;
+        }
+      }
+      other = other + 1;
+    }
+    match (own) {
+      some(_) => functions[index].overloaded = true;
+      none => {}
+    }
+    if (shared) functions[index].overloaded = true;
+    index = index + 1;
   }
 }
 
@@ -5218,6 +5319,55 @@ export function normalizeForeignContracts(
         }
         none => {}
       }
+      const declared = view contract.parameters[parameterIndex];
+      if (declared.literal.byteLength > 0) {
+        const textType = attempt foreignValueTypeName(
+          declarations,
+          types,
+          declarations.parameters[rawParameterIndex].nativeType,
+          declarations.parameters[rawParameterIndex].canonicalNativeType
+        );
+        const text = match (textType) {
+          success(typeName) => typeName == "cstring";
+          failure(_) => false;
+        };
+        if (!text) {
+          throw `string-literal parameter "${declared.name}" requires C text, found ${declarations.parameters[rawParameterIndex].nativeType}`;
+        }
+        parameters.push(NativeForeignParameterContract({
+          name: declared.name.copyBytes(0, declared.name.byteLength),
+          capability: "value",
+          abiMode: "value",
+          typeName: "cstring",
+          nullOnly: false,
+          fixedValue: "",
+          literal: declared.literal.copyBytes(0, declared.literal.byteLength),
+        }));
+        parameterIndex = parameterIndex + 1;
+        continue;
+      }
+      if (declared.handleType.byteLength > 0) {
+        const rawInstance = view declarations.parameters[rawParameterIndex];
+        const resolvedInstance = callbackRawResolvedType(rawInstance);
+        if (compactNativeType(resolvedInstance) != "void*") {
+          throw `handle-typed parameter "${declared.name}" requires a C void * parameter, found ${rawInstance.nativeType}`;
+        }
+        const handleIndex = match (handleTypeIndexByName(types, declared.handleType)) {
+          some(index) => index;
+          none => throw `parameter type "${declared.handleType}" is not a handle type this module's declarations use`;
+        };
+        const handleName = types[handleIndex].name.copyBytes(0, types[handleIndex].name.byteLength);
+        parameters.push(NativeForeignParameterContract({
+          name: declared.name.copyBytes(0, declared.name.byteLength),
+          capability: "in",
+          abiMode: "inValue",
+          typeName: declared.nullable ? `${handleName} | null` : handleName,
+          nullOnly: false,
+          fixedValue: "",
+        }));
+        parameterIndex = parameterIndex + 1;
+        continue;
+      }
       match (nativeCallbackIndexForParameter(callbacks, parameterIndex)) {
         some(callbackIndex) => {
           const callback = view callbacks[callbackIndex];
@@ -5884,6 +6034,7 @@ export function normalizeForeignContracts(
       invalidatesLifetimes,
     }));
   }
+  try markLiteralOverloads(inout functions);
   for (const declaration of declarations.functions) {
     if (rawContractFunctionExists(contracts, declaration.qualifiedName)) continue;
     // A C++ overload set keeps every representable overload under one
