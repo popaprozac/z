@@ -1651,6 +1651,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
   }
+  // An expression-bodied async closure in generic code awaits a generic async
+  // function at each instance's types (once an internal compiler error).
+  // Stage 0 has no synchronous TaskScope owner, so this runs natively only.
+  const genericClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-async-closure-await.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
+  assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "number\nstring\nclass\nmethod number\nmethod class\n");
   // An async frame awaits a function value held in a parameter or local,
   // generic or not. Stage 0 refuses named async function values here.
   const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {

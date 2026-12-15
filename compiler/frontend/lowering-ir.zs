@@ -42832,6 +42832,7 @@ function collectInstanceFunctionTypes(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in declaration: FunctionDeclaration,
+  in evidence: ModuleSemanticEvidence,
   in inferredTypes: Array<String>,
   inout functionTypes: Array<LoweredFunctionType>
 ): void throws String {
@@ -42841,6 +42842,16 @@ function collectInstanceFunctionTypes(
   for (const name of inferredTypes) {
     if (typeContainsGenericParameter(name, unsettledTypeParameters)) continue;
     try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, name, inout functionTypes);
+  }
+  // An async call the instance settles, such as `await finish<T>(value)` in a
+  // closure, starts through its own callable type.
+  for (const call of evidence.callResolutions) {
+    let unsettled = typeContainsGenericParameter(call.returnType, unsettledTypeParameters)
+      || (call.errorType.byteLength > 0 && typeContainsGenericParameter(call.errorType, unsettledTypeParameters));
+    for (const parameterType of call.parameterTypes) {
+      if (typeContainsGenericParameter(parameterType, unsettledTypeParameters)) unsettled = true;
+    }
+    if (!unsettled) try collectProgramAsyncCallFunctionType(program, importedTypes, call, inout functionTypes);
   }
 }
 
@@ -42957,7 +42968,7 @@ function appendDeferredGenericMethod(
     );
     try collectInferredInstanceTypes(program, methodImportedTypes, inferredTypes,
       inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
-    try collectInstanceFunctionTypes(program, methodImportedTypes, method, inferredTypes, inout functionTypes);
+    try collectInstanceFunctionTypes(program, methodImportedTypes, method, evidence, inferredTypes, inout functionTypes);
     const ownerName = semanticMethodOwnerName(
       aggregate.name,
       method.name
@@ -43060,7 +43071,7 @@ function appendDeferredGenericFunction(
   );
   try collectInferredInstanceTypes(program, specializedTypes, inferredTypes,
     inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
-  try collectInstanceFunctionTypes(program, specializedTypes, declaration, inferredTypes, inout functionTypes);
+  try collectInstanceFunctionTypes(program, specializedTypes, declaration, evidence, inferredTypes, inout functionTypes);
   const suffix = try genericCallableSpecializationSuffix(
     program,
     specializedTypes,
