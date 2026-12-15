@@ -1651,20 +1651,18 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
   }
+  // An async frame awaits a function value held in a parameter or local,
+  // generic or not. Stage 0 refuses named async function values here.
+  const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(functionValueRun.status, 0, functionValueRun.stderr);
+  assert.equal(functionValueRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "last 4\n12\nhi!!\n11\nok failed no input\n");
   // What a native async frame cannot do yet is a located error, in generic
-  // code too: awaiting a function value, and an async block closure in a
-  // generic function (both once stopped with an internal compiler error).
+  // code too: an async block closure in a generic function (once stopped with
+  // an internal compiler error).
   const frameLimit = resolve(directory, "frame-limit.zs");
   for (const [source, message] of [
-    [[
-      'import { scheduler } from "std/async";',
-      'import { thread } from "std/thread";',
-      "async function b<T>(run: async (in x: T) => T on thread.main, value: T): void on thread.main {",
-      "  const got = await run(in value);",
-      "}",
-      "async function double(in x: i32): i32 on thread.main { await scheduler.yield(); return x * 2; }",
-      "async function main(): i32 { await b<i32>(double, 2); return 0; }",
-    ], '4:21: error[Z0700]: native async frame cannot await the function value "run" yet; it awaits named functions and methods'],
     [[
       'import { TaskScope } from "std/async";',
       'import { thread } from "std/thread";',
