@@ -5228,3 +5228,32 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.match(extension, /createFileSystemWatcher/);
   assert.match(extension, /restartLanguageServer/);
 });
+
+test("the TextMate grammar highlights compiler attributes and `@raw` native bodies", () => {
+  type Rule = {
+    readonly match?: string;
+    readonly begin?: string;
+    readonly end?: string;
+    readonly patterns?: ReadonlyArray<{ readonly include?: string }>;
+  };
+  const grammar = JSON.parse(readFileSync(resolve(projectRoot, "editors/vscode/syntaxes/z.tmLanguage.json"), "utf8")) as {
+    readonly patterns: ReadonlyArray<{ readonly include?: string }>;
+    readonly repository: Record<string, { readonly patterns: ReadonlyArray<Rule> }>;
+  };
+  assert.ok(grammar.patterns.some((pattern) => pattern.include === "#attributes"));
+  const attributes = grammar.repository.attributes!.patterns.map((rule) => new RegExp(rule.match!));
+  for (const source of ["@thread(main)", "@thread(any)", "@thread(main);", "@abi(c)"]) {
+    assert.ok(attributes.some((pattern) => pattern.test(source)), source);
+  }
+  assert.ok(!attributes.some((pattern) => pattern.test("@thread(sideways)")));
+
+  // `@raw(c)` embeds the function's body, the first `{` after its signature.
+  const rawBodies = grammar.repository.rawNativeBodies!.patterns;
+  for (const [language, body] of [["c", "#rawCBody"], ["cpp", "#rawCppBody"], ["objc", "#rawObjCBody"]] as const) {
+    const rule = rawBodies.find((candidate) => candidate.begin?.startsWith("(@)")
+      && new RegExp(candidate.begin).exec(`@raw(${language})`)?.[4] === language);
+    assert.ok(rule, language);
+    assert.equal(rule.patterns?.[0]?.include, body);
+    assert.equal(rule.end, "(?<=\\})");
+  }
+});
