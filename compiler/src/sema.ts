@@ -2106,7 +2106,7 @@ export function analyze(
   }
 
   for (const declaration of program.typeAliases) {
-    validateCallableThreadTypeCapability(declaration.target, globals, fileName);
+    if (!program.threadAttributes) validateCallableThreadTypeCapability(declaration.target, globals, fileName);
     validateType(declaration.target, structs, enums, foreignNamedTypes, fileName, true, state);
   }
 
@@ -2800,6 +2800,7 @@ function validateExecutorAffinity(
   fileName: string,
 ): void {
   if (!affinity) return;
+  if (affinity.attribute && affinity.executor.kind === "member" && affinity.executor.property === "main") return;
   if (
     affinity.executor.location.fileName
     && affinity.executor.location.fileName !== fileName
@@ -2862,6 +2863,7 @@ function validateCallableThreadContract(
     });
   }
   const capability = contract.capability;
+  if (contract.attribute) return;
   if (
     capability.location.fileName
     && capability.location.fileName !== fileName
@@ -2922,6 +2924,8 @@ function validateCallableThreadTypeCapabilities(
   globals: Map<string, SymbolValue>,
   fileName: string,
 ): void {
+  // `@thread(...)` names built-in threads, so a file using it needs no import.
+  if (program.threadAttributes) return;
   const validateFunction = (declaration: FunctionDeclaration): void => {
     declaration.parameters.forEach((parameter) => validateCallableThreadTypeCapability(parameter.type, globals, fileName));
     validateCallableThreadTypeCapability(declaration.returnType, globals, fileName);

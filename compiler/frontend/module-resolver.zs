@@ -19368,7 +19368,7 @@ export function validateNativeObjCSubclassBodyTypes(
     const base = nativeObjCSubclassBase(modules, moduleIndex, aggregate.name);
     if (base.byteLength == 0) continue;
     if (!validatedTypes) {
-      if (!importedStandardType(module, "thread", "std/thread", "thread")) {
+      if (!module.program.threadAttributes && !importedStandardType(module, "thread", "std/thread", "thread")) {
         throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0814", module.path,
           "native subclass affinity requires the imported thread.main capability from std/thread",
           aggregate.line, aggregate.column, 1);

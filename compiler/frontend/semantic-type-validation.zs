@@ -80,6 +80,7 @@ struct NativeTypeArity {
 }
 
 function moduleImportsThreadCapability(in module: ParsedModule): boolean {
+  if (module.program.threadAttributes) return true;
   for (const declaration of module.program.imports) {
     if (declaration.header != "std/thread" || !declaration.selective) continue;
     for (const binding of declaration.bindings) {

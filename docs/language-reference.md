@@ -4967,6 +4967,42 @@ non-shareable fields are conservatively main-only. Unrestricted methods are
 checked without main proof and bare `this` cannot escape from them. A whole
 `class Application on thread.main` remains wholly isolated.
 
+The `@thread(main)` and `@thread(any)` attributes are the same contracts
+written before a declaration, usually on the line above it. Their argument
+names a built-in thread, so they need no `std/thread` import, and they compile
+to the same program as the `on thread.*` suffix. A declaration uses one
+spelling, not both:
+
+```z
+@thread(main)
+class NotesController { /* ... */ }
+
+class Application {
+  @thread(main)
+  window: AppKit.NSWindow;
+
+  @thread(main)
+  function show(): void { /* may access window */ }
+}
+
+@thread(any)
+function double(value: i32): i32 { /* callable from any thread */ }
+
+type Refresh = @thread(main) () => void;
+```
+
+A function type takes the attribute in front. `@thread(any) deinit` is the
+any-thread cleanup contract, and `@thread(main) test` runs a test with main
+proof. A constructor, enum, import, module constant, or type alias cannot carry
+the attribute.
+
+`@thread(main);` on its own line at the top of a file, before its imports,
+makes main the default thread of every function, test, class, and struct in the
+file. A declaration's own attribute overrides it: `@thread(any)` opts a function
+into the any-thread contract and leaves a class or struct unpinned. Function
+types, C-layout structs, and `export c` functions do not take the file default.
+Trait affinity (`@thread(main) trait`, or the default on a trait) is native-only.
+
 For a long public return contract, prefer a semantic type alias so the executor
 requirement remains easy to scan:
 

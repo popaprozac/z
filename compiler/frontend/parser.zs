@@ -453,6 +453,9 @@ export struct Program {
   // Module-level `if comptime` chains, an outer chain before those inside it.
   // Their branches' items sit in the lists above until loading prunes them.
   conditionals: Array<ModuleConditional> = Array<ModuleConditional>();
+  // The file uses a compiler attribute such as `@thread(main)`, whose thread
+  // names are built in and need no `std/thread` import.
+  threadAttributes: boolean = false;
 }
 
 export struct ParserError {
@@ -576,6 +579,71 @@ function takeOptimizationMark(in tokens: Array<Token>, inout current: usize): To
   return mark;
 }
 
+// `@thread(main)` or `@thread(any)` before a declaration or a function type.
+// The argument names a built-in thread, so it needs no `std/thread` import.
+struct ThreadAttribute {
+  value: String;
+  token: Token;
+}
+
+function parseThreadAttribute(in tokens: Array<Token>, inout current: usize): ThreadAttribute throws ParserError {
+  let result = ThreadAttribute({ value: "", token: snapshot(tokens[current]) });
+  while (tokens[current].kind == TokenKind.at) {
+    const at = snapshot(tokens[current]);
+    current = current + 1;
+    const name = try expect(tokens, inout current, TokenKind.identifier, "an attribute name after `@`");
+    if (name.text != "thread") throw fail(name, `unknown attribute \`@${name.text}\`; the compiler attributes are \`@thread\``);
+    if (result.value.byteLength > 0) throw fail(at, "a declaration can have only one `@thread` attribute");
+    try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `@thread`");
+    const value = try expect(tokens, inout current, TokenKind.identifier, "`main` or `any` in `@thread(...)`");
+    if (value.text != "main" && value.text != "any") throw fail(value, "`@thread` takes `main` or `any`");
+    try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after the `@thread` argument");
+    result = ThreadAttribute({ value: value.text.copyBytes(0, value.text.byteLength), token: at });
+  }
+  return result;
+}
+
+function duplicateThread(in attribute: ThreadAttribute): ParserError {
+  return fail(attribute.token, "write the thread once: keep `@thread(...)` and remove the `on thread...` suffix");
+}
+
+// A function's thread from its attribute, its `on` suffix, or the file's
+// `@thread(main);` default.
+function applyFunctionThread(
+  inout declaration: FunctionDeclaration,
+  in attribute: ThreadAttribute,
+  fileDefault: boolean
+): void throws ParserError {
+  const suffixed = declaration.executorAffinity.byteLength > 0 || declaration.threadContract.byteLength > 0;
+  if (attribute.value.byteLength == 0) {
+    if (fileDefault && !suffixed) declaration.executorAffinity = "thread.main";
+    return;
+  }
+  if (suffixed) throw duplicateThread(attribute);
+  if (attribute.value == "main") declaration.executorAffinity = "thread.main";
+  else declaration.threadContract = "thread.any";
+}
+
+// A type's affinity. `@thread(any)` on a type means it is not pinned to a
+// thread, which also opts it out of the file's default.
+function attributedTypeAffinity(
+  in suffix: String,
+  in attribute: ThreadAttribute,
+  fileDefault: boolean
+): String throws ParserError {
+  if (attribute.value.byteLength == 0) {
+    if (fileDefault && suffix.byteLength == 0) return "thread.main";
+    return suffix.copyBytes(0, suffix.byteLength);
+  }
+  if (suffix.byteLength > 0) throw duplicateThread(attribute);
+  if (attribute.value == "main") return "thread.main";
+  return "";
+}
+
+function rejectThreadAttribute(in attribute: ThreadAttribute, in target: String): void throws ParserError {
+  if (attribute.value.byteLength > 0) throw fail(attribute.token, `\`@thread\` cannot modify ${target}`);
+}
+
 function applyOptimizationMark(inout declaration: FunctionDeclaration, in mark: Token): void {
   if (mark.text.byteLength == 0) return;
   declaration.optimization = copy mark.text;
@@ -655,6 +723,16 @@ function parseType(
       column,
     });
   }
+  let attributeThread = "";
+  let attributeToken = snapshot(tokens[current]);
+  if (tokens[current].kind == TokenKind.at) {
+    const attribute = try parseThreadAttribute(tokens, inout current);
+    attributeThread = attribute.value.copyBytes(0, attribute.value.byteLength);
+    attributeToken = snapshot(attribute.token);
+    if (tokens[current].kind != TokenKind.asyncKeyword && tokens[current].kind != TokenKind.leftParen) {
+      throw fail(attributeToken, "`@thread` in a type applies to a function type: `@thread(main) () => void`");
+    }
+  }
   const asynchronous = tokens[current].kind == TokenKind.asyncKeyword;
   if (asynchronous || tokens[current].kind == TokenKind.leftParen) {
     const start = snapshot(tokens[current]);
@@ -699,6 +777,9 @@ function parseType(
       appendTypeNameReferences(inout references, errorType.references);
     }
     if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
+      if (attributeThread.byteLength > 0) {
+        throw fail(attributeToken, "write the thread once: keep `@thread(...)` and remove the `on thread...` suffix");
+      }
       const namespace = try expect(tokens, inout current, TokenKind.identifier, "`thread` after `on` in a function type");
       try expectKind(tokens, inout current, TokenKind.dot, "`.` after `thread`");
       const member = try expect(tokens, inout current, TokenKind.identifier, "`main` or `any` after `thread.` in a function type");
@@ -709,6 +790,8 @@ function parseType(
         throw fail(namespace, "function types currently support only `on thread.main` and `on thread.any` callable contracts");
       }
       output.append(` on thread.${member.text}`);
+    } else if (attributeThread.byteLength > 0) {
+      output.append(` on thread.${attributeThread}`);
     }
     return TypeReference({
       name: output.finish(),
@@ -3882,6 +3965,7 @@ function parseAggregateDeclaration(
   let hasConstructor = false;
   let hasDeinitializer = false;
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
+    const memberAttribute = try parseThreadAttribute(tokens, inout current);
     let visibility = Visibility.publicVisibility;
     let visibilitySpecified = false;
     let visibilityText = "";
@@ -3901,6 +3985,7 @@ function parseAggregateDeclaration(
       visibilityText = "private";
     }
     if (tokens[current].kind == TokenKind.constructorKeyword) {
+      try rejectThreadAttribute(memberAttribute, "a constructor; the type's attribute decides where it runs");
       if (hasConstructor) throw fail(tokens[current], `${name.text} cannot declare more than one constructor`);
       const parsed = try parseConstructor(tokens, inout current, name.text, visibility);
       initializer = Option.some(parsed);
@@ -3921,6 +4006,12 @@ function parseAggregateDeclaration(
         if (member.text != "any") throw fail(member,
           "a deinit execution contract must be `on thread.any`; use aggregate affinity for thread.main cleanup");
         cleanupThreadContract = `${executor.text}.${member.text}`;
+      }
+      if (memberAttribute.value.byteLength > 0) {
+        if (cleanupThreadContract.byteLength > 0) throw duplicateThread(memberAttribute);
+        if (memberAttribute.value != "any") throw fail(memberAttribute.token,
+          "a deinit runs anywhere only as `@thread(any) deinit`; mark the type `@thread(main)` for main-thread cleanup");
+        cleanupThreadContract = "thread.any";
       }
       let bodyNodes = Array<Statement>();
       const bodyRoots = try parseProjectedBlock(
@@ -3954,6 +4045,7 @@ function parseAggregateDeclaration(
     if (tokens[current].kind == TokenKind.functionKeyword) {
       if (fieldReadonly) throw fail(tokens[current], "`readonly` applies to stored fields, not methods");
       let method = try parseFunctionDeclaration(tokens, inout current, false, asynchronous, isStatic, visibility, false);
+      try applyFunctionThread(inout method, memberAttribute, false);
       method.overrideMethod = isOverride;
       applyOptimizationMark(inout method, optimization);
       methods.push(method);
@@ -3975,6 +4067,10 @@ function parseAggregateDeclaration(
       try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
       const member = try expect(tokens, inout current, TokenKind.identifier, "an executor member after `.`");
       fieldExecutorAffinity = `${executor.text}.${member.text}`;
+    }
+    if (memberAttribute.value.byteLength > 0) {
+      if (fieldExecutorAffinity.byteLength > 0) throw duplicateThread(memberAttribute);
+      fieldExecutorAffinity = `thread.${memberAttribute.value}`;
     }
     if (optionalField && tokens[current].kind == TokenKind.equal) {
       throw fail(
@@ -4076,8 +4172,9 @@ function parseTraitDeclaration(
   try expectKind(tokens, inout current, TokenKind.leftBrace, `the body of ${name.text}`);
   let methods = Array<FunctionDeclaration>();
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
+    const methodAttribute = try parseThreadAttribute(tokens, inout current);
     const asynchronous = takeIf(tokens, inout current, TokenKind.asyncKeyword);
-    const method = try parseFunctionDeclaration(
+    let method = try parseFunctionDeclaration(
       tokens,
       inout current,
       false,
@@ -4086,6 +4183,7 @@ function parseTraitDeclaration(
       Visibility.publicVisibility,
       true
     );
+    try applyFunctionThread(inout method, methodAttribute, false);
     methods.push(method);
   }
   try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` after a trait declaration");
@@ -4213,7 +4311,31 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   let reexportCounter: usize = 0;
   let conditionals = Array<ModuleConditional>();
   let openBlocks = Array<ModuleBlockFrame>();
+  // `@thread(main);` at the top of the file: the default thread of its
+  // functions, tests, classes, structs, and traits.
+  let fileThread = "";
+  let threadAttributes = false;
+  for (const token of tokens) {
+    if (token.kind == TokenKind.at) threadAttributes = true;
+  }
   while (tokens[current].kind != TokenKind.eof) {
+    const attribute = try parseThreadAttribute(tokens, inout current);
+    if (attribute.value.byteLength > 0 && tokens[current].kind == TokenKind.semicolon) {
+      if (declarations.length > 0 || openBlocks.length > 0 || fileThread.byteLength > 0) {
+        throw fail(attribute.token, "a file attribute such as `@thread(main);` goes once, at the top of the file, before imports and declarations");
+      }
+      if (attribute.value != "main") throw fail(attribute.token, "a file can only be marked `@thread(main);`");
+      current = current + 1;
+      fileThread = "main";
+      continue;
+    }
+    const fileDefault = fileThread.byteLength > 0;
+    if (
+      tokens[current].kind == TokenKind.ifKeyword
+      || (tokens[current].kind == TokenKind.rightBrace && openBlocks.length > 0)
+    ) {
+      try rejectThreadAttribute(attribute, "an `if comptime` block; mark the declarations inside it");
+    }
     if (tokens[current].kind == TokenKind.ifKeyword) {
       const opening = snapshot(tokens[current]);
       current = current + 1;
@@ -4288,6 +4410,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       exported = true;
       current = current + 1;
       if (tokens[current].kind == TokenKind.leftBrace) {
+        try rejectThreadAttribute(attribute, "a re-export");
         const startOffset = tokens[current - 1].offset;
         const startLine = tokens[current - 1].line;
         const startColumn = tokens[current - 1].column;
@@ -4344,6 +4467,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       throw fail(tokens[current], "a C ABI function must use `export c function`");
     }
     if (kind == TokenKind.importKeyword) {
+      try rejectThreadAttribute(attribute, "an import");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       if (exported) throw fail(tokens[current], "imports cannot be exported");
       if (packageVisible) throw fail(tokens[current], "imports cannot be internal");
@@ -4366,6 +4490,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       declarations.push(declaration);
       imports.push(importDeclaration);
     } else if (kind == TokenKind.constKeyword) {
+      try rejectThreadAttribute(attribute, "a module constant");
       if (nativeCModifier) throw fail(tokens[current], "`c` cannot modify a module constant");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a module constant");
       if (asynchronous) throw fail(tokens[current], "a module constant cannot be async");
@@ -4409,6 +4534,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         column: start.column,
       }));
     } else if (kind == TokenKind.identifier && tokens[current].text == "type") {
+      try rejectThreadAttribute(attribute, "a type alias; put it on the function type: `type Refresh = @thread(main) () => void;`");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       if (asynchronous) throw fail(tokens[current], "a type alias cannot be async");
       const alias = try parseTypeAliasDeclaration(tokens, inout current);
@@ -4429,7 +4555,9 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       if (nativeCModifier) throw fail(tokens[current], "`c` cannot modify a test declaration");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a test declaration");
       if (asynchronous) throw fail(tokens[current], "async tests are not implemented yet");
-      const functionDeclaration = try parseTestDeclaration(tokens, inout current);
+      let functionDeclaration = try parseTestDeclaration(tokens, inout current);
+      if (attribute.value == "any") throw fail(attribute.token, "a test can only run on the main thread: `@thread(main)`");
+      try applyFunctionThread(inout functionDeclaration, attribute, fileDefault);
       declarations.push(Declaration({
         kind: DeclarationKind.functionDeclaration,
         name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
@@ -4453,6 +4581,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         false
       );
       applyOptimizationMark(inout functionDeclaration, optimization);
+      try applyFunctionThread(inout functionDeclaration, attribute, fileDefault && !nativeCExport);
       const declaration = Declaration({
         kind: DeclarationKind.functionDeclaration,
         name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
@@ -4467,7 +4596,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       functions.push(functionDeclaration);
     } else if (kind == TokenKind.structKeyword) {
       if (asynchronous) throw fail(tokens[current], "a struct declaration cannot be async");
-      const aggregate = try parseAggregateDeclaration(
+      let aggregate = try parseAggregateDeclaration(
         tokens,
         inout current,
         TokenKind.structKeyword,
@@ -4476,6 +4605,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         aggregateReadonly,
         "a struct declaration"
       );
+      aggregate.executorAffinity = try attributedTypeAffinity(aggregate.executorAffinity, attribute, fileDefault && !nativeCModifier);
       const declaration = Declaration({
         kind: DeclarationKind.structDeclaration,
         name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
@@ -4491,7 +4621,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     } else if (kind == TokenKind.classKeyword) {
       if (nativeCModifier) throw fail(tokens[current], "`c class` is not supported; use a C-layout struct or an opaque exported handle");
       if (asynchronous) throw fail(tokens[current], "a class declaration cannot be async");
-      const aggregate = try parseAggregateDeclaration(
+      let aggregate = try parseAggregateDeclaration(
         tokens,
         inout current,
         TokenKind.classKeyword,
@@ -4500,6 +4630,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         aggregateReadonly,
         "a class declaration"
       );
+      aggregate.executorAffinity = try attributedTypeAffinity(aggregate.executorAffinity, attribute, fileDefault);
       const declaration = Declaration({
         kind: DeclarationKind.classDeclaration,
         name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
@@ -4515,7 +4646,8 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     } else if (kind == TokenKind.traitKeyword) {
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       if (asynchronous) throw fail(tokens[current], "a trait declaration cannot be async");
-      const traitDeclaration = try parseTraitDeclaration(tokens, inout current);
+      let traitDeclaration = try parseTraitDeclaration(tokens, inout current);
+      traitDeclaration.executorAffinity = try attributedTypeAffinity(traitDeclaration.executorAffinity, attribute, fileDefault);
       const declaration = Declaration({
         kind: DeclarationKind.traitDeclaration,
         name: traitDeclaration.name.copyBytes(0, traitDeclaration.name.byteLength),
@@ -4531,6 +4663,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     } else if (kind == TokenKind.enumKeyword) {
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       if (asynchronous) throw fail(tokens[current], "an enum declaration cannot be async");
+      try rejectThreadAttribute(attribute, "an enum");
       const enumDeclaration = try parseEnumDeclaration(tokens, inout current, nativeCModifier);
       const declaration = Declaration({
         kind: DeclarationKind.enumDeclaration,
@@ -4553,7 +4686,10 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     some(frame) => throw fail(frame.opening, "this module-level `if comptime` block is missing its closing `}`");
     none => {}
   }
-  return Program({ declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums, conditionals });
+  return Program({
+    declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums, conditionals,
+    threadAttributes,
+  });
 }
 
 // The decimal a label holds, such as a raw expression's source line.

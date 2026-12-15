@@ -33,6 +33,7 @@ import type {
 import { createHash } from "node:crypto";
 import { exerciseGeneratedAdapterLinking } from "./support/generated-adapter-linking.ts";
 import { sharedTemporaryDirectory } from "./support/temporary-directories.ts";
+import { threadAttributeMisuse } from "./support/thread-attribute-misuse.ts";
 
 test("decodes versioned raw foreign function declarations in native Z", () => {
   const declarations: ForeignModuleDeclarations = {
@@ -7552,6 +7553,78 @@ function main(): i32 {
     invalidHandleRelease.stderr,
     /API notes for "z_owned_handle_open" require "z_owned_handle_read" to consume exactly one ZOwnedHandle \*/,
   );
+}, 300_000);
+
+test("reads `@thread` attributes as executor affinity natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "thread-attribute-project");
+  mkdirSync(project, { recursive: true });
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const place = (folder: string, fixture: string): string => {
+    mkdirSync(resolve(project, folder), { recursive: true });
+    const source = resolve(project, folder, "main.zs");
+    writeFileSync(source, readFileSync(resolve(fixtures, fixture), "utf8"));
+    return source;
+  };
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+
+  // `@thread(...)` and the `on thread.*` suffix compile to the same C.
+  const attributes = place("attributes", "thread-attributes.zs");
+  const suffixes = place("suffixes", "thread-attributes-on-suffix.zs");
+  const emitted = [attributes, suffixes].map((source) => {
+    const emit = native("emit", source);
+    assert.equal(emit.status, 0, emit.stderr);
+    return emit.stdout;
+  });
+  assert.equal(emitted[0], emitted[1]);
+  const run = native("run", attributes);
+  assert.equal(run.status, 0, run.stderr);
+
+  const file = place("file", "thread-attribute-file.zs");
+  const fileRun = native("run", file);
+  assert.equal(fileRun.status, 0, fileRun.stderr);
+  const fileTest = native("test", file);
+  assert.equal(fileTest.status, 0, fileTest.stderr);
+  assert.match(fileTest.stdout, /1 passed; 0 failed/);
+  // Without its opt-out, Size takes the file's main default, so the
+  // any-thread function cannot read it.
+  writeFileSync(file, readFileSync(file, "utf8").replace("@thread(any)\nstruct Size", "struct Size"));
+  const unpinned = native("check", file);
+  assert.equal(unpinned.status, 1, unpinned.stdout);
+  assert.match(unpinned.stderr, /error\[Z0711\]: field "Size\.width" requires thread\.main executor context/);
+
+  // Trait affinity exists only in the native compiler.
+  const trait = resolve(project, "trait.zs");
+  writeFileSync(trait, `@thread(main)
+trait Screen {
+  function draw(): i32;
+}
+
+@thread(main)
+class Panel implements Screen {
+  size: i32;
+
+  function draw(): i32 {
+    return this.size;
+  }
+}
+
+@thread(main)
+function main(): i32 {
+  const panel = new Panel({ size: 0 });
+  return panel.draw();
+}
+`);
+  const traitRun = native("run", trait);
+  assert.equal(traitRun.status, 0, traitRun.stderr);
+
+  const misuse = resolve(project, "misuse.zs");
+  for (const [source, expected] of threadAttributeMisuse) {
+    writeFileSync(misuse, source);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  }
 }, 300_000);
 
 test("shares reference-counted handles natively", () => {

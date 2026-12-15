@@ -9,6 +9,8 @@ export type SourceLocation = {
 
 export type Program = {
   readonly kind: "program";
+  /** The file uses a compiler attribute such as `@thread(main)`, whose thread names need no import. */
+  readonly threadAttributes?: boolean;
   readonly imports: ImportDeclaration[];
   readonly exports: ExportDeclaration[];
   /** Declarations exported only to modules in the same manifest-defined package. */
@@ -204,12 +206,16 @@ export type RawCapture = {
 export type ExecutorAffinity = {
   readonly executor: Expression;
   readonly onLocation: SourceLocation;
+  /** Written as `@thread(...)`, which names a built-in thread without an import. */
+  readonly attribute?: boolean;
 };
 
 export type CallableThreadContract = {
   readonly thread: "any";
   readonly capability: Expression;
   readonly onLocation: SourceLocation;
+  /** Written as `@thread(any)`, which names a built-in thread without an import. */
+  readonly attribute?: boolean;
 };
 
 export type TypeParameterConstraint = {
