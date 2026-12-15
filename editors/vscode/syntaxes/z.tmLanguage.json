@@ -5,6 +5,7 @@
   "patterns": [
     { "include": "#rawNativeBodies" },
     { "include": "#comments" },
+    { "include": "#attributes" },
     { "include": "#foreignDeclarations" },
     { "include": "#strings" },
     { "include": "#imports" },
@@ -69,6 +70,96 @@
           { "include": "#operators" },
           { "include": "#numbers" }
         ]
+      }, {
+        "name": "meta.embedded.raw.c.z",
+        "begin": "(@)(raw)\\s*(\\()\\s*(c)\\s*(\\))",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        },
+        "end": "(?<=\\})",
+        "patterns": [
+          { "include": "#rawCBody" },
+          { "include": "#comments" },
+          { "include": "#attributes" },
+          { "include": "#strings" },
+          { "include": "#declarations" },
+          { "include": "#types" },
+          { "include": "#keywords" },
+          { "include": "#operators" },
+          { "include": "#numbers" }
+        ]
+      }, {
+        "name": "meta.embedded.raw.cpp.z",
+        "begin": "(@)(raw)\\s*(\\()\\s*(cpp)\\s*(\\))",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        },
+        "end": "(?<=\\})",
+        "patterns": [
+          { "include": "#rawCppBody" },
+          { "include": "#comments" },
+          { "include": "#attributes" },
+          { "include": "#strings" },
+          { "include": "#declarations" },
+          { "include": "#types" },
+          { "include": "#keywords" },
+          { "include": "#operators" },
+          { "include": "#numbers" }
+        ]
+      }, {
+        "name": "meta.embedded.raw.objc.z",
+        "begin": "(@)(raw)\\s*(\\()\\s*(objc)\\s*(\\))",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        },
+        "end": "(?<=\\})",
+        "patterns": [
+          { "include": "#rawObjCBody" },
+          { "include": "#comments" },
+          { "include": "#attributes" },
+          { "include": "#strings" },
+          { "include": "#declarations" },
+          { "include": "#types" },
+          { "include": "#keywords" },
+          { "include": "#operators" },
+          { "include": "#numbers" }
+        ]
+      }],
+      "comment": "`@raw(c)` makes the next function body, the first `{` after its signature, native source."
+    },
+    "attributes": {
+      "patterns": [{
+        "name": "meta.attribute.z",
+        "match": "(@)(thread)\\s*(\\()\\s*(main|any)\\s*(\\))",
+        "captures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "variable.other.property.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        }
+      }, {
+        "name": "meta.attribute.z",
+        "match": "(@)(abi)\\s*(\\()\\s*(c)\\s*(\\))",
+        "captures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        }
       }]
     },
     "rawCBody": {
