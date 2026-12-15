@@ -166,7 +166,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     cPlusPlus: false,
   };
   const encoded = encodeForeignFunctionDeclarationStream(declarations, 8);
-  assert.match(encoded, /^ZFDCL0000000000000011\nM/);
+  assert.match(encoded, /^ZFDCL0000000000000012\nM/);
   assert.equal(
     encodeForeignFunctionDeclarationStream({
       ...declarations,
@@ -294,7 +294,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [directory],
   ).get("native");
   assert.ok(objcStream);
-  assert.match(objcStream, /^ZFDCL0000000000000011\nM/);
+  assert.match(objcStream, /^ZFDCL0000000000000012\nM/);
   assert.match(objcStream, /\nQ/);
   assert.match(objcStream, /\nI/);
   assert.match(objcStream, /\nJ/);
@@ -3863,6 +3863,43 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.notEqual(nonNullRun.status, 0, nonNullRun.stderr);
   assert.equal(nonNullRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "18\n");
   assert.match(nonNullRun.stderr, /Z runtime error: a C callback received NULL for a non-null handle/);
+  // A nullable opaque pointer takes a borrowed handle or null; a callback's
+  // type line makes a handle non-null or states a signature the header
+  // erases, as GCallback does; a release may take more than its context, as
+  // GClosureNotify does.
+  const typeLinesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-type-lines.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(typeLinesRun.status, 0, typeLinesRun.stderr);
+  assert.equal(typeLinesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "52 151\n42\n8 9 1 2\n");
+  const typeLineTrapRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-type-line-trap.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.notEqual(typeLineTrapRun.status, 0, typeLineTrapRun.stderr);
+  assert.equal(typeLineTrapRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "40\n");
+  assert.match(typeLineTrapRun.stderr, /Z runtime error: a C callback received NULL for a non-null handle/);
+  const typeLineProject = resolve(directory, "type-line-errors");
+  mkdirSync(typeLineProject);
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-c-callback-type-lines.h"), resolve(typeLineProject, "native-c-callback-type-lines.h"));
+  writeFileSync(resolve(typeLineProject, "main.zs"), 'import native from "./native-c-callback-type-lines.h";\nfunction main(): i32 { return 0; }\n');
+  const connect = (facts: string) => `export function z_tl_connect(in instance: _, move handler: _, data: _, notify: _): _ {\n    callback handler { context data; deinit notify; thread caller; invoked repeatedly; ${facts} }\n  }`;
+  const visit = (line: string) => `export function z_tl_visit(in visit: _, data: _, pass_null: _): _ {\n    callback visit { context data; invoked once; ${line} }\n  }`;
+  for (const [declaration, message] of [
+    [connect(""), /error: callback "handler" on "z_tl_connect" erases its signature; state it with `type \(\.\.\.\) => \.\.\.;` in the callback block/],
+    [connect("type (in button: _, data: _) => z_tl_boolean;"), /error: the callback type for "[^"]+" must name the type of "button", because the header erases its signature/],
+    [connect("type (button: Unknown, data: _) => z_tl_boolean;"), /error: callback type "Unknown" is not a scalar, enum, text, or handle type this module's declarations use/],
+    [visit("type (in item: _) => _;"), /error: the callback type lists 1 parameters; the header's "[^"]+" takes 2/],
+    [visit("type (in item: _, data: _ | null) => _;"), /error: only a handle callback parameter can be `_ \| null`, found "data"/],
+  ] as const) {
+    writeFileSync(resolve(typeLineProject, "native-c-callback-type-lines.h.zd"),
+      `declare module "native-c-callback-type-lines.h" {\n  export function z_tl_button_get(): _ { borrowed; }\n  ${declaration}\n}\n`);
+    const result = spawnSync(driver, ["check", resolve(typeLineProject, "main.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${declaration}: ${result.stderr}`);
+    assert.match(result.stderr, message, declaration);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, declaration);
+  }
   // The borrowed handle lives for one invocation: it cannot be stored or
   // captured by an escaping closure.
   const callbackArgumentsHeader = resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.h");

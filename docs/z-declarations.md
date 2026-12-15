@@ -606,6 +606,10 @@ These are semantic mappings, not textual rewrites:
 | C sentinel/policy argument | Parameter `{ fixed CONSTANT; }` | Argument omitted from the Z call |
 | C call-only callback | `in operation: _` plus callback/context pairing when needed | Nonescaping borrowed closure |
 | C callback parameter that points to an opaque struct | Inferred from the callback's C signature; no `.zd` entry | Borrowed handle view for one invocation: `view T \| null`, or `view T` when Clang marks it `_Nonnull` (checked on entry) |
+| C callback handle nullability | `type (in item: _, data: _) => _;` in the callback block: `_` non-null, `_ \| null` nullable | Native only: the header's arity and types, refined for nullability only |
+| C callback type erased to `void (*)(void)` (GLib's `GCallback`) | `type (in button: GtkButton, data: _) => gboolean;`, with the context named as in `context` | Native only: the stated signature, unchecked against the header; the adapter is passed cast to the header's type |
+| C release callback with more than the context (`GClosureNotify`) | `deinit destroy_data;` as usual | Extra parameters are accepted and ignored |
+| C pointer to an opaque struct that takes NULL | `in context: _ \| null` | Native only: a borrowed handle or `null` |
 | C escaping callback | `move operation: _` plus context, release, and an explicit `thread caller` or `thread any` fact | ARC-owned escaping Z closure; `thread any` adds atomic environment ownership, capture checking, and bounded active-runtime entry |
 | C callback/context installed by separate options | `connection throws _` plus callback `type`, `context option`, `owner`, byte projection, and `thread caller` | `try` returns a move-only `native.Connection`; cleanup unregisters the callback before releasing its owner-tied closure |
 | C++ `const T &` | `in value: _` | Borrowed value |

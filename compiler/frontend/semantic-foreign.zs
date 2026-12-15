@@ -867,6 +867,9 @@ function foreignArgumentPlan(
             0,
             callback.thread.byteLength
           ),
+          adapter: parameter.abiMode == "callbackRelease"
+            ? callback.releaseAdapter.copyBytes(0, callback.releaseAdapter.byteLength)
+            : "",
         }));
       }
       nativeIndex = nativeIndex + 1;

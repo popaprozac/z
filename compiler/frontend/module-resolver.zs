@@ -261,6 +261,7 @@ import {
   isFloatTypeName,
   isIntegerTypeName,
   isIntrinsicTypeName,
+  isNullableTypeName,
   isNumericTypeName,
   isTypeSymbolKind,
   nativeFunctionDisplayType,
@@ -8066,6 +8067,15 @@ function inferSignatureCallType(
           0,
           argumentTypes[parameterIndex].byteLength
         );
+      } else if (callKind == "foreign" && isNullableTypeName(expected)) {
+        // A borrowed handle passes where C takes the handle or NULL.
+        const nullableTarget = nullableTargetType(expected);
+        if (equivalentTypes(modules, moduleIndex, nullableTarget, viewTarget)) {
+          requiredExpected = argumentTypes[parameterIndex].copyBytes(
+            0,
+            argumentTypes[parameterIndex].byteLength
+          );
+        }
       }
     }
     if (
