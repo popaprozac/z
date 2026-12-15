@@ -4543,7 +4543,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     ["copy;\n    copy;\n    deinit;", '4:5: error[Z0801]: foreign type "zcpp.UniqueValue" cannot declare copy more than once'],
     ["move;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare deterministic deinit'],
     ["deinit;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare copy or move'],
-    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
+    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
     ["move;\n    deinit;\n    thread {\n      transfer;\n      share;\n    }", '7:7: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract cannot declare both transfer and share; share already implies transfer'],
     ["move;\n    deinit;\n    thread {\n      deinit;\n    }", '5:5: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract requires transfer or share'],
   ]) {
@@ -7499,6 +7499,71 @@ function main(): i32 {
     invalidHandleRelease.stderr,
     /API notes for "z_owned_handle_open" require "z_owned_handle_read" to consume exactly one ZOwnedHandle \*/,
   );
+}, 300_000);
+
+test("shares reference-counted handles natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const project = resolve(directory, "shared-handle-project");
+  mkdirSync(project);
+  const source = resolve(project, "main.zs");
+  for (const fixtureName of [
+    "native-shared-handles.zs",
+    "native-shared-handles.h",
+    "native-shared-handles.h.zd",
+  ]) {
+    writeFileSync(
+      resolve(project, fixtureName.endsWith(".zs") ? "main.zs" : fixtureName),
+      readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"),
+    );
+  }
+  writeFileSync(
+    resolve(project, "z.json"),
+    `${JSON.stringify({ target: { name: "shared-handle-project", entry: "main.zs" } })}\n`,
+  );
+  const run = spawnSync(driver, ["run", source], {
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  // Reference counts after a sunk floating result, an adopted full one, and a
+  // borrowed one; then copies; then the container's release. `live 0`: every
+  // reference Z took was released.
+  assert.equal(
+    run.stdout.split("\n").slice(-7).join("\n"),
+    "1 1 2\n3 2 3\nmissing\nfound 3 4\n3 3 3\nlive 0\n",
+  );
+
+  const contractPath = resolve(project, "native-shared-handles.h.zd");
+  const contractSource = readFileSync(contractPath, "utf8");
+  for (const [contract, expected] of [
+    [
+      contractSource.replace(
+        "  export function z_shared_new_floating(value: _): _ {\n    borrowed;\n  }",
+        "  export function z_shared_new_floating(value: _): _;",
+      ),
+      /native shared handle producer "z_shared_new_floating" must declare owned or borrowed result ownership/,
+    ],
+    [
+      contractSource.replace("    owned;", "    deinit z_shared_unref;"),
+      /foreign function "z_shared_new_full" returns shared ZSharedObject, which its type releases; replace `deinit z_shared_unref;` with `owned;` or `borrowed;`/,
+    ],
+    [
+      contractSource.replace("    sink z_shared_ref_sink;", "    sink z_shared_ref_sink;\n    copy;"),
+      /shared foreign type "ZSharedObject" copies by share and cannot also declare copy or move/,
+    ],
+    [
+      contractSource.replace("    share z_shared_ref;", "    share z_shared_create;"),
+      /native handle share "z_shared_create" must take one pointer value/,
+    ],
+  ] as const) {
+    writeFileSync(contractPath, contract);
+    const check = spawnSync(driver, ["check", source], {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    });
+    assert.equal(check.status, 1, check.stdout);
+    assert.match(check.stderr, expected);
+  }
 }, 300_000);
 
 test("owns typedef handles with untyped releases and keyword-named native parameters natively", () => {

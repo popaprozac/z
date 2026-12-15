@@ -183,6 +183,9 @@ export type ForeignValueContract = {
   readonly moveLocation: SourceLocation | null;
   readonly deinitLocation: SourceLocation | null;
   readonly deinitFunction: string | null;
+  // A reference-counted handle: `share retain;` and `sink retainFloating;`.
+  readonly share: string | null;
+  readonly sink: string | null;
   readonly thread: ForeignThreadContract;
   readonly threadLocations: ForeignThreadContractLocations;
   readonly executorAffinity: "main" | null;
@@ -642,6 +645,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
           moveLocation: null,
           deinitLocation: null,
           deinitFunction: null,
+          share: null,
+          sink: null,
           thread: emptyThread.thread,
           threadLocations: emptyThread.locations,
           executorAffinity: executorAffinity.affinity,
@@ -656,6 +661,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       let moveLocation: SourceLocation | null = null;
       let deinitLocation: SourceLocation | null = null;
       let deinitFunction: string | null = null;
+      let share: string | null = null;
+      let sink: string | null = null;
       let threadContract = emptyThreadContract();
       let discriminant: ForeignUnionDiscriminantContract | null = null;
       const fieldProjections: ForeignFieldProjectionContract[] = [];
@@ -703,9 +710,20 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
           threadContract = parseThreadContract(`foreign type ${JSON.stringify(name)}`);
           continue;
         }
+        if (at("share") || at("sink")) {
+          const fact = take();
+          if ((fact.text === "share" ? share : sink) !== null) {
+            fail(fact, `foreign type ${JSON.stringify(name)} cannot declare ${fact.text} more than once`);
+          }
+          const function_ = parseQualifiedName().name;
+          if (fact.text === "share") share = function_;
+          else sink = function_;
+          expectText(";");
+          continue;
+        }
         const capability = take();
         if (!["copy", "move", "deinit"].includes(capability.text)) {
-          fail(capability, `expected "copy", "move", "deinit", "thread", "project", or "discriminant" in foreign type contract, found ${JSON.stringify(capability.text)}`);
+          fail(capability, `expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found ${JSON.stringify(capability.text)}`);
         }
         if (capability.text === "copy") {
           if (copyLocation) fail(capability, `foreign type ${JSON.stringify(name)} cannot declare copy more than once`);
@@ -721,6 +739,18 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         expectText(";");
       }
       expectText("}");
+      if (share !== null || sink !== null) {
+        // A shared handle copies by taking a reference and is released by its
+        // named deinit; it is a pointer identity, not a value with C layout.
+        if (share === null) fail(start, `foreign type ${JSON.stringify(name)} declares sink without share`);
+        if (!deinitFunction) fail(start, `shared foreign type ${JSON.stringify(name)} must name its release with \`deinit\``);
+        if (copyLocation || moveLocation) {
+          fail(start, `shared foreign type ${JSON.stringify(name)} copies by share and cannot also declare copy or move`);
+        }
+        if (threadContract.locations.location || discriminant || fieldProjections.length > 0) {
+          fail(start, `shared foreign type ${JSON.stringify(name)} accepts only share, sink, deinit, and \`on thread.main\``);
+        }
+      }
       const hasLifecycle = Boolean(copyLocation || moveLocation || deinitLocation || threadContract.locations.location);
       if (discriminant && hasLifecycle) {
         throw new DiagnosticError(
@@ -733,7 +763,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       if (hasLifecycle && !deinitLocation) {
         fail(start, `foreign value type ${JSON.stringify(name)} must declare deterministic deinit`);
       }
-      if (hasLifecycle && !copyLocation && !moveLocation) {
+      if (hasLifecycle && !copyLocation && !moveLocation && share === null) {
         fail(start, `foreign value type ${JSON.stringify(name)} must declare copy or move`);
       }
       if (!hasLifecycle && !executorAffinity && !discriminant && fieldProjections.length === 0) {
@@ -750,6 +780,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         moveLocation,
         deinitLocation,
         deinitFunction,
+        share,
+        sink,
         thread: threadContract.thread,
         threadLocations: threadContract.locations,
         executorAffinity: executorAffinity?.affinity ?? null,
@@ -1375,6 +1407,15 @@ function validateUnionDiscriminantContract(
   };
 }
 
+// The release of the shared handle type a C result names, as `GtkWidget *`
+// or a pointer typedef, or null when it names none.
+function sharedHandleRelease(types: readonly ForeignValueContract[], nativeName: string): string | null {
+  const spelling = nativeName.replace(/^const\s+/, "").trim();
+  const pointee = spelling.endsWith("*") ? spelling.slice(0, -1).trim() : spelling;
+  const shared = types.find((type) => type.share !== null && type.name === pointee);
+  return shared?.deinitFunction ?? null;
+}
+
 export function foreignDeclarationApiNotes(
   contracts: ForeignDeclarationContracts,
   declarations: ReadonlyMap<string, ForeignFunctionDeclaration>,
@@ -1753,6 +1794,11 @@ export function foreignDeclarationApiNotes(
         ...(contract.returnSemanticType === "view-cstring" ? { ownership: "borrowed" as const, semanticType: "view-cstring" as const } : {}),
         ...(contract.release ? { ownership: "owned" as const, release: contract.release } : {}),
         ...(contract.resultOwnership ? { ownership: contract.resultOwnership } : {}),
+        // Z owns a shared handle either way: a borrowed one takes its own
+        // reference on arrival. The native compiler checks the facts.
+        ...(sharedHandleRelease(contracts.types, declaration.overloads[0]?.returnType.nativeName ?? "")
+          ? { ownership: "owned" as const, release: sharedHandleRelease(contracts.types, declaration.overloads[0]?.returnType.nativeName ?? "")! }
+          : {}),
         ...(contract.resultBorrowedFrom
           ? { borrowedFromParameter: contract.parameters.findIndex((parameter) => parameter.name === contract.resultBorrowedFrom) }
           : {}),

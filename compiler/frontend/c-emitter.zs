@@ -7000,7 +7000,13 @@ function appendExpression(
     const operand = declaration.expressions[index].children[0];
     output.append("Z_");
     output.append(declaration.expressions[index].value);
-    output.append("_retain(");
+    // A borrowed shared-handle result takes its reference with the type's
+    // sink; every other retain takes another reference.
+    if (
+      declaration.expressions[index].labels.length == 1
+      && declaration.expressions[index].labels[0] == "acquire"
+    ) output.append("_acquire(");
+    else output.append("_retain(");
     try appendExpression(inout output, declaration, operand);
     output.append(")");
     return;
@@ -27920,6 +27926,12 @@ function loweredTypeCopiesByRetain(
     const kind = channelIdentityKind(type.name);
     return channelKindRetains(kind);
   }
+  if (type.kind == LoweredTypeKind.foreignHandleType) {
+    for (const resource of program.foreignResources) {
+      if (resource.storageName == type.name) return resource.retainName.byteLength > 0;
+    }
+    return false;
+  }
   if (type.kind == LoweredTypeKind.structType) {
     return match (loweredStructIndex(program, type.name)) {
       some(index) => program.structs[index].referenceType;
@@ -33120,6 +33132,17 @@ function emitLoweredC(
     output.append("  ");
     output.append(resource.releaseName);
     output.append("(*self);\n}\n\n");
+    if (resource.retainName.byteLength == 0) continue;
+    // A shared handle: a copy takes a reference, and a borrowed result takes
+    // one with the type's sink (a floating reference becomes Z's own).
+    let acquireName = resource.sinkName.copyBytes(0, resource.sinkName.byteLength);
+    if (acquireName.byteLength == 0) {
+      acquireName = resource.retainName.copyBytes(0, resource.retainName.byteLength);
+    }
+    output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_retain(${resource.storageName} value) {\n`);
+    output.append(`  if (value != NULL) (void)${resource.retainName}(value);\n  return value;\n}\n\n`);
+    output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_acquire(${resource.storageName} value) {\n`);
+    output.append(`  if (value != NULL) (void)${acquireName}(value);\n  return value;\n}\n\n`);
   }
   for (const declaration of program.fixedArrays) {
     if (!loweredTypeNeedsDeinit(program, declaration.elementType)) continue;

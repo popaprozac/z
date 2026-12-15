@@ -102,6 +102,11 @@ export struct RawForeignTypeContract {
   fieldProjections: Array<RawForeignFieldProjection>;
   line: usize;
   column: usize;
+  // A reference-counted handle (`share g_object_ref;`): the function that
+  // takes another reference, and the one that takes ownership of a floating
+  // reference (`sink g_object_ref_sink;`). Empty for every other type.
+  share: String = "";
+  sink: String = "";
 }
 
 export struct RawForeignFieldProjection {
@@ -148,6 +153,8 @@ export struct NativeForeignFunctionContract {
   // One member of a C++ overload set sharing `name`; calls select by arguments.
   overloaded: boolean = false;
   nativeSignature: String = "";
+  // A borrowed result of a shared handle type: Z takes its own reference.
+  resultAcquire: boolean = false;
 }
 
 export struct NativeForeignCallbackContract {
@@ -191,6 +198,11 @@ export struct NativeForeignTypeContract {
   threadShare: boolean = false;
   threadDeinit: boolean = false;
   members: Array<NativeForeignCxxMemberContract> = Array<NativeForeignCxxMemberContract>();
+  // A shared handle (`share`, optionally `sink`): copies take a reference
+  // with resourceShare; a borrowed result takes one with resourceSink when
+  // declared, else resourceShare.
+  resourceShare: String = "";
+  resourceSink: String = "";
 }
 
 // One representable constructor, static method, or method overload.
@@ -1422,11 +1434,29 @@ function parseType(
   let threadShare = false;
   let threadDeinit = false;
   let release = "";
+  let share = "";
+  let sink = "";
   let discriminantMember = "";
   let variants = Array<RawForeignUnionVariant>();
   let fallback = "";
   let fieldProjections = Array<RawForeignFieldProjection>();
   while (!atText(cursor, "}")) {
+    if (atText(cursor, "share") || atText(cursor, "sink")) {
+      const sharing = atText(cursor, "share");
+      const fact = sharing ? "share" : "sink";
+      if ((sharing && share.byteLength > 0) || (!sharing && sink.byteLength > 0)) {
+        throw contractError(
+          cursor,
+          `foreign type "${name}" cannot declare ${fact} more than once`
+        );
+      }
+      cursor.index = cursor.index + 1;
+      const function_ = try parseQualifiedName(inout cursor);
+      if (sharing) share = function_;
+      else sink = function_;
+      try expectText(inout cursor, ";");
+      continue;
+    }
     if (atText(cursor, "project")) {
       cursor.index = cursor.index + 1;
       const projectionName = try expectIdentifier(
@@ -1508,7 +1538,7 @@ function parseType(
     if (fact != "copy" && fact != "move" && fact != "deinit") {
       throw contractError(
         cursor,
-        `expected "copy", "move", "deinit", "thread", "project", or "discriminant" in foreign type contract, found "${fact}"`
+        `expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found "${fact}"`
       );
     }
     let duplicate = false;
@@ -1534,6 +1564,57 @@ function parseType(
     try expectText(inout cursor, ";");
   }
   try expectText(inout cursor, "}");
+  if (share.byteLength > 0 || sink.byteLength > 0) {
+    // A shared handle copies by taking a reference and is released by its
+    // named deinit; it is a pointer identity, not a value with C layout.
+    if (share.byteLength == 0) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `foreign type "${name}" declares sink without share`
+      );
+    }
+    if (release.byteLength == 0) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `shared foreign type "${name}" must name its release with \`deinit\``
+      );
+    }
+    if (copyable || movable) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `shared foreign type "${name}" copies by share and cannot also declare copy or move`
+      );
+    }
+    if (threadDeclared || discriminantMember.byteLength > 0 || fieldProjections.length > 0) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `shared foreign type "${name}" accepts only share, sink, deinit, and \`on thread.main\``
+      );
+    }
+    return RawForeignTypeContract({
+      name,
+      executorAffinity,
+      movable: false,
+      release,
+      discriminantMember,
+      variants,
+      fallback,
+      fieldProjections,
+      line,
+      column,
+      deinitDeclared: true,
+      share,
+      sink,
+    });
+  }
   const hasLifecycle = copyable || movable || deinitDeclared || threadDeclared;
   if (discriminantMember.byteLength > 0 && hasLifecycle) {
     throw contractErrorAt(
@@ -3051,6 +3132,7 @@ function resourceContractIndex(
     if (
       contracts.types[index].discriminantMember.byteLength > 0
       || contracts.types[index].release.byteLength == 0
+      || contracts.types[index].share.byteLength > 0
     ) {
       index = index + 1;
       continue;
@@ -3186,6 +3268,8 @@ function validateValueLifecycleContracts(
 ): void throws String {
   for (const contract of contracts.types) {
     if (!contract.copyable && !contract.movable && !contract.deinitDeclared) continue;
+    // A shared handle is a pointer identity; collectSharedHandleTypes checks it.
+    if (contract.share.byteLength > 0) continue;
     let record = false;
     let value = false;
     for (const declaration of declarations.types) {
@@ -3217,6 +3301,7 @@ function validateResourceContracts(
     if (
       contracts.types[contractIndex].discriminantMember.byteLength > 0
       || contracts.types[contractIndex].release.byteLength == 0
+      || contracts.types[contractIndex].share.byteLength > 0
     ) {
       contractIndex = contractIndex + 1;
       continue;
@@ -3525,11 +3610,12 @@ function validateHandleRelease(
   in declarations: RawForeignModuleDeclarations,
   in nativeType: String,
   in canonicalNativeType: String,
-  in release: String
+  in release: String,
+  in role: String
 ): void throws String {
   const releaseIndex = try findRawFunction(declarations, release);
   if (declarations.functions[releaseIndex].overloadCount != 1) {
-    throw `native handle deinit "${release}" requires exactly one C overload`;
+    throw `native handle ${role} "${release}" requires exactly one C overload`;
   }
   const overload = view declarations.overloads[
     declarations.functions[releaseIndex].overloadStart
@@ -3540,7 +3626,7 @@ function validateHandleRelease(
   // consumed pointer identity without requiring a void return, so native
   // metadata must preserve the same contract.
   if (overload.parameterCount != 1) {
-    throw `native handle deinit "${release}" must take one pointer value`;
+    throw `native handle ${role} "${release}" must take one pointer value`;
   }
   const parameter = view declarations.parameters[overload.parameterStart];
   const parameterCanonical = optionalNativeType(parameter.canonicalNativeType);
@@ -3568,7 +3654,7 @@ function validateHandleRelease(
     matches = true;
   }
   if (!matches) {
-    throw `native handle deinit "${release}" consumes ${parameter.nativeType}, expected ${nativeType}`;
+    throw `native handle ${role} "${release}" consumes ${parameter.nativeType}, expected ${nativeType}`;
   }
 }
 
@@ -3592,7 +3678,7 @@ function appendOwnedHandleType(
     }
     none => {}
   }
-  try validateHandleRelease(declarations, nativeType, canonicalNativeType, release);
+  try validateHandleRelease(declarations, nativeType, canonicalNativeType, release, "deinit");
   let name = nativeType.copyBytes(0, nativeType.byteLength);
   if (typedefCanonical.byteLength == 0) name = try opaqueHandleName(nativeType);
   let replaceIndex = types.length;
@@ -3622,6 +3708,89 @@ function appendOwnedHandleType(
   else types.push(move handle);
 }
 
+// The C spelling that names a shared type's handle: `T *` for a struct type
+// `T`, or the typedef `T` itself when it is a pointer to a struct.
+function sharedHandleSpelling(
+  in name: String,
+  in nativeType: String,
+  in canonicalNativeType: String
+): boolean {
+  if (nativeType == `${name} *`) return true;
+  if (nativeType != name) return false;
+  const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
+  return typedefCanonical.byteLength > 0;
+}
+
+// `export type T { share retain; sink take; deinit release; }` makes `T *`
+// a reference-counted handle. Its C spelling comes from the header's
+// functions, which are the only way to produce or use one.
+function collectSharedHandleTypes(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  for (const contract of contracts.types) {
+    if (contract.share.byteLength == 0) continue;
+    let nativeType = "";
+    let canonicalNativeType = "";
+    for (const overload of declarations.overloads) {
+      const canonical = optionalNativeType(overload.returnCanonicalNativeType);
+      if (sharedHandleSpelling(contract.name, overload.returnNativeType, canonical)) {
+        nativeType = overload.returnNativeType.copyBytes(0, overload.returnNativeType.byteLength);
+        canonicalNativeType = canonical;
+        break;
+      }
+    }
+    if (nativeType.byteLength == 0) {
+      for (const parameter of declarations.parameters) {
+        const canonical = optionalNativeType(parameter.canonicalNativeType);
+        if (sharedHandleSpelling(contract.name, parameter.nativeType, canonical)) {
+          nativeType = parameter.nativeType.copyBytes(0, parameter.nativeType.byteLength);
+          canonicalNativeType = canonical;
+          break;
+        }
+      }
+    }
+    if (nativeType.byteLength == 0) {
+      throw `shared foreign type "${contract.name}" is not a pointer any function in the header takes or returns`;
+    }
+    match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+      some(_) => throw `shared foreign type "${contract.name}" is declared more than once`;
+      none => {}
+    }
+    try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.share, "share");
+    if (contract.sink.byteLength > 0) {
+      try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.sink, "sink");
+    }
+    try appendOwnedHandleType(declarations, nativeType, canonicalNativeType, contract.release, inout types);
+    match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+      some(index) => {
+        types[index].resourceShare = contract.share.copyBytes(0, contract.share.byteLength);
+        types[index].resourceSink = contract.sink.copyBytes(0, contract.sink.byteLength);
+        if (contract.executorAffinity.byteLength > 0) {
+          types[index].executorAffinity = contract.executorAffinity.copyBytes(
+            0,
+            contract.executorAffinity.byteLength
+          );
+        }
+      }
+      none => throw `native shared handle ${nativeType} was not recorded`;
+    }
+  }
+}
+
+function sharedHandleTypeIndex(
+  in types: Array<NativeForeignTypeContract>,
+  in nativeType: String,
+  in canonicalNativeType: String
+): Option<usize> {
+  match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+    some(index) => if (types[index].resourceShare.byteLength > 0) return Option.some(index);
+    none => {}
+  }
+  return Option<usize>.none;
+}
+
 function collectOwnedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
@@ -3638,6 +3807,10 @@ function collectOwnedHandleTypes(
     ];
     if (contract.resultRelease.byteLength > 0) {
       const returnCanonical = optionalNativeType(overload.returnCanonicalNativeType);
+      match (sharedHandleTypeIndex(types, overload.returnNativeType, returnCanonical)) {
+        some(index) => throw `foreign function "${contract.name}" returns shared ${types[index].name}, which its type releases; replace \`deinit ${contract.resultRelease};\` with \`owned;\` or \`borrowed;\``;
+        none => {}
+      }
       try appendOwnedHandleType(
         declarations,
         overload.returnNativeType,
@@ -3669,6 +3842,10 @@ function collectOwnedHandleTypes(
         let producedCanonical = "";
         if (rawCanonical.byteLength > 0) {
           producedCanonical = try removeTrailingPointer(rawCanonical);
+        }
+        match (sharedHandleTypeIndex(types, producedType, producedCanonical)) {
+          some(index) => throw `owned native handle output "${parameter.name}" of "${contract.name}" produces shared ${types[index].name}, which outputs cannot produce in this tier; return it instead`;
+          none => {}
         }
         try appendOwnedHandleType(
           declarations,
@@ -5030,6 +5207,7 @@ export function normalizeForeignContracts(
   }
   try validateValueLifecycleContracts(contracts, declarations);
   try validateResourceContracts(contracts, declarations, types);
+  try collectSharedHandleTypes(contracts, declarations, inout types);
   try collectOwnedHandleTypes(contracts, declarations, inout types);
   try collectBorrowedHandleTypes(contracts, declarations, inout types);
   try collectCallbackHandleTypes(contracts, declarations, inout types);
@@ -5626,6 +5804,20 @@ export function normalizeForeignContracts(
     }
     let nativeReturnType = "";
     let borrowedHandleResult = false;
+    let sharedHandleResult = false;
+    let resultAcquire = false;
+    let returnsSharedHandle = false;
+    const sharedReturnCanonical = optionalNativeType(
+      declarations.overloads[overloadIndex].returnCanonicalNativeType
+    );
+    match (sharedHandleTypeIndex(
+      types,
+      declarations.overloads[overloadIndex].returnNativeType,
+      sharedReturnCanonical
+    )) {
+      some(_) => returnsSharedHandle = true;
+      none => {}
+    }
     let borrowedFromParameter = Option<usize>.none;
     let invalidatesParameters = Array<usize>();
     let invalidatesLifetimes = Array<String>();
@@ -5724,6 +5916,23 @@ export function normalizeForeignContracts(
         throw `native borrowed text producer "${contract.name}" cannot declare a deinitializer`;
       }
       nativeReturnType = "cstring";
+    } else if (returnsSharedHandle) {
+      // C cannot say whether a result carries a reference for the caller,
+      // so the declaration must: `owned;` adopts it, `borrowed;` takes one.
+      if (contract.resultOwnership.byteLength == 0) {
+        throw `native shared handle producer "${contract.name}" must declare owned or borrowed result ownership`;
+      }
+      if (contract.resultBorrowedFrom.byteLength > 0) {
+        throw `native shared handle producer "${contract.name}" takes its own reference and cannot borrow from "${contract.resultBorrowedFrom}"`;
+      }
+      nativeReturnType = handleSourceTypeName(
+        types,
+        declarations.overloads[overloadIndex].returnNativeType,
+        sharedReturnCanonical,
+        contract.returnNullable
+      );
+      sharedHandleResult = true;
+      resultAcquire = contract.resultOwnership == "borrowed";
     } else if (contract.resultRelease.byteLength > 0) {
       const returnCanonical = optionalNativeType(
         declarations.overloads[overloadIndex].returnCanonicalNativeType
@@ -5844,7 +6053,7 @@ export function normalizeForeignContracts(
       if (contract.returnNullable) returnType = `${returnType} | null`;
     } else if (borrowedHandleResult) {
       returnType = `view ${nativeReturnType}`;
-    } else if (contract.resultRelease.byteLength == 0) {
+    } else if (contract.resultRelease.byteLength == 0 && !sharedHandleResult) {
       let resourceRelease = "";
       match (normalizedForeignTypeIndex(types, nativeReturnType)) {
         some(typeIndex) => {
@@ -5882,6 +6091,7 @@ export function normalizeForeignContracts(
       borrowedFromParameter,
       invalidatesParameters,
       invalidatesLifetimes,
+      resultAcquire,
     }));
   }
   for (const declaration of declarations.functions) {

@@ -601,7 +601,7 @@ function readHeader(
     : null;
   const valueContracts = new Map(
     (declarationContracts?.types ?? [])
-      .filter((contract) => contract.copy || contract.move || contract.deinit)
+      .filter((contract) => !contract.share && (contract.copy || contract.move || contract.deinit))
       .map((contract) => [contract.name, contract]),
   );
   const imported = collectNamedTypes(root, declaration.moduleName, cPlusPlus, swiftCxxNamespace, valueContracts, fileName);
