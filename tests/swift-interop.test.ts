@@ -183,7 +183,9 @@ hostToolchainTest("builds a declared Swift target for ordinary CLI and editor wo
     () => compileToNative(readFileSync(invalidSource, "utf8"), invalidSource),
     /target\.swift\.module must be a valid module name/,
   );
-}, 30_000);
+  // In a fresh checkout this test's `z run` builds the empty test-toolchain
+  // module caches: about 29 s alone, more under parallel suite load.
+}, 60_000);
 
 hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor isolation", () => {
   if (process.platform !== "darwin") return;
