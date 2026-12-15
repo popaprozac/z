@@ -207,7 +207,9 @@ header-addressed producer. The self-emitted native driver finds the adjacent
 `.zd`, prefers an adapter packaged beside its own executable and otherwise
 invokes one from `PATH`, decodes its project-local
 `.z-cache/foreign` artifact, and performs contract normalization itself without
-relying on a TypeScript representation. Driver identities include module,
+relying on a TypeScript representation. The driver passes the adapter the
+include directories and deployment target it resolved from `z.json`, including
+the matching `platforms` entries; the adapter does not read `z.json` itself. Driver identities include module,
 header, contract, include directories, and target settings. Adapter metadata
 hashes Clang's complete preprocessed header view plus the contract; a hit skips
 AST production, while a direct or transitive header change regenerates the

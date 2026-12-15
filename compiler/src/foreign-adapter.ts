@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import type { ImportDeclaration } from "./ast.ts";
 import { parse } from "./parser.ts";
 import { lex, type Token } from "./lexer.ts";
-import { prepareProject } from "./project.ts";
+import { prepareProject, type DeploymentTarget } from "./project.ts";
 import {
   fingerprintForeignFunctionDeclarations,
   resolveForeignFunctionDeclarationStream,
@@ -112,16 +112,26 @@ export function moduleImports(source: string, sourcePath: string): ImportDeclara
   return parse(importTokens, sourcePath).imports;
 }
 
+// The native driver's effective project settings. When the driver passes
+// them, its z.json reading is the only one; Stage 0's does not know native-only
+// manifest fields such as `platforms`.
+export type ForeignImportSettings = {
+  readonly includeDirectories: readonly string[];
+  readonly deploymentTarget: DeploymentTarget | null;
+};
+
 export function writeForeignDeclarationArtifact(
   sourceArgument: string,
   header: string,
   outputArgument: string,
-  projectArgument?: string,
+  projectArgument?: string | ForeignImportSettings,
 ): void {
   const sourcePath = resolve(sourceArgument);
   const source = readFileSync(sourcePath, "utf8");
   const imports = moduleImports(source, sourcePath);
-  const project = prepareProject(projectArgument ?? sourcePath);
+  const project = typeof projectArgument === "object"
+    ? projectArgument
+    : prepareProject(projectArgument ?? sourcePath);
   const declaration = imports.find((candidate) => candidate.header === header);
   if (!declaration) {
     throw new Error(

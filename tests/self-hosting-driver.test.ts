@@ -7739,9 +7739,10 @@ test("builds manifest and package projects through the standalone native driver"
   );
   assert.equal(manifestFileCheck.status, 0, manifestFileCheck.stderr);
   // Per-platform native requirements (native only): the entry for the platform
-  // being built joins the common ones, in a dependency's library.native too.
-  // The other platforms' entries name directories and libraries that do not
-  // exist, so applying one would fail the build.
+  // being built joins the common ones, in a dependency's library.native too,
+  // and its include directories reach header import. The other platforms'
+  // entries name directories and libraries that do not exist, so applying one
+  // would fail the build.
   const platformsHost = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
   const platformsProject = resolve(directory, "platforms-project");
   const platformsDependency = resolve(platformsProject, "dep");
@@ -7755,21 +7756,23 @@ test("builds manifest and package projects through the standalone native driver"
     assert.equal(compiled.status, 0, compiled.stderr);
     const archived = spawnSync("ar", ["rcs", resolve(folder, "lib", `lib${name}.a`), object], { encoding: "utf8" });
     assert.equal(archived.status, 0, archived.stderr);
+    mkdirSync(resolve(folder, "include"));
+    writeFileSync(resolve(folder, "include", `${name}.h`), `int ${name}_value(void);\n`);
   }
   const platformEntries = (real: object, missing: (platform: string) => object) =>
     Object.fromEntries(["macos", "linux", "windows"].map((platform) => [platform, platform === platformsHost ? real : missing(platform)]));
-  writeFileSync(resolve(platformsDependency, "index.zs"), "function zplatformdep_value(): i32 = raw c {\n  extern int zplatformdep_value(void);\n  return zplatformdep_value();\n}\nexport function answer(): i32 {\n  return zplatformdep_value();\n}\n");
+  writeFileSync(resolve(platformsDependency, "index.zs"), "import native from \"zplatformdep.h\";\nexport function answer(): i32 {\n  return native.zplatformdep_value();\n}\n");
   writeFileSync(resolve(platformsDependency, "z.json"), `${JSON.stringify({
     package: { name: "platformdep", version: "1.0.0" },
     library: { entry: "index.zs", native: { platforms: platformEntries(
-      { link: { directories: ["lib"], libraries: ["zplatformdep"] } },
+      { includeDirectories: ["include"], link: { directories: ["lib"], libraries: ["zplatformdep"] } },
       (platform) => ({ includeDirectories: [`missing-${platform}`], link: { libraries: [`zplatformdep_${platform}_missing`] } }),
     ) } },
   })}\n`);
-  writeFileSync(resolve(platformsProject, "main.zs"), "import { answer } from \"platformdep\";\nfunction zplatform_value(): i32 = raw c {\n  extern int zplatform_value(void);\n  return zplatform_value();\n}\nfunction main(): i32 {\n  return zplatform_value() + answer();\n}\n");
+  writeFileSync(resolve(platformsProject, "main.zs"), "import native from \"zplatform.h\";\nimport { answer } from \"platformdep\";\nfunction main(): i32 {\n  return native.zplatform_value() + answer();\n}\n");
   writeFileSync(resolve(platformsProject, "z.json"), `${JSON.stringify({
     target: { name: "platforms-application", entry: "main.zs", platforms: platformEntries(
-      { link: { directories: ["lib"], libraries: ["zplatform"], ...(platformsHost === "macos" ? { frameworks: ["Foundation"] } : {}) } },
+      { includeDirectories: ["include"], link: { directories: ["lib"], libraries: ["zplatform"], ...(platformsHost === "macos" ? { frameworks: ["Foundation"] } : {}) } },
       (platform) => ({ link: { directories: [`missing-${platform}`], libraries: [`zplatform_${platform}_missing`] } }),
     ) },
     dependencies: { platformdep: { path: "./dep" } },
