@@ -11802,6 +11802,23 @@ function annotatedLocalBindingTypeName(
   useOffset: usize
 ): Option<String> {
   const ownerOffset = enclosingDeclarationOffset(program, useOffset, true);
+  const found = annotatedBindingTypeInOwner(program, name, useOffset, ownerOffset);
+  if (isSomeString(found)) return found;
+  // A lifted closure body sits at the closure's position inside the
+  // declaration it was lifted from, so it is the nearest owner of every use
+  // after the closure too. A name its body does not bind is that
+  // declaration's, as for unannotated bindings.
+  const sourceOffset = enclosingDeclarationOffset(program, useOffset, false);
+  if (sourceOffset == ownerOffset) return found;
+  return annotatedBindingTypeInOwner(program, name, useOffset, sourceOffset);
+}
+
+function annotatedBindingTypeInOwner(
+  in program: Program,
+  in name: String,
+  useOffset: usize,
+  ownerOffset: usize
+): Option<String> {
   for (const declaration of program.functions) {
     if (declaration.offset != ownerOffset) continue;
     return annotatedBindingTypeInArena(
@@ -42832,6 +42849,7 @@ function collectInstanceFunctionTypes(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in declaration: FunctionDeclaration,
+  in evidence: ModuleSemanticEvidence,
   in inferredTypes: Array<String>,
   inout functionTypes: Array<LoweredFunctionType>
 ): void throws String {
@@ -42841,6 +42859,16 @@ function collectInstanceFunctionTypes(
   for (const name of inferredTypes) {
     if (typeContainsGenericParameter(name, unsettledTypeParameters)) continue;
     try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, name, inout functionTypes);
+  }
+  // An async call the instance settles, such as `await finish<T>(value)` in a
+  // closure, starts through its own callable type.
+  for (const call of evidence.callResolutions) {
+    let unsettled = typeContainsGenericParameter(call.returnType, unsettledTypeParameters)
+      || (call.errorType.byteLength > 0 && typeContainsGenericParameter(call.errorType, unsettledTypeParameters));
+    for (const parameterType of call.parameterTypes) {
+      if (typeContainsGenericParameter(parameterType, unsettledTypeParameters)) unsettled = true;
+    }
+    if (!unsettled) try collectProgramAsyncCallFunctionType(program, importedTypes, call, inout functionTypes);
   }
 }
 
@@ -42957,7 +42985,7 @@ function appendDeferredGenericMethod(
     );
     try collectInferredInstanceTypes(program, methodImportedTypes, inferredTypes,
       inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
-    try collectInstanceFunctionTypes(program, methodImportedTypes, method, inferredTypes, inout functionTypes);
+    try collectInstanceFunctionTypes(program, methodImportedTypes, method, evidence, inferredTypes, inout functionTypes);
     const ownerName = semanticMethodOwnerName(
       aggregate.name,
       method.name
@@ -43060,7 +43088,7 @@ function appendDeferredGenericFunction(
   );
   try collectInferredInstanceTypes(program, specializedTypes, inferredTypes,
     inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
-  try collectInstanceFunctionTypes(program, specializedTypes, declaration, inferredTypes, inout functionTypes);
+  try collectInstanceFunctionTypes(program, specializedTypes, declaration, evidence, inferredTypes, inout functionTypes);
   const suffix = try genericCallableSpecializationSuffix(
     program,
     specializedTypes,
