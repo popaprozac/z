@@ -9,7 +9,7 @@ import type {
 } from "./foreign-ir.ts";
 import { objcParameterNativeSpelling } from "./foreign-type-spelling.ts";
 
-export const foreignDeclarationProtocolVersion = 16;
+export const foreignDeclarationProtocolVersion = 17;
 
 function hexNumber(value: number): string {
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -332,6 +332,7 @@ export function encodeForeignFunctionDeclarationStream(
           optionalText(parameter.name),
           text(parameter.type.nativeName),
           optionalText(parameter.type.canonicalNativeName),
+          optionalText(parameter.type.callbackCanonicalNativeName),
         ].join(""));
       }
       for (let availabilityIndex = 0; availabilityIndex < overload.metadata.availability.length; availabilityIndex += 1) {

@@ -10280,6 +10280,7 @@ function resolvedForeignArguments(
       value: argument.value.copyBytes(0, argument.value.byteLength),
       mode: argument.mode.copyBytes(0, argument.mode.byteLength),
       thread: argument.thread.copyBytes(0, argument.thread.byteLength),
+      adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
     }));
   }
   return arguments;
@@ -10404,6 +10405,7 @@ function collectForeignLowering(
         value: argument.value.copyBytes(0, argument.value.byteLength),
         mode: argument.mode.copyBytes(0, argument.mode.byteLength),
         thread: argument.thread.copyBytes(0, argument.thread.byteLength),
+        adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
       }));
     }
     functions.push(LoweredForeignFunction({
@@ -21182,6 +21184,10 @@ function lowerExpressionNode(
           callbackLabels.push(nativeArgument.thread.copyBytes(
             0,
             nativeArgument.thread.byteLength
+          ));
+          callbackLabels.push(nativeArgument.adapter.copyBytes(
+            0,
+            nativeArgument.adapter.byteLength
           ));
           nativeChildren.push(pushExpression(
             inout output,

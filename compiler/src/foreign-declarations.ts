@@ -2727,8 +2727,10 @@ function inferCallbackContextPosition(
   const positions = new Set<number>();
   for (const overload of declaration.overloads) {
     const type = overload.parameters[callbackIndex]?.type;
+    // The resolved signature finds a context spelled through a typedef such
+    // as GLib's gpointer.
     const spellings = type
-      ? callbackParameterSpellings(type.canonicalNativeName ?? type.nativeName)
+      ? callbackParameterSpellings(type.callbackCanonicalNativeName ?? type.canonicalNativeName ?? type.nativeName)
       : null;
     const candidates = spellings
       ?.map((spelling, index) => normalizeCallbackContextType(spelling) === "void *" ? index : -1)
