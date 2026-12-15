@@ -4035,23 +4035,65 @@ function validateNativeChannelExpression(
   }
 }
 
+// A frame awaits a named function or method; awaiting a function value held
+// in a parameter or local (`await run(x)`) is not executable in it yet.
+function validateFrameAwaitTargets(
+  in path: String,
+  in declaration: FunctionDeclaration
+): void throws ModuleResolveError {
+  let names = Array<String>();
+  for (const parameter of declaration.parameters) { names.push(copy parameter.name); }
+  for (const statement of declaration.body.nodes) {
+    if (statement.kind == StatementKind.variableStatement) names.push(copy statement.name);
+  }
+  for (const statement of declaration.body.nodes) {
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          for (const node of tree.nodes) {
+            if (node.kind != ExpressionKind.awaitExpression || node.children.length != 1) continue;
+            const call = view tree.nodes[node.children[0]];
+            if (call.kind != ExpressionKind.callExpression || call.children.length == 0) continue;
+            const callee = view tree.nodes[call.children[0]];
+            if (callee.kind != ExpressionKind.identifierExpression) continue;
+            for (const name of names) {
+              if (name != callee.value) continue;
+              throw loweringBoundary(path, "Z0700",
+                `native async frame cannot await the function value "${callee.value}" yet; it awaits named functions and methods`,
+                callee.line, callee.column, callee.value.byteLength);
+            }
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+}
+
+// A generic template's types that name its type parameters have no storage
+// until an instance gives them one, so the template check leaves them out.
 function validateYieldFrameStorage(
   in path: String,
   moduleIndex: usize,
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
-  in declaration: FunctionDeclaration
+  in declaration: FunctionDeclaration,
+  in typeParameters: Array<String>
 ): void throws ModuleResolveError {
   match (in declaration.errorType) {
     some(error) => {
+      if (typeMentionsAnyParameter(error.name, typeParameters)) {} else {
       const visiting = Array<String>();
       if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, error.name, visiting)) {
         throw loweringBoundary(path, "Z0700", "native yield-frame error requires supported owned frame storage",
           declaration.line, declaration.column, 5);
       }
+      }
     }
     none => {}
   }
+  try validateFrameAwaitTargets(path, declaration);
   for (const parameter of declaration.parameters) {
     // A borrowed parameter is a pointer in the frame; its value stays put.
     // A Slice parameter views caller storage the suspended caller keeps alive.
@@ -4060,6 +4102,7 @@ function validateYieldFrameStorage(
       some(shape) => if (shape.base == "Slice") continue;
       none => {}
     }
+    if (typeMentionsAnyParameter(parameter.type.name, typeParameters)) continue;
     const visiting = Array<String>();
     if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, parameter.type.name, visiting)) {
       throw loweringBoundary(path, "Z0700",
@@ -4077,7 +4120,8 @@ function validateYieldFrameStorage(
             const root = tree.root;
             const sourceType = resolvedExpressionType(graph, moduleIndex, tree, root);
             const visiting = Array<String>();
-            if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, sourceType, visiting)) {
+            if (!typeMentionsAnyParameter(sourceType, typeParameters)
+              && !nativeYieldFrameStorageSupported(modules, graph, moduleIndex, sourceType, visiting)) {
               throw loweringBoundary(path, "Z0700",
                 "native yield-frame destructuring source requires supported owned frame storage; borrowed views and other native storage remain outside this tier",
                 statement.line, statement.column, 5);
@@ -4095,6 +4139,7 @@ function validateYieldFrameStorage(
         if (binding.offset == field.bindingOffset) matches = true;
       }
       if (!matches) continue;
+      if (typeMentionsAnyParameter(binding.typeName, typeParameters)) continue;
       const visiting = Array<String>();
       if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)) {
         throw loweringBoundary(path, "Z0700",
@@ -4209,9 +4254,10 @@ function validateGeneralFrameStorage(
   moduleIndex: usize,
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
-  in declaration: FunctionDeclaration
+  in declaration: FunctionDeclaration,
+  in typeParameters: Array<String>
 ): void throws ModuleResolveError {
-  try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration);
+  try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration, typeParameters);
   const placed = placedBlockStatements(declaration.body);
   let statementIndex: usize = 0;
   for (const statement of declaration.body.nodes) {
@@ -4246,7 +4292,7 @@ function validateGeneralFrameStorage(
     }
   } else resultTypes.push(copy declaration.returnType.name);
   for (const resultType of resultTypes) {
-    if (resultType != "void"
+    if (resultType != "void" && !typeMentionsAnyParameter(resultType, typeParameters)
       && !nativeYieldFrameStorageSupported(modules, graph, moduleIndex, resultType, visiting)) {
       throw loweringBoundary(path, "Z0700", "native async frame result requires supported owned frame storage",
         declaration.line, declaration.column, 5);
@@ -4256,18 +4302,19 @@ function validateGeneralFrameStorage(
 
 // An async block closure runs as a frame of its own, and a frame stores one
 // binding per name (lowering lifts only a block that fits). A worker block
-// keeps its own tier.
-function refuseRepeatedAsyncBlockNames(in path: String, in body: StatementArena): void throws ModuleResolveError {
+// keeps its own tier. Lowering lifts no block written in generic code yet.
+function refuseRepeatedAsyncBlockNames(in path: String, in body: StatementArena, generic: boolean): void throws ModuleResolveError {
   for (const statement of body.nodes) {
-    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.expression);
-    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.secondExpression);
+    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.expression, generic);
+    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.secondExpression, generic);
   }
 }
 
 function refuseRepeatedAsyncBlockNamesIn(
   in path: String,
   in body: StatementArena,
-  in syntax: Option<ExpressionSyntax>
+  in syntax: Option<ExpressionSyntax>,
+  generic: boolean
 ): void throws ModuleResolveError {
   match (in syntax) {
     some(expression) => match (in expression.tree) {
@@ -4288,6 +4335,9 @@ function refuseRepeatedAsyncBlockNamesIn(
           let worker = false;
           for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
           if (worker) continue;
+          if (generic) throw loweringBoundary(path, "Z0700",
+            "an async block closure in generic code is not executable in the native compiler yet",
+            node.line, node.column, 5);
           let names = Array<String>();
           for (const child of node.children) {
             if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) names.push(copy tree.nodes[child].value);
@@ -4509,7 +4559,8 @@ function validateNativeFunction(
       || functionContainsFrameSpawn(declaration) || functionAwaitsStreamStep(declaration)
       || functionContainsNamedScope(declaration))
     && functionUsesGeneralFrame(modules[parsedModule].program, declaration);
-  if (generalMain) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration);
+  const frameTypeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
+  if (generalMain) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
   if (owner.byteLength == 0 && declaration.name == "main" && parsedModule < modules.length
     && !generalMain && !yieldFrame) {
     // main has a synchronous host entry in the current native driver. Do not
@@ -4518,7 +4569,7 @@ function validateNativeFunction(
       try validateMainTimerStatement(modules[parsedModule].program, declaration.body, root, path);
     }
   }
-  if (yieldFrame) try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration);
+  if (yieldFrame) try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
   const firstTierTailAwait = !cxxFrame && functionHasFirstTierTailAwaitStorage(
     moduleIndex,
     modules,
@@ -4548,7 +4599,7 @@ function validateNativeFunction(
     && ownerAffinity.byteLength == 0
     && declaration.name != "main" && parsedModule < modules.length
     && (traitDispatched || functionUsesGeneralFrame(modules[parsedModule].program, declaration));
-  if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration);
+  if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
   if (declaration.asynchronous && declaration.name != "main"
     && functionUsesFirstTierLinearAwait(moduleIndex, modules, graph, declaration)
     && parsedModule < modules.length) {
@@ -4757,7 +4808,7 @@ function validateNativeFunction(
     );
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
   // Generic code lowers only when used, so these refuse in plain code only.
-  if (typeParameters.length == 0) try refuseRepeatedAsyncBlockNames(path, declaration.body);
+  try refuseRepeatedAsyncBlockNames(path, declaration.body, typeParameters.length > 0);
   if (!asynchronous) {
     let yields = false;
     for (const root of declaration.body.roots) {
