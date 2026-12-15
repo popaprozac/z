@@ -1635,7 +1635,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "tests/fixtures/native-generic-function-fields/local.zs",
     // An imported struct's optional field of a generic instance the caller
     // never names, left out: its none was resolved again in the caller.
-    "tests/fixtures/native-imported-optional-generic-fields/main.zs",
+    "tests/fixtures/native-imported-optional-generic-fields/main.zs",    // A generic async function that suspends in the general frame with its
+    // type parameters' values: the template was refused for storage it
+    // cannot have until an instance names its types.
+    "tests/fixtures/native-generic-async-frames.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -1646,6 +1649,37 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     });
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
+  }
+  // What a native async frame cannot do yet is a located error, in generic
+  // code too: awaiting a function value, and an async block closure in a
+  // generic function (both once stopped with an internal compiler error).
+  const frameLimit = resolve(directory, "frame-limit.zs");
+  for (const [source, message] of [
+    [[
+      'import { scheduler } from "std/async";',
+      'import { thread } from "std/thread";',
+      "async function b<T>(run: async (in x: T) => T on thread.main, value: T): void on thread.main {",
+      "  const got = await run(in value);",
+      "}",
+      "async function double(in x: i32): i32 on thread.main { await scheduler.yield(); return x * 2; }",
+      "async function main(): i32 { await b<i32>(double, 2); return 0; }",
+    ], '4:21: error[Z0700]: native async frame cannot await the function value "run" yet; it awaits named functions and methods'],
+    [[
+      'import { TaskScope } from "std/async";',
+      'import { thread } from "std/thread";',
+      "function c<T>(tasks: TaskScope, value: T): void on thread.main {",
+      "  const started = tasks.schedule(thread.main, async move (): void => {",
+      "    const kept = value;",
+      "  });",
+      "}",
+      "function main(): i32 on thread.main { const tasks = new TaskScope(); c<i32>(tasks, 2); return 0; }",
+    ], "4:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
+  ] as const) {
+    writeFileSync(frameLimit, `${source.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["run", frameLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${message}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
+    assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
   // A field default is checked where it is declared, with no locals in
   // scope, as Stage 0 checks it.
