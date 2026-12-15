@@ -809,8 +809,13 @@ function callbackIndexForNativeParameter(
   return Option<usize>.none;
 }
 
+// A callback's function type names handles in the importing namespace, as
+// the Z signature does, so lowering resolves the closure's own type.
 function foreignArgumentPlan(
-  in contract: NativeForeignFunctionContract
+  in contract: NativeForeignFunctionContract,
+  in contracts: NativeForeignContractSet,
+  in indices: ForeignNameIndices,
+  in namespace: String
 ): Array<ModuleForeignArgument> {
   let arguments = Array<ModuleForeignArgument>();
   let nativeIndex: usize = 0;
@@ -853,10 +858,7 @@ function foreignArgumentPlan(
             contract,
             callback.parameterIndex
           ),
-          value: callback.functionType.copyBytes(
-            0,
-            callback.functionType.byteLength
-          ),
+          value: localObjCTypeName(contracts, indices, namespace, callback.functionType),
           mode: callback.lifetime.copyBytes(
             0,
             callback.lifetime.byteLength
@@ -874,20 +876,22 @@ function foreignArgumentPlan(
     let value = "";
     let mode = parameter.abiMode.copyBytes(0, parameter.abiMode.byteLength);
     let thread = "";
+    let adapter = "";
     if (parameter.abiMode == "callback") {
       kind = "callbackAdapter";
-      value = parameter.typeName.copyBytes(0, parameter.typeName.byteLength);
+      value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
       mode = "call";
       for (const callback of contract.callbacks) {
         if (callback.parameterIndex == nativeIndex) {
           mode = callback.lifetime.copyBytes(0, callback.lifetime.byteLength);
           thread = callback.thread.copyBytes(0, callback.thread.byteLength);
+          adapter = callback.adapter.copyBytes(0, callback.adapter.byteLength);
           break;
         }
       }
     } else if (parameter.abiMode == "callbackDirect") {
       kind = "callbackDirect";
-      value = parameter.typeName.copyBytes(0, parameter.typeName.byteLength);
+      value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
     }
     arguments.push(ModuleForeignArgument({
       kind,
@@ -895,6 +899,7 @@ function foreignArgumentPlan(
       value,
       mode,
       thread,
+      adapter,
     }));
     nativeIndex = nativeIndex + 1;
   }
@@ -993,7 +998,7 @@ function attachSelectiveFunction(
       contracts.moduleSpecifier.byteLength
     );
   modules[moduleIndex].symbols[symbolIndex].foreignArguments =
-    foreignArgumentPlan(contracts.functions[contractIndex]);
+    foreignArgumentPlan(contracts.functions[contractIndex], contracts, indices, namespace);
   for (const successValue of contracts.functions[contractIndex].successValues) {
     modules[moduleIndex].symbols[symbolIndex].foreignSuccessValues.push(
       successValue.copyBytes(0, successValue.byteLength)
@@ -1069,7 +1074,7 @@ function foreignFunctionSymbol(
       contracts.moduleSpecifier.byteLength
     ),
     foreignSuccessValues: successValues,
-    foreignArguments: foreignArgumentPlan(contract),
+    foreignArguments: foreignArgumentPlan(contract, contracts, indices, namespace),
     offset,
     line,
     column,

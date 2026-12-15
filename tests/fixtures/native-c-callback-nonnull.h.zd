@@ -1,0 +1,9 @@
+declare module "native-c-callback-nonnull.h" {
+  export function z_cb_item_value(in item: _): _;
+  export function z_cb_item_check(index: _, in check: _, context: _): _ {
+    callback check {
+      context context;
+      invoked once;
+    }
+  }
+}

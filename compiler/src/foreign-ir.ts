@@ -421,6 +421,9 @@ export type ForeignFunction = {
 export type ForeignTypeSpelling = {
   readonly nativeName: string;
   readonly canonicalNativeName?: string;
+  // A function-pointer parameter's signature with each typedef resolved, for
+  // the native compiler's callback classification.
+  readonly callbackCanonicalNativeName?: string;
 };
 
 export type ForeignParameterDeclaration = {

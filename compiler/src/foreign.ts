@@ -9,6 +9,7 @@ import { normalizeForeignContracts } from "./foreign-contracts.ts";
 import { parseForeignDeclarationContracts, type ForeignValueContract } from "./foreign-declarations.ts";
 import {
   callbackParameterSpellings,
+  callbackReturnSpelling,
   normalizeCallbackContextType,
   splitCParameters,
 } from "./foreign-type-spelling.ts";
@@ -637,6 +638,26 @@ function readHeader(
     if (!target || !/^(?:const\s+)?struct\s+\w+\s*\*$/.test(target)) return undefined;
     return match![2] ? `${target}*` : target;
   };
+  // A callback's parameters keep their written typedef names, which name
+  // handles; the native compiler also needs what each one resolves to, such
+  // as gpointer to void * or CFRunLoopObserverRef to a struct pointer.
+  const resolvedTypedefSpelling = (spelling: string): string => {
+    let current = spelling.trim();
+    for (let depth = 0; depth < 16; depth += 1) {
+      const match = /^((?:(?:const|volatile)\s+)*)(\w+)(\s*(?:\*\s*(?:const\s*)?)*)$/.exec(current);
+      const target = match ? explicitMacroCastTypes.get(match[2]!) : undefined;
+      if (!match || target === undefined) return current;
+      current = `${match[1]}${target}${match[3]}`.trim();
+    }
+    return current;
+  };
+  const resolvedCallbackSpelling = (spelling: string): string | undefined => {
+    const returnType = callbackReturnSpelling(spelling);
+    const parameters = callbackParameterSpellings(spelling);
+    if (returnType === null || parameters === null) return undefined;
+    const resolved = parameters.map(resolvedTypedefSpelling);
+    return `${resolvedTypedefSpelling(returnType)} (*)(${resolved.length > 0 ? resolved.join(", ") : "void"})`;
+  };
   const functionDeclarations = new Map<string, ForeignFunctionDeclaration>();
   visitWithNamespaces(root, (node, namespaces) => {
     if (node.kind !== "FunctionDecl" || !node.name || !node.type?.qualType) return;
@@ -648,9 +669,12 @@ function readHeader(
       const canonicalNativeName = child.type!.desugaredQualType
         ? qualifyNativeTypeSpelling(child.type!.desugaredQualType, namespaces, imported.byCName)
         : typedefHandleCanonical(child.type!.qualType!);
+      const callbackCanonicalNativeName = resolvedCallbackSpelling(canonicalNativeName ?? nativeName);
       return {
         name: child.name ?? null,
-        type: { nativeName, canonicalNativeName },
+        type: callbackCanonicalNativeName === undefined
+          ? { nativeName, canonicalNativeName }
+          : { nativeName, canonicalNativeName, callbackCanonicalNativeName },
       };
     });
     const cSignature = node.type.qualType;

@@ -659,7 +659,22 @@ declare module "callbacks.h" {
 The first name after `callback` is the native callback parameter; the name after
 `context` is its paired native context parameter. Z infers the inner callback
 position when the function-pointer signature contains exactly one `void *`.
-Zero or multiple candidates are rejected rather than guessed. The generated
+Zero or multiple candidates are rejected rather than guessed. The context may
+be at any position and may be spelled through a typedef that resolves to
+`void *`, such as GLib's `gpointer`.
+
+In the native compiler, the callback's other parameters may be scalars, enums
+(with their Z enum type), `const char *` text, and pointers to opaque structs,
+directly or through a typedef such as `CFRunLoopObserverRef`. A pointer arrives
+as a borrowed handle view for one invocation, with the rules of a
+`{ borrowed; }` result: null-check it and pass it to `in` parameters, but do not
+store, capture, or return it. It is `view T | null` unless Clang marks the
+parameter `_Nonnull`; then it is `view T`, and the adapter stops the program
+with a runtime error if C passes NULL anyway. A pointer to a complete C record
+is accepted only when another contract has already made that record a handle,
+such as an owned or borrowed producer; other pointer shapes are rejected. The
+generated adapter is declared with the header's own parameter spellings, so its
+type is exactly the callback type. Stage 0 keeps the scalar-only tier. The generated
 trampoline casts the native context back to the borrowed Z function value and
 invokes its `call` entry with the owned environment. Since the lifetime is
 call-only, the caller keeps the ARC owner alive and no native retain/release
