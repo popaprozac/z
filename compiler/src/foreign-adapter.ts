@@ -118,6 +118,8 @@ export function moduleImports(source: string, sourcePath: string): ImportDeclara
 export type ForeignImportSettings = {
   readonly includeDirectories: readonly string[];
   readonly deploymentTarget: DeploymentTarget | null;
+  // Preprocessor definitions from pkg-config, as `NAME` or `NAME=VALUE`.
+  readonly defines?: readonly string[];
 };
 
 export function writeForeignDeclarationArtifact(
@@ -132,6 +134,7 @@ export function writeForeignDeclarationArtifact(
   const project = typeof projectArgument === "object"
     ? projectArgument
     : prepareProject(projectArgument ?? sourcePath);
+  const defines = typeof projectArgument === "object" ? projectArgument.defines ?? [] : [];
   const declaration = imports.find((candidate) => candidate.header === header);
   if (!declaration) {
     throw new Error(
@@ -146,6 +149,7 @@ export function writeForeignDeclarationArtifact(
     project.includeDirectories,
     project.deploymentTarget,
     `${outputPath}.${process.pid}.deps.make`,
+    defines,
   );
   const contract = adjacentContract(
     sourcePath,
@@ -201,6 +205,7 @@ export function writeForeignDeclarationArtifact(
     // Also invalidate the in-process header cache when this API is called
     // repeatedly and only a transitive header (not the root header) changed.
     producerFingerprint.value,
+    defines,
   );
   if (shared === null) {
     mkdirSync(dirname(sharedPath), { recursive: true });

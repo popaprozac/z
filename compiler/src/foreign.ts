@@ -259,6 +259,7 @@ export function resolveForeignFunctionDeclarationStream(
   projectIncludeDirectories: readonly string[] = [],
   deploymentTarget: DeploymentTarget | null = null,
   producerIdentity = "",
+  defines: readonly string[] = [],
 ): string {
   const resolved = resolveImportedHeaders(
     [declaration],
@@ -268,6 +269,7 @@ export function resolveForeignFunctionDeclarationStream(
     {},
     {},
     producerIdentity,
+    defines,
   ).get(declaration.moduleName);
   if (!resolved) {
     throw new Error(
@@ -331,6 +333,7 @@ export function fingerprintForeignFunctionDeclarations(
   projectIncludeDirectories: readonly string[] = [],
   deploymentTarget: DeploymentTarget | null = null,
   dependencyOutputPath?: string,
+  defines: readonly string[] = [],
 ): ForeignDeclarationFingerprint {
   const sourceDirectory = resolve(dirname(fileName));
   const includeDirectories = [
@@ -362,6 +365,7 @@ export function fingerprintForeignFunctionDeclarations(
     ...(cPlusPlus ? ["-std=c++20"] : []),
     ...(objectiveC ? ["-fobjc-arc"] : []),
     ...deploymentTargetFlags(deploymentTarget),
+    ...defines.map((define) => `-D${define}`),
     ...includeDirectories.flatMap((directory) => ["-I", directory]),
     "-include", declaration.header,
     "-E",
@@ -441,6 +445,7 @@ function resolveImportedHeaders(
   projectApiNotes: Readonly<Record<string, ApiNotes>> = {},
   declarationOverrides: Readonly<Record<string, { readonly source: string; readonly fileName: string }>> = {},
   producerIdentity = "",
+  defines: readonly string[] = [],
 ): ReadonlyMap<string, {
   readonly declaration: ImportDeclaration;
   readonly header: ImportedHeader;
@@ -472,7 +477,7 @@ function resolveImportedHeaders(
       declarationOverride ? `${declarationOverride.fileName}:${declarationOverride.source}` : ""
     }`;
     const targetKey = deploymentTarget ? `${deploymentTarget.platform}:${deploymentTarget.minimumVersion}` : "host-default";
-    const cacheKey = `${declarationIncludeDirectories.join("\0")}\0${declaration.header}\0${headerFreshness}\0${notesFreshness}\0${framework ?? language}\0${targetKey}\0${producerIdentity}`;
+    const cacheKey = `${declarationIncludeDirectories.join("\0")}\0${declaration.header}\0${headerFreshness}\0${notesFreshness}\0${framework ?? language}\0${targetKey}\0${defines.join("\0")}\0${producerIdentity}`;
     let cachedHeader = headerCache.get(cacheKey);
     if (!cachedHeader) {
       const namespace = `__z_foreign_cache_${createHash("sha256")
@@ -489,6 +494,7 @@ function resolveImportedHeaders(
         deploymentTarget,
         generatedNotes,
         declarationOverride,
+        defines,
       );
       cachedHeader = {
         namespace,
@@ -522,6 +528,7 @@ function readHeader(
   deploymentTarget: DeploymentTarget | null,
   generatedNotes: ApiNotes | null,
   declarationOverride: { readonly source: string; readonly fileName: string } | null,
+  defines: readonly string[] = [],
 ): ImportedHeader {
   const clangLanguage = objectiveC ? cPlusPlus ? "objective-c++" : "objective-c" : cPlusPlus ? "c++" : "c";
   const swiftCxxNamespace = cPlusPlus ? swiftCompatibilityNamespace(declaration.header) : null;
@@ -530,6 +537,7 @@ function readHeader(
     ...(cPlusPlus ? ["-std=c++20"] : []),
     ...(objectiveC ? ["-fobjc-arc"] : []),
     ...deploymentTargetFlags(deploymentTarget),
+    ...defines.map((define) => `-D${define}`),
     ...includeDirectories.flatMap((directory) => ["-I", directory]),
   ];
   const clangArguments = [

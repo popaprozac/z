@@ -441,7 +441,7 @@ them automatically through the checked dependency graph.
 
 Requirements that differ by platform go under `platforms`, in `target` and in
 `library.native`. Its keys are `macos`, `linux`, and `windows`, and each entry
-takes `includeDirectories` and `link`:
+takes `includeDirectories`, `link`, and `pkgConfig`:
 
 ```json
 {
@@ -450,6 +450,7 @@ takes `includeDirectories` and `link`:
     "native": {
       "platforms": {
         "macos": { "link": { "frameworks": ["AppKit", "WebKit"] } },
+        "linux": { "pkgConfig": ["gtk4", "webkitgtk-6.0"] },
         "windows": { "link": { "libraries": ["ole32", "user32"] } }
       }
     }
@@ -465,6 +466,22 @@ only on Apple platforms: a framework listed for `linux` or `windows` is a
 manifest error, and so is a common one when building for either, which names
 the manifest and the framework rather than leaving it to the linker. Stage 0
 does not read `platforms`.
+
+`pkgConfig` lists system packages, such as GTK on Linux, whose paths differ
+between machines. It is accepted in `target`, in `library.native`, and in each
+`platforms` entry. The native driver runs `pkg-config --cflags` and
+`pkg-config --libs` for each package, or the program named by the `PKG_CONFIG`
+environment variable, and maps the flags onto the settings above: `-I` and
+`-isystem` become include directories, `-L` and `-l` library directories and
+libraries, `-framework` (also as `-Wl,-framework,`) frameworks on macOS, and
+`-D`, `-pthread`, and `-Wl,-rpath,` the preprocessor definitions, threading
+flag, and runtime search paths that only pkg-config supplies. Compiler tuning
+and warning flags in `--cflags` (`-m…`, `-f…`, `-W…`) are skipped, since Z
+chooses how it compiles C; any other flag is a manifest error naming the
+package and the flag. A package pkg-config cannot find is an error, and so is
+a missing `pkg-config`. pkg-config describes the machine it runs on, so it runs
+only when building for the compiler's own platform. Its results join the build
+cache key and reach header import. Stage 0 does not read `pkgConfig`.
 
 Run the macOS probe in project mode:
 

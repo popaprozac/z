@@ -7811,6 +7811,85 @@ test("builds manifest and package projects through the standalone native driver"
     assert.equal(errorCheck.status, 1, errorCheck.stderr);
     assert.ok(errorCheck.stderr.includes(`z.json${expected}`), errorCheck.stderr);
   });
+  // pkgConfig (native only): pkg-config's flags for a package map onto Z's
+  // settings and reach header import, compilation and linking. A dependency's
+  // library.native.pkgConfig supplies the include directory and define, and
+  // the project's own platform entry supplies the library. A fake pkg-config
+  // named by PKG_CONFIG stands in for the real one.
+  const pkgVendor = resolve(directory, "pkg-config-vendor");
+  mkdirSync(resolve(pkgVendor, "include"), { recursive: true });
+  mkdirSync(resolve(pkgVendor, "lib"), { recursive: true });
+  writeFileSync(resolve(pkgVendor, "include", "zpc.h"), "#ifndef ZPC_VALUE\n#error ZPC_VALUE is not defined\n#endif\nint zpc_value(void);\nstatic inline int zpc_define(void) { return ZPC_VALUE; }\n");
+  writeFileSync(resolve(pkgVendor, "zpc.c"), "int zpc_value(void) { return 2; }\n");
+  const pkgObjectBuild = spawnSync("clang", ["-c", resolve(pkgVendor, "zpc.c"), "-o", resolve(pkgVendor, "zpc.o")], { encoding: "utf8" });
+  assert.equal(pkgObjectBuild.status, 0, pkgObjectBuild.stderr);
+  const pkgArchive = spawnSync("ar", ["rcs", resolve(pkgVendor, "lib", "libzpc.a"), resolve(pkgVendor, "zpc.o")], { encoding: "utf8" });
+  assert.equal(pkgArchive.status, 0, pkgArchive.stderr);
+  // pkg-config treats a backslash as an escape, so the fake prints forward slashes.
+  const pkgInclude = resolve(pkgVendor, "include").replaceAll("\\", "/");
+  const pkgLib = resolve(pkgVendor, "lib").replaceAll("\\", "/");
+  const fakePkgConfig = resolve(directory, process.platform === "win32" ? "fake-pkg-config.exe" : "fake-pkg-config");
+  writeFileSync(resolve(directory, "fake-pkg-config.c"), [
+    "#include <stdio.h>",
+    "#include <string.h>",
+    "int main(int argc, char **argv) {",
+    "  if (argc != 3) return 2;",
+    "  const int cflags = strcmp(argv[1], \"--cflags\") == 0;",
+    `  if (strcmp(argv[2], "zpc") == 0) { puts(cflags ? ${JSON.stringify(`-I${pkgInclude} -DZPC_VALUE=40 -mfpmath=sse -Wno-unused`)} : ${JSON.stringify(`-L${pkgLib}`)}); return 0; }`,
+    `  if (strcmp(argv[2], "zpclink") == 0) { puts(cflags ? "" : ${JSON.stringify(`-lzpc -pthread -Wl,-rpath,${pkgLib}`)}); return 0; }`,
+    "  if (strcmp(argv[2], \"zpcbad\") == 0) { puts(cflags ? \"-include stdio.h\" : \"\"); return 0; }",
+    "  return 1;",
+    "}",
+    "",
+  ].join("\n"));
+  const fakeBuild = spawnSync("clang", [resolve(directory, "fake-pkg-config.c"), "-o", fakePkgConfig], { encoding: "utf8" });
+  assert.equal(fakeBuild.status, 0, fakeBuild.stderr);
+  const pkgEnvironment = { ...process.env, PKG_CONFIG: fakePkgConfig };
+  const pkgProject = resolve(directory, "pkg-config-project");
+  const pkgDependency = resolve(pkgProject, "dep");
+  mkdirSync(pkgDependency, { recursive: true });
+  writeFileSync(resolve(pkgDependency, "index.zs"), "import zpc from \"zpc.h\";\nexport function answer(): i32 {\n  return zpc.zpc_define() + zpc.zpc_value();\n}\n");
+  writeFileSync(resolve(pkgDependency, "z.json"), `${JSON.stringify({
+    package: { name: "pcdep", version: "1.0.0" },
+    library: { entry: "index.zs", native: { pkgConfig: ["zpc"] } },
+  })}\n`);
+  writeFileSync(resolve(pkgProject, "main.zs"), "import { answer } from \"pcdep\";\nfunction main(): i32 {\n  return answer();\n}\n");
+  writeFileSync(resolve(pkgProject, "z.json"), `${JSON.stringify({
+    target: { name: "pkg-config-application", entry: "main.zs", platforms: platformEntries(
+      { pkgConfig: ["zpclink"] },
+      (platform) => ({ pkgConfig: [`zpc_${platform}_missing`] }),
+    ) },
+    dependencies: { pcdep: { path: "./dep" } },
+  })}\n`);
+  const pkgApplication = resolve(directory, "pkg-config-application");
+  const pkgBuild = spawnSync(driver, ["build", resolve(pkgProject, "main.zs"), pkgApplication], { encoding: "utf8", env: pkgEnvironment });
+  assert.equal(pkgBuild.status, 0, pkgBuild.stderr);
+  const pkgRun = spawnSync(pkgApplication, [], { encoding: "utf8" });
+  assert.equal(pkgRun.status, 42, pkgRun.stderr);
+  const pkgErrors: [object, string][] = [
+    [{ target: { ...platformsBase, pkgConfig: ["zpcbad"] } },
+      ':1:1: error: z.json target.pkgConfig lists "zpcbad", but pkg-config gives it the flag "-include", which Z does not accept'],
+    [{ target: { ...platformsBase, platforms: { [platformsHost]: { pkgConfig: ["nope"] } } } },
+      `:1:1: error: z.json target.platforms.${platformsHost}.pkgConfig lists "nope", but "pkg-config --cflags nope" exited with code 1`],
+    [{ target: { ...platformsBase, pkgConfig: ["-x"] } },
+      ':1:61: error: z.json target.pkgConfig must contain pkg-config package names such as "gtk4"'],
+  ];
+  pkgErrors.forEach(([manifest, expected], position) => {
+    const errorProject = resolve(directory, `pkg-config-error-${position}`);
+    mkdirSync(errorProject);
+    writeFileSync(resolve(errorProject, "main.zs"), "function main(): i32 { return 0; }\n");
+    writeFileSync(resolve(errorProject, "z.json"), JSON.stringify(manifest));
+    const errorCheck = spawnSync(driver, ["check"], { cwd: errorProject, encoding: "utf8", env: pkgEnvironment });
+    assert.equal(errorCheck.status, 1, errorCheck.stderr);
+    assert.ok(errorCheck.stderr.includes(`z.json${expected}`), errorCheck.stderr);
+  });
+  // cmd.exe's exit code for a missing program varies with the path, so the
+  // could-not-run error is checked where a shell reports 127.
+  if (process.platform !== "win32") {
+    const missingProgram = spawnSync(driver, ["check", resolve(pkgProject, "main.zs")], { encoding: "utf8", env: { ...process.env, PKG_CONFIG: resolve(directory, "no-pkg-config") } });
+    assert.equal(missingProgram.status, 1, missingProgram.stderr);
+    assert.ok(missingProgram.stderr.includes(`error: z.json target.platforms.${platformsHost}.pkgConfig lists "zpclink", but pkg-config could not be run; install it or set PKG_CONFIG to its path`), missingProgram.stderr);
+  }
 
   const packageImportProject = resolve(directory, "package-import-project");
   const packageRoot = resolve(directory, "package-import-zapp");

@@ -1576,6 +1576,13 @@ function runCacheMetadata(
   for (const framework of project.config.linkFrameworks) {
     appendCacheField(inout output, "link-framework", framework);
   }
+  for (const define of project.config.defines) {
+    appendCacheField(inout output, "define", define);
+  }
+  for (const directory of project.config.runtimeSearchPaths) {
+    appendCacheField(inout output, "runtime-search-path", directory);
+  }
+  if (project.config.pthread) appendCacheField(inout output, "pthread", "1");
   match (in project.config.manifestPath) {
     some(path) => {
       try appendFileCacheEvidence(

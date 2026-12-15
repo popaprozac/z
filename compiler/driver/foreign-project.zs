@@ -229,6 +229,10 @@ function cacheIdentity(
   for (const includeDirectory of config.includeDirectories) {
     hashText(inout hash, includeDirectory);
   }
+  hashText(inout hash, "defines");
+  for (const define of config.defines) {
+    hashText(inout hash, define);
+  }
   match (in config.platform) {
     some(platform) => hashText(inout hash, platform);
     none => hashText(inout hash, "host-default");
@@ -294,6 +298,10 @@ export function loadForeignModuleContract(
   for (const includeDirectory of config.includeDirectories) {
     adapterArguments.push("--include");
     adapterArguments.push(copy includeDirectory);
+  }
+  for (const define of config.defines) {
+    adapterArguments.push("--define");
+    adapterArguments.push(copy define);
   }
   match (in config.platform) {
     some(platform) => match (in config.minimumVersion) {
