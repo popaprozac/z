@@ -7677,11 +7677,13 @@ test("runs `await f()` of a `@thread(main)` function on thread.main natively", (
     `import { thread } from "std/thread";\n${publish}\n@thread(main)\nasync function main(): i32 {\n  const worker = thread.spawn((): i32 => publish(1));\n  return await worker;\n}\n`,
     /error\[Z0711\]: function "publish" requires thread\.main executor context/,
   );
-  // A function value has no checked callee to lift onto thread.main yet.
-  rejects(
+  // A `@thread(main)` function value hops the same way.
+  writeFileSync(
+    misuse,
     `${publish}\nasync function run(operation: @thread(main) (value: i32) => i32): i32 {\n  return await operation(40);\n}\n\n@thread(main)\nasync function main(): i32 {\n  return (await run(publish)) - 41;\n}\n`,
-    /error\[Z0700\]: a call through a function value cannot run on thread\.main from another thread yet/,
   );
+  const valueRun = native("run", misuse);
+  assert.equal(valueRun.status, 0, valueRun.stderr);
   const window = readFileSync(resolve(fixtures, "thread-member-opt-out.zs"), "utf8");
   rejects(
     window.replace("    return this.id * 2;", "    return this.title.byteLength > 0 ? 1 : 0;"),
@@ -7753,6 +7755,58 @@ test("carries a main-isolated class through a worker opaquely natively", () => {
   rejects(placed, "const kept = (): Window => window;\n    const placed: usize = 5;", opaque);
   rejects("  const total = await worker;",
     "  const escaped = thread.spawn(async move (): Window => window);\n  const total = await worker;", opaque);
+}, 300_000);
+
+test("runs `@thread(main)` function values on thread.main and carries them through a worker natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-function-values-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-function-values.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // Plain, async, and throwing function values hop to thread.main from a
+  // parameter. The worker's closure is released once, on main, when the
+  // worker hands its last reference back, before main reads the result.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "parameter 82\nreleased worker\nworker 10\n",
+  );
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.match(emit.stdout, /if \(worker_context->measure\.release != NULL\) Z_Task_usize_run_on_main\(storage, worker_context->measure\.release, worker_context->measure\.context\);\n  worker_context->measure\.release = NULL;/);
+
+  const rejects = (from: string, to: string, expected: RegExp): void => {
+    assert.ok(source.includes(from), from);
+    writeFileSync(program, source.replace(from, to));
+    const check = native("check", program);
+    assert.equal(check.status, 1, to);
+    assert.match(check.stderr, expected, to);
+  };
+  const opaque = /error\[Z0704\]: main-isolated capture "measure" is only opaque while crossing a native thread boundary/;
+  const call = "const measured = await measure(2);";
+  rejects(call, "const measured = measure(2);", /error\[Z0711\]: function "measure" requires thread\.main executor context/);
+  rejects(call, "const kept = measure;\n    const measured: usize = 8;", opaque);
+  rejects(call, "const later = (): @thread(main) (extra: usize) => usize => measure;\n    const measured: usize = 8;",
+    opaque);
+  rejects("  return thread.spawn(async move (): usize => {",
+    "  const escaped = thread.spawn(async move (): Publish => operation);\n  return thread.spawn(async move (): usize => {",
+    /error\[Z0704\]: main-isolated capture "operation" is only opaque while crossing a native thread boundary/);
+  rejects("@thread(main) move (extra", "@thread(main) (extra",
+    /error\[Z0212\]: a borrowed capturing closure cannot become a function value; use move to own its environment/);
+  rejects("  console.log(`parameter ${parameter}`);",
+    "  console.log(`parameter ${parameter}`);\n  const operation: Publish = publish;\n  const direct = await operation(1);",
+    /error\[Z0701\]: this call is already on thread\.main and cannot suspend; call it directly/);
+  rejects(call, "let measured: usize = 0;\n    measured = await measure(2);",
+    /error\[Z0700\]: an assigned value calling a function value on thread\.main is not executable in the native compiler yet/);
+  // A function value in a field would carry its whole holder across.
+  const parameterHop = "// Not on thread.main, so each call through a function value hops there.";
+  rejects(parameterHop,
+    `struct Holder {\n  operation: Publish;\n}\n\nasync function runHeld(holder: Holder): i32 {\n  return await holder.operation(40);\n}\n\n${parameterHop}`,
+    /error\[Z0700\]: a call through a function value held in a field or element cannot run on thread\.main from another thread yet/);
 }, 300_000);
 
 test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively", () => {

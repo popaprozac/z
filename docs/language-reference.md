@@ -4813,9 +4813,10 @@ owns a private executor bound to that worker, may suspend, and resumes on the
 same worker after `await on thread.main`. Child `task` operations inherit the
 worker executor. The transfer classifier copies recursively cleanup-free
 values, moves unique owners, and retains deeply readonly ARC class identity
-atomically. A main-isolated Z class may instead cross opaquely: the worker can
-use it only in a nested main placement, and its transferred retain is released
-on main. A capturing closure must spell `move`. Copy and shareable ARC captures
+atomically. A main-isolated Z class, or natively a `@thread(main)` function
+value, may instead cross opaquely: the worker can use it only in a nested main
+placement, and its transferred retain is released on main. A capturing closure
+must spell `move`. Copy and shareable ARC captures
 remain valid in the parent; moved unique owners do not. `Array`, owned `String`,
 mutable `TextBuffer`, and supported aggregates containing them use the
 consuming path and may return ownership through `await`. Other mutable classes,
@@ -5152,8 +5153,9 @@ show(...)`, and `task f()` as `task on thread.main f()`. On thread.main the
 call is direct, and `await` on a synchronous `@thread(main)` call there is an
 error (Z0701), since nothing can suspend. Synchronous code on another thread
 cannot wait for main: make the caller `async`, or queue the work with
-`tasks.schedule(thread.main, ...)`. The hop does not yet reach a main-isolated
-Objective-C method.
+`tasks.schedule(thread.main, ...)`. A function value whose type is
+`@thread(main)` hops the same way when a local, parameter, or capture names it
+(native-only). The hop does not yet reach a main-isolated Objective-C method.
 
 Native declarations use the same contract. Explicit Clang
 `swift_attr("@UIActor")` and `swift_attr("@MainActor")` facts automatically map
