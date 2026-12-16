@@ -29,7 +29,6 @@ import {
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
-import { typeHasMainExecutorLifecycle } from "./semantic-type-validation.zs";
 import { channelTypeKind } from "./channel-shapes.zs";
 import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
@@ -1974,33 +1973,12 @@ function requireNativeThreadCaptureType(
       visiting
     )) {
       let sharedClassCandidate = false;
-      let mainIsolated = false;
       match (typeSymbolLocation(graph.modules, moduleIndex, typeName)) {
         some(location) => {
-          const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
-          sharedClassCandidate = symbol.kind == ModuleSymbolKind.classSymbol;
-          // Stage 0 carries main-isolated identity across opaquely; native lowering cannot yet.
-          if (sharedClassCandidate && symbol.foreignHeader.byteLength == 0) {
-            mainIsolated = typeHasMainExecutorLifecycle(graph.modules, moduleIndex, actualType);
-            match (in symbol.typeSignature) {
-              some(signature) => { if (signature.executorAffinity.byteLength > 0) mainIsolated = true; }
-              none => {}
-            }
-          }
+          sharedClassCandidate = graph.modules[location.moduleIndex].symbols[location.symbolIndex].kind
+            == ModuleSymbolKind.classSymbol;
         }
         none => {}
-      }
-      if (mainIsolated) {
-        let length = captureName.byteLength;
-        if (length == 0) length = 1;
-        throw loweringBoundary(
-          path,
-          "Z1000",
-          `thread.spawn cannot carry main-isolated capture "${captureName}" of type ${typeName} in the native compiler yet`,
-          line,
-          column,
-          length
-        );
       }
       // A framed worker owns a moved value as a frame parameter. A plain
       // worker's context holds one it knows to be transferable, as C

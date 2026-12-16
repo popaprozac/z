@@ -6120,8 +6120,8 @@ function inferCVariadicArgumentType(
 // A class captured by thread.spawn crosses only as deeply readonly shared
 // identity, as in Stage 0 (Z0704), which names the first reason it cannot.
 // Only those named reasons reject here; Stage 0 also accepts some identities
-// this check cannot classify (mutex-guarded state, main-isolated identity),
-// and native lowering decides those.
+// this check cannot classify (mutex-guarded state), and native lowering
+// decides those. Main-isolated identity crosses opaquely (below).
 function requireThreadSpawnClassCapture(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6181,6 +6181,137 @@ function requireThreadSpawnClassCapture(
     }
     none => {}
   }
+}
+
+// A main-isolated class captured by thread.spawn crosses opaquely, as in
+// Stage 0 (Z0704): the worker may use it only inside a call placed on
+// thread.main, `await on thread.main f(...)` or the awaited hop `await f(...)`
+// (`hops`), so it never reaches, copies, returns, or keeps the reference.
+function requireOpaqueThreadSpawnCapture(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  closureIndex: usize,
+  in capture: String,
+  in captureType: String,
+  in hops: Array<usize>
+): void throws ModuleResolveError {
+  const actual = transparentTypeName(modules, moduleIndex, captureType);
+  const location = match (typeSymbolLocation(modules, moduleIndex, actual)) {
+    some(found) => found;
+    none => return;
+  };
+  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
+  const isolated = match (in symbol.typeSignature) {
+    some(signature) => signature.executorAffinity.byteLength > 0;
+    none => false;
+  };
+  if (!isolated && !typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return;
+  // A class that is not itself isolated keeps members a worker may reach.
+  const memberRoots = !isolated;
+  let line: usize = 0;
+  let column: usize = 0;
+  let escapes = false;
+  for (const child of tree.nodes[closureIndex].children) {
+    if (!escapes && tree.nodes[child].kind != ExpressionKind.closureParameterExpression) {
+      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, memberRoots, hops, inout line, inout column);
+    }
+  }
+  if (!escapes) {
+    escapes = opaqueCaptureStatementsEscape(arena, tree.nodes[closureIndex].statements, capture, false, memberRoots,
+      hops, inout line, inout column);
+  }
+  if (!escapes) return;
+  throw codedModuleResolutionError(
+    ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+    `main-isolated capture "${capture}" is only opaque while crossing a native thread boundary`,
+    line, column, capture.byteLength
+  );
+}
+
+// Whether the worker uses `name` at `index` outside a call placed on
+// thread.main, locating the first such use. A nested closure can outlive
+// its placement, so nothing inside one is placed, as in Stage 0.
+function opaqueCaptureEscapes(
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in name: String,
+  placed: boolean,
+  memberRoots: boolean,
+  in hops: Array<usize>,
+  inout line: usize,
+  inout column: usize
+): boolean {
+  const node = view tree.nodes[index];
+  if ((node.kind == ExpressionKind.identifierExpression || node.kind == ExpressionKind.argumentBindingExpression)
+    && identifierLookupName(node.value) == name) {
+    if (placed) return false;
+    line = node.line;
+    column = node.column;
+    return true;
+  }
+  if (memberRoots && node.kind == ExpressionKind.memberExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression
+    && identifierLookupName(tree.nodes[node.children[0]].value) == name) return false;
+  let nestedPlaced = placed || node.kind == ExpressionKind.executorPlacementExpression;
+  if (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression) {
+    for (const hop of hops) {
+      if (hop == node.offset) nestedPlaced = true;
+    }
+  }
+  let nestedRoots = memberRoots;
+  if (node.kind == ExpressionKind.closureExpression) {
+    nestedPlaced = false;
+    nestedRoots = false;
+  }
+  for (const child of node.children) {
+    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, nestedRoots, hops, inout line, inout column)) {
+      return true;
+    }
+  }
+  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, nestedRoots, hops,
+    inout line, inout column);
+}
+
+function opaqueCaptureStatementsEscape(
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  in name: String,
+  placed: boolean,
+  memberRoots: boolean,
+  in hops: Array<usize>,
+  inout line: usize,
+  inout column: usize
+): boolean {
+  for (const statement of statements) {
+    match (in arena.nodes[statement].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(owned) => {
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, memberRoots, hops,
+            inout line, inout column)) return true;
+        }
+        none => {}
+      }
+      none => {}
+    }
+    match (in arena.nodes[statement].secondExpression) {
+      some(syntax) => match (in syntax.tree) {
+        some(owned) => {
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, memberRoots, hops,
+            inout line, inout column)) return true;
+        }
+        none => {}
+      }
+      none => {}
+    }
+    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, memberRoots, hops,
+      inout line, inout column)) return true;
+  }
+  return false;
 }
 
 // Moves the position to this tree's use of `name` when it is the earliest
@@ -13603,7 +13734,6 @@ function inferExpressionNodeKind(
                 try requireThreadSpawnValueCapture(module, modules, moduleIndex, tree, argument, capture, captureType);
               }
             }
-            try requireThreadSpawnResult(module, modules, moduleIndex, tree, argument);
           }
           addValueBinding(
             inout workerBindings,
@@ -13627,6 +13757,19 @@ function inferExpressionNodeKind(
             inout evidence
           );
           copyBindingFlowStates(inout bindings, workerBindings);
+          // After the body, as in Stage 0: reaching a main-isolated member
+          // directly reports its executor context there first.
+          for (const argument of children) {
+            if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
+            const captures = closureCaptureNames(arena, tree, argument, bindings);
+            for (const capture of captures) {
+              const captureType = valueBindingType(bindings, capture);
+              if (typeMentionsActiveTypeParameter(bindings, captureType)) continue;
+              try requireOpaqueThreadSpawnCapture(module, modules, moduleIndex, arena, tree, argument, capture,
+                captureType, evidence.awaitedHops);
+            }
+            try requireThreadSpawnResult(module, modules, moduleIndex, tree, argument);
+          }
           // The worker's handle, as in Stage 0: `(): T` gives Task<T> and
           // `(): T throws E` gives Task<T, E>, so `await` types its result.
           for (const argument of children) {

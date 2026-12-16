@@ -11226,9 +11226,13 @@ function threadClosureCapture(
     // A worker is lifted before this module's own classes are registered, so
     // their declarations answer for them.
     const shareVisiting = Array<String>();
+    const affinityVisiting = Array<String>();
+    // A main-isolated class crosses opaquely: the worker carries a reference
+    // only into calls placed on thread.main, and its owner releases it.
     const sharedArc = type.kind == LoweredTypeKind.classType
       && (importedTypeThreadShareable(importedTypes, type)
-        || moduleTypeIsThreadShareable(program, importedTypes, type.name, shareVisiting));
+        || moduleTypeIsThreadShareable(program, importedTypes, type.name, shareVisiting)
+        || moduleTypeHasExecutorAffinity(program, importedTypes, type.name, affinityVisiting));
     const sharedScope = type.kind == LoweredTypeKind.taskScopeType;
     const onceLifetime = type.kind == LoweredTypeKind.onceLifetimeType;
     if (onceLifetime) {
