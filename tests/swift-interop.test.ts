@@ -256,9 +256,15 @@ hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor i
       return await Swift.ZSwiftMainActorWorker.calculate(40);
     }
   `;
-  const offMainDiagnostic = diagnostics(offMain, example)[0];
-  assert.equal(offMainDiagnostic.code, "Z0711");
-  assert.match(offMainDiagnostic.message, /ZSwiftMainActorWorker.*requires thread\.main executor context/);
+  // `await` from another executor hops the MainActor method to thread.main.
+  assert.deepEqual(diagnostics(offMain, example), []);
+  const hopped = compileToNative(`${offMain}
+    @thread(main)
+    async function main(): i32 {
+      return (await calculate()) > 0 ? 0 : 1;
+    }
+  `, example);
+  assert.match(hopped.source, /\[ZSwiftMainActorWorker calculate:/);
 
   const naked = source.replace(
     "const value = await Swift.ZSwiftBackgroundWorker.calculate(40);",
