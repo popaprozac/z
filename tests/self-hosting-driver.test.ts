@@ -7751,6 +7751,8 @@ test("carries a main-isolated class through a worker opaquely natively", () => {
     /error\[Z0711\]: method "Window\.measure" requires thread\.main executor context/);
   rejects(placed, "const kept = window;\n    const placed: usize = 5;", opaque);
   rejects(placed, "const kept = (): Window => window;\n    const placed: usize = 5;", opaque);
+  // A nested closure can outlive the worker, so even a hop inside one is not placed.
+  rejects(placed, 'const later = async (): usize => await window.measure("o");\n    const placed: usize = 5;', opaque);
   rejects("  const total = await worker;",
     "  const escaped = thread.spawn(async move (): Window => window);\n  const total = await worker;", opaque);
 }, 300_000);

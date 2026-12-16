@@ -6217,11 +6217,11 @@ function requireOpaqueThreadSpawnCapture(
   let escapes = false;
   for (const child of tree.nodes[closureIndex].children) {
     if (!escapes && tree.nodes[child].kind != ExpressionKind.closureParameterExpression) {
-      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, memberRoots, hops, inout line, inout column);
+      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, false, memberRoots, hops, inout line, inout column);
     }
   }
   if (!escapes) {
-    escapes = opaqueCaptureStatementsEscape(arena, tree.nodes[closureIndex].statements, capture, false, memberRoots,
+    escapes = opaqueCaptureStatementsEscape(arena, tree.nodes[closureIndex].statements, capture, false, false, memberRoots,
       hops, inout line, inout column);
   }
   if (!escapes) return;
@@ -6233,14 +6233,15 @@ function requireOpaqueThreadSpawnCapture(
 }
 
 // Whether the worker uses `name` at `index` outside a call placed on
-// thread.main, locating the first such use. A nested closure can outlive
-// its placement, so nothing inside one is placed, as in Stage 0.
+// thread.main, locating the first such use. A nested closure can outlive the
+// worker, so nothing inside one is placed (`nested`), not even its own hops.
 function opaqueCaptureEscapes(
   in arena: StatementArena,
   in tree: ExpressionTree,
   index: usize,
   in name: String,
   placed: boolean,
+  nested: boolean,
   memberRoots: boolean,
   in hops: Array<usize>,
   inout line: usize,
@@ -6257,23 +6258,26 @@ function opaqueCaptureEscapes(
   if (memberRoots && node.kind == ExpressionKind.memberExpression && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression
     && identifierLookupName(tree.nodes[node.children[0]].value) == name) return false;
-  let nestedPlaced = placed || node.kind == ExpressionKind.executorPlacementExpression;
-  if (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression) {
+  let nestedPlaced = placed || (!nested && node.kind == ExpressionKind.executorPlacementExpression);
+  if (!nested && (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression)) {
     for (const hop of hops) {
       if (hop == node.offset) nestedPlaced = true;
     }
   }
   let nestedRoots = memberRoots;
+  let inClosure = nested;
   if (node.kind == ExpressionKind.closureExpression) {
     nestedPlaced = false;
     nestedRoots = false;
+    inClosure = true;
   }
   for (const child of node.children) {
-    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, nestedRoots, hops, inout line, inout column)) {
+    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, inClosure, nestedRoots, hops,
+      inout line, inout column)) {
       return true;
     }
   }
-  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, nestedRoots, hops,
+  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, inClosure, nestedRoots, hops,
     inout line, inout column);
 }
 
@@ -6282,6 +6286,7 @@ function opaqueCaptureStatementsEscape(
   in statements: Array<usize>,
   in name: String,
   placed: boolean,
+  nested: boolean,
   memberRoots: boolean,
   in hops: Array<usize>,
   inout line: usize,
@@ -6291,7 +6296,7 @@ function opaqueCaptureStatementsEscape(
     match (in arena.nodes[statement].expression) {
       some(syntax) => match (in syntax.tree) {
         some(owned) => {
-          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, memberRoots, hops,
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, hops,
             inout line, inout column)) return true;
         }
         none => {}
@@ -6301,14 +6306,14 @@ function opaqueCaptureStatementsEscape(
     match (in arena.nodes[statement].secondExpression) {
       some(syntax) => match (in syntax.tree) {
         some(owned) => {
-          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, memberRoots, hops,
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, hops,
             inout line, inout column)) return true;
         }
         none => {}
       }
       none => {}
     }
-    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, memberRoots, hops,
+    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, nested, memberRoots, hops,
       inout line, inout column)) return true;
   }
   return false;
