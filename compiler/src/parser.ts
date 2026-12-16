@@ -84,6 +84,15 @@ export function parse(tokens: Token[], fileName: string): Program {
   const acceptedValues = (values: readonly string[]): string => values.length === 1
     ? `\`${values[0]}\``
     : `${values.slice(0, -1).map((value) => `\`${value}\``).join(", ")}${values.length > 2 ? "," : ""} or \`${values.at(-1)}\``;
+  // A declaration starts on its attribute's line or the next, so an attribute
+  // never floats between members; doc comments go above the attributes. `first`
+  // is an `@thread` at the top of the file, likely a header missing its `;`.
+  const requireAdjacent = (location: SourceLocation, first: boolean): void => {
+    if (at("eof") || at("semicolon") || peek().location.line <= previous().location.line + 1) return;
+    throw new DiagnosticError(fileName, location, first
+      ? "an attribute must sit directly above its declaration; to mark the whole file, write `@thread(main);`"
+      : "an attribute must sit directly above its declaration, with no blank line or comment between them");
+  };
   const parseAttributes = (): Attributes => {
     const result: Attributes = { thread: null, abi: null, raw: null };
     while (match("at")) {
@@ -101,6 +110,7 @@ export function parse(tokens: Token[], fileName: string): Program {
         throw new DiagnosticError(fileName, value.location, `\`@${key}\` takes ${accepted}`);
       }
       expect("rightParen", `\`)\` after the \`@${key}\` argument`);
+      requireAdjacent(location, key === "thread" && location.offset === tokens[0].location.offset);
       (result as Record<keyof Attributes, Attribute<string> | null>)[key] = { value: value.text, location };
     }
     return result;
@@ -838,6 +848,10 @@ export function parse(tokens: Token[], fileName: string): Program {
       expect("rightParen", "`)`");
       return expression;
     }
+    // Closure thread attributes exist only in the native compiler.
+    if (at("at")) {
+      throw new DiagnosticError(fileName, peek().location, "`@thread` on a closure is supported only by the native compiler");
+    }
     throw new DiagnosticError(fileName, peek().location, `expected an expression, found ${tokenDescription(peek())}`);
   };
 
@@ -1363,6 +1377,14 @@ export function parse(tokens: Token[], fileName: string): Program {
     };
   };
 
+  // A member's `@thread(any)` opt-out of its type's thread exists only in the
+  // native compiler.
+  const rejectMemberOptOut = (attribute: { value: string; location: SourceLocation } | null): void => {
+    if (attribute?.value === "any") {
+      throw new DiagnosticError(fileName, attribute.location, "`@thread(any)` on a field or method is supported only by the native compiler");
+    }
+  };
+
   const parseAggregate = (
     aggregateReadonly = false,
     nativeLayoutToken: Token | null = null,
@@ -1455,6 +1477,7 @@ export function parse(tokens: Token[], fileName: string): Program {
         if (fieldReadonly) {
           throw new DiagnosticError(fileName, previous().location, "`readonly` applies to stored fields, not methods");
         }
+        rejectMemberOptOut(memberAttribute);
         methods.push({
           ...functionThread(parseFunction(false, isAsync), memberAttribute, null),
           static: isStatic,
@@ -1487,6 +1510,7 @@ export function parse(tokens: Token[], fileName: string): Program {
       let fieldExecutorAffinity = parseExecutorAffinity();
       if (memberAttribute) {
         if (fieldExecutorAffinity) throw duplicateThread(memberAttribute);
+        rejectMemberOptOut(memberAttribute);
         fieldExecutorAffinity = attributeAffinity(memberAttribute.value, memberAttribute.location);
       }
       const type = optional

@@ -974,7 +974,8 @@ function validateFunctionTypes(
   in inherited: Array<NativeTypeParameterBinding>,
   in declaration: FunctionDeclaration,
   method: boolean,
-  valueStructMethod: boolean
+  valueStructMethod: boolean,
+  in ownerAffinity: String
 ): void throws ModuleResolveError {
   if (declaration.threadContract.byteLength > 0) {
     if (declaration.threadContract != "thread.any") throw validationError(
@@ -991,10 +992,11 @@ function validateFunctionTypes(
       declaration.line,
       declaration.column
     );
-    if (method) throw validationError(
+    // A method's `@thread(any)` opts it out of its type's `@thread(main)`.
+    if (method && ownerAffinity != "thread.main") throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "`on thread.any` methods are deferred in the first callable-contract tier",
+      `\`@thread(any)\` on method "${declaration.name}" opts out of its type's \`@thread(main)\`, but its type is not marked \`@thread(main)\``,
       declaration.line,
       declaration.column
     );
@@ -1567,7 +1569,8 @@ function validateAggregateTypes(
       bindings,
       method,
       true,
-      declaration.kind == DeclarationKind.structDeclaration
+      declaration.kind == DeclarationKind.structDeclaration,
+      declaration.executorAffinity
     );
     try validateViewReturn(
       module,
@@ -1641,7 +1644,7 @@ function validateTraitTypes(
     );
   }
   for (const method of declaration.methods) {
-    try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false);
+    try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false, "");
     let returnViewVisiting = Array<String>();
     if (typeContainsStoredView(
       modules,
@@ -2148,7 +2151,7 @@ export function validateModuleTypes(
     inout empty
   );
   for (const declaration of module.program.functions) {
-    try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false);
+    try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false, "");
     try validateViewReturn(module, modules, moduleIndex, declaration, false, false);
   }
   for (const declaration of module.program.aggregates) {

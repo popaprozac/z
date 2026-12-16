@@ -435,6 +435,42 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.match(capabilityDiagnostic.message, /requires the thread\.main executor capability/);
 });
 
+test("checks `await f()` of a `@thread(main)` function as the placed call that runs it on thread.main", () => {
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const hop = readFileSync(resolve(fixtures, "awaited-hop.zs"), "utf8");
+  const placed = readFileSync(resolve(fixtures, "awaited-hop-placed.zs"), "utf8");
+  // Names numbered by source offset and line numbers differ between the spellings.
+  const normalized = (source: string): string => compileToC(source, "awaited-hop.zs")
+    .replace(/#line \d+/g, "#line N")
+    .replace(/([A-Za-z]_)\d+\b/g, "$1N");
+  assert.equal(normalized(hop), normalized(placed));
+
+  const publish = "@thread(main)\nfunction publish(value: i32): i32 {\n  return value + 1;\n}\n";
+  const onMain = diagnostics(
+    `${publish}\n@thread(main)\nasync function main(): i32 {\n  return await publish(1);\n}\n`,
+    "awaited-hop-on-main.zs",
+  )[0];
+  assert.equal(onMain?.code, "Z0701");
+  assert.match(onMain?.message ?? "", /this call is already on thread\.main and cannot suspend; call it directly/);
+  const syncWorker = diagnostics(
+    `import { thread } from "std/thread";\n${publish}\n@thread(main)\nasync function main(): i32 {\n  const worker = thread.spawn((): i32 => publish(1));\n  return await worker;\n}\n`,
+    "awaited-hop-sync-worker.zs",
+  )[0];
+  assert.equal(syncWorker?.code, "Z0711");
+  assert.match(syncWorker?.message ?? "", /help: mark the caller `@thread\(main\)`, or make it `async` and `await` the call/);
+
+  // Member opt-out and closure attributes exist only in the native compiler.
+  const optOut = readFileSync(resolve(fixtures, "thread-member-opt-out.zs"), "utf8");
+  assert.match(
+    diagnostics(optOut, "thread-member-opt-out.zs")[0]?.message ?? "",
+    /`@thread\(any\)` on a field or method is supported only by the native compiler/,
+  );
+  assert.match(
+    diagnostics("@thread(main)\nfunction main(): i32 {\n  const f = @thread(main) (): i32 => 0;\n  return f();\n}\n", "closure.zs")[0]?.message ?? "",
+    /`@thread` on a closure is supported only by the native compiler/,
+  );
+});
+
 test("reads `@thread` attributes as declaration-header executor affinity", () => {
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const attributes = readFileSync(resolve(fixtures, "thread-attributes.zs"), "utf8");

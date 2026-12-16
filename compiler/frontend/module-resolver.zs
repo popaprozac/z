@@ -1844,6 +1844,20 @@ function requireMainExecutorContext(
     || requiredAffinity != "thread.main"
     || currentExecutorContext(bindings) == "thread.main"
   ) return;
+  // The call an `await` or `task` is trying (awaitedCallHops): its callee
+  // needing thread.main makes it a hop, not an error.
+  const offset = `${tree.nodes[index].offset}`;
+  if (valueBindingType(bindings, "__z_native_hop_call") == offset
+    || valueBindingType(bindings, "__z_native_hop_callee") == offset) {
+    const signal = awaitedHopSignal();
+    throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      signal,
+      tree.nodes[index].line,
+      tree.nodes[index].column
+    );
+  }
   let length = tree.nodes[index].value.byteLength;
   if (length == 0) length = 1;
   throw codedModuleResolutionError(
@@ -1855,6 +1869,119 @@ function requireMainExecutorContext(
     tree.nodes[index].column,
     length
   );
+}
+
+// `@thread(any)` on a member of a `@thread(main)` type opts it out of main.
+// Other threads read such a field while thread.main runs, so it is readonly
+// and of a type threads share. Such a method runs off thread.main, so `this`
+// reaches only members it may use there: no use passes, returns, or keeps it.
+function validateThreadOptOuts(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in aggregate: AggregateDeclaration
+): void throws ModuleResolveError {
+  const isolated = aggregate.executorAffinity == "thread.main";
+  for (const field of aggregate.fields) {
+    if (field.executorAffinity != "thread.any") continue;
+    if (!isolated) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`@thread(any)\` on field "${field.name}" opts out of its type's \`@thread(main)\`, but "${aggregate.name}" is not marked \`@thread(main)\``,
+        field.line, field.column);
+    }
+    if (!field.readonlyField) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`@thread(any)\` field "${aggregate.name}.${field.name}" must be \`readonly\`: other threads read it while thread.main runs`,
+        field.line, field.column);
+    }
+    if (!typeIsThreadShareable(modules, moduleIndex, field.type.name)) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`@thread(any)\` field "${aggregate.name}.${field.name}" has type "${field.type.name}", which threads cannot share`,
+        field.line, field.column);
+    }
+  }
+  if (!isolated) return;
+  for (const method of aggregate.methods) {
+    if (method.threadContract != "thread.any" || method.staticMethod) continue;
+    for (const statement of method.body.nodes) {
+      try requireMemberThisUses(module, aggregate.name, method.name, statement.expression);
+      try requireMemberThisUses(module, aggregate.name, method.name, statement.secondExpression);
+    }
+  }
+}
+
+// Each `this` in an expression of an `@thread(any)` method is the object of a
+// member access, which the member's own thread then checks.
+function requireMemberThisUses(
+  in module: ParsedModule,
+  in typeName: String,
+  in methodName: String,
+  in expression: Option<ExpressionSyntax>
+): void throws ModuleResolveError {
+  match (in expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let reached = Array<boolean>();
+        for (const _ of tree.nodes) {
+          reached.push(false);
+        }
+        for (const node of tree.nodes) {
+          if (node.kind == ExpressionKind.memberExpression && node.children.length > 0) {
+            reached[node.children[0]] = true;
+          }
+        }
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          if (tree.nodes[index].kind == ExpressionKind.identifierExpression
+            && tree.nodes[index].value == "this" && !reached[index]) {
+            throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+              `\`@thread(any)\` method "${typeName}.${methodName}" may use \`this\` only to reach its type's \`@thread(any)\` members`,
+              tree.nodes[index].line, tree.nodes[index].column);
+          }
+          index = index + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// The message a trial check of an awaited call stops with when its callee
+// needs thread.main and the caller is elsewhere.
+function awaitedHopSignal(): String {
+  return "__z_native_awaited_hop";
+}
+
+// Whether the callee of the call `await` or `task` applies at `callIndex`
+// needs thread.main, from a caller that is not on it: a trial check of the
+// call, with throwaway state, stops at that callee's requirement. A callee
+// reports its requirement before its arguments are checked.
+function awaitedCallHops(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  if (tree.nodes[callIndex].kind != ExpressionKind.callExpression) return false;
+  let trialBindings = copyValueBindings(bindings);
+  addValueBinding(inout trialBindings, "__z_native_executor_context", "");
+  addValueBinding(inout trialBindings, "__z_native_hop_call", `${tree.nodes[callIndex].offset}`);
+  if (tree.nodes[callIndex].children.length > 0) {
+    const callee = tree.nodes[callIndex].children[0];
+    addValueBinding(inout trialBindings, "__z_native_hop_callee", `${tree.nodes[callee].offset}`);
+  }
+  let trialEvidence = emptySemanticEvidence();
+  const outcome = attempt inferExpressionNodeType(
+    module, modules, moduleIndex, arena, tree, callIndex, inout trialBindings, inout trialEvidence
+  );
+  return match (outcome) {
+    success(_) => false;
+    failure(error) => error.message == awaitedHopSignal();
+  };
 }
 
 // What a `return` must give where these bindings are in view. A generator
@@ -8300,6 +8427,7 @@ function inferSignatureCallType(
     try recordDefaultArguments(module, modules, tree, callIndex, targetModuleIndex, targetSymbolIndex,
       callKind, functionName, signature, argumentCount, substitutions, inout evidence);
   }
+  if (callKind == "value") evidence.valueCalls.add(tree.nodes[callIndex].offset);
   if (callKind != "value") {
     const callableTypeParameterCount = declaredCallableTypeParameterCount(
       modules,
@@ -8965,6 +9093,84 @@ function inferRawExpression(
   return copy resultType.name;
 }
 
+// The type of the call at `callIndex` placed on thread.main, as
+// `await on thread.main f()` or `task on thread.main f()` (`mode` "await" or
+// "spawn") at `offset`.
+function inferPlacedCallType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  offset: usize,
+  in mode: String,
+  callIndex: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  // A call hopped to the main executor carries its arguments' values.
+  let callLocals = Array<String>();
+  let callCaptures = Array<String>();
+  collectClosureExpressionCaptures(arena, tree, callIndex, bindings, callLocals, inout callCaptures);
+  recordClosureCaptures(offset, callCaptures, inout evidence);
+  let placedBindings = copyValueBindings(bindings);
+  addValueBinding(
+    inout placedBindings,
+    "__z_native_executor_context",
+    "thread.main"
+  );
+  const outcome = try inferExpressionNodeType(
+    module,
+    modules,
+    moduleIndex,
+    arena,
+    tree,
+    callIndex,
+    inout placedBindings,
+    inout evidence
+  );
+  copyBindingFlowStates(inout bindings, placedBindings);
+  if (evidence.valueCalls.has(tree.nodes[callIndex].offset)) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0700", module.path,
+      "a call through a function value cannot run on thread.main from another thread yet; call a named `@thread(main)` function",
+      tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1);
+  }
+  if (outcome.byteLength == 0) return "";
+  let successType = outcome.copyBytes(0, outcome.byteLength);
+  let errorType = "";
+  match (pendingAsyncCallShape(outcome)) {
+    some(call) => {
+      successType = call.successType.copyBytes(
+        0,
+        call.successType.byteLength
+      );
+      errorType = call.errorType.copyBytes(0, call.errorType.byteLength);
+    }
+    none => {
+      match (pendingThrowingCallShape(outcome)) {
+        some(call) => {
+          successType = call.successType.copyBytes(
+            0,
+            call.successType.byteLength
+          );
+          errorType = call.errorType.copyBytes(
+            0,
+            call.errorType.byteLength
+          );
+        }
+        none => {}
+      }
+    }
+  }
+  if (mode == "spawn") {
+    return taskEffectType(successType, errorType);
+  }
+  if (errorType.byteLength > 0) {
+    return pendingThrowingCallType(successType, errorType);
+  }
+  return successType;
+}
+
 function inferExpressionNodeKind(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -9302,63 +9508,10 @@ function inferExpressionNodeKind(
       );
     }
     if (bodyKind == "call" && children.length > 2) {
-      const callIndex = children[children.length - 1];
-      // A call hopped to the main executor carries its arguments' values.
-      let callLocals = Array<String>();
-      let callCaptures = Array<String>();
-      collectClosureExpressionCaptures(arena, tree, callIndex, bindings, callLocals, inout callCaptures);
-      recordClosureCaptures(node.offset, callCaptures, inout evidence);
-      let placedBindings = copyValueBindings(bindings);
-      addValueBinding(
-        inout placedBindings,
-        "__z_native_executor_context",
-        "thread.main"
+      return try inferPlacedCallType(
+        module, modules, moduleIndex, arena, tree, node.offset, node.value,
+        children[children.length - 1], inout bindings, inout evidence
       );
-      const outcome = try inferExpressionNodeType(
-        module,
-        modules,
-        moduleIndex,
-        arena,
-        tree,
-        callIndex,
-        inout placedBindings,
-        inout evidence
-      );
-      copyBindingFlowStates(inout bindings, placedBindings);
-      if (outcome.byteLength == 0) return "";
-      let successType = outcome.copyBytes(0, outcome.byteLength);
-      let errorType = "";
-      match (pendingAsyncCallShape(outcome)) {
-        some(call) => {
-          successType = call.successType.copyBytes(
-            0,
-            call.successType.byteLength
-          );
-          errorType = call.errorType.copyBytes(0, call.errorType.byteLength);
-        }
-        none => {
-          match (pendingThrowingCallShape(outcome)) {
-            some(call) => {
-              successType = call.successType.copyBytes(
-                0,
-                call.successType.byteLength
-              );
-              errorType = call.errorType.copyBytes(
-                0,
-                call.errorType.byteLength
-              );
-            }
-            none => {}
-          }
-        }
-      }
-      if (node.value == "spawn") {
-        return taskEffectType(successType, errorType);
-      }
-      if (errorType.byteLength > 0) {
-        return pendingThrowingCallType(successType, errorType);
-      }
-      return successType;
     }
 
     let blockBindings = copyValueBindings(bindings);
@@ -9500,6 +9653,16 @@ function inferExpressionNodeKind(
       index,
       bindings
     );
+    // `await f()` whose callee runs on thread.main, from elsewhere: the placed
+    // call `await on thread.main f()`, which replaces it before lowering.
+    if (currentExecutorContext(bindings) != "thread.main"
+      && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+      evidence.awaitedHops.push(node.offset);
+      return try inferPlacedCallType(
+        module, modules, moduleIndex, arena, tree, node.offset, "await",
+        children[0], inout bindings, inout evidence
+      );
+    }
     const outcome = try inferExpressionNodeType(
       module,
       modules,
@@ -9554,6 +9717,18 @@ function inferExpressionNodeKind(
         return call.successType.copyBytes(0, call.successType.byteLength);
       }
       none => {
+        if (currentExecutorContext(bindings) == "thread.main"
+          && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            "Z0701",
+            module.path,
+            "this call is already on thread.main and cannot suspend; call it directly",
+            node.line,
+            node.column,
+            5
+          );
+        }
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
@@ -9569,6 +9744,29 @@ function inferExpressionNodeKind(
       bindings,
       "__z_native_async_context"
     );
+    // A synchronous thread.spawn body may start a child on thread.main, as
+    // `task on thread.main` may.
+    const workerBody = valueBindingType(bindings, "__z_native_thread_body") == "true";
+    if (
+      asyncContext.byteLength == 0
+      && (!workerBody || tree.nodes[children[0]].kind != ExpressionKind.callExpression)
+    ) {
+      throw resolutionError(
+        ModuleResolveErrorKind.typeMismatch,
+        module.path,
+        "task requires an enclosing async function",
+        node.line,
+        node.column
+      );
+    }
+    if (currentExecutorContext(bindings) != "thread.main"
+      && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+      evidence.awaitedHops.push(node.offset);
+      return try inferPlacedCallType(
+        module, modules, moduleIndex, arena, tree, node.offset, "spawn",
+        children[0], inout bindings, inout evidence
+      );
+    }
     if (asyncContext.byteLength == 0) {
       throw resolutionError(
         ModuleResolveErrorKind.typeMismatch,
@@ -15637,7 +15835,8 @@ function inferExpressionNodeKind(
               0,
               method.signature.executorAffinity.byteLength
             );
-            if (requiredAffinity.byteLength == 0) {
+            // An `@thread(any)` method opts out of its type's thread.
+            if (requiredAffinity.byteLength == 0 && method.signature.threadContract != "thread.any") {
               requiredAffinity = aggregateExecutorAffinity(
                 modules,
                 method.ownerModuleIndex,
@@ -19322,6 +19521,7 @@ function validateExpressionTypesAndLocals(
   }
   for (const aggregate of module.program.aggregates) {
     match (in aggregate.nativeBase) { some(_) => continue; none => {} }
+    try validateThreadOptOuts(module, modules, moduleIndex, aggregate);
     // Bound by its own declaration or through a field, as construction is.
     const defaultAffinity = typeHasMainExecutorLifecycle(modules, moduleIndex, aggregate.name) ? "thread.main" : "";
     for (const field of aggregate.fields) {

@@ -149,6 +149,12 @@ export struct ModuleSemanticEvidence {
   // `build` or `target` name, and whether any `if comptime` was checked: they
   // are folded away before lowering (comptime.zs).
   buildFactReads: Array<usize> = Array<usize>();
+  // Each `await f()` or `task f()` that hops to thread.main, by the offset of
+  // its `await` or `task`: it becomes the placed call it was checked as.
+  awaitedHops: Array<usize> = Array<usize>();
+  // Calls through a function value, by call offset: they have no call
+  // resolution, which a placed call needs (inferPlacedCallType).
+  valueCalls: Set<usize> = Set<usize>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.

@@ -3534,7 +3534,7 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
   const directDiagnostic = diagnostics(directAccess, "executor-bound-direct.zs")[0];
   assert.equal(directDiagnostic.code, "Z0711");
   assert.match(directDiagnostic.message, /requires thread\.main executor context/);
-  assert.match(directDiagnostic.message, /await on thread\.main/);
+  assert.match(directDiagnostic.message, /write `await` before the call to run it on thread\.main/);
 
   const escapedAlias = source.replace(
     "await delay(1);",
