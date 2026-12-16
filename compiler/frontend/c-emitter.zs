@@ -15736,6 +15736,30 @@ function appendYieldFrameHelpers(
   }
 }
 
+// A synchronous wait for an async call drives an executor of its own, except
+// on the main thread of a program that hops there: it drives the main
+// executor, so work a worker posts to main runs while main waits. Emits the
+// executor and returns the C expression that names it.
+function appendBlockingExecutor(inout output: TextBuffer, in program: LoweredProgram, in indent: String): String {
+  if (programUsesExecutorHop(program)) {
+    output.append(`${indent}Z_AsyncExecutor executor_storage = {};\n${indent}Z_AsyncExecutor *executor = z_stage1_async_blocking_executor(&executor_storage);\n`);
+    return "executor";
+  }
+  output.append(`${indent}Z_AsyncExecutor executor = {};\n`);
+  if (programUsesAsyncExternalCompletion(program)) {
+    output.append(`${indent}z_stage1_async_executor_init_external(&executor);\n`);
+  }
+  return "&executor";
+}
+
+function appendBlockingExecutorEnd(inout output: TextBuffer, in program: LoweredProgram, in indent: String): void {
+  if (programUsesExecutorHop(program)) {
+    output.append(`${indent}z_stage1_async_blocking_executor_end(executor, &executor_storage);\n`);
+  } else if (programUsesAsyncExternalCompletion(program)) {
+    output.append(`${indent}z_stage1_async_executor_destroy_external(&executor);\n`);
+  }
+}
+
 function appendYieldFrameDriver(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   processArguments: boolean
@@ -15754,14 +15778,9 @@ function appendYieldFrameDriver(
   }
   // `main` runs on the program's main executor when work can be posted to it.
   const onMain = declaration.name == "main" && programUsesExecutorHop(program);
-  const executor = onMain ? "z_stage1_main_executor" : "&executor";
+  let executor = "z_stage1_main_executor";
   if (onMain) output.append("  z_stage1_async_main_executor_start();\n");
-  else {
-    output.append("  Z_AsyncExecutor executor = {};\n");
-    if (programUsesAsyncExternalCompletion(program)) {
-      output.append("  z_stage1_async_executor_init_external(&executor);\n");
-    }
-  }
+  else executor = appendBlockingExecutor(inout output, program, "  ");
   output.append(`  Z_AsyncInvocation invocation = ${name}_start(${executor}`);
   // A method's synchronous entry hands its receiver to the frame.
   match (in declaration.receiverType) {
@@ -15775,9 +15794,7 @@ function appendYieldFrameDriver(
     appendInvocationResultTake(inout output, program, declaration.returnType, resultType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  if (!onMain && programUsesAsyncExternalCompletion(program)) {
-    output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
-  }
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ");
   if (declaration.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
 }
@@ -15807,16 +15824,10 @@ function appendPersistentAsyncParentDriver(
     output.append("  z_stage1_process_argv = argv;\n");
   }
   const onMain = declaration.name == "main" && programUsesExecutorHop(program);
-  const executor = onMain ? "z_stage1_main_executor" : "&executor";
-  if (onMain) output.append("  z_stage1_async_main_executor_start();\n  ");
-  else {
-    output.append("  Z_AsyncExecutor executor = {};\n  ");
-    if (
-      programUsesAsyncExternalCompletion(program)
-    ) {
-      output.append("z_stage1_async_executor_init_external(&executor);\n  ");
-    }
-  }
+  let executor = "z_stage1_main_executor";
+  if (onMain) output.append("  z_stage1_async_main_executor_start();\n");
+  else executor = appendBlockingExecutor(inout output, program, "  ");
+  output.append("  ");
   appendPersistentAsyncParentName(inout output, declaration);
   output.append(" *frame = ");
   appendPersistentAsyncParentName(inout output, declaration);
@@ -15829,13 +15840,9 @@ function appendPersistentAsyncParentDriver(
   output.append(" result = frame->result;\n  ");
   if (resultNeedsDeinit) output.append("frame->live_result = false;\n  ");
   appendPersistentAsyncParentName(inout output, declaration);
-  output.append("_destroy(frame);\n  ");
-  if (
-    !onMain && programUsesAsyncExternalCompletion(program)
-  ) {
-    output.append("z_stage1_async_executor_destroy_external(&executor);\n  ");
-  }
-  output.append("return result;\n}\n\n");
+  output.append("_destroy(frame);\n");
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ");
+  output.append("  return result;\n}\n\n");
 }
 
 // `dispatch while` (docs/dispatch-loop-design.md): each arm of the loop's
@@ -19717,6 +19724,18 @@ static __attribute__((unused)) Z_AsyncExecutor *z_stage1_async_main_executor(voi
   return z_stage1_main_executor;
 }
 
+// A synchronous wait for an async call on the main thread runs it on the main
+// executor, so work a worker posts to main runs while main waits.
+static __attribute__((unused)) Z_AsyncExecutor *z_stage1_async_blocking_executor(Z_AsyncExecutor *storage) {
+  if (z_stage1_async_main_thread_waits()) return z_stage1_main_executor;
+  z_stage1_async_executor_init_external(storage);
+  return storage;
+}
+
+static __attribute__((unused)) void z_stage1_async_blocking_executor_end(Z_AsyncExecutor *executor, Z_AsyncExecutor *storage) {
+  if (executor == storage) z_stage1_async_executor_destroy_external(storage);
+}
+
 static void z_stage1_async_request_cancel(Z_AsyncTask *task);
 
 static void z_stage1_async_signal_locked(Z_AsyncExecutor *executor) {
@@ -20162,15 +20181,11 @@ function appendAsyncCallableAwaitHelpers(
         );
         parameter = parameter + 1;
       }
-      output.append(") {\n  Z_AsyncExecutor executor = {};\n  ");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("z_stage1_async_executor_init_external(&executor);\n  ");
-      }
-      output.append("Z_AsyncAwaiter awaiter = {};\n  Z_AsyncInvocation invocation = Z_");
+      output.append(") {\n");
+      const executor = appendBlockingExecutor(inout output, program, "  ");
+      output.append("  Z_AsyncAwaiter awaiter = {};\n  Z_AsyncInvocation invocation = Z_");
       output.append(functionType.name);
-      output.append("_start(callable, &executor");
+      output.append(`_start(callable, ${executor}`);
       for (const functionParameter of functionType.parameters) {
         output.append(", ");
         appendForwardedArgument(inout output, program, functionParameter);
@@ -20179,12 +20194,12 @@ function appendAsyncCallableAwaitHelpers(
       output.append("  if (invocation.task == NULL) abort();\n");
       output.append("  if (!invocation.task->completed) {\n");
       output.append("    awaiter.task.poll = z_stage1_async_awaiter_poll;\n");
-      output.append("    awaiter.task.executor = &executor;\n");
+      output.append(`    awaiter.task.executor = ${executor};\n`);
       output.append("    awaiter.child = invocation.task;\n");
       output.append("    invocation.task->waiter = &awaiter.task;\n");
-      output.append("    z_stage1_async_enqueue(&executor, invocation.task);\n");
+      output.append(`    z_stage1_async_enqueue(${executor}, invocation.task);\n`);
       output.append("    while (!awaiter.task.completed) {\n");
-      output.append("      if (!z_stage1_async_drive_one(&executor)) abort();\n");
+      output.append(`      if (!z_stage1_async_drive_one(${executor})) abort();\n`);
       output.append("    }\n  }\n");
       output.append("  if (!invocation.task->completed) abort();\n");
       output.append("  if (invocation.failed != NULL && invocation.failed(invocation.task)) abort();\n");
@@ -20196,11 +20211,7 @@ function appendAsyncCallableAwaitHelpers(
       }
       output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n");
       output.append("  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
-      }
+      appendBlockingExecutorEnd(inout output, program, "  ");
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -20563,20 +20574,23 @@ function appendAsyncObjectiveCMethodAwaitHelper(
     );
     parameter = parameter + 1;
   }
-  output.append(") {\n  Z_AsyncExecutor executor = {};\n  z_stage1_async_executor_init_external(&executor);\n  Z_AsyncInvocation invocation = ");
+  output.append(") {\n");
+  const executor = appendBlockingExecutor(inout output, program, "  ");
+  output.append("  Z_AsyncInvocation invocation = ");
   appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
-  output.append("_start_invocation(&executor, receiver");
+  output.append(`_start_invocation(${executor}, receiver`);
   for (const argument of functionType.parameters) {
     output.append(", ");
     appendForwardedArgument(inout output, program, argument);
   }
-  output.append(");\n  z_stage1_async_enqueue(&executor, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(&executor)) abort(); }\n  if (invocation.task->cancelled) abort();\n");
+  output.append(`);\n  z_stage1_async_enqueue(${executor}, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(${executor})) abort(); }\n  if (invocation.task->cancelled) abort();\n`);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     if (directObjectiveCResult) {
       output.append(`  ${returnType} result = nil;\n  invocation.take_result(invocation.task, &result);\n`);
     } else appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
-  output.append("  invocation.destroy(invocation.task);\n  z_stage1_async_executor_destroy_external(&executor);\n");
+  output.append("  invocation.destroy(invocation.task);\n");
+  appendBlockingExecutorEnd(inout output, program, "  ");
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     output.append("  return result;\n");
   }
@@ -22338,12 +22352,9 @@ function appendAsyncMethodAwaitHelpers(
         );
         parameter = parameter + 1;
       }
-      output.append(") {\n  Z_AsyncExecutor executor = {};\n  ");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("z_stage1_async_executor_init_external(&executor);\n  ");
-      }
+      output.append(") {\n");
+      const executor = appendBlockingExecutor(inout output, program, "  ");
+      output.append("  ");
       appendAsyncCallableAwaitHelperName(
         inout output,
         owner,
@@ -22361,7 +22372,7 @@ function appendAsyncMethodAwaitHelpers(
         owner,
         expressionIndex
       );
-      output.append("_poll;\n  frame->task.executor = &executor;\n  frame->receiver = ");
+      output.append(`_poll;\n  frame->task.executor = ${executor};\n  frame->receiver = `);
       if (classReceiver) {
         output.append("Z_");
         output.append(receiverType);
@@ -22412,7 +22423,7 @@ function appendAsyncMethodAwaitHelpers(
         }
         parameter = parameter + 1;
       }
-      output.append("  z_stage1_async_enqueue(&executor, &frame->task);\n  while (!frame->task.completed) { if (!z_stage1_async_drive_one(&executor)) abort(); }\n  if (frame->task.cancelled) abort();\n");
+      output.append(`  z_stage1_async_enqueue(${executor}, &frame->task);\n  while (!frame->task.completed) { if (!z_stage1_async_drive_one(${executor})) abort(); }\n  if (frame->task.cancelled) abort();\n`);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         if (resultNeedsDeinit) {
           output.append("  if (!frame->live_result) abort();\n");
@@ -22429,11 +22440,7 @@ function appendAsyncMethodAwaitHelpers(
         expressionIndex
       );
       output.append("_destroy(frame);\n");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
-      }
+      appendBlockingExecutorEnd(inout output, program, "  ");
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -22539,17 +22546,16 @@ function appendTraitAsyncAwaitHelpers(
   appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
   output.append(`(Z_${traitName} receiver`);
   try appendTraitAwaitParameters(inout output, functionType);
-  output.append(") {\n  Z_AsyncExecutor executor = {};\n");
-  const external = programUsesAsyncExternalCompletion(program);
-  if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
-  output.append(`  Z_AsyncInvocation invocation = receiver.vtable->req_${requirementName}(receiver.data, &executor`);
+  output.append(") {\n");
+  const executor = appendBlockingExecutor(inout output, program, "  ");
+  output.append(`  Z_AsyncInvocation invocation = receiver.vtable->req_${requirementName}(receiver.data, ${executor}`);
   appendTraitAwaitArguments(inout output, functionType);
-  output.append(");\n  z_stage1_async_enqueue(&executor, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(&executor)) abort(); }\n");
+  output.append(`);\n  z_stage1_async_enqueue(${executor}, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(${executor})) abort(); }\n`);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  if (external) output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
+  appendBlockingExecutorEnd(inout output, program, "  ");
   if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
   if (!asyncMethodAwaitStartsChild(program, owner, expressionIndex)) return;
