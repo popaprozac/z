@@ -3527,6 +3527,23 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "released presenter\n");
 
+  // \`await presenter.publish(40)\` hops the same call to thread.main.
+  const awaitedHop = source.replace(
+    "return await on thread.main using (in presenter) {\n          select presenter.publish(40);\n        };",
+    "return await presenter.publish(40);",
+  );
+  assert.notEqual(awaitedHop, source);
+  const awaitedHopFile = resolve(directory, "awaited-hop.zs");
+  writeFileSync(awaitedHopFile, awaitedHop);
+  const awaitedHopRun = spawnSync(process.execPath, [cli, "run", awaitedHopFile], { encoding: "utf8" });
+  assert.equal(awaitedHopRun.status, 0, awaitedHopRun.stderr);
+  assert.equal(awaitedHopRun.stdout, "released presenter\n");
+  const returned = diagnostics(
+    awaitedHop.replace("return await presenter.publish(40);", "await presenter.publish(40);\n        return presenter.offset;"),
+    "executor-bound-returned.zs",
+  )[0];
+  assert.equal(returned.code, "Z0711");
+
   const directAccess = source.replace(
     "return await on thread.main using (in presenter) {\n          select presenter.publish(40);\n        };",
     "return presenter.publish(40);",

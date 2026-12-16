@@ -12343,6 +12343,7 @@ function inferExpressionInner(
                     capture.name,
                     false,
                     !capturedClass!.executorAffinity,
+                    state.awaitedHops,
                   );
                   if (invalidUse) {
                     throw new DiagnosticError(
@@ -12355,7 +12356,7 @@ function inferExpressionInner(
                           `${capturedClass!.name} remains owned by thread.main; the worker may carry its identity but cannot access, copy, return, or escape it`,
                         ],
                         helps: [
-                          `access ${JSON.stringify(capture.name)} only inside \`await on thread.main { ... }\` or \`task on thread.main { ... }\``,
+                          `use ${JSON.stringify(capture.name)} only in a call that runs on thread.main, such as \`await ${capture.name}.method()\` on a \`@thread(main)\` method`,
                         ],
                       },
                     );
@@ -18616,20 +18617,25 @@ function explicitAggregateCopyable(
   return result;
 }
 
+// `hops` maps each `await f()` the checker found to be a hop onto thread.main
+// to the placed call it becomes, which may use the capture.
 function executorBoundCaptureUseOutsideMain(
   value: unknown,
   name: string,
   onMain = false,
   allowMemberRoot = false,
+  hops?: AnalysisState["awaitedHops"],
 ): SourceLocation | null {
   if (!value || typeof value !== "object") return null;
   if (Array.isArray(value)) {
     for (const child of value) {
-      const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot);
+      const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot, hops);
       if (invalid) return invalid;
     }
     return null;
   }
+  const hop = hops?.get(value as Expression);
+  if (hop) return executorBoundCaptureUseOutsideMain(hop, name, onMain, allowMemberRoot, hops);
   const node = value as {
     readonly kind?: string;
     readonly name?: string;
@@ -18643,15 +18649,15 @@ function executorBoundCaptureUseOutsideMain(
     return onMain ? null : node.location ?? null;
   }
   if (node.kind === "executorPlacement") {
-    const executorUse = executorBoundCaptureUseOutsideMain(node.executor, name, onMain, allowMemberRoot);
-    const callUse = node.call ? executorBoundCaptureUseOutsideMain(node.call, name, true, allowMemberRoot) : null;
-    return executorUse ?? callUse ?? executorBoundCaptureUseOutsideMain(node.body, name, true, allowMemberRoot);
+    const executorUse = executorBoundCaptureUseOutsideMain(node.executor, name, onMain, allowMemberRoot, hops);
+    const callUse = node.call ? executorBoundCaptureUseOutsideMain(node.call, name, true, allowMemberRoot, hops) : null;
+    return executorUse ?? callUse ?? executorBoundCaptureUseOutsideMain(node.body, name, true, allowMemberRoot, hops);
   }
   if (node.kind === "closure") {
     // A nested closure can outlive the placement that constructs it. Keep this
     // first tier structural: only the worker's direct main-placement regions
     // may borrow executor-bound identity.
-    return executorBoundCaptureUseOutsideMain(node.body, name, false, false);
+    return executorBoundCaptureUseOutsideMain(node.body, name, false, false, hops);
   }
   if (
     allowMemberRoot
@@ -18672,7 +18678,7 @@ function executorBoundCaptureUseOutsideMain(
       || key === "errorType"
       || key === "executorAffinity"
     ) continue;
-    const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot);
+    const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot, hops);
     if (invalid) return invalid;
   }
   return null;
