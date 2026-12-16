@@ -23,6 +23,7 @@ import {
   FieldDeclaration,
   FunctionDeclaration,
   ModuleConstantDeclaration,
+  nativeCSpelling,
   ObjectBinding,
   Parameter,
   ParameterMode,
@@ -676,6 +677,9 @@ export struct LoweredFunction {
   testName: String;
   sourcePath: String;
   nativeCExportName: String;
+  // The Z name callers use for a C export; differs from nativeCExportName
+  // under `@abi(c, name: "...")`.
+  nativeCExportSourceName: String = "";
   // `inline` or `cold`, from the declaration.
   optimization: String = "";
   compilerIntrinsic: String = "";
@@ -23857,7 +23861,7 @@ function loweredSourceEnum(
   return LoweredEnum({
     name: loweredName.name.copyBytes(0, loweredName.name.byteLength),
     nativeCName: program.enums[index].nativeCLayout
-      ? program.enums[index].name.copyBytes(0, program.enums[index].name.byteLength)
+      ? nativeCSpelling(program.enums[index].name, program.enums[index].nativeCName)
       : "",
     nativeCUnderlyingType,
     variants,
@@ -36374,6 +36378,9 @@ function lowerFunction(
     testName: declaration.testName.copyBytes(0, declaration.testName.byteLength),
     sourcePath: sourcePath.copyBytes(0, sourcePath.byteLength),
     nativeCExportName: declaration.nativeCExport
+      ? nativeCSpelling(declaration.name, declaration.nativeCName)
+      : "",
+    nativeCExportSourceName: declaration.nativeCExport
       ? declaration.name.copyBytes(0, declaration.name.byteLength)
       : "",
     optimization: copy declaration.optimization,
@@ -37291,10 +37298,9 @@ function rewriteNativeCExportCallTargets(
 ): void {
   let exportIndex: usize = 0;
   while (exportIndex < functions.length) {
-    const publicName = functions[exportIndex].nativeCExportName.copyBytes(
-      0,
-      functions[exportIndex].nativeCExportName.byteLength
-    );
+    const publicName = functions[exportIndex].nativeCExportSourceName.byteLength > 0
+      ? copy functions[exportIndex].nativeCExportSourceName
+      : copy functions[exportIndex].nativeCExportName;
     const implementationName = functions[exportIndex].name.copyBytes(
       0,
       functions[exportIndex].name.byteLength
@@ -41910,7 +41916,7 @@ function appendLoweredProgramBody(
     enums.push(LoweredEnum({
       name: emittedName.copyBytes(0, emittedName.byteLength),
       nativeCName: declaration.nativeCLayout
-        ? declaration.name.copyBytes(0, declaration.name.byteLength)
+        ? nativeCSpelling(declaration.name, declaration.nativeCName)
         : "",
       nativeCUnderlyingType,
       variants,
@@ -42064,7 +42070,7 @@ function appendLoweredProgramBody(
     structs.push(LoweredStruct({
       name: emittedName,
       nativeCName: aggregate.nativeCLayout
-        ? aggregate.name.copyBytes(0, aggregate.name.byteLength)
+        ? nativeCSpelling(aggregate.name, aggregate.nativeCName)
         : "",
       fields,
       referenceType: aggregate.kind == DeclarationKind.classDeclaration,

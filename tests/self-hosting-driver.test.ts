@@ -7650,6 +7650,91 @@ test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively"
   assert.equal(emitted[0], emitted[1]);
 }, 300_000);
 
+test("names the C side of `@abi(c)` declarations and gives C-only functions an entry point natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const native = (...args: string[]) => spawnSync(driver, args, {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+
+  // A library whose Z names differ from its C names, with C-only functions in
+  // the entry module and in an imported one.
+  const library = resolve(directory, "abi-names-library");
+  mkdirSync(library);
+  for (const file of ["library.zs", "helpers.zs", "z.json", "consumer.c"]) {
+    copyFileSync(resolve(projectRoot, "tests/fixtures/abi-names-library", file), resolve(library, file));
+  }
+  const build = native("build", library);
+  assert.equal(build.status, 0, build.stderr || String(build.error));
+  const header = readFileSync(resolve(library, "build/zgeo.h"), "utf8");
+  assert.match(header, /typedef struct ZGeoPoint \{\n  int32_t x;\n  int32_t y;\n\} ZGeoPoint;/);
+  assert.match(header, /typedef int32_t ZGeoStatus;/);
+  assert.match(header, /#define ZGeoStatus_negative \(\(ZGeoStatus\)0\)/);
+  assert.match(header, /Z_API ZGeoPoint zgeo_translate\(ZGeoPoint point, int32_t dx, int32_t dy\);/);
+  assert.match(header, /Z_API ZGeoStatus zgeo_classify\(int32_t value\);/);
+  assert.match(header, /Z_API int32_t zgeo_private_sum\(int32_t left, int32_t right\);/);
+  assert.match(header, /Z_API int32_t zgeo_helper_scale\(int32_t value\);/);
+  assert.doesNotMatch(header, /\b(?:add|answer|translate|classify)\(|\bPoint\b|\bStatus\b/);
+  const consumer = resolve(library, "consumer");
+  const compile = spawnSync("clang", [
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+    "-I", resolve(library, "build"), resolve(library, "consumer.c"),
+    resolve(library, "build/libzgeo.a"), "-o", consumer,
+  ], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(compile.status, 0, compile.stderr);
+  const consumed = spawnSync(consumer, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(consumed.status, 0, consumed.stderr || String(consumed.error));
+  assert.equal(consumed.stdout, "add=5 answer=42 point=(11,22) negative=true private=6 helper=15\n");
+
+  // Z callers keep the Z names, and a C-only function stays out of Z imports.
+  const project = resolve(directory, "abi-names-run");
+  mkdirSync(project);
+  writeFileSync(resolve(project, "lib.zs"), [
+    "@abi(c)",
+    "function hidden_sum(left: i32, right: i32): i32 { return left + right; }",
+    '@abi(c, name: "z_run_twice")',
+    "export function twice(value: i32): i32 { return hidden_sum(value, value); }",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(project, "main.zs"), [
+    'import console from "std/console";',
+    'import { twice } from "./lib.zs";',
+    '@abi(c, name: "ZRunPair")',
+    "struct Pair { left: i32; right: i32; }",
+    '@abi(c, name: "z_run_local")',
+    "export function local(pair: Pair): i32 { return pair.left * 10 + pair.right; }",
+    "function main(): i32 {",
+    "  console.log(`${twice(21)} ${local(Pair({ left: 4, right: 2 }))}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const run = native("run", resolve(project, "main.zs"));
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /^42 42$/m);
+  writeFileSync(resolve(project, "importer.zs"),
+    'import { hidden_sum } from "./lib.zs";\nfunction main(): i32 { return hidden_sum(1, 2); }\n');
+  const importer = native("check", resolve(project, "importer.zs"));
+  assert.equal(importer.status, 1);
+  assert.match(importer.stderr, /module \.\/lib\.zs has no export hidden_sum/);
+
+  const misuse = resolve(project, "misuse.zs");
+  const main = "function main(): i32 { return 0; }\n";
+  for (const [source, expected] of [
+    ['@abi(c, name: "1bad")\nexport function f(): i32 { return 1; }\n', /`name:` in `@abi\(c, \.\.\.\)` must be a C identifier/],
+    ['@abi(c, name: "int")\nexport function f(): i32 { return 1; }\n', /C export name "int" is not a valid public C identifier/],
+    ['@abi(c, name: "g")\nexport function f(): i32 { return 1; }\n@abi(c)\nexport function g(): i32 { return 2; }\n', /duplicate C export symbol "g"/],
+    ['@abi(c, name: "Shared")\nstruct A { x: i32; }\n@abi(c, name: "Shared")\nenum B: i32 { one, two }\n', /duplicate public C type name "Shared"/],
+    ['@abi(c, name: "main")\nexport function start(): i32 { return 1; }\n', /`main` cannot also be published as a C export/],
+    ['@abi(c, label: "x")\nexport function f(): i32 { return 1; }\n', /`@abi\(c, \.\.\.\)` takes only `name: "\.\.\."`/],
+    ["@abi(c, name: f)\nexport function f(): i32 { return 1; }\n", /a C name string after `name:`/],
+  ] as const) {
+    writeFileSync(misuse, `${source}${main}`);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  }
+}, 300_000);
+
 test("shares reference-counted handles natively", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const project = resolve(directory, "shared-handle-project");

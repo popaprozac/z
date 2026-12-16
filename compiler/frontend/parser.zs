@@ -251,6 +251,8 @@ export struct FunctionDeclaration {
   testDeclaration: boolean;
   testName: String;
   nativeCExport: boolean;
+  // `@abi(c, name: "...")`: the C symbol when it differs from the Z name.
+  nativeCName: String = "";
   asynchronous: boolean;
   staticMethod: boolean;
   overrideMethod: boolean = false;
@@ -317,6 +319,8 @@ export struct AggregateDeclaration {
   kind: DeclarationKind;
   name: String;
   nativeCLayout: boolean;
+  // `@abi(c, name: "...")`: the C type name when it differs from the Z name.
+  nativeCName: String = "";
   nativeBase: Option<TypeReference> = Option<TypeReference>.none;
   typeParameters: Array<TypeParameter>;
   executorAffinity: String;
@@ -361,6 +365,8 @@ export struct EnumVariant {
 export struct EnumDeclaration {
   name: String;
   nativeCLayout: boolean;
+  // `@abi(c, name: "...")`: the C type name when it differs from the Z name.
+  nativeCName: String = "";
   underlyingType: Option<TypeReference>;
   variants: Array<EnumVariant>;
   offset: usize;
@@ -584,6 +590,27 @@ function takeOptimizationMark(in tokens: Array<Token>, inout current: usize): To
 struct Attribute {
   value: String;
   token: Token;
+  // `@abi(c, name: "...")`.
+  cName: String = "";
+}
+
+// The C spelling of an `@abi(c)` declaration: its `name:`, else its Z name.
+export function nativeCSpelling(in name: String, in cName: String): String {
+  if (cName.byteLength > 0) return cName.copyBytes(0, cName.byteLength);
+  return name.copyBytes(0, name.byteLength);
+}
+
+function isCIdentifier(in text: String): boolean {
+  if (text.byteLength == 0) return false;
+  let index: usize = 0;
+  while (index < text.byteLength) {
+    const byte = text.byteAt(index);
+    const letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95;
+    const digit = byte >= 48 && byte <= 57;
+    if (!letter && !(digit && index > 0)) return false;
+    index = index + 1;
+  }
+  return true;
 }
 
 // The compiler attributes written before one declaration. An absent attribute
@@ -625,8 +652,20 @@ function parseAttributes(in tokens: Array<Token>, inout current: usize): Attribu
     if (name.text == "thread") valid = value.text == "main" || value.text == "any";
     else if (name.text == "raw") valid = valid || value.text == "cpp" || value.text == "objc";
     if (!valid) throw fail(value, `\`@${name.text}\` takes ${accepted}`);
+    let cName = "";
+    if (name.text == "abi" && tokens[current].kind == TokenKind.comma) {
+      current = current + 1;
+      const label = try expect(tokens, inout current, TokenKind.identifier, "`name:` after `@abi(c,`");
+      if (label.text != "name") throw fail(label, "`@abi(c, ...)` takes only `name: \"...\"`");
+      try expectKind(tokens, inout current, TokenKind.colon, "`:` after `name`");
+      const spelling = try expect(tokens, inout current, TokenKind.string, "a C name string after `name:`");
+      if (!isCIdentifier(spelling.text)) {
+        throw fail(spelling, "`name:` in `@abi(c, ...)` must be a C identifier: letters, digits, and `_`, not starting with a digit");
+      }
+      cName = spelling.text.copyBytes(0, spelling.text.byteLength);
+    }
     try expectKind(tokens, inout current, TokenKind.rightParen, `\`)\` after the \`@${name.text}\` argument`);
-    const attribute = Attribute({ value: value.text.copyBytes(0, value.text.byteLength), token: at });
+    const attribute = Attribute({ value: value.text.copyBytes(0, value.text.byteLength), token: at, cName });
     if (name.text == "thread") result.thread = attribute;
     else if (name.text == "abi") result.abi = attribute;
     else result.raw = attribute;
@@ -4522,13 +4561,13 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       if (!functionKind && kind != TokenKind.structKeyword && kind != TokenKind.enumKeyword) {
         throw fail(attributes.abi.token, "`@abi(c)` applies to a function, struct, or enum declaration");
       }
-      if (!exported && functionKind) throw fail(attributes.abi.token, "an `@abi(c)` function must also be `export`");
       nativeCModifier = true;
     }
     if (attributes.raw.value.byteLength > 0 && !functionKind) {
       throw fail(attributes.raw.token, "`@raw` applies to a function declaration");
     }
-    const nativeCExport = exported && nativeCModifier;
+    // `@abi(c)` alone gives a function a C entry point; `export` alone decides Z visibility.
+    const nativeCExport = nativeCModifier && (exported || attributes.abi.value.byteLength > 0);
     if (
       nativeCModifier
       && kind != TokenKind.functionKeyword
@@ -4539,7 +4578,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       throw fail(tokens[current], "`c` can only modify a function, struct, or enum declaration");
     }
     if (nativeCModifier && packageVisible) throw fail(tokens[current], "a C ABI declaration cannot be internal");
-    if (nativeCModifier && !exported && (kind == TokenKind.functionKeyword || kind == TokenKind.asyncKeyword)) {
+    if (nativeCModifier && !nativeCExport && (kind == TokenKind.functionKeyword || kind == TokenKind.asyncKeyword)) {
       throw fail(tokens[current], "a C ABI function must use `export c function`");
     }
     if (kind == TokenKind.importKeyword) {
@@ -4664,6 +4703,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         }
         functionDeclaration.rawLanguage = attributes.raw.value.copyBytes(0, attributes.raw.value.byteLength);
       }
+      functionDeclaration.nativeCName = copy attributes.abi.cName;
       const declaration = Declaration({
         kind: DeclarationKind.functionDeclaration,
         name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
@@ -4688,6 +4728,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         "a struct declaration"
       );
       aggregate.executorAffinity = try attributedTypeAffinity(aggregate.executorAffinity, attributes.thread, fileDefault && !nativeCModifier);
+      aggregate.nativeCName = copy attributes.abi.cName;
       const declaration = Declaration({
         kind: DeclarationKind.structDeclaration,
         name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
@@ -4746,7 +4787,8 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       if (asynchronous) throw fail(tokens[current], "an enum declaration cannot be async");
       try rejectThreadAttribute(attributes.thread, "an enum");
-      const enumDeclaration = try parseEnumDeclaration(tokens, inout current, nativeCModifier);
+      let enumDeclaration = try parseEnumDeclaration(tokens, inout current, nativeCModifier);
+      enumDeclaration.nativeCName = copy attributes.abi.cName;
       const declaration = Declaration({
         kind: DeclarationKind.enumDeclaration,
         name: enumDeclaration.name.copyBytes(0, enumDeclaration.name.byteLength),

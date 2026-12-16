@@ -5,6 +5,7 @@ import {
   ExpressionKind,
   ExpressionTree,
   FunctionDeclaration,
+  nativeCSpelling,
   ParameterMode,
   Program,
   ReceiverMode,
@@ -1002,7 +1003,7 @@ export function programTypeSignature(
       }
       return Option.some(new ModuleTypeSignature({
         nativeCName: aggregate.nativeCLayout
-          ? aggregate.name.copyBytes(0, aggregate.name.byteLength)
+          ? nativeCSpelling(aggregate.name, aggregate.nativeCName)
           : "",
         nativeCUnderlyingType: "",
         typeParameters,
@@ -1129,7 +1130,7 @@ export function programTypeSignature(
       }
       return Option.some(new ModuleTypeSignature({
         nativeCName: enumDeclaration.nativeCLayout
-          ? enumDeclaration.name.copyBytes(0, enumDeclaration.name.byteLength)
+          ? nativeCSpelling(enumDeclaration.name, enumDeclaration.nativeCName)
           : "",
         nativeCUnderlyingType,
         typeParameters: Array<String>(),

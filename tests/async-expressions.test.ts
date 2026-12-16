@@ -468,6 +468,15 @@ test("reads `@thread` attributes as declaration-header executor affinity", () =>
   for (const [source, expected] of attributeMisuse) {
     assert.match(diagnostics(source, "attribute-misuse.zs")[0]?.message ?? "", expected, source);
   }
+  // A C-only `@abi(c)` function and `@abi(c, name: ...)` are native only.
+  assert.match(
+    diagnostics("@abi(c)\nfunction f(): i32 { return 0; }\n", "abi-c-only.zs")[0]?.message ?? "",
+    /an `@abi\(c\)` function must also be `export`/,
+  );
+  assert.match(
+    diagnostics('@abi(c, name: "f")\nexport function g(): i32 { return 0; }\n', "abi-name.zs")[0]?.message ?? "",
+    /expected `\)` after the `@abi` argument/,
+  );
 });
 
 test("treats executor affinity contravariantly in trait method requirements", () => {

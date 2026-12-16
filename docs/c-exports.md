@@ -29,7 +29,7 @@ export c function z_math_add(left: i32, right: i32): i32 {
 ```
 
 The same contract can be written as an attribute before the declaration. It
-applies to functions, structs, and enums, and does not export by itself:
+applies to functions, structs, and enums:
 
 ```z
 @abi(c)
@@ -38,11 +38,29 @@ export function z_math_add(left: i32, right: i32): i32 {
 }
 ```
 
+With the attribute, `export` only decides whether Z importers see the function:
+an `@abi(c)` function without `export` is still a C entry point. `name:` sets
+the C name of a function, struct, or enum, and every header signature and field
+that uses a renamed type spells that name. Z callers keep the Z name. Both forms
+are native-compiler only:
+
+```z
+@abi(c, name: "z_math_add")
+export function add(left: i32, right: i32): i32 {
+  return left + right;
+}
+
+@abi(c, name: "ZMathPoint")
+struct Point {
+  x: i32;
+  y: i32;
+}
+```
+
 `c` is contextual at a native ABI declaration; it does not reserve ordinary
-bindings named `c`. The source function name is initially the exact public C symbol. C APIs
-normally prefix global symbols, and requiring that spelling keeps the first
-tier explicit without adding ABI-alias grammar prematurely. A project that
-wants a different internal name can use a boundary wrapper:
+bindings named `c`. With the `c` modifier, the source function name is the exact
+public C symbol. A project that wants a different Z name writes
+`@abi(c, name: "...")` as above, or, in Stage 0, a boundary wrapper:
 
 ```z
 function add(left: i32, right: i32): i32 {
@@ -60,7 +78,7 @@ external ABI contract.
 
 Z package visibility and native ABI visibility are separate contracts.
 `internal` has no C equivalent, and `internal c function` is rejected: a C
-entry point must be declared explicitly with `export c function`. Generated
+entry point must be declared explicitly with `export c function` or `@abi(c)`. Generated
 consumer headers omit internal functions, constants, constructors, and
 members. An exported C wrapper may call internal Z code, so a library can keep
 its implementation package-private while publishing a narrow checked ABI.

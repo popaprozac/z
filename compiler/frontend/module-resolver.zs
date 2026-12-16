@@ -348,6 +348,7 @@ import {
   ExpressionTree,
   FieldDeclaration,
   FunctionDeclaration,
+  nativeCSpelling,
   Parameter,
   ParameterMode,
   ReceiverMode,
@@ -19489,25 +19490,26 @@ function validateNativeCLayouts(
   for (const module of parsed) {
     for (const aggregate of module.program.aggregates) {
       if (!aggregate.nativeCLayout) continue;
-      if (isPublicCAbiReservedWord(aggregate.name)) {
+      const cName = nativeCSpelling(aggregate.name, aggregate.nativeCName);
+      if (isPublicCAbiReservedWord(cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `C-layout type name "${aggregate.name}" is not a valid public C identifier`,
+          `C-layout type name "${cName}" is not a valid public C identifier`,
           aggregate.line,
           aggregate.column
         );
       }
-      if (containsString(publicNames, aggregate.name)) {
+      if (containsString(publicNames, cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `duplicate public C type name "${aggregate.name}"`,
+          `duplicate public C type name "${cName}"`,
           aggregate.line,
           aggregate.column
         );
       }
-      publicNames.push(aggregate.name.copyBytes(0, aggregate.name.byteLength));
+      publicNames.push(copy cName);
       if (aggregate.kind != DeclarationKind.structDeclaration) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
@@ -19582,28 +19584,26 @@ function validateNativeCLayouts(
     }
     for (const enumDeclaration of module.program.enums) {
       if (!enumDeclaration.nativeCLayout) continue;
-      if (isPublicCAbiReservedWord(enumDeclaration.name)) {
+      const cName = nativeCSpelling(enumDeclaration.name, enumDeclaration.nativeCName);
+      if (isPublicCAbiReservedWord(cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `C enum name "${enumDeclaration.name}" is not a valid public C identifier`,
+          `C enum name "${cName}" is not a valid public C identifier`,
           enumDeclaration.line,
           enumDeclaration.column
         );
       }
-      if (containsString(publicNames, enumDeclaration.name)) {
+      if (containsString(publicNames, cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `duplicate public C type name "${enumDeclaration.name}"`,
+          `duplicate public C type name "${cName}"`,
           enumDeclaration.line,
           enumDeclaration.column
         );
       }
-      publicNames.push(enumDeclaration.name.copyBytes(
-        0,
-        enumDeclaration.name.byteLength
-      ));
+      publicNames.push(copy cName);
       let representation = "";
       match (in enumDeclaration.underlyingType) {
         some(type) => representation = type.name.copyBytes(0, type.name.byteLength);
@@ -19673,25 +19673,23 @@ function validateNativeCExports(
   for (const module of parsed) {
     for (const declaration of module.program.functions) {
       if (!declaration.nativeCExport) continue;
-      if (isPublicCAbiReservedWord(declaration.name)) {
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
+      if (isPublicCAbiReservedWord(cName)) {
         throw nativeCExportError(
           module,
           declaration,
-          `C export name "${declaration.name}" is not a valid public C identifier`
+          `C export name "${cName}" is not a valid public C identifier`
         );
       }
-      if (containsString(symbols, declaration.name)) {
+      if (containsString(symbols, cName)) {
         throw nativeCExportError(
           module,
           declaration,
-          `duplicate C export symbol "${declaration.name}"`
+          `duplicate C export symbol "${cName}"`
         );
       }
-      symbols.push(declaration.name.copyBytes(
-        0,
-        declaration.name.byteLength
-      ));
-      if (declaration.name == "main") {
+      symbols.push(copy cName);
+      if (declaration.name == "main" || cName == "main") {
         throw nativeCExportError(
           module,
           declaration,

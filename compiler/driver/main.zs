@@ -50,7 +50,7 @@ import {
   ModuleSource,
 } from "../frontend/semantic-model.zs";
 import { ParsedModule } from "../frontend/module-symbols.zs";
-import { FunctionDeclaration, RawExpressionSource, appendRawExpressionSources } from "../frontend/parser.zs";
+import { FunctionDeclaration, RawExpressionSource, appendRawExpressionSources, nativeCSpelling } from "../frontend/parser.zs";
 import {
   NativeForeignModuleContract,
 } from "../frontend/semantic-foreign.zs";
@@ -923,48 +923,45 @@ function validateEmbeddedRuntimeNames(
   const isMainThread = `${prefix}_runtime_is_main_thread`;
   for (const module of project.modules) {
     for (const declaration of module.program.functions) {
+      if (!declaration.nativeCExport) continue;
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
       if (
-        declaration.nativeCExport
-        && (
-          declaration.name == initialize
-          || declaration.name == shutdown
-          || declaration.name == status
-          || declaration.name == config
-          || declaration.name == enqueue
-          || declaration.name == isMainThread
-        )
+        cName == initialize
+        || cName == shutdown
+        || cName == status
+        || cName == config
+        || cName == enqueue
+        || cName == isMainThread
       ) {
-        throw `C export name "${declaration.name}" collides with the generated runtime contract for target "${targetName}"`;
+        throw `C export name "${cName}" collides with the generated runtime contract for target "${targetName}"`;
       }
     }
     for (const declaration of module.program.aggregates) {
+      if (!declaration.nativeCLayout) continue;
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
       if (
-        declaration.nativeCLayout
-        && (
-          declaration.name == initialize
-          || declaration.name == shutdown
-          || declaration.name == status
-          || declaration.name == config
-          || declaration.name == enqueue
-          || declaration.name == isMainThread
-        )
+        cName == initialize
+        || cName == shutdown
+        || cName == status
+        || cName == config
+        || cName == enqueue
+        || cName == isMainThread
       ) {
-        throw `public C type name "${declaration.name}" collides with the generated runtime contract for target "${targetName}"`;
+        throw `public C type name "${cName}" collides with the generated runtime contract for target "${targetName}"`;
       }
     }
     for (const declaration of module.program.enums) {
+      if (!declaration.nativeCLayout) continue;
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
       if (
-        declaration.nativeCLayout
-        && (
-          declaration.name == initialize
-          || declaration.name == shutdown
-          || declaration.name == status
-          || declaration.name == config
-          || declaration.name == enqueue
-          || declaration.name == isMainThread
-        )
+        cName == initialize
+        || cName == shutdown
+        || cName == status
+        || cName == config
+        || cName == enqueue
+        || cName == isMainThread
       ) {
-        throw `public C type name "${declaration.name}" collides with the generated runtime contract for target "${targetName}"`;
+        throw `public C type name "${cName}" collides with the generated runtime contract for target "${targetName}"`;
       }
     }
   }
