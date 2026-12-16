@@ -7711,6 +7711,18 @@ test("runs `await f()` of a `@thread(main)` function on thread.main natively", (
   );
 }, 300_000);
 
+test("keeps the main executor running while main waits for an async call natively", () => {
+  const { directory, driver } = standaloneDriver();
+  // Workers hop to thread.main while `main` waits for the async function and
+  // method that spawned them; a wait that drove its own executor never ran
+  // those hops and hung.
+  const source = resolve(directory, "main-wait-runs-hops.zs");
+  writeFileSync(source, readFileSync(resolve(projectRoot, "tests/fixtures/main-wait-runs-hops.zs"), "utf8"));
+  const run = spawnSync(driver, ["run", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.signal, null, "the program hung");
+  assert.equal(run.status, 0, run.stderr);
+}, 300_000);
+
 test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "abi-raw-attribute-project");
