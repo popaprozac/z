@@ -56,6 +56,16 @@ import type {
   ImportDeclaration,
 } from "./support/bootstrap.ts";
 
+test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw native body", () => {
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  // A raw body keeps its own source position: its `#line` directive and
+  // column padding differ between the spellings.
+  const normalized = (fixture: string): string => compileToC(readFileSync(resolve(fixtures, fixture), "utf8"), "abi-raw-attributes.zs")
+    .replace(/^#line .*$/gm, "")
+    .replace(/^[ \t]+$/gm, "");
+  assert.equal(normalized("abi-raw-attributes.zs"), normalized("abi-raw-attributes-old-spelling.zs"));
+});
+
 test("keeps imported C field spellings separate from Z aggregate storage names", () => {
   const fixture = resolve(projectRoot, "tests/fixtures/field-hygiene-foreign.zs");
   const generated = compileToC(readFileSync(fixture, "utf8"), fixture);

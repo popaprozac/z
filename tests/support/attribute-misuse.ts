@@ -1,6 +1,6 @@
-// `@thread` misuses that both compilers reject with the same message.
-export const threadAttributeMisuse: readonly (readonly [string, RegExp])[] = [
-  ["@thraed(main)\nfunction f(): void {}\n", /unknown attribute `@thraed`; the compiler attributes are `@thread`/],
+// Attribute misuses that both compilers reject with the same message.
+export const attributeMisuse: readonly (readonly [string, RegExp])[] = [
+  ["@thraed(main)\nfunction f(): void {}\n", /unknown attribute `@thraed`; the compiler attributes are `@thread`, `@abi`, and `@raw`/],
   ["@thread(main) @thread(any)\nfunction f(): void {}\n", /a declaration can have only one `@thread` attribute/],
   ["@thread(sideways)\nfunction f(): void {}\n", /`@thread` takes `main` or `any`/],
   [
@@ -28,5 +28,19 @@ export const threadAttributeMisuse: readonly (readonly [string, RegExp])[] = [
   [
     "class C {\n  value: i32;\n  @thread(main)\n  deinit {}\n}\n",
     /a deinit runs anywhere only as `@thread\(any\) deinit`/,
+  ],
+  ["@abi(c)\nc struct P { x: i32; }\n", /write the ABI once: keep `@abi\(c\)` and remove the `c` modifier/],
+  ["@abi(c)\nfunction f(): i32 { return 0; }\n", /an `@abi\(c\)` function must also be `export`/],
+  ["@abi(c)\nclass C { x: i32; }\n", /`@abi\(c\)` applies to a function, struct, or enum declaration/],
+  ["@abi(cpp)\nexport function f(): i32 { return 0; }\n", /`@abi` takes `c`/],
+  ["type F = @abi(c) () => void;\n", /`@abi` cannot modify a type/],
+  ["@raw(rust)\nfunction f(): i32 { return 0; }\n", /`@raw` takes `c`, `cpp`, or `objc`/],
+  ["@raw(c)\nstruct S { x: i32; }\n", /`@raw` applies to a function declaration/],
+  ["@raw(c)\nfunction f(): i32 = raw c { return 0; }\n", /write the language once: keep `@raw\(\.\.\.\)` and remove `= raw \.\.\.`/],
+  ["@raw(c) @raw(cpp)\nfunction f(): i32 { return 0; }\n", /a declaration can have only one `@raw` attribute/],
+  ["@raw(c);\nfunction f(): void {}\n", /`@raw` cannot modify a file; a file can only be marked `@thread\(main\);`/],
+  [
+    "class C {\n  x: i32;\n  @raw(c)\n  function f(): i32 { return 0; }\n}\n",
+    /`@raw` cannot modify a class, struct, or trait member/,
   ],
 ];

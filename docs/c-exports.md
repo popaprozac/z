@@ -28,6 +28,16 @@ export c function z_math_add(left: i32, right: i32): i32 {
 }
 ```
 
+The same contract can be written as an attribute before the declaration. It
+applies to functions, structs, and enums, and does not export by itself:
+
+```z
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
+  return left + right;
+}
+```
+
 `c` is contextual at a native ABI declaration; it does not reserve ordinary
 bindings named `c`. The source function name is initially the exact public C symbol. C APIs
 normally prefix global symbols, and requiring that spelling keeps the first

@@ -66,27 +66,51 @@ export function parse(tokens: Token[], fileName: string): Program {
     return expect("greater", "`>`");
   };
 
-  // `@thread(main)` or `@thread(any)` before a declaration or a function type.
-  // The argument names a built-in thread, so it needs no `std/thread` import.
-  type ThreadAttribute = { readonly value: "main" | "any"; readonly location: SourceLocation };
-  const parseThreadAttribute = (): ThreadAttribute | null => {
-    let result: ThreadAttribute | null = null;
+  // The compiler attributes before a declaration: `@thread(main | any)`, whose
+  // argument names a built-in thread and needs no `std/thread` import;
+  // `@abi(c)`, the C ABI; and `@raw(c | cpp | objc)`, a native function body.
+  type Attribute<Value extends string> = { readonly value: Value; readonly location: SourceLocation };
+  type ThreadAttribute = Attribute<"main" | "any">;
+  type Attributes = {
+    thread: ThreadAttribute | null;
+    abi: Attribute<"c"> | null;
+    raw: Attribute<"c" | "cpp" | "objc"> | null;
+  };
+  const attributeValues: Record<keyof Attributes, readonly string[]> = {
+    thread: ["main", "any"],
+    abi: ["c"],
+    raw: ["c", "cpp", "objc"],
+  };
+  const acceptedValues = (values: readonly string[]): string => values.length === 1
+    ? `\`${values[0]}\``
+    : `${values.slice(0, -1).map((value) => `\`${value}\``).join(", ")}${values.length > 2 ? "," : ""} or \`${values.at(-1)}\``;
+  const parseAttributes = (): Attributes => {
+    const result: Attributes = { thread: null, abi: null, raw: null };
     while (match("at")) {
-      const attributeLocation = previous().location;
+      const location = previous().location;
       const name = expect("identifier", "an attribute name after `@`");
-      if (name.text !== "thread") {
-        throw new DiagnosticError(fileName, name.location, `unknown attribute \`@${name.text}\`; the compiler attributes are \`@thread\``);
+      if (name.text !== "thread" && name.text !== "abi" && name.text !== "raw") {
+        throw new DiagnosticError(fileName, name.location, `unknown attribute \`@${name.text}\`; the compiler attributes are \`@thread\`, \`@abi\`, and \`@raw\``);
       }
-      if (result) throw new DiagnosticError(fileName, attributeLocation, "a declaration can have only one `@thread` attribute");
-      expect("leftParen", "`(` after `@thread`");
-      const value = expect("identifier", "`main` or `any` in `@thread(...)`");
-      if (value.text !== "main" && value.text !== "any") {
-        throw new DiagnosticError(fileName, value.location, "`@thread` takes `main` or `any`");
+      const key = name.text;
+      if (result[key]) throw new DiagnosticError(fileName, location, `a declaration can have only one \`@${key}\` attribute`);
+      const accepted = acceptedValues(attributeValues[key]);
+      expect("leftParen", `\`(\` after \`@${key}\``);
+      const value = expect("identifier", `${accepted} in \`@${key}(...)\``);
+      if (!attributeValues[key].includes(value.text)) {
+        throw new DiagnosticError(fileName, value.location, `\`@${key}\` takes ${accepted}`);
       }
-      expect("rightParen", "`)` after the `@thread` argument");
-      result = { value: value.text, location: attributeLocation };
+      expect("rightParen", `\`)\` after the \`@${key}\` argument`);
+      (result as Record<keyof Attributes, Attribute<string> | null>)[key] = { value: value.text, location };
     }
     return result;
+  };
+  // `@abi` and `@raw` apply only to top-level declarations.
+  const rejectNonThreadAttributes = (attributes: Attributes | null, target: string): void => {
+    for (const key of ["abi", "raw"] as const) {
+      const attribute = attributes?.[key];
+      if (attribute) throw new DiagnosticError(fileName, attribute.location, `\`@${key}\` cannot modify ${target}`);
+    }
   };
   const threadCapability = (member: "main" | "any", location: SourceLocation): Expression => ({
     kind: "member",
@@ -153,7 +177,9 @@ export function parse(tokens: Token[], fileName: string): Program {
       const location = previous().location;
       return { name: readonlyTypeName(parseType().name), location };
     }
-    const typeAttribute = at("at") ? parseThreadAttribute() : null;
+    const typeAttributes = at("at") ? parseAttributes() : null;
+    rejectNonThreadAttributes(typeAttributes, "a type");
+    const typeAttribute = typeAttributes?.thread ?? null;
     if (typeAttribute && !at("async") && !at("leftParen")) {
       throw new DiagnosticError(fileName, typeAttribute.location, "`@thread` in a type applies to a function type: `@thread(main) () => void`");
     }
@@ -1247,7 +1273,11 @@ export function parse(tokens: Token[], fileName: string): Program {
     return { mark, location: token.location };
   };
 
-  const parseFunction = (signatureOnly = false, isAsync = false): FunctionDeclaration => {
+  const parseFunction = (
+    signatureOnly = false,
+    isAsync = false,
+    rawAttribute: Attributes["raw"] = null,
+  ): FunctionDeclaration => {
     const start = expect("function", "`function`").location;
     const name = expect("identifier", "a function name").text;
     const generic = parseTypeParameters();
@@ -1276,6 +1306,14 @@ export function parse(tokens: Token[], fileName: string): Program {
     let rawBody: FunctionDeclaration["rawBody"] = null;
     if (signatureOnly) {
       expect("semicolon", "`;`");
+    } else if (rawAttribute) {
+      if (at("equal")) {
+        throw new DiagnosticError(fileName, rawAttribute.location, "write the language once: keep `@raw(...)` and remove `= raw ...`");
+      }
+      expect("leftBrace", "`{` starting a raw native body");
+      const source = expect("rawBody", "raw native source");
+      expect("rightBrace", "`}` ending a raw native body");
+      rawBody = { language: rawAttribute.value, source: source.text, location: source.location };
     } else if (match("equal")) {
       const raw = expect("identifier", "`raw` after `=`");
       if (raw.text !== "raw") {
@@ -1348,7 +1386,9 @@ export function parse(tokens: Token[], fileName: string): Program {
     let constructor = null;
     let deinitializer = null;
     while (!at("rightBrace") && !at("eof")) {
-      const memberAttribute = parseThreadAttribute();
+      const memberAttributes = parseAttributes();
+      rejectNonThreadAttributes(memberAttributes, "a class, struct, or trait member");
+      const memberAttribute = memberAttributes.thread;
       const visibilityToken = match("public")
         ? "public"
         : match("internal")
@@ -1508,7 +1548,9 @@ export function parse(tokens: Token[], fileName: string): Program {
     expect("leftBrace", "`{`");
     const methods: FunctionDeclaration[] = [];
     while (!at("rightBrace") && !at("eof")) {
-      const methodAttribute = parseThreadAttribute();
+      const methodAttributes = parseAttributes();
+      rejectNonThreadAttributes(methodAttributes, "a class, struct, or trait member");
+      const methodAttribute = methodAttributes.thread;
       const isAsync = match("async");
       methods.push(functionThread(parseFunction(true, isAsync), methodAttribute, null));
     }
@@ -1582,7 +1624,9 @@ export function parse(tokens: Token[], fileName: string): Program {
   // functions, tests, classes, and structs.
   let fileThread: SourceLocation | null = null;
   while (!at("eof")) {
-    const attribute = parseThreadAttribute();
+    const attributes = parseAttributes();
+    const attribute = attributes.thread;
+    if (at("semicolon")) rejectNonThreadAttributes(attributes, "a file; a file can only be marked `@thread(main);`");
     if (attribute && at("semicolon")) {
       const started = imports.length + constants.length + typeAliases.length + traits.length
         + structs.length + enums.length + functions.length > 0;
@@ -1607,10 +1651,28 @@ export function parse(tokens: Token[], fileName: string): Program {
       if (exportToken) exports.push(declaration);
       if (internalToken) internals.push(declaration);
     };
-    const nativeCToken = at("identifier") && peek().text === "c"
+    const cToken = at("identifier") && peek().text === "c"
       ? take()
       : null;
+    if (cToken && attributes.abi) {
+      throw new DiagnosticError(fileName, cToken.location, "write the ABI once: keep `@abi(c)` and remove the `c` modifier");
+    }
     const readonlyToken = match("readonly") ? previous() : null;
+    const functionAhead = at("function") || at("async") || startsOptimizationMark();
+    if (attributes.abi) {
+      if (!functionAhead && !at("struct") && !at("enum")) {
+        throw new DiagnosticError(fileName, attributes.abi.location, "`@abi(c)` applies to a function, struct, or enum declaration");
+      }
+      if (!exportToken && functionAhead) {
+        throw new DiagnosticError(fileName, attributes.abi.location, "an `@abi(c)` function must also be `export`");
+      }
+    }
+    if (attributes.raw && (!functionAhead || (at("async") && tokens[current + 1]?.text === "test"))) {
+      throw new DiagnosticError(fileName, attributes.raw.location, "`@raw` applies to a function declaration");
+    }
+    // `@abi(c)` means what the `c` modifier means.
+    const nativeCToken = cToken
+      ?? (attributes.abi ? { kind: "identifier" as const, text: "c", location: attributes.abi.location } : null);
     if (at("import")) {
       if (nativeCToken) throw new DiagnosticError(fileName, nativeCToken.location, "`c` can only modify a function, struct, or enum declaration");
       if (readonlyToken) throw new DiagnosticError(fileName, readonlyToken.location, "`readonly` can only modify a struct or class declaration");
@@ -1711,7 +1773,7 @@ export function parse(tokens: Token[], fileName: string): Program {
       }
       const optimization = parseOptimizationMark();
       const isAsync = match("async");
-      const parsedFunction = functionThread(parseFunction(false, isAsync), attribute, nativeCToken ? null : fileThread);
+      const parsedFunction = functionThread(parseFunction(false, isAsync, attributes.raw), attribute, nativeCToken ? null : fileThread);
       const parsed = optimization ? { ...parsedFunction, optimization } : parsedFunction;
       const declaration = nativeCToken
         ? {
