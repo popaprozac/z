@@ -7627,6 +7627,90 @@ function main(): i32 {
   }
 }, 300_000);
 
+test("runs `await f()` of a `@thread(main)` function on thread.main natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "awaited-hop-project");
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const place = (folder: string, fixture: string): string => {
+    mkdirSync(resolve(project, folder), { recursive: true });
+    const source = resolve(project, folder, "main.zs");
+    writeFileSync(source, readFileSync(resolve(fixtures, fixture), "utf8"));
+    return source;
+  };
+
+  // `await f()` compiles to the placed call `await on thread.main f()`;
+  // only names numbered by source offset and line numbers differ.
+  const hop = place("hop", "awaited-hop.zs");
+  const placed = place("placed", "awaited-hop-placed.zs");
+  const emitted = [hop, placed].map((source) => {
+    const emit = native("emit", source);
+    assert.equal(emit.status, 0, emit.stderr);
+    return emit.stdout.replace(/#line \d+/g, "#line N").replace(/(__z_[a-z_]+)_\d+/g, "$1_N");
+  });
+  assert.equal(emitted[0], emitted[1]);
+  const run = native("run", hop);
+  assert.equal(run.status, 0, run.stderr);
+
+  // Member opt-out and closure attributes exist only in the native compiler.
+  const optOut = place("opt-out", "thread-member-opt-out.zs");
+  const optOutRun = native("run", optOut);
+  assert.equal(optOutRun.status, 0, optOutRun.stderr);
+
+  const misuse = resolve(project, "misuse.zs");
+  const rejects = (source: string, expected: RegExp): void => {
+    writeFileSync(misuse, source);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  };
+  const publish = "@thread(main)\nfunction publish(value: i32): i32 {\n  return value + 1;\n}\n";
+  rejects(
+    `${publish}\n@thread(main)\nasync function main(): i32 {\n  return await publish(1);\n}\n`,
+    /error\[Z0701\]: this call is already on thread\.main and cannot suspend; call it directly/,
+  );
+  rejects(
+    `import { thread } from "std/thread";\n${publish}\n@thread(main)\nasync function main(): i32 {\n  const worker = thread.spawn((): i32 => publish(1));\n  return await worker;\n}\n`,
+    /error\[Z0711\]: function "publish" requires thread\.main executor context/,
+  );
+  // A function value has no checked callee to lift onto thread.main yet.
+  rejects(
+    `${publish}\nasync function run(operation: @thread(main) (value: i32) => i32): i32 {\n  return await operation(40);\n}\n\n@thread(main)\nasync function main(): i32 {\n  return (await run(publish)) - 41;\n}\n`,
+    /error\[Z0700\]: a call through a function value cannot run on thread\.main from another thread yet/,
+  );
+  const window = readFileSync(resolve(fixtures, "thread-member-opt-out.zs"), "utf8");
+  rejects(
+    window.replace("    return this.id * 2;", "    return this.title.byteLength > 0 ? 1 : 0;"),
+    /error\[Z0711\]: field "Window\.title" requires thread\.main executor context/,
+  );
+  rejects(
+    window
+      .replace("  function label(): i32 {\n    return this.id * 2;", "  function label(): Window {\n    return this;")
+      .replace("window.label() + window.id", "window.id"),
+    /`@thread\(any\)` method "Window\.label" may use `this` only to reach its type's `@thread\(any\)` members/,
+  );
+  rejects(
+    window.replace("  readonly id: i32;", "  id: i32;"),
+    /`@thread\(any\)` field "Window\.id" must be `readonly`: other threads read it while thread\.main runs/,
+  );
+  rejects(
+    window.replace("@thread(main)\nclass Window", "class Window"),
+    /`@thread\(any\)` on method "label" opts out of its type's `@thread\(main\)`, but its type is not marked `@thread\(main\)`/,
+  );
+  rejects(
+    "type Callback = (value: i32) => i32;\n\n@thread(main)\nfunction main(): i32 {\n  const callback: Callback = @thread(main) (value: i32): i32 => value;\n  return callback(1);\n}\n",
+    /closure is marked `@thread\(main\)`, but its expected function type names no thread/,
+  );
+  rejects(
+    `${publish}\n@thread(main)\nfunction main(): i32 {\n  const anywhere = @thread(any) (value: i32): i32 => publish(value);\n  return anywhere(1);\n}\n`,
+    /error\[Z0711\]: function "publish" requires thread\.main executor context/,
+  );
+  rejects(
+    "@thread(main)\nfunction main(): i32 {\n  const value = @thread(main) 3;\n  return value;\n}\n",
+    /`@thread` in an expression applies to a closure: `@thread\(main\) \(\) => \{ \.\.\. \}`/,
+  );
+}, 300_000);
+
 test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "abi-raw-attribute-project");

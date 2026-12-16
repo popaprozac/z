@@ -181,7 +181,8 @@ export function prepareFunctionBindings(
   if (
     declaration.name == "main"
     || declaration.executorAffinity == "thread.main"
-    || ownerExecutorAffinity == "thread.main"
+    // An `@thread(any)` method opts out of its type's thread.
+    || (ownerExecutorAffinity == "thread.main" && declaration.threadContract != "thread.any")
   ) {
     addValueBinding(
       inout bindings,

@@ -817,6 +817,13 @@ type AnalysisState = {
   readonly placementErrorTypes: (TypeReference | null)[];
   readonly observer: SemanticObserver | null;
   executorContext: "main" | null;
+  // The call an `await` or `task` is checking. When its callee needs
+  // thread.main and the caller is elsewhere, the check stops (AwaitedHop) and
+  // runs it as a placed call; `onMain` records a callee already satisfied.
+  hopProbe: { readonly location: SourceLocation; onMain: boolean } | null;
+  // Each `await f()` or `task f()` that hops to thread.main, and the placed
+  // call it becomes before code generation.
+  readonly awaitedHops: Map<Expression, Extract<Expression, { kind: "executorPlacement" }>>;
   nativeThreadBodyDepth: number;
   regionLoopDepth: number;
   asyncScopeDepth: number;
@@ -1515,6 +1522,8 @@ export function analyze(
     placementErrorTypes: [],
     observer,
     executorContext: null,
+    hopProbe: null,
+    awaitedHops: new Map(),
     nativeThreadBodyDepth: 0,
     regionLoopDepth: 0,
     asyncScopeDepth: 0,
@@ -2407,6 +2416,11 @@ export function analyze(
   }
   if (state.generatedOptionalEnums.size > 0) {
     (program.enums as EnumDeclaration[]).push(...state.generatedOptionalEnums.values());
+  }
+  // Each awaited hop becomes the placed call it was checked as.
+  for (const [node, placement] of state.awaitedHops) {
+    for (const key of Object.keys(node)) delete (node as Record<string, unknown>)[key];
+    Object.assign(node, placement);
   }
   if (![...state.standardTypeBindings.values()].includes("Utf8Error")
     && ![...state.standardFunctionReferences.values()].includes("String.fromBytes")) {
@@ -8468,7 +8482,9 @@ function inferExecutorPlacement(
   state: AnalysisState,
   allowThrowingCall: boolean,
 ): ValueType {
-  const executor = inferExpression(expression.executor, locals, globals, structs, enums, fileName, state);
+  const executor = expression.implicit
+    ? "__z_executor:main"
+    : inferExpression(expression.executor, locals, globals, structs, enums, fileName, state);
   if (executor !== "__z_executor:main") {
     throw new DiagnosticError(fileName, expression.executor.location, `on requires an executor capability, found ${describeValueType(executor, state)}`, {
       code: "Z0710",
@@ -9403,6 +9419,10 @@ function registerAsyncCall(
   context.calls += 1;
 }
 
+// Signals that the call an `await` or `task` is checking has a callee that
+// runs on thread.main, so it is checked again as a hop.
+class AwaitedHop {}
+
 function requireMainExecutorContext(
   required: boolean,
   location: SourceLocation,
@@ -9410,8 +9430,16 @@ function requireMainExecutorContext(
   fileName: string,
   state: AnalysisState,
   inherited: ExecutorAffinityInfo | null = null,
+  // A Z callee's own requirement, reported before its arguments are checked.
+  callee = false,
 ): void {
-  if (!required || state.executorContext === "main") return;
+  if (!required) return;
+  if (callee && state.hopProbe?.location === location) {
+    if (state.executorContext !== "main") throw new AwaitedHop();
+    state.hopProbe.onMain = true;
+    return;
+  }
+  if (state.executorContext === "main") return;
   const sourceSubject = [...state.typeDisplayNames]
     .sort(([left], [right]) => right.length - left.length)
     .reduce((text, [internal, display]) => text.replaceAll(internal, display), subject);
@@ -9423,10 +9451,46 @@ function requireMainExecutorContext(
     notes: inherited?.declared === false
       ? [`main-thread isolation is inherited from ${displayAssignableType(inherited.originType, state)}${path}`]
       : ["the declaration is isolated with `on thread.main`"],
-    helps: [state.activeFunction?.async
-      ? "perform this operation inside `await on thread.main { ... }`"
-      : "call it from a function declared `on thread.main`, or make the caller async and hop to main"],
+    helps: callee
+      ? [state.activeFunction?.async
+        ? "write `await` before the call to run it on thread.main"
+        : "mark the caller `@thread(main)`, or make it `async` and `await` the call; synchronous code can queue the work with `tasks.schedule(thread.main, ...)`"]
+      : [state.activeFunction?.async
+        ? "perform this operation inside `await on thread.main { ... }`"
+        : "call it from a function declared `on thread.main`, or make the caller async and hop to main"],
   });
+}
+
+// `await f()` or `task f()` whose callee is marked `@thread(main)`, from a
+// caller elsewhere: checked as the placed call `await on thread.main f()` it
+// runs as, which replaces it before code generation.
+function inferAwaitedHop(
+  expression: Extract<Expression, { kind: "await" | "spawn" }>,
+  call: Extract<Expression, { kind: "call" }>,
+  locals: Map<string, ValueType>,
+  globals: Map<string, SymbolValue>,
+  structs: Map<string, StructDeclaration>,
+  enums: Map<string, EnumDeclaration>,
+  fileName: string,
+  state: AnalysisState,
+  allowThrowingCall: boolean,
+): ValueType {
+  const location = expression.location;
+  const placement: Extract<Expression, { kind: "executorPlacement" }> = {
+    kind: "executorPlacement",
+    mode: expression.kind === "spawn" ? "spawn" : "await",
+    executor: { kind: "member", object: { kind: "identifier", name: "thread", location }, property: "main", location },
+    captures: [],
+    returnType: null,
+    errorType: null,
+    body: { kind: "block", statements: [], location: call.location },
+    call,
+    location,
+    onLocation: location,
+    implicit: true,
+  };
+  state.awaitedHops.set(expression, placement);
+  return inferExecutorPlacement(placement, locals, globals, structs, enums, fileName, state, allowThrowingCall);
 }
 
 function executorAffinityForType(
@@ -10910,12 +10974,22 @@ function inferExpressionInner(
         });
       }
       const context = { mode: "await" as const, spawnOffset: null, calls: 0, cancellationCalls: 0 };
+      const operand = expression.expression;
+      const probe = operand.kind === "call" ? { location: operand.location, onMain: false } : null;
+      const previousProbe = state.hopProbe;
+      state.hopProbe = probe;
       state.asyncCallContexts.push(context);
-      let awaited: ValueType;
+      let awaited: ValueType | null = null;
       try {
-        awaited = inferExpression(expression.expression, locals, globals, structs, enums, fileName, state, allowThrowingCall);
+        awaited = inferExpression(operand, locals, globals, structs, enums, fileName, state, allowThrowingCall);
+      } catch (error) {
+        if (!(error instanceof AwaitedHop)) throw error;
       } finally {
         state.asyncCallContexts.pop();
+        state.hopProbe = previousProbe;
+      }
+      if (awaited === null) {
+        return inferAwaitedHop(expression, operand as Extract<Expression, { kind: "call" }>, locals, globals, structs, enums, fileName, state, allowThrowingCall);
       }
       if (context.cancellationCalls > 0 && !isTaskCancellationCall(expression.expression)) {
         throw new DiagnosticError(fileName, expression.expression.location, "Task.cancel must be the direct operation beneath await", {
@@ -10941,6 +11015,12 @@ function inferExpressionInner(
         }
         return task.successType;
       }
+      if (context.calls === 0 && probe?.onMain) {
+        throw new DiagnosticError(fileName, expression.location, "this call is already on thread.main and cannot suspend; call it directly", {
+          code: "Z0701",
+          helps: ["remove `await`: a `@thread(main)` function runs synchronously when called on thread.main"],
+        });
+      }
       if (context.calls === 0) {
         throw new DiagnosticError(fileName, expression.location, "await requires an async call or Task value", {
           code: "Z0701",
@@ -10951,13 +11031,17 @@ function inferExpressionInner(
     }
     case "spawn": {
       rejectLoopCarriedChildTask(expression.location, fileName, state);
-      if (!state.activeFunction?.async) {
-        throw new DiagnosticError(fileName, expression.location, "task requires an enclosing async function", {
-          code: "Z0703",
-          helps: ["add `async` before the enclosing function declaration"],
-        });
-      }
-      if (expression.expression.kind !== "call") {
+      // A synchronous thread.spawn body may start a child on thread.main,
+      // as `task on thread.main` may.
+      const workerBody = !state.activeFunction?.async && state.nativeThreadBodyDepth > 0;
+      const asyncRequired = new DiagnosticError(fileName, expression.location, "task requires an enclosing async function", {
+        code: "Z0703",
+        helps: ["add `async` before the enclosing function declaration"],
+      });
+      if (!state.activeFunction?.async && !workerBody) throw asyncRequired;
+      const operand = expression.expression;
+      if (operand.kind !== "call") {
+        if (workerBody) throw asyncRequired;
         throw new DiagnosticError(fileName, expression.location, "task requires a direct async function or method call");
       }
       const context = {
@@ -10966,13 +11050,20 @@ function inferExpressionInner(
         calls: 0,
         cancellationCalls: 0,
       };
+      const previousProbe = state.hopProbe;
+      state.hopProbe = { location: operand.location, onMain: false };
       state.asyncCallContexts.push(context);
-      let spawned: ValueType;
+      let spawned: ValueType | null = null;
       try {
-        spawned = inferExpression(expression.expression, locals, globals, structs, enums, fileName, state, true);
+        spawned = inferExpression(operand, locals, globals, structs, enums, fileName, state, true);
+      } catch (error) {
+        if (!(error instanceof AwaitedHop)) throw error;
       } finally {
         state.asyncCallContexts.pop();
+        state.hopProbe = previousProbe;
       }
+      if (spawned === null) return inferAwaitedHop(expression, operand, locals, globals, structs, enums, fileName, state, true);
+      if (workerBody) throw asyncRequired;
       if (context.calls !== 1) {
         throw new DiagnosticError(fileName, expression.location, "task requires exactly one direct async call");
       }
@@ -12547,6 +12638,7 @@ function inferExpressionInner(
               fileName,
               state,
               staticAffinity,
+              true,
             );
             rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
             checkArguments(callable, expression.arguments, locals, globals, structs, enums, fileName, expression.location, state);
@@ -14483,6 +14575,7 @@ function inferExpressionInner(
             fileName,
             state,
             fieldAffinity,
+            true,
           );
           rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
           state.expressionTypes.set(expression.callee.location.offset, field.type.name);
@@ -14540,6 +14633,7 @@ function inferExpressionInner(
           fileName,
           state,
           methodAffinity,
+          true,
         );
         rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
         if (
@@ -14686,6 +14780,8 @@ function inferExpressionInner(
             `function value ${JSON.stringify(expression.callee.name)}`,
             fileName,
             state,
+            null,
+            true,
           );
           state.expressionTypes.set(expression.callee.location.offset, String(underlyingType(localCallee)));
           const declaration = functionTypeDeclaration(
@@ -14937,6 +15033,8 @@ function inferExpressionInner(
         `function ${JSON.stringify(callable.name)}`,
         fileName,
         state,
+        null,
+        true,
       );
       rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
       checkArguments(callable, expression.arguments, locals, globals, structs, enums, fileName, expression.location, state);

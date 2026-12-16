@@ -12,6 +12,7 @@ import {
   ExpressionTree,
   FieldDeclaration,
   FunctionDeclaration,
+  ImportBinding,
   ImportDeclaration,
   ModuleConstantDeclaration,
   ObjectBinding,
@@ -34,6 +35,7 @@ import {
   moduleResolutionError,
 } from "./semantic-model.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
+import { mainPlacementThreadNames } from "./async-yield-shape.zs";
 
 // `if comptime` and the facts of std/build and std/target
 // (docs/language-reference.md, "Compile-time conditions"). Target facts are
@@ -254,6 +256,10 @@ struct CompileTimeFold {
   platform: String;
   architecture: String;
   moduleIndex: usize;
+  // Offsets of this module's checked awaited hops (placeAwaitedHops), and the
+  // local name of std/thread's `thread` their placed calls name.
+  hops: Set<usize>;
+  threadName: String;
 }
 
 // After checking, once the build mode is known: each checked `build.<fact>`
@@ -268,7 +274,7 @@ export function foldCompileTimeBranches(
   while (moduleIndex < modules.length && moduleIndex < graph.modules.length) {
     const evidence = view graph.modules[moduleIndex].semanticEvidence;
     if (evidence.buildFactReads.length > 0 || evidence.targetFactReads.length > 0
-      || evidence.compileTimeBranches
+      || evidence.compileTimeBranches || evidence.awaitedHops.length > 0
       || foldsConstants(modules[moduleIndex], graph.modules[moduleIndex])) {
       let reads = Set<usize>();
       let targetReads = Set<usize>();
@@ -279,6 +285,29 @@ export function foldCompileTimeBranches(
         reads.add(offset);
         targetReads.add(offset);
       }
+      let program = copy modules[moduleIndex].program;
+      let hops = Set<usize>();
+      for (const offset of evidence.awaitedHops) {
+        hops.add(offset);
+      }
+      // A placed call names std/thread's `thread`; a file that marks its
+      // threads with `@thread` need not import it, so a hidden import does.
+      const threadNames = mainPlacementThreadNames(program);
+      let threadName = "__z_thread";
+      if (threadNames.length > 0) threadName = copy threadNames[0];
+      else if (evidence.awaitedHops.length > 0) {
+        let bindings = Array<ImportBinding>();
+        bindings.push(ImportBinding({ importedName: "thread", localName: "__z_thread", offset: 0, line: 0, column: 0 }));
+        program.imports.push(ImportDeclaration({
+          moduleName: "",
+          bindings,
+          selective: true,
+          header: "std/thread",
+          offset: 0,
+          line: 0,
+          column: 0,
+        }));
+      }
       const fold = CompileTimeFold({
         reads,
         targetReads,
@@ -286,8 +315,9 @@ export function foldCompileTimeBranches(
         platform: copy modules[moduleIndex].targetPlatform,
         architecture: copy modules[moduleIndex].targetArchitecture,
         moduleIndex,
+        hops,
+        threadName,
       });
-      let program = copy modules[moduleIndex].program;
       foldProgram(inout program, fold, modules, graph);
       modules[moduleIndex].program = program;
     }
@@ -431,6 +461,16 @@ function foldArena(
 ): void {
   let index: usize = 0;
   while (index < arena.nodes.length) {
+    if (optionalHasHop(arena.nodes[index].expression, fold.hops)) {
+      let expression = copy arena.nodes[index].expression;
+      placeAwaitedHops(inout expression, fold);
+      arena.nodes[index].expression = expression;
+    }
+    if (optionalHasHop(arena.nodes[index].secondExpression, fold.hops)) {
+      let secondExpression = copy arena.nodes[index].secondExpression;
+      placeAwaitedHops(inout secondExpression, fold);
+      arena.nodes[index].secondExpression = secondExpression;
+    }
     if (optionalReadsFact(arena.nodes[index].expression, fold.reads)) {
       let expression = copy arena.nodes[index].expression;
       foldOptionalFacts(inout expression, fold);
@@ -1115,6 +1155,86 @@ function optionalReadsFact(in value: Option<ExpressionSyntax>, in reads: Set<usi
     some(syntax) => syntaxReadsFact(syntax, reads);
     none => false;
   };
+}
+
+function optionalHasHop(in value: Option<ExpressionSyntax>, in hops: Set<usize>): boolean {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        for (const node of tree.nodes) {
+          if (hops.has(node.offset)
+            && (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression)) return true;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return false;
+}
+
+// Each checked awaited hop, an `await f()` or `task f()` whose callee runs on
+// thread.main, becomes the placed call `await on thread.main f()` it was
+// checked as, so lowering meets only that form.
+function placeAwaitedHops(inout value: Option<ExpressionSyntax>, in fold: CompileTimeFold): void {
+  let syntax = match (in value) {
+    some(syntax) => copy syntax;
+    none => return;
+  };
+  let tree = match (in syntax.tree) {
+    some(tree) => copy tree;
+    none => return;
+  };
+  const count = tree.nodes.length;
+  let index: usize = 0;
+  while (index < count) {
+    const kind = tree.nodes[index].kind;
+    if ((kind == ExpressionKind.awaitExpression || kind == ExpressionKind.spawnExpression)
+      && tree.nodes[index].children.length == 1 && fold.hops.has(tree.nodes[index].offset)) {
+      const call = tree.nodes[index].children[0];
+      let namespace = hopNode(tree.nodes[index], ExpressionKind.identifierExpression, fold.threadName, Array<usize>());
+      const namespaceIndex = tree.nodes.length;
+      tree.nodes.push(namespace);
+      let memberChildren = Array<usize>();
+      memberChildren.push(namespaceIndex);
+      let executor = hopNode(tree.nodes[index], ExpressionKind.memberExpression, "main", memberChildren);
+      const executorIndex = tree.nodes.length;
+      tree.nodes.push(executor);
+      let onNode = hopNode(tree.nodes[index], ExpressionKind.executorOnExpression, "", Array<usize>());
+      const onIndex = tree.nodes.length;
+      tree.nodes.push(onNode);
+      let children = Array<usize>();
+      children.push(onIndex);
+      children.push(executorIndex);
+      children.push(call);
+      let labels = Array<String>();
+      labels.push("");
+      labels.push("");
+      labels.push("call");
+      tree.nodes[index].value = kind == ExpressionKind.spawnExpression ? "spawn" : "await";
+      tree.nodes[index].kind = ExpressionKind.executorPlacementExpression;
+      tree.nodes[index].children = children;
+      tree.nodes[index].labels = labels;
+    }
+    index = index + 1;
+  }
+  syntax.tree = Option.some(tree);
+  value = Option.some(syntax);
+}
+
+function hopNode(in at: ExpressionNode, kind: ExpressionKind, in value: String, in children: Array<usize>): ExpressionNode {
+  return ExpressionNode({
+    kind,
+    value: copy value,
+    optionalAccess: false,
+    children: copy children,
+    statements: Array<usize>(),
+    labels: Array<String>(),
+    typeReferences: Array<TypeReference>(),
+    offset: at.offset,
+    line: at.line,
+    column: at.column,
+  });
 }
 
 function foldOptionalFacts(inout value: Option<ExpressionSyntax>, in fold: CompileTimeFold): void {

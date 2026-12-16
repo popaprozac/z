@@ -638,6 +638,9 @@ export type ExecutorPlacementExpression = {
   readonly call: CallExpression | null;
   readonly location: SourceLocation;
   readonly onLocation: SourceLocation;
+  // An `await f()` or `task f()` whose callee is marked `@thread(main)`: the
+  // checker made this placed call of it, so no `on thread.main` was written.
+  readonly implicit?: boolean;
 };
 
 export type ExecutorPlacementCapture = {

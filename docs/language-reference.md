@@ -4837,7 +4837,9 @@ const child = task on thread.main using (move work) {
 ```
 
 `await on` hops and waits, while `task on` creates a hot structured child on
-main. A direct call uses its declared parameter capabilities; block placement
+main. When the callee is itself marked `@thread(main)`, the plain `await
+refreshUI(model)` and `task loadUI(model)` are the same placed calls: the
+callee's attribute decides where it runs, and `await` marks the hop. A direct call uses its declared parameter capabilities; block placement
 is for anonymous multi-statement work and uses lexical captures. A contextual
 `using (in value, inout state, move owner)` clause makes ownership-bearing
 captures explicit without repeating their types. Cleanup-free recursively Copy
@@ -5084,6 +5086,40 @@ into the any-thread contract and leaves a class or struct unpinned. Function
 types, C-layout structs, and `export c` functions do not take the file default.
 Trait affinity (`@thread(main) trait`, or the default on a trait) is native-only.
 
+An attribute sits directly on its declaration: the declaration starts on the
+attribute's line or the line below it, and a blank line or comment between them
+is an error. Doc comments go above the attributes, and stacked attributes chain
+the same way. In a class, a blank line goes above each attributed member, so
+the attribute opens that member's paragraph. A file attribute such as
+`@thread(main);` ends with `;` and is the only one that stands alone.
+
+`@thread(any)` on a member of a `@thread(main)` class opts that member out of
+main (native-only). Other threads read an opted-out field directly, so it must
+be `readonly` and of a type threads share. An opted-out method is callable from
+any thread without a hop, and it uses `this` only to reach the type's
+`@thread(any)` members; it never passes, returns, or keeps `this`.
+`@thread(any)` on a member of a type that is not `@thread(main)` is an error.
+
+```z
+@thread(main)
+class Window {
+  title: String;
+
+  @thread(any)
+  readonly id: i32;
+
+  @thread(any)
+  function doubledId(): i32 {
+    return this.id * 2;
+  }
+}
+```
+
+A closure literal takes the attribute in front, as its function type does
+(native-only): `@thread(main) (value: i32): i32 => show(value)`. The closure's
+body is checked on that thread. With no expected type, the closure's type
+carries the attribute; with one, the two must name the same thread.
+
 For a long public return contract, prefer a semantic type alias so the executor
 requirement remains easy to scan:
 
@@ -5096,9 +5132,28 @@ function loadNotes(): LoadNotesResult on thread.main { /* ... */ }
 An isolated aggregate establishes main proof inside all of its methods and
 lifecycle bodies. A struct or class that stores an isolated aggregate inherits
 that affinity transitively; hover shows the originating type and field path.
-Calls, construction, member access, and cleanup must remain on main. The
-current async tier requires an explicit `await on thread.main` hop rather than
-automatically scheduling an isolated async function.
+Calls, construction, member access, and cleanup must remain on main.
+
+An async function on another thread calls a main-isolated function with
+`await`. The callee's attribute decides where it runs, and `await` marks the
+suspension, so it is written even when the callee is synchronous:
+
+```z
+@thread(main)
+function show(window: Window, model: Model): void { /* ... */ }
+
+async function save(window: Window, model: Model): void {
+  await show(window, model); // runs show on thread.main, then resumes here
+}
+```
+
+`await show(...)` checks and compiles as the placed call `await on thread.main
+show(...)`, and `task f()` as `task on thread.main f()`. On thread.main the
+call is direct, and `await` on a synchronous `@thread(main)` call there is an
+error (Z0701), since nothing can suspend. Synchronous code on another thread
+cannot wait for main: make the caller `async`, or queue the work with
+`tasks.schedule(thread.main, ...)`. The hop does not yet reach a main-isolated
+Objective-C method.
 
 Native declarations use the same contract. Explicit Clang
 `swift_attr("@UIActor")` and `swift_attr("@MainActor")` facts automatically map

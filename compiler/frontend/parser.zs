@@ -640,6 +640,7 @@ function parseAttributes(in tokens: Array<Token>, inout current: usize): Attribu
   });
   while (tokens[current].kind == TokenKind.at) {
     const at = snapshot(tokens[current]);
+    const first = current == 0;
     current = current + 1;
     if (tokens[current].kind == TokenKind.ifKeyword) {
       current = current + 1;
@@ -654,6 +655,7 @@ function parseAttributes(in tokens: Array<Token>, inout current: usize): Attribu
       current = conditionEnd + 1;
       result.condition = Attribute({ value: "if", token: copy at });
       result.conditionExpression = Option.some(condition);
+      try requireAdjacent(tokens, current, at, false);
       continue;
     }
     const name = try expect(tokens, inout current, TokenKind.identifier, "an attribute name after `@`");
@@ -691,12 +693,24 @@ function parseAttributes(in tokens: Array<Token>, inout current: usize): Attribu
       cName = spelling.text.copyBytes(0, spelling.text.byteLength);
     }
     try expectKind(tokens, inout current, TokenKind.rightParen, `\`)\` after the \`@${name.text}\` argument`);
+    try requireAdjacent(tokens, current, at, first && name.text == "thread");
     const attribute = Attribute({ value: value.text.copyBytes(0, value.text.byteLength), token: at, cName });
     if (name.text == "thread") result.thread = attribute;
     else if (name.text == "abi") result.abi = attribute;
     else result.raw = attribute;
   }
   return result;
+}
+
+// A declaration starts on its attribute's line or the next, so an attribute
+// never floats between members; doc comments go above the attributes. `first`
+// is an `@thread` at the top of the file, likely a header missing its `;`.
+function requireAdjacent(in tokens: Array<Token>, current: usize, in at: Token, first: boolean): void throws ParserError {
+  const next = tokens[current].kind;
+  if (next == TokenKind.eof || next == TokenKind.semicolon) return;
+  if (tokens[current].line <= tokens[current - 1].line + 1) return;
+  if (first) throw fail(at, "an attribute must sit directly above its declaration; to mark the whole file, write `@thread(main);`");
+  throw fail(at, "an attribute must sit directly above its declaration, with no blank line or comment between them");
 }
 
 function rejectAttribute(in attribute: Attribute, in name: String, in target: String): void throws ParserError {
@@ -1994,6 +2008,19 @@ function parsePrimaryTree(
   }
   if (start.kind == TokenKind.matchKeyword) {
     return try parseMatchTree(tokens, inout current, end, inout nodes, inout statementNodes);
+  }
+  // `@thread(main) () => { ... }`: the closure states the thread it runs on,
+  // as its function type would (`@thread(main) () => void`).
+  if (start.kind == TokenKind.at) {
+    const attributes = try parseAttributes(tokens, inout current);
+    try rejectNonThreadAttributes(attributes, "a closure");
+    try rejectCondition(attributes, "a closure");
+    if (!startsClosureExpression(tokens, current, end)) {
+      throw fail(attributes.thread.token, "`@thread` in an expression applies to a closure: `@thread(main) () => { ... }`");
+    }
+    const closure = try parsePrimaryTree(tokens, inout current, end, inout nodes, inout statementNodes);
+    nodes[closure].labels.push(`thread.${attributes.thread.value}`);
+    return closure;
   }
   if (startsClosureExpression(tokens, current, end)) {
     let asynchronous = false;

@@ -42,4 +42,14 @@ export const attributeMisuse: readonly (readonly [string, RegExp])[] = [
     "class C {\n  x: i32;\n  @raw(c)\n  function f(): i32 { return 0; }\n}\n",
     /`@raw` cannot modify a class, struct, or trait member/,
   ],
+  // An attribute sits directly on its declaration.
+  ["@thread(main)\n\nfunction f(): void {}\n", /directly above its declaration; to mark the whole file, write `@thread\(main\);`/],
+  [
+    "function g(): void {}\n@thread(main)\n// note\nfunction f(): void {}\n",
+    /directly above its declaration, with no blank line or comment between them/,
+  ],
+  [
+    "@thread(main)\nclass C {\n  x: i32;\n  @thread(main)\n\n  function f(): i32 { return this.x; }\n}\n",
+    /directly above its declaration, with no blank line or comment between them/,
+  ],
 ];
