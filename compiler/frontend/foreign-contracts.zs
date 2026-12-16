@@ -67,6 +67,8 @@ export struct RawForeignFunctionContract {
   resultBorrowedFrom: String;
   invalidates: Array<String>;
   resultRelease: String;
+  // `on thread.main` after the result: the function runs only on main.
+  executorAffinity: String = "";
   line: usize;
   column: usize;
 }
@@ -161,6 +163,8 @@ export struct NativeForeignFunctionContract {
   nativeSignature: String = "";
   // A borrowed result of a shared handle type: Z takes its own reference.
   resultAcquire: boolean = false;
+  // "thread.main" when the header or `.zd` contract says it runs only on main.
+  executorAffinity: String = "";
 }
 
 export struct NativeForeignCallbackContract {
@@ -425,6 +429,16 @@ function parseQualifiedName(
     name = `${name}.${member}`;
   }
   return name;
+}
+
+// The `.zd` contract's affinity, else the header's (Clang `swift_attr("@UIActor")`
+// facts arrive as "main").
+function foreignAffinity(in declared: String, in header: Option<String>): String {
+  if (declared.byteLength > 0) return copy declared;
+  return match (in header) {
+    some(affinity) => affinity == "main" || affinity == "thread.main" ? "thread.main" : "";
+    none => "";
+  };
 }
 
 function parseExecutorAffinity(
@@ -809,6 +823,7 @@ function parseFunction(
   try expectText(inout cursor, ")");
   try expectText(inout cursor, ":");
   let returnKind = "inferred";
+  let executorAffinity = "";
   let returnNullable = false;
   let successValues = Array<String>();
   let resultOwnership = "";
@@ -864,6 +879,7 @@ function parseFunction(
     }
   } else {
     returnNullable = try parseReturnType(inout cursor, inout returnKind);
+    executorAffinity = try parseExecutorAffinity(inout cursor);
     if (atText(cursor, "{")) {
       cursor.index = cursor.index + 1;
       while (!atText(cursor, "}")) {
@@ -1287,6 +1303,7 @@ function parseFunction(
     resultBorrowedFrom,
     invalidates,
     resultRelease,
+    executorAffinity,
     line,
     column,
   });
@@ -4928,6 +4945,12 @@ function normalizedObjCMethod(
     }
     none => {}
   }
+  // A `.zd` `export function Type.method(...): _ on thread.main;` marks a
+  // method the header leaves unannotated.
+  for (const contract of contracts.functions) {
+    if (contract.name == `${ownerType}.${method.baseName}` && contract.parameters.length == method.parameterCount
+      && contract.executorAffinity.byteLength > 0) executorAffinity = copy contract.executorAffinity;
+  }
   return NativeForeignObjCMethodContract({
     selectorCallbacks,
     name: method.baseName.copyBytes(0, method.baseName.byteLength),
@@ -6242,6 +6265,7 @@ export function normalizeForeignContracts(
       invalidatesParameters,
       invalidatesLifetimes,
       resultAcquire,
+      executorAffinity: foreignAffinity(contract.executorAffinity, declarations.overloads[overloadIndex].executorAffinity),
     }));
   }
   try markLiteralOverloads(inout functions);
@@ -6306,6 +6330,7 @@ export function normalizeForeignContracts(
           0,
           overload.nativeSignature.byteLength
         ),
+        executorAffinity: foreignAffinity("", overload.executorAffinity),
       }));
       failure(_) => {}
     }
