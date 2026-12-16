@@ -750,7 +750,7 @@ function foreignFunctionSignature(
   }
   return ModuleFunctionSignature({
     asynchronous: false,
-    executorAffinity: "",
+    executorAffinity: copy contract.executorAffinity,
     threadContract: "",
     typeParameters: Array<String>(),
     typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
