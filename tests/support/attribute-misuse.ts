@@ -30,7 +30,6 @@ export const attributeMisuse: readonly (readonly [string, RegExp])[] = [
     /a deinit runs anywhere only as `@thread\(any\) deinit`/,
   ],
   ["@abi(c)\nc struct P { x: i32; }\n", /write the ABI once: keep `@abi\(c\)` and remove the `c` modifier/],
-  ["@abi(c)\nfunction f(): i32 { return 0; }\n", /an `@abi\(c\)` function must also be `export`/],
   ["@abi(c)\nclass C { x: i32; }\n", /`@abi\(c\)` applies to a function, struct, or enum declaration/],
   ["@abi(cpp)\nexport function f(): i32 { return 0; }\n", /`@abi` takes `c`/],
   ["type F = @abi(c) () => void;\n", /`@abi` cannot modify a type/],

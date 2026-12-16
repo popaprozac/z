@@ -597,8 +597,7 @@ c enum Status: i32 {
 ```
 
 `@abi(c)` written before the declaration means the same as the `c` modifier,
-for a function, struct, or enum. It does not export: a function still needs
-`export`, and a declaration uses one spelling, not both:
+for a function, struct, or enum. A declaration uses one spelling, not both:
 
 ```z
 @abi(c)
@@ -612,6 +611,34 @@ struct Point {
   y: f64;
 }
 ```
+
+`@abi(c)` and `export` are separate. `@abi(c)` gives a function a C entry point
+in the generated header; `export` makes it visible to Z importers. Without
+`export`, the function is a C entry point that other Z modules cannot import.
+`name:` sets the C name of a function, struct, or enum, so the Z name can stay
+short. Z code keeps using the Z name, and every header signature and field that
+uses a renamed type spells its C name. The C name must be a C identifier that no
+other C export or C-layout type uses:
+
+```z
+@abi(c, name: "z_math_add")
+export function add(left: i32, right: i32): i32 {
+  return left + right;
+}
+
+@abi(c, name: "ZMathPoint")
+struct Point {
+  x: f64;
+  y: f64;
+}
+
+// C can call z_math_reset; Z importers of this module cannot.
+@abi(c)
+function z_math_reset(): void {}
+```
+
+Only the native compiler accepts `name:` and an `@abi(c)` function without
+`export`; Stage 0 rejects both.
 
 The implemented ABI tier accepts synchronous, non-throwing, non-generic
 signatures containing fixed-width scalars, owned `String` inputs, borrowed
