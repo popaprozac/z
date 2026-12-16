@@ -9102,12 +9102,13 @@ function inferPlacedCallType(
   moduleIndex: usize,
   in arena: StatementArena,
   in tree: ExpressionTree,
-  offset: usize,
+  placementIndex: usize,
   in mode: String,
   callIndex: usize,
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
+  const offset = tree.nodes[placementIndex].offset;
   // A call hopped to the main executor carries its arguments' values.
   let callLocals = Array<String>();
   let callCaptures = Array<String>();
@@ -9161,6 +9162,14 @@ function inferPlacedCallType(
         none => {}
       }
     }
+  }
+  // Main-isolated identity, cleanup, and destruction stay on thread.main.
+  const resultType = transparentTypeName(modules, moduleIndex, successType);
+  if (currentExecutorContext(bindings) != "thread.main"
+    && typeHasMainExecutorLifecycle(modules, moduleIndex, resultType)) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
+      `executor placement cannot return main-isolated type "${successType}" to a non-main continuation`,
+      tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
   }
   if (mode == "spawn") {
     return taskEffectType(successType, errorType);
@@ -9509,7 +9518,7 @@ function inferExpressionNodeKind(
     }
     if (bodyKind == "call" && children.length > 2) {
       return try inferPlacedCallType(
-        module, modules, moduleIndex, arena, tree, node.offset, node.value,
+        module, modules, moduleIndex, arena, tree, index, node.value,
         children[children.length - 1], inout bindings, inout evidence
       );
     }
@@ -9659,7 +9668,7 @@ function inferExpressionNodeKind(
       && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
       evidence.awaitedHops.push(node.offset);
       return try inferPlacedCallType(
-        module, modules, moduleIndex, arena, tree, node.offset, "await",
+        module, modules, moduleIndex, arena, tree, index, "await",
         children[0], inout bindings, inout evidence
       );
     }
@@ -9763,7 +9772,7 @@ function inferExpressionNodeKind(
       && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
       evidence.awaitedHops.push(node.offset);
       return try inferPlacedCallType(
-        module, modules, moduleIndex, arena, tree, node.offset, "spawn",
+        module, modules, moduleIndex, arena, tree, index, "spawn",
         children[0], inout bindings, inout evidence
       );
     }

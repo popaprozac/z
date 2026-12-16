@@ -3,6 +3,7 @@
 __attribute__((swift_attr("@UIActor")))
 @interface ZAnnotatedMainObject : NSObject
 + (instancetype)shared;
++ (NSInteger)count;
 - (NSInteger)value;
 @end
 

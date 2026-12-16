@@ -813,6 +813,50 @@ test("borrows Z ARC identities captured by main-executor placement", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+hostToolchainTest("hops `await` of main-only Objective-C class methods and C functions to thread.main", () => {
+  if (process.platform !== "darwin") return;
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const fileName = resolve(fixtures, "foreign-awaited-hop.zs");
+  const artifact = compileToNative(readFileSync(fileName, "utf8"), fileName);
+  const directory = mkdtempSync("/tmp/z-foreign-hop-");
+  const program = resolve(directory, "program.m");
+  writeFileSync(program, artifact.source);
+  const executable = resolve(directory, "program");
+  const frameworks = [...new Set(["Foundation", ...artifact.frameworks])].flatMap((name) => ["-framework", name]);
+  const build = spawnSync("xcrun", [
+    "clang", "-fobjc-arc", "-x", "objective-c", program, resolve(fixtures, "executor-affinity.m"),
+    "-I", fixtures, ...frameworks, "-o", executable,
+  ], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  // executor-affinity.m answers -1000 from any main-only call reached off main.
+  assert.equal(spawnSync(executable, { encoding: "utf8", timeout: 30_000 }).status, 0);
+
+  const worker = (body: string): string => `import native from "executor-affinity.h";
+import { thread } from "std/thread";
+
+@thread(main)
+async function main(): i32 {
+  const worker = thread.spawn(async (): isize => {
+    ${body}
+  });
+  return (await worker) > 0 ? 0 : 1;
+}
+`;
+  // An Objective-C instance method hops as well, but no Objective-C object
+  // crosses a thread yet.
+  const instance = worker("const object = native.ZAnnotatedMethodObject.shared();\n    return await object.refresh();");
+  assert.throws(
+    () => compileToNative(instance, resolve(fixtures, "foreign-awaited-hop-instance.zs")),
+    /executor placement capture "object" of type "native\.ZAnnotatedMethodObject" is not transferable yet/,
+  );
+  // A hop cannot hand main-isolated identity back to the worker.
+  const shared = diagnostics(
+    worker("const object = await native.ZAnnotatedMainObject.shared();\n    return 1;"),
+    resolve(fixtures, "foreign-awaited-hop-shared.zs"),
+  )[0];
+  assert.equal(shared?.code, "Z0712");
+});
+
 hostToolchainTest("publishes owned worker results through borrowed Objective-C identity on main", () => {
   if (process.platform !== "darwin") return;
   const example = resolve(projectRoot, "examples/async/appkit-main-result.zs");
