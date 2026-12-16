@@ -5241,11 +5241,15 @@ test("the TextMate grammar highlights compiler attributes and `@raw` native bodi
     readonly repository: Record<string, { readonly patterns: ReadonlyArray<Rule> }>;
   };
   assert.ok(grammar.patterns.some((pattern) => pattern.include === "#attributes"));
-  const attributes = grammar.repository.attributes!.patterns.map((rule) => new RegExp(rule.match!));
-  for (const source of ["@thread(main)", "@thread(any)", "@thread(main);", "@abi(c)"]) {
+  const attributes = grammar.repository.attributes!.patterns.map((rule) => new RegExp(rule.match ?? rule.begin!));
+  for (const source of ["@thread(main)", "@thread(any)", "@thread(main);", "@abi(c)", '@abi(c, name: "z_add")', "@if(target.macos)"]) {
     assert.ok(attributes.some((pattern) => pattern.test(source)), source);
   }
   assert.ok(!attributes.some((pattern) => pattern.test("@thread(sideways)")));
+  assert.ok(!attributes.some((pattern) => pattern.test('@abi(c, name: "1x")')));
+  // An `@if` condition may nest parentheses before its closing `)`.
+  const condition = grammar.repository.attributeCondition!.patterns[0]!;
+  assert.equal(condition.patterns?.[0]?.include, "#attributeCondition");
 
   // `@raw(c)` embeds the function's body, the first `{` after its signature.
   const rawBodies = grammar.repository.rawNativeBodies!.patterns;

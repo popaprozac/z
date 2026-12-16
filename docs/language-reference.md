@@ -2840,6 +2840,43 @@ that chain keeps it: a later chain may read it, an earlier one may not. Every
 condition in a chain is checked, so a misspelled fact in another platform's
 branch is reported on this one.
 
+`@if(condition)` before a declaration keeps it only where the condition holds.
+It goes on imports, re-exports, module constants, type aliases, functions,
+classes, structs, traits, enums, and on the fields and methods of a class or
+struct:
+
+```zs
+import { target } from "std/target";
+
+@if(target.macos)
+export { backendName } from "./macos/backend.zs";
+@if(target.linux)
+export { backendName } from "./linux/backend.zs";
+
+@if(!target.windows)
+export const SEPARATOR: String = "/";
+@if(target.windows)
+export const SEPARATOR: String = "\\";
+
+export class Window {
+  title: String;
+  @if(target.windows)
+  hwnd: i64;
+  @if(!target.windows)
+  surface: i32;
+}
+```
+
+The condition follows the module-level rules above, and a dropped declaration
+or member is handled like a dead branch: its imports never resolve, and its
+types and body are never checked. There is no `else`; a fallback writes out its
+condition. Two kept declarations with the same name are a duplicate binding or
+member, and a name no platform keeps is missing where it is imported. A group
+of platform-only declarations can live in its own file, chosen by one `@if`
+import or re-export. Inside a function body, choose with `if comptime`. `@if`
+cannot go on a constructor, a `deinit` block, a trait requirement, a type, an
+`if comptime` block, or a file. Only the native compiler accepts `@if`.
+
 Stage 0 does not implement compile-time conditions: it reports `comptime` as a
 syntax error and `std/build` and `std/target` as unknown standard modules.
 

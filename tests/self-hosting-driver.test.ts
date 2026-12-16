@@ -7650,6 +7650,94 @@ test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively"
   assert.equal(emitted[0], emitted[1]);
 }, 300_000);
 
+test("keeps `@if` declarations and members only where their condition holds natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const native = (...args: string[]) => spawnSync(driver, args, {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  const targetOs = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+  const targetArch = process.arch === "arm64" ? "arm64" : "x64";
+
+  // Each `@if` keeps its re-export, import, constant, function, field, or
+  // method only where its condition holds; the others are parsed and dropped,
+  // so a missing file, header, type, or name in them is never resolved.
+  const program = resolve(directory, "if-attribute");
+  const build = native("build", resolve(projectRoot, "tests/fixtures/native-if-attribute/main.zs"), program);
+  assert.equal(build.status, 0, build.stderr);
+  assert.match(build.stdout, /compiled 3 Z modules/);
+  const emitted = readFileSync(`${program}.c`, "utf8");
+  for (const dead of ["MissingHandle", "MissingType", "neverDeclared", "absent"]) {
+    assert.ok(!emitted.includes(dead), `@if emitted ${dead}`);
+  }
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  const backend = { macos: "mac", linux: "linux", windows: "windows" }[targetOs];
+  const unix = targetOs !== "windows";
+  assert.equal(run.stdout, [
+    `backend ${backend} family ${unix ? "unix" : "windows"} separator ${unix ? "/" : "\\"} line ${unix ? "lf" : "crlf"} arch ${targetArch}`,
+    unix ? "main surface 7" : "main hwnd 7",
+    "width 3",
+    "",
+  ].join("\n"));
+
+  // A name no platform keeps is missing at the importer.
+  const project = resolve(directory, "if-attribute-none");
+  mkdirSync(project);
+  writeFileSync(resolve(project, "lib.zs"),
+    'import { target } from "std/target";\n@if(target.macos && target.linux)\nexport function only(): i32 { return 1; }\n');
+  writeFileSync(resolve(project, "main.zs"),
+    'import { only } from "./lib.zs";\nfunction main(): i32 { return only(); }\n');
+  const none = native("check", resolve(project, "main.zs"));
+  assert.equal(none.status, 1, none.stderr);
+  assert.match(none.stderr, /module \.\/lib\.zs has no export only/);
+
+  // The condition follows the rules of a module-level `if comptime`, and
+  // `@if` goes only on declarations, fields, and methods.
+  const header = 'import { target } from "std/target";\n';
+  const main = "function main(): i32 { return 0; }";
+  const errors: [string, string][] = [
+    [`${header}import { build } from "std/build";\n@if(build.release)\nfunction f(): void {}\n${main}`,
+      ":3:11: error[Z0620]: `@if` cannot read build facts"],
+    [`${header}import { build } from "std/build";\nstruct P {\n  @if(build.release)\n  x: i32;\n}\n${main}`,
+      ":4:13: error[Z0620]: `@if` cannot read build facts"],
+    [`${header}@if(target.linxu)\nfunction f(): void {}\n${main}`,
+      ':2:12: error[Z0501]: std/target has no fact "linxu"'],
+    [`${header}function pick(): boolean { return true; }\n@if(pick())\nfunction f(): void {}\n${main}`,
+      ":3:9: error[Z0620]: `@if` needs a condition known when the module loads"],
+    [`@if(target.macos)\nfunction f(): void {}\n${main}`,
+      ":1:5: error: unknown name target"],
+    [`${header}@if(target.macos)\n@if(target.arm64)\nfunction f(): void {}\n${main}`,
+      ":3:1: error: a declaration can have only one `@if` attribute; join the conditions with `&&`"],
+    [`${header}@if(target.macos\nfunction f(): void {}\n${main}`,
+      ":2:5: error: unterminated `@if` condition"],
+    [`@if(true);\n${main}`,
+      ":1:1: error: `@if` cannot modify a file; a file can only be marked `@thread(main);`"],
+    [`${header}@if(true)\nif comptime (target.macos) {\n  function f(): void {}\n}\n${main}`,
+      ":2:1: error: `@if` cannot modify an `if comptime` block; mark the declarations inside it"],
+    [`${header}class A {\n  x: i32;\n  @if(target.macos)\n  constructor(x: i32) { this.x = x; }\n}\n${main}`,
+      ":4:3: error: `@if` cannot modify a constructor; choose platform code inside it with `if comptime`"],
+    [`${header}class A {\n  x: i32;\n  @if(target.macos)\n  deinit { }\n}\n${main}`,
+      ":4:3: error: `@if` cannot modify a deinit block; choose platform code inside it with `if comptime`"],
+    [`${header}trait T {\n  @if(target.macos)\n  function f(): void;\n}\n${main}`,
+      ":3:3: error: `@if` cannot modify a trait requirement; every implementor must provide it"],
+    [`${header}type F = @if(target.macos) () => void;\n${main}`,
+      ":2:10: error: `@if` cannot modify a type"],
+    [`${header}@if(target.windows || !target.windows)\nfunction f(): void {}\n@if(true)\nfunction f(): void {}\n${main}`,
+      ":5:1: error: duplicate module binding f"],
+    [`${header}struct P {\n  @if(true)\n  x: i32;\n  @if(!target.windows || target.windows)\n  x: i32;\n}\n${main}`,
+      ':6:3: error: duplicate member "x" in struct "P"'],
+    ["@thraed(main)\nfunction f(): void {}\n" + main,
+      ":1:2: error: unknown attribute `@thraed`; the compiler attributes are `@thread`, `@if`, `@abi`, and `@raw`"],
+  ];
+  errors.forEach(([source, expected], position) => {
+    const path = resolve(directory, `if-attribute-error-${position}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = native("check", path);
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${path}${expected}`), `${expected}\n${check.stderr}`);
+  });
+}, 300_000);
+
 test("names the C side of `@abi(c)` declarations and gives C-only functions an entry point natively", () => {
   const { directory, driver } = standaloneDriver();
   const native = (...args: string[]) => spawnSync(driver, args, {
