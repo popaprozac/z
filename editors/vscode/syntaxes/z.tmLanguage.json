@@ -152,15 +152,46 @@
         }
       }, {
         "name": "meta.attribute.z",
-        "match": "(@)(abi)\\s*(\\()\\s*(c)\\s*(\\))",
+        "match": "(@)(abi)\\s*(\\()\\s*(c)\\s*(?:(,)\\s*(name)\\s*(:)\\s*(\"[A-Za-z_][A-Za-z0-9_]*\")\\s*)?(\\))",
         "captures": {
           "1": { "name": "punctuation.definition.attribute.z" },
           "2": { "name": "storage.modifier.attribute.z" },
           "3": { "name": "punctuation.section.parens.begin.z" },
           "4": { "name": "support.language.native.z" },
-          "5": { "name": "punctuation.section.parens.end.z" }
+          "5": { "name": "punctuation.separator.comma.z" },
+          "6": { "name": "variable.parameter.label.z" },
+          "7": { "name": "punctuation.separator.key-value.z" },
+          "8": { "name": "string.quoted.double.z" },
+          "9": { "name": "punctuation.section.parens.end.z" }
         }
+      }, {
+        "name": "meta.attribute.z",
+        "begin": "(@)(if)\\s*(\\()",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" }
+        },
+        "end": "(\\))",
+        "endCaptures": {
+          "1": { "name": "punctuation.section.parens.end.z" }
+        },
+        "patterns": [{ "include": "#attributeCondition" }],
+        "comment": "`@if(...)`: a compile-time condition over target facts."
       }]
+    },
+    "attributeCondition": {
+      "patterns": [{
+        "begin": "(\\()",
+        "beginCaptures": {
+          "1": { "name": "punctuation.section.parens.begin.z" }
+        },
+        "end": "(\\))",
+        "endCaptures": {
+          "1": { "name": "punctuation.section.parens.end.z" }
+        },
+        "patterns": [{ "include": "#attributeCondition" }]
+      }, { "include": "#comments" }, { "include": "#constants" }, { "include": "#operators" }]
     },
     "rawCBody": {
       "name": "meta.embedded.block.c.z",

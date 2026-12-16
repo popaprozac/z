@@ -10,6 +10,7 @@ import {
   ExpressionNode,
   ExpressionSyntax,
   ExpressionTree,
+  FieldDeclaration,
   FunctionDeclaration,
   ImportDeclaration,
   ModuleConstantDeclaration,
@@ -478,12 +479,63 @@ function keepLiveBranch(inout arena: StatementArena, index: usize, live: boolean
   arena.nodes[index].children = kept;
 }
 
-// Keeps the live branch of each module-level `if comptime` chain and drops
-// the others, so the live items read as if written at top level. This runs
-// before any import resolves, so a condition may read only target facts,
-// `true`, `false`, and this module's boolean constants that target facts
-// decide; a constant inside a chain counts once that chain keeps it.
+// Keeps the declarations whose `@if(...)` holds and the live branch of each
+// module-level `if comptime` chain, then the class and struct members whose
+// `@if(...)` holds, so what is kept reads as if written unconditionally.
+// This runs before any import resolves, so a condition may read only target
+// facts, `true`, `false`, and this module's boolean constants that target
+// facts decide; a constant inside a chain counts once that chain keeps it.
 export function pruneModuleConditionals(
+  inout program: Program,
+  in path: String,
+  in platform: String,
+  in architecture: String
+): void throws ModuleResolveError {
+  try pruneModuleChains(inout program, path, platform, architecture);
+  try pruneMemberConditions(inout program, path, platform, architecture);
+}
+
+function pruneMemberConditions(
+  inout program: Program,
+  in path: String,
+  in platform: String,
+  in architecture: String
+): void throws ModuleResolveError {
+  let index: usize = 0;
+  while (index < program.aggregates.length) {
+    let fields = Array<FieldDeclaration>();
+    let methods = Array<FunctionDeclaration>();
+    let dropped = false;
+    for (const field of program.aggregates[index].fields) {
+      if (try memberKept(program, path, field.condition, platform, architecture)) fields.push(copy field);
+      else dropped = true;
+    }
+    for (const method of program.aggregates[index].methods) {
+      if (try memberKept(program, path, method.condition, platform, architecture)) methods.push(copy method);
+      else dropped = true;
+    }
+    if (dropped) {
+      program.aggregates[index].fields = fields;
+      program.aggregates[index].methods = methods;
+    }
+    index = index + 1;
+  }
+}
+
+function memberKept(
+  in program: Program,
+  in path: String,
+  in condition: Option<ExpressionSyntax>,
+  in platform: String,
+  in architecture: String
+): boolean throws ModuleResolveError {
+  return match (in condition) {
+    some(expression) => try moduleConditionValue(program, path, expression, platform, architecture, "`@if`");
+    none => true;
+  };
+}
+
+function pruneModuleChains(
   inout program: Program,
   in path: String,
   in platform: String,
@@ -510,11 +562,12 @@ export function pruneModuleConditionals(
       // platform's branch is reported on this one too.
       let chosen = conditional.branches.length;
       let branchIndex: usize = 0;
+      const subject = conditional.attribute ? "`@if`" : "a module-level `if comptime`";
       for (const branch of conditional.branches) {
         let holds = true;
         match (in branch.condition) {
           some(condition) => {
-            holds = try moduleConditionValue(visibleNames, path, condition, platform, architecture);
+            holds = try moduleConditionValue(visibleNames, path, condition, platform, architecture, subject);
           }
           none => {}
         }
@@ -659,22 +712,23 @@ function moduleConditionValue(
   in path: String,
   in condition: ExpressionSyntax,
   in platform: String,
-  in architecture: String
+  in architecture: String,
+  in subject: String
 ): boolean throws ModuleResolveError {
   match (in condition.tree) {
     some(tree) => {
-      try requireTargetConditionForm(visibleNames, path, tree, tree.root, true);
+      try requireTargetConditionForm(visibleNames, path, tree, tree.root, subject);
       let readsTarget = false;
       const value = targetConditionValue(visibleNames, platform, architecture, tree, tree.root, inout readsTarget, 0);
       return match (value) {
         some(known) => known;
         none => throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
-          "a module-level `if comptime` is decided when the module loads, and this condition is not known then: it may read target facts, `true`, `false`, and boolean constants of this module that those decide, but not imported constants",
+          `${subject} is decided when the module loads, and this condition is not known then: it may read target facts, \`true\`, \`false\`, and boolean constants of this module that those decide, but not imported constants`,
           condition.line, condition.column, 1);
       };
     }
     none => throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
-      "a module-level `if comptime` needs a condition known when the module loads",
+      `${subject} needs a condition known when the module loads`,
       condition.line, condition.column, 1);
   }
 }
@@ -811,7 +865,7 @@ function pruneArena(
               match (value) {
                 some(live) => {
                   // The checker never sees this condition, so its form is checked here.
-                  try requireTargetConditionForm(program, path, tree, tree.root, false);
+                  try requireTargetConditionForm(program, path, tree, tree.root, "");
                   decided = Option.some(live);
                 }
                 none => {}
@@ -911,8 +965,11 @@ function requireTargetConditionForm(
   in path: String,
   in tree: ExpressionTree,
   index: usize,
-  moduleLevel: boolean
+  // What decides at load time, such as "`@if`"; empty in a body, where
+  // build facts are allowed.
+  in subject: String
 ): void throws ModuleResolveError {
+  const moduleLevel = subject.byteLength > 0;
   const node = view tree.nodes[index];
   if (node.kind == ExpressionKind.booleanExpression) return;
   if (node.kind == ExpressionKind.identifierExpression) {
@@ -920,13 +977,13 @@ function requireTargetConditionForm(
     return;
   }
   if (node.kind == ExpressionKind.unaryExpression && node.value == "!" && node.children.length == 1) {
-    try requireTargetConditionForm(program, path, tree, node.children[0], moduleLevel);
+    try requireTargetConditionForm(program, path, tree, node.children[0], subject);
     return;
   }
   if (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||")
     && node.children.length == 2) {
-    try requireTargetConditionForm(program, path, tree, node.children[0], moduleLevel);
-    try requireTargetConditionForm(program, path, tree, node.children[1], moduleLevel);
+    try requireTargetConditionForm(program, path, tree, node.children[0], subject);
+    try requireTargetConditionForm(program, path, tree, node.children[1], subject);
     return;
   }
   if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
@@ -941,7 +998,7 @@ function requireTargetConditionForm(
     }
     if (moduleLevel && programNamesBuildFacts(program, owner)) {
       throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
-        "a module-level `if comptime` cannot read build facts: it keeps one branch's declarations, while a build condition checks both branches; read `build.release` in an `if comptime` inside a function",
+        `${subject} cannot read build facts: it decides which declarations exist, while a build condition checks both branches; read \`build.release\` in an \`if comptime\` inside a function`,
         node.line, node.column, 1);
     }
     if (programNamesBuildFacts(program, owner) && !buildFactKnown(fact)) {
@@ -952,7 +1009,7 @@ function requireTargetConditionForm(
   }
   if (moduleLevel) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,
-      "a module-level `if comptime` needs a condition known when the module loads, and this part is not: the condition may use only target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses",
+      `${subject} needs a condition known when the module loads, and this part is not: the condition may use only target facts, \`true\`, \`false\`, boolean module constants, \`!\`, \`&&\`, \`||\`, and parentheses`,
       node.line, node.column, 1);
   }
   throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0620", path,

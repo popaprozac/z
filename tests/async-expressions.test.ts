@@ -477,6 +477,11 @@ test("reads `@thread` attributes as declaration-header executor affinity", () =>
     diagnostics('@abi(c, name: "f")\nexport function g(): i32 { return 0; }\n', "abi-name.zs")[0]?.message ?? "",
     /expected `\)` after the `@abi` argument/,
   );
+  // `@if` is native only.
+  assert.match(
+    diagnostics('import { target } from "std/target";\n@if(target.macos)\nfunction f(): void {}\n', "if-attribute.zs")[0]?.message ?? "",
+    /expected an attribute name after `@`, found "if"/,
+  );
 });
 
 test("treats executor affinity contravariantly in trait method requirements", () => {

@@ -277,6 +277,9 @@ export struct FunctionDeclaration {
   // Nonzero when lowering synthesized this function from a closure body: the
   // closure's source offset. Such a function always runs as a general frame.
   liftedFromOffset: usize = 0;
+  // `@if(...)` on a class or struct method: loading keeps it only where the
+  // condition holds.
+  condition: Option<ExpressionSyntax> = Option<ExpressionSyntax>.none;
   body: StatementArena;
   offset: usize;
   line: usize;
@@ -292,6 +295,8 @@ export struct FieldDeclaration {
   defaultStatements: StatementArena;
   visibility: Visibility;
   readonlyField: boolean;
+  // `@if(...)` on the field: loading keeps it only where the condition holds.
+  condition: Option<ExpressionSyntax> = Option<ExpressionSyntax>.none;
   offset: usize;
   line: usize;
   column: usize;
@@ -435,6 +440,8 @@ export struct ModuleConditional {
   // The chain and branch this one sits in, when it is nested.
   parent: Option<usize>;
   parentBranch: usize;
+  // `@if(...)` on one declaration: a one-branch chain around it.
+  attribute: boolean = false;
 }
 
 struct ModuleBlockFrame {
@@ -619,6 +626,9 @@ struct Attributes {
   thread: Attribute;
   abi: Attribute;
   raw: Attribute;
+  // `@if(...)`: the declaration exists only where the condition holds.
+  condition: Attribute;
+  conditionExpression: Option<ExpressionSyntax> = Option<ExpressionSyntax>.none;
 }
 
 function parseAttributes(in tokens: Array<Token>, inout current: usize): Attributes throws ParserError {
@@ -626,10 +636,26 @@ function parseAttributes(in tokens: Array<Token>, inout current: usize): Attribu
     thread: Attribute({ value: "", token: snapshot(tokens[current]) }),
     abi: Attribute({ value: "", token: snapshot(tokens[current]) }),
     raw: Attribute({ value: "", token: snapshot(tokens[current]) }),
+    condition: Attribute({ value: "", token: snapshot(tokens[current]) }),
   });
   while (tokens[current].kind == TokenKind.at) {
     const at = snapshot(tokens[current]);
     current = current + 1;
+    if (tokens[current].kind == TokenKind.ifKeyword) {
+      current = current + 1;
+      if (result.condition.value.byteLength > 0) {
+        throw fail(at, "a declaration can have only one `@if` attribute; join the conditions with `&&`");
+      }
+      try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `@if`");
+      const conditionStart = current;
+      const conditionEnd = try parenthesizedExpressionEnd(tokens, current, "`@if` condition");
+      let nodes = Array<Statement>();
+      const condition = try projectExpressionRange(tokens, conditionStart, conditionEnd, inout nodes);
+      current = conditionEnd + 1;
+      result.condition = Attribute({ value: "if", token: copy at });
+      result.conditionExpression = Option.some(condition);
+      continue;
+    }
     const name = try expect(tokens, inout current, TokenKind.identifier, "an attribute name after `@`");
     let accepted = "";
     let seen = false;
@@ -643,7 +669,7 @@ function parseAttributes(in tokens: Array<Token>, inout current: usize): Attribu
       accepted = "`c`, `cpp`, or `objc`";
       seen = result.raw.value.byteLength > 0;
     } else {
-      throw fail(name, `unknown attribute \`@${name.text}\`; the compiler attributes are \`@thread\`, \`@abi\`, and \`@raw\``);
+      throw fail(name, `unknown attribute \`@${name.text}\`; the compiler attributes are \`@thread\`, \`@if\`, \`@abi\`, and \`@raw\``);
     }
     if (seen) throw fail(at, `a declaration can have only one \`@${name.text}\` attribute`);
     try expectKind(tokens, inout current, TokenKind.leftParen, `\`(\` after \`@${name.text}\``);
@@ -722,6 +748,10 @@ function attributedTypeAffinity(
 
 function rejectThreadAttribute(in attribute: Attribute, in target: String): void throws ParserError {
   try rejectAttribute(attribute, "thread", target);
+}
+
+function rejectCondition(in attributes: Attributes, in target: String): void throws ParserError {
+  try rejectAttribute(attributes.condition, "if", target);
 }
 
 function applyOptimizationMark(inout declaration: FunctionDeclaration, in mark: Token): void {
@@ -808,6 +838,7 @@ function parseType(
   if (tokens[current].kind == TokenKind.at) {
     const attributes = try parseAttributes(tokens, inout current);
     try rejectNonThreadAttributes(attributes, "a type");
+    try rejectCondition(attributes, "a type");
     attributeThread = attributes.thread.value.copyBytes(0, attributes.thread.value.byteLength);
     attributeToken = snapshot(attributes.thread.token);
     if (tokens[current].kind != TokenKind.asyncKeyword && tokens[current].kind != TokenKind.leftParen) {
@@ -4081,6 +4112,7 @@ function parseAggregateDeclaration(
     }
     if (tokens[current].kind == TokenKind.constructorKeyword) {
       try rejectThreadAttribute(memberAttributes.thread, "a constructor; the type's attribute decides where it runs");
+      try rejectCondition(memberAttributes, "a constructor; choose platform code inside it with `if comptime`");
       if (hasConstructor) throw fail(tokens[current], `${name.text} cannot declare more than one constructor`);
       const parsed = try parseConstructor(tokens, inout current, name.text, visibility);
       initializer = Option.some(parsed);
@@ -4092,6 +4124,7 @@ function parseAggregateDeclaration(
         throw fail(tokens[current], `\`${visibilityText}\` cannot modify a deinit block`);
       }
       if (hasDeinitializer) throw fail(tokens[current], `${name.text} cannot declare more than one deinit block`);
+      try rejectCondition(memberAttributes, "a deinit block; choose platform code inside it with `if comptime`");
       const cleanupToken = try expect(tokens, inout current, TokenKind.deinitKeyword, "a deinit declaration");
       let cleanupThreadContract = "";
       if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
@@ -4141,6 +4174,7 @@ function parseAggregateDeclaration(
       if (fieldReadonly) throw fail(tokens[current], "`readonly` applies to stored fields, not methods");
       let method = try parseFunctionDeclaration(tokens, inout current, false, asynchronous, isStatic, visibility, false);
       try applyFunctionThread(inout method, memberAttributes.thread, false);
+      method.condition = copy memberAttributes.conditionExpression;
       method.overrideMethod = isOverride;
       applyOptimizationMark(inout method, optimization);
       methods.push(method);
@@ -4225,6 +4259,7 @@ function parseAggregateDeclaration(
       }),
       visibility,
       readonlyField: aggregateReadonly || fieldReadonly,
+      condition: copy memberAttributes.conditionExpression,
       offset: field.offset,
       line: field.line,
       column: field.column,
@@ -4269,6 +4304,7 @@ function parseTraitDeclaration(
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
     const methodAttributes = try parseAttributes(tokens, inout current);
     try rejectNonThreadAttributes(methodAttributes, "a class, struct, or trait member");
+    try rejectCondition(methodAttributes, "a trait requirement; every implementor must provide it");
     const asynchronous = takeIf(tokens, inout current, TokenKind.asyncKeyword);
     let method = try parseFunctionDeclaration(
       tokens,
@@ -4381,6 +4417,22 @@ function programMark(
   });
 }
 
+// Ends the one-branch chain an `@if(...)` opened around the declaration
+// parsed since.
+function closeConditionBranch(
+  inout conditionals: Array<ModuleConditional>,
+  in frame: ModuleBlockFrame,
+  in end: ProgramMark
+): void {
+  let conditional = copy conditionals[frame.conditional];
+  conditional.branches.push(ModuleBranch({
+    condition: copy frame.condition,
+    start: copy frame.start,
+    end: copy end,
+  }));
+  conditionals[frame.conditional] = conditional;
+}
+
 function parseModuleCondition(in tokens: Array<Token>, inout current: usize): ExpressionSyntax throws ParserError {
   try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `if comptime`");
   const conditionStart = current;
@@ -4411,13 +4463,22 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   // functions, tests, classes, structs, and traits.
   let fileThread = "";
   let threadAttributes = false;
+  // The one-branch chain an `@if(...)` opened, closed after its declaration.
+  let pendingCondition = Option<ModuleBlockFrame>.none;
   for (const token of tokens) {
     if (token.kind == TokenKind.at) threadAttributes = true;
   }
   while (tokens[current].kind != TokenKind.eof) {
+    const here = programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums);
+    match (in pendingCondition) {
+      some(frame) => closeConditionBranch(inout conditionals, frame, here);
+      none => {}
+    }
+    pendingCondition = Option<ModuleBlockFrame>.none;
     const attributes = try parseAttributes(tokens, inout current);
     if (tokens[current].kind == TokenKind.semicolon) {
       try rejectNonThreadAttributes(attributes, "a file; a file can only be marked `@thread(main);`");
+      try rejectCondition(attributes, "a file; a file can only be marked `@thread(main);`");
     }
     if (attributes.thread.value.byteLength > 0 && tokens[current].kind == TokenKind.semicolon) {
       if (declarations.length > 0 || openBlocks.length > 0 || fileThread.byteLength > 0) {
@@ -4435,6 +4496,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     ) {
       try rejectThreadAttribute(attributes.thread, "an `if comptime` block; mark the declarations inside it");
       try rejectNonThreadAttributes(attributes, "an `if comptime` block; mark the declarations inside it");
+      try rejectCondition(attributes, "an `if comptime` block; mark the declarations inside it");
     }
     if (tokens[current].kind == TokenKind.ifKeyword) {
       const opening = snapshot(tokens[current]);
@@ -4504,6 +4566,30 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         }));
       }
       continue;
+    }
+    match (in attributes.conditionExpression) {
+      some(condition) => {
+        let parent = Option<usize>.none;
+        let parentBranch: usize = 0;
+        if (openBlocks.length > 0) {
+          const enclosing = openBlocks[openBlocks.length - 1].conditional;
+          parent = Option.some(enclosing);
+          parentBranch = conditionals[enclosing].branches.length;
+        }
+        conditionals.push(ModuleConditional({
+          branches: Array<ModuleBranch>(),
+          parent,
+          parentBranch,
+          attribute: true,
+        }));
+        pendingCondition = Option.some(ModuleBlockFrame({
+          conditional: conditionals.length - 1,
+          condition: Option.some(copy condition),
+          start: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
+          opening: copy attributes.condition.token,
+        }));
+      }
+      none => {}
     }
     let exported = false;
     if (tokens[current].kind == TokenKind.exportKeyword) {
@@ -4805,6 +4891,11 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       throw fail(tokens[current], "expected an import, export, internal, const, type, function, struct, class, trait, enum, or test declaration");
     }
+  }
+  const end = programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums);
+  match (in pendingCondition) {
+    some(frame) => closeConditionBranch(inout conditionals, frame, end);
+    none => {}
   }
   match (openBlocks.pop()) {
     some(frame) => throw fail(frame.opening, "this module-level `if comptime` block is missing its closing `}`");

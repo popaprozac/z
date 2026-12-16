@@ -1,6 +1,6 @@
 // Attribute misuses that both compilers reject with the same message.
 export const attributeMisuse: readonly (readonly [string, RegExp])[] = [
-  ["@thraed(main)\nfunction f(): void {}\n", /unknown attribute `@thraed`; the compiler attributes are `@thread`, `@abi`, and `@raw`/],
+  ["@thraed(main)\nfunction f(): void {}\n", /unknown attribute `@thraed`; the compiler attributes are `@thread`, /],
   ["@thread(main) @thread(any)\nfunction f(): void {}\n", /a declaration can have only one `@thread` attribute/],
   ["@thread(sideways)\nfunction f(): void {}\n", /`@thread` takes `main` or `any`/],
   [
