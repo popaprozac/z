@@ -5153,9 +5153,11 @@ show(...)`, and `task f()` as `task on thread.main f()`. On thread.main the
 call is direct, and `await` on a synchronous `@thread(main)` call there is an
 error (Z0701), since nothing can suspend. Synchronous code on another thread
 cannot wait for main: make the caller `async`, or queue the work with
-`tasks.schedule(thread.main, ...)`. A function value whose type is
-`@thread(main)` hops the same way when a local, parameter, or capture names it
-(native-only). The hop does not yet reach a main-isolated Objective-C method.
+`tasks.schedule(thread.main, ...)`. A main-isolated C function or
+Objective-C method hops the same way, whether Clang or a `.zd` file marks it,
+and so does a function value whose type is `@thread(main)` when a local,
+parameter, or capture names it (native-only). The hop cannot hand a
+main-isolated value back to another thread (Z0712).
 
 Native declarations use the same contract. Explicit Clang
 `swift_attr("@UIActor")` and `swift_attr("@MainActor")` facts automatically map

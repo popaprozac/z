@@ -820,7 +820,9 @@ type AnalysisState = {
   // The call an `await` or `task` is checking. When its callee needs
   // thread.main and the caller is elsewhere, the check stops (AwaitedHop) and
   // runs it as a placed call; `onMain` records a callee already satisfied.
-  hopProbe: { readonly location: SourceLocation; onMain: boolean } | null;
+  // The awaited call being probed for a hop; `object` is its callee's object, as
+  // an Objective-C class whose static method is called.
+  hopProbe: { readonly location: SourceLocation; readonly object?: SourceLocation; onMain: boolean } | null;
   // Each `await f()` or `task f()` that hops to thread.main, and the placed
   // call it becomes before code generation.
   readonly awaitedHops: Map<Expression, Extract<Expression, { kind: "executorPlacement" }>>;
@@ -9423,6 +9425,12 @@ function registerAsyncCall(
 // runs on thread.main, so it is checked again as a hop.
 class AwaitedHop {}
 
+function hopProbeOf(call: Extract<Expression, { kind: "call" }>): NonNullable<AnalysisState["hopProbe"]> {
+  return call.callee.kind === "member"
+    ? { location: call.location, object: call.callee.object.location, onMain: false }
+    : { location: call.location, onMain: false };
+}
+
 function requireMainExecutorContext(
   required: boolean,
   location: SourceLocation,
@@ -9434,7 +9442,7 @@ function requireMainExecutorContext(
   callee = false,
 ): void {
   if (!required) return;
-  if (callee && state.hopProbe?.location === location) {
+  if (callee && state.hopProbe && (state.hopProbe.location === location || state.hopProbe.object === location)) {
     if (state.executorContext !== "main") throw new AwaitedHop();
     state.hopProbe.onMain = true;
     return;
@@ -10975,7 +10983,7 @@ function inferExpressionInner(
       }
       const context = { mode: "await" as const, spawnOffset: null, calls: 0, cancellationCalls: 0 };
       const operand = expression.expression;
-      const probe = operand.kind === "call" ? { location: operand.location, onMain: false } : null;
+      const probe = operand.kind === "call" ? hopProbeOf(operand) : null;
       const previousProbe = state.hopProbe;
       state.hopProbe = probe;
       state.asyncCallContexts.push(context);
@@ -11051,7 +11059,7 @@ function inferExpressionInner(
         cancellationCalls: 0,
       };
       const previousProbe = state.hopProbe;
-      state.hopProbe = { location: operand.location, onMain: false };
+      state.hopProbe = operand.kind === "call" ? hopProbeOf(operand) : { location: operand.location, onMain: false };
       state.asyncCallContexts.push(context);
       let spawned: ValueType | null = null;
       try {
@@ -11152,6 +11160,8 @@ function inferExpressionInner(
           `Objective-C class ${JSON.stringify(objcClass.className)}`,
           fileName,
           state,
+          null,
+          true,
         );
         state.objcClassNames.set(expression.location.offset, objcClass.className);
         return `${objcClassPrefix}${objcClass.typeName}`;
@@ -14387,6 +14397,8 @@ function inferExpressionInner(
             `Objective-C method ${JSON.stringify(objcReceiverType.declaration.className)}.${JSON.stringify(method.selector)}`,
             fileName,
             state,
+            null,
+            true,
           );
           checkForeignAvailability(method.metadata, method.selector, expression.callee.location, fileName, state);
           const checkedMethod = selection.projected
@@ -19992,6 +20004,8 @@ function checkForeignFunctionCall(
       `${subject} ${JSON.stringify(target.qualifiedName)}`,
       fileName,
       state,
+      null,
+      true,
     );
     checkForeignAvailability(selected.metadata, target.qualifiedName, location, fileName, state);
     state.foreignFunctionNames.set(calleeOffset, selected.cName);
@@ -20058,6 +20072,8 @@ function checkForeignFunctionCall(
     `${subject} ${JSON.stringify(target.qualifiedName)}`,
     fileName,
     state,
+    null,
+    true,
   );
   checkForeignAvailability(selected.metadata, target.qualifiedName, location, fileName, state);
   state.foreignFunctionNames.set(calleeOffset, selected.cName);

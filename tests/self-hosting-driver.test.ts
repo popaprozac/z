@@ -7753,6 +7753,8 @@ test("carries a main-isolated class through a worker opaquely natively", () => {
     /error\[Z0711\]: method "Window\.measure" requires thread\.main executor context/);
   rejects(placed, "const kept = window;\n    const placed: usize = 5;", opaque);
   rejects(placed, "const kept = (): Window => window;\n    const placed: usize = 5;", opaque);
+  // A nested closure can outlive the worker, so even a hop inside one is not placed.
+  rejects(placed, 'const later = async (): usize => await window.measure("o");\n    const placed: usize = 5;', opaque);
   rejects("  const total = await worker;",
     "  const escaped = thread.spawn(async move (): Window => window);\n  const total = await worker;", opaque);
 }, 300_000);
@@ -7807,6 +7809,50 @@ test("runs `@thread(main)` function values on thread.main and carries them throu
   rejects(parameterHop,
     `struct Holder {\n  operation: Publish;\n}\n\nasync function runHeld(holder: Holder): i32 {\n  return await holder.operation(40);\n}\n\n${parameterHop}`,
     /error\[Z0700\]: a call through a function value held in a field or element cannot run on thread\.main from another thread yet/);
+}, 300_000);
+
+test("hops `await` of main-only Objective-C and C calls to thread.main natively", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8", env: foreignAdapterEnvironment });
+
+  // Clang's `swift_attr("@UIActor")` and the `.zd` `on thread.main` both mark
+  // a C function or Objective-C method main-only; `await` runs it there.
+  // executor-affinity.m answers -1000 from a main-only call reached off main.
+  const emit = native("emit", resolve(fixtures, "foreign-awaited-hop.zs"));
+  assert.equal(emit.status, 0, emit.stderr);
+  const program = resolve(directory, "foreign-awaited-hop.m");
+  writeFileSync(program, emit.stdout);
+  const executable = resolve(directory, "foreign-awaited-hop");
+  const build = spawnSync("xcrun", [
+    "clang", "-fobjc-arc", "-x", "objective-c", program, resolve(fixtures, "executor-affinity.m"),
+    "-I", fixtures, "-framework", "Foundation", "-framework", "CoreFoundation", "-o", executable,
+  ], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  assert.equal(spawnSync(executable, { encoding: "utf8", timeout: 30_000 }).status, 0);
+
+  const project = resolve(directory, "foreign-hop-misuse");
+  mkdirSync(project, { recursive: true });
+  for (const name of ["executor-affinity.h", "executor-affinity.h.zd"]) {
+    writeFileSync(resolve(project, name), readFileSync(resolve(fixtures, name), "utf8"));
+  }
+  const misuse = resolve(project, "main.zs");
+  const rejects = (body: string, expected: RegExp): void => {
+    const source = `import native from "executor-affinity.h";\nimport { thread } from "std/thread";\n\n@thread(main)\nasync function main(): i32 {\n  const worker = thread.spawn(async (): isize => {\n    ${body}\n  });\n  return (await worker) > 0 ? 0 : 1;\n}\n`;
+    writeFileSync(misuse, source);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  };
+  // Without `await`, a worker cannot call a main-only C function.
+  rejects("return native.z_annotated_main_only(1);", /error\[Z0711\]: function "z_annotated_main_only" requires thread\.main executor context/);
+  rejects("return native.z_main_only(1);", /error\[Z0711\]: function "z_main_only" requires thread\.main executor context/);
+  // A hop cannot hand main-isolated identity back to the worker.
+  rejects(
+    "const object = await native.ZAnnotatedMainObject.shared();\n    return 1;",
+    /error\[Z0712\]: executor placement cannot return main-isolated type "native\.ZAnnotatedMainObject" to a non-main continuation/,
+  );
 }, 300_000);
 
 test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively", () => {

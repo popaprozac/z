@@ -43,7 +43,7 @@ function launch(title: String, skip: boolean): Task<usize> {
 async function main(): i32 {
   const window = new Window("main");
   const worker = thread.spawn(async move (): usize => {
-    const measured = await window.measure("hell");
+    const measured = await window.measure("text");
     const placed = await on thread.main window.measure("o");
     const framed = await frame(window, 10);
     return measured + placed + framed;
