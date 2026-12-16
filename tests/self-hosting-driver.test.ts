@@ -7811,6 +7811,18 @@ test("runs `@thread(main)` function values on thread.main and carries them throu
     /error\[Z0700\]: a call through a function value held in a field or element cannot run on thread\.main from another thread yet/);
 }, 300_000);
 
+test("keeps the main executor running while main waits for an async call natively", () => {
+  const { directory, driver } = standaloneDriver();
+  // Workers hop to thread.main while `main` waits for the async function and
+  // method that spawned them; a wait that drove its own executor never ran
+  // those hops and hung.
+  const source = resolve(directory, "main-wait-runs-hops.zs");
+  writeFileSync(source, readFileSync(resolve(projectRoot, "tests/fixtures/main-wait-runs-hops.zs"), "utf8"));
+  const run = spawnSync(driver, ["run", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.signal, null, "the program hung");
+  assert.equal(run.status, 0, run.stderr);
+}, 300_000);
+
 test("hops `await` of main-only Objective-C and C calls to thread.main natively", () => {
   if (process.platform !== "darwin") return;
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
