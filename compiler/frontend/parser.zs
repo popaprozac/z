@@ -2191,7 +2191,20 @@ function parsePrimaryTree(
     )
   ) {
     current = current + 1;
-    const operand = try parsePostfixTree(tokens, inout current, end, inout nodes, inout statementNodes);
+    // `await copy window.title` reads an ownership-bearing field on
+    // thread.main and copies it there.
+    let copied = Option<Token>.none;
+    if (start.kind == TokenKind.awaitKeyword && current + 1 < end && tokens[current].kind == TokenKind.identifier
+      && tokens[current].text == "copy" && tokens[current + 1].kind == TokenKind.identifier) {
+      copied = Option.some(snapshot(tokens[current]));
+      current = current + 1;
+    }
+    let operand = try parsePostfixTree(tokens, inout current, end, inout nodes, inout statementNodes);
+    match (in copied) {
+      some(token) => operand = pushExpressionNode(inout nodes, ExpressionKind.unaryExpression, "copy",
+        Array<usize>(operand), Array<String>(), token);
+      none => {}
+    }
     let children = Array<usize>();
     children.push(operand);
     let expressionKind = ExpressionKind.weakExpression;

@@ -116,7 +116,7 @@ import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies } from "./native-lowerability.zs";
-import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -26931,7 +26931,8 @@ function liftedMainHopDeclaration(
 // checked call resolution still types it; it runs on the main executor, so a
 // main-affine `f` starts there. An awaited hop `await f(...)` takes its
 // arguments as parameters instead, which its caller evaluates before it hops
-// (lowerMainHop): the body passes those to `f`.
+// (lowerMainHop): the body passes those to `f`. An awaited field read such as
+// `await copy window.title` has the body `return copy window.title;`.
 function liftedMainHopCallDeclaration(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -26966,7 +26967,12 @@ function liftedMainHopCallDeclaration(
   let modes = Array<String>();
   let types = Array<String>();
   const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, call);
-  if (resolutionIndex < evidence.callResolutions.length) {
+  if (isPlacedFieldRead(tree, call)) {
+    returnType = match (resolvedExpressionTypeName(evidence, tree, call)) {
+      some(found) => found;
+      none => throw "native awaited field read lost its checked type";
+    };
+  } else if (resolutionIndex < evidence.callResolutions.length) {
     asynchronous = evidence.callResolutions[resolutionIndex].asynchronous;
     returnType = copy evidence.callResolutions[resolutionIndex].returnType;
     errorName = copy evidence.callResolutions[resolutionIndex].errorType;
