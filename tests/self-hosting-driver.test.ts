@@ -7696,6 +7696,17 @@ test("runs `await f()` of a `@thread(main)` function on thread.main natively", (
   );
 }, 300_000);
 
+test("hops from a worker spawned inside a closure scheduled on thread.main natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "scheduled-spawn-hop-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-scheduled-spawn-hop.zs"), "utf8"));
+  const run = spawnSync(driver, ["run", program], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "persisted 17\n");
+}, 300_000);
+
 test("carries a main-isolated class through a worker opaquely natively", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "main-identity-crossing-project");

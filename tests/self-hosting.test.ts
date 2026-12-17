@@ -3778,13 +3778,14 @@ async function main(): i32 {
         assert.equal(result.status, 0, `${command}: ${result.stderr}`);
       }
     }
-    // The nested form has no frame to own the child natively yet.
+    // Natively, a task must be started directly in the thread.spawn closure.
     writeFileSync(input, accepted[1]);
     const nested = spawnSync(process.execPath, [cli, "self-host-emit", input], {
       encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.notEqual(nested.status, 0);
-    assert.match(nested.stderr, /:9:11: error\[Z0700\]: native yield-frame local "nested" requires supported owned frame storage/);
+    assert.match(nested.stderr,
+      /:10:7: error\[Z0700\]: .*inside a closure nested in a worker is not executable in the native compiler yet/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

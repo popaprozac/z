@@ -10,11 +10,9 @@ import {
   emitModulesC,
   emitTestModulesC,
 } from "../frontend/c-emitter.zs";
-import { fillDefaultArguments, lowerModules } from "../frontend/lowering-ir.zs";
-import { foldCompileTimeBranches } from "../frontend/comptime.zs";
+import { lowerModules, prepareCheckedModules } from "../frontend/lowering-ir.zs";
 import { emitProgramMetadata } from "../frontend/program-metadata.zs";
-import { validateNativeLowerability } from "../frontend/native-lowerability.zs";
-import { blockPlacingWorkers, programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
+import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import {
   decodeRawForeignDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
@@ -473,12 +471,8 @@ function loadProject(
     };
     graph = adaptedGraph;
   }
-  // The build mode decides each `build.<fact>` and keeps only the live branch
-  // of each `if comptime`, so neither lowerability nor lowering sees the other.
-  foldCompileTimeBranches(inout modules, graph, release);
-  blockPlacingWorkers(inout modules);
-  const lowerabilityOutcome = attempt validateNativeLowerability(modules, graph);
-  match (lowerabilityOutcome) {
+  const preparedOutcome = attempt prepareCheckedModules(inout modules, graph, release);
+  match (preparedOutcome) {
     success => {}
     failure(error) => {
       const sourceOutcome = attempt fs.readText(error.path);
@@ -539,9 +533,6 @@ function loadProject(
       config.includeDirectories.push(copy directory);
     }
   }
-  // Checked calls that leave off defaulted arguments get their defaults'
-  // calls in place, so lowering sees every argument.
-  fillDefaultArguments(inout modules, graph);
   return NativeProject({
     entryPath: canonicalEntry,
     config,
