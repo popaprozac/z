@@ -36,9 +36,10 @@ async function produce(fail: boolean, input: Message): Message throws Failure {
   return input;
 }
 
+@thread(main)
 async function startup(
   early: boolean, fail: boolean, input: Message
-): Message throws Failure on thread.main {
+): Message throws Failure {
   const startupSentinel = Guard({ name: "before" });
   if (early) return try await produce(fail, copy input);
   const later = Guard({ name: "later" });
@@ -56,7 +57,8 @@ function inspect(result: Result<Message, Failure>, fail: boolean): i32 {
   };
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const producer = new Producer({});
   const early = attempt await startup(true, false, Message({ text: "owned" }));
   const late = attempt await startup(false, false, Message({ text: "owned" }));

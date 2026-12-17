@@ -383,7 +383,8 @@ A whole function can use native source without repeating its declared
 contract:
 
 ```z
-function nativeCount(input: i32): i32 = raw cpp {
+@raw(cpp)
+function nativeCount(input: i32): i32 {
   return static_cast<int32_t>(input);
 }
 ```

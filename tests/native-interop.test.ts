@@ -273,7 +273,8 @@ test("emits functions and direct imported C calls", () => {
 
 test("exports checked scalar Z functions through a stable C ABI", () => {
   const source = `
-    export c function z_math_add(left: i32, right: i32): i32 {
+    @abi(c)
+    export function z_math_add(left: i32, right: i32): i32 {
       return left + right;
     }
 
@@ -323,13 +324,16 @@ test("exports checked scalar Z functions through a stable C ABI", () => {
   const libraryModule = resolve(moduleDirectory, "math.zs");
   const entryModule = resolve(moduleDirectory, "entry.zs");
   writeFileSync(libraryModule, `
-    export c function z_module_add(left: i32, right: i32): i32 {
+    @abi(c)
+    export function z_module_add(left: i32, right: i32): i32 {
       return left + right;
     }
   `);
   writeFileSync(entryModule, `
     import { z_module_add } from "./math.zs";
-    export c function z_module_answer(): i32 {
+
+    @abi(c)
+    export function z_module_answer(): i32 {
       return z_module_add(20, 22);
     }
   `);
@@ -345,7 +349,9 @@ test("exports checked scalar Z functions through a stable C ABI", () => {
 
   writeFileSync(resolve(moduleDirectory, "duplicate.zs"), `
     import { z_module_add as importedAdd } from "./math.zs";
-    export c function z_module_add(): i32 { return 0; }
+
+    @abi(c)
+    export function z_module_add(): i32 { return 0; }
   `);
   const duplicate = resolve(moduleDirectory, "duplicate.zs");
   assert.throws(
@@ -356,21 +362,25 @@ test("exports checked scalar Z functions through a stable C ABI", () => {
 
 test("exports checked C-layout structs by value", () => {
   const source = `
-    c struct Point {
+    @abi(c)
+    struct Point {
       x: f64;
       y: f64;
     }
 
-    c struct Segment {
+    @abi(c)
+    struct Segment {
       start: Point;
       end: Point;
     }
 
-    export c function z_point_translate(point: Point, dx: f64, dy: f64): Point {
+    @abi(c)
+    export function z_point_translate(point: Point, dx: f64, dy: f64): Point {
       return Point({ x: point.x + dx, y: point.y + dy });
     }
 
-    export c function z_segment_end(segment: Segment): Point {
+    @abi(c)
+    export function z_segment_end(segment: Segment): Point {
       return segment.end;
     }
   `;
@@ -418,10 +428,13 @@ test("exports checked C-layout structs by value", () => {
 
   assert.throws(
     () => compileToNative(`
-      c struct Invalid {
+      @abi(c)
+      struct Invalid {
         value: String;
       }
-      export c function z_invalid(value: Invalid): void {}
+
+      @abi(c)
+      export function z_invalid(value: Invalid): void {}
     `, "invalid-c-struct.zs", { requireMain: false }),
     /C-layout field type "String" does not have a C representation/,
   );
@@ -434,12 +447,14 @@ test("rejects duplicate public C names across linked modules and declaration kin
   const duplicateTypes = resolve(directory, "duplicate-types.zs");
   const functionCollision = resolve(directory, "function-collision.zs");
   writeFileSync(first, `
-    export c struct Shared {
+    @abi(c)
+    export struct Shared {
       value: i32;
     }
   `);
   writeFileSync(second, `
-    export c struct Shared {
+    @abi(c)
+    export struct Shared {
       value: i32;
     }
   `);
@@ -458,7 +473,9 @@ test("rejects duplicate public C names across linked modules and declaration kin
 
   writeFileSync(functionCollision, `
     import { Shared } from "./first.zs";
-    export c function Shared(): i32 {
+
+    @abi(c)
+    export function Shared(): i32 {
       return 42;
     }
   `);
@@ -474,13 +491,15 @@ test("rejects duplicate public C names across linked modules and declaration kin
 
 test("exports fixed-representation C enums as checked scalar values", () => {
   const source = `
-    c enum Status: i32 {
+    @abi(c)
+    enum Status: i32 {
       ready,
       busy,
       stopped,
     }
 
-    c struct Report {
+    @abi(c)
+    struct Report {
       status: Status;
       code: i32;
     }
@@ -493,12 +512,14 @@ test("exports fixed-representation C enums as checked scalar values", () => {
       };
     }
 
-    export c function z_next_status(status: Status): Status {
+    @abi(c)
+    export function z_next_status(status: Status): Status {
       if (statusCode(status) == 20) return Status.busy;
       return Status.stopped;
     }
 
-    export c function z_status_report(status: Status): Report {
+    @abi(c)
+    export function z_status_report(status: Status): Report {
       return Report({ status, code: statusCode(status) });
     }
   `;
@@ -546,22 +567,23 @@ test("exports fixed-representation C enums as checked scalar values", () => {
   assert.equal(result.status, 0, result.stderr);
 
   assert.throws(
-    () => compileToNative("c enum Invalid { ready }", "invalid-c-enum.zs", { requireMain: false }),
+    () => compileToNative("@abi(c)\nenum Invalid { ready }", "invalid-c-enum.zs", { requireMain: false }),
     /expected `:` before a C enum representation type/,
   );
   assert.throws(
-    () => compileToNative("c enum Invalid: f64 { ready }", "invalid-c-enum.zs", { requireMain: false }),
+    () => compileToNative("@abi(c)\nenum Invalid: f64 { ready }", "invalid-c-enum.zs", { requireMain: false }),
     /requires a fixed integer representation/,
   );
   assert.throws(
-    () => compileToNative("c enum Invalid: i32 { ready i32 }", "invalid-c-enum.zs", { requireMain: false }),
+    () => compileToNative("@abi(c)\nenum Invalid: i32 { ready i32 }", "invalid-c-enum.zs", { requireMain: false }),
     /cannot carry a payload/,
   );
 });
 
 test("checks the first C-export ABI tier and its editor surface", () => {
   const unsupported = `
-    export c function z_name(): String {
+    @abi(c)
+    export function z_name(): String {
       return "unsupported";
     }
   `;
@@ -578,7 +600,7 @@ test("checks the first C-export ABI tier and its editor surface", () => {
     /C-exported function cannot be async/,
   );
   for (const reserved of ["double", "namespace"]) {
-    const reservedSource = `export c function ${reserved}(): i32 { return 42; }`;
+    const reservedSource = `@abi(c)\nexport function ${reserved}(): i32 { return 42; }`;
     assert.throws(
       () => compileToNative(
         reservedSource,
@@ -604,18 +626,18 @@ test("checks the first C-export ABI tier and its editor surface", () => {
     assert.doesNotMatch(native.stderr, /errors generated|expected identifier/);
   }
 
-  const source = "export c function z_value(): i32 { return 42; }";
+  const source = "@abi(c)\nexport function z_value(): i32 { return 42; }";
   const completionSource = "export c";
   assert.equal(
     completions(completionSource, "export-completion.zs", completionSource.length)
       .find((item) => item.label === "c")?.detail,
     "declare a checked public C ABI function or C-layout value type",
   );
-  const cOffset = source.indexOf("c function");
+  const cOffset = source.indexOf("@abi(c)\nfunction");
   assert.match(hover(source, "export-hover.zs", cOffset)?.contents.value ?? "", /checked C ABI contract/);
-  const layoutSource = "c struct Point { x: i32; }";
+  const layoutSource = "@abi(c)\nstruct Point { x: i32; }";
   assert.match(hover(layoutSource, "layout-hover.zs", 0)?.contents.value ?? "", /C ABI contract/);
-  const enumLayoutSource = "c enum Status: i32 { ready }";
+  const enumLayoutSource = "@abi(c)\nenum Status: i32 { ready }";
   assert.match(hover(enumLayoutSource, "enum-layout-hover.zs", 0)?.contents.value ?? "", /C ABI contract/);
   const grammar = readFileSync(resolve(projectRoot, "editors/vscode/syntaxes/z.tmLanguage.json"), "utf8");
   assert.match(grammar, /export\\\\s\)c/);
@@ -646,11 +668,13 @@ test("checks the first C-export ABI tier and its editor surface", () => {
   const executorBound = compileToNative(`
     import { thread } from "std/thread";
 
-    class MainIdentity on thread.main {
+    @thread(main)
+    class MainIdentity {
       value: i32;
     }
 
-    export c function zanswer_affinity_marker(): i32 { return 42; }
+    @abi(c)
+    export function zanswer_affinity_marker(): i32 { return 42; }
   `, entry);
   assert.match(executorBound.header ?? "", /#define ZANSWER_RUNTIME_REQUIRES_ENQUEUE_RELEASE 1/);
   assert.match(executorBound.header ?? "", /#define ZANSWER_RUNTIME_REQUIRES_MAIN_THREAD 1/);
@@ -667,14 +691,14 @@ test("checks the first C-export ABI tier and its editor surface", () => {
   assert.equal(compileExecutorBound.status, 0, compileExecutorBound.stderr);
   assert.throws(
     () => compileToNative(
-      "export c function zanswer_runtime_shutdown(): i32 { return 0; }",
+      "@abi(c)\nexport function zanswer_runtime_shutdown(): i32 { return 0; }",
       entry,
     ),
     /collides with the generated runtime contract for target "zanswer"/,
   );
   assert.throws(
     () => compileToNative(
-      "export c function zanswer_runtime_is_main_thread(): i32 { return 0; }",
+      "@abi(c)\nexport function zanswer_runtime_is_main_thread(): i32 { return 0; }",
       entry,
     ),
     /collides with the generated runtime contract for target "zanswer"/,
@@ -829,7 +853,7 @@ test("requires an explicit cleanup-bearing library runtime root", () => {
     },
   }));
 
-  const missing = "export c function z_answer(): i32 { return 42; }\n";
+  const missing = "@abi(c)\nexport function z_answer(): i32 { return 42; }\n";
   writeFileSync(entry, missing);
   assert.throws(
     () => compileToNative(missing, entry),
@@ -838,7 +862,8 @@ test("requires an explicit cleanup-bearing library runtime root", () => {
 
   const scalar = [
     "function initializeRuntime(): i32 { return 42; }",
-    "export c function z_answer(): i32 { return 42; }",
+    "@abi(c)",
+    "export function z_answer(): i32 { return 42; }",
     "",
   ].join("\n");
   writeFileSync(entry, scalar);
@@ -852,7 +877,8 @@ test("requires an explicit cleanup-bearing library runtime root", () => {
     "function initializeRuntime(value: i32): RuntimeRoot {",
     "  return new RuntimeRoot({ value });",
     "}",
-    "export c function z_answer(): i32 { return 42; }",
+    "@abi(c)",
+    "export function z_answer(): i32 { return 42; }",
     "",
   ].join("\n");
   writeFileSync(entry, parameter);
@@ -968,7 +994,9 @@ test("checks raw native boundary capabilities and supported representations", ()
 
   const throwing = `
     struct NativeError { code: i32; }
-    function operation(): i32 throws NativeError = raw c { return 42; }
+
+    @raw(c)
+    function operation(): i32 throws NativeError { return 42; }
     function main(): i32 { return 0; }
   `;
   assert.throws(
@@ -986,7 +1014,8 @@ test("checks raw native boundary capabilities and supported representations", ()
   );
 
   const genericRaw = `
-    function operation<T>(value: T): i32 = raw c { return 42; }
+    @raw(c)
+    function operation<T>(value: T): i32 { return 42; }
     function main(): i32 { return 0; }
   `;
   assert.throws(
@@ -997,7 +1026,9 @@ test("checks raw native boundary capabilities and supported representations", ()
   const rawMethod = `
     struct Counter {
       value: i32;
-      function read(): i32 = raw c { return 42; }
+
+      @raw(c)
+      function read(): i32 { return 42; }
     }
     function main(): i32 { return 0; }
   `;
@@ -1122,7 +1153,8 @@ test("provides raw-boundary completion, hover, and syntax highlighting vocabular
   });
 
   const nativeBody = `
-    function operation(): i32 = raw c {
+    @raw(c)
+    function operation(): i32 {
       int rawOnlyName = 42;
       if (rawOnlyName > 0) {
         rawOnlyName -= 1;
@@ -1145,7 +1177,8 @@ test("provides raw-boundary completion, hover, and syntax highlighting vocabular
 
 test("selects native dialects for raw bodies and preserves executor affinity", () => {
   const cpp = `
-    function operation(): i32 = raw cpp {
+    @raw(cpp)
+    function operation(): i32 {
       return static_cast<int32_t>(42);
     }
     function main(): i32 { return operation() - 42; }
@@ -1154,7 +1187,10 @@ test("selects native dialects for raw bodies and preserves executor affinity", (
 
   const objc = `
     import { thread } from "std/thread";
-    function operation(): i32 on thread.main = raw objc {
+
+    @thread(main)
+    @raw(objc)
+    function operation(): i32 {
       return 42;
     }
     function main(): i32 { return operation() - 42; }
@@ -3045,7 +3081,8 @@ test("owns arbitrary-thread native callback environments atomically and checks c
     import { thread } from "std/thread";
 
     class Application {
-      published: i32 on thread.main;
+      @thread(main)
+      published: i32;
     }
 
     const application = Once<Application>();
@@ -3054,7 +3091,8 @@ test("owns arbitrary-thread native callback environments atomically and checks c
       return application.get();
     }
 
-    function main(): i32 on thread.main {
+    @thread(main)
+    function main(): i32 {
       callbacks.z_start_any_thread_callback(
         42,
         move (value): i32 => {

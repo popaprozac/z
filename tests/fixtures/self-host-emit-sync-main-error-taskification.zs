@@ -10,21 +10,23 @@ function checkedValue(value: i32): i32 throws OperationError {
 }
 
 readonly class Service {
-  function update(value: i32): i32 throws OperationError on thread.main {
+  @thread(main)
+  function update(value: i32): i32 throws OperationError {
     const id = try checkedValue(value);
     return id + 1;
   }
 }
 
+@thread(main)
 async function callUpdateOnMain(
   service: Service,
   value: i32
-): i32 throws OperationError on thread.main {
+): i32 throws OperationError {
   return try service.update(value);
 }
 
 async function dispatch(service: Service, value: i32): i32 {
-  const called = attempt await on thread.main callUpdateOnMain(
+  const called = attempt await callUpdateOnMain(
     move service,
     value
   );
@@ -34,7 +36,8 @@ async function dispatch(service: Service, value: i32): i32 {
   };
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const service = new Service({});
   const result = await dispatch(move service, -1);
   return result - 14;

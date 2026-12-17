@@ -14,10 +14,11 @@ async function buildStatus(value: i32, shouldFail: boolean): i32 throws WorkErro
   return value;
 }
 
+@thread(main)
 async function buildMainStatus(
   value: i32,
   shouldFail: boolean
-): i32 throws WorkError on thread.main {
+): i32 throws WorkError {
   await delay(1);
   if (shouldFail) {
     throw WorkError({ code: value });

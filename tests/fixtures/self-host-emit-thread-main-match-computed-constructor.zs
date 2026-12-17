@@ -10,7 +10,8 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function publish(): String on thread.main {
+@thread(main)
+async function publish(): String {
   match (Route.publish(duplicate("computed constructor"))) {
     publish(value) => {
       const before = value.byteLength;
@@ -24,9 +25,10 @@ async function publish(): String on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): String => {
-    return await on thread.main publish();
+    return await publish();
   });
   const result = await worker;
   return result == "computed constructor" ? 0 : 1;

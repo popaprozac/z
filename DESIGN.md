@@ -1765,16 +1765,19 @@ because `private` is correctly limited to the declaring aggregate.
 The spelling is `internal`:
 
 ```z
-export readonly class WindowManager on thread.main {
+@thread(main)
+export readonly class WindowManager {
+  @thread(main)
   function create(
     inout this,
     options: WindowOptions
-  ): Window throws WindowError on thread.main;
+  ): Window throws WindowError;
 
+  @thread(main)
   internal function showWindow(
     inout this,
     in id: String
-  ): void on thread.main;
+  ): void;
 }
 
 internal struct WindowRecord {
@@ -1845,13 +1848,15 @@ not a relaxation of module `const`:
 import { Once } from "std/sync";
 import { thread } from "std/thread";
 
-class Application on thread.main {
+@thread(main)
+class Application {
   readonly name: String;
 }
 
 const application = Once<Application>();
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const value = new Application({ name: "Notes" });
   const lifetime = application.initialize(move value);
 
@@ -2344,9 +2349,12 @@ would have no subject describing an execution effect and would add no authority.
 Declarations use the same subject-on-executor ordering:
 
 ```z
-class NotesController on thread.main { /* ... */ }
-struct WindowState on thread.main { /* ... */ }
-function updateWindow(): void on thread.main { /* ... */ }
+@thread(main)
+class NotesController { /* ... */ }
+@thread(main)
+struct WindowState { /* ... */ }
+@thread(main)
+function updateWindow(): void { /* ... */ }
 ```
 
 The declaration establishes an execution requirement while a placement block
@@ -2361,10 +2369,14 @@ the containing ARC identity:
 class Application {
   readonly name: String;
   readonly state: Mutex<ApplicationState>;
-  window: AppKit.NSWindow on thread.main;
+
+  @thread(main)
+  window: AppKit.NSWindow;
 
   function revision(): i32 { /* may run on any thread through state */ }
-  function showWindow(): void on thread.main { /* may access window */ }
+
+  @thread(main)
+  function showWindow(): void { /* may access window */ }
 }
 ```
 
@@ -2437,8 +2449,8 @@ const task = task on thread.main
 A committed follow-up makes placement orthogonal to a direct function call:
 
 ```z
-const loading = task on thread.main load(model);
-const value = try await on thread.main refresh(inout state);
+const loading = task load(model);
+const value = try await refresh(inout state);
 ```
 
 The callee's argument list is already the capability boundary, so direct placed
@@ -2617,7 +2629,8 @@ visibility and the accepted `export c function` qualifier for implementations
 that deliberately enter the global C ABI:
 
 ```z
-export c function z_math_add(left: i32, right: i32): i32 {
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
   return left + right;
 }
 ```

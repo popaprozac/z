@@ -23,7 +23,8 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function publish(pending: PendingPublish): Published on thread.main {
+@thread(main)
+async function publish(pending: PendingPublish): Published {
   await delay(1);
   console.log(`completed ${pending.message}`);
   return Published({
@@ -33,12 +34,13 @@ async function publish(pending: PendingPublish): Published on thread.main {
 }
 
 async function invoke(pending: PendingPublish): i32 {
-  const published = await on thread.main publish(pending);
+  const published = await publish(pending);
   console.log(`observed ${published.message}`);
   return published.code == 42 ? 0 : 1;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   return await invoke(PendingPublish({
     message: duplicate("free local publish"),
   }));

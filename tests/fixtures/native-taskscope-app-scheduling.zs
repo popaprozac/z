@@ -17,7 +17,8 @@ class Owner {
   constructor() { this.tasks = new TaskScope(); }
 }
 
-class Slot on thread.main {
+@thread(main)
+class Slot {
   text: String;
   constructor() { this.text = ""; }
 }
@@ -28,7 +29,8 @@ async function fetchName(id: i32): String throws String {
   return "Ada";
 }
 
-async function loadName(slot: Slot, id: i32): void on thread.main {
+@thread(main)
+async function loadName(slot: Slot, id: i32): void {
   const loaded = attempt await fetchName(id);
   match (loaded) {
     success(name) => slot.text = name;
@@ -37,11 +39,13 @@ async function loadName(slot: Slot, id: i32): void on thread.main {
 }
 
 // A callable that runs on main may be captured into work scheduled from main.
-function spawnIn(tasks: TaskScope, work: async () => void on thread.main): void on thread.main {
+@thread(main)
+function spawnIn(tasks: TaskScope, work: @thread(main) async () => void): void {
   tasks.schedule(thread.main, async move (): void => await work());
 }
 
-function press(tasks: TaskScope, slot: Slot, id: i32): void on thread.main {
+@thread(main)
+function press(tasks: TaskScope, slot: Slot, id: i32): void {
   spawnIn(tasks, async move (): void => await loadName(slot, id));
 }
 

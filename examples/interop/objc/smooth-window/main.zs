@@ -18,7 +18,8 @@ function interpolateFrame(start: AppKit.NSRect, target: AppKit.NSRect, progress:
   );
 }
 
-function invalidateDisplay(in link: QuartzCore.CADisplayLink | null): void on thread.main {
+@thread(main)
+function invalidateDisplay(in link: QuartzCore.CADisplayLink | null): void {
   if (link != null) link.invalidate();
 }
 
@@ -31,7 +32,8 @@ function equalSizes(left: AppKit.NSRect, right: AppKit.NSRect): boolean {
   return left.size.width == right.size.width && left.size.height == right.size.height;
 }
 
-function createDisplay(in window: SmoothWindow): QuartzCore.CADisplayLink on thread.main {
+@thread(main)
+function createDisplay(in window: SmoothWindow): QuartzCore.CADisplayLink {
   const link = window.displayLinkWithTarget(window, selector: objc.selector(SmoothWindow.onDisplay));
   const screen = window.screen;
   if (screen != null) {
@@ -45,7 +47,8 @@ function createDisplay(in window: SmoothWindow): QuartzCore.CADisplayLink on thr
 }
 
 // An integration probe, not yet Zapp's production window implementation.
-class SmoothWindow extends AppKit.NSWindow on thread.main {
+@thread(main)
+class SmoothWindow extends AppKit.NSWindow {
   private displayLink: QuartzCore.CADisplayLink | null;
   private startFrame: AppKit.NSRect;
   private targetFrame: AppKit.NSRect;

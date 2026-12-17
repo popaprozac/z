@@ -42,9 +42,10 @@ readonly class ServiceRouter {
   }
 }
 
+@thread(main)
 async function publish(
   response: RoutedResponse
-): PublishedResponse on thread.main {
+): PublishedResponse {
   console.log(`published ${response.message}`);
   return PublishedResponse({
     code: 42,
@@ -57,12 +58,13 @@ async function handle(
   request: ServiceRequest
 ): i32 {
   const routed = await router.route(in request);
-  const published = await on thread.main publish(routed);
+  const published = await publish(routed);
   console.log(`observed ${published.message}`);
   return published.code == 42 ? 0 : 1;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const router = new ServiceRouter({ prefix: duplicate("routed ") });
   return await handle(
     router,

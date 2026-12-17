@@ -224,7 +224,7 @@ not expose a Promise or Future wrapper in their signatures.
 The call may be statically named or stored in an async function value:
 
 ```z
-type Loader = async (id: i32) => String throws LoadError on thread.any;
+type Loader = @thread(any) async (id: i32) => String throws LoadError;
 
 async function loadLater(in loader: Loader): String throws LoadError {
   const loading = task loader(42);
@@ -367,7 +367,7 @@ contract:
 ```z
 import { thread } from "std/thread";
 
-type Handler = (in message: Message) => i32 on thread.any;
+type Handler = @thread(any) (in message: Message) => i32;
 
 readonly class Router {
   readonly handlers: readonly Map<String, Handler>;
@@ -387,7 +387,7 @@ work:
 
 ```z
 type AsyncHandler =
-  async (in message: Message) => Reply throws RouteError on thread.any;
+  @thread(any) async (in message: Message) => Reply throws RouteError;
 
 const handler: AsyncHandler = async move (in message) => {
   return try await route(in message);

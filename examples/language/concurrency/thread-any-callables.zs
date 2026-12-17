@@ -7,7 +7,7 @@ struct Message {
   value: i32;
 }
 
-export type Handler = (in message: Message) => i32 on thread.any;
+export type Handler = @thread(any) (in message: Message) => i32;
 
 readonly class Offset {
   readonly value: i32;
@@ -25,7 +25,8 @@ readonly class Router {
   }
 }
 
-function increment(in message: Message): i32 on thread.any {
+@thread(any)
+function increment(in message: Message): i32 {
   return message.value + 1;
 }
 

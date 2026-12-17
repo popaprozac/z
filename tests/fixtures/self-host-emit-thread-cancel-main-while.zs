@@ -10,7 +10,8 @@ struct LoopResource {
   }
 }
 
-async function publish(): i32 on thread.main {
+@thread(main)
+async function publish(): i32 {
   let iteration = 0;
   while (iteration < 2) {
     iteration = iteration + 1;
@@ -22,9 +23,10 @@ async function publish(): i32 on thread.main {
   return iteration;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
-    return await on thread.main publish();
+    return await publish();
   });
   sleep(10);
   await worker.cancel();

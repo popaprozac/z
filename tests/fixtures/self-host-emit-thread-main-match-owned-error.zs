@@ -19,9 +19,10 @@ enum Route {
   idle,
 }
 
+@thread(main)
 async function publish(
   route: Route
-): i32 throws PublishError on thread.main {
+): i32 throws PublishError {
   match (route) {
     fail(payload) => {
       const code = payload.id;
@@ -34,11 +35,12 @@ async function publish(
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 throws PublishError => {
     const payload = MatchPayload({ id: 42 });
     const route = Route.fail(move payload);
-    return try await on thread.main publish(move route);
+    return try await publish(move route);
   });
   const result = attempt await worker;
   return match (result) {

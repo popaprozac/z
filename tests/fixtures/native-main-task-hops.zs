@@ -22,7 +22,7 @@ async function main(): i32 {
     task on thread.main {
       console.log(`${label} block ${answer}`);
     }
-    task on thread.main announce(answer);
+    task announce(answer);
     return answer;
   });
   const firstValue = await first;

@@ -14,7 +14,8 @@ const rejectedCases: [string, string, RegExp][] = [
     function offMain(): i32 { const counter = new AsyncCounter(1); return counter.value(); }
   `, /construction.*thread.main|thread.main.*construction/],
   ["opaque worker capture", source + `
-    async function workerCapture(): i32 on thread.main {
+    @thread(main)
+    async function workerCapture(): i32 {
       const counter = new AsyncCounter(1);
       const work = thread.spawn(async move (): i32 => {
         return await on thread.main using (in counter) { select counter.value(); };

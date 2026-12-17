@@ -4,7 +4,8 @@ import { thread } from "std/thread";
 import { delay } from "std/time";
 import { TaskScope } from "std/async";
 
-class AsyncCounter extends native.ZSubclassFixture on thread.main {
+@thread(main)
+class AsyncCounter extends native.ZSubclassFixture {
   private total: i32;
   private label: String;
   private pending: native.ZSubclassStoredResource | null;
@@ -29,43 +30,50 @@ struct CounterOwner {
   counter: AsyncCounter;
 }
 
-async function delayedWrapped(): i32 on thread.main {
+@thread(main)
+async function delayedWrapped(): i32 {
   const owner = CounterOwner({ counter: new AsyncCounter(42) });
   await delay(1);
   return owner.counter.value() - 42;
 }
 
-async function observe(counter: AsyncCounter): i32 on thread.main {
+@thread(main)
+async function observe(counter: AsyncCounter): i32 {
   await delay(1);
   return counter.value();
 }
 
-async function delayedLocal(): i32 on thread.main {
+@thread(main)
+async function delayedLocal(): i32 {
   const counter = new AsyncCounter(40);
   await delay(1);
   if (counter.forward(null, 2) != 42) return 1;
   return 0;
 }
 
-async function exercise(): i32 on thread.main {
+@thread(main)
+async function exercise(): i32 {
   const counter = new AsyncCounter(42);
   const result = await observe(counter);
   if (result != 42) return 2;
   return 0;
 }
 
-async function linger(): void on thread.main {
+@thread(main)
+async function linger(): void {
   const counter = new AsyncCounter(7);
   await delay(1000);
   const value = counter.value();
 }
 
-async function hold(counter: AsyncCounter): void on thread.main {
+@thread(main)
+async function hold(counter: AsyncCounter): void {
   await delay(1000);
   const value = counter.value();
 }
 
-async function cancelBeforePoll(): i32 on thread.main {
+@thread(main)
+async function cancelBeforePoll(): i32 {
   const updates = new TaskScope();
   const counter = new AsyncCounter(42);
   const control = updates.schedule(thread.main, async move (): void => await hold(counter));
@@ -74,13 +82,15 @@ async function cancelBeforePoll(): i32 on thread.main {
   return control.accepted && requested ? 0 : 11;
 }
 
-async function failOwned(): i32 throws i32 on thread.main {
+@thread(main)
+async function failOwned(): i32 throws i32 {
   const counter = new AsyncCounter(9);
   await delay(1);
   throw counter.value();
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   native.z_subclass_catch_abort();
   const wrapped = await delayedWrapped();
   if (wrapped != 0) return wrapped;

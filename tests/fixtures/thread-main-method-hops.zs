@@ -63,14 +63,14 @@ class Launcher {
 
   async function placed(value: i32): i32 {
     let total: i32 = 0;
-    total = await on thread.main publish(value);
+    total = await publish(value);
     return total;
   }
 
   @thread(main)
   async function onMain(): i32 {
     let total: i32 = 0;
-    total = await on thread.main publish(this.base);
+    total = await publish(this.base);
     total = await publish(total);
     return total;
   }
@@ -112,9 +112,9 @@ class Panel {
 
   async function placed(): i32 {
     let sum: i32 = 0;
-    sum = await on thread.main publish(this.base);
-    const more = await on thread.main publish(sum);
-    return more + await on thread.main bump(sum);
+    sum = await publish(this.base);
+    const more = await publish(sum);
+    return more + await bump(sum);
   }
 
   function direct(): i32 {

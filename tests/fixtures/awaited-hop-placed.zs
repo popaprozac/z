@@ -29,17 +29,17 @@ async function confirm(value: i32): i32 {
 }
 
 async function relay(value: i32): i32 {
-  return await on thread.main confirm(value);
+  return await confirm(value);
 }
 
 @thread(main)
 async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
-    const seed = await on thread.main Counter.seed();
-    const published = await on thread.main publish(seed);
+    const seed = await Counter.seed();
+    const published = await publish(seed);
     const confirmed = await relay(published);
     async scope {
-      const child = task on thread.main confirm(confirmed);
+      const child = task confirm(confirmed);
       return await child;
     }
   });

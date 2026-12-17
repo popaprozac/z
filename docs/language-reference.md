@@ -234,13 +234,15 @@ introducing module initialization order:
 import { Once, OnceState } from "std/sync";
 import { thread } from "std/thread";
 
-class Application on thread.main {
+@thread(main)
+class Application {
   readonly name: String;
 }
 
 const application = Once<Application>();
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   if (application.state() != OnceState.empty) return 1;
   const value = new Application({ name: "Notes" });
   const lifetime = application.initialize(move value);
@@ -374,7 +376,8 @@ struct Registry { count: usize; }
 class Engine { readonly registry: Mutex<Registry>; }
 const engine = Once<Engine>();
 
-function start(): OnceLifetime<Engine> on thread.any {
+@thread(any)
+function start(): OnceLifetime<Engine> {
   return engine.initialize(new Engine({
     registry: Mutex(Registry({ count: 0 }))
   }));
@@ -574,7 +577,8 @@ unique receive operation.
 ordinary Z export:
 
 ```z
-export c function z_math_add(left: i32, right: i32): i32 {
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
   return left + right;
 }
 ```
@@ -584,7 +588,8 @@ source name from the generated header. `c struct` independently guarantees
 target C field layout while retaining ordinary Z value semantics:
 
 ```z
-c struct Point {
+@abi(c)
+struct Point {
   x: f64;
   y: f64;
 }
@@ -593,7 +598,8 @@ c struct Point {
 c enums add a mandatory scalar representation and retain exhaustive matching:
 
 ```z
-c enum Status: i32 {
+@abi(c)
+enum Status: i32 {
   ready,
   stopped,
 }
@@ -1707,9 +1713,10 @@ type states the stronger contract explicitly:
 import { thread } from "std/thread";
 
 type Handler =
-  (in message: Message) => i32 throws RouteError on thread.any;
+  @thread(any) (in message: Message) => i32 throws RouteError;
 
-function route(in message: Message): i32 throws RouteError on thread.any {
+@thread(any)
+function route(in message: Message): i32 throws RouteError {
   return message.value;
 }
 
@@ -1733,9 +1740,10 @@ ownership proof.
 A stored callable may instead preserve main-executor isolation:
 
 ```z
-type LifecycleOperation = () => i32 on thread.main;
+type LifecycleOperation = @thread(main) () => i32;
 
-function prepareWindow(): i32 on thread.main {
+@thread(main)
+function prepareWindow(): i32 {
   return 42;
 }
 
@@ -1743,7 +1751,8 @@ struct LifecycleEntry {
   start: LifecycleOperation;
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const operation: LifecycleOperation = prepareWindow;
   const entry = LifecycleEntry({ start: operation });
   return entry.start() - 42;
@@ -1763,9 +1772,9 @@ Stored async operations use the same function-type shape with an explicit
 
 ```z
 type AsyncHandler =
-  async (in invocation: ServiceInvocation) => ServiceOutcome
+  @thread(any) async (in invocation: ServiceInvocation) => ServiceOutcome
   throws ServiceError
-  on thread.any;
+;
 
 const handler: AsyncHandler = async move (in invocation) => {
   return try await dispatch(in invocation);
@@ -1893,7 +1902,7 @@ the method completes or cancellation finishes unwinding the child.
 The expression body may retain a fallible child as an ordinary result:
 
 ```z
-type Operation = async () => Result<Value, OperationError> on thread.main;
+type Operation = @thread(main) async () => Result<Value, OperationError>;
 
 const operation: Operation = async () =>
   attempt await loadValue();
@@ -2229,7 +2238,9 @@ import { thread } from "std/thread";
 
 struct Resource {
   descriptor: i32;
-  deinit on thread.any {
+
+  @thread(any)
+  deinit {
     closeDescriptor(this.descriptor);
   }
 }
@@ -4187,7 +4198,8 @@ state:
 ```z
 function measure(in run: () => i32): i32 { return run(); }
 
-function render(in box: Box): i32 on thread.main {
+@thread(main)
+function render(in box: Box): i32 {
   return measure(move (): i32 => box.get()); // Box is `on thread.main`
 }
 ```
@@ -4840,8 +4852,8 @@ The thread namespace also supplies typed placement targets. The first target is
 `thread.main`:
 
 ```z
-const direct = await on thread.main refreshUI(model);
-const directChild = task on thread.main loadUI(model);
+const direct = await refreshUI(model);
+const directChild = task loadUI(model);
 const updated = await on thread.main using (in model) {
   select refreshUI(model);
 };
@@ -4900,7 +4912,8 @@ The current fixed-point slice can execute ordered main segments around more
 than one timer suspension:
 
 ```z
-async function publish(value: i32): i32 on thread.main {
+@thread(main)
+async function publish(value: i32): i32 {
   let progress = beginLoading(value); // main segment 1
   await delay(10);                    // cancellable worker wait
   progress = refreshWindow(progress); // main segment 2
@@ -4913,7 +4926,8 @@ async function publish(value: i32): i32 on thread.main {
 One top-level braced conditional may instead own the suspensions:
 
 ```z
-async function publish(value: i32, refresh: boolean): i32 on thread.main {
+@thread(main)
+async function publish(value: i32, refresh: boolean): i32 {
   let progress = value;
   if (refresh) {
     progress = beginRefresh(progress);
@@ -4937,7 +4951,8 @@ enum Direction {
   unchanged,
 }
 
-async function publish(value: i32, direction: Direction): i32 on thread.main {
+@thread(main)
+async function publish(value: i32, direction: Direction): i32 {
   let progress = value;
   match (direction) {
     increase(amount) => {
@@ -4970,7 +4985,8 @@ function ownedText(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function forward(delivery: Delivery): String on thread.main {
+@thread(main)
+async function forward(delivery: Delivery): String {
   match (delivery) {
     publish(message) => {
       await delay(10);
@@ -5041,9 +5057,12 @@ Executor-isolated declarations place the contract after the declaration
 signature and before the body:
 
 ```z
-class NotesController on thread.main { /* ... */ }
-struct WindowState on thread.main { /* ... */ }
-function updateWindow(): void on thread.main { /* ... */ }
+@thread(main)
+class NotesController { /* ... */ }
+@thread(main)
+struct WindowState { /* ... */ }
+@thread(main)
+function updateWindow(): void { /* ... */ }
 ```
 
 Stored fields use the same suffix after their type:
@@ -5052,10 +5071,14 @@ Stored fields use the same suffix after their type:
 class Application {
   readonly name: String;
   readonly state: Mutex<ApplicationState>;
-  window: AppKit.NSWindow on thread.main;
+
+  @thread(main)
+  window: AppKit.NSWindow;
 
   function revision(): i32 { /* any-thread synchronized read */ }
-  function show(): void on thread.main { /* may access window */ }
+
+  @thread(main)
+  function show(): void { /* may access window */ }
 }
 ```
 
@@ -5142,7 +5165,8 @@ requirement remains easy to scan:
 ```z
 type LoadNotesResult = Result<Map<String, Array<Note>>, StorageError>;
 
-function loadNotes(): LoadNotesResult on thread.main { /* ... */ }
+@thread(main)
+function loadNotes(): LoadNotesResult { /* ... */ }
 ```
 
 An isolated aggregate establishes main proof inside all of its methods and
@@ -5344,7 +5368,8 @@ return from the enclosing Z function or bypass its cleanup. Nothing outside
 When the whole function is native, its ordinary signature is the boundary:
 
 ```z
-function add(left: i32, right: i32): i32 = raw c {
+@raw(c)
+function add(left: i32, right: i32): i32 {
   return left + right;
 }
 ```
@@ -5671,7 +5696,8 @@ The lifetime may be owned by a longer-lived aggregate rather than a local:
 import objc from "std/objc";
 
 class Application {
-  actionConnection: objc.Connection on thread.main;
+  @thread(main)
+  actionConnection: objc.Connection;
 }
 ```
 

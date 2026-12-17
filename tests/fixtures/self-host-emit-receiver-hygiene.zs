@@ -48,7 +48,8 @@ class Store {
 }
 
 function identity<T>(self: T): T { return self; }
-function rawIdentity(self: i32): i32 = raw c { return self; }
+@raw(c)
+function rawIdentity(self: i32): i32 { return self; }
 
 function main(): i32 {
   let counter = Counter({ total: 0 });

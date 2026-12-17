@@ -20,9 +20,9 @@ async function main(): i32 {
   let values = Array<i32>();
   values.push(1);
 
-  const hopped = await on thread.main readStatus(20);
+  const hopped = await readStatus(20);
 
-  const placedTask = task on thread.main loadStatus(21);
+  const placedTask = task loadStatus(21);
   const placed = await placedTask;
 
   const captured = await on thread.main using (inout counter, move values): i32 {

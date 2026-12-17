@@ -15,14 +15,15 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function publish(pending: PendingPublish): i32 on thread.main {
+@thread(main)
+async function publish(pending: PendingPublish): i32 {
   await delay(1000);
   console.log(`unexpected ${pending.message}`);
   return 42;
 }
 
 async function invoke(pending: PendingPublish): i32 {
-  return await on thread.main publish(pending);
+  return await publish(pending);
 }
 
 async function runPublish(): void {
@@ -33,7 +34,8 @@ async function runPublish(): void {
   if (result != 42) console.log("unexpected publish result");
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const updates = new TaskScope();
   const control = updates.schedule(
     thread.main,

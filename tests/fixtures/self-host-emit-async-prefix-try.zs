@@ -18,18 +18,21 @@ function requireRun(shouldFail: boolean): void throws RunError {
   if (shouldFail) throw RunError({ code: 42 });
 }
 
-async function finishRun(): i32 throws RunError on thread.main {
+@thread(main)
+async function finishRun(): i32 throws RunError {
   await delay(1);
   return 7;
 }
 
-async function run(shouldFail: boolean): i32 throws RunError on thread.main {
+@thread(main)
+async function run(shouldFail: boolean): i32 throws RunError {
   const lifetime = RunLifetime({ id: 1 });
   try requireRun(shouldFail);
   return try await finishRun();
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const result = attempt await run(true);
   return match (result) {
     success(_) => 1;

@@ -182,9 +182,9 @@ test("places direct async calls without nested tasks and preserves parameter cap
     async function main(): i32 throws WorkError {
       let counter = Counter({ value: 20 });
       const reader = new Reader({ base: 1 });
-      const methodValue = await on thread.main reader.read(19);
-      const first = try await on thread.main update(inout counter, 1);
-      const loading = task on thread.main load(counter.value);
+      const methodValue = await reader.read(19);
+      const first = try await update(inout counter, 1);
+      const loading = task load(counter.value);
       const second = try await loading;
       return methodValue + first + second + counter.value - 83;
     }
@@ -211,13 +211,15 @@ test("lowers direct placed void calls without inventing a frame result", () => {
     const source = `
       import { thread } from "std/thread";
 
-      function publish(value: i32): void on thread.main {
+      @thread(main)
+      function publish(value: i32): void {
         if (value == 0) return;
       }
 
-      async function main(): i32 on thread.main {
+      @thread(main)
+      async function main(): i32 {
         const worker = thread.spawn(async (): i32 => {
-          await on thread.main publish(42);
+          await publish(42);
           return 42;
         });
         const value = await worker;
@@ -347,7 +349,7 @@ test("diagnoses throwing synchronous direct placement before async lowering", ()
     struct WorkError { code: i32; }
     function inspect(value: i32): i32 throws WorkError { return value; }
     async function main(): i32 throws WorkError {
-      return try await on thread.main inspect(42);
+      return try await inspect(42);
     }
   `;
   const diagnostic = diagnostics(source, "direct-placed-sync-throw.zs")[0];
@@ -363,7 +365,8 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   const source = `
     import { thread } from "std/thread";
 
-    class Controller on thread.main {
+    @thread(main)
+    class Controller {
       readonly value: i32;
 
       function read(): i32 {
@@ -375,7 +378,8 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
       controller: Controller;
     }
 
-    function readModel(in model: WindowModel): i32 on thread.main {
+    @thread(main)
+    function readModel(in model: WindowModel): i32 {
       return model.controller.read();
     }
 
@@ -419,7 +423,7 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   );
 
   const offMain = source.replace(
-    "function readModel(in model: WindowModel): i32 on thread.main",
+    "@thread(main)\nfunction readModel(in model: WindowModel): i32",
     "function readModel(in model: WindowModel): i32",
   );
   const diagnostic = diagnostics(offMain, "executor-affinity-off-main.zs")[0];
@@ -532,7 +536,8 @@ test("treats executor affinity contravariantly in trait method requirements", ()
     import { thread } from "std/thread";
 
     trait MainReadable {
-      function read(): i32 on thread.main;
+      @thread(main)
+      function read(): i32;
     }
 
     class Snapshot implements MainReadable {
@@ -556,7 +561,9 @@ test("treats executor affinity contravariantly in trait method requirements", ()
 
     class MainSnapshot implements Readable {
       readonly value: i32;
-      function read(): i32 on thread.main { return this.value; }
+
+      @thread(main)
+      function read(): i32 { return this.value; }
     }
 
     function main(): i32 { return 0; }
@@ -579,7 +586,8 @@ test("preserves executor affinity across Z module boundaries", () => {
     writeFileSync(ui, `
       import { thread } from "std/thread";
 
-      export class Controller on thread.main {
+      @thread(main)
+      export class Controller {
         readonly value: i32;
         function read(): i32 { return this.value; }
       }
@@ -588,7 +596,8 @@ test("preserves executor affinity across Z module boundaries", () => {
         controller: Controller;
       }
 
-      export function readModel(in model: WindowModel): i32 on thread.main {
+      @thread(main)
+      export function readModel(in model: WindowModel): i32 {
         return model.controller.read();
       }
     `);

@@ -7,12 +7,15 @@ const project = resolve(projectRoot, "examples/interop/c/z-bytes-export");
 const library = readFileSync(resolve(project, "library.zs"), "utf8");
 const source = library + `
 type Bytes = Slice<u8>;
-export c function aliasedBytes(bytes: Bytes): usize { return bytes.length; }
-export c function names(bytes: Slice<u8>, bytes_data: usize, bytes_length: usize,
+@abi(c)
+export function aliasedBytes(bytes: Bytes): usize { return bytes.length; }
+@abi(c)
+export function names(bytes: Slice<u8>, bytes_data: usize, bytes_length: usize,
   other: Slice<u8>, self: usize): usize {
   return bytes.length + bytes_data + bytes_length + other.length + self;
 }
-export c function ignoreBytes(bytes: Slice<u8>): void {}
+@abi(c)
+export function ignoreBytes(bytes: Slice<u8>): void {}
 function main(): i32 {
   const bytes = Array<u8>(65, 0, 255, 66);
   if (byteCount(bytes) != 4 || byteSum(bytes) != 386) return 1;
@@ -21,21 +24,21 @@ function main(): i32 {
 }
 `;
 const invalid = [
-  { source: 'export c function bad(bytes: Slice<u16>): usize { return bytes.length; }', message: /unsupported boundary type/ },
-  { source: 'export c function bad(bytes: Array<u8>): usize { return bytes.length; }', message: /unsupported boundary type/ },
-  { source: 'export c function bad(bytes: cstring): void {}', message: /unsupported boundary type/ },
-  { source: 'export c function bad(in bytes: Slice<u8>): void {}', message: /cannot use `in`|without a capability prefix|already borrowed/ },
-  { source: 'export c function bad(inout bytes: Slice<u8>): void {}', message: /cannot use `inout`|without a capability prefix/ },
-  { source: 'export c function bad(out bytes: Slice<u8>): void {}', message: /cannot use `out`|without a capability prefix|out Slice/ },
-  { source: 'export c function bad(bytes: Slice<u8>): Slice<u8> { return bytes; }', message: /return type.*unsupported|returning Slice/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u16>): usize { return bytes.length; }', message: /unsupported boundary type/ },
+  { source: '@abi(c)\nexport function bad(bytes: Array<u8>): usize { return bytes.length; }', message: /unsupported boundary type/ },
+  { source: '@abi(c)\nexport function bad(bytes: cstring): void {}', message: /unsupported boundary type/ },
+  { source: '@abi(c)\nexport function bad(in bytes: Slice<u8>): void {}', message: /cannot use `in`|without a capability prefix|already borrowed/ },
+  { source: '@abi(c)\nexport function bad(inout bytes: Slice<u8>): void {}', message: /cannot use `inout`|without a capability prefix/ },
+  { source: '@abi(c)\nexport function bad(out bytes: Slice<u8>): void {}', message: /cannot use `out`|without a capability prefix|out Slice/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u8>): Slice<u8> { return bytes; }', message: /return type.*unsupported|returning Slice/ },
   { source: 'export c async function bad(bytes: Slice<u8>): void {}', message: /cannot be async/ },
-  { source: 'export c function bad(bytes: Slice<u8>): void throws String {}', message: /cannot throw/ },
-  { source: 'export c function bad(bytes: Slice<u8>): void { bytes[0] = 0; }', message: /immutable|borrowed|read.only/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u8>): void throws String {}', message: /cannot throw/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u8>): void { bytes[0] = 0; }', message: /immutable|borrowed|read.only/ },
   { source: 'struct Holder { bytes: Slice<u8>; } export c function bad(bytes: Slice<u8>): void {}', message: /Slice.*(stored|field)/ },
-  { source: 'export c function bad(bytes: Slice<u8>): void { const saved = bytes; }', message: /Slice.*local/ },
-  { source: 'export c function bad(bytes: Slice<u8>): void { let saved: Slice<u8>; saved = bytes; }', message: /Slice.*local/ },
-  { source: 'export c function bad(bytes: Slice<u8>): void { const read = move (): usize => bytes.length; }', message: /captur.*(bytes|Slice)|Slice.*captur/ },
-  { source: 'export c function bad(bytes: Slice<u8>): void { const read = (): usize => bytes.length; }', message: /captur.*(bytes|Slice)|Slice.*captur/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u8>): void { const saved = bytes; }', message: /Slice.*local/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u8>): void { let saved: Slice<u8>; saved = bytes; }', message: /Slice.*local/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u8>): void { const read = move (): usize => bytes.length; }', message: /captur.*(bytes|Slice)|Slice.*captur/ },
+  { source: '@abi(c)\nexport function bad(bytes: Slice<u8>): void { const read = (): usize => bytes.length; }', message: /captur.*(bytes|Slice)|Slice.*captur/ },
   { source: 'type Bytes = Slice<u8>; export c function bad(bytes: Bytes): void { bytes[0] = 0; }', message: /immutable|borrowed|read.only/ },
   { source: 'type Bytes = Slice<u8>; struct Holder { bytes: Bytes; } export c function bad(bytes: Bytes): void {}', message: /Slice.*(stored|field)/ },
   { source: 'enum Saved { bytes Slice<u8>, } export c function bad(bytes: Slice<u8>): void {}', message: /Slice.*(stored|payload)/ },

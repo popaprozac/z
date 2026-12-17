@@ -107,7 +107,7 @@ hostToolchainTest("preserves checked thread-any cleanup through native modules a
     const genericEntry = resolve(directory, "generic.zs");
     writeFileSync(genericEntry, `import { Mutex } from "std/sync";
       import { thread } from "std/thread";
-      struct Parcel<T> { value: T; deinit on thread.any {} }
+      struct Parcel<T> { value: T; @thread(any) deinit {} }
       readonly class Holder { value: Mutex<Parcel<i32>>; }
       async function main(): i32 {
         const owner = new Holder({value: Mutex(Parcel<i32>({value: 42}))});
@@ -142,9 +142,9 @@ hostToolchainTest("preserves checked thread-any cleanup through native modules a
       }
     }
     const invalid = [
-      `struct Inner { deinit {} } struct Owner { inner: Inner; deinit on thread.any {} }`,
-      `class UI on thread.main { deinit on thread.any {} }`,
-      `function update(): void on thread.main {} struct Owner { deinit on thread.any { update(); } }`,
+      `struct Inner { deinit {} } struct Owner { inner: Inner; @thread(any) deinit {} }`,
+      `@thread(main)\nclass UI { @thread(any) deinit {} }`,
+      `@thread(main)\nfunction update(): void {} struct Owner { @thread(any) deinit { update(); } }`,
       `struct Owner { deinit on fake.any {} }`,
     ];
     for (const declarations of invalid) {
@@ -369,7 +369,7 @@ test("keeps raw native bodies opaque across native lexer and parser parity", () 
   const rawEmissionInput = resolve(rawEmissionDirectory, "main.zs");
   writeFileSync(
     rawEmissionInput,
-    "function add(left: i32, right: i32): i32 = raw c {\n"
+    "@raw(c)\nfunction add(left: i32, right: i32): i32 {\n"
       + "  return left + right;\n"
       + "}\n"
       + "function main(): i32 { return add(20, 22) - 42; }\n",
@@ -3722,7 +3722,7 @@ async function main(): i32 {
     [`import { thread } from "std/thread";
 function value(): i32 { return 1; }
 function helper(): i32 {
-  return await on thread.main value();
+  return await value();
 }
 function main(): i32 { return helper(); }`,
     /:4:10: (error(\[Z0711\])?: )?await on thread\.main requires an enclosing async function/],
@@ -3977,7 +3977,7 @@ function touch(inout point: Point): void { point.x = 2; }
   }
   return 0;`, "22:11: error[Z0704]: cannot mutate \"point\" while a child task borrows it"],
     ["placed-field", `let point = Point({ x: 40, y: 41 });
-  await on thread.main bump(inout point.x);
+  await bump(inout point.x);
   return 0;`, "20:41: error[Z0704]: a projected field borrow cannot cross to another executor in this tier"],
     ["class-root-field", `let counter = new Counter({ value: 1 });
   await bump(inout counter.value);
@@ -9183,7 +9183,9 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     writeFileSync(subclassAvailabilitySource, `
       import native from "objc-subclass-availability.h";
       import { thread } from "std/thread";
-      class Future extends native.ZWireFuture on thread.main {
+
+      @thread(main)
+      class Future extends native.ZWireFuture {
         constructor(value: i32) { super.initWithValue(value); }
       }
       function main(): i32 { return 0; }
@@ -9638,7 +9640,8 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     writeFileSync(mainThreadTestFile, [
       "import { expect } from \"std/test\";",
       "",
-      "function hello(): String on thread.main {",
+      "@thread(main)",
+      "function hello(): String {",
       "  return \"main\";",
       "}",
       "",
@@ -9662,7 +9665,8 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     "import { thread } from \"std/thread\";",
     "import answers from \"./answer.h\";",
     "",
-    "test \"beside a header\" on thread.main {",
+    "@thread(main)",
+    "test \"beside a header\" {",
     "  const answer: i32 = answers.Z_ANSWER;",
     "  expect(answer).toEqual(42);",
     "}",

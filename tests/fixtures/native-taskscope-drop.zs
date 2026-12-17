@@ -19,7 +19,8 @@ function slowJob(tasks: TaskScope, label: String): void {
   });
 }
 
-function dropLocal(): void on thread.main {
+@thread(main)
+function dropLocal(): void {
   const tasks = new TaskScope();
   slowJob(tasks, "local slow job");
   tasks.schedule(thread.main, (): void => {
@@ -28,14 +29,16 @@ function dropLocal(): void on thread.main {
   console.log("dropping a local scope");
 }
 
-function dropHolder(): void on thread.main {
+@thread(main)
+function dropHolder(): void {
   const holder = new Holder();
   slowJob(holder.tasks, "held slow job");
   console.log("dropping a holder");
 }
 
 // A scope whose jobs are done drops without waiting for anything.
-function dropIdle(): void on thread.main {
+@thread(main)
+function dropIdle(): void {
   const tasks = new TaskScope();
   tasks.schedule(thread.main, (): void => {
     console.log("idle job ran");
@@ -44,7 +47,8 @@ function dropIdle(): void on thread.main {
 }
 
 // A control outlives its scope: the operation it names is over.
-function keepControl(): TaskControl on thread.main {
+@thread(main)
+function keepControl(): TaskControl {
   const tasks = new TaskScope();
   const control = tasks.schedule(thread.main, async move (): void => {
     await delay(120000);

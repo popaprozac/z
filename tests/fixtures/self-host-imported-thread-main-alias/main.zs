@@ -1,7 +1,8 @@
 import { thread } from "std/thread";
 import { Command, CommandAction } from "./api.zs";
 
-class Controller on thread.main {
+@thread(main)
+class Controller {
   value: i32;
 
   function read(): i32 {
@@ -9,7 +10,8 @@ class Controller on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const controller = new Controller({ value: 42 });
   const command = new Command({ value: 0 });
   const action: CommandAction = move (): void => {

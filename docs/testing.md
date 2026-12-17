@@ -155,11 +155,13 @@ A test that uses main-thread code says so with `on thread.main`:
 ```z
 import { expect } from "std/test";
 
-function greeting(): String on thread.main {
+@thread(main)
+function greeting(): String {
   return "hello";
 }
 
-test "the greeting" on thread.main {
+@thread(main)
+test "the greeting" {
   const text = greeting();
   expect(text).toEqual("hello");
 }

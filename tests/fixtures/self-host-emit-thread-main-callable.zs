@@ -1,14 +1,15 @@
 import { thread } from "std/thread";
 
-type Handler = () => i32 on thread.main;
+type Handler = @thread(main) () => i32;
 
 struct PublishError {
   code: i32;
 }
 
-type FallibleHandler = () => void throws PublishError on thread.main;
+type FallibleHandler = @thread(main) () => void throws PublishError;
 
-class Controller on thread.main {
+@thread(main)
+class Controller {
   value: i32;
 
   function read(): i32 {
@@ -27,28 +28,34 @@ struct Application {
 struct Lifecycle {
   handler: FallibleHandler;
 
-  function run(): void throws PublishError on thread.main {
+  @thread(main)
+  function run(): void throws PublishError {
     try this.handler();
   }
 }
 
-function direct(): i32 on thread.main {
+@thread(main)
+function direct(): i32 {
   return 42;
 }
 
-function anywhere(): i32 on thread.any {
+@thread(any)
+function anywhere(): i32 {
   return 42;
 }
 
-function createRegistry(): Registry on thread.main {
+@thread(main)
+function createRegistry(): Registry {
   return Registry({ handler: direct });
 }
 
-function warm(): void throws PublishError on thread.main {
+@thread(main)
+function warm(): void throws PublishError {
   return;
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const application = Application();
   if (application.registry.handler() != 42) return 1;
 

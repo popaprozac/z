@@ -9,7 +9,8 @@ import console from "std/console";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class Panel extends AppKit.NSView on thread.main {
+@thread(main)
+class Panel extends AppKit.NSView {
   private peer: Option<Weak<AppKit.NSView>>;
 
   constructor() {
@@ -29,52 +30,60 @@ class Panel extends AppKit.NSView on thread.main {
   }
 }
 
-class Holder on thread.main {
+@thread(main)
+class Holder {
   panel: Option<Weak<Panel>>;
 }
 
-function state(in watch: Weak<Panel>): i32 on thread.main {
+@thread(main)
+function state(in watch: Weak<Panel>): i32 {
   match (attempt watch.upgrade()) {
     success(panel) => return 1;
     failure(_) => return 0;
   }
 }
 
-function viewState(in watch: Weak<AppKit.NSView>): i32 on thread.main {
+@thread(main)
+function viewState(in watch: Weak<AppKit.NSView>): i32 {
   match (attempt watch.upgrade()) {
     success(view) => return 1;
     failure(_) => return 0;
   }
 }
 
-function held(in holder: Holder): i32 on thread.main {
+@thread(main)
+function held(in holder: Holder): i32 {
   match (holder.panel) {
     some(watch) => return state(watch);
     none => return 2;
   }
 }
 
-function makePanel(): Weak<Panel> on thread.main {
+@thread(main)
+function makePanel(): Weak<Panel> {
   const panel = new Panel();
   const watch = weak panel;
   console.log(`alive ${state(watch)}`);
   return watch;
 }
 
-function makeView(): Weak<AppKit.NSView> on thread.main {
+@thread(main)
+function makeView(): Weak<AppKit.NSView> {
   const view = AppKit.NSView.alloc().initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1));
   const watch = weak view;
   console.log(`alive ${viewState(watch)}`);
   return watch;
 }
 
-function watchView(inout panel: Panel): void on thread.main {
+@thread(main)
+function watchView(inout panel: Panel): void {
   const view = AppKit.NSView.alloc().initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1));
   panel.watch(view);
   console.log(`peer ${panel.peerState()}`);
 }
 
-class Handler on thread.main implements native.ZWeakHandler {
+@thread(main)
+class Handler implements native.ZWeakHandler {
   task: Option<Weak<native.ZWeakTask>>;
   tasks: Array<Weak<native.ZWeakTask>>;
   objects: Array<Weak<objc.Object>>;
@@ -89,35 +98,40 @@ class Handler on thread.main implements native.ZWeakHandler {
   }
 }
 
-function taskState(in watch: Weak<native.ZWeakTask>): i32 on thread.main {
+@thread(main)
+function taskState(in watch: Weak<native.ZWeakTask>): i32 {
   match (attempt watch.upgrade()) {
     success(task) => return task.value();
     failure(_) => return 0;
   }
 }
 
-function objectState(in watch: Weak<objc.Object>): i32 on thread.main {
+@thread(main)
+function objectState(in watch: Weak<objc.Object>): i32 {
   match (attempt watch.upgrade()) {
     success(object) => return 1;
     failure(_) => return 0;
   }
 }
 
-function adapterState(in watch: Weak<objc.Adapter<native.ZWeakHandler>>): i32 on thread.main {
+@thread(main)
+function adapterState(in watch: Weak<objc.Adapter<native.ZWeakHandler>>): i32 {
   match (attempt watch.upgrade()) {
     success(adapter) => return 1;
     failure(_) => return 0;
   }
 }
 
-function heldTask(in handler: Handler): i32 on thread.main {
+@thread(main)
+function heldTask(in handler: Handler): i32 {
   match (handler.task) {
     some(watch) => return taskState(watch);
     none => return -1;
   }
 }
 
-function lists(in handler: Handler): String on thread.main {
+@thread(main)
+function lists(in handler: Handler): String {
   let alive: i32 = 0;
   for (const watch of handler.tasks) {
     if (taskState(watch) > 0) alive = alive + 1;
@@ -129,7 +143,8 @@ function lists(in handler: Handler): String on thread.main {
   return `lists ${handler.tasks.length} ${alive} ${objects}`;
 }
 
-function makeAdapter(): Weak<objc.Adapter<native.ZWeakHandler>> on thread.main {
+@thread(main)
+function makeAdapter(): Weak<objc.Adapter<native.ZWeakHandler>> {
   const handler = new Handler({
     task: Option.none,
     tasks: Array<Weak<native.ZWeakTask>>(),
@@ -141,7 +156,8 @@ function makeAdapter(): Weak<objc.Adapter<native.ZWeakHandler>> on thread.main {
   return watch;
 }
 
-function runProtocols(): void on thread.main {
+@thread(main)
+function runProtocols(): void {
   const handler = new Handler({
     task: Option.none,
     tasks: Array<Weak<native.ZWeakTask>>(),
@@ -159,7 +175,8 @@ function runProtocols(): void on thread.main {
   console.log(`adapter ${adapterState(expired)}`);
 }
 
-function run(): i32 on thread.main {
+@thread(main)
+function run(): i32 {
   const expiredPanel = makePanel();
   const expiredView = makeView();
   console.log(`expired ${state(expiredPanel)} ${viewState(expiredView)}`);
@@ -179,5 +196,5 @@ function run(): i32 on thread.main {
 }
 
 async function main(): i32 {
-  return await on thread.main run();
+  return await run();
 }

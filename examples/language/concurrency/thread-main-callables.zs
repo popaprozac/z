@@ -1,8 +1,9 @@
 import { thread } from "std/thread";
 
-type MainOperation = () => i32 on thread.main;
+type MainOperation = @thread(main) () => i32;
 
-class WindowController on thread.main {
+@thread(main)
+class WindowController {
   revision: i32;
 
   function currentRevision(): i32 {
@@ -14,11 +15,13 @@ struct OperationEntry {
   run: MainOperation;
 }
 
-function readBaseline(): i32 on thread.any {
+@thread(any)
+function readBaseline(): i32 {
   return 40;
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const controller = new WindowController({ revision: 2 });
 
   const readWindow: MainOperation = move () => controller.currentRevision();

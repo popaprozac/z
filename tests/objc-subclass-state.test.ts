@@ -15,7 +15,7 @@ const objectConstructorFixture = resolve(directory, "objc-subclass-object-constr
 const objectConstructorSource = readFileSync(objectConstructorFixture, "utf8");
 const methodCases: [string, string, RegExp][] = [
   ["private installation", methodSource.replace("function observe(", "private function observe("), /private/],
-  ["off-main installation", methodSource.replace("function install(window: WindowState): i32 on thread.main", "function install(window: WindowState): i32"), /thread.main|main.executor/],
+  ["off-main installation", methodSource.replace("@thread(main)\nfunction install(window: WindowState): i32", "function install(window: WindowState): i32"), /thread.main|main.executor/],
   ["native weak ABI", methodSource.replace("observer: Weak<Observer>): void {", 'observer: Weak<Observer>): void as "observe:" {'), /new native entries/],
   ["public method selector", methodSource.replace('import { thread }', 'import objc from "std/objc";\nimport { thread }')
     .replace("window.observe(weak observer);", "window.registerTarget(window, selector: objc.selector(WindowState.observe));"), /explicit.*as|native selector/],
@@ -47,7 +47,7 @@ const cases: [string, string, RegExp][] = [
   ["uninitialized field", source.replace("this.observer = Option.none;", ""), /initialize every native stored field|not initialized/],
   ["borrow escape", source.replace("const snapshot = this.previous;", "const snapshot = view this.previous;"), /class-field projection|value storage|owner/],
   ["read-only receiver", source.replace("writeAccess(inout this, mode", "writeAccess(mode"), /inout this|immutable|read-only|readonly/],
-  ["off-main construction", source.replace("function exercise(): i32 on thread.main", "function exercise(): i32"), /thread.main|main.executor/],
+  ["off-main construction", source.replace("@thread(main)\nfunction exercise(): i32", "function exercise(): i32"), /thread.main|main.executor/],
 ];
 
 // Instrument only this generated translation unit, not Foundation. Every Z

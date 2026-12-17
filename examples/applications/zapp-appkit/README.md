@@ -29,7 +29,7 @@ worker retrieves the shared `Application` through `Once<Application>`, updates
 only its mutex-protected state, and then executes:
 
 ```z
-await on thread.main publishApplicationStatus(ticket);
+await publishApplicationStatus(ticket);
 ```
 
 The application root also owns an `objc.Connection` for the button's

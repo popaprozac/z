@@ -1,7 +1,8 @@
 // Raw native source is an explicit last-resort boundary. Prefer a header import
 // plus an adjacent .zd contract whenever the API can be described safely.
 
-function add(left: i32, right: i32): i32 = raw c {
+@raw(c)
+function add(left: i32, right: i32): i32 {
   return left + right;
 }
 

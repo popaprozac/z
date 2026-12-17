@@ -7,25 +7,29 @@ import { thread } from "std/thread";
 class Failure { message: String; }
 struct Wire<I> { value: I; }
 
-async function last(run: async (in x: i32) => i32 on thread.main, value: i32): void on thread.main {
+@thread(main)
+async function last(run: @thread(main) async (in x: i32) => i32, value: i32): void {
   const got = await run(in value);
   console.log(`last ${got}`);
 }
 
-async function twice<T>(run: async (in x: T) => T on thread.main, value: T): T on thread.main {
+@thread(main)
+async function twice<T>(run: @thread(main) async (in x: T) => T, value: T): T {
   await scheduler.yield();
   const once = await run(in value);
   return await run(in once);
 }
 
-class Job<I, O, E> on thread.main {
-  run: async (in input: I) => O throws E on thread.main;
+@thread(main)
+class Job<I, O, E> {
+  run: @thread(main) async (in input: I) => O throws E;
   body: Option<Wire<I>>;
 }
 
 // A local copy of a field's function value, awaited with attempt inside a
 // match arm while borrowing a field of the arm's binding.
-async function answer<I, O, E>(job: Job<I, O, E>): String on thread.main {
+@thread(main)
+async function answer<I, O, E>(job: Job<I, O, E>): String {
   match (job.body) {
     some(input) => {
       const run = job.run;
@@ -39,9 +43,12 @@ async function answer<I, O, E>(job: Job<I, O, E>): String on thread.main {
   }
 }
 
-async function double(in x: i32): i32 on thread.main { await scheduler.yield(); return x * 2; }
-async function echo(in text: String): String on thread.main { await scheduler.yield(); return `${text}!`; }
-async function check(in x: i32): i32 throws Failure on thread.main {
+@thread(main)
+async function double(in x: i32): i32 { await scheduler.yield(); return x * 2; }
+@thread(main)
+async function echo(in text: String): String { await scheduler.yield(); return `${text}!`; }
+@thread(main)
+async function check(in x: i32): i32 throws Failure {
   await scheduler.yield();
   if (x < 0) throw new Failure({ message: "negative" });
   return x + 1;
@@ -54,7 +61,7 @@ async function main(): i32 {
   const text = await twice<String>(echo, "hi");
   console.log(text);
   const offset: i32 = 5;
-  const add: async (in x: i32) => i32 on thread.main = async move (in x: i32): i32 => x + offset;
+  const add: @thread(main) async (in x: i32) => i32 = async move (in x: i32): i32 => x + offset;
   const shifted = await twice<i32>(add, 1);
   console.log(`${shifted}`);
   const first = await answer<i32, i32, Failure>(new Job<i32, i32, Failure>({ run: check, body: Option.some(Wire<i32>({ value: 1 })) }));

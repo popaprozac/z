@@ -1,6 +1,7 @@
 import { thread } from "std/thread";
 
-export class Item on thread.main {
+@thread(main)
+export class Item {
   value: i32;
 
   internal function read(): i32 {

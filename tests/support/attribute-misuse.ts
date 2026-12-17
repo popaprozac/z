@@ -4,11 +4,11 @@ export const attributeMisuse: readonly (readonly [string, RegExp])[] = [
   ["@thread(main) @thread(any)\nfunction f(): void {}\n", /a declaration can have only one `@thread` attribute/],
   ["@thread(sideways)\nfunction f(): void {}\n", /`@thread` takes `main` or `any`/],
   [
-    'import { thread } from "std/thread";\n@thread(main)\nfunction f(): void on thread.main {}\n',
+    'import { thread } from "std/thread";\n@thread(main)\n@thread(main)\nfunction f(): void {}\n',
     /write the thread once: keep `@thread\(\.\.\.\)` and remove the `on thread\.\.\.` suffix/,
   ],
   [
-    'import { thread } from "std/thread";\ntype R = @thread(main) () => void on thread.any;\n',
+    'import { thread } from "std/thread";\ntype R = @thread(main) @thread(any) () => void;\n',
     /write the thread once/,
   ],
   ["type R = @thread(main) i32;\n", /`@thread` in a type applies to a function type/],
@@ -35,7 +35,7 @@ export const attributeMisuse: readonly (readonly [string, RegExp])[] = [
   ["type F = @abi(c) () => void;\n", /`@abi` cannot modify a type/],
   ["@raw(rust)\nfunction f(): i32 { return 0; }\n", /`@raw` takes `c`, `cpp`, or `objc`/],
   ["@raw(c)\nstruct S { x: i32; }\n", /`@raw` applies to a function declaration/],
-  ["@raw(c)\nfunction f(): i32 = raw c { return 0; }\n", /write the language once: keep `@raw\(\.\.\.\)` and remove `= raw \.\.\.`/],
+  ["@raw(c)\n@raw(c)\nfunction f(): i32 { return 0; }\n", /write the language once: keep `@raw\(\.\.\.\)` and remove `= raw \.\.\.`/],
   ["@raw(c) @raw(cpp)\nfunction f(): i32 { return 0; }\n", /a declaration can have only one `@raw` attribute/],
   ["@raw(c);\nfunction f(): void {}\n", /`@raw` cannot modify a file; a file can only be marked `@thread\(main\);`/],
   [

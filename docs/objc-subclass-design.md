@@ -38,7 +38,8 @@ identity, overrides, or superclass dispatch.
 import AppKit from "AppKit/AppKit.h";
 import { thread } from "std/thread";
 
-class SmoothWindow extends AppKit.NSWindow on thread.main {
+@thread(main)
+class SmoothWindow extends AppKit.NSWindow {
   constructor(frame: AppKit.NSRect) {
     super.initWithContentRect(
       frame,
@@ -500,7 +501,8 @@ freshly bootstrapped compiler rather than Stage 0.
 ### Inline owned storage
 
 ```zs
-class Counter extends native.CounterBase on thread.main {
+@thread(main)
+class Counter extends native.CounterBase {
   private offset: i32;
   private title: String;
 

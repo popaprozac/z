@@ -8,7 +8,9 @@ export struct ApplicationState {
 export class Application {
   readonly name: String;
   readonly state: Mutex<ApplicationState>;
-  windowId: i32 on thread.main;
+
+  @thread(main)
+  windowId: i32;
 
   function revision(): i32 {
     return this.state.withLock(
@@ -16,16 +18,18 @@ export class Application {
     );
   }
 
-  function currentWindowId(): i32 on thread.main {
+  @thread(main)
+  function currentWindowId(): i32 {
     return this.windowId;
   }
 }
 
 const application = Once<Application>();
 
+@thread(main)
 export function initializeApplication(
   value: Application
-): OnceLifetime<Application> on thread.main {
+): OnceLifetime<Application> {
   return application.initialize(move value);
 }
 

@@ -4483,14 +4483,14 @@ test("preserves thread-any callable contracts and emits atomic closure environme
   const invalidCases = [
     {
       name: "missing-thread-import",
-      source: "type Handler = () => i32 on thread.any;\n",
+      source: "type Handler = @thread(any) () => i32;\n",
       expected: /on thread\.any.*require.*std\/thread/,
     },
     {
       name: "weaker-local-function",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.any;\n"
+        + "type Handler = @thread(any) () => i32;\n"
         + "function local(): i32 { return 42; }\n"
         + "function main(): i32 { const handler: Handler = local; return handler(); }\n",
       expected: /expected.*thread\.any|expected.*Handler|function.*thread/i,
@@ -4500,7 +4500,7 @@ test("preserves thread-any callable contracts and emits atomic closure environme
       source:
         "import { Map } from \"std/collections\";\n"
         + "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.any;\n"
+        + "type Handler = @thread(any) () => i32;\n"
         + "function main(): i32 {\n"
         + "  let values = Map<String, i32>();\n"
         + "  const handler: Handler = move () => i32(values.length);\n"
@@ -4568,28 +4568,28 @@ test("preserves thread.main callable placement through native resolution and emi
       name: "construct-off-main",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.main;\n"
+        + "type Handler = @thread(main) () => i32;\n"
         + "function build(): Handler { const value: Handler = move () => 42; return value; }\n"
-        + "function main(): i32 on thread.main { return 0; }\n",
+        + "@thread(main)\nfunction main(): i32 { return 0; }\n",
       expected: /function value construction.*requires thread\.main/,
     },
     {
       name: "reference-off-main",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.main;\n"
-        + "function selected(): i32 on thread.main { return 42; }\n"
+        + "type Handler = @thread(main) () => i32;\n"
+        + "@thread(main)\nfunction selected(): i32 { return 42; }\n"
         + "function build(): Handler { return selected; }\n"
-        + "function main(): i32 on thread.main { return 0; }\n",
+        + "@thread(main)\nfunction main(): i32 { return 0; }\n",
       expected: /function value "selected".*requires thread\.main/,
     },
     {
       name: "invoke-off-main",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.main;\n"
+        + "type Handler = @thread(main) () => i32;\n"
         + "function invoke(in handler: Handler): i32 { return handler(); }\n"
-        + "function main(): i32 on thread.main { return 0; }\n",
+        + "@thread(main)\nfunction main(): i32 { return 0; }\n",
       expected: /function "handler".*requires thread\.main/,
     },
   ] as const;

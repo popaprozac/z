@@ -122,7 +122,9 @@ test("emits task handle support for callable aliases alongside raw native valida
   writeFileSync(input, `
     import { TaskControl as Control } from "std/async";
     type Handler = (in control: Control) => boolean;
-    function zero(): i32 = raw c { return 0; }
+
+    @raw(c)
+    function zero(): i32 { return 0; }
     function main(): i32 { return zero(); }
   `);
   const result = spawnSync(process.execPath, [cli, "run", input], { encoding: "utf8" });
@@ -178,7 +180,7 @@ test("types stored async operations without starting detached work", () => {
       readonly offset: i32;
     }
     type AsyncHandler =
-      async (in invocation: Invocation) => i32 throws ServiceError on thread.any;
+      @thread(any) async (in invocation: Invocation) => i32 throws ServiceError;
 
     async function invoke(in handler: AsyncHandler): i32 throws ServiceError {
       const invocation = Invocation({ value: 42 });
@@ -343,9 +345,10 @@ test("stores named synchronous function values inside async frames", () => {
   const source = `
     import { thread } from "std/thread";
 
-    type Handler = (value: i32) => i32 on thread.any;
+    type Handler = @thread(any) (value: i32) => i32;
 
-    function increment(value: i32): i32 on thread.any {
+    @thread(any)
+    function increment(value: i32): i32 {
       return value + 1;
     }
 
@@ -389,7 +392,7 @@ test("starts, joins, and cancels stored async operations as structured tasks", (
     import { scheduler } from "std/async";
     import { thread } from "std/thread";
     struct Owner { marker: i32; }
-    type Inspect = async (in value: Owner) => void on thread.any;
+    type Inspect = @thread(any) async (in value: Owner) => void;
     async function main(): i32 {
       const owner = Owner({ marker: 42 });
       const inspect: Inspect = async (in value: Owner) => await scheduler.yield();
@@ -1674,7 +1677,7 @@ test("requires loop-created child tasks to join before the back-edge", () => {
     async function main(): i32 {
       let index = 0;
       while (index < 2) {
-        task on thread.main work();
+        task work();
         index = index + 1;
       }
       return 0;
@@ -2444,7 +2447,9 @@ test("routes arbitrary-thread callbacks through named TaskScope ownership", () =
     import { TaskScope } from "std/async";
     import { thread } from "std/thread";
     import { delay } from "std/time";
-    class Presenter on thread.main {
+
+    @thread(main)
+    class Presenter {
       offset: i32;
       function publish(value: i32): void {
         console.log(value + this.offset);
@@ -2453,7 +2458,9 @@ test("routes arbitrary-thread callbacks through named TaskScope ownership", () =
         console.log("released scheduled presenter");
       }
     }
-    async function main(): i32 on thread.main {
+
+    @thread(main)
+    async function main(): i32 {
       const taskScope = new TaskScope();
       const presenter = new Presenter({ offset: 2 });
       const control = taskScope.schedule(
@@ -2533,7 +2540,9 @@ test("routes arbitrary-thread callbacks through named TaskScope ownership", () =
   const unprovenIsolatedSchedule = `
     import { TaskScope } from "std/async";
     import { thread } from "std/thread";
-    class Presenter on thread.main { offset: i32; }
+
+    @thread(main)
+    class Presenter { offset: i32; }
     function schedule(taskScope: TaskScope, presenter: Presenter): void {
       taskScope.schedule(
         thread.main,
@@ -3419,7 +3428,9 @@ test("suspends and resumes async closures on one dedicated native thread", () =>
     import { delay } from "std/time";
     import { thread } from "std/thread";
     struct WorkError { code: i32; }
-    async function fail(): i32 throws WorkError on thread.main {
+
+    @thread(main)
+    async function fail(): i32 throws WorkError {
       await delay(1);
       throw WorkError({ code: 42 });
     }
@@ -3479,7 +3490,8 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
     import { delay } from "std/time";
     import { thread } from "std/thread";
 
-    class Presenter on thread.main {
+    @thread(main)
+    class Presenter {
       offset: i32;
 
       function publish(value: i32): i32 {
@@ -3491,7 +3503,8 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
       }
     }
 
-    async function main(): i32 on thread.main {
+    @thread(main)
+    async function main(): i32 {
       const presenter = new Presenter({ offset: 2 });
       const worker = thread.spawn(async move (): i32 => {
         await delay(1);
@@ -3569,9 +3582,11 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
     import { thread } from "std/thread";
 
     class Application {
-      status: String on thread.main;
+      @thread(main)
+      status: String;
 
-      function currentStatus(): usize on thread.main {
+      @thread(main)
+      function currentStatus(): usize {
         return this.status.byteLength;
       }
     }
@@ -3582,7 +3597,8 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
       return application.get();
     }
 
-    export async function launchBad(): usize on thread.main {
+    @thread(main)
+    export async function launchBad(): usize {
       const worker = thread.spawn(move (): usize => {
         const current = currentApplication();
         return current.status.byteLength;
@@ -4172,7 +4188,7 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
   assert.ok(completions(completionSource, example, completionOffset).some((item) => item.label === "any"));
 
   const missingImport = `
-    type Handler = () => i32 on thread.any;
+    type Handler = @thread(any) () => i32;
     function main(): i32 { return 0; }
   `;
   const importDiagnostic = diagnostics(missingImport, "thread-any-import.zs")[0];
@@ -4181,7 +4197,7 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
 
   const weakerNamedFunction = `
     import { thread } from "std/thread";
-    type Handler = () => i32 on thread.any;
+    type Handler = @thread(any) () => i32;
     function local(): i32 { return 42; }
     function main(): i32 {
       const handler: Handler = local;
@@ -4194,7 +4210,7 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
   const mutableCapture = `
     import { Map } from "std/collections";
     import { thread } from "std/thread";
-    type Handler = () => usize on thread.any;
+    type Handler = @thread(any) () => usize;
     function main(): i32 {
       let values = Map<String, i32>();
       const handler: Handler = move () => values.length;
@@ -4208,8 +4224,12 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
 
   const mainCall = `
     import { thread } from "std/thread";
-    function mainOnly(): i32 on thread.main { return 42; }
-    function anywhere(): i32 on thread.any { return mainOnly(); }
+
+    @thread(main)
+    function mainOnly(): i32 { return 42; }
+
+    @thread(any)
+    function anywhere(): i32 { return mainOnly(); }
     function main(): i32 { return anywhere(); }
   `;
   const mainDiagnostic = diagnostics(mainCall, "thread-any-main-call.zs")[0];
@@ -4218,7 +4238,7 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
 
   const localHandlerGraph = source
     .replace(" => i32 on thread.any;", " => i32;")
-    .replace("function increment(in message: Message): i32 on thread.any", "function increment(in message: Message): i32");
+    .replace("@thread(any)\nfunction increment(in message: Message): i32", "function increment(in message: Message): i32");
   const localDiagnostic = diagnostics(localHandlerGraph, example)[0];
   assert.equal(localDiagnostic?.code, "Z0704");
   assert.match(localDiagnostic?.message ?? "", /executor-local function value/);
@@ -4259,12 +4279,14 @@ test("preserves thread.main placement on stored callable values", () => {
       name: "construction-off-main",
       source: `
         import { thread } from "std/thread";
-        type Handler = () => i32 on thread.main;
+        type Handler = @thread(main) () => i32;
         function build(): Handler {
           const handler: Handler = move () => 42;
           return handler;
         }
-        function main(): i32 on thread.main { return 0; }
+
+        @thread(main)
+        function main(): i32 { return 0; }
       `,
       expected: /function value construction requires thread\.main/,
     },
@@ -4272,10 +4294,14 @@ test("preserves thread.main placement on stored callable values", () => {
       name: "named-reference-off-main",
       source: `
         import { thread } from "std/thread";
-        type Handler = () => i32 on thread.main;
-        function selected(): i32 on thread.main { return 42; }
+        type Handler = @thread(main) () => i32;
+
+        @thread(main)
+        function selected(): i32 { return 42; }
         function build(): Handler { return selected; }
-        function main(): i32 on thread.main { return 0; }
+
+        @thread(main)
+        function main(): i32 { return 0; }
       `,
       expected: /function value "selected" requires thread\.main/,
     },
@@ -4283,9 +4309,11 @@ test("preserves thread.main placement on stored callable values", () => {
       name: "invoke-off-main",
       source: `
         import { thread } from "std/thread";
-        type Handler = () => i32 on thread.main;
+        type Handler = @thread(main) () => i32;
         function invoke(in handler: Handler): i32 { return handler(); }
-        function main(): i32 on thread.main { return 0; }
+
+        @thread(main)
+        function main(): i32 { return 0; }
       `,
       expected: /function value "handler" requires thread\.main/,
     },
@@ -4293,15 +4321,21 @@ test("preserves thread.main placement on stored callable values", () => {
       name: "aggregate-default-off-main",
       source: `
         import { thread } from "std/thread";
-        type Handler = () => i32 on thread.main;
+        type Handler = @thread(main) () => i32;
         struct Registry { handler: Handler; }
-        function selected(): i32 on thread.main { return 42; }
-        function createRegistry(): Registry on thread.main {
+
+        @thread(main)
+        function selected(): i32 { return 42; }
+
+        @thread(main)
+        function createRegistry(): Registry {
           return Registry({ handler: selected });
         }
         struct Application { registry: Registry = createRegistry(); }
         function build(): Application { return Application(); }
-        function main(): i32 on thread.main { return 0; }
+
+        @thread(main)
+        function main(): i32 { return 0; }
       `,
       expected: /construction of struct "Application" requires thread\.main/,
     },
@@ -4309,10 +4343,14 @@ test("preserves thread.main placement on stored callable values", () => {
       name: "erase-placement",
       source: `
         import { thread } from "std/thread";
-        type Handler = () => i32 on thread.main;
+        type Handler = @thread(main) () => i32;
         type LocalHandler = () => i32;
-        function selected(): i32 on thread.main { return 42; }
-        function main(): i32 on thread.main {
+
+        @thread(main)
+        function selected(): i32 { return 42; }
+
+        @thread(main)
+        function main(): i32 {
           const handler: Handler = selected;
           const local: LocalHandler = handler;
           return local();

@@ -6,16 +6,20 @@ struct Registry { count: usize; }
 
 class Engine {
   readonly registry: Mutex<Registry>;
-  deinit on thread.any { console.log("released engine"); }
+
+  @thread(any)
+  deinit { console.log("released engine"); }
 }
 
 const engine = Once<Engine>();
 
-function start(): OnceLifetime<Engine> on thread.any {
+@thread(any)
+function start(): OnceLifetime<Engine> {
   return engine.initialize(new Engine({ registry: Mutex(Registry({ count: 0 })) }));
 }
 
-function finish(lifetime: OnceLifetime<Engine>): i32 on thread.any {
+@thread(any)
+function finish(lifetime: OnceLifetime<Engine>): i32 {
   const current = engine.get();
   current.registry.withLock((inout state): void => { state.count = state.count + 1; });
   return 42;

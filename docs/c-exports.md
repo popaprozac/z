@@ -23,7 +23,8 @@ export function add(left: i32, right: i32): i32 {
 A C export additionally publishes a C ABI symbol:
 
 ```z
-export c function z_math_add(left: i32, right: i32): i32 {
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
   return left + right;
 }
 ```
@@ -67,7 +68,8 @@ function add(left: i32, right: i32): i32 {
   return left + right;
 }
 
-export c function z_math_add(left: i32, right: i32): i32 {
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
   return add(left, right);
 }
 ```
@@ -134,7 +136,8 @@ An owned Z `String` parameter deliberately projects to a borrowed C string at
 the public ABI:
 
 ```z
-export c function z_message_length(message: String): usize {
+@abi(c)
+export function z_message_length(message: String): usize {
   return message.byteLength;
 }
 ```
@@ -163,7 +166,8 @@ A synchronous, read-only `Slice<u8>` parameter projects to two adjacent C
 arguments, in data-then-length order:
 
 ```z
-export c function byteCount(bytes: Slice<u8>): usize {
+@abi(c)
+export function byteCount(bytes: Slice<u8>): usize {
   return bytes.length;
 }
 ```
@@ -218,12 +222,14 @@ results remain unsupported. See the runnable
 visibility:
 
 ```z
-c struct ZMathPoint {
+@abi(c)
+struct ZMathPoint {
   x: i32;
   y: i32;
 }
 
-export c function z_math_translate(
+@abi(c)
+export function z_math_translate(
   point: ZMathPoint,
   dx: i32,
   dy: i32
@@ -269,19 +275,22 @@ not affect layout and remain Z-only.
 public scalar representation:
 
 ```z
-c enum ZMathStatus: i32 {
+@abi(c)
+enum ZMathStatus: i32 {
   negative,
   zero,
   positive,
 }
 
-export c function z_math_classify(value: i32): ZMathStatus {
+@abi(c)
+export function z_math_classify(value: i32): ZMathStatus {
   if (value < 0) return ZMathStatus.negative;
   if (value == 0) return ZMathStatus.zero;
   return ZMathStatus.positive;
 }
 
-export c function z_math_status_code(status: ZMathStatus): i32 {
+@abi(c)
+export function z_math_status_code(status: ZMathStatus): i32 {
   return match (status) {
     negative => -1;
     zero => 0;
@@ -537,7 +546,8 @@ runtime:
 import { Once, OnceLifetime } from "std/sync";
 import { thread } from "std/thread";
 
-class Application on thread.main {
+@thread(main)
+class Application {
   readonly name: String;
 
   deinit {
@@ -547,7 +557,8 @@ class Application on thread.main {
 
 const application = Once<Application>();
 
-function initializeRuntime(): OnceLifetime<Application> on thread.main {
+@thread(main)
+function initializeRuntime(): OnceLifetime<Application> {
   return application.initialize(new Application({ name: "Embedded" }));
 }
 ```

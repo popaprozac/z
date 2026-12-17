@@ -291,15 +291,15 @@ test("composes native-thread joins independently of TaskScope and through main-b
       .replace("  await updates.cancel();\n", "");
     const mainMethod = withoutScope.replace("thread as threads", "thread").replaceAll("threads.spawn", "thread.spawn")
       .replace("async function startup(", "readonly class Reader {\nasync function startup(")
-      .replace("input: Message): Message throws Failure {\n  const before", "input: Message): Message throws Failure on thread.main {\n  const before")
+      .replace("input: Message): Message throws Failure {\n  const before", "@thread(main)\ninput: Message): Message throws Failure {\n  const before")
       .replace("\nfunction inspect(", "\n}\nfunction inspect(")
-      .replace("async function main(): i32 {", "async function main(): i32 on thread.main {\n  const reader = new Reader({});")
+      .replace("async function main(): i32 {", "@thread(main)\nasync function main(): i32 {\n  const reader = new Reader({});")
       .replaceAll("attempt await startup(", "attempt await reader.startup(");
     const mainHop = withoutScope.replace("thread as threads", "thread").replaceAll("threads.spawn", "thread.spawn")
-      .replace("async function startup(", "function publish(value: String): String on thread.main { return value; }\nasync function startup(")
-      .replace("async (): String => await listen()", "async (): String => await on thread.main publish(\"worker result\")")
-      .replace("input: Message): Message throws Failure {\n  const before", "input: Message): Message throws Failure on thread.main {\n  const before")
-      .replace("async function main(): i32 {", "async function main(): i32 on thread.main {");
+      .replace("async function startup(", "@thread(main)\nfunction publish(value: String): String { return value; }\nasync function startup(")
+      .replace("async (): String => await listen()", "async (): String => await publish(\"worker result\")")
+      .replace("input: Message): Message throws Failure {\n  const before", "@thread(main)\ninput: Message): Message throws Failure {\n  const before")
+      .replace("async function main(): i32 {", "@thread(main)\nasync function main(): i32 {");
     const expected = "released parent\nreleased continuation\nreleased parent\n".repeat(2);
     for (const source of [withoutScope, mainMethod, ...(process.platform === "darwin" ? [mainHop] : [])]) {
       execute(compileToC(source, input), expected);
@@ -641,13 +641,15 @@ test("keeps broader continuation shapes explicit instead of reporting a timer er
     const input = resolve(directory, "main.zs");
     const source = `import { thread } from "std/thread";
 async function operation(): i32 { return 0; }
-async function startup(early: boolean): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean): i32 {
   if (early) return await operation();
   const first = await operation();
   const second = await operation();
   return first + second;
 }
-async function main(): i32 on thread.main { return await startup(false); }`;
+@thread(main)
+async function main(): i32 { return await startup(false); }`;
     compileToC(source, input);
     writeFileSync(input, source);
     const emitted = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -659,14 +661,16 @@ async function main(): i32 on thread.main { return await startup(false); }`;
     const ownedScope = `import { TaskScope as Scope } from "std/async";
 import { thread } from "std/thread";
 async function operation(): i32 { return 0; }
-async function startup(early: boolean): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean): i32 {
   const updates = new Scope();
   if (early) return await operation();
   const outcome = await operation();
   await updates.cancel();
   return outcome;
 }
-async function main(): i32 on thread.main { return await startup(false); }`;
+@thread(main)
+async function main(): i32 { return await startup(false); }`;
     compileToC(ownedScope, input);
     writeFileSync(input, ownedScope);
     const safeUnwind = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -689,13 +693,15 @@ async function main(): i32 on thread.main { return await startup(false); }`;
       const ordinaryReceiver = `import { thread } from "std/thread";
 readonly class Other { async function ${method}(): void {} }
 async function operation(): i32 { return 0; }
-async function startup(early: boolean, other: Other): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean, other: Other): i32 {
   if (early) return await operation();
   const value = await operation();
   await other.${method}();
   return value;
 }
-async function main(): i32 on thread.main { return await startup(false, new Other({})); }`;
+@thread(main)
+async function main(): i32 { return await startup(false, new Other({})); }`;
       compileToC(ordinaryReceiver, input);
       writeFileSync(input, ordinaryReceiver);
       const emittedReceiver = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -714,7 +720,8 @@ async function main(): i32 on thread.main { return await startup(false, new Othe
     const nested = `import { thread } from "std/thread";
 struct Request { text: String; }
 async function read(in request: Request): i32 { return i32(request.text.byteLength); }
-async function startup(early: boolean): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean): i32 {
   if (early) {
     const request = Request({ text: "nested" });
     return await read(in request);
@@ -723,7 +730,8 @@ async function startup(early: boolean): i32 on thread.main {
   const value = await read(in request);
   return value;
 }
-async function main(): i32 on thread.main { return await startup(false); }`;
+@thread(main)
+async function main(): i32 { return await startup(false); }`;
     assert.throws(() => compileToC(nested, input), /conditional-local binding needs lexical frame cleanup states/);
     writeFileSync(input, nested);
     const rejected = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -737,13 +745,15 @@ async function main(): i32 on thread.main { return await startup(false); }`;
 struct Failure { code: i32; }
 async function operation(): i32 throws Failure { return 0; }
 readonly class Importer {
-  async function read(): i32 throws Failure on thread.main {
+  @thread(main)
+  async function read(): i32 throws Failure {
     const first = attempt await operation();
     const second = attempt await operation();
     return match (second) { success(value) => value; failure(error) => throw error; };
   }
 }
-async function main(): i32 throws Failure on thread.main {
+@thread(main)
+async function main(): i32 throws Failure {
   const importer = new Importer({});
   return try await importer.read();
 }`;

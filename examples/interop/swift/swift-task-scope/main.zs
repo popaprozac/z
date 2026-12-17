@@ -12,7 +12,9 @@ struct ApplicationState {
 
 class Application {
   readonly state: Mutex<ApplicationState>;
-  published: i32 on thread.main;
+
+  @thread(main)
+  published: i32;
 
   function record(value: i32): void {
     this.state.withLock((inout state): void => {
@@ -26,7 +28,8 @@ class Application {
     );
   }
 
-  function publish(inout this, value: i32): void on thread.main {
+  @thread(main)
+  function publish(inout this, value: i32): void {
     this.published = value;
     console.log(`swift callback published ${value} on main`);
   }
@@ -34,9 +37,10 @@ class Application {
 
 const application = Once<Application>();
 
+@thread(main)
 function initializeApplication(
   value: Application
-): OnceLifetime<Application> on thread.main {
+): OnceLifetime<Application> {
   return application.initialize(move value);
 }
 
@@ -67,7 +71,8 @@ function observeSwiftCallback(updates: TaskScope): void {
   );
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const applicationValue = new Application({
     state: Mutex(ApplicationState({ observed: 0 })),
     published: 0,

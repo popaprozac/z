@@ -63,7 +63,7 @@ accesses main-isolated state directly; Z deliberately has no subjectless
 ### Hop, wait, and receive a value
 
 ```z
-const title = await on thread.main readWindowTitle(window);
+const title = await readWindowTitle(window);
 
 const title = await on thread.main {
   select window.title;
@@ -125,7 +125,7 @@ retaining main-executor proof.
 ### Fork a structured child on an executor
 
 ```z
-const titleTask = task on thread.main readWindowTitle(window);
+const titleTask = task readWindowTitle(window);
 
 const titleTask = task on thread.main {
   select window.title;
@@ -155,13 +155,14 @@ tail result:
 
 ```z
 readonly class PublishService {
-  async function publish(): i32 on thread.main {
+  @thread(main)
+  async function publish(): i32 {
     await delay(10);
     return 42;
   }
 
   async function invoke(): i32 {
-    return await on thread.main this.publish();
+    return await this.publish();
   }
 }
 ```
@@ -172,13 +173,14 @@ child, and both frames run their ordinary ownership cleanup exactly once. The
 same nonblocking shape works for a free function:
 
 ```z
-async function publish(service: PublishService): i32 on thread.main {
+@thread(main)
+async function publish(service: PublishService): i32 {
   await delay(10);
   return 42;
 }
 
 async function invoke(service: PublishService): i32 {
-  return await on thread.main publish(service);
+  return await publish(service);
 }
 ```
 
@@ -187,7 +189,7 @@ suffix:
 
 ```z
 async function invoke(service: PublishService): i32 {
-  const status = await on thread.main publish(service);
+  const status = await publish(service);
   return status == 42 ? 0 : 1;
 }
 ```
@@ -198,7 +200,7 @@ A throwing child uses the ordinary Z propagation spelling:
 async function invoke(
   service: PublishService
 ): i32 throws PublishError {
-  const status = try await on thread.main publishChecked(service);
+  const status = try await publishChecked(service);
   return status == 42 ? 0 : 1;
 }
 ```
@@ -219,7 +221,7 @@ async function handle(
   request: Request
 ): i32 {
   const routed = await service.route(in request);
-  const published = await on thread.main publish(routed);
+  const published = await publish(routed);
   return published.status;
 }
 ```
@@ -409,8 +411,8 @@ on `task on` requires an explicit `async scope`; an awaited placement already
 provides the join. Direct calls need no `using` clause:
 
 ```z
-const value = await on thread.main refresh(inout state);
-const loading = task on thread.main load(model);
+const value = await refresh(inout state);
+const loading = task load(model);
 ```
 
 The callee declaration and its ordinary arguments are already the capability
@@ -507,7 +509,8 @@ A wholly main-isolated Z ARC identity may be retained on main and carried
 opaquely by the worker:
 
 ```z
-class Presenter on thread.main {
+@thread(main)
+class Presenter {
   label: AppKit.NSTextField;
 
   function publish(in status: String): void {
@@ -542,13 +545,16 @@ A class with member-level isolation is less restrictive:
 class Application {
   readonly name: String;
   readonly state: Mutex<ApplicationState>;
-  window: AppKit.NSWindow on thread.main;
+
+  @thread(main)
+  window: AppKit.NSWindow;
 
   function revision(): i32 {
     return this.state.withLock((in value): i32 => value.revision);
   }
 
-  function show(): void on thread.main {
+  @thread(main)
+  function show(): void {
     this.window.makeKeyAndOrderFront(null);
   }
 }
@@ -634,7 +640,8 @@ cancellation.
 Z declarations place executor isolation in the declaration header:
 
 ```z
-class NotesController on thread.main {
+@thread(main)
+class NotesController {
   function refresh(): void { /* main proof is established here */ }
 }
 
@@ -642,7 +649,8 @@ struct WindowModel {
   controller: NotesController;
 }
 
-function displayError(in error: SaveError): void on thread.main {
+@thread(main)
+function displayError(in error: SaveError): void {
   /* main proof is established here */
 }
 ```
@@ -671,15 +679,17 @@ today the caller enters through `await on thread.main`.
 Synchronous function values preserve this effect explicitly:
 
 ```z
-type MainOperation = () => i32 on thread.main;
+type MainOperation = @thread(main) () => i32;
 
 struct OperationEntry {
   run: MainOperation;
 }
 
-function readWindow(): i32 on thread.main { /* ... */ }
+@thread(main)
+function readWindow(): i32 { /* ... */ }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const operation: MainOperation = readWindow;
   const entry = OperationEntry({ run: operation });
   return entry.run();
@@ -712,13 +722,16 @@ The same suffix may follow a stored field type:
 class Application {
   readonly identifier: String;
   readonly state: Mutex<ApplicationState>;
-  window: AppKit.NSWindow on thread.main;
+
+  @thread(main)
+  window: AppKit.NSWindow;
 
   function identifierByteLength(): usize {
     return this.identifier.byteLength;
   }
 
-  function centerWindow(): void on thread.main {
+  @thread(main)
+  function centerWindow(): void {
     this.window.center();
   }
 }

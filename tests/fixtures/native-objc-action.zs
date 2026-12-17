@@ -8,7 +8,8 @@ import console from "std/console";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class Editor extends AppKit.NSResponder on thread.main {
+@thread(main)
+class Editor extends AppKit.NSResponder {
   constructor() {
     super.init();
   }
