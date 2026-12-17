@@ -2181,20 +2181,23 @@ function validateThreadBlockStatementCaptures(
 function validateNativeThreadBlockCaptures(
   in path: String,
   moduleIndex: usize,
+  in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
   in body: StatementArena,
   scopeStart: usize,
   in parameters: Array<Parameter>
 ): void throws ModuleResolveError {
   for (const statement of body.nodes) {
-    try validateThreadSpawnBlocks(path, moduleIndex, graph, body, scopeStart, parameters, statement.expression);
-    try validateThreadSpawnBlocks(path, moduleIndex, graph, body, scopeStart, parameters, statement.secondExpression);
+    try validateThreadSpawnBlocks(path, moduleIndex, modules, graph, body, scopeStart, parameters, statement.expression);
+    try validateThreadSpawnBlocks(path, moduleIndex, modules, graph, body, scopeStart, parameters,
+      statement.secondExpression);
   }
 }
 
 function validateThreadSpawnBlocks(
   in path: String,
   moduleIndex: usize,
+  in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
   in body: StatementArena,
   scopeStart: usize,
@@ -2218,7 +2221,7 @@ function validateThreadSpawnBlocks(
               try validateThreadBlockStatementCaptures(path, moduleIndex, graph, body, enclosing, statement);
               // An async worker runs as a general frame, which hoists its
               // nested awaits as a function's frame does.
-              if (enclosing.framed) try validateWorkerHoistedAwaits(path, moduleIndex, graph, body, statement);
+              if (enclosing.framed) try validateWorkerHoistedAwaits(path, moduleIndex, modules, graph, body, statement);
             }
           }
           index = index + 1;
@@ -2233,6 +2236,7 @@ function validateThreadSpawnBlocks(
 function validateWorkerHoistedAwaits(
   in path: String,
   moduleIndex: usize,
+  in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
   in body: StatementArena,
   index: usize
@@ -2240,20 +2244,20 @@ function validateWorkerHoistedAwaits(
   const statement = view body.nodes[index];
   match (in statement.expression) {
     some(syntax) => match (in syntax.tree) {
-      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, true, false);
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, true, false);
       none => {}
     }
     none => {}
   }
   match (in statement.secondExpression) {
     some(syntax) => match (in syntax.tree) {
-      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, false, false);
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, false, false);
       none => {}
     }
     none => {}
   }
   for (const child of statement.children) {
-    try validateWorkerHoistedAwaits(path, moduleIndex, graph, body, child);
+    try validateWorkerHoistedAwaits(path, moduleIndex, modules, graph, body, child);
   }
 }
 
@@ -3638,7 +3642,7 @@ function validateNativeBody(
   in parameters: Array<Parameter>,
   frameScopes: boolean
 ): void throws ModuleResolveError {
-  try validateNativeThreadBlockCaptures(path, moduleIndex, graph, body, scopeStart, parameters);
+  try validateNativeThreadBlockCaptures(path, moduleIndex, modules, graph, body, scopeStart, parameters);
   const armValues = matchArmValueStatements(body);
   let statementIndex: usize = 0;
   while (statementIndex < body.nodes.length) {
@@ -4145,11 +4149,12 @@ function initializesBorrowingClosure(in statement: Statement): boolean {
 }
 
 // An await the frame hoists ahead of its statement holds its result in a
-// frame temporary; as in Stage 0, that result must be cleanup-free (Stage 0
-// also hoists owned Results, which this tier does not yet).
+// frame temporary until its statement takes or releases it, so the result
+// needs storage a frame can hold, as a local does.
 function validateHoistedAwaitResults(
   in path: String,
   moduleIndex: usize,
+  in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
   in statement: Statement,
   in tree: ExpressionTree,
@@ -4197,15 +4202,72 @@ function validateHoistedAwaitResults(
         parent = parent + 1;
       }
       const typeName = resolvedExpressionType(graph, moduleIndex, tree, valueNode);
+      if (typeName.byteLength == 0) {
+        throw loweringBoundary(path, "Z0700", "a nested await result in this position is not executable yet",
+          node.line, node.column, 5);
+      }
+      // A cleanup-free result is a plain temporary.
+      const cleanupVisiting = Array<String>();
       const visiting = Array<String>();
-      if (typeName.byteLength == 0 || typeHasCleanup(graph.modules, moduleIndex, typeName, visiting)) {
+      const objCVisiting = Array<String>();
+      if (typeHasCleanup(graph.modules, moduleIndex, typeName, cleanupVisiting)
+        && (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, typeName, visiting)
+        || typeHoldsObjCReference(graph, moduleIndex, typeName, objCVisiting))) {
         throw loweringBoundary(path, "Z0700",
-          "an ownership-bearing nested await result is not executable yet",
+          "a nested await result requires supported owned frame storage; Objective-C references, borrowed views, and other native storage remain outside this tier",
           node.line, node.column, 5);
       }
     }
     index = index + 1;
   }
+}
+
+// Whether a value of this type holds an Objective-C reference in its own
+// storage, which a frame temporary does not hold yet.
+function typeHoldsObjCReference(in graph: ModuleGraph, moduleIndex: usize, in name: String, in visiting: Array<String>): boolean {
+  const actual = transparentTypeName(graph.modules, moduleIndex, name);
+  if (typeIsNativeObjCReference(graph.modules, moduleIndex, actual)) return true;
+  const nullable = nullableTargetType(actual);
+  if (nullable.byteLength > 0) return typeHoldsObjCReference(graph, moduleIndex, nullable, visiting);
+  match (fixedArrayShape(actual)) {
+    some(shape) => return typeHoldsObjCReference(graph, moduleIndex, shape.elementType, visiting);
+    none => {}
+  }
+  match (genericTypeShape(actual)) {
+    some(generic) => {
+      if (generic.base != "Option" && generic.base != "Result") return false;
+      for (const argument of generic.arguments) {
+        if (typeHoldsObjCReference(graph, moduleIndex, argument, visiting)) return true;
+      }
+      return false;
+    }
+    none => {}
+  }
+  const location = match (typeSymbolLocation(graph.modules, moduleIndex, actual)) {
+    some(found) => found;
+    none => return false;
+  };
+  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  if (symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.enumSymbol) return false;
+  const identity = `${location.moduleIndex}:${location.symbolIndex}`;
+  for (const seen of visiting) {
+    if (seen == identity) return false;
+  }
+  let next = copy visiting;
+  next.push(identity);
+  return match (in symbol.typeSignature) {
+    some(signature) => {
+      for (const field of signature.fields) {
+        if (typeHoldsObjCReference(graph, location.moduleIndex, field.typeName, next)) return true;
+      }
+      for (const variant of signature.variants) {
+        if (variant.payloadType.byteLength > 0
+          && typeHoldsObjCReference(graph, location.moduleIndex, variant.payloadType, next)) return true;
+      }
+      select false;
+    }
+    none => false;
+  };
 }
 
 // Statements of `on thread.main` blocks (and their nested statements):
@@ -4259,14 +4321,16 @@ function validateGeneralFrameStorage(
     statementIndex = statementIndex + 1;
     match (in statement.expression) {
       some(syntax) => match (in syntax.tree) {
-        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, true, placedSelect);
+        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, true,
+          placedSelect);
         none => {}
       }
       none => {}
     }
     match (in statement.secondExpression) {
       some(syntax) => match (in syntax.tree) {
-        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, false, placedSelect);
+        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, false,
+          placedSelect);
         none => {}
       }
       none => {}

@@ -1848,10 +1848,14 @@ function requireMainExecutorContext(
   // needing thread.main makes it a hop, not an error. Once it is one, its
   // callee runs there while the rest is checked here (inferPlacedCallType).
   const offset = `${tree.nodes[index].offset}`;
+  const hoppedPath = hopPathBindingName(true, tree.nodes[index].offset);
+  const hopPath = hopPathBindingName(false, tree.nodes[index].offset);
   if (valueBindingType(bindings, "__z_native_hopped_call") == offset
-    || valueBindingType(bindings, "__z_native_hopped_callee") == offset) return;
+    || valueBindingType(bindings, "__z_native_hopped_callee") == offset
+    || valueBindingType(bindings, hoppedPath) == "true") return;
   if (valueBindingType(bindings, "__z_native_hop_call") == offset
-    || valueBindingType(bindings, "__z_native_hop_callee") == offset) {
+    || valueBindingType(bindings, "__z_native_hop_callee") == offset
+    || valueBindingType(bindings, hopPath) == "true") {
     const signal = awaitedHopSignal();
     throw resolutionError(
       ModuleResolveErrorKind.typeMismatch,
@@ -1956,6 +1960,71 @@ function awaitedHopSignal(): String {
   return "__z_native_awaited_hop";
 }
 
+// The binding marking the field read at `offset` as one an awaited hop makes
+// on thread.main: `hopped` once the await is checked as a hop, otherwise
+// while a trial check decides whether it is one.
+function hopPathBindingName(hopped: boolean, offset: usize): String {
+  return hopped ? `__z_native_hopped_path_${offset}` : `__z_native_hop_path_${offset}`;
+}
+
+// Marks the field reads an awaited hop makes on thread.main in the same trip
+// as its call or read: from `start` (a callee, or the read itself) down the
+// member accesses of its receiver. Field reads are navigation; anything else
+// on the way, such as a call, is work that needs its own `await`.
+function addHopPathBindings(
+  inout bindings: Array<NativeValueBinding>,
+  in tree: ExpressionTree,
+  start: usize,
+  hopped: boolean
+): void {
+  let index = start;
+  while (index < tree.nodes.length && tree.nodes[index].kind == ExpressionKind.memberExpression
+    && !tree.nodes[index].optionalAccess && tree.nodes[index].children.length == 1) {
+    const name = hopPathBindingName(hopped, tree.nodes[index].offset);
+    addValueBinding(inout bindings, name, "true");
+    index = tree.nodes[index].children[0];
+  }
+}
+
+// The field `await` reads at `operand`, past one `copy`, when the operand is
+// a member access: `await window.count` or `await copy window.title`.
+// Otherwise the tree's length.
+function awaitedFieldRead(in tree: ExpressionTree, operand: usize): usize {
+  let read = operand;
+  if (tree.nodes[read].kind == ExpressionKind.unaryExpression && tree.nodes[read].value == "copy"
+    && tree.nodes[read].children.length == 1) read = tree.nodes[read].children[0];
+  if (tree.nodes[read].kind != ExpressionKind.memberExpression || tree.nodes[read].optionalAccess
+    || tree.nodes[read].children.length != 1) return tree.nodes.length;
+  return read;
+}
+
+// Whether the field `await` reads at `operand` needs thread.main, from a
+// caller that is not on it, as awaitedCallHops decides for a call: a trial
+// check stops at the first field on the read's path that needs it.
+function awaitedReadHops(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  operand: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  const read = awaitedFieldRead(tree, operand);
+  if (read >= tree.nodes.length) return false;
+  let trialBindings = copyValueBindings(bindings);
+  addValueBinding(inout trialBindings, "__z_native_executor_context", "");
+  addHopPathBindings(inout trialBindings, tree, read, false);
+  let trialEvidence = emptySemanticEvidence();
+  const outcome = attempt inferExpressionNodeType(
+    module, modules, moduleIndex, arena, tree, operand, inout trialBindings, inout trialEvidence
+  );
+  return match (outcome) {
+    success(_) => false;
+    failure(error) => error.message == awaitedHopSignal();
+  };
+}
+
 // Whether the callee of the call `await` or `task` applies at `callIndex`
 // needs thread.main, from a caller that is not on it: a trial check of the
 // call, with throwaway state, stops at that callee's requirement. A callee
@@ -1976,6 +2045,7 @@ function awaitedCallHops(
   if (tree.nodes[callIndex].children.length > 0) {
     const callee = tree.nodes[callIndex].children[0];
     addValueBinding(inout trialBindings, "__z_native_hop_callee", `${tree.nodes[callee].offset}`);
+    addHopPathBindings(inout trialBindings, tree, callee, false);
   }
   let trialEvidence = emptySemanticEvidence();
   const outcome = attempt inferExpressionNodeType(
@@ -6190,6 +6260,8 @@ function requireThreadSpawnClassCapture(
 // Stage 0 (Z0704): the worker may use it only inside a call placed on
 // thread.main, `await on thread.main f(...)` or the awaited hop `await f(...)`
 // (`hops`), so it never reaches, copies, returns, or keeps the reference.
+// Natively, it may also read the class's `@thread(any)` fields and call its
+// `@thread(any)` methods directly, which reach no main-only state.
 // A `@thread(main)` function value crosses the same way.
 function requireOpaqueThreadSpawnCapture(
   in module: ParsedModule,
@@ -6207,6 +6279,7 @@ function requireOpaqueThreadSpawnCapture(
     some(signature) => signature.threadContract == "thread.main";
     none => false;
   };
+  let openMembers = Array<String>();
   if (!isolated) {
     const location = match (typeSymbolLocation(modules, moduleIndex, actual)) {
       some(found) => found;
@@ -6215,7 +6288,15 @@ function requireOpaqueThreadSpawnCapture(
     const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
     if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
     isolated = match (in symbol.typeSignature) {
-      some(signature) => signature.executorAffinity.byteLength > 0;
+      some(signature) => {
+        for (const field of signature.fields) {
+          if (field.executorAffinity == "thread.any") openMembers.push(copy field.name);
+        }
+        for (const method of signature.methods) {
+          if (method.signature.threadContract == "thread.any" && !method.staticMethod) openMembers.push(copy method.name);
+        }
+        select signature.executorAffinity.byteLength > 0;
+      }
       none => false;
     };
     if (!isolated && !typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return;
@@ -6227,12 +6308,13 @@ function requireOpaqueThreadSpawnCapture(
   let escapes = false;
   for (const child of tree.nodes[closureIndex].children) {
     if (!escapes && tree.nodes[child].kind != ExpressionKind.closureParameterExpression) {
-      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, false, memberRoots, hops, inout line, inout column);
+      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, false, memberRoots, openMembers, hops,
+        inout line, inout column);
     }
   }
   if (!escapes) {
     escapes = opaqueCaptureStatementsEscape(arena, tree.nodes[closureIndex].statements, capture, false, false, memberRoots,
-      hops, inout line, inout column);
+      openMembers, hops, inout line, inout column);
   }
   if (!escapes) return;
   throw codedModuleResolutionError(
@@ -6244,7 +6326,8 @@ function requireOpaqueThreadSpawnCapture(
 
 // Whether the worker uses `name` at `index` outside a call placed on
 // thread.main, locating the first such use. A nested closure can outlive the
-// worker, so nothing inside one is placed (`nested`), not even its own hops.
+// worker, so nothing inside one is placed (`nested`), not even its own hops,
+// and nothing there reaches a member (`openMembers`) through it either.
 function opaqueCaptureEscapes(
   in arena: StatementArena,
   in tree: ExpressionTree,
@@ -6253,6 +6336,7 @@ function opaqueCaptureEscapes(
   placed: boolean,
   nested: boolean,
   memberRoots: boolean,
+  in openMembers: Array<String>,
   in hops: Array<usize>,
   inout line: usize,
   inout column: usize
@@ -6265,9 +6349,16 @@ function opaqueCaptureEscapes(
     column = node.column;
     return true;
   }
-  if (memberRoots && node.kind == ExpressionKind.memberExpression && node.children.length == 1
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression
-    && identifierLookupName(tree.nodes[node.children[0]].value) == name) return false;
+    && identifierLookupName(tree.nodes[node.children[0]].value) == name) {
+    if (memberRoots) return false;
+    if (!nested) {
+      for (const member of openMembers) {
+        if (member == node.value) return false;
+      }
+    }
+  }
   let nestedPlaced = placed || (!nested && node.kind == ExpressionKind.executorPlacementExpression);
   if (!nested && (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression)) {
     let hopped = false;
@@ -6287,8 +6378,8 @@ function opaqueCaptureEscapes(
         const kind = tree.nodes[passed].kind;
         const crosses = argument == 0 || ((kind == ExpressionKind.identifierExpression
           || kind == ExpressionKind.argumentBindingExpression) && identifierLookupName(tree.nodes[passed].value) == name);
-        if (opaqueCaptureEscapes(arena, tree, call.children[argument], name, placed || crosses, nested, memberRoots, hops,
-          inout line, inout column)) return true;
+        if (opaqueCaptureEscapes(arena, tree, call.children[argument], name, placed || crosses, nested, memberRoots,
+          openMembers, hops, inout line, inout column)) return true;
         argument = argument + 1;
       }
       return false;
@@ -6303,13 +6394,13 @@ function opaqueCaptureEscapes(
     inClosure = true;
   }
   for (const child of node.children) {
-    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, inClosure, nestedRoots, hops,
+    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, inClosure, nestedRoots, openMembers, hops,
       inout line, inout column)) {
       return true;
     }
   }
-  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, inClosure, nestedRoots, hops,
-    inout line, inout column);
+  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, inClosure, nestedRoots, openMembers,
+    hops, inout line, inout column);
 }
 
 function opaqueCaptureStatementsEscape(
@@ -6319,6 +6410,7 @@ function opaqueCaptureStatementsEscape(
   placed: boolean,
   nested: boolean,
   memberRoots: boolean,
+  in openMembers: Array<String>,
   in hops: Array<usize>,
   inout line: usize,
   inout column: usize
@@ -6327,7 +6419,7 @@ function opaqueCaptureStatementsEscape(
     match (in arena.nodes[statement].expression) {
       some(syntax) => match (in syntax.tree) {
         some(owned) => {
-          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, hops,
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, openMembers, hops,
             inout line, inout column)) return true;
         }
         none => {}
@@ -6337,15 +6429,15 @@ function opaqueCaptureStatementsEscape(
     match (in arena.nodes[statement].secondExpression) {
       some(syntax) => match (in syntax.tree) {
         some(owned) => {
-          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, hops,
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, openMembers, hops,
             inout line, inout column)) return true;
         }
         none => {}
       }
       none => {}
     }
-    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, nested, memberRoots, hops,
-      inout line, inout column)) return true;
+    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, nested, memberRoots,
+      openMembers, hops, inout line, inout column)) return true;
   }
   return false;
 }
@@ -9298,6 +9390,7 @@ function inferPlacedCallType(
   if (hop) {
     addValueBinding(inout placedBindings, "__z_native_hopped_call", `${tree.nodes[callIndex].offset}`);
     addValueBinding(inout placedBindings, "__z_native_hopped_callee", `${tree.nodes[carried].offset}`);
+    addHopPathBindings(inout placedBindings, tree, carried, true);
   } else {
     addValueBinding(
       inout placedBindings,
@@ -9353,9 +9446,8 @@ function inferPlacedCallType(
     }
   }
   // Main-isolated identity, cleanup, and destruction stay on thread.main.
-  const resultType = transparentTypeName(modules, moduleIndex, successType);
   if (currentExecutorContext(bindings) != "thread.main"
-    && typeHasMainExecutorLifecycle(modules, moduleIndex, resultType)) {
+    && typeStaysOnMain(modules, moduleIndex, successType)) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
       `executor placement cannot return main-isolated type "${successType}" to a non-main continuation`,
       tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
@@ -9367,6 +9459,56 @@ function inferPlacedCallType(
     return pendingThrowingCallType(successType, errorType);
   }
   return successType;
+}
+
+// Whether a value of this type is main-isolated, so a placement cannot hand
+// it to another thread: a type whose lifecycle is main's, or a `@thread(main)`
+// function value, whose captures thread.main releases.
+function typeStaysOnMain(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  match (nativeFunctionSignature(actual)) {
+    some(signature) => return signature.threadContract == "thread.main";
+    none => {}
+  }
+  return typeHasMainExecutorLifecycle(modules, moduleIndex, actual);
+}
+
+// The type of the field `await` reads at `operand` from a caller that is not
+// on thread.main (awaitedReadHops): the read, and the field reads on its way,
+// run on thread.main and the value comes back. It is a read: an
+// ownership-bearing field is copied there with `copy`, as anywhere, and a
+// main-isolated value cannot come back (Z0712).
+function inferPlacedReadType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  placementIndex: usize,
+  operand: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  let readLocals = Array<String>();
+  let readCaptures = Array<String>();
+  collectClosureExpressionCaptures(arena, tree, operand, bindings, readLocals, inout readCaptures);
+  recordClosureCaptures(tree.nodes[placementIndex].offset, readCaptures, inout evidence);
+  let placedBindings = copyValueBindings(bindings);
+  addHopPathBindings(inout placedBindings, tree, awaitedFieldRead(tree, operand), true);
+  const readType = try inferExpressionNodeType(
+    module, modules, moduleIndex, arena, tree, operand, inout placedBindings, inout evidence
+  );
+  copyBindingFlowStates(inout bindings, placedBindings);
+  if (readType.byteLength == 0) return "";
+  try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, operand, readType, false, inout bindings);
+  // The read runs as the body of a function lowering lifts; this types it.
+  recordExpressionResolution(modules, moduleIndex, tree, operand, readType, inout evidence);
+  if (typeStaysOnMain(modules, moduleIndex, readType)) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
+      `executor placement cannot return main-isolated type "${readType}" to a non-main continuation`,
+      tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
+  }
+  return readType;
 }
 
 // An awaited hop hands each argument to thread.main, as `thread.spawn` hands
@@ -9943,6 +10085,19 @@ function inferExpressionNodeKind(
       }
       return hopped;
     }
+    // `await window.title`-style field reads that need thread.main hop there
+    // the same way (native-only).
+    if (currentExecutorContext(bindings) != "thread.main"
+      && awaitedReadHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+      evidence.awaitedHops.push(node.offset);
+      const read = try inferPlacedReadType(
+        module, modules, moduleIndex, arena, tree, index, children[0], inout bindings, inout evidence
+      );
+      if (index != tree.root && !stringStartsWith(read, "__z_")) {
+        recordExpressionResolution(modules, moduleIndex, tree, index, read, inout evidence);
+      }
+      return read;
+    }
     const outcome = try inferExpressionNodeType(
       module,
       modules,
@@ -9981,6 +10136,11 @@ function inferExpressionNodeKind(
               task.arguments[1]
             );
           }
+          // An await inside a larger expression hands its result to a frame
+          // temporary of this type before the rest runs, as a hop does.
+          if (index != tree.root) {
+            recordExpressionResolution(modules, moduleIndex, tree, index, task.arguments[0], inout evidence);
+          }
           return task.arguments[0].copyBytes(
             0,
             task.arguments[0].byteLength
@@ -9994,6 +10154,9 @@ function inferExpressionNodeKind(
         if (call.errorType.byteLength > 0) {
           return pendingThrowingCallType(call.successType, call.errorType);
         }
+        if (index != tree.root) {
+          recordExpressionResolution(modules, moduleIndex, tree, index, call.successType, inout evidence);
+        }
         return call.successType.copyBytes(0, call.successType.byteLength);
       }
       none => {
@@ -10004,6 +10167,18 @@ function inferExpressionNodeKind(
             "Z0701",
             module.path,
             "this call is already on thread.main and cannot suspend; call it directly",
+            node.line,
+            node.column,
+            5
+          );
+        }
+        if (currentExecutorContext(bindings) == "thread.main"
+          && awaitedReadHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            "Z0701",
+            module.path,
+            "this field read is already on thread.main and cannot suspend; read it directly",
             node.line,
             node.column,
             5
@@ -17227,6 +17402,13 @@ function inferStatement(
         match (in target.tree) {
           some(tree) => {
             const root = tree.root;
+            // An await gives a value, not a place: a worker changes
+            // main-isolated state by awaiting a method, not by writing a field.
+            if (tree.nodes[root].kind == ExpressionKind.awaitExpression) {
+              throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+                "an awaited value is never an assignment target; change state on thread.main through an awaited method call",
+                tree.nodes[root].line, tree.nodes[root].column);
+            }
             let targetStep = root;
             while (tree.nodes[targetStep].children.length > 0
               && (tree.nodes[targetStep].kind == ExpressionKind.memberExpression

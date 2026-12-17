@@ -737,8 +737,9 @@ capability-aware arguments, and typed console output lower between suspension
 states without yielding. Concise synchronous `match` expressions over
 cleanup-free enum subjects and results lower atomically in a poll state, with
 payload bindings, plain-data object destructuring, and checked integer
-arithmetic. Embedded awaits with cleanup-free results normalize into hidden
-task-frame slots. Their calls run once in left-to-right order, including awaits
+arithmetic. Embedded awaits normalize into hidden task-frame slots; natively,
+an owned result there (a `String`, `Array`, or owned aggregate) is live-tracked
+and released after its statement, or on error or cancellation before then. Their calls run once in left-to-right order, including awaits
 inside ordinary call arguments or another awaited call, and awaited `if`
 conditions resume through explicit branch states. Inline `match (attempt await
 operation())` therefore needs no source-level temporary. Consuming matches move
