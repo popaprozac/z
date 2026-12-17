@@ -14,6 +14,7 @@ import {
   ModuleTypeSignature,
 } from "./semantic-model.zs";
 import { ParsedModule, moduleSymbolKindName } from "./module-symbols.zs";
+import { threadAttributedTypeSpelling } from "./semantic-type-shapes.zs";
 
 function appendHexByte(inout output: TextBuffer, byte: u8): void {
   const high = byte / 16;
@@ -77,6 +78,29 @@ function appendStringArray(
   output.append("]");
 }
 
+// Types as source spells them: a thread fact as `@thread(main)` in front of its
+// function type, never the canonical ` on thread.main` suffix.
+function appendTypeName(inout output: TextBuffer, in typeName: String): void {
+  const spelled = threadAttributedTypeSpelling(typeName);
+  appendQuoted(inout output, spelled);
+}
+
+function appendNullableTypeName(inout output: TextBuffer, in typeName: String): void {
+  if (typeName.byteLength == 0) output.append("null");
+  else appendTypeName(inout output, typeName);
+}
+
+function appendTypeNameArray(inout output: TextBuffer, in typeNames: Array<String>): void {
+  output.append("[");
+  let index: usize = 0;
+  while (index < typeNames.length) {
+    if (index > 0) output.append(",");
+    appendTypeName(inout output, typeNames[index]);
+    index = index + 1;
+  }
+  output.append("]");
+}
+
 function appendConstraints(
   inout output: TextBuffer,
   in signature: ModuleFunctionSignature
@@ -107,9 +131,9 @@ function appendFunctionSignature(
   output.append(",\"threadContract\":");
   appendNullableString(inout output, signature.threadContract);
   output.append(",\"returnType\":");
-  appendQuoted(inout output, signature.returnType);
+  appendTypeName(inout output, signature.returnType);
   output.append(",\"errorType\":");
-  appendNullableString(inout output, signature.errorType);
+  appendNullableTypeName(inout output, signature.errorType);
   output.append(",\"typeParameters\":");
   appendStringArray(inout output, signature.typeParameters);
   output.append(",\"typeParameterConstraints\":");
@@ -117,7 +141,7 @@ function appendFunctionSignature(
   output.append(",\"parameterModes\":");
   appendStringArray(inout output, signature.parameterModes);
   output.append(",\"parameterTypes\":");
-  appendStringArray(inout output, signature.parameterTypes);
+  appendTypeNameArray(inout output, signature.parameterTypes);
   output.append("}");
 }
 
@@ -167,7 +191,7 @@ function appendTypeSignature(
     output.append("{\"name\":");
     appendQuoted(inout output, field.name);
     output.append(",\"typeName\":");
-    appendQuoted(inout output, field.typeName);
+    appendTypeName(inout output, field.typeName);
     output.append(",\"executorAffinity\":");
     appendNullableString(inout output, field.executorAffinity);
     output.append(",\"visibility\":");
@@ -210,7 +234,7 @@ function appendTypeSignature(
     output.append("{\"name\":");
     appendQuoted(inout output, variant.name);
     output.append(",\"payloadType\":");
-    appendNullableString(inout output, variant.payloadType);
+    appendNullableTypeName(inout output, variant.payloadType);
     output.append("}");
     variantIndex = variantIndex + 1;
   }
@@ -297,30 +321,30 @@ function appendArgument(
   if (node.kind == ExpressionKind.stringExpression) {
     appendQuoted(inout output, "string");
     output.append(",\"type\":");
-    appendQuoted(inout output, typeName);
+    appendTypeName(inout output, typeName);
     output.append(",\"value\":");
     appendQuoted(inout output, node.value);
   } else if (node.kind == ExpressionKind.numberExpression) {
     appendQuoted(inout output, "number");
     output.append(",\"type\":");
-    appendQuoted(inout output, typeName);
+    appendTypeName(inout output, typeName);
     output.append(",\"value\":");
     appendQuoted(inout output, node.value);
   } else if (node.kind == ExpressionKind.booleanExpression) {
     appendQuoted(inout output, "boolean");
     output.append(",\"type\":");
-    appendQuoted(inout output, typeName);
+    appendTypeName(inout output, typeName);
     output.append(",\"value\":");
     appendBoolean(inout output, node.value == "true");
   } else if (node.kind == ExpressionKind.nullExpression) {
     appendQuoted(inout output, "null");
     output.append(",\"type\":");
-    appendQuoted(inout output, typeName);
+    appendTypeName(inout output, typeName);
     output.append(",\"value\":null");
   } else {
     appendQuoted(inout output, "other");
     output.append(",\"type\":");
-    appendQuoted(inout output, typeName);
+    appendTypeName(inout output, typeName);
   }
   output.append("}");
 }
@@ -505,15 +529,15 @@ function appendCall(
   output.append(`,"callableTypeParameterCount":${resolution.callableTypeParameterCount},"typeParameters":`);
   appendStringArray(inout output, resolution.typeParameters);
   output.append(",\"typeArguments\":");
-  appendStringArray(inout output, resolution.typeArguments);
+  appendTypeNameArray(inout output, resolution.typeArguments);
   output.append(",\"parameterModes\":");
   appendStringArray(inout output, resolution.parameterModes);
   output.append(",\"parameterTypes\":");
-  appendStringArray(inout output, resolution.parameterTypes);
+  appendTypeNameArray(inout output, resolution.parameterTypes);
   output.append(",\"returnType\":");
-  appendQuoted(inout output, resolution.returnType);
+  appendTypeName(inout output, resolution.returnType);
   output.append(",\"errorType\":");
-  appendNullableString(inout output, resolution.errorType);
+  appendNullableTypeName(inout output, resolution.errorType);
   output.append(",\"arguments\":");
   output.append(call.arguments);
   output.append("}");

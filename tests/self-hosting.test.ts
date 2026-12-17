@@ -9236,7 +9236,7 @@ test("bootstraps a fixed-point native z executable for local use", () => {
   assert.equal(decodedMetadata.schemaVersion, 1);
   assert.deepEqual(
     decodedMetadata.modules[0].symbols.map((symbol: { name: string }) => symbol.name),
-    ["MetadataSource", "MetadataService", "register"],
+    ["MetadataSource", "MetadataService", "MetadataHandlers", "attach", "register"],
   );
   const metadataSource = decodedMetadata.modules[0].symbols.find(
     (symbol: { name: string }) => symbol.name === "MetadataSource",
@@ -9249,6 +9249,18 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     metadataService.typeSignature.methods[0].signature.executorAffinity,
     "thread.main",
   );
+  // Types read as source spells them, with the thread in front.
+  const metadataHandlers = decodedMetadata.modules[0].symbols.find(
+    (symbol: { name: string }) => symbol.name === "MetadataHandlers",
+  );
+  assert.deepEqual(
+    metadataHandlers.typeSignature.fields.map((field: { typeName: string }) => field.typeName),
+    ["@thread(main) () => String", "Option<@thread(main) () => i32>"],
+  );
+  const metadataAttach = decodedMetadata.modules[0].symbols.find(
+    (symbol: { name: string }) => symbol.name === "attach",
+  );
+  assert.deepEqual(metadataAttach.functionSignature.parameterTypes, ["@thread(main) (value: i32) => void"]);
   const stage0Metadata = spawnSync(
     process.execPath,
     [
