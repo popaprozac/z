@@ -67,7 +67,7 @@ export struct RawForeignFunctionContract {
   resultBorrowedFrom: String;
   invalidates: Array<String>;
   resultRelease: String;
-  // `on thread.main` after the result: the function runs only on main.
+  // `@thread(main)` above the function: it runs only on main.
   executorAffinity: String = "";
   line: usize;
   column: usize;
@@ -441,19 +441,17 @@ function foreignAffinity(in declared: String, in header: Option<String>): String
   };
 }
 
-function parseExecutorAffinity(
-  inout cursor: ForeignContractCursor
-): String throws String {
-  if (!atText(cursor, "on")) return "";
+// `@thread(main)` above `export type` or `export function`, or in front of a
+// selector callback's function type: the native code runs only on main.
+function parseThreadAttribute(inout cursor: ForeignContractCursor): String throws String {
+  if (!atText(cursor, "@")) return "";
   cursor.index = cursor.index + 1;
-  const affinity = try parseQualifiedName(inout cursor);
-  if (affinity != "thread.main") {
-    throw contractError(
-      cursor,
-      `foreign declaration affinity must be "thread.main", found "${affinity}"`
-    );
-  }
-  return affinity;
+  try expectText(inout cursor, "thread");
+  try expectText(inout cursor, "(");
+  if (!atText(cursor, "main")) throw contractError(cursor, "a native declaration can only be marked `@thread(main)`");
+  cursor.index = cursor.index + 1;
+  try expectText(inout cursor, ")");
+  return "thread.main";
 }
 
 function parseInferredType(
@@ -720,6 +718,7 @@ function findRawConstant(
 function parseSelectorCallbackSignature(
   inout cursor: ForeignContractCursor
 ): ModuleFunctionSignature throws String {
+  const affinity = try parseThreadAttribute(inout cursor);
   try expectText(inout cursor, "(");
   let names = Array<String>();
   let modes = Array<String>();
@@ -746,8 +745,9 @@ function parseSelectorCallbackSignature(
   try expectText(inout cursor, ")");
   try expectText(inout cursor, "=>");
   const returnType = try expectIdentifier(inout cursor, "an explicit selector callback return type");
-  const affinity = try parseExecutorAffinity(inout cursor);
-  if (affinity != "thread.main") throw contractError(cursor, "a selector callback requires on thread.main");
+  if (affinity != "thread.main") {
+    throw contractError(cursor, `a selector callback runs on main: write \`type @thread(main) (...) => ${returnType};\``);
+  }
   return ModuleFunctionSignature({
     asynchronous: false, executorAffinity: affinity, threadContract: "",
     typeParameters: Array<String>(), typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
@@ -803,7 +803,8 @@ function parseCCallbackTypeLine(
 
 function parseFunction(
   inout cursor: ForeignContractCursor,
-  in lifetimes: Array<String>
+  in lifetimes: Array<String>,
+  in executorAffinity: String
 ): RawForeignFunctionContract throws String {
   try expectText(inout cursor, "export");
   try expectText(inout cursor, "function");
@@ -823,7 +824,6 @@ function parseFunction(
   try expectText(inout cursor, ")");
   try expectText(inout cursor, ":");
   let returnKind = "inferred";
-  let executorAffinity = "";
   let returnNullable = false;
   let successValues = Array<String>();
   let resultOwnership = "";
@@ -879,7 +879,6 @@ function parseFunction(
     }
   } else {
     returnNullable = try parseReturnType(inout cursor, inout returnKind);
-    executorAffinity = try parseExecutorAffinity(inout cursor);
     if (atText(cursor, "{")) {
       cursor.index = cursor.index + 1;
       while (!atText(cursor, "}")) {
@@ -1303,7 +1302,7 @@ function parseFunction(
     resultBorrowedFrom,
     invalidates,
     resultRelease,
-    executorAffinity,
+    executorAffinity: copy executorAffinity,
     line,
     column,
   });
@@ -1452,7 +1451,8 @@ function parseUnionDiscriminant(
 }
 
 function parseType(
-  inout cursor: ForeignContractCursor
+  inout cursor: ForeignContractCursor,
+  in executorAffinity: String
 ): RawForeignTypeContract throws String {
   try expectText(inout cursor, "export");
   // Stage 0 reports a type contract's own errors at its `type` keyword.
@@ -1462,18 +1462,17 @@ function parseType(
   const line = cursor.tokens[cursor.index].line;
   const column = cursor.tokens[cursor.index].column;
   const name = try parseQualifiedName(inout cursor);
-  const executorAffinity = try parseExecutorAffinity(inout cursor);
   if (atText(cursor, ";")) {
     if (executorAffinity.byteLength == 0) {
       throw contractError(
         cursor,
-        "an affinity-only foreign type declaration requires `on thread.main`"
+        `an affinity-only foreign type declaration requires \`@thread(main)\` on the line above \`export type ${name};\``
       );
     }
     cursor.index = cursor.index + 1;
     return RawForeignTypeContract({
       name,
-      executorAffinity,
+      executorAffinity: copy executorAffinity,
       movable: false,
       release: "",
       discriminantMember: "",
@@ -1655,12 +1654,12 @@ function parseType(
         cursor,
         typeLine,
         typeColumn,
-        `shared foreign type "${name}" accepts only share, sink, deinit, and \`on thread.main\``
+        `shared foreign type "${name}" accepts only share, sink, deinit, and \`@thread(main)\``
       );
     }
     return RawForeignTypeContract({
       name,
-      executorAffinity,
+      executorAffinity: copy executorAffinity,
       movable: false,
       release,
       discriminantMember,
@@ -1709,12 +1708,12 @@ function parseType(
       cursor,
       line,
       column,
-      `foreign type "${name}" must declare lifecycle facts, projections, a discriminant contract, or \`on thread.main\``
+      `foreign type "${name}" must declare lifecycle facts, projections, a discriminant contract, or \`@thread(main)\``
     );
   }
   return RawForeignTypeContract({
     name,
-    executorAffinity,
+    executorAffinity: copy executorAffinity,
     movable,
     release,
     discriminantMember,
@@ -1827,6 +1826,7 @@ export function parseForeignContracts(
       try expectText(inout cursor, ";");
       continue;
     }
+    const executorAffinity = try parseThreadAttribute(inout cursor);
     if (!atText(cursor, "export")) {
       throw contractError(
         cursor,
@@ -1840,10 +1840,10 @@ export function parseForeignContracts(
       );
     }
     if (cursor.tokens[cursor.index + 1].text == "type") {
-      const declaration = try parseType(inout cursor);
+      const declaration = try parseType(inout cursor, executorAffinity);
       types.push(declaration);
     } else if (cursor.tokens[cursor.index + 1].text == "function") {
-      const declaration = try parseFunction(inout cursor, lifetimes);
+      const declaration = try parseFunction(inout cursor, lifetimes, executorAffinity);
       functions.push(declaration);
     } else {
       throw contractError(
@@ -4705,7 +4705,7 @@ function normalizedSelectorCallbacks(
       const selectorIndex = try contractParameterIndex(contract.parameters, callback.parameter);
       const selector = view declarations.objectiveCParameters[method.parameterStart + selectorIndex];
       if (selector.nativeType != "SEL") throw `selector callback "${callback.parameter}" requires a native SEL parameter`;
-      if (callback.target.byteLength == 0 || !hasSignature) throw "a selector callback requires both target <parameter>; and an inline type (...) => ... on thread.main;";
+      if (callback.target.byteLength == 0 || !hasSignature) throw "a selector callback requires both target <parameter>; and an inline type @thread(main) (...) => ...;";
       if (callback.context.byteLength > 0 || callback.release.byteLength > 0 || callback.thread.byteLength > 0 || contract.asyncCallback.byteLength > 0) {
         throw "a selector callback cannot mix target/type with context, deinit, thread, or async projection facts; delivery is chosen by native registration";
       }
@@ -4945,7 +4945,7 @@ function normalizedObjCMethod(
     }
     none => {}
   }
-  // A `.zd` `export function Type.method(...): _ on thread.main;` marks a
+  // A `.zd` `@thread(main) export function Type.method(...): _;` marks a
   // method the header leaves unannotated.
   for (const contract of contracts.functions) {
     if (contract.name == `${ownerType}.${method.baseName}` && contract.parameters.length == method.parameterCount

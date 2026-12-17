@@ -187,7 +187,7 @@ hostToolchainTest("imports AppKit classes and emits an ARC Objective-C NSWindow 
   const activateOffset = source.indexOf("app.activate") + "app.".length + 2;
   const activateHover = hover(source, example, activateOffset)?.contents.value ?? "";
   assert.equal((activateHover.match(/activate\(\): void/g) ?? []).length, 1);
-  assert.match(activateHover, /activate\(\): void on thread\.main/);
+  assert.match(activateHover, /@thread\(main\) activate\(\): void/);
   assert.match(activateHover, /\*\*Objective-C selector:\*\* `activate`/);
   assert.match(activateHover, /\*\*Availability\*\*[\s\S]*macOS: 14\.0\+/);
   assert.doesNotMatch(activateHover, /iOS|watchOS|tvOS/);
@@ -347,7 +347,7 @@ hostToolchainTest("merges Objective-C category methods into their interface surf
   const methodOffset = source.indexOf("postEvent") + 2;
   assert.match(
     hover(source, fileName, methodOffset)?.contents.value ?? "",
-    /postEvent\(event: (?:AppKit\.)?NSEvent, atStart: boolean\): void on thread\.main/,
+    /@thread\(main\) postEvent\(event: (?:AppKit\.)?NSEvent, atStart: boolean\): void/,
   );
 
   const completionSource = source.replace("app.postEvent", "app.postE");
@@ -784,9 +784,10 @@ hostToolchainTest("builds the interactive Z Notes AppKit and sqlite3 application
   );
   assert.match(
     artifact.source,
-    /z_async_start___z_executor_main_\d+\(z_async_main_executor, frame->value_saveStatus, frame->value_noteId\)/,
+    /z_async_start___z_executor_main_\d+\(z_async_main_executor, Z_SaveStatusPresenter_retain\(frame->value_saveStatus\), frame->value_noteId\)/,
   );
-  assert.match(artifact.source, /Z_SaveStatusPresenter_persisted\(frame->value_saveStatus/);
+  assert.match(artifact.source, /_z_function_reportPersisted\(Z_SaveStatusPresenter_retain\(frame->value___z_hop_\d+_0\), frame->value___z_hop_\d+_1\)/);
+  assert.match(artifact.source, /Z_SaveStatusPresenter_persisted\(saveStatus, noteId\)/);
 
   const compilation = spawnSync("xcrun", [
     "clang", "-x", "objective-c", "-fobjc-arc", "-fblocks",

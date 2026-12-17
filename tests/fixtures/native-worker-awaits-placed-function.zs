@@ -31,7 +31,7 @@ async function dispatch(
   service: Service,
   request: ServiceRequest
 ): ServiceOutcome {
-  const called = attempt await on thread.main service.create(
+  const called = attempt await service.create(
     move request
   );
   return match (called) {

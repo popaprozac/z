@@ -761,7 +761,8 @@ test("places inline and cold functions in both compilers and rejects marks with 
     [`inline cold function both(): i32 { return 1; }
       function main(): i32 { return both() - 1; }`, /a function cannot be both `inline` and `cold`/],
     ["inline function main(): i32 { return 0; }", /`main` cannot be inline/],
-    [`export c inline function answer(): i32 { return 42; }
+    [`@abi(c)
+      export inline function answer(): i32 { return 42; }
       function main(): i32 { return 0; }`, /a C-exported function cannot be inline; C calls it by its symbol/],
   ] as const) {
     rejects(source, message);
@@ -1512,61 +1513,6 @@ test("checks a channel's message type where an endpoint crosses threads", () => 
       return 0;
     }
   `, /capture "holder" of type Holder cannot cross a native thread boundary/);
-}, 240_000);
-
-test("holds executor captures to their capabilities in both compilers", () => {
-  // An undeclared capture of a placed block is a private snapshot, which only
-  // a String or a cleanup-free value can be, in `main` and outside it.
-  for (const [declarations, setup, use] of [
-    ["", "let held = Array<i32>(); held.push(1);", "held.length"],
-    ["struct Batch { names: Array<String>; }", "const held = Batch({ names: Array<String>() });", "held.names.length"],
-    ["readonly class Frozen { value: i32; }", "const held = new Frozen({ value: 1 });", "usize(held.value)"],
-  ]) {
-    for (const [owner, call] of [["main", ""], ["work", "const result = await work();"]]) {
-      const body = `${setup}
-        const size = await on thread.main: usize { select ${use}; };
-        return 0;`;
-      rejects(`
-        import { thread } from "std/thread";
-        ${declarations}
-        ${owner == "main" ? "" : `async function work(): i32 { ${body} }`}
-        async function main(): i32 {
-          ${owner == "main" ? body : `${call} return result;`}
-        }
-      `, /ownership-bearing executor capture "held" requires an explicit capability/);
-    }
-  }
-  // An undeclared result is the final `select`'s type, which its uses must
-  // accept.
-  for (const [owner, call] of [["main", ""], ["work", "const result = await work();"]]) {
-    const body = `const value = await on thread.main { select 2; };
-      const text: String = value;
-      return 0;`;
-    rejects(`
-      import { thread } from "std/thread";
-      ${owner == "main" ? "" : `async function work(): i32 { ${body} }`}
-      async function main(): i32 {
-        ${owner == "main" ? body : `${call} return result;`}
-      }
-    `, /expected String, found i32/);
-  }
-  // A borrowed capture lends the caller's storage for the block only, so the
-  // block cannot suspend while it holds one.
-  for (const capability of ["in", "inout"]) {
-    for (const [owner, call] of [["main", ""], ["work", "const result = await work();"]]) {
-      const body = `let count = 1;
-        const seen = await on thread.main using (${capability} count): i32 { await delay(1); select count; };
-        return seen - 1;`;
-      rejects(`
-        import { thread } from "std/thread";
-        import { delay } from "std/time";
-        ${owner == "main" ? "" : `async function work(): i32 { ${body} }`}
-        async function main(): i32 {
-          ${owner == "main" ? body : `${call} return result;`}
-        }
-      `, /cannot await while borrowed storage "count" is live/);
-    }
-  }
 }, 240_000);
 
 test("holds scheduled TaskScope operations to their capture rules in both compilers", () => {

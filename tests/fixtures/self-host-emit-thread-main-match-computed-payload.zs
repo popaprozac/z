@@ -5,6 +5,7 @@ import { thread } from "std/thread";
 struct ComputedPayload {
   id: i32;
 
+  @thread(any)
   deinit {
     console.log(`released computed match payload ${this.id}`);
   }
@@ -38,7 +39,7 @@ async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
     const payload = ComputedPayload({ id: 42 });
     const route = Route.publish(move payload);
-    return await on thread.main publish(move route);
+    return await publish(move route);
   });
   const result = await worker;
   return result == 42 ? 0 : 1;

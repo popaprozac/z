@@ -29,11 +29,11 @@ async function selectValue(
 @thread(main)
 async function main(): i32 {
   const immediateWorker = thread.spawn(async (): i32 => {
-    return await on thread.main selectValue(4, true);
+    return await selectValue(4, true);
   });
   const immediate = await immediateWorker;
   const delayedWorker = thread.spawn(async (): i32 => {
-    return await on thread.main selectValue(4, false);
+    return await selectValue(4, false);
   });
   const delayed = await delayedWorker;
   return immediate + delayed == 83 ? 0 : 1;

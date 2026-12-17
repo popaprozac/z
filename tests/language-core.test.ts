@@ -5090,7 +5090,6 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
     .find((pattern: { name: string }) => pattern.name === "meta.declaration.field-projection.foreign.z");
   assert.equal(exportPattern?.name, "keyword.control.export.z");
   assert.match("task fetch()", new RegExp(taskPattern?.match ?? "$^"));
-  assert.match("task on thread.main", new RegExp(taskPattern?.match ?? "$^"));
   assert.match("using (in value)", new RegExp(usingPattern?.match ?? "$^"));
   assert.doesNotMatch("const using = operation;", new RegExp(usingPattern?.match ?? "$^"));
   assert.match(".yield()", memberCallPattern);

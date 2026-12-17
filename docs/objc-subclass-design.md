@@ -226,7 +226,7 @@ declare module "AppKit/AppKit.h" {
   ): _ {
     callback selector {
       target target;
-      type (in link: CADisplayLink) => void on thread.main;
+      type @thread(main) (in link: CADisplayLink) => void;
       invoked repeatedly;
     }
   }
@@ -242,7 +242,7 @@ The executable slice checks the referenced method's signature and the target's
 receiver type against that assertion. This is not an independently Clang-verified callback
 typedef, unlike the existing C callback contract.
 
-The function type's `on thread.main` is an inbound requirement, not a claim
+The function type's `@thread(main)` is an inbound requirement, not a claim
 that the factory schedules delivery there. Generated method entries must
 check main before touching Z state, with no implicit hop; the caller must add
 the link to the main run loop. Do not invent an unconditional `thread caller`

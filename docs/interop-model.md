@@ -493,8 +493,10 @@ unavailable:
 
 ```z
 declare module "LegacyUI.h" {
-  export type LegacyWindow on thread.main;
-  export function LegacyWindow.refresh(): _ on thread.main;
+  @thread(main)
+  export type LegacyWindow;
+  @thread(main)
+  export function LegacyWindow.refresh(): _;
 }
 ```
 

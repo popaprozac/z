@@ -94,7 +94,7 @@ pointer type.
 | `borrowed from owner;` | Tie a returned view to one borrowed input owner |
 | `invalidates owner;` | Reject the call while derived views remain live |
 | `target receiver;` | Pair a native `SEL` callback with an object parameter; checked inline `objc.selector(Type.method)` references preserve method/target evidence |
-| `type (in value: NativeObject) => void on thread.main;` | Assert the signature erased by `SEL`; main is a callback requirement, not an automatic hop |
+| `type @thread(main) (in value: NativeObject) => void;` | Assert the signature erased by `SEL`; main is a callback requirement, not an automatic hop |
 
 `owned` and `borrowed` have no implicit default for resource-classified return
 values. A generated contract should fail closed and require a person to supply
@@ -109,7 +109,7 @@ declare module "AppKit/AppKit.h" {
   export function NSWindow.displayLinkWithTarget(target: _, selector: _): _ {
     callback selector {
       target target;
-      type (in link: CADisplayLink) => void on thread.main;
+      type @thread(main) (in link: CADisplayLink) => void;
       invoked repeatedly;
     }
   }

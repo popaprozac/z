@@ -1839,6 +1839,59 @@ function requireMainExecutorContext(
   in requiredAffinity: String,
   in subject: String
 ): void throws ModuleResolveError {
+  try requireMainExecutor(module, tree, index, bindings, requiredAffinity, subject, false);
+}
+
+// The callee path a main-only call spells, such as `window.measure`, or empty.
+function mainOnlyCalleeSpelling(in tree: ExpressionTree, index: usize): String {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.identifierExpression) return copy node.value;
+  if (node.kind != ExpressionKind.memberExpression || node.children.length != 1) return "";
+  const receiver = mainOnlyCalleeSpelling(tree, node.children[0]);
+  if (receiver.byteLength == 0) return "";
+  return `${receiver}.${node.value}`;
+}
+
+// How code on another thread makes the main-only call at `index` (the call or
+// its callee): with `await`, from async code.
+function mainOnlyCallHint(
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): String {
+  let call = index;
+  if (tree.nodes[call].kind != ExpressionKind.callExpression) {
+    call = tree.nodes.length;
+    let candidate: usize = 0;
+    while (candidate < tree.nodes.length) {
+      if (tree.nodes[candidate].kind == ExpressionKind.callExpression
+        && tree.nodes[candidate].children.length > 0
+        && tree.nodes[candidate].children[0] == index) call = candidate;
+      candidate = candidate + 1;
+    }
+    if (call == tree.nodes.length) return "";
+  }
+  const callee = mainOnlyCalleeSpelling(tree, tree.nodes[call].children[0]);
+  if (callee.byteLength == 0) return "";
+  const spelled = tree.nodes[call].children.length > 1 ? `${callee}(...)` : `${callee}()`;
+  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+  if (asyncContext.byteLength > 0) return `; write \`await ${spelled}\``;
+  if (valueBindingType(bindings, "__z_native_thread_body") == "true") {
+    return `; make this closure \`async\` and write \`await ${spelled}\``;
+  }
+  return "";
+}
+
+// `callHint`: the subject is a call, so the error shows how to await it.
+function requireMainExecutor(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in requiredAffinity: String,
+  in subject: String,
+  callHint: boolean
+): void throws ModuleResolveError {
   if (
     requiredAffinity.byteLength == 0
     || requiredAffinity != "thread.main"
@@ -1867,11 +1920,12 @@ function requireMainExecutorContext(
   }
   let length = tree.nodes[index].value.byteLength;
   if (length == 0) length = 1;
+  const hint = callHint ? mainOnlyCallHint(tree, index, bindings) : "";
   throw codedModuleResolutionError(
     ModuleResolveErrorKind.typeMismatch,
     "Z0711",
     module.path,
-    `${subject} requires thread.main executor context`,
+    `${subject} requires thread.main executor context${hint}`,
     tree.nodes[index].line,
     tree.nodes[index].column,
     length
@@ -7697,13 +7751,14 @@ function inferSignatureCallType(
   if (signature.threadContract == "thread.main") {
     requiredExecutor = "thread.main";
   }
-  try requireMainExecutorContext(
+  try requireMainExecutor(
     module,
     tree,
     callIndex,
     bindings,
     requiredExecutor,
-    `function "${functionName}"`
+    `function "${functionName}"`,
+    true
   );
   const argumentCount = argumentNodes.length;
   // A call by a declaration's own name may leave off trailing parameters that
@@ -9246,121 +9301,6 @@ function inferExpressionNodeType(
   return inferred;
 }
 
-// Stage 0's raw boundary: ABI-stable scalars, cstring, and imported native
-// types (`void` only as a result), never Z-owned storage.
-function rawBoundaryTypeAllowed(
-  in modules: Array<ResolvedModule>,
-  moduleIndex: usize,
-  in typeName: String,
-  result: boolean
-): boolean {
-  const actual = transparentTypeName(modules, moduleIndex, typeName);
-  if (actual == "boolean" || actual == "cstring" || isIntegerTypeName(actual) || isFloatTypeName(actual)) return true;
-  if (result && actual == "void") return true;
-  if (typeIsNativeObjCReference(modules, moduleIndex, actual)) return true;
-  match (typeSymbolLocation(modules, moduleIndex, actual)) {
-    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
-      some(signature) => return signature.foreignKind.byteLength > 0;
-      none => {}
-    }
-    none => {}
-  }
-  return false;
-}
-
-function rawBoundaryTypeError(
-  in module: ParsedModule,
-  in typeName: String,
-  line: usize,
-  column: usize
-): ModuleResolveError {
-  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0821", module.path,
-    `type "${typeName}" cannot cross a raw native boundary in the first tier; raw boundaries accept ABI-stable scalars, cstring, and imported native types`,
-    line, column, 1);
-}
-
-// `raw c using (in a, inout b, out c): T { ... }`, checked as Stage 0 checks
-// it. Each operand is a local passed with its capability, and an `out`
-// operand is initialized afterwards. Lowering calls a hidden raw function.
-function inferRawExpression(
-  in module: ParsedModule,
-  in modules: Array<ResolvedModule>,
-  moduleIndex: usize,
-  in tree: ExpressionTree,
-  index: usize,
-  inout bindings: Array<NativeValueBinding>,
-  inout evidence: ModuleSemanticEvidence
-): String throws ModuleResolveError {
-  const node = view tree.nodes[index];
-  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
-  if (asyncContext.byteLength > 0) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0820",
-    module.path, "raw native expressions are not executable in async functions in the first tier",
-    node.line, node.column, 3);
-  const resultType = view node.typeReferences[0];
-  if (!rawBoundaryTypeAllowed(modules, moduleIndex, resultType.name, true)) {
-    throw rawBoundaryTypeError(module, resultType.name, resultType.line, resultType.column);
-  }
-  let operandNames = Array<String>();
-  for (const operand of node.children) {
-    const mode = view tree.nodes[operand].value;
-    const bindingIndex = tree.nodes[operand].children[0];
-    const nameNode = view tree.nodes[bindingIndex];
-    const name = view nameNode.value;
-    for (const earlier of operandNames) {
-      if (earlier == name) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0820",
-        module.path, `duplicate raw operand "${name}"`, nameNode.line, nameNode.column, name.byteLength);
-    }
-    if (!hasValueBinding(bindings, name)) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch,
-      "Z0820", module.path, `unknown raw operand "${name}"; name a binding visible before the raw expression`,
-      nameNode.line, nameNode.column, name.byteLength);
-    const type = valueBindingType(bindings, name);
-    if (type.byteLength == 0) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0821",
-      module.path, `raw operand "${name}" requires an explicit type; annotate its \`let\` declaration`,
-      nameNode.line, nameNode.column, name.byteLength);
-    if (!rawBoundaryTypeAllowed(modules, moduleIndex, type, false)) {
-      throw rawBoundaryTypeError(module, type, nameNode.line, nameNode.column);
-    }
-    const passedType = transparentTypeName(modules, moduleIndex, type);
-    if (passedType == "cstring" && mode != "in") throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch,
-      "Z0821", module.path, "cstring is already a borrowed native string and only supports `in` at a raw boundary",
-      nameNode.line, nameNode.column, name.byteLength);
-    const initialization = valueBindingInitialization(bindings, name);
-    if (mode != "out" && initialization != NativeInitializationState.initialized) {
-      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0303", module.path,
-        `${mode} raw operand "${name}" must be initialized before the native call`,
-        nameNode.line, nameNode.column, name.byteLength);
-    }
-    const ownership = valueBindingOwnership(bindings, name);
-    if (mode != "out" && ownership != NativeOwnershipState.available) {
-      const message = ownership == NativeOwnershipState.moved
-        ? `use of moved value "${name}"`
-        : `value "${name}" may have moved on another control-flow path`;
-      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, message, nameNode.line, nameNode.column);
-    }
-    if (mode != "in" && !valueBindingIsMutable(bindings, name)) {
-      const code = mode == "inout" ? "Z0301" : "Z0302";
-      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, code,
-        module.path, `${mode} raw operand "${name}" requires a mutable let binding`,
-        nameNode.line, nameNode.column, name.byteLength);
-    }
-    if (
-      mode == "out"
-      && initialization == NativeInitializationState.initialized
-      && typeIsNativeObjCReference(modules, moduleIndex, type)
-    ) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0302", module.path,
-      `out raw operand "${name}" cannot overwrite an initialized owner; use a fresh uninitialized let binding`,
-      nameNode.line, nameNode.column, name.byteLength);
-    if (mode == "out") {
-      setValueBindingInitialization(inout bindings, name, NativeInitializationState.initialized);
-    }
-    recordExpressionResolution(modules, moduleIndex, tree, bindingIndex, type, inout evidence);
-    recordExpressionResolution(modules, moduleIndex, tree, operand, type, inout evidence);
-    operandNames.push(copy name);
-  }
-  recordExpressionResolution(modules, moduleIndex, tree, index, resultType.name, inout evidence);
-  return copy resultType.name;
-}
-
 // The type of the call at `callIndex` placed on thread.main, as
 // `await on thread.main f()` or `task on thread.main f()` (`mode` "await" or
 // "spawn") at `offset`. An awaited hop (`hop`) evaluates its arguments where
@@ -9449,7 +9389,7 @@ function inferPlacedCallType(
   if (currentExecutorContext(bindings) != "thread.main"
     && typeStaysOnMain(modules, moduleIndex, successType)) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
-      `executor placement cannot return main-isolated type "${successType}" to a non-main continuation`,
+      `executor placement cannot return main-isolated type "${sourceTypeDisplayName(modules, moduleIndex, successType)}" to a non-main continuation`,
       tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
   }
   if (mode == "spawn") {
@@ -9505,7 +9445,7 @@ function inferPlacedReadType(
   recordExpressionResolution(modules, moduleIndex, tree, operand, readType, inout evidence);
   if (typeStaysOnMain(modules, moduleIndex, readType)) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
-      `executor placement cannot return main-isolated type "${readType}" to a non-main continuation`,
+      `executor placement cannot return main-isolated type "${sourceTypeDisplayName(modules, moduleIndex, readType)}" to a non-main continuation`,
       tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
   }
   return readType;
@@ -9870,8 +9810,8 @@ function inferExpressionNodeKind(
       && valueBindingType(bindings, "__z_native_thread_body") == "true";
     if (asyncContext.byteLength == 0 && !workerTask) {
       const message = node.value == "spawn"
-        ? "task on thread.main requires an enclosing async function or a direct synchronous thread.spawn closure"
-        : "await on thread.main requires an enclosing async function";
+        ? "`task` on a `@thread(main)` call requires an enclosing async function or a direct synchronous thread.spawn closure"
+        : "`await` on a `@thread(main)` call requires an enclosing async function";
       throw codedModuleResolutionError(
         ModuleResolveErrorKind.typeMismatch,
         "Z0711",
@@ -11424,9 +11364,6 @@ function inferExpressionNodeKind(
       inout evidence
     );
     return result;
-  }
-  if (kind == ExpressionKind.rawExpression) {
-    return try inferRawExpression(module, modules, moduleIndex, tree, index, inout bindings, inout evidence);
   }
   if (kind == ExpressionKind.valueBlockExpression || kind == ExpressionKind.unsafeExpression) {
     const statements = copyIndices(node.statements);
@@ -16325,13 +16262,14 @@ function inferExpressionNodeKind(
                 method.ownerSymbolIndex
               );
             }
-            try requireMainExecutorContext(
+            try requireMainExecutor(
               module,
               tree,
               index,
               bindings,
               requiredAffinity,
-              `method "${method.ownerName}.${method.name}"`
+              `method "${method.ownerName}.${method.name}"`,
+              true
             );
             let callableSignature = methodCallableSignature(method);
             const argumentNodes = callArgumentNodes(children);
@@ -20058,11 +19996,6 @@ export function validateNativeObjCSubclassBodyTypes(
     const base = nativeObjCSubclassBase(modules, moduleIndex, aggregate.name);
     if (base.byteLength == 0) continue;
     if (!validatedTypes) {
-      if (!module.program.threadAttributes && !importedStandardType(module, "thread", "std/thread", "thread")) {
-        throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0814", module.path,
-          "native subclass affinity requires the imported thread.main capability from std/thread",
-          aggregate.line, aggregate.column, 1);
-      }
       try validateModuleTypes(module, modules, moduleIndex);
       validatedTypes = true;
     }

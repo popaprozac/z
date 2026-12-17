@@ -51,13 +51,10 @@ export function family(): String {
   return "windows";
 }
 
-// `@if` inside a kept `if comptime` branch is decided in turn.
-if comptime (true) {
-  @if(target.arm64)
-  export const ARCH: String = "arm64";
-  @if(!target.arm64)
-  export const ARCH: String = "x64";
-}
+@if(target.arm64)
+export const ARCH: String = "arm64";
+@if(!target.arm64)
+export const ARCH: String = "x64";
 
 // Fields and methods take `@if` too; a dropped member's type and body are
 // never resolved or checked.

@@ -74,7 +74,8 @@ declare module "vendor.h" {
     invalidates eventMemory;
   }
 
-  export type NativeValue on thread.main {
+  @thread(main)
+  export type NativeValue {
     move;
     deinit;
     thread {
@@ -106,10 +107,11 @@ declare module "vendor.h" {
     success VENDOR_OK;
   }
 
+  @thread(main)
   export function vendor_visit(
     in operation: _,
     context: _
-  ): _ on thread.main {
+  ): _ {
     callback operation {
       context context;
       invoked repeatedly;
@@ -259,9 +261,9 @@ still use the Stage-0 compiler.
 | `variant name { member payload; when CONSTANT; }` | Map one or more native tag constants to one Z match variant and active union member | Constants and the cleanup-free struct member are verified against the header. A pointer-bearing member is exposed only as a view-only record: safe fields remain readable, raw pointers remain hidden, and only contracted projections are added |
 | `variant name { when CONSTANT; }` | Map a tag-only native event to a payloadless Z match variant | No union member becomes readable in that arm |
 | `fallback other;` | Preserve every unlisted native tag | The fallback arm binds the raw discriminator scalar, so a contract may remain intentionally partial |
-| `export type Name on thread.main;` | Isolate an existing native type to the main executor | The type must exist in the imported header; values, construction, member access, destruction, and containing Z aggregates retain the affinity |
-| `export type Name on thread.main { ... }` | Combine executor isolation with native value lifecycle facts | Affinity is independent from copy/move/deinit capability |
-| `export function name(...): _ on thread.main` | Isolate a native function or Objective-C method | Calls require proven main-executor context; async code on another thread calls it with `await`, which runs it on main; the native ABI is unchanged |
+| `@thread(main)` above `export type Name;` | Isolate an existing native type to the main executor | The type must exist in the imported header; values, construction, member access, destruction, and containing Z aggregates retain the affinity |
+| `@thread(main)` above `export type Name { ... }` | Combine executor isolation with native value lifecycle facts | Affinity is independent from copy/move/deinit capability |
+| `@thread(main)` above `export function name(...): _` | Isolate a native function or Objective-C method | Calls require proven main-executor context; async code on another thread calls it with `await`, which runs it on main; the native ABI is unchanged |
 | `_` | Infer the ABI type from the header | Never means dynamic or untyped |
 | `_` matching fixed C `const char *` | Infer an intrinsically borrowed `cstring` input | A `cstring` or owned Z `String` may be passed for the call; owned `String` storage is lent without a copy or ownership transfer |
 | `_ \| null` | Expose a header pointer/reference as nullable | Requires a compatible native pointer/reference representation |
@@ -295,7 +297,7 @@ still use the Stage-0 compiler.
 | `context context;` | Pair a C callback with its opaque native context parameter | Generated trampoline recovers the exact Z closure environment; ARC-owned Objective-C blocks omit this |
 | `type NativeCallback;` | Name the exact callback typedef used by an option-selected native callback | The typedef and its full function-pointer signature must exist in the header |
 | `target receiver;` inside `callback selector` | Pair an Objective-C `SEL` parameter with its object receiver parameter | Both outer parameters must match the header. Callers pass inline `objc.selector(Type.method)`; Z checks the method, paired target, and Ready lifecycle boundary without a closure environment |
-| `type (in value: NativeObject) => void on thread.main;` | Assert the callback signature erased by `SEL` | Concrete types and passing capabilities are checked; the callback signature itself comes from native documentation. `on thread.main` is a requirement, not scheduling or a delivery guarantee |
+| `type @thread(main) (in value: NativeObject) => void;` | Assert the callback signature erased by `SEL` | Concrete types and passing capabilities are checked; the callback signature itself comes from native documentation. `@thread(main)` is a requirement, not scheduling or a delivery guarantee |
 | `context option CONSTANT;` | Name the separate native option used to install the opaque callback context | Constant must exist, match the native option type, and differ from the callback option |
 | `owner handle;` | Tie a callback connection to one borrowed native owner parameter | Z prevents the owner from moving or deinitializing while the connection is live |
 | `project input: Slice<u8> { data data; length length; }` in a function body | Replace a native byte pointer plus `size_t` length with one named borrowed `Slice<u8>` argument | Read-only projections require const native storage; `project inout` requires mutable native storage and explicit `inout` at the Z call site |
@@ -511,7 +513,7 @@ result of a shared type declares it:
 A shared result without one of them is an error, and so is `deinit` on the
 result, since the type names the release. An `in` parameter borrows the
 handle for the call without taking a reference. A shared type accepts only
-`share`, `sink`, `deinit`, and `on thread.main`. A shared handle cannot yet be
+`share`, `sink`, `deinit`, and `@thread(main)`. A shared handle cannot yet be
 produced through an `out` parameter or held in an async function's frame.
 
 ## Ordinary byte buffers
@@ -670,9 +672,9 @@ These are semantic mappings, not textual rewrites:
 | C++ RAII value | `export type` with `copy` or `move`, and `deinit` | Deterministic Z-owned native storage |
 | Objective-C object/method/property/protocol | Usually no `.zd` entry; use `in value: _` when a method's object parameter must explicitly borrow caller-owned Z storage | Clang supplies ARC identity, nullability, selectors, blocks, and protocol metadata directly; the contract can add a checked call-scoped object borrow |
 | Concrete Objective-C object in a free C function | `in object: _` | Clang supplies the exact class and nullability; `.zd` supplies the explicit call-scoped borrow, with direct ARC-reference ABI lowering |
-| Clang `swift_attr("@UIActor")` / `swift_attr("@MainActor")` | Imported automatically | Z exposes `on thread.main` in hover and enforces the same executor boundary |
+| Clang `swift_attr("@UIActor")` / `swift_attr("@MainActor")` | Imported automatically | Z treats the declaration as `@thread(main)` and enforces the same executor boundary |
 | Swift `@MainActor` in a `z.json`-declared Swift target | Imported automatically from the emitted symbol graph | Generated Objective-C headers erase actor isolation; Z merges the toolchain graph with the header-derived declaration |
-| Legacy native UI type or method without actor metadata | `.zd` `on thread.main` fallback or reviewed shipped API notes | The affinity enters the same FIIR field as a compiler-derived fact |
+| Legacy native UI type or method without actor metadata | `.zd` `@thread(main)` fallback or reviewed shipped API notes | The affinity enters the same FIIR field as a compiler-derived fact |
 | Objective-C/Swift static method with an escaping block | `export function Type.method(..., move completion: _)` plus `callback completion { thread ...; }` | Native block owns the Z closure under ARC; `.zd` supplies the thread guarantee absent from the header |
 | Objective-C/Swift exactly-once completion method | The escaping-block contract with `invoked once;` plus `async completion;` | Keeps the raw overload and synthesizes an infallible `async method(...): T`; zero callback values produce `void`, one scalar or non-null Objective-C object produces `T` |
 | Objective-C/Swift value/error completion method | `async completion(value, error) { return value; throw error; }` | Names callback positions and synthesizes `async method(...): T throws E`, surfaced as `Task<T, E>` |

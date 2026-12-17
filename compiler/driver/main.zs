@@ -48,7 +48,7 @@ import {
   ModuleSource,
 } from "../frontend/semantic-model.zs";
 import { ParsedModule } from "../frontend/module-symbols.zs";
-import { FunctionDeclaration, RawExpressionSource, appendRawExpressionSources, nativeCSpelling } from "../frontend/parser.zs";
+import { nativeCSpelling } from "../frontend/parser.zs";
 import {
   NativeForeignModuleContract,
 } from "../frontend/semantic-foreign.zs";
@@ -596,7 +596,7 @@ function checkProject(
       )
       && !hasNativeCExport(project)
     ) {
-      throw `a ${project.config.targetKind} project must declare at least one \`export c function\``;
+      throw `a ${project.config.targetKind} project must declare at least one \`@abi(c)\` function`;
     }
   }
   const checkedLowering = try lowerModules(project.modules, project.graph);
@@ -676,38 +676,17 @@ function emitProjectStandardOutput(
   return 0;
 }
 
-// A raw native body or expression in `language`, in any function, method,
-// or constructor, as Stage 0 collects them.
+// A raw native function in `language`, as Stage 0 collects them.
 function projectUsesRawLanguage(in project: NativeProject, in language: String): boolean {
   for (const module of project.modules) {
     for (const declaration of module.program.functions) {
-      if (functionUsesRawLanguage(declaration, language)) return true;
+      if (declaration.rawLanguage == language) return true;
     }
     for (const aggregate of module.program.aggregates) {
       for (const method of aggregate.methods) {
-        if (functionUsesRawLanguage(method, language)) return true;
-      }
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          let sources = Array<RawExpressionSource>();
-          appendRawExpressionSources(initializer.body, inout sources);
-          for (const raw of sources) {
-            if (raw.language == language) return true;
-          }
-        }
-        none => {}
+        if (method.rawLanguage == language) return true;
       }
     }
-  }
-  return false;
-}
-
-function functionUsesRawLanguage(in declaration: FunctionDeclaration, in language: String): boolean {
-  if (declaration.rawLanguage == language) return true;
-  let sources = Array<RawExpressionSource>();
-  appendRawExpressionSources(declaration.body, inout sources);
-  for (const raw of sources) {
-    if (raw.language == language) return true;
   }
   return false;
 }
@@ -1011,7 +990,7 @@ function buildStaticLibrary(
   in extraFlags: Array<String>
 ): i32 throws String {
   if (!hasNativeCExport(project)) {
-    throw "a static-library project must declare at least one `export c function`";
+    throw "a static-library project must declare at least one `@abi(c)` function";
   }
   const targetName = try requiredProjectTargetName(project);
   try validateEmbeddedRuntimeNames(project, targetName);
@@ -1124,7 +1103,7 @@ function buildSharedLibrary(
   in extraFlags: Array<String>
 ): i32 throws String {
   if (!hasNativeCExport(project)) {
-    throw "a shared-library project must declare at least one `export c function`";
+    throw "a shared-library project must declare at least one `@abi(c)` function";
   }
   const targetName = try requiredProjectTargetName(project);
   try validateEmbeddedRuntimeNames(project, targetName);

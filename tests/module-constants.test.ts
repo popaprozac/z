@@ -62,7 +62,7 @@ test("transfers a shared Once lifetime to a worker without invalidating retained
     const offset = source.indexOf("engine.initialize") + "engine.".length;
     const item = completions(source, file, offset).find((entry) => entry.label === "initialize");
     assert.match(item?.detail ?? "", /OnceLifetime<Engine>/);
-    assert.doesNotMatch(item?.detail ?? "", /on thread\.main/);
+    assert.doesNotMatch(item?.detail ?? "", /@thread\(main\)/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
@@ -2173,7 +2173,7 @@ test("surfaces Once imports, aliases, members, and inferred lifetimes in the edi
         mainFile,
         source.indexOf("initialize") + 1,
       )?.contents.value ?? "",
-      /initialize\(move value: Application\): OnceLifetime<Application>.*thread\.main/s,
+      /@thread\(main\) initialize\(move value: Application\): OnceLifetime<Application>/,
     );
     assert.match(
       hover(
@@ -2197,7 +2197,7 @@ test("surfaces Once imports, aliases, members, and inferred lifetimes in the edi
     const getItem = completions(memberSource, mainFile, memberOffset)
       .find((item) => item.label === "get");
     assert.match(getItem?.detail ?? "", /get\(\): Application/);
-    assert.doesNotMatch(getItem?.detail ?? "", /on thread\.main/);
+    assert.doesNotMatch(getItem?.detail ?? "", /@thread\(main\)/);
 
     assert.match(
       hover(

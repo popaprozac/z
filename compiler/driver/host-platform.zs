@@ -1,6 +1,7 @@
 // Compiler-private host evidence, not a public std/target API or a guessed
 // deployment version. An explicit project target takes precedence.
-function compilerHostPlatformCode(): i32 = raw c {
+@raw(c)
+function compilerHostPlatformCode(): i32 {
 #if defined(__APPLE__)
   return 1;
 #elif defined(_WIN32)
@@ -22,7 +23,8 @@ export function compilerHostPlatform(): String {
 
 // The Windows toolchain that built this compiler, and so the `clang` it runs:
 // MinGW's linker and the MSVC linker spell a stack reservation differently.
-function compilerHostMinGWCode(): i32 = raw c {
+@raw(c)
+function compilerHostMinGWCode(): i32 {
 #if defined(__MINGW32__)
   return 1;
 #else
@@ -34,7 +36,8 @@ export function compilerHostUsesMinGW(): boolean {
   return compilerHostMinGWCode() == 1;
 }
 
-function compilerHostArchitectureCode(): i32 = raw c {
+@raw(c)
+function compilerHostArchitectureCode(): i32 {
 #if defined(__aarch64__) || defined(_M_ARM64)
   return 1;
 #elif defined(__x86_64__) || defined(_M_X64)

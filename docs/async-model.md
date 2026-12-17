@@ -307,7 +307,7 @@ to the executor that owns a placed child before structured cleanup joins it. The
 source return annotation remains the logical `T throws E`; `thread.spawn`
 supplies the `Task<T, E>` wrapper.
 
-A `thread.main`-isolated Z class can also be captured by that worker as an
+A `@thread(main)` Z class can also be captured by that worker as an
 opaque executor-bound capability. Z retains it before launching the thread,
 rejects every worker-side use other than passing it to a `@thread(main)` callee
 with `await` or `task`, lends the pointer to the placed call without another

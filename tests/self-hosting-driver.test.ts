@@ -360,7 +360,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     objcContractPath,
     [
       'declare module "objc-registration-wire.h" {',
-      "  export type ZPropertyOwner on thread.main;",
+      "  @thread(main)",
+      "  export type ZPropertyOwner;",
       "  export function ZRegistrationOwner.fetchValue(move completionHandler: _): _ {",
       "    callback completionHandler {",
       "      thread any;",
@@ -2778,11 +2779,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["struct Other { x: i32; }\nfunction main(): i32 {\n  const s: Shape = Other({ x: 1 });\n  return 0;\n}",
       "expected Shape, found Other"],
     ["@thread(main)\nclass Panel implements Shape {\n  width: i32;\n  function area(): i32 { return this.width; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\n@thread(main)\nfunction main(): i32 {\n  const s: Shape = new Panel({ width: 2 });\n  return 0;\n}",
-      "Panel is bound to thread.main, so it can become a Shape value only if Shape is declared on thread.main"],
+      "Panel is bound to thread.main, so it can become a Shape value only if Shape is marked `@thread(main)`"],
     ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  const handle = thread.spawn(move () => s.area());\n  return handle.join();\n}",
       'capture "s" of type Shape cannot cross a native thread boundary'],
-    ["trait Drawn on thread.any {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }",
-      "trait Drawn can only be bound to thread.main, found thread.any"],
     ["@thread(main)\ntrait View {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
       'method "View.measure" requires thread.main executor context'],
     // An async method awaited through a trait value runs in its general
@@ -2836,6 +2835,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(traitCheck.status, 1, traitCheck.stderr);
     assert.ok(traitCheck.stderr.includes(message), `${message}\n${traitCheck.stderr}`);
   }
+  // On a trait, as on any type, `@thread(any)` means it is not pinned.
+  writeFileSync(traitSource, `${traitShape}@thread(any)\ntrait Drawn {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }\n`);
+  const unpinnedTrait = spawnSync(driver, ["check", traitSource], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(unpinnedTrait.status, 0, unpinnedTrait.stderr);
   // Trait values run: struct implementors boxed and class implementors held
   // by reference in one array, a trait-typed struct field, generic
   // implementors, `inout this`, `move this`, throwing requirements, and
@@ -3214,31 +3219,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(moduleRun.status, 0, moduleRun.stderr);
   const separator = targetOs === "windows" ? "\\" : "/";
   assert.equal(moduleRun.stdout, `host on ${hostFiles[targetOs]}\nseparator ${separator} arch ${targetArch} chained 7\n`);
-  // A module-level condition is decided before imports resolve, so it reads
-  // only target facts, literals, and this module's constants; every branch's
-  // condition is checked.
+  // An `@if` condition is decided before imports resolve, so it reads only
+  // target facts, literals, and this module's constants declared before it.
   const moduleMain = "function main(): i32 { return 0; }";
   const moduleErrors: [string, string][] = [
     [`${targetHeader}if (target.linux) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
-      ":2:1: error: module scope holds declarations, not statements: choose declarations with `if comptime (...)`, or move a run-time `if` into a function"],
-    [`${targetHeader}export if comptime (target.linux) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
-      ":2:8: error: mark the declarations inside a module-level `if comptime` block, not the block"],
-    [`${targetHeader}if comptime (target.linux) {\n  const A: i32 = 1;\n} else if (target.macos) {\n  const A: i32 = 2;\n}\n${moduleMain}`,
-      ":4:8: error: a module-level `if comptime` chain continues with `else if comptime (...)` or `else`"],
-    [`${targetHeader}if comptime (target.linux) {\n  const A: i32 = 1;\n${moduleMain}`,
-      ":2:1: error: this module-level `if comptime` block is missing its closing `}`"],
-    [`${targetHeader}import { build } from "std/build";\nif comptime (target.linux && build.release) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
-      ":3:36: error[Z0620]: a module-level `if comptime` cannot read build facts"],
-    [`${targetHeader}import { UNIX } from "./target-facts-platform.zs";\nif comptime (UNIX) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
-      ":3:14: error[Z0620]: a module-level `if comptime` is decided when the module loads, and this condition is not known then"],
-    [`${targetHeader}if comptime (target.macos) {\n  const A: i32 = 1;\n} else if comptime (target.linxu) {\n  const A: i32 = 2;\n}\n${moduleMain}`,
-      ':4:28: error[Z0501]: std/target has no fact "linxu"'],
-    [`${targetHeader}function pick(): boolean { return true; }\nif comptime (pick()) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
-      ":3:18: error[Z0620]: a module-level `if comptime` needs a condition known when the module loads"],
-    [`${targetHeader}if comptime (LATER) {\n  const A: i32 = 1;\n}\nif comptime (true) {\n  const LATER: boolean = true;\n}\n${moduleMain}`,
-      ":2:14: error: unknown name LATER"],
-    [`${targetHeader}const A: i32 = 0;\nif comptime (true) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
-      ":4:3: error: duplicate module binding A"],
+      ":2:1: error: module scope holds declarations, not statements: choose declarations with `@if(...)`, or move a run-time `if` into a function"],
+    [`${targetHeader}import { UNIX } from "./target-facts-platform.zs";\n@if(UNIX)\nconst A: i32 = 1;\n${moduleMain}`,
+      ":3:5: error[Z0620]: `@if` is decided when the module loads, and this condition is not known then"],
+    [`${targetHeader}@if(LATER)\nconst A: i32 = 1;\n@if(true)\nconst LATER: boolean = true;\n${moduleMain}`,
+      ":2:5: error: unknown name LATER"],
   ];
   writeFileSync(resolve(directory, "target-facts-platform.zs"), "export const UNIX: boolean = true;\n");
   moduleErrors.forEach(([source, expected], position) => {
@@ -3316,31 +3306,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     const check = spawnSync(driver, ["check", callbackSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${callbackSource}${expected}`), check.stderr);
-  });
-  // A raw native expression follows Stage 0's raw boundary rules, with its
-  // codes.
-  const rawExpressionErrors: [string, string][] = [
-    ["async function work(): i32 {\n  return raw c using (): i32 { return 1; };\n}\nfunction main(): i32 { return 0; }",
-      ":2:10: error[Z0820]: raw native expressions are not executable in async functions in the first tier"],
-    ["function main(): i32 {\n  const a: i32 = 1;\n  return raw c using (in a, in a): i32 { return 0; };\n}",
-      ':3:32: error[Z0820]: duplicate raw operand "a"'],
-    ["function main(): i32 {\n  let x;\n  const r = raw c using (out x): i32 { return 0; };\n  return r;\n}",
-      ':3:30: error[Z0821]: raw operand "x" requires an explicit type'],
-    ["function main(): i32 {\n  const s = \"text\";\n  return raw c using (in s): i32 { return 0; };\n}",
-      ':3:26: error[Z0821]: type "String" cannot cross a raw native boundary in the first tier'],
-    ["function main(): i32 {\n  let s: cstring = \"a\";\n  return raw c using (inout s): i32 { return 0; };\n}",
-      ":3:29: error[Z0821]: cstring is already a borrowed native string and only supports `in` at a raw boundary"],
-    ["function main(): i32 {\n  let a: i32;\n  return raw c using (in a): i32 { return 0; };\n}",
-      ':3:26: error[Z0303]: in raw operand "a" must be initialized before the native call'],
-    ["function main(): i32 {\n  const a: i32 = 1;\n  return raw c using (inout a): i32 { return 0; };\n}",
-      ':3:29: error[Z0301]: inout raw operand "a" requires a mutable let binding'],
-  ];
-  rawExpressionErrors.forEach(([source, expected], position) => {
-    const rawSource = resolve(directory, `raw-expression-error-${position}.zs`);
-    writeFileSync(rawSource, `${source}\n`);
-    const check = spawnSync(driver, ["check", rawSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
-    assert.equal(check.status, 1, check.stderr);
-    assert.ok(check.stderr.includes(`${rawSource}${expected}`), check.stderr);
   });
   // A `@raw(cpp)` function makes the program C++.
   const rawCpp = resolve(directory, "raw-cpp-function.zs");
@@ -7597,15 +7562,7 @@ test("reads `@thread` attributes as executor affinity natively", () => {
   };
   const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
 
-  // `@thread(...)` and the `on thread.*` suffix compile to the same C.
   const attributes = place("attributes", "thread-attributes.zs");
-  const suffixes = place("suffixes", "thread-attributes-on-suffix.zs");
-  const emitted = [attributes, suffixes].map((source) => {
-    const emit = native("emit", source);
-    assert.equal(emit.status, 0, emit.stderr);
-    return emit.stdout;
-  });
-  assert.equal(emitted[0], emitted[1]);
   const run = native("run", attributes);
   assert.equal(run.status, 0, run.stderr);
 
@@ -7670,16 +7627,13 @@ test("runs `await f()` of a `@thread(main)` function on thread.main natively", (
 
   // `await f()` hops only the call: the worker evaluates `publish(seed)`'s
   // argument and passes it into the function that runs the call on
-  // thread.main. The placed spelling evaluates it there.
+  // thread.main.
   const hop = place("hop", "awaited-hop.zs");
-  const placed = place("placed", "awaited-hop-placed.zs");
   const emit = native("emit", hop);
   assert.equal(emit.status, 0, emit.stderr);
   assert.match(emit.stdout, /__z_hop_argument_0/);
-  for (const source of [hop, placed]) {
-    const run = native("run", source);
-    assert.equal(run.status, 0, run.stderr);
-  }
+  const run = native("run", hop);
+  assert.equal(run.status, 0, run.stderr);
 
   // Member opt-out and closure attributes exist only in the native compiler.
   const optOut = place("opt-out", "thread-member-opt-out.zs");
@@ -8048,7 +8002,7 @@ test("reads crossed main-isolated members from another thread natively", () => {
     ["  tags: Array<String>;\n", "  tags: Array<String>;\n  publish: @thread(main) (value: i32) => i32;\n"],
     ["    this.count = count;\n", "    this.count = count;\n    this.publish = (value: i32): i32 => value;\n"],
     [read, `${read}\n    const publish = await window.publish;`],
-  ], returned("[^\"]* on thread\\.main"));
+  ], returned("@thread\\(main\\) \\([^)]*: i32\\) => i32"));
   // A call in the receiver needs its own `await`, and its result is main's.
   const constructor = "  constructor(window: Window) {\n    this.window = window;\n  }\n";
   const currentWindow = [constructor,
@@ -8087,7 +8041,7 @@ test("hops `await` of main-only Objective-C and C calls to thread.main natively"
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8", env: foreignAdapterEnvironment });
 
-  // Clang's `swift_attr("@UIActor")` and the `.zd` `on thread.main` both mark
+  // Clang's `swift_attr("@UIActor")` and the `.zd` `@thread(main)` both mark
   // a C function or Objective-C method main-only; `await` runs it there.
   // executor-affinity.m answers -1000 from a main-only call reached off main.
   const emit = native("emit", resolve(fixtures, "foreign-awaited-hop.zs"));
@@ -8189,8 +8143,8 @@ test("keeps `@if` declarations and members only where their condition holds nati
   assert.equal(none.status, 1, none.stderr);
   assert.match(none.stderr, /module \.\/lib\.zs has no export only/);
 
-  // The condition follows the rules of a module-level `if comptime`, and
-  // `@if` goes only on declarations, fields, and methods.
+  // The condition is decided when the module loads, and `@if` goes only on
+  // declarations, fields, and methods.
   const header = 'import { target } from "std/target";\n';
   const main = "function main(): i32 { return 0; }";
   const errors: [string, string][] = [
@@ -8210,8 +8164,6 @@ test("keeps `@if` declarations and members only where their condition holds nati
       ":2:5: error: unterminated `@if` condition"],
     [`@if(true);\n${main}`,
       ":1:1: error: `@if` cannot modify a file; a file can only be marked `@thread(main);`"],
-    [`${header}@if(true)\nif comptime (target.macos) {\n  function f(): void {}\n}\n${main}`,
-      ":2:1: error: `@if` cannot modify an `if comptime` block; mark the declarations inside it"],
     [`${header}class A {\n  x: i32;\n  @if(target.macos)\n  constructor(x: i32) { this.x = x; }\n}\n${main}`,
       ":4:3: error: `@if` cannot modify a constructor; choose platform code inside it with `if comptime`"],
     [`${header}class A {\n  x: i32;\n  @if(target.macos)\n  deinit { }\n}\n${main}`,
@@ -9606,4 +9558,156 @@ test("passes arguments and reuses the run cache through the standalone native dr
   );
   assert.match(changedSourceRunning.stdout, /compiled 1 Z modules/);
   assert.ok(statSync(cachedArgumentApplication).mtimeMs > 0);
+}, 300_000);
+
+test("spells the awaited call in a main-only call's Z0711 error", () => {
+  const { directory, driver } = standaloneDriver();
+  const cases: [string, string][] = [
+    ["@thread(main)\nfunction currentTitle(): i32 { return 1; }\nasync function show(value: i32): void {}\n"
+      + "async function work(): void {\n  await show(currentTitle());\n}\nfunction main(): i32 { return 0; }",
+      ':5:26: error[Z0711]: function "currentTitle" requires thread.main executor context; write `await currentTitle()`'],
+    ["@thread(main)\nclass Window {\n  width: i32;\n  constructor(width: i32) { this.width = width; }\n"
+      + "  function currentTitle(): i32 { return this.width; }\n}\n"
+      + "async function work(window: Window): void {\n  const title = window.currentTitle();\n}\nfunction main(): i32 { return 0; }",
+      ':8:36: error[Z0711]: method "Window.currentTitle" requires thread.main executor context; write `await window.currentTitle()`'],
+    ['import { thread } from "std/thread";\n@thread(main)\nfunction measure(width: i32): i32 { return width; }\n'
+      + "async function main(): i32 {\n  const worker = thread.spawn((): i32 => {\n    return measure(3);\n  });\n"
+      + "  const value = await worker;\n  return 0;\n}",
+      ':6:19: error[Z0711]: function "measure" requires thread.main executor context; make this closure `async` and write `await measure(...)`'],
+    ["@thread(main)\nfunction measure(): i32 { return 1; }\nfunction helper(): i32 { return measure(); }\nfunction main(): i32 { return 0; }",
+      ':3:40: error[Z0711]: function "measure" requires thread.main executor context\n'],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `main-only-hint-${position}.zs`);
+    writeFileSync(input, `${source}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+  });
+}, 300_000);
+
+test("shows a function type's thread in front of it in native type names", () => {
+  const { directory, driver } = standaloneDriver();
+  const main = "function main(): i32 { return 0; }";
+  const cases: [string, string][] = [
+    [`function take(callback: @thread(main) (value: i32) => void): i32 { return callback; }\n${main}`,
+      ":1:75: error: expected i32, found @thread(main) (value: i32) => void"],
+    [`function take(callbacks: Array<@thread(any) async () => void>): i32 { return callbacks; }\n${main}`,
+      ":1:78: error: expected i32, found Array<@thread(any) async () => void>"],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `thread-type-name-${position}.zs`);
+    writeFileSync(input, `${source}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+  });
+}, 300_000);
+
+test("reads `@thread(main)` in declaration files in both compilers", () => {
+  if (process.platform !== "darwin") return;
+  const { driver, foreignAdapterEnvironment } = standaloneDriver();
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const directory = mkdtempSync("/tmp/z-declaration-thread-");
+  try {
+    for (const file of ["executor-affinity.h", "objc-selector.h"]) {
+      copyFileSync(resolve(fixtures, file), resolve(directory, file));
+    }
+    const affinity = readFileSync(resolve(fixtures, "executor-affinity.h.zd"), "utf8");
+    const selector = readFileSync(resolve(fixtures, "objc-selector.h.zd"), "utf8");
+    const nativeCheck = (input: string) => spawnSync(driver, ["check", input], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    // The attribute marks a type, an Objective-C method, and a C function main-only.
+    const offMain: [string, string][] = [
+      ["return native.ZDeclaredMainObject.shared().value();", 'method "native.ZDeclaredMainObject.shared"'],
+      ["const object = native.ZMethodMainObject.shared(); return object.refresh();", 'method "native.ZMethodMainObject.refresh"'],
+      ["return native.z_main_only(42);", 'function "z_main_only"'],
+    ];
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"), affinity);
+    offMain.forEach(([body, subject], position) => {
+      const input = resolve(directory, `off-main-${position}.zs`);
+      const source = `import native from "executor-affinity.h";\nfunction background(): i32 { ${body} }\nfunction main(): i32 { return 0; }\n`;
+      writeFileSync(input, source);
+      const result = nativeCheck(input);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, new RegExp(`error\\[Z0711\\]: ${subject.replace(/[.]/g, "\\.")} requires thread\\.main executor context`));
+      assert.equal(diagnostics(source, input)[0]?.code, "Z0711", source);
+    });
+    const input = resolve(directory, "off-main-0.zs");
+    const source = readFileSync(input, "utf8");
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"),
+      affinity.replace("@thread(main)\n  export type ZDeclaredMainObject;", "@thread(any)\n  export type ZDeclaredMainObject;"));
+    const anyThread = nativeCheck(input);
+    assert.equal(anyThread.status, 1, anyThread.stderr);
+    assert.ok(anyThread.stderr.includes("error[Z0801]: a native declaration can only be marked `@thread(main)`"), anyThread.stderr);
+    // Stage 0 still reads the `on thread.main` suffix.
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"),
+      affinity.replace("@thread(main)\n  export type ZDeclaredMainObject;", "export type ZDeclaredMainObject on thread.main;"));
+    assert.equal(diagnostics(source, input)[0]?.code, "Z0711");
+    // A selector callback's function type takes the attribute in front.
+    const callback = resolve(directory, "callback.zs");
+    writeFileSync(callback, 'import native from "objc-selector.h";\nfunction main(): i32 { return 0; }\n');
+    writeFileSync(resolve(directory, "objc-selector.h.zd"), selector);
+    const accepted = nativeCheck(callback);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.deepEqual(diagnostics(selector, resolve(directory, "objc-selector.h.zd")), []);
+    const suffixedCallback = selector.replace(
+      "type @thread(main) (in link: ZSelectorLink) => void;", "type (in link: ZSelectorLink) => void on thread.main;");
+    assert.notEqual(suffixedCallback, selector);
+    assert.deepEqual(diagnostics(suffixedCallback, resolve(directory, "objc-selector.h.zd")), []);
+    writeFileSync(resolve(directory, "objc-selector.h.zd"), selector.replace("type @thread(main) (", "type ("));
+    const unmarked = nativeCheck(callback);
+    assert.equal(unmarked.status, 1, unmarked.stderr);
+    assert.ok(unmarked.stderr.includes(
+      "objc-selector.h.zd:5:44: error[Z0801]: a selector callback runs on main: write `type @thread(main) (...) => void;`"),
+      unmarked.stderr);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 300_000);
+
+test("reads `on` as an ordinary name natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const input = resolve(directory, "on-identifier.zs");
+  writeFileSync(input, `struct Switch {
+  on: boolean;
+}
+
+function on(): i32 {
+  return 41;
+}
+
+function bump(on: i32): i32 {
+  return on + 1;
+}
+
+function flipped(): boolean {
+  const on = Switch({ on: true });
+  return on.on;
+}
+
+function main(): i32 {
+  return flipped() ? bump(on()) - 42 : 1;
+}
+`);
+  const run = spawnSync(driver, ["run", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+}, 300_000);
+
+test("asks a native subclass for `@thread(main)`, not an import, natively", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "unmarked-subclass");
+  mkdirSync(project, { recursive: true });
+  copyFileSync(resolve(projectRoot, "tests/fixtures/objc-subclass.h"), resolve(project, "objc-subclass.h"));
+  const input = resolve(project, "main.zs");
+  // No attribute and no std/thread import anywhere in the file.
+  writeFileSync(input, `import native from "./objc-subclass.h";
+class Counter extends native.ZSubclassFixture {
+  constructor(value: i32) { super.initWithValue(value); }
+}
+function main(): i32 { return 0; }
+`);
+  const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(check.status, 1, check.stderr);
+  assert.ok(check.stderr.includes(`${input}:2:1: error[Z0814]: a native subclass must be marked \`@thread(main)\``), check.stderr);
 }, 300_000);

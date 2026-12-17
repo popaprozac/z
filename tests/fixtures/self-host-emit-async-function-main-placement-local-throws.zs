@@ -5,6 +5,7 @@ import { thread } from "std/thread";
 struct PublishRequest {
   message: String;
 
+  @thread(any)
   deinit {
     console.log(`released request ${this.message}`);
   }
@@ -33,7 +34,7 @@ async function publish(
 async function handle(
   request: PublishRequest
 ): i32 throws PublishError {
-  const status = try await on thread.main publish(
+  const status = try await publish(
     request
   );
   console.log(`published ${status}`);

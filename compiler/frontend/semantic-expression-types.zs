@@ -550,7 +550,7 @@ export function requireExpressionType(
     throw moduleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      `${implementorDisplay} is bound to thread.main, so it can become a ${traitDisplay} value only if ${traitDisplay} is declared on thread.main`,
+      `${implementorDisplay} is bound to thread.main, so it can become a ${traitDisplay} value only if ${traitDisplay} is marked \`@thread(main)\``,
       tree.nodes[index].line,
       tree.nodes[index].column
     );
