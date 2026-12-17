@@ -5063,12 +5063,6 @@ the same way. In a class, a blank line goes above each attributed member, so
 the attribute opens that member's paragraph. A file attribute such as
 `@thread(main);` ends with `;` and is the only one that stands alone.
 
-The native compiler rejects the older spellings these attributes replace (a
-trailing `on thread.main` or `on thread.any`, `await on thread.main` and
-`task on thread.main`, `export c function`, `c struct`, `c enum`, `= raw c`
-bodies, and `raw c using (...)` expressions) with an error that shows the
-attribute form. Stage 0 still accepts them.
-
 `@thread(any)` on a member of a `@thread(main)` class opts that member out of
 main (native-only). Other threads read an opted-out field directly, so it must
 be `readonly` and of a type threads share. An opted-out method is callable from
