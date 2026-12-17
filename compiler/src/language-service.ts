@@ -1160,8 +1160,8 @@ export function hover(source: string, fileName: string, offset: number): Hover |
   if (word.text === "deinit" && nativeOwner?.deinitializer?.location.offset === word.start) {
     const anyThread = Boolean(nativeOwner.deinitializer.threadContract);
     return markdownHover(anyThread
-      ? "deinit on thread.any\n// Runs exactly once on the thread releasing the final owner.\n// The body and automatic nested field cleanup must be safe on that thread.\n// Does not permit concurrent access or weaken move/borrow rules."
-      : "deinit\n// Deterministic cleanup before automatic field destruction.\n// Custom cleanup is not transferable across threads without a checked on thread.any contract.",
+      ? "@thread(any) deinit\n// Runs exactly once on the thread releasing the final owner.\n// The body and automatic nested field cleanup must be safe on that thread.\n// Does not permit concurrent access or weaken move/borrow rules."
+      : "deinit\n// Deterministic cleanup before automatic field destruction.\n// Custom cleanup is not transferable across threads without a checked `@thread(any)` contract.",
       source, word.start, word.end);
   }
   if (nativeOwner?.nativeBase && ["extends", "override", "super"].includes(word.text)) {
@@ -1173,7 +1173,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
     return markdownHover(details[word.text as keyof typeof details], source, word.start, word.end);
   }
   const nativeClass = context.sourceProgram.structs.find((declaration) => declaration.nativeBase && declaration.name === word.text);
-  if (nativeClass?.nativeBase) return markdownHover(`class ${nativeClass.name} extends ${nativeClass.nativeBase.name} on thread.main\n// native Objective-C ARC identity with private inline stored fields\n// Z entries become active after constructor cleanup; overrides call the superclass during construction and destruction\n// new callback entries trap outside Ready; all entries check main and receiver exclusivity\n// deinit runs before automatic field cleanup; stored field access stays inside the guarded receiver body`, source, word.start, word.end);
+  if (nativeClass?.nativeBase) return markdownHover(`@thread(main) class ${nativeClass.name} extends ${nativeClass.nativeBase.name}\n// native Objective-C ARC identity with private inline stored fields\n// Z entries become active after constructor cleanup; overrides call the superclass during construction and destruction\n// new callback entries trap outside Ready; all entries check main and receiver exclusivity\n// deinit runs before automatic field cleanup; stored field access stays inside the guarded receiver body`, source, word.start, word.end);
   const immediateMemberOwner = source.slice(0, word.start)
     .match(/([A-Za-z_][A-Za-z0-9_]*(?:<[^<>]+>)?)\.$/)?.[1];
   const immediateChannel = immediateMemberOwner
@@ -1197,7 +1197,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
   }
   if (word.text === "raw") {
     return markdownHover(
-      "raw c | raw cpp | raw objc  // isolated native-source boundary; prefer checked header import plus .zd when representable",
+      "@raw(c) | @raw(cpp) | @raw(objc)  // isolated native-source boundary; prefer checked header import plus .zd when representable",
       source,
       word.start,
       word.end,
@@ -1250,7 +1250,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
     )
   ) {
     return markdownHover(
-      "c  // checked C ABI contract: `export c function`, `c struct`, or fixed-representation `c enum`",
+      "c  // checked C ABI contract, written `@abi(c)` on a function, struct, or fixed-representation enum",
       source,
       word.start,
       word.end,
@@ -2015,7 +2015,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
           && ((method.visibility ?? "public") === "public"
             || insideAggregateBody(source, fileName, word.start, owner.name)
             || (method.visibility === "internal" && canAccessInternalMembers(context, owner)))) : null;
-      if (helper) return markdownHover(`${methodDetail(helper, context.typeDisplayNames)}\n// Z-only method; not an Objective-C selector\n// on thread.main; direct this calls borrow the active receiver access`, source, word.start, word.end);
+      if (helper) return markdownHover(`${methodDetail(helper, context.typeDisplayNames)}\n// Z-only method; not an Objective-C selector\n// @thread(main); direct this calls borrow the active receiver access`, source, word.start, word.end);
       if (!resolved.instance && resolved.declaration.className === "NSData" && (word.text === "copy" || word.text === "borrow")) {
         return word.text === "copy"
           ? objCDataCopyHover(resolved.declaration.typeName, source, word.start, word.end)
@@ -2114,9 +2114,9 @@ export function hover(source: string, fileName: string, offset: number): Hover |
     }
     if (resolved?.kind === "once") {
       const value = displayType(resolved.valueType, context.typeDisplayNames);
-      const placement = context.semanticInfo.shareableClasses.has(resolved.valueType) ? "" : " on thread.main";
+      const placement = context.semanticInfo.shareableClasses.has(resolved.valueType) ? "" : "@thread(main) ";
       const detail = word.text === "initialize"
-        ? `initialize(move value: ${value}): OnceLifetime<${value}>${placement}\n// publishes exactly once; the returned move-only guard owns the initialized interval`
+        ? `${placement}initialize(move value: ${value}): OnceLifetime<${value}>\n// publishes exactly once; the returned move-only guard owns the initialized interval`
         : word.text === "get"
           ? `get(): ${value}\n// synchronized retrieval from any Z-managed thread; member executor contracts still govern use`
           : word.text === "state"
@@ -3352,12 +3352,12 @@ function symbolCompletions(
       && !declaration.executorAffinity
       && Boolean(affinity);
     const executor = !mixedClass && (affinity || declaration.executorAffinity)
-      ? " on thread.main"
+      ? "@thread(main) "
       : "";
     items.push({
       label: declaration.name,
       kind: declaration.kind === "class" ? completionKinds.class : completionKinds.struct,
-      detail: `${declaration.kind} ${declaration.name}${declaration.nativeBase ? ` extends ${displayType(declaration.nativeBase.name, context.typeDisplayNames)}` : ""}${executor}${
+      detail: `${executor}${declaration.kind} ${declaration.name}${declaration.nativeBase ? ` extends ${displayType(declaration.nativeBase.name, context.typeDisplayNames)}` : ""}${
         mixedClass && affinity ? mixedClassLifecycleHover(affinity) : ""
       }`,
     });
@@ -4157,7 +4157,7 @@ function foreignDeclarationCompletions(source: string, fileName: string, offset:
         detail: `${name}: ${type}; native receiver paired with this SEL callback`, insertText: `${name};`, sortText: `0-${name}` });
     }
   }
-  const selectorTypePrefix = /\btype\s*\([^;{}]*:\s*([A-Za-z_]*)$/.exec(before)?.[1];
+  const selectorTypePrefix = /\btype\s*(?:@thread\(main\)\s*)?\([^;{}]*:\s*([A-Za-z_]*)$/.exec(before)?.[1];
   if (module && selectorTypePrefix !== undefined) {
     for (const declaration of module.interfaces.values()) {
       if (!declaration.exportName.toLowerCase().startsWith(selectorTypePrefix.toLowerCase())) continue;
@@ -4428,7 +4428,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
       const detail = declaration
         ? `type ${foreignNamedTypeDetail(declaration)}`
         : `type ${interfaceDeclaration!.exportName}: Objective-C class ${interfaceDeclaration!.className}`;
-      return markdownHover(`${detail}${contract.executorAffinity ? " on thread.main" : ""}`, source, word.start, word.end);
+      return markdownHover(`${contract.executorAffinity ? "@thread(main) " : ""}${detail}`, source, word.start, word.end);
     }
     if (
       contract.executorAffinityLocation
@@ -4436,7 +4436,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
       && word.start < contract.executorAffinityLocation.offset + "on thread.main".length
     ) {
       return markdownHover(
-        `on thread.main  // ${contract.name} is executor-isolated to the main thread`,
+        `@thread(main)  // ${contract.name} is executor-isolated to the main thread`,
         source,
         word.start,
         word.end,
@@ -4579,7 +4579,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
       && word.start < contract.executorAffinityLocation.offset + "on thread.main".length
     ) {
       return markdownHover(
-        `on thread.main  // ${contract.name} may only be called on the main executor`,
+        `@thread(main)  // ${contract.name} may only be called on the main executor`,
         source,
         word.start,
         word.end,
@@ -4825,7 +4825,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
         .filter((type): type is Extract<ForeignType, { kind: "callback" }> => type?.kind === "callback");
       const nativeCallback = callbackTypes[0];
       if (callback.signature) {
-        const signature = `(${callback.signature.parameters.map((parameter) => `${parameter.mode === "in" ? "in " : ""}${parameter.name}: ${parameter.typeName}`).join(", ")}) => ${callback.signature.returnType} on thread.main`;
+        const signature = `@thread(main) (${callback.signature.parameters.map((parameter) => `${parameter.mode === "in" ? "in " : ""}${parameter.name}: ${parameter.typeName}`).join(", ")}) => ${callback.signature.returnType}`;
         if (callback.parameterLocation.offset === word.start || callback.signature.location.offset === word.start) {
           return markdownHover(`${callback.parameter}: ${signature}\n// SEL callback paired with target ${callback.target}; signature asserted by .zd, not encoded by SEL\n// main-thread requirement, not an automatic hop or delivery guarantee`, source, word.start, word.end);
         }
@@ -6612,7 +6612,7 @@ function sourceExportDetail(
     return `${access}const ${displayName}: ${displayType(type, typeDisplayNames)}${executorAffinityHover(affinity)}`;
   }
   if (declaration.kind === "function") {
-    return `${access}${zFunctionDetail(
+    return zFunctionDetail(
       displayName,
       declaration.parameters,
       declaration.returnType.name,
@@ -6623,23 +6623,24 @@ function sourceExportDetail(
       declaration.errorType?.name,
       Boolean(declaration.executorAffinity),
       Boolean(declaration.threadContract),
-    )}`;
+      access,
+    );
   }
   if (declaration.kind === "struct" || declaration.kind === "class") {
     const affinity = sourceProgramExecutorAffinity(module.program, declaration.name);
     const executor = affinity && (declaration.kind !== "class" || declaration.executorAffinity)
-      ? " on thread.main"
+      ? "@thread(main) "
       : "";
     const affinityDetail = declaration.kind === "class"
       && !declaration.executorAffinity
       && affinity
       ? mixedClassLifecycleHover(affinity)
       : executorAffinityHover(affinity);
-    return `${access}${declaration.kind} ${displayName}${formatTypeParameters(
+    return `${executor}${access}${declaration.kind} ${displayName}${formatTypeParameters(
       declaration.typeParameters ?? [],
       declaration.typeParameterConstraints ?? [],
       typeDisplayNames,
-    )}${executor}${affinityDetail}`;
+    )}${affinityDetail}`;
   }
   if (declaration.kind === "trait") {
     return `${access}trait ${displayName}${formatTypeParameters(
@@ -7214,7 +7215,7 @@ function syntacticHover(
   }
   if (name === "raw") {
     return markdownHover(
-      "raw c | raw cpp | raw objc  // isolated native-source boundary; prefer checked header import plus .zd when representable",
+      "@raw(c) | @raw(cpp) | @raw(objc)  // isolated native-source boundary; prefer checked header import plus .zd when representable",
       source,
       start,
       end,
@@ -7411,13 +7412,13 @@ function onceCompletions(
   shareable?: boolean,
 ): CompletionItem[] {
   const value = displayType(valueType, typeDisplayNames);
-  const placement = shareable === true ? "" : shareable === false
-    ? " on thread.main" : "  // initialization and cleanup affinity follow the payload class";
+  const thread = shareable === false ? "@thread(main) " : "";
+  const placement = shareable === undefined ? "  // initialization and cleanup affinity follow the payload class" : "";
   return [
     {
       label: "initialize",
       kind: completionKinds.method,
-      detail: `initialize(move value: ${value}): OnceLifetime<${value}>${placement}`,
+      detail: `${thread}initialize(move value: ${value}): OnceLifetime<${value}>${placement}`,
       insertText: "initialize()",
     },
     {
@@ -7859,8 +7860,8 @@ function moduleCompletions(
       });
     }
     for (const declaration of module.interfaces.values()) {
-      const executor = declaration.metadata.executorAffinity === "main" ? " on thread.main" : "";
-      items.push({ label: declaration.exportName, kind: completionKinds.class, detail: `Objective-C class ${declaration.className}${executor}` });
+      const executor = declaration.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+      items.push({ label: declaration.exportName, kind: completionKinds.class, detail: `${executor}Objective-C class ${declaration.className}` });
     }
     for (const declaration of module.protocols.values()) {
       items.push({
@@ -8102,9 +8103,9 @@ function memberFieldCompletionDetail(
   const visibility = field.visibility === "private" ? "private " : field.visibility === "internal" ? "internal " : "";
   const readonly = field.readonly ? "readonly " : "";
   const storedType = displayType(field.type.name, typeDisplayNames);
-  const executor = field.executorAffinity ? " on thread.main" : "";
-  if (field.optional) return `${visibility}${readonly}${storedType}${executor} (optional presence; omitted → none)`;
-  return `${visibility}${readonly}${storedType}${executor}${field.defaultValue ? " (defaulted)" : ""}`;
+  const executor = field.executorAffinity ? "@thread(main) " : "";
+  if (field.optional) return `${executor}${visibility}${readonly}${storedType} (optional presence; omitted → none)`;
+  return `${executor}${visibility}${readonly}${storedType}${field.defaultValue ? " (defaulted)" : ""}`;
 }
 
 function fieldDetail(
@@ -8116,13 +8117,13 @@ function fieldDetail(
   const readonly = field.readonly ? "readonly " : "";
   const defaulted = field.defaultValue ? " = default" : "";
   const storedType = displayType(field.type.name, typeDisplayNames);
-  const executor = field.executorAffinity ? " on thread.main" : "";
-  if (!field.optional) return `${visibility}${readonly}${field.name}: ${storedType}${executor}${defaulted}`;
+  const executor = field.executorAffinity ? "@thread(main) " : "";
+  if (!field.optional) return `${executor}${visibility}${readonly}${field.name}: ${storedType}${defaulted}`;
   const payload = /^Option<(.+)>$/.exec(storedType)?.[1] ?? storedType;
   if (sourceSpelling) {
-    return `${visibility}${readonly}${field.name}?: ${payload}${executor}  // stored as ${storedType}; omission initializes Option.none`;
+    return `${executor}${visibility}${readonly}${field.name}?: ${payload}  // stored as ${storedType}; omission initializes Option.none`;
   }
-  return `${visibility}${readonly}${field.name}: ${storedType}${executor}  // optional presence; match some/none`;
+  return `${executor}${visibility}${readonly}${field.name}: ${storedType}  // optional presence; match some/none`;
 }
 
 function staticCompletions(
@@ -8753,8 +8754,8 @@ function objCMethodDetail(method: ForeignObjCMethod, inheritedMain: boolean | nu
     const sourceName = index === 0 ? parameter.name ?? "value" : label;
     return `${sourceName}: ${foreignTypeName(parameter.type)}`;
   }).join(", ");
-  const executor = method.metadata.executorAffinity === "main" || inheritedMain === true ? " on thread.main" : "";
-  const raw = `${method.baseName}(${signature(method.parameters)}): ${foreignTypeName(method.returnType)}${executor}  // ${method.selector}${foreignAvailabilityDetail(method.metadata)}`;
+  const executor = method.metadata.executorAffinity === "main" || inheritedMain === true ? "@thread(main) " : "";
+  const raw = `${executor}${method.baseName}(${signature(method.parameters)}): ${foreignTypeName(method.returnType)}  // ${method.selector}${foreignAvailabilityDetail(method.metadata)}`;
   if (method.asyncCallbackParameter === null) return raw;
   const callback = method.parameters[method.asyncCallbackParameter].type;
   const result = callback.kind === "block" && method.asyncResultParameter !== null
@@ -8767,7 +8768,7 @@ function objCMethodDetail(method: ForeignObjCMethod, inheritedMain: boolean | nu
     : null;
   const throws = error?.kind === "object" ? ` throws ${publicObjCTypeName(error.typeName)}` : "";
   const visible = method.parameters.filter((_, index) => index !== method.asyncCallbackParameter);
-  return `async ${method.baseName}(${signature(visible)}): ${result}${throws}${executor}  // synthesized from exactly-once callback\n${raw}`;
+  return `${executor}async ${method.baseName}(${signature(visible)}): ${result}${throws}  // synthesized from exactly-once callback\n${raw}`;
 }
 
 function objCMethodHover(
@@ -9006,8 +9007,8 @@ function describeModuleMember(module: ForeignModule, namespacePath: readonly str
   if (constant) return `${foreignConstantDetail(constant)}${foreignAvailabilityDetail(constant.metadata)}`;
   const objc = module.interfaces.get(name);
   if (objc) {
-    const executor = objc.metadata.executorAffinity === "main" ? " on thread.main" : "";
-    return `Objective-C class ${objc.className}${executor}${foreignAvailabilityDetail(objc.metadata)}`;
+    const executor = objc.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+    return `${executor}Objective-C class ${objc.className}${foreignAvailabilityDetail(objc.metadata)}`;
   }
   const protocol = module.protocols.get(name);
   return protocol ? `Objective-C protocol ${protocol.protocolName}${foreignAvailabilityDetail(protocol.metadata)}` : null;
@@ -9023,17 +9024,17 @@ function foreignConstantDetail(constant: ForeignConstant): string {
 }
 
 function foreignNamedTypeDetail(named: ForeignNamedType): string {
-  const executor = named.metadata.executorAffinity === "main" ? " on thread.main" : "";
+  const executor = named.metadata.executorAffinity === "main" ? "@thread(main) " : "";
   if (named.kind === "record" && named.layout === "union") {
-    return `${named.exportName}: ${named.cName}${executor}  // native union; scalar member reads require unsafe`;
+    return `${executor}${named.exportName}: ${named.cName}  // native union; scalar member reads require unsafe`;
   }
   if (named.kind === "record" && named.resource) {
-    return `${named.exportName}: ${named.cName}${executor}  // move-only native C resource; deinit ${named.resource.release}`;
+    return `${executor}${named.exportName}: ${named.cName}  // move-only native C resource; deinit ${named.resource.release}`;
   }
   if (named.kind === "record" && named.viewOnly) {
-    return `${named.exportName}: view ${named.cName}${executor}  // native record; pointer-bearing fields are hidden`;
+    return `${executor}${named.exportName}: view ${named.cName}  // native record; pointer-bearing fields are hidden`;
   }
-  if (named.kind !== "value") return `${named.exportName}: ${named.cName}${executor}`;
+  if (named.kind !== "value") return `${executor}${named.exportName}: ${named.cName}`;
   const available = (["copy", "move", "deinit"] as const).filter((capability) => named.lifecycle[capability]);
   const unavailable = (["copy", "move", "deinit"] as const).filter((capability) => !named.lifecycle[capability]);
   const missing = unavailable.length ? `; unavailable: ${unavailable.join(", ")}` : "";
@@ -9047,7 +9048,7 @@ function foreignNamedTypeDetail(named: ForeignNamedType): string {
     return `${named.exportName}(${parameters.join(", ")}): ${named.typeName}  // C++ constructor`;
   });
   const constructorDetail = constructors.length ? `\n${constructors.join("\n")}` : "";
-  return `${named.exportName}: ${named.cName}${executor}  // native value: ${available.join(", ")}${missing}${thread}${constructorDetail}`;
+  return `${executor}${named.exportName}: ${named.cName}  // native value: ${available.join(", ")}${missing}${thread}${constructorDetail}`;
 }
 
 function foreignFunctionDetail(declaration: ForeignFunction, module?: ForeignModule): string {
@@ -9070,7 +9071,7 @@ function foreignFunctionDetail(declaration: ForeignFunction, module?: ForeignMod
     const result = overload.status
       ? `${overload.connection ? "native.Connection" : "void"} throws ${foreignTypeName(overload.returnType, module)}`
       : foreignTypeName(overload.returnType, module);
-    const executor = overload.metadata.executorAffinity === "main" ? " on thread.main" : "";
+    const executor = overload.metadata.executorAffinity === "main" ? "@thread(main) " : "";
     const callbackError = overload.parameters.some((parameter) => (
       parameter.type.kind === "callback" && parameter.type.failure !== null
     ));
@@ -9080,7 +9081,7 @@ function foreignFunctionDetail(declaration: ForeignFunction, module?: ForeignMod
       && overload.returnType.ownership
       ? `; ${overload.returnType.ownership} native resource`
       : "";
-    return `${declaration.name}${callbackError ? "<E>" : ""}(${parameters.join(", ")}): ${result}${executor}  // C: ${overload.cSignature}${resourceOwnership}${foreignAvailabilityDetail(overload.metadata)}`;
+    return `${executor}${declaration.name}${callbackError ? "<E>" : ""}(${parameters.join(", ")}): ${result}  // C: ${overload.cSignature}${resourceOwnership}${foreignAvailabilityDetail(overload.metadata)}`;
   }).join("\n");
 }
 
@@ -9094,8 +9095,8 @@ function foreignCxxMethodDetail(method: ForeignCxxMethod): string {
     const receiver = overload.receiverAccess === "in"
       ? "C++ const borrow"
       : overload.receiverAccess === "inout" ? "C++ mutable borrow" : "C++ consuming receiver";
-    const executor = overload.metadata.executorAffinity === "main" ? " on thread.main" : "";
-    return `${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}${executor}  // ${receiver}; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
+    const executor = overload.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+    return `${executor}${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}  // ${receiver}; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
   }).join("\n");
 }
 
@@ -9105,8 +9106,8 @@ function foreignCxxStaticMethodDetail(method: ForeignCxxStaticMethod): string {
       foreignParameterDetail(parameter, index)
     ));
     if (overload.variadic) parameters.push("...arguments");
-    const executor = overload.metadata.executorAffinity === "main" ? " on thread.main" : "";
-    return `${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}${executor}  // C++ static; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
+    const executor = overload.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+    return `${executor}${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}  // C++ static; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
   }).join("\n");
 }
 
@@ -9247,12 +9248,12 @@ function declarationHover(
       );
       const info = executorAffinities.get(struct.name);
       const mixedClass = struct.kind === "class" && !struct.executorAffinity && Boolean(info);
-      const executor = !mixedClass && (info || struct.executorAffinity) ? " on thread.main" : "";
+      const executor = !mixedClass && (info || struct.executorAffinity) ? "@thread(main) " : "";
       const affinityDetail = mixedClass && info
         ? mixedClassLifecycleHover(info)
         : executorAffinityHover(info);
       return markdownHover(
-        `${struct.kind} ${struct.name}${parameters}${executor}${affinityDetail}`,
+        `${executor}${struct.kind} ${struct.name}${parameters}${affinityDetail}`,
         source,
         start,
         end,
@@ -9397,15 +9398,16 @@ function zFunctionDetail(
   errorType: string | undefined = undefined,
   mainIsolated = false,
   anyThread = false,
+  access = "",
 ): string {
   const generic = formatTypeParameters(typeParameters, typeParameterConstraints, typeDisplayNames);
   const asyncPrefix = isAsync ? "async " : "";
   const throws = errorType ? ` throws ${displayType(errorType, typeDisplayNames)}` : "";
-  const executor = mainIsolated ? " on thread.main" : anyThread ? " on thread.any" : "";
-  return `${asyncPrefix}function ${name}${generic}(${parameters.map((item) => {
+  const executor = mainIsolated ? "@thread(main) " : anyThread ? "@thread(any) " : "";
+  return `${executor}${access}${asyncPrefix}function ${name}${generic}(${parameters.map((item) => {
     const capability = item.mode && item.mode !== "value" ? `${item.mode} ` : "";
     return `${capability}${item.name}: ${displayType(item.type.name, typeDisplayNames)}`;
-  }).join(", ")}): ${displayType(returnType, typeDisplayNames)}${throws}${executor}`;
+  }).join(", ")}): ${displayType(returnType, typeDisplayNames)}${throws}`;
 }
 
 function methodDetail(
@@ -9436,10 +9438,10 @@ function methodDetail(
   const throws = method.errorType
     ? ` throws ${displaySubstitutedType(method.errorType.name, substitutions, typeDisplayNames)}`
     : "";
-  const executor = method.executorAffinity ? " on thread.main" : "";
+  const executor = method.executorAffinity ? "@thread(main) " : "";
   const override = method.override ? " override" : "";
   const selector = method.nativeSelector ? ` as ${JSON.stringify(method.nativeSelector)}` : "";
-  return `${visibility}${override}${staticPrefix}${asyncPrefix} function ${method.name}${generic}(${parameters.join(", ")}): ${result}${throws}${executor}${selector}`;
+  return `${executor}${visibility}${override}${staticPrefix}${asyncPrefix} function ${method.name}${generic}(${parameters.join(", ")}): ${result}${throws}${selector}`;
 }
 
 function executorBoundClassTransportHover(
@@ -9632,7 +9634,7 @@ function displayType(type: string, typeDisplayNames: ReadonlyMap<string, string>
   if (nullableObjC) return `${displayType(nullableObjC[1], typeDisplayNames)} | null`;
   const nonnullObjC = /^__z_objc:nonnull:(.+)$/.exec(type);
   if (nonnullObjC) return displayType(nonnullObjC[1], typeDisplayNames);
-  const functionType = displayFunctionType(type, (nested) => displayType(nested, typeDisplayNames));
+  const functionType = displayFunctionType(type, (nested) => displayType(nested, typeDisplayNames), true);
   if (functionType) return functionType;
   const option = parseOptionType(type);
   if (option) return `Option<${displayType(option.target, typeDisplayNames)}>`;
@@ -9898,6 +9900,7 @@ function displaySubstitutedType(
         functionType.async,
       ),
       (nested) => displayType(nested, typeDisplayNames),
+      true,
     )!;
   }
   const generic = parseGenericType(type);

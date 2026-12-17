@@ -37,7 +37,6 @@ import {
   TypeParameter,
   TypeReference,
   Visibility,
-  decimalLabelValue,
   expressionKindName,
   statementKindName,
 } from "./parser.zs";
@@ -14432,137 +14431,6 @@ function lowerOptionalAccess(
   );
 }
 
-// `raw c using (in a, inout b, out c): T { ... }`: a call of the hidden raw
-// function appendRawExpressionHelpers emits for it. Until then the callee
-// carries that function's language, source, source line and column, result
-// type, and each operand's capability, name, and type. An `in` cstring
-// passes the pointer it already is.
-function lowerRawExpression(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in tree: ExpressionTree,
-  index: usize,
-  inout output: Array<LoweredExpression>
-): usize throws String {
-  const node = view tree.nodes[index];
-  let calleeLabels = Array<String>();
-  calleeLabels.push(copy node.labels[0]);
-  calleeLabels.push(copy node.value);
-  calleeLabels.push(copy node.labels[1]);
-  calleeLabels.push(copy node.labels[2]);
-  calleeLabels.push(copy node.typeReferences[0].name);
-  let modes = Array<String>();
-  for (const operand of node.children) {
-    const bindingIndex = tree.nodes[operand].children[0];
-    const typeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, operand)) {
-      some(name) => name;
-      none => throw `native lowering lost the type of raw operand ${tree.nodes[bindingIndex].value}`;
-    };
-    const type = try lowerModuleTypeName(program, importedTypes, typeName);
-    let mode = copy tree.nodes[operand].value;
-    if (mode == "in" && type.kind == LoweredTypeKind.cstringType) mode = "value";
-    calleeLabels.push(copy mode);
-    calleeLabels.push(copy tree.nodes[bindingIndex].value);
-    calleeLabels.push(move typeName);
-    modes.push(move mode);
-  }
-  const callee = pushExpression(inout output, LoweredExpressionKind.localValue,
-    `_z_raw_expression_${node.offset}`, Array<usize>(), move calleeLabels);
-  let children = Array<usize>();
-  children.push(callee);
-  for (const operand of node.children) {
-    children.push(try lowerExpression(program, importedTypes, evidence, tree, operand, inout output));
-  }
-  return pushExpression(inout output, LoweredExpressionKind.directCall, "", children, modes);
-}
-
-// The hidden raw functions the raw expressions lowered since `firstFunction`
-// call, one per expression (a body lowered twice shares it). The name gains
-// the module's index so modules cannot collide.
-function appendRawExpressionHelpers(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in sourcePath: String,
-  moduleIndex: usize,
-  firstFunction: usize,
-  inout functions: Array<LoweredFunction>
-): void throws String {
-  const prefix = "_z_raw_expression_";
-  let helpers = Array<LoweredFunction>();
-  let functionIndex = firstFunction;
-  while (functionIndex < functions.length) {
-    let expressionIndex: usize = 0;
-    while (expressionIndex < functions[functionIndex].expressions.length) {
-      const callee = copy functions[functionIndex].expressions[expressionIndex];
-      expressionIndex = expressionIndex + 1;
-      if (
-        callee.kind != LoweredExpressionKind.localValue
-        || !stringStartsWith(callee.value, prefix)
-        || callee.labels.length < 5
-      ) continue;
-      const offset = callee.value.copyBytes(prefix.byteLength, callee.value.byteLength);
-      const name = `${prefix}${moduleIndex}_${offset}`;
-      functions[functionIndex].expressions[expressionIndex - 1].value = copy name;
-      functions[functionIndex].expressions[expressionIndex - 1].labels = Array<String>();
-      let emitted = false;
-      for (const helper of helpers) {
-        if (helper.name == name) emitted = true;
-      }
-      if (emitted) continue;
-      let parameters = Array<LoweredParameter>();
-      let label: usize = 5;
-      while (label + 2 < callee.labels.length) {
-        const capability = view callee.labels[label];
-        const mode = capability == "in" ? LoweredParameterMode.input
-          : capability == "inout" ? LoweredParameterMode.inputOutput
-          : capability == "out" ? LoweredParameterMode.output
-          : LoweredParameterMode.value;
-        parameters.push(LoweredParameter({
-          name: copy callee.labels[label + 1],
-          type: try lowerModuleTypeName(program, importedTypes, callee.labels[label + 2]),
-          mode,
-        }));
-        label = label + 3;
-      }
-      const rawLine = decimalLabelValue(callee.labels[2]);
-      const rawColumn = decimalLabelValue(callee.labels[3]);
-      helpers.push(LoweredFunction({
-        name: copy name,
-        testName: "",
-        sourcePath: copy sourcePath,
-        nativeCExportName: "",
-        compilerIntrinsic: "",
-        compilerIntrinsicType: Option<LoweredType>.none,
-        rawLanguage: copy callee.labels[0],
-        rawSource: copy callee.labels[1],
-        rawLine,
-        rawColumn,
-        asynchronous: false,
-        asyncSuspension: "",
-        mainDelaySegments: Array<LoweredMainDelaySegment>(),
-        mainDelayIfs: Array<LoweredMainDelayIf>(),
-        mainDelayMatches: Array<LoweredMainDelayMatch>(),
-        mainDelayLoops: Array<LoweredMainDelayLoop>(),
-        receiverType: Option<LoweredType>.none,
-        receiverMode: LoweredParameterMode.value,
-        parameters,
-        returnType: try lowerModuleTypeName(program, importedTypes, callee.labels[4]),
-        fallthroughExpression: Option<usize>.none,
-        expressions: Array<LoweredExpression>(),
-        statements: Array<LoweredStatement>(),
-        roots: Array<usize>(),
-        fallthroughCleanups: Array<LoweredCleanup>(),
-        liveFlags: Array<LoweredLiveFlag>(),
-      }));
-    }
-    functionIndex = functionIndex + 1;
-  }
-  for (const helper of helpers) {
-    functions.push(copy helper);
-  }
-}
-
 // `embed.bytes("./file")`, which the checker proved names a file.
 function isEmbedBytesCall(in program: Program, in tree: ExpressionTree, index: usize): boolean {
   const node = view tree.nodes[index];
@@ -14662,9 +14530,6 @@ function lowerExpressionNode(
       tree.nodes[index].value, Array<usize>(), Array<String>());
     return pushExpression(inout output, LoweredExpressionKind.directCall, "",
       Array<usize>(helper), Array<String>());
-  }
-  if (tree.nodes[index].kind == ExpressionKind.rawExpression) {
-    return try lowerRawExpression(program, importedTypes, evidence, tree, index, inout output);
   }
   if (isEmbedBytesCall(program, tree, index)) return lowerEmbedBytesCall(tree, index, inout output);
   // A bare `{ ... }` checked as the struct its context expects: that
@@ -14819,7 +14684,7 @@ function lowerExpressionNode(
       || tree.nodes[index].labels[2] != "call"
       || tree.nodes[index].children.length != 3
     ) {
-      throw "native executor placement lowering currently supports direct `await on thread.main` calls";
+      throw "native executor placement lowering currently supports direct awaited `@thread(main)` calls";
     }
     const executorInput = tree.nodes[index].children[1];
     if (
@@ -43204,7 +43069,6 @@ function appendLoweredProgramBody(
     loweredFunction.nativeCExportName = "";
     functions.push(move loweredFunction);
   }
-  try appendRawExpressionHelpers(program, importedTypes, sourcePath, moduleIndex, firstFunction, inout functions);
   try appendEmbeddedBytesValues(sourcePath, moduleIndex, firstFunction, inout functions, inout embeddedBytes, inout constants);
 }
 
@@ -44894,9 +44758,7 @@ function lowerModulesIncludingTests(
           `${parsed[genericOwnerModuleIndex].path}: ${message}`;
       }
     }
-    // Deferred instances hold their owner module's raw expressions and embedded files too.
-    try appendRawExpressionHelpers(parsed[genericOwnerModuleIndex].program, importedTypes,
-      parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex, firstDeferred, inout functions);
+    // Deferred instances hold their owner module's embedded files too.
     try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
       firstDeferred, inout functions, inout embeddedBytes, inout constants);
   }
@@ -44987,8 +44849,6 @@ function lowerModulesIncludingTests(
           `${parsed[genericOwnerModuleIndex].path}: ${message}`;
       }
     }
-    try appendRawExpressionHelpers(parsed[genericOwnerModuleIndex].program, importedTypes,
-      parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex, firstDeferred, inout functions);
     try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
       firstDeferred, inout functions, inout embeddedBytes, inout constants);
   }

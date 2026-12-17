@@ -18,7 +18,6 @@ export enum TokenKind {
   functionKeyword,
   asyncKeyword,
   awaitKeyword,
-  onKeyword,
   scopeKeyword,
   structKeyword,
   classKeyword,
@@ -112,13 +111,9 @@ export struct LexerError {
   column: usize;
 }
 
-// `raw c {` and `raw c using (...) : T {` open a native body directly. After
-// `@raw(c)`, the body is the first `{` after the function's signature.
+// After `@raw(c)`, the body is the first `{` after the function's signature.
 enum RawHeaderState {
   none,
-  language,
-  bodyOrUsing,
-  boundary,
   attributeName,
   attributeOpen,
   attributeLanguage,
@@ -134,7 +129,7 @@ function rawHeaderAfterSymbol(state: RawHeaderState, kind: TokenKind): RawHeader
   }
   if (state == RawHeaderState.attributeOpen && kind == TokenKind.leftParen) return RawHeaderState.attributeLanguage;
   if (state == RawHeaderState.attributeClose && kind == TokenKind.rightParen) return RawHeaderState.signature;
-  if (state == RawHeaderState.boundary || state == RawHeaderState.signature) {
+  if (state == RawHeaderState.signature) {
     if (kind == TokenKind.semicolon) return RawHeaderState.none;
     return state;
   }
@@ -196,7 +191,6 @@ export function keywordKind(in text: String): Option<TokenKind> {
   if (text == "function") return Option.some(TokenKind.functionKeyword);
   if (text == "async") return Option.some(TokenKind.asyncKeyword);
   if (text == "await") return Option.some(TokenKind.awaitKeyword);
-  if (text == "on") return Option.some(TokenKind.onKeyword);
   if (text == "scope") return Option.some(TokenKind.scopeKeyword);
   if (text == "struct") return Option.some(TokenKind.structKeyword);
   if (text == "class") return Option.some(TokenKind.classKeyword);
@@ -530,21 +524,7 @@ function tokenizeInto(
       }
       const text = source.copyBytes(tokenOffset, offset);
       const keyword = keywordKind(text);
-      if (rawHeaderState == RawHeaderState.none && text == "raw") {
-        rawHeaderState = RawHeaderState.language;
-      } else if (rawHeaderState == RawHeaderState.language) {
-        if (text == "c" || text == "cpp" || text == "objc") {
-          rawHeaderState = RawHeaderState.bodyOrUsing;
-        } else {
-          rawHeaderState = RawHeaderState.none;
-        }
-      } else if (rawHeaderState == RawHeaderState.bodyOrUsing) {
-        if (text == "using") {
-          rawHeaderState = RawHeaderState.boundary;
-        } else {
-          rawHeaderState = RawHeaderState.none;
-        }
-      } else if (rawHeaderState == RawHeaderState.attributeName) {
+      if (rawHeaderState == RawHeaderState.attributeName) {
         if (text == "raw") {
           rawHeaderState = RawHeaderState.attributeOpen;
         } else {
@@ -685,14 +665,7 @@ function tokenizeInto(
         const single = singleSymbolKind(byte);
         match (single) {
           some(kind) => {
-            if (
-              kind == TokenKind.leftBrace
-              && (
-                rawHeaderState == RawHeaderState.bodyOrUsing
-                || rawHeaderState == RawHeaderState.boundary
-                || rawHeaderState == RawHeaderState.signature
-              )
-            ) {
+            if (kind == TokenKind.leftBrace && rawHeaderState == RawHeaderState.signature) {
               advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
               pushToken(
                 inout tokens,
@@ -841,7 +814,6 @@ export function tokenKindName(kind: TokenKind): String {
     functionKeyword => "function";
     asyncKeyword => "async";
     awaitKeyword => "await";
-    onKeyword => "on";
     scopeKeyword => "scope";
     structKeyword => "struct";
     classKeyword => "class";

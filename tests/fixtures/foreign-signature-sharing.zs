@@ -22,7 +22,8 @@ function inspect(in wirePath: String): void throws String {
   const raw = try decodeRawForeignDeclarations(wire);
   const plain = try parseForeignContracts(`declare module "foreign-signature-sharing.h" {}`, "plain.zd");
   const isolated = try parseForeignContracts(`declare module "foreign-signature-sharing.h" {
-    export type ZSharedObject on thread.main;
+    @thread(main)
+    export type ZSharedObject;
   }`, "isolated.zd");
   const shared = try normalizeForeignContracts(plain, raw, "foreign-signature-sharing.h");
   const different = try normalizeForeignContracts(isolated, raw, "foreign-signature-sharing.h");

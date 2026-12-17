@@ -102,9 +102,12 @@ export function transformFunctionType(
   );
 }
 
+// `threadInFront` writes the editor's `@thread(main) () => void` spelling;
+// diagnostics keep the `on thread.main` suffix.
 export function displayFunctionType(
   name: string,
   display: (type: string) => string = (type) => type,
+  threadInFront = false,
 ): string | null {
   const functionType = parseFunctionType(name);
   if (!functionType) return null;
@@ -115,6 +118,10 @@ export function displayFunctionType(
   const throws = functionType.errorType ? ` throws ${display(functionType.errorType)}` : "";
   const thread = functionType.thread === "local" ? "" : ` on thread.${functionType.thread}`;
   const asynchronous = functionType.async ? "async " : "";
+  if (threadInFront) {
+    const attribute = thread ? `@thread(${functionType.thread}) ` : "";
+    return `${attribute}${asynchronous}(${parameters.join(", ")}) => ${display(functionType.returnType)}${throws}`;
+  }
   return `${asynchronous}(${parameters.join(", ")}) => ${display(functionType.returnType)}${throws}${thread}`;
 }
 

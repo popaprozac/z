@@ -38,7 +38,7 @@ async function main(): i32 {
   const worker = thread.spawn(
     async (): String throws PublishError => {
       const payload = duplicate("pending main request");
-      return try await on thread.main publish(move payload, true);
+      return try await publish(move payload, true);
     }
   );
   sleep(10);

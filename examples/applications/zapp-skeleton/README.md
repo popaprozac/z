@@ -29,10 +29,11 @@ The example combines the four framework foundations:
 3. A `@thread(main)` `status: String` field makes presentation and lifecycle
    main-bound. The worker cannot read or write it directly.
 4. `thread.spawn(async ...)` performs blocking native work on a dedicated
-   worker, then `try await on thread.main publishApplicationStatus(ticket)`
-   explicitly delivers it to the UI executor. The async callee suspends through
-   `await delay(1)` without occupying main, resumes its application update on
-   main, and carries an owned `String` or typed status failure back through
+   worker, then `try await publishApplicationStatus(ticket)`, a
+   `@thread(main)` function, explicitly delivers it to the UI executor. The
+   async callee suspends through `await delay(1)` without occupying main,
+   resumes its application update on main, and carries an owned `String` or
+   typed status failure back through
    `Task<String, i32>`. The fixed-point backend also supports multiple such
    top-level literal delays separated by synchronous main-thread expressions;
    initialized top-level locals and direct assignments survive in one

@@ -60,6 +60,14 @@ class SaveStatusPresenter {
   }
 }
 
+// A worker reports a finished save through this `@thread(main)` function:
+// `await` hops the call to main, and the presenter crosses only as an opaque
+// reference.
+@thread(main)
+function reportPersisted(saveStatus: SaveStatusPresenter, noteId: i64): void {
+  saveStatus.persisted(noteId);
+}
+
 @thread(main)
 function createTableController(
   store: NoteStore,
@@ -230,9 +238,7 @@ function runApplication(
         const saveTask = thread.spawn(async move (): Note throws i32 => {
           await delay(1);
           const savedNote = try saveNoteToPath(workerPath, workerNote);
-          await on thread.main using (inout saveStatus) {
-            saveStatus.persisted(noteId);
-          }
+          await reportPersisted(saveStatus, noteId);
           return savedNote;
         });
         const saved = attempt await saveTask;

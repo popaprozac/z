@@ -1,5 +1,5 @@
-// thread-attributes.zs in the `on thread.*` spelling: both compile to the
-// same C.
+// thread-attributes.zs in the `on thread.*` spelling, which only Stage 0
+// still reads: Stage 0 compiles both to the same C.
 import { thread } from "std/thread";
 
 class Window on thread.main {

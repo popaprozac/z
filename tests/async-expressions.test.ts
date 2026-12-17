@@ -121,16 +121,6 @@ test("type-checks main-thread executor placement and exposes thread.main to edit
     && token.type === semanticTokenTypes.indexOf("property")
   )));
 
-  const removedBareForm = `
-    import { thread } from "std/thread";
-    function inspect(): i32 {
-      return on thread.main: i32 { select 1; };
-    }
-    function main(): i32 { return inspect(); }
-  `;
-  const bareDiagnostic = diagnostics(removedBareForm, "removed-bare-executor.zs")[0];
-  assert.match(bareDiagnostic.message, /expected an expression, found "on"/);
-
   const synchronousHelper = `
     import { thread } from "std/thread";
     @thread(main)
@@ -256,110 +246,6 @@ test("lowers direct placed void calls without inventing a frame result", () => {
   }
 });
 
-test("captures executor-placement blocks through explicit using capabilities", () => {
-  const directory = mkdtempSync("/tmp/z-placement-using-");
-  const fileName = resolve(directory, "main.zs");
-  const source = `
-    import { thread } from "std/thread";
-    struct Counter { value: i32; }
-    async function main(): i32 {
-      let counter = Counter({ value: 20 });
-      const title = "notes";
-      let values = Array<i32>();
-      values.push(20);
-
-      const first = await on thread.main using (in title, inout counter): i32 {
-        if (title == "notes") counter.value = counter.value + 4;
-        select counter.value;
-      };
-      const second = await on thread.main using (move values): i32 {
-        select values[0];
-      };
-      async scope {
-        const update = task on thread.main using (inout counter) {
-          counter.value = counter.value + 1;
-        };
-        await update;
-        counter.value = counter.value + 1;
-      }
-      return first + second + counter.value - 70;
-    }
-  `;
-  writeFileSync(fileName, source);
-  const usingOffset = source.indexOf("using (in title") + 1;
-  assert.match(
-    hover(source, fileName, usingOffset)?.contents.value ?? "",
-    /explicit lexical capture contract/,
-  );
-  const inoutOffset = source.indexOf("inout counter") + 1;
-  assert.match(
-    hover(source, fileName, inoutOffset)?.contents.value ?? "",
-    /exclusive mutable loan/,
-  );
-  const captureNameOffset = source.indexOf("counter", inoutOffset) + 1;
-  assert.match(
-    hover(source, fileName, captureNameOffset)?.contents.value ?? "",
-    /counter: Counter/,
-  );
-  const completionSource = source.replace("in title, inout counter", "in title, inout cou");
-  const completionOffset = completionSource.indexOf("cou): i32 {") + "cou".length;
-  const captureCompletions = completions(completionSource, fileName, completionOffset);
-  assert.match(captureCompletions.find((item) => item.label === "in")?.detail ?? "", /read-only executor capture/);
-  assert.match(captureCompletions.find((item) => item.label === "inout")?.detail ?? "", /exclusive mutable/);
-  assert.match(captureCompletions.find((item) => item.label === "move")?.detail ?? "", /transfer unique ownership/);
-  assert.ok(captureCompletions.some((item) => item.label === "counter"));
-
-  const result = spawnSync(process.execPath, [cli, "run", fileName], { encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
-
-  const movedUse = source.replace(
-    "return first + second + counter.value - 70;",
-    "return first + second + counter.value + values[0] - 70;",
-  );
-  const movedDiagnostic = diagnostics(movedUse, fileName)[0];
-  assert.equal(movedDiagnostic.code, "Z0201");
-  assert.match(movedDiagnostic.message, /use of moved value "values"/);
-
-  const implicitOwner = source.replace(
-    "using (move values): i32",
-    ": i32",
-  );
-  const implicitDiagnostic = diagnostics(implicitOwner, fileName)[0];
-  assert.equal(implicitDiagnostic.code, "Z0704");
-  assert.match(implicitDiagnostic.message, /capture "values" requires an explicit capability/);
-
-  const readOnlyMutation = source.replace("inout counter): i32", "in counter): i32");
-  const readOnlyDiagnostic = diagnostics(readOnlyMutation, fileName)[0];
-  assert.equal(readOnlyDiagnostic.code, "Z0704");
-  assert.match(readOnlyDiagnostic.message, /read-only executor capture "counter" cannot be mutated/);
-
-  const overlappingUse = source.replace(
-    "await update;\n        counter.value",
-    "const observed = counter.value;\n        await update;\n        counter.value",
-  );
-  const overlapDiagnostic = diagnostics(overlappingUse, fileName)[0];
-  assert.equal(overlapDiagnostic.code, "Z0704");
-  assert.match(overlapDiagnostic.message, /while a child task mutably borrows it/);
-
-  const outCapture = source.replace("move values", "out values");
-  const outDiagnostic = diagnostics(outCapture, fileName)[0];
-  assert.equal(outDiagnostic.code, "Z0704");
-  assert.match(outDiagnostic.message, /`out` executor captures are not supported yet/);
-
-  const duplicateCapture = source.replace("in title, inout counter", "in title, inout counter, in counter");
-  const duplicateDiagnostic = diagnostics(duplicateCapture, fileName)[0];
-  assert.equal(duplicateDiagnostic.code, "Z0704");
-  assert.match(duplicateDiagnostic.message, /duplicate executor capture "counter"/);
-
-  const directUsing = source.replace(
-    "await on thread.main using (in title, inout counter): i32 {",
-    "await on thread.main using (in title) title.byteLength;",
-  );
-  const directDiagnostic = diagnostics(directUsing, fileName)[0];
-  assert.equal(directDiagnostic.code, "Z0710");
-  assert.match(directDiagnostic.message, /belongs to a multi-statement executor-placement block/);
-});
-
 test("diagnoses throwing synchronous direct placement before async lowering", () => {
   const source = `
     import { thread } from "std/thread";
@@ -422,11 +308,11 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.equal(modelAffinity, undefined);
 
   const controllerOffset = source.indexOf("Controller {") + 1;
-  assert.match(hover(source, "executor-affinity.zs", controllerOffset)?.contents.value ?? "", /class Controller on thread\.main/);
+  assert.match(hover(source, "executor-affinity.zs", controllerOffset)?.contents.value ?? "", /@thread\(main\) class Controller/);
   const modelTypeOffset = source.indexOf("WindowModel {") + 1;
   const modelTypeHover = hover(source, "executor-affinity.zs", modelTypeOffset)?.contents.value ?? "";
   assert.match(modelTypeHover, /struct WindowModel/);
-  assert.doesNotMatch(modelTypeHover, /on thread\.main/);
+  assert.doesNotMatch(modelTypeHover, /@thread\(main\)/);
   const controllerFieldOffset = source.indexOf("controller: Controller") + 1;
   const controllerFieldHover = hover(
     source,
@@ -436,7 +322,7 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.match(controllerFieldHover, /transportable ARC handle/);
   assert.match(controllerFieldHover, /isolated Controller members still require thread\.main/);
   const functionOffset = source.indexOf("readModel") + 1;
-  assert.match(hover(source, "executor-affinity.zs", functionOffset)?.contents.value ?? "", /function readModel.*on thread\.main/);
+  assert.match(hover(source, "executor-affinity.zs", functionOffset)?.contents.value ?? "", /@thread\(main\) function readModel/);
   const bindingOffset = source.indexOf("model =") + 1;
   assert.doesNotMatch(
     hover(source, "executor-affinity.zs", bindingOffset)?.contents.value ?? "",
@@ -476,8 +362,8 @@ test("checks `await f()` of a `@thread(main)` function as a hop that runs only t
   // The worker evaluates `publish(seed)`'s argument and passes it into the
   // function that runs the call on thread.main.
   assert.match(compileToC(hop, "awaited-hop.zs"), /int32_t value___z_hop_\d+_0;/);
-  // Stage 0 still accepts the placed call spelling, `await on thread.main f()`
-  // and `task on thread.main f()`.
+  // Stage 0 still accepts the placed call spelling, which the native compiler
+  // no longer reads.
   const placed = readFileSync(resolve(fixtures, "awaited-hop-placed.zs"), "utf8");
   assert.deepEqual(diagnostics(placed, "awaited-hop-placed.zs"), []);
   const directory = mkdtempSync("/tmp/z-awaited-hop-arguments-");
@@ -520,6 +406,8 @@ test("checks `await f()` of a `@thread(main)` function as a hop that runs only t
 test("reads `@thread` attributes as declaration-header executor affinity", () => {
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const attributes = readFileSync(resolve(fixtures, "thread-attributes.zs"), "utf8");
+  // Stage 0 still reads the `on thread.*` suffix, which the native compiler
+  // no longer does, and compiles it to the same C.
   const suffixes = readFileSync(resolve(fixtures, "thread-attributes-on-suffix.zs"), "utf8");
   const analysis = analyzeSource(attributes, "thread-attributes.zs");
   assert.deepEqual(analysis.semanticInfo.aggregateExecutorAffinities.get("Window"), {
@@ -648,11 +536,11 @@ test("preserves executor affinity across Z module boundaries", () => {
     const source = readFileSync(entry, "utf8");
     check(source, entry);
     const imported = source.indexOf("readModel(model)") + 1;
-    assert.match(hover(source, entry, imported)?.contents.value ?? "", /on thread\.main/);
+    assert.match(hover(source, entry, imported)?.contents.value ?? "", /@thread\(main\) (?:export )?function readModel/);
     const importedModel = source.indexOf("WindowModel") + 1;
     const importedModelHover = hover(source, entry, importedModel)?.contents.value ?? "";
     assert.match(importedModelHover, /struct WindowModel/);
-    assert.doesNotMatch(importedModelHover, /on thread\.main/);
+    assert.doesNotMatch(importedModelHover, /@thread\(main\)/);
 
     const offMain = source.replace(
       "function main(): i32",
@@ -747,7 +635,7 @@ hostToolchainTest("imports native executor affinity from Clang metadata and Z de
   const annotatedClassOffset = source.indexOf("ZAnnotatedMainObject") + 1;
   assert.match(
     hover(source, fileName, annotatedClassOffset)?.contents.value ?? "",
-    /Objective-C class ZAnnotatedMainObject on thread\.main/,
+    /@thread\(main\) Objective-C class ZAnnotatedMainObject/,
   );
   const declaredBindingOffset = source.indexOf("declared =") + 1;
   assert.match(
@@ -755,24 +643,17 @@ hostToolchainTest("imports native executor affinity from Clang metadata and Z de
     /executor-isolated to thread\.main/,
   );
   const refreshOffset = source.indexOf("refresh()") + 1;
-  assert.match(hover(source, fileName, refreshOffset)?.contents.value ?? "", /on thread\.main/);
+  assert.match(hover(source, fileName, refreshOffset)?.contents.value ?? "", /@thread\(main\) refresh\(\)/);
   const nativeFunctionOffset = source.indexOf("z_main_only") + 1;
-  assert.match(hover(source, fileName, nativeFunctionOffset)?.contents.value ?? "", /on thread\.main/);
+  assert.match(hover(source, fileName, nativeFunctionOffset)?.contents.value ?? "", /@thread\(main\) z_main_only\(/);
 
   const declarationFile = resolve(projectRoot, "tests/fixtures/executor-affinity.h.zd");
   const declarationSource = readFileSync(declarationFile, "utf8");
   const declaredTypeOffset = declarationSource.indexOf("ZDeclaredMainObject") + 1;
   assert.match(
     hover(declarationSource, declarationFile, declaredTypeOffset)?.contents.value ?? "",
-    /Objective-C class ZDeclaredMainObject on thread\.main/,
+    /@thread\(main\) type ZDeclaredMainObject: Objective-C class ZDeclaredMainObject/,
   );
-  const incompleteDeclaration = declarationSource.replace("thread.main;", "thread.ma;");
-  const declarationCompletionOffset = incompleteDeclaration.indexOf("thread.ma") + "thread.ma".length;
-  assert.ok(completions(
-    incompleteDeclaration,
-    declarationFile,
-    declarationCompletionOffset,
-  ).some((item) => item.label === "main"));
 
   const offMainCases = [
     {

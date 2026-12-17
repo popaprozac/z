@@ -133,10 +133,10 @@ pattern recurs, it is evidence that the importer or `.zd` vocabulary should
 grow.
 
 :::note[Cost model]
-An anonymous raw expression lowers to one helper call, which an optimizing
-native compiler may inline when legal. A whole raw function is already the
-declared operation. Z adds no reflection or dynamic dispatch, but it also makes
-no safety claim about operations inside the native body.
+A `@raw` function is the declared operation: a call to it is one native call,
+which an optimizing native compiler may inline when legal. Z adds no reflection
+or dynamic dispatch, but it also makes no safety claim about operations inside
+the native body.
 :::
 
 Runnable example:

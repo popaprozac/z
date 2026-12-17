@@ -42,8 +42,8 @@ import { mainPlacementThreadNames } from "./async-yield-shape.zs";
 // known when a module loads, so `pruneTargetBranches` drops the dead branch
 // of an `if comptime` they decide before anything resolves or checks it: that
 // branch may name what exists only on another platform. Before that,
-// `pruneModuleConditionals` keeps one branch of each module-level chain, so a
-// dropped branch's imports never resolve. Checking sees every other branch;
+// `pruneModuleConditionals` drops the declarations whose `@if(...)` fails, so a
+// dropped import never resolves. Checking sees every other branch;
 // once the build mode is known, `foldCompileTimeBranches` gives each fact read
 // its value and keeps only the live branch of each `if comptime`, before
 // lowering.
@@ -519,9 +519,9 @@ function keepLiveBranch(inout arena: StatementArena, index: usize, live: boolean
   arena.nodes[index].children = kept;
 }
 
-// Keeps the declarations whose `@if(...)` holds and the live branch of each
-// module-level `if comptime` chain, then the class and struct members whose
-// `@if(...)` holds, so what is kept reads as if written unconditionally.
+// Keeps the declarations whose `@if(...)` holds, then the class and struct
+// members whose `@if(...)` holds, so what is kept reads as if written
+// unconditionally.
 // This runs before any import resolves, so a condition may read only target
 // facts, `true`, `false`, and this module's boolean constants that target
 // facts decide; a constant inside a chain counts once that chain keeps it.
@@ -602,7 +602,7 @@ function pruneModuleChains(
       // platform's branch is reported on this one too.
       let chosen = conditional.branches.length;
       let branchIndex: usize = 0;
-      const subject = conditional.attribute ? "`@if`" : "a module-level `if comptime`";
+      const subject = "`@if`";
       for (const branch of conditional.branches) {
         let holds = true;
         match (in branch.condition) {
@@ -638,7 +638,6 @@ function pruneModuleChains(
     aggregates: Array<AggregateDeclaration>(),
     traits: Array<TraitDeclaration>(),
     enums: Array<EnumDeclaration>(),
-    threadAttributes: program.threadAttributes,
   });
   for (const item of declarations) {
     pruned.declarations.push(copy program.declarations[item]);

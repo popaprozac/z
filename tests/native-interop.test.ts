@@ -627,23 +627,6 @@ test("checks the first C-export ABI tier and its editor surface", () => {
   }
 
   const source = "@abi(c)\nexport function z_value(): i32 { return 42; }";
-  // The Stage 0 language service completes and hovers the `c` modifier that
-  // `@abi(c)` replaced; Stage 0 still accepts that spelling.
-  const completionSource = "export c";
-  assert.equal(
-    completions(completionSource, "export-completion.zs", completionSource.length)
-      .find((item) => item.label === "c")?.detail,
-    "declare a checked public C ABI function or C-layout value type",
-  );
-  const hoverSource = "export c function z_value(): i32 { return 42; }";
-  const cOffset = hoverSource.indexOf("c function");
-  assert.match(hover(hoverSource, "export-hover.zs", cOffset)?.contents.value ?? "", /checked C ABI contract/);
-  const layoutSource = "c struct Point { x: i32; }";
-  assert.match(hover(layoutSource, "layout-hover.zs", 0)?.contents.value ?? "", /C ABI contract/);
-  const enumLayoutSource = "c enum Status: i32 { ready }";
-  assert.match(hover(enumLayoutSource, "enum-layout-hover.zs", 0)?.contents.value ?? "", /C ABI contract/);
-  const grammar = readFileSync(resolve(projectRoot, "editors/vscode/syntaxes/z.tmLanguage.json"), "utf8");
-  assert.match(grammar, /export\\\\s\)c/);
 
   const project = mkdtempSync("/tmp/z-static-library-project-");
   const entry = resolve(project, "library.zs");
@@ -961,28 +944,6 @@ test("keeps raw contextual when ordinary bindings expose native-language-named f
 });
 
 test("checks raw native boundary capabilities and supported representations", () => {
-  const moved = `
-    function main(): i32 {
-      const value: i32 = 42;
-      return raw c using (move value): i32 { return value; };
-    }
-  `;
-  assert.throws(
-    () => compileToNative(moved, "raw-move.zs"),
-    /raw operands require `in`, `inout`, or `out`/,
-  );
-
-  const immutableOutput = `
-    function main(): i32 {
-      const value: i32 = 0;
-      return raw c using (out value): i32 { *value = 42; return *value; };
-    }
-  `;
-  assert.throws(
-    () => compileToNative(immutableOutput, "raw-out.zs"),
-    /out raw operand "value" requires a mutable let binding/,
-  );
-
   const unsupported = `
     @raw(c)
     function inspect(in value: String): i32 { return 0; }
@@ -1093,35 +1054,7 @@ test("checks raw native boundary capabilities and supported representations", ()
   assert.match(compileToC(harmlessText, "raw-generated-text.zs"), /Z_AlsoNotAReference/);
 });
 
-test("provides raw-boundary completion, hover, and syntax highlighting vocabulary", () => {
-  const source = `
-    function main(): i32 {
-      const input: i32 = 42;
-      let output: i32;
-      return raw c using (in input, out output): i32 {
-        *output = *input;
-        return *output;
-      };
-    }
-  `;
-  const rawOffset = source.indexOf("raw c") + 1;
-  assert.match(hover(source, "raw-editor.zs", rawOffset)?.contents.value ?? "", /isolated native-source boundary/);
-  const usingOffset = source.indexOf("using") + 1;
-  assert.match(hover(source, "raw-editor.zs", usingOffset)?.contents.value ?? "", /complete operand contract/);
-  const outOffset = source.indexOf("out output") + 1;
-  assert.match(hover(source, "raw-editor.zs", outOffset)?.contents.value ?? "", /must initialize mutable caller storage/);
-
-  const languageSource = "function operation(): i32 = raw cp";
-  const languages = completions(languageSource, "raw-editor.zs", languageSource.length);
-  assert.deepEqual(languages.map((item) => item.label), ["cpp"]);
-
-  const operandOffset = source.indexOf("in input");
-  const operands = completions(source, "raw-editor.zs", operandOffset);
-  assert.match(operands.find((item) => item.label === "in")?.detail ?? "", /raw native operand/);
-  assert.match(operands.find((item) => item.label === "out")?.detail ?? "", /initializes caller storage/);
-  assert.equal(operands.some((item) => item.label === "move"), false);
-  assert.ok(operands.some((item) => item.label === "input"));
-
+test("provides raw-body syntax highlighting and semantic-token vocabulary", () => {
   const grammarPath = resolve(projectRoot, "editors/vscode/syntaxes/z.tmLanguage.json");
   const grammar = readFileSync(grammarPath, "utf8");
   assert.ok(grammar.includes("keyword.control.raw.z"));

@@ -5164,7 +5164,7 @@ function validateNormalizedNativeFunction(
   const nestedTask = nestedClosureMainTask(declaration.body, threadNames);
   if (nestedTask < declaration.body.nodes.length) {
     throw loweringBoundary(path, "Z0700",
-      "task on thread.main inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
+      "`task` on a `@thread(main)` call inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
       declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
   }
   if (mainAffine && graphModuleIndex < graph.modules.length) {

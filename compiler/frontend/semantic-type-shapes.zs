@@ -336,6 +336,57 @@ export function nativeFunctionDisplayType(in typeName: String): String {
   return typeName.copyBytes(prefix.byteLength, typeName.byteLength);
 }
 
+// The position of the first ` on thread.` in `text`, or its length.
+function threadSuffixPosition(in text: String): usize {
+  const suffix = " on thread.";
+  let index: usize = 0;
+  while (index + suffix.byteLength <= text.byteLength) {
+    if (text.copyBytes(index, index + suffix.byteLength) == suffix) return index;
+    index = index + 1;
+  }
+  return text.byteLength;
+}
+
+// A type as its source spells it. A canonical function type keeps its thread
+// as a ` on thread.main` suffix; source writes `@thread(main)` in front of the
+// function type it ends, whether the whole type or a parameter's.
+export function threadAttributedTypeSpelling(in typeName: String): String {
+  let text = copy typeName;
+  let at = threadSuffixPosition(text);
+  while (at < text.byteLength) {
+    const threadStart = at + 11;
+    let threadEnd = threadStart;
+    while (threadEnd < text.byteLength) {
+      const byte = text.byteAt(threadEnd);
+      if (!((byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90))) break;
+      threadEnd = threadEnd + 1;
+    }
+    // Back from the suffix to the start of its function type: an unmatched
+    // `(`, `<`, or `[`, or a `,`, `:`, or `|` outside brackets. The `>` of
+    // `=>` closes nothing.
+    let start = at;
+    let depth: usize = 0;
+    while (start > 0) {
+      const byte = text.byteAt(start - 1);
+      if (byte == 41 || byte == 93 || (byte == 62 && !(start >= 2 && text.byteAt(start - 2) == 61))) {
+        depth = depth + 1;
+      } else if (byte == 40 || byte == 91 || byte == 60) {
+        if (depth == 0) break;
+        depth = depth - 1;
+      } else if (depth == 0 && (byte == 44 || byte == 58 || byte == 124)) {
+        break;
+      }
+      start = start - 1;
+    }
+    while (start < at && text.byteAt(start) == 32) {
+      start = start + 1;
+    }
+    text = `${text.copyBytes(0, start)}@thread(${text.copyBytes(threadStart, threadEnd)}) ${text.copyBytes(start, at)}${text.copyBytes(threadEnd, text.byteLength)}`;
+    at = threadSuffixPosition(text);
+  }
+  return text;
+}
+
 function appendNativeFunctionParameter(
   in functionType: String,
   start: usize,

@@ -172,10 +172,6 @@ export enum ExpressionKind {
   executorPlacementExpression,
   executorOnExpression,
   executorCaptureExpression,
-  // `raw c using (in a, inout b, out c): T { source }`: value is the native
-  // source; labels are the language and the source's line and column;
-  // children are the operands as capability arguments; the type is T.
-  rawExpression,
   // `async scope [name] { ... select value; }` as a value.
   asyncScopeExpression,
   // Added after checking, never parsed: an argument a call left off, as a
@@ -342,7 +338,7 @@ export struct AggregateDeclaration {
 export struct TraitDeclaration {
   name: String;
   typeParameters: Array<TypeParameter>;
-  // `trait View on thread.main`: every requirement runs on that executor, so
+  // `@thread(main) trait View`: every requirement runs on that executor, so
   // a trait value may hold an implementor bound to it.
   executorAffinity: String = "";
   methods: Array<FunctionDeclaration>;
@@ -412,8 +408,8 @@ export struct ModuleConstantDeclaration {
   column: usize;
 }
 
-// How long each of a Program's lists was at one point in parsing, so a
-// module-level `if comptime` branch names its items as ranges.
+// How long each of a Program's lists was at one point in parsing, so an
+// `@if(...)` branch names its items as ranges.
 export struct ProgramMark {
   declarations: usize;
   imports: usize;
@@ -426,29 +422,27 @@ export struct ProgramMark {
   enums: usize;
 }
 
-// One branch of a module-level `if comptime` chain; `else` has no condition.
+// One branch of a module conditional chain; `else` has no condition.
 export struct ModuleBranch {
   condition: Option<ExpressionSyntax>;
   start: ProgramMark;
   end: ProgramMark;
 }
 
-// A module-level `if comptime` chain. Loading keeps the live branch's items
-// and drops the others before any import resolves.
+// `@if(...)` on one module declaration: a one-branch chain around it.
+// Loading keeps the live branch's items and drops the others before any
+// import resolves.
 export struct ModuleConditional {
   branches: Array<ModuleBranch>;
   // The chain and branch this one sits in, when it is nested.
   parent: Option<usize>;
   parentBranch: usize;
-  // `@if(...)` on one declaration: a one-branch chain around it.
-  attribute: boolean = false;
 }
 
 struct ModuleBlockFrame {
   conditional: usize;
   condition: Option<ExpressionSyntax>;
   start: ProgramMark;
-  opening: Token;
 }
 
 export struct Program {
@@ -463,12 +457,9 @@ export struct Program {
   aggregates: Array<AggregateDeclaration>;
   traits: Array<TraitDeclaration>;
   enums: Array<EnumDeclaration>;
-  // Module-level `if comptime` chains, an outer chain before those inside it.
+  // Module conditional chains, an outer chain before those inside it.
   // Their branches' items sit in the lists above until loading prunes them.
   conditionals: Array<ModuleConditional> = Array<ModuleConditional>();
-  // The file uses a compiler attribute such as `@thread(main)`, whose thread
-  // names are built in and need no `std/thread` import.
-  threadAttributes: boolean = false;
 }
 
 export struct ParserError {
@@ -524,10 +515,7 @@ function expectEnumVariantName(
   inout current: usize
 ): Token throws ParserError {
   const token = snapshot(tokens[current]);
-  if (
-    token.kind != TokenKind.identifier
-    && token.kind != TokenKind.onKeyword
-  ) throw fail(token, `expected an enum variant name, found ${token.text}`);
+  if (token.kind != TokenKind.identifier) throw fail(token, `expected an enum variant name, found ${token.text}`);
   current = current + 1;
   return token;
 }
@@ -723,39 +711,24 @@ function rejectNonThreadAttributes(in attributes: Attributes, in target: String)
   try rejectAttribute(attributes.raw, "raw", target);
 }
 
-function duplicateThread(in attribute: Attribute): ParserError {
-  return fail(attribute.token, "write the thread once: keep `@thread(...)` and remove the `on thread...` suffix");
-}
-
-// A function's thread from its attribute, its `on` suffix, or the file's
-// `@thread(main);` default.
+// A function's thread from its attribute or the file's `@thread(main);` default.
 function applyFunctionThread(
   inout declaration: FunctionDeclaration,
   in attribute: Attribute,
   fileDefault: boolean
-): void throws ParserError {
-  const suffixed = declaration.executorAffinity.byteLength > 0 || declaration.threadContract.byteLength > 0;
+): void {
   if (attribute.value.byteLength == 0) {
-    if (fileDefault && !suffixed) declaration.executorAffinity = "thread.main";
+    if (fileDefault) declaration.executorAffinity = "thread.main";
     return;
   }
-  if (suffixed) throw duplicateThread(attribute);
   if (attribute.value == "main") declaration.executorAffinity = "thread.main";
   else declaration.threadContract = "thread.any";
 }
 
 // A type's affinity. `@thread(any)` on a type means it is not pinned to a
 // thread, which also opts it out of the file's default.
-function attributedTypeAffinity(
-  in suffix: String,
-  in attribute: Attribute,
-  fileDefault: boolean
-): String throws ParserError {
-  if (attribute.value.byteLength == 0) {
-    if (fileDefault && suffix.byteLength == 0) return "thread.main";
-    return suffix.copyBytes(0, suffix.byteLength);
-  }
-  if (suffix.byteLength > 0) throw duplicateThread(attribute);
+function attributedTypeAffinity(in attribute: Attribute, fileDefault: boolean): String {
+  if (attribute.value.byteLength == 0) return fileDefault ? "thread.main" : "";
   if (attribute.value == "main") return "thread.main";
   return "";
 }
@@ -902,23 +875,8 @@ function parseType(
       output.append(errorType.name);
       appendTypeNameReferences(inout references, errorType.references);
     }
-    if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
-      if (attributeThread.byteLength > 0) {
-        throw fail(attributeToken, "write the thread once: keep `@thread(...)` and remove the `on thread...` suffix");
-      }
-      const namespace = try expect(tokens, inout current, TokenKind.identifier, "`thread` after `on` in a function type");
-      try expectKind(tokens, inout current, TokenKind.dot, "`.` after `thread`");
-      const member = try expect(tokens, inout current, TokenKind.identifier, "`main` or `any` after `thread.` in a function type");
-      if (
-        namespace.text != "thread"
-        || (member.text != "main" && member.text != "any")
-      ) {
-        throw fail(namespace, "function types currently support only `on thread.main` and `on thread.any` callable contracts");
-      }
-      output.append(` on thread.${member.text}`);
-    } else if (attributeThread.byteLength > 0) {
-      output.append(` on thread.${attributeThread}`);
-    }
+    // The canonical name keeps the thread as a suffix.
+    if (attributeThread.byteLength > 0) output.append(` on thread.${attributeThread}`);
     return TypeReference({
       name: output.finish(),
       references,
@@ -1727,223 +1685,6 @@ function parseForExpressionTree(
   );
 }
 
-function parseExecutorPlacementTree(
-  in tokens: Array<Token>,
-  inout current: usize,
-  end: usize,
-  inout nodes: Array<ExpressionNode>,
-  inout statementNodes: Array<Statement>
-): usize throws ParserError {
-  const start = snapshot(tokens[current]);
-  let mode = "await";
-  if (tokens[current].kind == TokenKind.awaitKeyword) {
-    current = current + 1;
-  } else if (
-    tokens[current].kind == TokenKind.identifier
-    && tokens[current].text == "task"
-  ) {
-    mode = "spawn";
-    current = current + 1;
-  }
-  const onToken = snapshot(tokens[current]);
-  try expectKind(tokens, inout current, TokenKind.onKeyword, "`on` in an executor placement");
-  let children = Array<usize>();
-  children.push(pushExpressionNode(
-    inout nodes,
-    ExpressionKind.executorOnExpression,
-    "",
-    Array<usize>(),
-    Array<String>(),
-    onToken
-  ));
-  const executorRoot = snapshot(tokens[current]);
-  try expectKind(tokens, inout current, TokenKind.identifier, "an executor capability");
-  let executor = pushExpressionNode(
-    inout nodes,
-    ExpressionKind.identifierExpression,
-    executorRoot.text.copyBytes(0, executorRoot.text.byteLength),
-    Array<usize>(),
-    Array<String>(),
-    executorRoot
-  );
-  while (takeIf(tokens, inout current, TokenKind.dot)) {
-    const property = snapshot(tokens[current]);
-    try expectKind(tokens, inout current, TokenKind.identifier, "an executor capability member");
-    let memberChildren = Array<usize>();
-    memberChildren.push(executor);
-    executor = pushExpressionNode(
-      inout nodes,
-      ExpressionKind.memberExpression,
-      property.text.copyBytes(0, property.text.byteLength),
-      memberChildren,
-      Array<String>(),
-      property
-    );
-  }
-  children.push(executor);
-  if (
-    tokens[current].kind == TokenKind.identifier
-    && tokens[current].text == "using"
-  ) {
-    current = current + 1;
-    try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `using`");
-    while (tokens[current].kind != TokenKind.rightParen) {
-      const capability = snapshot(tokens[current]);
-      if (
-        tokens[current].kind == TokenKind.inKeyword
-        || tokens[current].kind == TokenKind.inoutKeyword
-        || (
-          tokens[current].kind == TokenKind.identifier
-          && tokens[current].text == "move"
-        )
-      ) {
-        current = current + 1;
-      } else {
-        throw fail(tokens[current], "executor captures require `in`, `inout`, or `move`");
-      }
-      const name = snapshot(tokens[current]);
-      try expectKind(tokens, inout current, TokenKind.identifier, "a captured binding name");
-      let captureLabels = Array<String>();
-      captureLabels.push(name.text.copyBytes(0, name.text.byteLength));
-      children.push(pushExpressionNode(
-        inout nodes,
-        ExpressionKind.executorCaptureExpression,
-        capability.text.copyBytes(0, capability.text.byteLength),
-        Array<usize>(),
-        captureLabels,
-        capability
-      ));
-      if (!takeIf(tokens, inout current, TokenKind.comma)) break;
-    }
-    try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after executor captures");
-  }
-  if (
-    tokens[current].kind != TokenKind.colon
-    && tokens[current].kind != TokenKind.throwsKeyword
-    && tokens[current].kind != TokenKind.leftBrace
-  ) {
-    const call = try parsePostfixTree(tokens, inout current, end, inout nodes, inout statementNodes);
-    if (nodes[call].kind != ExpressionKind.callExpression) {
-      throw fail(tokens[current], "executor placement requires a direct call or block");
-    }
-    children.push(call);
-    let labels = Array<String>();
-    labels.push("");
-    labels.push("");
-    labels.push("call");
-    return pushExpressionNodeWithStatementsAndTypes(
-      inout nodes,
-      ExpressionKind.executorPlacementExpression,
-      mode,
-      children,
-      Array<usize>(),
-      labels,
-      Array<TypeReference>(),
-      start
-    );
-  }
-  let typeReferences = Array<TypeReference>();
-  let returnType = "";
-  if (takeIf(tokens, inout current, TokenKind.colon)) {
-    let pendingGreater: usize = 0;
-    const type = try parseType(tokens, inout current, inout pendingGreater);
-    returnType = type.name.copyBytes(0, type.name.byteLength);
-    typeReferences.push(type);
-  }
-  let errorType = "";
-  if (takeIf(tokens, inout current, TokenKind.throwsKeyword)) {
-    let pendingGreater: usize = 0;
-    const type = try parseType(tokens, inout current, inout pendingGreater);
-    errorType = type.name.copyBytes(0, type.name.byteLength);
-    typeReferences.push(type);
-  }
-  const statements = try parseProjectedBlock(
-    tokens,
-    inout current,
-    "an executor-placement body",
-    inout statementNodes
-  );
-  let labels = Array<String>();
-  labels.push(returnType);
-  labels.push(errorType);
-  labels.push("");
-  return pushExpressionNodeWithStatementsAndTypes(
-    inout nodes,
-    ExpressionKind.executorPlacementExpression,
-    mode,
-    children,
-    statements,
-    labels,
-    typeReferences,
-    start
-  );
-}
-
-// `raw c using (in a, inout b, out c): T { source }`. Each operand is the
-// capability argument a call would take for it.
-function parseRawExpressionTree(
-  in tokens: Array<Token>,
-  inout current: usize,
-  inout nodes: Array<ExpressionNode>
-): usize throws ParserError {
-  const start = snapshot(tokens[current]);
-  const language = tokens[current + 1].text.copyBytes(0, tokens[current + 1].text.byteLength);
-  current = current + 2;
-  const boundary = try expect(tokens, inout current, TokenKind.identifier, "`using` after the raw native language");
-  if (boundary.text != "using") throw fail(boundary, "a raw expression requires an explicit `using` boundary");
-  try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `using`");
-  let children = Array<usize>();
-  while (tokens[current].kind != TokenKind.rightParen) {
-    const capability = snapshot(tokens[current]);
-    if (
-      capability.kind != TokenKind.inKeyword
-      && capability.kind != TokenKind.inoutKeyword
-      && capability.kind != TokenKind.outKeyword
-    ) throw fail(capability, "raw operands require `in`, `inout`, or `out`");
-    current = current + 1;
-    const name = try expect(tokens, inout current, TokenKind.identifier, "a captured binding name");
-    const binding = pushExpressionNode(
-      inout nodes,
-      ExpressionKind.argumentBindingExpression,
-      name.text.copyBytes(0, name.text.byteLength),
-      Array<usize>(),
-      Array<String>(),
-      name
-    );
-    children.push(pushExpressionNode(
-      inout nodes,
-      ExpressionKind.argumentReferenceExpression,
-      capability.text.copyBytes(0, capability.text.byteLength),
-      Array<usize>(binding),
-      Array<String>(),
-      capability
-    ));
-    if (!takeIf(tokens, inout current, TokenKind.comma)) break;
-  }
-  try expectKind(tokens, inout current, TokenKind.rightParen, "`)` after raw captures");
-  try expectKind(tokens, inout current, TokenKind.colon, "`:` before a raw expression result type");
-  let pendingGreater: usize = 0;
-  const resultType = try parseType(tokens, inout current, inout pendingGreater);
-  try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` starting a raw native body");
-  const body = try expect(tokens, inout current, TokenKind.rawBody, "raw native source");
-  try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` ending a raw native body");
-  let labels = Array<String>();
-  labels.push(language);
-  labels.push(`${body.line}`);
-  labels.push(`${body.column}`);
-  let types = Array<TypeReference>();
-  types.push(resultType);
-  return pushExpressionNodeWithTypes(
-    inout nodes,
-    ExpressionKind.rawExpression,
-    body.text.copyBytes(0, body.text.byteLength),
-    children,
-    labels,
-    types,
-    start
-  );
-}
-
 function parsePrimaryTree(
   in tokens: Array<Token>,
   inout current: usize,
@@ -1953,13 +1694,6 @@ function parsePrimaryTree(
 ): usize throws ParserError {
   if (current >= end) throw fail(tokens[current], "expected a primary expression");
   const start = snapshot(tokens[current]);
-  if (
-    start.kind == TokenKind.identifier
-    && start.text == "raw"
-    && current + 1 < end
-    && tokens[current + 1].kind == TokenKind.identifier
-    && (tokens[current + 1].text == "c" || tokens[current + 1].text == "cpp" || tokens[current + 1].text == "objc")
-  ) return try parseRawExpressionTree(tokens, inout current, inout nodes);
   if (
     start.kind == TokenKind.inKeyword
     || start.kind == TokenKind.outKeyword
@@ -1986,9 +1720,6 @@ function parsePrimaryTree(
       Array<String>(),
       start
     );
-  }
-  if (startsExecutorPlacement(tokens, current)) {
-    return try parseExecutorPlacementTree(tokens, inout current, end, inout nodes, inout statementNodes);
   }
   if (start.kind == TokenKind.ifKeyword) {
     return try parseIfExpressionTree(tokens, inout current, end, inout nodes, inout statementNodes);
@@ -2924,55 +2655,6 @@ function skipProjectedStatement(
   if (ignored.assignment) return;
 }
 
-function startsExecutorPlacement(in tokens: Array<Token>, current: usize): boolean {
-  return (
-      tokens[current].kind == TokenKind.awaitKeyword
-      || (
-        tokens[current].kind == TokenKind.identifier
-        && tokens[current].text == "task"
-      )
-    )
-    && current + 1 < tokens.length
-    && tokens[current + 1].kind == TokenKind.onKeyword;
-}
-
-function projectedExecutorPlacementEnd(
-  in tokens: Array<Token>,
-  startIndex: usize
-): usize throws ParserError {
-  const start = snapshot(tokens[startIndex]);
-  let current = startIndex;
-  if (
-    tokens[current].kind == TokenKind.awaitKeyword
-    || (
-      tokens[current].kind == TokenKind.identifier
-      && tokens[current].text == "task"
-    )
-  ) {
-    current = current + 1;
-  }
-  try expectKind(tokens, inout current, TokenKind.onKeyword, "`on` in an executor placement");
-  let parentheses: usize = 0;
-  let brackets: usize = 0;
-  while (true) {
-    const kind = tokens[current].kind;
-    if (kind == TokenKind.eof) throw fail(start, "unterminated executor placement");
-    if (
-      kind == TokenKind.semicolon
-      && parentheses == 0
-      && brackets == 0
-    ) return current;
-    if (kind == TokenKind.leftBrace && parentheses == 0 && brackets == 0) break;
-    if (kind == TokenKind.leftParen) parentheses = parentheses + 1;
-    else if (kind == TokenKind.rightParen && parentheses > 0) parentheses = parentheses - 1;
-    else if (kind == TokenKind.leftBracket) brackets = brackets + 1;
-    else if (kind == TokenKind.rightBracket && brackets > 0) brackets = brackets - 1;
-    current = current + 1;
-  }
-  try skipDelimited(tokens, inout current, TokenKind.leftBrace, TokenKind.rightBrace, "an executor-placement body");
-  return current;
-}
-
 function parseProjectedBlock(
   in tokens: Array<Token>,
   inout current: usize,
@@ -3277,32 +2959,6 @@ function parseProjectedStatement(
       none => {}
     }
     return parsed;
-  }
-  if (startsExecutorPlacement(tokens, current)) {
-    const startIndex = current;
-    const start = snapshot(tokens[current]);
-    const end = try projectedExecutorPlacementEnd(tokens, current);
-    const expression = try projectExpressionRange(tokens, startIndex, end, inout nodes);
-    current = end;
-    takeIf(tokens, inout current, TokenKind.semicolon);
-    const index = nodes.length;
-    nodes.push(Statement({
-      kind: StatementKind.expressionStatement,
-      mutableBinding: false,
-      name: "",
-      nameOffset: 0,
-      nameLine: 0,
-      nameColumn: 0,
-      typeAnnotation: Option<TypeReference>.none,
-      expression: Option.some(expression),
-      secondExpression: Option<ExpressionSyntax>.none,
-      objectBindings: Array<ObjectBinding>(),
-      children: Array<usize>(),
-      offset: start.offset,
-      line: start.line,
-      column: start.column,
-    }));
-    return Option.some(index);
   }
   if (kind == TokenKind.leftBrace) {
     const start = snapshot(tokens[current]);
@@ -3892,15 +3548,6 @@ function parseFunctionDeclaration(
     const error = try parseType(tokens, inout current, inout pendingGreater);
     errorType = Option.some(error);
   }
-  let executorAffinity = "";
-  let threadContract = "";
-  if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
-    const executor = try expect(tokens, inout current, TokenKind.identifier, "an executor name after `on`");
-    try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
-    const member = try expect(tokens, inout current, TokenKind.identifier, "an executor member after `.`");
-    if (member.text == "any") threadContract = `${executor.text}.${member.text}`;
-    else executorAffinity = `${executor.text}.${member.text}`;
-  }
   // Keep the selector as source evidence for native protocol and subclass checks.
   let objectiveCSelector = "";
   if (takeIf(tokens, inout current, TokenKind.asKeyword)) {
@@ -3913,35 +3560,11 @@ function parseFunctionDeclaration(
     objectiveCSelector = selector.text.copyBytes(0, selector.text.byteLength);
   }
   let body = StatementArena({ nodes: Array<Statement>(), roots: Array<usize>() });
-  let rawLanguage = "";
   let rawSource = "";
   let rawLine: usize = 0;
   let rawColumn: usize = 0;
   if (signatureOnly) {
     try expectKind(tokens, inout current, TokenKind.semicolon, "`;` after a function signature");
-  } else if (takeIf(tokens, inout current, TokenKind.equal)) {
-    const raw = try expect(tokens, inout current, TokenKind.identifier, "`raw` after `=`");
-    if (raw.text != "raw") {
-      throw fail(raw, "a native function body must use `= raw c`, `= raw cpp`, or `= raw objc`");
-    }
-    const language = try expect(
-      tokens,
-      inout current,
-      TokenKind.identifier,
-      "`c`, `cpp`, or `objc` after `raw`"
-    );
-    if (
-      language.text != "c"
-      && language.text != "cpp"
-      && language.text != "objc"
-    ) throw fail(language, "raw native language must be `c`, `cpp`, or `objc`");
-    rawLanguage = language.text.copyBytes(0, language.text.byteLength);
-    try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` starting a raw native body");
-    const rawBody = try expect(tokens, inout current, TokenKind.rawBody, "raw native source");
-    rawSource = rawBody.text.copyBytes(0, rawBody.text.byteLength);
-    rawLine = rawBody.line;
-    rawColumn = rawBody.column;
-    try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` ending a raw native body");
   } else if (
     tokens[current].kind == TokenKind.leftBrace
     && current + 1 < tokens.length
@@ -3978,10 +3601,10 @@ function parseFunctionDeclaration(
     parameters,
     returnType,
     errorType,
-    executorAffinity,
-    threadContract,
+    executorAffinity: "",
+    threadContract: "",
     objectiveCSelector,
-    rawLanguage,
+    rawLanguage: "",
     rawSource,
     rawLine,
     rawColumn,
@@ -4000,18 +3623,6 @@ function parseTestDeclaration(
   if (start.text != "test") throw fail(start, "expected a test declaration");
   const displayName = try expect(tokens, inout current, TokenKind.string, "a test name string after `test`");
   if (displayName.text.byteLength == 0) throw fail(displayName, "a test name cannot be empty");
-  // `on thread.main` lets the body call main-thread code; the runner already
-  // calls every test on the process main thread.
-  let executorAffinity = "";
-  if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
-    const executor = try expect(tokens, inout current, TokenKind.identifier, "`thread` after `on`");
-    try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
-    const member = try expect(tokens, inout current, TokenKind.identifier, "`main` after `thread.`");
-    if (executor.text != "thread" || member.text != "main") {
-      throw fail(executor, "a test can only run `on thread.main`");
-    }
-    executorAffinity = "thread.main";
-  }
   let bodyNodes = Array<Statement>();
   const bodyRoots = try parseProjectedBlock(
     tokens,
@@ -4044,7 +3655,7 @@ function parseTestDeclaration(
       line: start.line,
       column: start.column,
     })),
-    executorAffinity,
+    executorAffinity: "",
     threadContract: "",
     body: StatementArena({ nodes: bodyNodes, roots: bodyRoots }),
     offset: start.offset,
@@ -4106,13 +3717,6 @@ function parseAggregateDeclaration(
     current = current + 1;
     nativeBase = Option.some(try parseType(tokens, inout current, inout pendingGreater));
   }
-  let executorAffinity = "";
-  if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
-    const executor = try expect(tokens, inout current, TokenKind.identifier, "an executor name after `on`");
-    try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
-    const member = try expect(tokens, inout current, TokenKind.identifier, "an executor member after `.`");
-    executorAffinity = `${executor.text}.${member.text}`;
-  }
   let implementedTraits = Array<TypeReference>();
   if (takeIf(tokens, inout current, TokenKind.implementsKeyword)) {
     while (true) {
@@ -4167,16 +3771,7 @@ function parseAggregateDeclaration(
       try rejectCondition(memberAttributes, "a deinit block; choose platform code inside it with `if comptime`");
       const cleanupToken = try expect(tokens, inout current, TokenKind.deinitKeyword, "a deinit declaration");
       let cleanupThreadContract = "";
-      if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
-        const executor = try expect(tokens, inout current, TokenKind.identifier, "thread in a deinit contract");
-        try expectKind(tokens, inout current, TokenKind.dot, "`.` in a deinit contract");
-        const member = try expect(tokens, inout current, TokenKind.identifier, "any in a deinit contract");
-        if (member.text != "any") throw fail(member,
-          "a deinit execution contract must be `on thread.any`; use aggregate affinity for thread.main cleanup");
-        cleanupThreadContract = `${executor.text}.${member.text}`;
-      }
       if (memberAttributes.thread.value.byteLength > 0) {
-        if (cleanupThreadContract.byteLength > 0) throw duplicateThread(memberAttributes.thread);
         if (memberAttributes.thread.value != "any") throw fail(memberAttributes.thread.token,
           "a deinit runs anywhere only as `@thread(any) deinit`; mark the type `@thread(main)` for main-thread cleanup");
         cleanupThreadContract = "thread.any";
@@ -4213,7 +3808,7 @@ function parseAggregateDeclaration(
     if (tokens[current].kind == TokenKind.functionKeyword) {
       if (fieldReadonly) throw fail(tokens[current], "`readonly` applies to stored fields, not methods");
       let method = try parseFunctionDeclaration(tokens, inout current, false, asynchronous, isStatic, visibility, false);
-      try applyFunctionThread(inout method, memberAttributes.thread, false);
+      applyFunctionThread(inout method, memberAttributes.thread, false);
       method.condition = copy memberAttributes.conditionExpression;
       method.overrideMethod = isOverride;
       applyOptimizationMark(inout method, optimization);
@@ -4231,14 +3826,7 @@ function parseAggregateDeclaration(
     try expectKind(tokens, inout current, TokenKind.colon, "`:` after a field name");
     const declaredType = try parseType(tokens, inout current, inout pendingGreater);
     let fieldExecutorAffinity = "";
-    if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
-      const executor = try expect(tokens, inout current, TokenKind.identifier, "an executor name after `on`");
-      try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
-      const member = try expect(tokens, inout current, TokenKind.identifier, "an executor member after `.`");
-      fieldExecutorAffinity = `${executor.text}.${member.text}`;
-    }
     if (memberAttributes.thread.value.byteLength > 0) {
-      if (fieldExecutorAffinity.byteLength > 0) throw duplicateThread(memberAttributes.thread);
       fieldExecutorAffinity = `thread.${memberAttributes.thread.value}`;
     }
     if (optionalField && tokens[current].kind == TokenKind.equal) {
@@ -4312,7 +3900,7 @@ function parseAggregateDeclaration(
     nativeCLayout,
     nativeBase,
     typeParameters,
-    executorAffinity,
+    executorAffinity: "",
     implementedTraits,
     fields,
     constructorDeclaration: initializer,
@@ -4332,13 +3920,6 @@ function parseTraitDeclaration(
   const start = try expect(tokens, inout current, TokenKind.traitKeyword, "a trait declaration");
   const name = try expect(tokens, inout current, TokenKind.identifier, "a trait name");
   const typeParameters = try parseTypeParameters(tokens, inout current, inout pendingGreater);
-  let executorAffinity = "";
-  if (takeIf(tokens, inout current, TokenKind.onKeyword)) {
-    const executor = try expect(tokens, inout current, TokenKind.identifier, "an executor name after `on`");
-    try expectKind(tokens, inout current, TokenKind.dot, "`.` in an executor name");
-    const member = try expect(tokens, inout current, TokenKind.identifier, "an executor member after `.`");
-    executorAffinity = `${executor.text}.${member.text}`;
-  }
   try expectKind(tokens, inout current, TokenKind.leftBrace, `the body of ${name.text}`);
   let methods = Array<FunctionDeclaration>();
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
@@ -4355,14 +3936,14 @@ function parseTraitDeclaration(
       Visibility.publicVisibility,
       true
     );
-    try applyFunctionThread(inout method, methodAttributes.thread, false);
+    applyFunctionThread(inout method, methodAttributes.thread, false);
     methods.push(method);
   }
   try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` after a trait declaration");
   return TraitDeclaration({
     name: name.text.copyBytes(0, name.text.byteLength),
     typeParameters,
-    executorAffinity,
+    executorAffinity: "",
     methods,
     offset: start.offset,
     line: start.line,
@@ -4473,15 +4054,10 @@ function closeConditionBranch(
   conditionals[frame.conditional] = conditional;
 }
 
-function parseModuleCondition(in tokens: Array<Token>, inout current: usize): ExpressionSyntax throws ParserError {
-  try expectKind(tokens, inout current, TokenKind.leftParen, "`(` after `if comptime`");
-  const conditionStart = current;
-  const conditionEnd = try parenthesizedExpressionEnd(tokens, current, "an if condition");
-  let nodes = Array<Statement>();
-  const condition = try projectExpressionRange(tokens, conditionStart, conditionEnd, inout nodes);
-  current = conditionEnd + 1;
-  try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` after a module-level `if comptime` condition");
-  return condition;
+// Module scope holds declarations: `@if(...)` chooses them, and `if comptime`
+// is a statement in function bodies.
+function moduleIfError(in token: Token): ParserError {
+  return fail(token, "module scope holds declarations, not statements: choose declarations with `@if(...)`, or move a run-time `if` into a function");
 }
 
 export function parseProgram(in tokens: Array<Token>): Program throws ParserError {
@@ -4498,16 +4074,11 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   let selectiveImportCounter: usize = 0;
   let reexportCounter: usize = 0;
   let conditionals = Array<ModuleConditional>();
-  let openBlocks = Array<ModuleBlockFrame>();
   // `@thread(main);` at the top of the file: the default thread of its
   // functions, tests, classes, structs, and traits.
   let fileThread = "";
-  let threadAttributes = false;
   // The one-branch chain an `@if(...)` opened, closed after its declaration.
   let pendingCondition = Option<ModuleBlockFrame>.none;
-  for (const token of tokens) {
-    if (token.kind == TokenKind.at) threadAttributes = true;
-  }
   while (tokens[current].kind != TokenKind.eof) {
     const here = programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums);
     match (in pendingCondition) {
@@ -4521,7 +4092,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       try rejectCondition(attributes, "a file; a file can only be marked `@thread(main);`");
     }
     if (attributes.thread.value.byteLength > 0 && tokens[current].kind == TokenKind.semicolon) {
-      if (declarations.length > 0 || openBlocks.length > 0 || fileThread.byteLength > 0) {
+      if (declarations.length > 0 || fileThread.byteLength > 0) {
         throw fail(attributes.thread.token, "a file attribute such as `@thread(main);` goes once, at the top of the file, before imports and declarations");
       }
       if (attributes.thread.value != "main") throw fail(attributes.thread.token, "a file can only be marked `@thread(main);`");
@@ -4530,103 +4101,18 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       continue;
     }
     const fileDefault = fileThread.byteLength > 0;
-    if (
-      tokens[current].kind == TokenKind.ifKeyword
-      || (tokens[current].kind == TokenKind.rightBrace && openBlocks.length > 0)
-    ) {
-      try rejectThreadAttribute(attributes.thread, "an `if comptime` block; mark the declarations inside it");
-      try rejectNonThreadAttributes(attributes, "an `if comptime` block; mark the declarations inside it");
-      try rejectCondition(attributes, "an `if comptime` block; mark the declarations inside it");
-    }
-    if (tokens[current].kind == TokenKind.ifKeyword) {
-      const opening = snapshot(tokens[current]);
-      current = current + 1;
-      if (tokens[current].kind != TokenKind.comptimeKeyword) {
-        throw fail(opening, "module scope holds declarations, not statements: choose declarations with `if comptime (...)`, or move a run-time `if` into a function");
-      }
-      current = current + 1;
-      const condition = try parseModuleCondition(tokens, inout current);
-      let parent = Option<usize>.none;
-      let parentBranch: usize = 0;
-      if (openBlocks.length > 0) {
-        const enclosing = openBlocks[openBlocks.length - 1].conditional;
-        parent = Option.some(enclosing);
-        parentBranch = conditionals[enclosing].branches.length;
-      }
-      conditionals.push(ModuleConditional({
-        branches: Array<ModuleBranch>(),
-        parent,
-        parentBranch,
-      }));
-      openBlocks.push(ModuleBlockFrame({
-        conditional: conditionals.length - 1,
-        condition: Option.some(condition),
-        start: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
-        opening,
-      }));
-      continue;
-    }
-    if (tokens[current].kind == TokenKind.rightBrace && openBlocks.length > 0) {
-      const closing = snapshot(tokens[current]);
-      current = current + 1;
-      const frame = match (openBlocks.pop()) {
-        some(frame) => frame;
-        none => throw fail(closing, "unexpected `}`");
-      };
-      let conditional = copy conditionals[frame.conditional];
-      conditional.branches.push(ModuleBranch({
-        condition: copy frame.condition,
-        start: copy frame.start,
-        end: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
-      }));
-      conditionals[frame.conditional] = conditional;
-      const elseBranch = match (in frame.condition) {
-        some(_) => false;
-        none => true;
-      };
-      if (!elseBranch && tokens[current].kind == TokenKind.elseKeyword) {
-        const elseToken = snapshot(tokens[current]);
-        current = current + 1;
-        let next = Option<ExpressionSyntax>.none;
-        if (tokens[current].kind == TokenKind.ifKeyword) {
-          if (tokens[current + 1].kind != TokenKind.comptimeKeyword) {
-            throw fail(tokens[current], "a module-level `if comptime` chain continues with `else if comptime (...)` or `else`");
-          }
-          current = current + 2;
-          const condition = try parseModuleCondition(tokens, inout current);
-          next = Option.some(condition);
-        } else {
-          try expectKind(tokens, inout current, TokenKind.leftBrace, "`{` after `else`");
-        }
-        openBlocks.push(ModuleBlockFrame({
-          conditional: frame.conditional,
-          condition: next,
-          start: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
-          opening: elseToken,
-        }));
-      }
-      continue;
-    }
+    if (tokens[current].kind == TokenKind.ifKeyword) throw moduleIfError(tokens[current]);
     match (in attributes.conditionExpression) {
       some(condition) => {
-        let parent = Option<usize>.none;
-        let parentBranch: usize = 0;
-        if (openBlocks.length > 0) {
-          const enclosing = openBlocks[openBlocks.length - 1].conditional;
-          parent = Option.some(enclosing);
-          parentBranch = conditionals[enclosing].branches.length;
-        }
         conditionals.push(ModuleConditional({
           branches: Array<ModuleBranch>(),
-          parent,
-          parentBranch,
-          attribute: true,
+          parent: Option<usize>.none,
+          parentBranch: 0,
         }));
         pendingCondition = Option.some(ModuleBlockFrame({
           conditional: conditionals.length - 1,
           condition: Option.some(copy condition),
           start: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
-          opening: copy attributes.condition.token,
         }));
       }
       none => {}
@@ -4656,17 +4142,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     if (exported && packageVisible) {
       throw fail(tokens[current], "a declaration cannot be both `export` and `internal`");
     }
-    if ((exported || packageVisible) && tokens[current].kind == TokenKind.ifKeyword) {
-      throw fail(tokens[current], "mark the declarations inside a module-level `if comptime` block, not the block");
-    }
-    let nativeCModifier = false;
-    if (tokens[current].kind == TokenKind.identifier && tokens[current].text == "c") {
-      if (attributes.abi.value.byteLength > 0) {
-        throw fail(tokens[current], "write the ABI once: keep `@abi(c)` and remove the `c` modifier");
-      }
-      nativeCModifier = true;
-      current = current + 1;
-    }
+    if (tokens[current].kind == TokenKind.ifKeyword) throw moduleIfError(tokens[current]);
 
     let aggregateReadonly = false;
     if (tokens[current].kind == TokenKind.readonlyKeyword) {
@@ -4683,30 +4159,16 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
 
     const kind = tokens[current].kind;
     const functionKind = kind == TokenKind.functionKeyword || kind == TokenKind.asyncKeyword;
-    if (attributes.abi.value.byteLength > 0) {
-      if (!functionKind && kind != TokenKind.structKeyword && kind != TokenKind.enumKeyword) {
-        throw fail(attributes.abi.token, "`@abi(c)` applies to a function, struct, or enum declaration");
-      }
-      nativeCModifier = true;
+    // `@abi(c)` gives a function a C entry point, and a struct or enum C
+    // layout; `export` alone decides Z visibility.
+    const nativeCModifier = attributes.abi.value.byteLength > 0;
+    if (nativeCModifier && !functionKind && kind != TokenKind.structKeyword && kind != TokenKind.enumKeyword) {
+      throw fail(attributes.abi.token, "`@abi(c)` applies to a function, struct, or enum declaration");
     }
     if (attributes.raw.value.byteLength > 0 && !functionKind) {
       throw fail(attributes.raw.token, "`@raw` applies to a function declaration");
     }
-    // `@abi(c)` alone gives a function a C entry point; `export` alone decides Z visibility.
-    const nativeCExport = nativeCModifier && (exported || attributes.abi.value.byteLength > 0);
-    if (
-      nativeCModifier
-      && kind != TokenKind.functionKeyword
-      && kind != TokenKind.asyncKeyword
-      && kind != TokenKind.structKeyword
-      && kind != TokenKind.enumKeyword
-    ) {
-      throw fail(tokens[current], "`c` can only modify a function, struct, or enum declaration");
-    }
     if (nativeCModifier && packageVisible) throw fail(tokens[current], "a C ABI declaration cannot be internal");
-    if (nativeCModifier && !nativeCExport && (kind == TokenKind.functionKeyword || kind == TokenKind.asyncKeyword)) {
-      throw fail(tokens[current], "a C ABI function must use `export c function`");
-    }
     if (kind == TokenKind.importKeyword) {
       try rejectThreadAttribute(attributes.thread, "an import");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
@@ -4732,7 +4194,6 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       imports.push(importDeclaration);
     } else if (kind == TokenKind.constKeyword) {
       try rejectThreadAttribute(attributes.thread, "a module constant");
-      if (nativeCModifier) throw fail(tokens[current], "`c` cannot modify a module constant");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a module constant");
       if (asynchronous) throw fail(tokens[current], "a module constant cannot be async");
       const start = try expect(tokens, inout current, TokenKind.constKeyword, "a module constant");
@@ -4793,12 +4254,11 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     } else if (kind == TokenKind.identifier && tokens[current].text == "test") {
       if (exported) throw fail(tokens[current], "tests cannot be exported");
       if (packageVisible) throw fail(tokens[current], "tests cannot be internal");
-      if (nativeCModifier) throw fail(tokens[current], "`c` cannot modify a test declaration");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a test declaration");
       if (asynchronous) throw fail(tokens[current], "async tests are not implemented yet");
       let functionDeclaration = try parseTestDeclaration(tokens, inout current);
       if (attributes.thread.value == "any") throw fail(attributes.thread.token, "a test can only run on the main thread: `@thread(main)`");
-      try applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault);
+      applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault);
       declarations.push(Declaration({
         kind: DeclarationKind.functionDeclaration,
         name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
@@ -4815,18 +4275,15 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       let functionDeclaration = try parseFunctionDeclaration(
         tokens,
         inout current,
-        nativeCExport,
+        nativeCModifier,
         asynchronous,
         false,
         Visibility.publicVisibility,
         false
       );
       applyOptimizationMark(inout functionDeclaration, optimization);
-      try applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault && !nativeCExport);
+      applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault && !nativeCModifier);
       if (attributes.raw.value.byteLength > 0) {
-        if (functionDeclaration.rawLanguage.byteLength > 0) {
-          throw fail(attributes.raw.token, "write the language once: keep `@raw(...)` and remove `= raw ...`");
-        }
         functionDeclaration.rawLanguage = attributes.raw.value.copyBytes(0, attributes.raw.value.byteLength);
       }
       functionDeclaration.nativeCName = copy attributes.abi.cName;
@@ -4853,7 +4310,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         aggregateReadonly,
         "a struct declaration"
       );
-      aggregate.executorAffinity = try attributedTypeAffinity(aggregate.executorAffinity, attributes.thread, fileDefault && !nativeCModifier);
+      aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault && !nativeCModifier);
       aggregate.nativeCName = copy attributes.abi.cName;
       const declaration = Declaration({
         kind: DeclarationKind.structDeclaration,
@@ -4868,7 +4325,6 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       declarations.push(declaration);
       aggregates.push(aggregate);
     } else if (kind == TokenKind.classKeyword) {
-      if (nativeCModifier) throw fail(tokens[current], "`c class` is not supported; use a C-layout struct or an opaque exported handle");
       if (asynchronous) throw fail(tokens[current], "a class declaration cannot be async");
       let aggregate = try parseAggregateDeclaration(
         tokens,
@@ -4879,7 +4335,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         aggregateReadonly,
         "a class declaration"
       );
-      aggregate.executorAffinity = try attributedTypeAffinity(aggregate.executorAffinity, attributes.thread, fileDefault);
+      aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
       const declaration = Declaration({
         kind: DeclarationKind.classDeclaration,
         name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
@@ -4896,7 +4352,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       if (asynchronous) throw fail(tokens[current], "a trait declaration cannot be async");
       let traitDeclaration = try parseTraitDeclaration(tokens, inout current);
-      traitDeclaration.executorAffinity = try attributedTypeAffinity(traitDeclaration.executorAffinity, attributes.thread, fileDefault);
+      traitDeclaration.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
       const declaration = Declaration({
         kind: DeclarationKind.traitDeclaration,
         name: traitDeclaration.name.copyBytes(0, traitDeclaration.name.byteLength),
@@ -4937,67 +4393,9 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     some(frame) => closeConditionBranch(inout conditionals, frame, end);
     none => {}
   }
-  match (openBlocks.pop()) {
-    some(frame) => throw fail(frame.opening, "this module-level `if comptime` block is missing its closing `}`");
-    none => {}
-  }
   return Program({
     declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums, conditionals,
-    threadAttributes,
   });
-}
-
-// The decimal a label holds, such as a raw expression's source line.
-export function decimalLabelValue(in text: String): usize {
-  let value: usize = 0;
-  let index: usize = 0;
-  while (index < text.byteLength) {
-    value = value * 10 + usize(text.byteAt(index)) - 48;
-    index = index + 1;
-  }
-  return value;
-}
-
-// A raw expression's native source, where it starts, and its language.
-export struct RawExpressionSource {
-  language: String;
-  source: String;
-  line: usize;
-  column: usize;
-}
-
-// The raw expressions in a body; its closures' statements share its arena.
-export function appendRawExpressionSources(
-  in body: StatementArena,
-  inout sources: Array<RawExpressionSource>
-): void {
-  for (const statement of body.nodes) {
-    appendSyntaxRawExpressionSources(statement.expression, inout sources);
-    appendSyntaxRawExpressionSources(statement.secondExpression, inout sources);
-  }
-}
-
-function appendSyntaxRawExpressionSources(
-  in syntax: Option<ExpressionSyntax>,
-  inout sources: Array<RawExpressionSource>
-): void {
-  match (in syntax) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => {
-        for (const node of tree.nodes) {
-          if (node.kind != ExpressionKind.rawExpression) continue;
-          sources.push(RawExpressionSource({
-            language: copy node.labels[0],
-            source: copy node.value,
-            line: decimalLabelValue(node.labels[1]),
-            column: decimalLabelValue(node.labels[2]),
-          }));
-        }
-      }
-      none => {}
-    }
-    none => {}
-  }
 }
 
 export function expressionKindName(kind: ExpressionKind): String {
@@ -5042,7 +4440,6 @@ export function expressionKindName(kind: ExpressionKind): String {
     executorPlacementExpression => "executorPlacement";
     executorOnExpression => "executorOn";
     executorCaptureExpression => "executorCapture";
-    rawExpression => "raw";
     asyncScopeExpression => "asyncScope";
     defaultArgumentExpression => "defaultArgument";
   };

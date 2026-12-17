@@ -7,6 +7,7 @@ import {
   genericTypeShape,
   isTypeSymbolKind,
   nativeFunctionDisplayType,
+  threadAttributedTypeSpelling,
   nativeFunctionSignature,
   nativeFunctionTypeName,
   nativeObjCObjectTypeName,
@@ -292,6 +293,8 @@ export function sourceTypeDisplayName(
   in name: String
 ): String {
   if (name == nativeObjCObjectTypeName) return "objc.Object";
+  const spelled = threadAttributedTypeSpelling(name);
+  if (spelled != name) return sourceTypeDisplayName(modules, moduleIndex, spelled);
   // A closure's checked type carries an internal marker; show its signature.
   const functionDisplay = nativeFunctionDisplayType(name);
   if (functionDisplay.byteLength > 0) return sourceTypeDisplayName(modules, moduleIndex, functionDisplay);

@@ -803,11 +803,9 @@ Objective-C, C++, or Swift type facts—numeric typedef classification,
 contextual foreign literals and closures, or foreign getter ownership—defer to
 Stage 0 rather than producing a speculative native diagnostic. A sweep of all
 155 executable example roots leaves no partial binding/expression-authority
-gap. The native lexer now recognizes contextual raw-native headers and preserves
-each embedded body as one opaque token across nested braces, quotes, and
-comments. The parser structurally accepts
-`function ... = raw c|cpp|objc { ... }`; raw expressions remain opaque to
-native semantics and continue through Stage 0's dedicated boundary checks.
+gap. The native lexer preserves the body of a `@raw(c|cpp|objc)` function as one
+opaque token across nested braces, quotes, and comments, and the parser
+accepts `@raw(c|cpp|objc) function ... { ... }`.
 Ordinary identifiers named `raw` are unaffected. Foreign and raw deferral are
 bootstrap boundaries, not claims that Stage 1 understands the foreign ABI;
 native FIIR ingestion and raw-boundary validation must eventually replace them
@@ -882,10 +880,10 @@ long-lived ARC `Router` class. Synchronous throwing methods lower through the
 same `Result<T, E>` ABI as ordinary throwing functions, including methods that
 are not called in the current module. Collection cleanup prototypes are emitted
 before aggregate destructors so classes and structs can own Array, Map, or Set
-fields without declaration-order sensitivity. Ordinary and `on thread.main`
+fields without declaration-order sensitivity. Ordinary and `@thread(main)`
 environment counters are executor-local; main-qualified aliases preserve
 construction, invocation, aggregate storage, and field-call lowering under
-explicit main proof. `on thread.any` environments use atomic ownership for
+explicit main proof. `@thread(any)` environments use atomic ownership for
 recursively shareable captures. The bounded async-method frame also accepts a
 final consuming enum/`Option` match: one owned callable payload moves into
 guarded frame storage and suspends, while alternate arms complete immediately.

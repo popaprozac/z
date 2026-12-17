@@ -5,6 +5,7 @@ import { thread } from "std/thread";
 struct PendingPublish {
   message: String;
 
+  @thread(any)
   deinit {
     console.log(`released ${this.message}`);
   }
@@ -34,7 +35,7 @@ async function publish(pending: PendingPublish): Published {
 }
 
 async function invoke(pending: PendingPublish): i32 {
-  const published = await on thread.main publish(pending);
+  const published = await publish(pending);
   console.log(`observed ${published.message}`);
   return published.code == 42 ? 0 : 1;
 }

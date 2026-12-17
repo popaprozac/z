@@ -1,5 +1,5 @@
 // Thread attributes need no `std/thread` import. The same program in the
-// `on thread.*` spelling is thread-attributes-on-suffix.zs.
+// `on thread.*` spelling Stage 0 still reads is thread-attributes-on-suffix.zs.
 @thread(main)
 class Window {
   title: String;

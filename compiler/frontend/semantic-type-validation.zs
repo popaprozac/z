@@ -79,20 +79,6 @@ struct NativeTypeArity {
   maximum: usize;
 }
 
-function moduleImportsThreadCapability(in module: ParsedModule): boolean {
-  if (module.program.threadAttributes) return true;
-  for (const declaration of module.program.imports) {
-    if (declaration.header != "std/thread" || !declaration.selective) continue;
-    for (const binding of declaration.bindings) {
-      if (
-        binding.importedName == "thread"
-        && binding.localName == "thread"
-      ) return true;
-    }
-  }
-  return false;
-}
-
 struct NativeTypeParameterBinding {
   name: String;
   constraints: Array<String>;
@@ -520,16 +506,6 @@ function validateTypeNameShape(
   }
   match (nativeFunctionSignature(name)) {
     some(signature) => {
-      if (
-        signature.threadContract.byteLength > 0
-        && !moduleImportsThreadCapability(module)
-      ) throw validationError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        "`on thread.any` and `on thread.main` function types require `import { thread } from \"std/thread\"`",
-        line,
-        column
-      );
       for (const parameterType of signature.parameterTypes) {
         try validateTypeNameShape(
           module,
@@ -981,14 +957,7 @@ function validateFunctionTypes(
     if (declaration.threadContract != "thread.any") throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "callable thread contracts currently support only `on thread.any`",
-      declaration.line,
-      declaration.column
-    );
-    if (!moduleImportsThreadCapability(module)) throw validationError(
-      ModuleResolveErrorKind.typeMismatch,
-      module.path,
-      "`on thread.any` requires `import { thread } from \"std/thread\"`",
+      "callable thread contracts currently support only `@thread(any)`",
       declaration.line,
       declaration.column
     );
@@ -1013,7 +982,7 @@ function validateFunctionTypes(
     if (suspending) throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "`on thread.any` currently requires a synchronous function",
+      "`@thread(any)` currently requires a synchronous function",
       declaration.line,
       declaration.column
     );
@@ -1584,20 +1553,12 @@ function validateAggregateTypes(
   match (in declaration.deinitializer) {
     some(deinitializer) => {
       if (deinitializer.threadContract.byteLength > 0) {
-        if (
-          deinitializer.threadContract != "thread.any"
-          || !moduleImportsThreadCapability(module)
-        ) throw validationError(
-          ModuleResolveErrorKind.typeMismatch, module.path,
-          "deinit on thread.any requires the imported thread capability from std/thread",
-          deinitializer.line, deinitializer.column
-        );
         let nativeBase = false;
         match (in declaration.nativeBase) { some(_) => nativeBase = true; none => {} }
         if (nativeBase || typeHasMainExecutorLifecycle(modules, moduleIndex, declaration.name)) {
           throw validationError(
             ModuleResolveErrorKind.typeMismatch, module.path,
-            "deinit on thread.any cannot override executor-bound or native superclass destruction",
+            "`@thread(any) deinit` cannot override executor-bound or native superclass destruction",
             deinitializer.line, deinitializer.column
           );
         }
@@ -1634,15 +1595,6 @@ function validateTraitTypes(
     empty,
     declaration.typeParameters
   );
-  if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
-    throw validationError(
-      ModuleResolveErrorKind.typeMismatch,
-      module.path,
-      `trait ${declaration.name} can only be bound to thread.main, found ${declaration.executorAffinity}`,
-      declaration.line,
-      declaration.column
-    );
-  }
   for (const method of declaration.methods) {
     try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false, "");
     let returnViewVisiting = Array<String>();

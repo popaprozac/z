@@ -13,6 +13,7 @@ struct ServiceRequest {
 struct RoutedResponse {
   message: String;
 
+  @thread(any)
   deinit {
     console.log(`released routed ${this.message}`);
   }
@@ -58,7 +59,7 @@ async function handle(
   request: ServiceRequest
 ): i32 {
   const routed = await router.route(in request);
-  const published = await on thread.main publish(routed);
+  const published = await publish(routed);
   console.log(`observed ${published.message}`);
   return published.code == 42 ? 0 : 1;
 }
