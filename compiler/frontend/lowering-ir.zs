@@ -41493,8 +41493,9 @@ function lowerInlinePlacedBlock(
   return block;
 }
 
-// `main` runs on the main executor: its `on thread.main` placements are the
-// placed operations themselves (normalizeMainPlacements).
+// `main` and other `@thread(main)` functions run on the main executor: their
+// `on thread.main` placements are the placed operations themselves
+// (normalizeMainPlacements).
 function lowerFreeFunction(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -41502,7 +41503,7 @@ function lowerFreeFunction(
   in declaration: FunctionDeclaration,
   in sourcePath: String
 ): LoweredFunction throws String {
-  if (declaration.name != "main") {
+  if (declaration.name != "main" && declaration.executorAffinity != "thread.main") {
     return try lowerFunction(program, importedTypes, evidence, declaration, declaration.name, sourcePath,
       "", LoweredTypeKind.voidType, ReceiverMode.none);
   }
@@ -41793,9 +41794,11 @@ function appendLoweredProgram(
         hoppedIndices.push(functionIndex);
         hopped.push(move candidate);
       }
-    } else if (program.functions[functionIndex].asynchronous && program.functions[functionIndex].name == "main") {
-      // `main` runs its awaited placements in place; a `task on thread.main
-      // { ... }` block it spawns is a child frame on its own executor.
+    } else if (program.functions[functionIndex].asynchronous && (program.functions[functionIndex].name == "main"
+      || program.functions[functionIndex].executorAffinity == "thread.main")) {
+      // `main` and other `@thread(main)` functions run their awaited
+      // placements in place; a `task on thread.main { ... }` block one spawns
+      // is a child frame on its own executor.
       let asyncCallOffsets = Array<usize>();
       for (const resolution of evidence.callResolutions) {
         if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);

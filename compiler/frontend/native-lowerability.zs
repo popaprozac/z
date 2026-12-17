@@ -5031,9 +5031,11 @@ export function validateNativeLowerability(
           "task on thread.main inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
           declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
       }
-      // `main` runs on the main executor: its `on thread.main` placements are
-      // the placed operations themselves, as lowering normalizes them.
-      if (declaration.name == "main" && graphModuleIndex < graph.modules.length) {
+      // `main` and other `@thread(main)` functions run on the main executor:
+      // their `on thread.main` placements are the placed operations
+      // themselves, as lowering normalizes them.
+      if ((declaration.name == "main" || declaration.executorAffinity == "thread.main")
+        && graphModuleIndex < graph.modules.length) {
         let asyncCallOffsets = Array<usize>();
         for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
           if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
