@@ -14072,6 +14072,13 @@ function inferExpressionNodeKind(
             "__z_native_executor_context",
             ""
           );
+          // The worker body runs on its new thread wherever it is written,
+          // even inside a closure scheduled on thread.main.
+          addValueBinding(
+            inout workerBindings,
+            "__z_native_closure_executor_context",
+            ""
+          );
           // Each closure argument is the worker's own body.
           for (const argument of children) {
             if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
