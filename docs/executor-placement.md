@@ -496,8 +496,8 @@ const worker = thread.spawn(async move (): i32 => {
 ```
 
 The worker has no permission to dereference, alias, return, retain, or release
-`presenter`. The placement child borrows the pointer. Once the worker is done,
-its transferred retain is queued to the main executor for release. This is
+`presenter`. The placement child uses the reference only on main. Once the
+worker is done, its transferred retain goes back to main for release. This is
 transport of an executor-bound capability, not general thread sharing. Its ARC
 counter is atomic for transport, while member access and final destruction
 remain executor-checked. Raw Objective-C references remain rejected as worker

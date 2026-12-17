@@ -4457,13 +4457,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(importedAliasRun.status, 0, importedAliasRun.stderr);
+  // A worker reaches a mixed-affinity class's thread-safe members directly.
+  const memberAffinityRun = spawnSync(driver, ["run", resolve(projectRoot, "examples/async/member-affinity.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(memberAffinityRun.status, 0, memberAffinityRun.stderr);
   // Native tier limits are located diagnostics, not lowering failures.
   const tierLimits: [string, RegExp][] = [
     // objc.bind checks natively; writing an Objective-C value is a separate tier.
     ["examples/interop/objc/protocol-conformance.zs",
       /33:15: error\[Z1000\]: console formatting of "objc\.Binding" is not executable in the native compiler yet/],
     ["tests/fixtures/objc-autorelease-pool-async.zs", /error\[Z1000\]: objc\.pool with an expression-bodied closure is not executable in the native compiler yet/],
-    ["examples/async/member-affinity.zs", /error\[Z1000\]: thread\.spawn cannot carry main-isolated capture "application" of type Application in the native compiler yet/],
     // A synchronous worker's context is C storage, which cannot hold a C++ value.
     ["examples/async/thread-native.zs", /error\[Z1000\]: ownership-bearing thread\.spawn capture "measurement" of type "native\.zcpp\.UniqueValue" is not executable in the native compiler yet/],
     // Namespaces and overloads check natively; aggregate interpolation is a separate tier.
@@ -7709,6 +7713,48 @@ test("runs `await f()` of a `@thread(main)` function on thread.main natively", (
     "@thread(main)\nfunction main(): i32 {\n  const value = @thread(main) 3;\n  return value;\n}\n",
     /`@thread` in an expression applies to a closure: `@thread\(main\) \(\) => \{ \.\.\. \}`/,
   );
+}, 300_000);
+
+test("carries a main-isolated class through a worker opaquely natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-identity-crossing-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-identity-crossing.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // `await window.measure(...)`, `await on thread.main window.measure(...)`,
+  // and a main function taking the window all run on thread.main. Each
+  // window is released once, on main, including the one only an idle worker
+  // still holds.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "total 27\nreleased idle\nidle 0\nreleased used\nused 7\nreleased main\n",
+  );
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.match(emit.stdout, /_run_on_main\(storage, Z_Window_release_opaque, worker_context->window\);\n  worker_context->window = NULL;/);
+
+  const rejects = (from: string, to: string, expected: RegExp): void => {
+    assert.ok(source.includes(from), from);
+    writeFileSync(program, source.replace(from, to));
+    const check = native("check", program);
+    assert.equal(check.status, 1, to);
+    assert.match(check.stderr, expected, to);
+  };
+  const opaque = /error\[Z0704\]: main-isolated capture "window" is only opaque while crossing a native thread boundary/;
+  const placed = 'const placed = await on thread.main window.measure("o");';
+  rejects(placed, 'const placed = window.measure("o");',
+    /error\[Z0711\]: method "Window\.measure" requires thread\.main executor context/);
+  rejects(placed, "const kept = window;\n    const placed: usize = 5;", opaque);
+  rejects(placed, "const kept = (): Window => window;\n    const placed: usize = 5;", opaque);
+  // A nested closure can outlive the worker, so even a hop inside one is not placed.
+  rejects(placed, 'const later = async (): usize => await window.measure("o");\n    const placed: usize = 5;', opaque);
+  rejects("  const total = await worker;",
+    "  const escaped = thread.spawn(async move (): Window => window);\n  const total = await worker;", opaque);
 }, 300_000);
 
 test("keeps the main executor running while main waits for an async call natively", () => {

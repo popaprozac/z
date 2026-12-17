@@ -5039,6 +5039,10 @@ function appendClassAndOnceRuntime(
       try appendClassFinalizationBody(inout output, program, aggregate, 1);
     }
     output.append("}\n\n");
+    if (aggregate.executorBound) {
+      // A worker hands its reference back to the owner thread as a request.
+      output.append(`static __attribute__((unused)) void Z_${aggregate.name}_release_opaque(void *value) {\n  Z_${aggregate.name}_release((Z_${aggregate.name} *)value);\n}\n\n`);
+    }
   }
   for (const onceName of onceNames) {
     const prefix = "Once_";
@@ -26484,6 +26488,22 @@ function appendThreadSpawnHelpers(
         output.append("    if (!storage->continuation_cancelled) storage->result_live = true;\n");
       }
       output.append("  }\n");
+      // A main-isolated capture's reference goes back to the owner thread,
+      // so its last release, and its deinit, run there and never here.
+      captureLabel = 6;
+      while (captureLabel + 1 < expression.labels.length) {
+        const captureType = try loweredTypeForIdentity(program, expression.labels[captureLabel + 1]);
+        for (const aggregate of program.structs) {
+          if (captureType.kind != LoweredTypeKind.classType || !aggregate.executorBound
+            || aggregate.name != captureType.name) continue;
+          output.append(`  Z_${taskName}_run_on_main(storage, Z_${captureType.name}_release_opaque, worker_context->`);
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(");\n  worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(" = NULL;\n");
+        }
+        captureLabel = captureLabel + 2;
+      }
       if (captureCount > 0) {
         output.append("  ");
         appendThreadSpawnHelperName(
