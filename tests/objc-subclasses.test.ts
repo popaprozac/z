@@ -574,7 +574,7 @@ hostToolchainTest("compiles an actual AppKit subclass without launching an appli
   try {
     writeFileSync(resolve(temporary, "AppKit.h.zd"), `declare module "AppKit/AppKit.h" {
       export function NSWindow.displayLinkWithTarget(target: _, selector: _): _ {
-        callback selector { target target; type (in link: CADisplayLink) => void on thread.main; invoked repeatedly; }
+        callback selector { target target; type @thread(main) (in link: CADisplayLink) => void; invoked repeatedly; }
       }
     }`);
     const artifact = compileToNative(source, resolve(temporary, "main.zs"));

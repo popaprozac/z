@@ -174,9 +174,10 @@ The UI applies an accepted note optimistically on the main thread. A
 requests cancellation through that non-joining control; the main task's
 `TaskScope` still joins the save and its worker before shutdown. The worker may
 carry that ARC identity only as an opaque capability: it cannot inspect,
-alias, return, retain, or release the presenter on the worker. Its nested
-`await on thread.main` region may call `persisted`, and worker teardown queues
-the transferred retain's release to the main executor. The enclosing
+alias, return, retain, or release the presenter on the worker. Its
+`await reportPersisted(saveStatus, noteId)` hops to a `@thread(main)` function
+that calls `persisted`, and worker teardown queues the transferred retain's
+release to the main executor. The enclosing
 main-executor scope handles typed persistence failures through the same
 presenter. This deliberately proves that AppKit identity can participate in a
 cross-thread operation without becoming generally shareable or atomically

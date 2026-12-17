@@ -39,7 +39,7 @@ async function main(): i32 {
   const service = new TransferService({
     dialogs: new DialogManager({}),
   });
-  const imported = attempt await on thread.main service.importFile(false);
+  const imported = attempt await service.importFile(false);
   const selection = match (imported) {
     success(value) => value;
     failure(_) => return 3;
