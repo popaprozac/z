@@ -4839,8 +4839,10 @@ const child = task on thread.main using (move work) {
 
 `await on` hops and waits, while `task on` creates a hot structured child on
 main. When the callee is itself marked `@thread(main)`, the plain `await
-refreshUI(model)` and `task loadUI(model)` are the same placed calls: the
-callee's attribute decides where it runs, and `await` marks the hop. A direct call uses its declared parameter capabilities; block placement
+refreshUI(model)` and `task loadUI(model)` hop the same way: the callee's
+attribute decides where it runs, and `await` marks the hop. The plain hop
+evaluates its arguments on the calling thread first, and only the call runs on
+main; `await on thread.main f(...)` runs the arguments there too. A direct call uses its declared parameter capabilities; block placement
 is for anonymous multi-statement work and uses lexical captures. A contextual
 `using (in value, inout state, move owner)` clause makes ownership-bearing
 captures explicit without repeating their types. Cleanup-free recursively Copy
@@ -5148,10 +5150,24 @@ async function save(window: Window, model: Model): void {
 }
 ```
 
-`await show(...)` checks and compiles as the placed call `await on thread.main
-show(...)`, and `task f()` as `task on thread.main f()`. On thread.main the
-call is direct, and `await` on a synchronous `@thread(main)` call there is an
-error (Z0701), since nothing can suspend. Synchronous code on another thread
+The arguments are evaluated where the call is written, on the calling thread,
+in order, before the hop; only the call itself runs on thread.main. An argument
+that needs thread.main hops on its own:
+
+```z
+async function retitle(window: Window): void {
+  await show(await window.currentTitle()); // two hops: read the title, then show it
+  await show(window.currentTitle());       // error Z0711: currentTitle needs thread.main
+}
+```
+
+Each argument crosses to thread.main as its parameter takes it: a value moves
+or is copied there, a main-isolated value goes back opaquely, and an `in` or
+`inout` argument lends the caller's storage, which waits for the hop. An
+argument whose type cannot cross threads is rejected (Z0704 in the native
+compiler). `task f()` hops the same way. On thread.main the call is direct,
+and `await` on a synchronous `@thread(main)` call there is an error (Z0701),
+since nothing can suspend. Synchronous code on another thread
 cannot wait for main: make the caller `async`, or queue the work with
 `tasks.schedule(thread.main, ...)`. A main-isolated C function or
 Objective-C method hops the same way, whether Clang or a `.zd` file marks it,

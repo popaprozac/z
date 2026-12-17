@@ -1845,8 +1845,11 @@ function requireMainExecutorContext(
     || currentExecutorContext(bindings) == "thread.main"
   ) return;
   // The call an `await` or `task` is trying (awaitedCallHops): its callee
-  // needing thread.main makes it a hop, not an error.
+  // needing thread.main makes it a hop, not an error. Once it is one, its
+  // callee runs there while the rest is checked here (inferPlacedCallType).
   const offset = `${tree.nodes[index].offset}`;
+  if (valueBindingType(bindings, "__z_native_hopped_call") == offset
+    || valueBindingType(bindings, "__z_native_hopped_callee") == offset) return;
   if (valueBindingType(bindings, "__z_native_hop_call") == offset
     || valueBindingType(bindings, "__z_native_hop_callee") == offset) {
     const signal = awaitedHopSignal();
@@ -6267,9 +6270,30 @@ function opaqueCaptureEscapes(
     && identifierLookupName(tree.nodes[node.children[0]].value) == name) return false;
   let nestedPlaced = placed || (!nested && node.kind == ExpressionKind.executorPlacementExpression);
   if (!nested && (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression)) {
+    let hopped = false;
     for (const hop of hops) {
-      if (hop == node.offset) nestedPlaced = true;
+      if (hop == node.offset) hopped = true;
     }
+    // An awaited hop's callee runs on thread.main. Its arguments are
+    // evaluated before it hops: one that is the capture itself passes it
+    // across, and any other use of it is the worker's.
+    if (hopped && node.children.length == 1 && tree.nodes[node.children[0]].kind == ExpressionKind.callExpression) {
+      const call = view tree.nodes[node.children[0]];
+      let argument: usize = 0;
+      while (argument < call.children.length) {
+        let passed = call.children[argument];
+        if (tree.nodes[passed].kind == ExpressionKind.argumentReferenceExpression
+          && tree.nodes[passed].children.length == 1) passed = tree.nodes[passed].children[0];
+        const kind = tree.nodes[passed].kind;
+        const crosses = argument == 0 || ((kind == ExpressionKind.identifierExpression
+          || kind == ExpressionKind.argumentBindingExpression) && identifierLookupName(tree.nodes[passed].value) == name);
+        if (opaqueCaptureEscapes(arena, tree, call.children[argument], name, placed || crosses, nested, memberRoots, hops,
+          inout line, inout column)) return true;
+        argument = argument + 1;
+      }
+      return false;
+    }
+    if (hopped) nestedPlaced = true;
   }
   let nestedRoots = memberRoots;
   let inClosure = nested;
@@ -7532,10 +7556,10 @@ function requireAsyncBorrowStorage(
   in tree: ExpressionTree,
   callIndex: usize,
   nodeIndex: usize,
-  in signature: ModuleFunctionSignature,
+  suspends: boolean,
   in mode: String
 ): void throws ModuleResolveError {
-  if (mode != "in" || !signature.asynchronous) return;
+  if (mode != "in" || !suspends) return;
   if (asyncBorrowNamesStorage(tree, nodeIndex)) return;
   const node = view tree.nodes[nodeIndex];
   const freshAggregate = node.kind == ExpressionKind.callExpression && node.children.length == 2
@@ -7621,7 +7645,11 @@ function inferSignatureCallType(
     );
   }
   let accesses = Array<NativeCallAccess>();
-  const spawnNode = signature.asynchronous ? spawnNodeForCall(tree, callIndex) : tree.nodes.length;
+  // An awaited hop's call runs on thread.main while its caller waits: its
+  // arguments are lent across that suspension, as an async call's are.
+  const suspends = signature.asynchronous
+    || valueBindingType(bindings, "__z_native_hopped_call") == `${tree.nodes[callIndex].offset}`;
+  const spawnNode = suspends ? spawnNodeForCall(tree, callIndex) : tree.nodes.length;
   const spawnedCall = spawnNode < tree.nodes.length;
   if (receiverRoot.byteLength > 0 && receiverMode.byteLength > 0) {
     let receiverIdentity = valueBindingClassAlias(bindings, receiverRoot);
@@ -7924,7 +7952,7 @@ function inferSignatureCallType(
     if (access.byteLength > 0) {
       bindingName = identifierLookupName(tree.nodes[bindingIndex].value);
     }
-    try requireAsyncBorrowStorage(module, tree, callIndex, nodeIndex, signature, mode);
+    try requireAsyncBorrowStorage(module, tree, callIndex, nodeIndex, suspends, mode);
     if (mode == "out" || mode == "inout") {
       if (
         access != mode
@@ -7981,7 +8009,7 @@ function inferSignatureCallType(
             bindings,
             true
           );
-          if (signature.asynchronous) {
+          if (suspends) {
             try requireAsyncFieldBorrowPath(module, modules, moduleIndex, tree, callIndex, nodeIndex, bindings);
           }
         }
@@ -8103,7 +8131,7 @@ function inferSignatureCallType(
           none => {}
         }
       }
-      if (mode == "in" && !signature.asynchronous
+      if (mode == "in" && !suspends
         && tree.nodes[inferredNode].kind == ExpressionKind.closureExpression) {
         inferenceExpectedType = nativeBorrowedCallbackType(
           modules, moduleIndex, inferenceExpectedType
@@ -8174,7 +8202,7 @@ function inferSignatureCallType(
         inout bindings,
         inout evidence
       );
-      if (signature.asynchronous && access == "in" && projectedFieldCount(tree, nodeIndex) > 0) {
+      if (suspends && access == "in" && projectedFieldCount(tree, nodeIndex) > 0) {
         try requireAsyncFieldBorrowPath(module, modules, moduleIndex, tree, callIndex, nodeIndex, bindings);
       }
       if (spawnedCall && (mode == "in" || stringStartsWith(signature.parameterTypes[argumentIndex], "Slice<"))) {
@@ -8372,7 +8400,7 @@ function inferSignatureCallType(
     if (expected == "void") throw genericCallError(module, tree, argumentNodes[parameterIndex],
       "void is not a value type");
     let requiredExpected = expected.copyBytes(0, expected.byteLength);
-    if (signature.parameterModes[parameterIndex] == "in" && !signature.asynchronous
+    if (signature.parameterModes[parameterIndex] == "in" && !suspends
       && tree.nodes[argumentNodes[parameterIndex]].kind == ExpressionKind.closureExpression) {
       requiredExpected = nativeBorrowedCallbackType(
         modules, moduleIndex, requiredExpected
@@ -9243,7 +9271,8 @@ function inferRawExpression(
 
 // The type of the call at `callIndex` placed on thread.main, as
 // `await on thread.main f()` or `task on thread.main f()` (`mode` "await" or
-// "spawn") at `offset`.
+// "spawn") at `offset`. An awaited hop (`hop`) evaluates its arguments where
+// it is written, in order, before it hops: only its callee runs on main.
 function inferPlacedCallType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -9253,21 +9282,29 @@ function inferPlacedCallType(
   placementIndex: usize,
   in mode: String,
   callIndex: usize,
+  hop: boolean,
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
   const offset = tree.nodes[placementIndex].offset;
-  // A call hopped to the main executor carries its arguments' values.
+  // A call placed on the main executor carries the values it names; a hop
+  // carries only its callee's, and takes its arguments as values.
   let callLocals = Array<String>();
   let callCaptures = Array<String>();
-  collectClosureExpressionCaptures(arena, tree, callIndex, bindings, callLocals, inout callCaptures);
+  const carried = hop ? tree.nodes[callIndex].children[0] : callIndex;
+  collectClosureExpressionCaptures(arena, tree, carried, bindings, callLocals, inout callCaptures);
   recordClosureCaptures(offset, callCaptures, inout evidence);
   let placedBindings = copyValueBindings(bindings);
-  addValueBinding(
-    inout placedBindings,
-    "__z_native_executor_context",
-    "thread.main"
-  );
+  if (hop) {
+    addValueBinding(inout placedBindings, "__z_native_hopped_call", `${tree.nodes[callIndex].offset}`);
+    addValueBinding(inout placedBindings, "__z_native_hopped_callee", `${tree.nodes[carried].offset}`);
+  } else {
+    addValueBinding(
+      inout placedBindings,
+      "__z_native_executor_context",
+      "thread.main"
+    );
+  }
   const outcome = try inferExpressionNodeType(
     module,
     modules,
@@ -9287,6 +9324,7 @@ function inferPlacedCallType(
       "a call through a function value held in a field or element cannot run on thread.main from another thread yet; pass the function value itself",
       tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1);
   }
+  if (hop) try requireHopArgumentsCross(module, modules, moduleIndex, tree, callIndex, bindings, evidence);
   if (outcome.byteLength == 0) return "";
   let successType = outcome.copyBytes(0, outcome.byteLength);
   let errorType = "";
@@ -9329,6 +9367,82 @@ function inferPlacedCallType(
     return pendingThrowingCallType(successType, errorType);
   }
   return successType;
+}
+
+// An awaited hop hands each argument to thread.main, as `thread.spawn` hands
+// a capture to a worker: one holding storage bound to the caller's thread
+// cannot go, even borrowed, since the caller's other tasks keep running while
+// it waits. Main-isolated identity crosses opaquely, back where it belongs.
+function requireHopArgumentsCross(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  let modes = Array<String>();
+  let types = Array<String>();
+  const found = evidence.callResolutionIndices.get(tree.nodes[callIndex].offset);
+  const resolutionIndex: usize = match (in found) {
+    some(foundIndex) => foundIndex;
+    none => evidence.callResolutions.length;
+  };
+  if (resolutionIndex < evidence.callResolutions.length) {
+    modes = copy evidence.callResolutions[resolutionIndex].parameterModes;
+    types = copy evidence.callResolutions[resolutionIndex].parameterTypes;
+  } else {
+    // A call through a function value records no call resolution.
+    const callee = view tree.nodes[tree.nodes[callIndex].children[0]];
+    if (callee.kind == ExpressionKind.identifierExpression) {
+      const calleeName = identifierLookupName(callee.value);
+      const bindingType = valueBindingType(bindings, calleeName);
+      const calleeType = transparentTypeName(modules, moduleIndex, bindingType);
+      match (nativeFunctionSignature(calleeType)) {
+        some(signature) => {
+          modes = copy signature.parameterModes;
+          types = copy signature.parameterTypes;
+        }
+        none => {}
+      }
+    }
+  }
+  let argument: usize = 0;
+  while (argument < modes.length && argument < types.length
+    && argument + 1 < tree.nodes[callIndex].children.length) {
+    if (!hopArgumentCrosses(modules, moduleIndex, types[argument])) {
+      const node = view tree.nodes[tree.nodes[callIndex].children[argument + 1]];
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+        `an argument of type ${types[argument]} cannot cross to thread.main`,
+        node.line, node.column, 1);
+    }
+    argument = argument + 1;
+  }
+}
+
+function hopArgumentCrosses(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  match (nativeFunctionSignature(actual)) {
+    some(signature) => return signature.threadContract == "thread.main" || signature.threadContract == "thread.any";
+    none => {}
+  }
+  if (typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return true;
+  match (typeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => {
+      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      if (symbol.kind == ModuleSymbolKind.classSymbol && symbol.foreignHeader.byteLength == 0) {
+        const isolated = match (in symbol.typeSignature) {
+          some(signature) => signature.executorAffinity.byteLength > 0;
+          none => false;
+        };
+        return isolated || typeIsThreadShareable(modules, moduleIndex, actual);
+      }
+    }
+    none => {}
+  }
+  const visiting = Array<String>();
+  return !typeHoldsThreadBoundStorage(modules, moduleIndex, actual, visiting);
 }
 
 function inferExpressionNodeKind(
@@ -9670,7 +9784,7 @@ function inferExpressionNodeKind(
     if (bodyKind == "call" && children.length > 2) {
       return try inferPlacedCallType(
         module, modules, moduleIndex, arena, tree, index, node.value,
-        children[children.length - 1], inout bindings, inout evidence
+        children[children.length - 1], false, inout bindings, inout evidence
       );
     }
 
@@ -9818,10 +9932,16 @@ function inferExpressionNodeKind(
     if (currentExecutorContext(bindings) != "thread.main"
       && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
       evidence.awaitedHops.push(node.offset);
-      return try inferPlacedCallType(
+      const hopped = try inferPlacedCallType(
         module, modules, moduleIndex, arena, tree, index, "await",
-        children[0], inout bindings, inout evidence
+        children[0], true, inout bindings, inout evidence
       );
+      // A hop inside a larger expression, such as another hop's argument,
+      // hands its result to a temporary of this type before the rest runs.
+      if (index != tree.root && !stringStartsWith(hopped, "__z_")) {
+        recordExpressionResolution(modules, moduleIndex, tree, index, hopped, inout evidence);
+      }
+      return hopped;
     }
     const outcome = try inferExpressionNodeType(
       module,
@@ -9924,7 +10044,7 @@ function inferExpressionNodeKind(
       evidence.awaitedHops.push(node.offset);
       return try inferPlacedCallType(
         module, modules, moduleIndex, arena, tree, index, "spawn",
-        children[0], inout bindings, inout evidence
+        children[0], true, inout bindings, inout evidence
       );
     }
     if (asyncContext.byteLength == 0) {

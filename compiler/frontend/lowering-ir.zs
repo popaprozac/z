@@ -26893,7 +26893,9 @@ function liftedMainHopDeclaration(
 // whose body is `return [try] [await] f(...)` (or the bare call statement for
 // a void callee) over the original call, so its
 // checked call resolution still types it; it runs on the main executor, so a
-// main-affine `f` starts there.
+// main-affine `f` starts there. An awaited hop `await f(...)` takes its
+// arguments as parameters instead, which its caller evaluates before it hops
+// (lowerMainHop): the body passes those to `f`.
 function liftedMainHopCallDeclaration(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -26907,9 +26909,10 @@ function liftedMainHopCallDeclaration(
   const offset = node.offset;
   if (node.children.length != 3) throw "native placed call lowering received a malformed placement";
   const call = node.children[2];
-  // Arguments are evaluated on the main executor: they must not own statements
-  // of the enclosing function (closure bodies).
-  let pending = Array<usize>(call);
+  const awaitedHop = isAwaitedHop(evidence, offset);
+  // What runs on the main executor must not own statements of the enclosing
+  // function (closure bodies): the whole call, or an awaited hop's callee.
+  let pending = Array<usize>(awaitedHop ? tree.nodes[call].children[0] : call);
   let cursor: usize = 0;
   while (cursor < pending.length) {
     const index = pending[cursor];
@@ -26924,11 +26927,15 @@ function liftedMainHopCallDeclaration(
   let asynchronous = false;
   let returnType = "";
   let errorName = "";
+  let modes = Array<String>();
+  let types = Array<String>();
   const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, call);
   if (resolutionIndex < evidence.callResolutions.length) {
     asynchronous = evidence.callResolutions[resolutionIndex].asynchronous;
     returnType = copy evidence.callResolutions[resolutionIndex].returnType;
     errorName = copy evidence.callResolutions[resolutionIndex].errorType;
+    modes = copy evidence.callResolutions[resolutionIndex].parameterModes;
+    types = copy evidence.callResolutions[resolutionIndex].parameterTypes;
   } else {
     const signature = match (placedValueCallSignature(program, importedTypes, evidence, owner.name, tree, call)) {
       some(found) => found;
@@ -26937,10 +26944,49 @@ function liftedMainHopCallDeclaration(
     asynchronous = signature.asynchronous;
     returnType = copy signature.returnType;
     errorName = copy signature.errorType;
+    modes = copy signature.parameterModes;
+    types = copy signature.parameterTypes;
+  }
+  let parameters = try mainHopParameters(program, evidence, owner, tree, hop);
+  let called = copy tree;
+  if (awaitedHop) {
+    if (modes.length + 1 != tree.nodes[call].children.length || types.length != modes.length) {
+      throw "native awaited hop lost its callee's parameters";
+    }
+    let argument: usize = 0;
+    while (argument < modes.length) {
+      const passed = view tree.nodes[tree.nodes[call].children[argument + 1]];
+      const name = hopArgumentName(argument);
+      let mode = ParameterMode.value;
+      if (modes[argument] == "in") mode = ParameterMode.input;
+      if (modes[argument] == "inout") mode = ParameterMode.inputOutput;
+      if (modes[argument] == "out") mode = ParameterMode.output;
+      parameters.push(Parameter({ name: copy name, mode,
+        type: TypeReference({ name: copy types[argument], references: Array<TypeNameReference>(),
+          offset: passed.offset, line: passed.line, column: passed.column }),
+        offset: passed.offset, line: passed.line, column: passed.column }));
+      // The call passes the parameter as the argument was passed.
+      const lent = mode == ParameterMode.inputOutput || mode == ParameterMode.output;
+      let value = called.nodes.length;
+      called.nodes.push(ExpressionNode({ kind: lent
+        ? ExpressionKind.argumentBindingExpression : ExpressionKind.identifierExpression,
+        value: copy name, optionalAccess: false, children: Array<usize>(), statements: Array<usize>(),
+        labels: Array<String>(), typeReferences: Array<TypeReference>(),
+        offset: passed.offset, line: passed.line, column: passed.column }));
+      if (lent) {
+        value = called.nodes.length;
+        called.nodes.push(ExpressionNode({ kind: ExpressionKind.argumentReferenceExpression, value: copy modes[argument],
+          optionalAccess: false, children: Array<usize>(value - 1), statements: Array<usize>(),
+          labels: Array<String>(), typeReferences: Array<TypeReference>(),
+          offset: passed.offset, line: passed.line, column: passed.column }));
+      }
+      called.nodes[call].children[argument + 1] = value;
+      argument = argument + 1;
+    }
   }
   // Only the call's own nodes: another hop in the statement is lifted from
   // the statement, not again from this body.
-  let body = subtreeOf(tree, call);
+  let body = subtreeOf(called, call);
   let root = body.root;
   if (asynchronous) {
     const operand = root;
@@ -26988,7 +27034,7 @@ function liftedMainHopCallDeclaration(
     visibility: Visibility.privateVisibility,
     typeParameters: Array<TypeParameter>(),
     receiverMode: ReceiverMode.none,
-    parameters: try mainHopParameters(program, evidence, owner, tree, hop),
+    parameters,
     returnType: TypeReference({ name: returnType, references: Array<TypeNameReference>(),
       offset, line: node.line, column: node.column }),
     errorType,
@@ -27000,6 +27046,44 @@ function liftedMainHopCallDeclaration(
     line: node.line,
     column: node.column,
   });
+}
+
+// Whether the placement at `offset` is an awaited hop `await f(...)` or
+// `task f(...)`, not a written `on thread.main` placement.
+function isAwaitedHop(in evidence: ModuleSemanticEvidence, offset: usize): boolean {
+  for (const hop of evidence.awaitedHops) {
+    if (hop == offset) return true;
+  }
+  return false;
+}
+
+// The lifted parameter an awaited hop's argument at `index` arrives in.
+function hopArgumentName(index: usize): String {
+  return `__z_hop_argument_${index}`;
+}
+
+// An awaited hop's argument, which its caller evaluates before it hops, as it
+// evaluates an argument of an awaited async call.
+function lowerHopArgument(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in parameter: Parameter,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const typeName = view parameter.type.name;
+  let value = try lowerExpressionExpected(program, importedTypes, evidence, tree, input, typeName, inout output);
+  const sliceTypeName = resolvedLocalTypeAlias(program, typeName);
+  value = try lowerSliceArgument(program, importedTypes, evidence, tree, input, sliceTypeName, value, inout output);
+  if (parameter.mode == ParameterMode.inputOutput) {
+    value = try lendInoutSlice(program, importedTypes, evidence, tree, input, typeName, value, inout output);
+  }
+  if (parameter.mode == ParameterMode.value) {
+    value = try wrapOwnedStorage(program, importedTypes, tree, input, typeName, value, inout output);
+  }
+  return value;
 }
 
 // The function type a placed call through a function value calls, which
@@ -27140,7 +27224,8 @@ function mainHopCallResolution(in hop: FunctionDeclaration): ModuleCallResolutio
   let types = Array<String>();
   for (const parameter of hop.parameters) {
     modes.push(parameter.mode == ParameterMode.input ? "in"
-      : parameter.mode == ParameterMode.inputOutput ? "inout" : "value");
+      : parameter.mode == ParameterMode.inputOutput ? "inout"
+      : parameter.mode == ParameterMode.output ? "out" : "value");
     types.push(copy parameter.type.name);
   }
   const errorName = match (in hop.errorType) {
@@ -27197,9 +27282,27 @@ function lowerMainHop(
   const callable = pushExpression(inout output, LoweredExpressionKind.directFunctionValue, name,
     Array<usize>(), Array<String>(copy identity));
   const moved = mainHopMovedCaptures(program, importedTypes, evidence, tree, hop);
+  // An awaited hop's last parameters are its call's arguments, evaluated
+  // here in order before it hops.
+  let call: usize = 0;
+  let passed: usize = 0;
+  if (tree.nodes[hop].children.length == 3 && isAwaitedHop(evidence, tree.nodes[hop].offset)) {
+    call = tree.nodes[hop].children[2];
+    passed = tree.nodes[call].children.length - 1;
+  }
   let children = Array<usize>(callable);
   let labels = Array<String>();
+  let parameterIndex: usize = 0;
   for (const parameter of parameters) {
+    parameterIndex = parameterIndex + 1;
+    if (parameterIndex + passed > parameters.length) {
+      const argument = tree.nodes[call].children[parameterIndex + passed - parameters.length];
+      children.push(try lowerHopArgument(program, importedTypes, evidence, tree, argument, parameter, inout output));
+      labels.push(parameter.mode == ParameterMode.input ? "in"
+        : parameter.mode == ParameterMode.inputOutput ? "inout"
+        : parameter.mode == ParameterMode.output ? "out" : "value");
+      continue;
+    }
     const type = try lowerModuleTypeName(program, importedTypes, parameter.type.name);
     let value = pushExpression(inout output, LoweredExpressionKind.localValue, parameter.name,
       Array<usize>(), Array<String>());
@@ -27254,6 +27357,8 @@ function mainHopMovedCaptures(
   let moved = Array<String>();
   const node = view tree.nodes[hop];
   if (node.labels.length < 3 || node.labels[2] != "call" || node.children.length != 3) return moved;
+  // An awaited hop's arguments are its own parameters, not captures.
+  if (isAwaitedHop(evidence, node.offset)) return moved;
   const call = node.children[2];
   const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, call);
   let modes = Array<String>();

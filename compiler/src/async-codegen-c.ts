@@ -5,6 +5,7 @@ import type {
   CallExpression,
   Expression,
   FunctionDeclaration,
+  HopArgument,
   Program,
   SourceLocation,
   Statement,
@@ -1470,6 +1471,9 @@ function planFunction(
         ) {
           if (statement.initializer.kind === "spawn") {
             recordNestedAwaits(statement.initializer.expression, statement.initializer);
+          } else {
+            const before = awaitedOperand(statement.initializer);
+            if (before) recordNestedAwaits(before, statement.initializer);
           }
           const site = statement.initializer.kind === "spawn"
             ? spawnSite(
@@ -1515,9 +1519,8 @@ function planFunction(
         }
         const operation = awaitOperation(statement.initializer);
         if (operation) {
-          if (operation.expression.kind === "await") {
-            recordNestedAwaits(operation.expression.expression, operation.source);
-          }
+          const before = awaitedOperand(operation.expression);
+          if (before) recordNestedAwaits(before, operation.source);
           recordAwait(operation.mode, operation.expression);
         } else if (statement.initializer.kind === "try") {
           validateSynchronousTryCall(statement.initializer.expression, fileName, types);
@@ -1567,9 +1570,8 @@ function planFunction(
         }
         const operation = statement.expression ? awaitOperation(statement.expression) : null;
         if (operation) {
-          if (operation.expression.kind === "await") {
-            recordNestedAwaits(operation.expression.expression, operation.source);
-          }
+          const before = awaitedOperand(operation.expression);
+          if (before) recordNestedAwaits(before, operation.source);
           recordAwait(operation.mode, operation.expression);
         } else if (statement.expression?.kind === "matchExpression") {
           recordNestedAwaits(statement.expression);
@@ -1603,6 +1605,9 @@ function planFunction(
         ) {
           if (statement.expression.kind === "spawn") {
             recordNestedAwaits(statement.expression.expression, statement.expression);
+          } else {
+            const before = awaitedOperand(statement.expression);
+            if (before) recordNestedAwaits(before, statement.expression);
           }
           const site = statement.expression.kind === "spawn"
             ? spawnSite(
@@ -1640,9 +1645,8 @@ function planFunction(
         }
         const operation = awaitOperation(statement.expression);
         if (operation) {
-          if (operation.expression.kind === "await") {
-            recordNestedAwaits(operation.expression.expression, operation.source);
-          }
+          const before = awaitedOperand(operation.expression);
+          if (before) recordNestedAwaits(before, operation.source);
           recordAwait(operation.mode, operation.expression);
           continue;
         }
@@ -2252,7 +2256,12 @@ function createPlacementTarget(
           : "value" as const,
       type: { name: locals.get(capture.name)!, location: capture.location },
       location: capture.location,
-    })),
+    })).concat((expression.hopArguments ?? []).map((argument) => ({
+      name: argument.name,
+      mode: hopArgumentMode(argument, types, fileName, fromNativeThread),
+      type: { name: argument.type, location: argument.expression.location },
+      location: argument.expression.location,
+    }))),
     returnType: { name: successType, location: expression.returnType?.location ?? expression.location },
     errorType: expression.errorType,
     body,
@@ -2268,6 +2277,28 @@ function createPlacementTarget(
       location: declaredCaptures.get(capture.name)?.nameLocation ?? capture.location,
     })),
   };
+}
+
+// The parameter an awaited hop's argument crosses to thread.main in: the
+// access it was passed with, under the same transfer rule as a capture. A
+// main-isolated class crosses as the caller's borrowed reference.
+function hopArgumentMode(
+  argument: HopArgument,
+  types: AsyncTypeContext,
+  fileName: string,
+  fromNativeThread: boolean,
+): HopArgument["mode"] {
+  if (argument.mode !== "value") return argument.mode;
+  const kind = placementCaptureKind(argument.type, "move", types, fromNativeThread);
+  if (!kind) {
+    unsupported(
+      fileName,
+      argument.expression.location,
+      `an argument of type ${JSON.stringify(argument.type)} cannot cross to thread.main yet`,
+      "pass a plain value, String, owned Array or aggregate, or shareable class; or compute a transferable value from it first",
+    );
+  }
+  return kind === "executorBoundClass" ? "in" : "value";
 }
 
 function placementCall(
@@ -2305,8 +2336,8 @@ function placementCall(
         };
       }
       return identifier;
-    }),
-    argumentLabels: placement.captures.map(() => null),
+    }).concat((expression.hopArguments ?? []).map((argument) => argument.expression)),
+    argumentLabels: [...placement.captures, ...expression.hopArguments ?? []].map(() => null),
     location: expression.location,
   };
 }
@@ -2638,6 +2669,17 @@ function awaitOperation(expression: Expression): {
   return null;
 }
 
+// What an awaited operation evaluates before it starts, where its own nested
+// awaits suspend: an awaited call's operand, or an awaited hop's arguments.
+function awaitedOperand(expression: Extract<Expression, { kind: "await" | "executorPlacement" }>): Expression | null {
+  if (expression.kind === "await") return expression.expression;
+  if (!expression.implicit || !expression.call) return null;
+  return {
+    ...expression.call,
+    arguments: expression.hopArguments?.map((argument) => argument.expression) ?? expression.call.arguments,
+  };
+}
+
 function nestedAwaitResultType(site: AwaitSite): string {
   if (site.intrinsic === "cancel" || site.intrinsic === "scopeClose" || site.intrinsic === "scopeCancel") return "void";
   if (site.mode === "attempt") {
@@ -2657,7 +2699,8 @@ function collectNestedAwaitOperations(
   const walk = (candidate: Expression): void => {
     const operation = awaitOperation(candidate);
     if (operation) {
-      if (operation.expression.kind === "await") walk(operation.expression.expression);
+      const before = awaitedOperand(operation.expression);
+      if (before) walk(before);
       operations.push(operation);
       return;
     }

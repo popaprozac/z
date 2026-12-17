@@ -7643,18 +7643,18 @@ test("runs `await f()` of a `@thread(main)` function on thread.main natively", (
     return source;
   };
 
-  // `await f()` compiles to the placed call `await on thread.main f()`;
-  // only names numbered by source offset and line numbers differ.
+  // `await f()` hops only the call: the worker evaluates `publish(seed)`'s
+  // argument and passes it into the function that runs the call on
+  // thread.main. The placed spelling evaluates it there.
   const hop = place("hop", "awaited-hop.zs");
   const placed = place("placed", "awaited-hop-placed.zs");
-  const emitted = [hop, placed].map((source) => {
-    const emit = native("emit", source);
-    assert.equal(emit.status, 0, emit.stderr);
-    return emit.stdout.replace(/#line \d+/g, "#line N").replace(/(__z_[a-z_]+)_\d+/g, "$1_N");
-  });
-  assert.equal(emitted[0], emitted[1]);
-  const run = native("run", hop);
-  assert.equal(run.status, 0, run.stderr);
+  const emit = native("emit", hop);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.match(emit.stdout, /__z_hop_argument_0/);
+  for (const source of [hop, placed]) {
+    const run = native("run", source);
+    assert.equal(run.status, 0, run.stderr);
+  }
 
   // Member opt-out and closure attributes exist only in the native compiler.
   const optOut = place("opt-out", "thread-member-opt-out.zs");
@@ -7838,6 +7838,45 @@ test("hops awaited main-only calls in assigned values and larger expressions nat
   const check = native("check", program);
   assert.equal(check.status, 1);
   assert.match(check.stderr, /error\[Z0700\]: an ownership-bearing nested await result is not executable yet/);
+}, 300_000);
+
+test("evaluates an awaited hop's arguments on the calling thread natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-hop-arguments-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-hop-arguments.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  const output = (text: string): string => text.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  writeFileSync(program, source);
+
+  // Arguments run on the worker in order: computed from values that never
+  // cross, hopping on their own, and passed by `in`, `inout`, `out`, and `move`.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(output(run.stdout), "ordered 123\ndoubled 8\ncount 20\nfilled 3\ntotal 45\n");
+
+  // A worker's own closure computes an argument there; only its result
+  // crosses.
+  const nested = "    const doubled = await double(await seed());";
+  assert.ok(source.includes(nested));
+  writeFileSync(program, source.replace(nested,
+    "    const later = (): i32 => 4;\n    const doubled = await double(later());"));
+  const closure = native("run", program);
+  assert.equal(closure.status, 0, closure.stderr);
+  assert.equal(output(closure.stdout), "ordered 123\ndoubled 8\ncount 20\nfilled 3\ntotal 45\n");
+
+  // An argument that cannot cross threads cannot go to thread.main, even lent.
+  const ticket = "@thread(main)\nfunction double(value: i32): i32 {";
+  assert.ok(source.includes(ticket));
+  for (const [parameter, argument] of [["ticket: Ticket", "ticket"], ["in ticket: Ticket", "ticket"]]) {
+    writeFileSync(program, source
+      .replace(ticket, `@thread(main)\nfunction keep(${parameter}): i32 {\n  return 4;\n}\n\n${ticket}`)
+      .replace(nested, `    const doubled = await double(await keep(${argument}));`));
+    const check = native("check", program);
+    assert.equal(check.status, 1, parameter);
+    assert.match(check.stderr, /error\[Z0704\]: an argument of type Ticket cannot cross to thread\.main/);
+  }
 }, 300_000);
 
 test("keeps the main executor running while main waits for an async call natively", () => {

@@ -4,6 +4,7 @@ import type {
   Expression,
   EnumDeclaration,
   FunctionDeclaration,
+  HopArgument,
   MatchObjectBinding,
   FieldDeclaration,
   Program,
@@ -821,8 +822,14 @@ type AnalysisState = {
   // thread.main and the caller is elsewhere, the check stops (AwaitedHop) and
   // runs it as a placed call; `onMain` records a callee already satisfied.
   // The awaited call being probed for a hop; `object` is its callee's object, as
-  // an Objective-C class whose static method is called.
-  hopProbe: { readonly location: SourceLocation; readonly object?: SourceLocation; onMain: boolean } | null;
+  // an Objective-C class whose static method is called. A `granted` probe is
+  // the hop itself: its callee runs on thread.main, its arguments here.
+  hopProbe: {
+    readonly location: SourceLocation;
+    readonly object?: SourceLocation;
+    readonly granted?: boolean;
+    onMain: boolean;
+  } | null;
   // Each `await f()` or `task f()` that hops to thread.main, and the placed
   // call it becomes before code generation.
   readonly awaitedHops: Map<Expression, Extract<Expression, { kind: "executorPlacement" }>>;
@@ -8543,7 +8550,14 @@ function inferExecutorPlacement(
       calls: 0,
       cancellationCalls: 0,
     };
-    state.executorContext = "main";
+    // An awaited hop evaluates its arguments here, in order, before it hops:
+    // the call is checked where it is written, with only its callee's
+    // thread.main requirement met. `await on thread.main f(...)` runs the
+    // whole call on main.
+    const callerLocals = expression.implicit ? new Map(locals) : null;
+    const previousProbe = state.hopProbe;
+    if (expression.implicit) state.hopProbe = { ...hopProbeOf(expression.call), granted: true };
+    else state.executorContext = "main";
     state.asyncCallContexts.push(context);
     let callType: ValueType;
     try {
@@ -8551,6 +8565,11 @@ function inferExecutorPlacement(
     } finally {
       state.asyncCallContexts.pop();
       state.executorContext = previousExecutor;
+      state.hopProbe = previousProbe;
+    }
+    // An async callee's frame already takes its arguments from the caller.
+    if (callerLocals && context.calls === 0 && expression.call.arguments.length > 0) {
+      passHopArguments(expression, callerLocals, globals, structs, enums, fileName, state);
     }
     if (context.calls > 1) {
       throw new DiagnosticError(fileName, expression.call.location, "direct executor placement accepts exactly one async call", {
@@ -9443,6 +9462,7 @@ function requireMainExecutorContext(
 ): void {
   if (!required) return;
   if (callee && state.hopProbe && (state.hopProbe.location === location || state.hopProbe.object === location)) {
+    if (state.hopProbe.granted) return;
     if (state.executorContext !== "main") throw new AwaitedHop();
     state.hopProbe.onMain = true;
     return;
@@ -9499,6 +9519,70 @@ function inferAwaitedHop(
   };
   state.awaitedHops.set(expression, placement);
   return inferExecutorPlacement(placement, locals, globals, structs, enums, fileName, state, allowThrowingCall);
+}
+
+// A synchronous callee's hop runs a lifted call on thread.main. The caller,
+// already checked with `callerLocals` as they were before the call, passes
+// each argument into a parameter of that call: by the access it spells, by
+// value when the callee takes it by value (it moved or shares it), and
+// otherwise as a read-only borrow. The call passing those parameters is
+// checked here on thread.main, so its moves and shares are known.
+function passHopArguments(
+  expression: Extract<Expression, { kind: "executorPlacement" }>,
+  callerLocals: Map<string, ValueType>,
+  globals: Map<string, SymbolValue>,
+  structs: Map<string, StructDeclaration>,
+  enums: Map<string, EnumDeclaration>,
+  fileName: string,
+  state: AnalysisState,
+): void {
+  const call = expression.call!;
+  const hopLocals = new Map(callerLocals);
+  const hopArguments: HopArgument[] = [];
+  const passed = call.arguments.map((argument, index): Expression => {
+    // A literal reads the same on either thread and keeps its contextual
+    // type (`5` for an `isize` parameter).
+    if (argument.kind === "number" || argument.kind === "string" || argument.kind === "boolean"
+      || argument.kind === "null" || (argument.kind === "unary" && argument.operand.kind === "number")) {
+      return argument;
+    }
+    const name = `__z_hop_${call.location.offset}_${index}`;
+    // Below every source offset and every other synthetic one.
+    const location = { ...argument.location, offset: -(2 ** 40) - argument.location.offset };
+    const named = argument.kind === "argumentReference" ? argument.name
+      : argument.kind === "identifier" ? argument.name
+      : null;
+    const type = String(underlyingType(named === null
+      ? state.expressionTypes.get(argument.location.offset) ?? "void"
+      : callerLocals.get(named) ?? "void"));
+    const shared = state.movedExpressions.has(argument.location.offset)
+      || state.managedCopies.has(argument.location.offset)
+      || !hasOwnershipType(type, structs, enums, state);
+    const mode: HopArgument["mode"] = argument.kind === "argumentReference" ? argument.access
+      : argument.kind === "identifier" && !shared ? "in"
+      : "value";
+    hopArguments.push({ name, mode, type, expression: argument });
+    const borrowed = mode === "value" ? "" : borrowedPrefix;
+    const mutable = mode === "inout" || mode === "out" ? mutablePrefix : "";
+    hopLocals.set(name, `${borrowed}${mutable}${type}`);
+    if (structs.get(type)?.kind === "class") {
+      state.classAliasIdentities.set(name, new Set([`parameter:${name}`]));
+    }
+    return mode === "value" || mode === "in"
+      ? { kind: "identifier", name, location }
+      : { kind: "argumentReference", access: mode, name, nameLocation: location, location };
+  });
+  const hopCall = { ...call, arguments: passed };
+  const previousExecutor = state.executorContext;
+  state.executorContext = "main";
+  state.asyncCallContexts.push({ mode: "await", spawnOffset: null, placed: true, calls: 0, cancellationCalls: 0 });
+  try {
+    inferExpression(hopCall, hopLocals, globals, structs, enums, fileName, state, true);
+  } finally {
+    state.asyncCallContexts.pop();
+    state.executorContext = previousExecutor;
+  }
+  Object.assign(expression, { call: hopCall, hopArguments });
 }
 
 function executorAffinityForType(
@@ -15262,6 +15346,10 @@ function checkArguments(
     readonly mode: "inout" | "move";
   } | null = null,
 ): void {
+  // An awaited hop runs a synchronous callee on thread.main while the caller
+  // waits or keeps running beside the child task: its arguments are lent
+  // across that suspension, as an async callee's are.
+  const suspends = target.async || (state.hopProbe?.granted === true && state.hopProbe.location === location);
   if (target.parameters.length !== args.length) {
     throw new DiagnosticError(
       fileName,
@@ -15313,7 +15401,7 @@ function checkArguments(
       && containsStoredViewType(String(underlyingType(locals.get(argument.name) ?? "unknown")), structs, enums)
       && !isArenaOwnerBundleType(String(underlyingType(locals.get(argument.name) ?? "unknown")), structs, enums)
     ) {
-      if (parameter.mode !== "in" || target.async) {
+      if (parameter.mode !== "in" || suspends) {
         throw new DiagnosticError(fileName, argument.location, `view-bearing value ${JSON.stringify(argument.name)} can only enter a synchronous in parameter`, {
           code: "Z0206",
           notes: ["the call cannot store the view or suspend beyond the owner's proven region"],
@@ -15366,7 +15454,7 @@ function checkArguments(
       state.expressionTypes.set(argument.location.offset, String(underlyingType(stored)));
       state.expressionTypes.set(capabilityPath.rootLocation.offset, String(underlyingType(stored)));
       const asyncContext = state.asyncCallContexts.at(-1);
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         throw new DiagnosticError(fileName, argument.location, `child-task output borrow of ${JSON.stringify(bindingName)} is not supported`, {
           code: "Z0704",
           notes: ["direct await suspends the caller until initialization finishes; a child-task output would leave caller storage concurrently observable"],
@@ -15394,7 +15482,7 @@ function checkArguments(
       const projected = capabilityPath.fields.length > 0;
       const stored = locals.get(bindingName);
       const asyncContext = state.asyncCallContexts.at(-1);
-      const spawnedAsyncBorrow = Boolean(target.async && asyncContext?.mode === "spawn");
+      const spawnedAsyncBorrow = Boolean(suspends && asyncContext?.mode === "spawn");
       if (!spawnedAsyncBorrow) {
         rejectOwnerMutationWhileViewed(
           bindingName,
@@ -15442,7 +15530,7 @@ function checkArguments(
         state.inoutTargetRoots.delete(capabilityPath.rootLocation.offset);
       }
       validateProjectedCapabilityPath(capabilityPath, locals, structs, fileName, state);
-      const asyncFields = projected && target.async
+      const asyncFields = projected && suspends
         ? requireAsyncFieldBorrowPath(capabilityPath.target, argument.location, locals, structs, enums, fileName, state)
         : undefined;
       const ownedClassProjection = projected
@@ -15481,7 +15569,7 @@ function checkArguments(
       state.nativeArgumentAccesses.set(argument.location.offset, "inout");
       state.expressionTypes.set(argument.location.offset, String(storedType));
       state.expressionTypes.set(capabilityPath.rootLocation.offset, String(underlyingType(stored)));
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         if (state.asyncScopeDepth === 0) {
           throw new DiagnosticError(fileName, argument.location, `child-task mutable borrow of ${JSON.stringify(bindingName)} requires an explicit async scope`, {
             code: "Z0704",
@@ -15595,9 +15683,9 @@ function checkArguments(
       const frameMaterializedTemporary = callAsyncContext?.mode === "await" && freshAggregate;
       // A synchronous call holds a fresh aggregate in a hidden owner for the
       // call only; an `in` borrow cannot outlive the call, so this is sound.
-      const callMaterializedTemporary = !target.async && freshAggregate;
+      const callMaterializedTemporary = !suspends && freshAggregate;
       if (
-        target.async
+        suspends
         && !isNamedStorageExpression(borrowedArgument)
         && !frameMaterializedTemporary
       ) {
@@ -15633,7 +15721,7 @@ function checkArguments(
       const actual = inferExpression(borrowedArgument, locals, globals, structs, enums, fileName, state);
       // An explicit `in owner.field` must be a supported field borrow; an
       // implicit field read keeps the whole-root loan when it is not one.
-      const asyncFields = !target.async
+      const asyncFields = !suspends
         ? undefined
         : capabilityPath && capabilityPath.fields.length > 0
           ? requireAsyncFieldBorrowPath(borrowedArgument, argument.location, locals, structs, enums, fileName, state)
@@ -15671,7 +15759,7 @@ function checkArguments(
         );
       }
       const asyncContext = state.asyncCallContexts.at(-1);
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         const borrowedRoot = storageRoot(borrowedArgument)?.name ?? null;
         if (state.asyncScopeDepth === 0) {
           throw new DiagnosticError(fileName, argument.location, `child-task borrow of ${JSON.stringify(borrowedRoot ?? "value")} requires an explicit async scope`, {
@@ -15713,7 +15801,7 @@ function checkArguments(
         requireAssignable(parameter.type.name, actual, argument, fileName, structs, enums, state);
       }
       const asyncContext = state.asyncCallContexts.at(-1);
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         const borrowedRoot = storageRoot(argument)?.name ?? null;
         if (state.asyncScopeDepth === 0) {
           throw new DiagnosticError(fileName, argument.location, `child-task Slice borrow of ${JSON.stringify(borrowedRoot ?? "value")} requires an explicit async scope`, {
@@ -18662,6 +18750,18 @@ function executorBoundCaptureUseOutsideMain(
   }
   if (node.kind === "executorPlacement") {
     const executorUse = executorBoundCaptureUseOutsideMain(node.executor, name, onMain, allowMemberRoot, hops);
+    // An awaited hop's arguments are evaluated before it hops; one that names
+    // the capture passes it across, as the call's own reference to it.
+    const placement = value as Extract<Expression, { kind: "executorPlacement" }>;
+    if (placement.implicit && placement.call) {
+      const passed = placement.hopArguments?.map((argument) => argument.expression) ?? placement.call.arguments;
+      for (const argument of passed) {
+        if (argument.kind === "identifier" || argument.kind === "argumentReference") continue;
+        const invalid = executorBoundCaptureUseOutsideMain(argument, name, onMain, allowMemberRoot, hops);
+        if (invalid) return invalid;
+      }
+      return executorUse ?? executorBoundCaptureUseOutsideMain(placement.call.callee, name, true, allowMemberRoot, hops);
+    }
     const callUse = node.call ? executorBoundCaptureUseOutsideMain(node.call, name, true, allowMemberRoot, hops) : null;
     return executorUse ?? callUse ?? executorBoundCaptureUseOutsideMain(node.body, name, true, allowMemberRoot, hops);
   }

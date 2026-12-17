@@ -12762,10 +12762,10 @@ function collectYieldFrameAwaits(
   in declaration: LoweredFunction, index: usize, skip: usize, inout found: Array<usize>
 ): void {
   if (yieldFrameRunsElsewhere(declaration.expressions[index])) return;
-  if (index != skip) {
-    for (const child of declaration.expressions[index].children) {
-      collectYieldFrameAwaits(declaration, child, skip, inout found);
-    }
+  // The statement's own await suspends in place, after the awaits in its
+  // operands (another call's argument, a hop's) have run.
+  for (const child of declaration.expressions[index].children) {
+    collectYieldFrameAwaits(declaration, child, skip, inout found);
   }
   if (index != skip && yieldFrameIsAwait(declaration, index)) found.push(index);
 }
@@ -12796,7 +12796,14 @@ function collectYieldFrameHoisted(
   for (const child of declaration.expressions[index].children) {
     collectYieldFrameHoisted(declaration, child, inout found);
   }
-  if (declaration.expressions[index].hoistedAwait > 0) found.push(index);
+  if (declaration.expressions[index].hoistedAwait == 0) return;
+  // The awaits in a hoisted await's operands, such as another hop's
+  // argument, were hoisted before it.
+  const moved = declaration.expressions[index].hoistedAwait - 1;
+  for (const child of declaration.expressions[moved].children) {
+    collectYieldFrameHoisted(declaration, child, inout found);
+  }
+  found.push(index);
 }
 
 // The frame-temporary nodes standing for a statement's hoisted awaits.
