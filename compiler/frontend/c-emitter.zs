@@ -3860,24 +3860,42 @@ function programTaskTypeNames(
     }
   }
   for (const declaration of program.functions) {
-    appendTaskTypeName(inout names, declaration.returnType);
-    for (const parameter of declaration.parameters) {
-      appendTaskTypeName(inout names, parameter.type);
+    appendOwnerTaskTypeNames(inout names, declaration);
+  }
+  // A class's constructor and deinit hold their Task locals too.
+  for (const aggregate of program.structs) {
+    match (in aggregate.initializer) {
+      some(owner) => appendOwnerTaskTypeNames(inout names, owner);
+      none => {}
     }
-    let index: usize = 0;
-    for (const statement of declaration.statements) {
-      // A general async frame's task local is an invocation slot.
-      const frameSlot = declaration.asyncSuspension == "yield-frame"
-        && yieldFrameSpawnExpression(declaration, index) < declaration.expressions.length;
-      index = index + 1;
-      if (frameSlot) continue;
-      match (in statement.type) {
-        some(type) => appendTaskTypeName(inout names, type);
-        none => {}
-      }
+    match (in aggregate.deinitializer) {
+      some(owner) => appendOwnerTaskTypeNames(inout names, owner);
+      none => {}
     }
   }
   return names;
+}
+
+function appendOwnerTaskTypeNames(
+  inout names: Array<String>,
+  in declaration: LoweredFunction
+): void {
+  appendTaskTypeName(inout names, declaration.returnType);
+  for (const parameter of declaration.parameters) {
+    appendTaskTypeName(inout names, parameter.type);
+  }
+  let index: usize = 0;
+  for (const statement of declaration.statements) {
+    // A general async frame's task local is an invocation slot.
+    const frameSlot = declaration.asyncSuspension == "yield-frame"
+      && yieldFrameSpawnExpression(declaration, index) < declaration.expressions.length;
+    index = index + 1;
+    if (frameSlot) continue;
+    match (in statement.type) {
+      some(type) => appendTaskTypeName(inout names, type);
+      none => {}
+    }
+  }
 }
 
 function typeUsesTaskScope(in type: LoweredType): boolean {
@@ -25985,6 +26003,32 @@ function appendThreadSpawnPrototypes(
 ): void throws String {
   let emitted = false;
   for (const declaration of program.functions) {
+    if (try appendOwnerThreadSpawnPrototypes(inout output, program, declaration)) emitted = true;
+  }
+  // A class's constructor and deinit spawn as any synchronous function does.
+  for (const aggregate of program.structs) {
+    match (in aggregate.initializer) {
+      some(owner) => {
+        if (try appendOwnerThreadSpawnPrototypes(inout output, program, owner)) emitted = true;
+      }
+      none => {}
+    }
+    match (in aggregate.deinitializer) {
+      some(owner) => {
+        if (try appendOwnerThreadSpawnPrototypes(inout output, program, owner)) emitted = true;
+      }
+      none => {}
+    }
+  }
+  if (emitted) output.append("\n");
+}
+
+function appendOwnerThreadSpawnPrototypes(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunction
+): boolean throws String {
+  let emitted = false;
     let expressionIndex: usize = 0;
     while (expressionIndex < declaration.expressions.length) {
       const expression = view declaration.expressions[expressionIndex];
@@ -26029,8 +26073,7 @@ function appendThreadSpawnPrototypes(
       emitted = true;
       expressionIndex = expressionIndex + 1;
     }
-  }
-  if (emitted) output.append("\n");
+  return emitted;
 }
 
 // A terminal await can drive a cold yielding child on the worker's executor.
@@ -26213,6 +26256,25 @@ function appendThreadSpawnHelpers(
   in program: LoweredProgram
 ): void throws String {
   for (const declaration of program.functions) {
+    try appendOwnerThreadSpawnHelpers(inout output, program, declaration);
+  }
+  for (const aggregate of program.structs) {
+    match (in aggregate.initializer) {
+      some(owner) => try appendOwnerThreadSpawnHelpers(inout output, program, owner);
+      none => {}
+    }
+    match (in aggregate.deinitializer) {
+      some(owner) => try appendOwnerThreadSpawnHelpers(inout output, program, owner);
+      none => {}
+    }
+  }
+}
+
+function appendOwnerThreadSpawnHelpers(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunction
+): void throws String {
     let expressionIndex: usize = 0;
     while (expressionIndex < declaration.expressions.length) {
       const expression = view declaration.expressions[expressionIndex];
@@ -26661,7 +26723,6 @@ function appendThreadSpawnHelpers(
       output.append("){ .storage = storage };\n}\n\n");
       expressionIndex = expressionIndex + 1;
     }
-  }
 }
 
 function appendMutexWithLockHelpers(
@@ -33318,6 +33379,8 @@ function emitLoweredC(
   // the class runtime before ordinary function bodies and callable helpers.
   try appendCallableEnvironmentTypes(inout output, program);
   try appendCallableValuePrototypes(inout output, program);
+  // So may their workers: a class's deinit and constructor spawn them too.
+  try appendThreadSpawnPrototypes(inout output, program);
   try appendMutexWithLockHelpers(inout output, program, true);
   try appendChannelRuntime(inout output, program, true);
   try appendClassAndOnceRuntime(inout output, program);
@@ -33769,7 +33832,6 @@ function emitLoweredC(
   // Callable bodies can pass another closure to a native Objective-C block
   // parameter. Emit these adapters before every body that can reference them.
   try appendObjCBlockArgumentHelpers(inout output, program);
-  try appendThreadSpawnPrototypes(inout output, program);
   try appendTaskScopeScheduleHelpers(inout output, program);
   try appendAsyncMethodAwaitStartPrototypes(inout output, program);
   appendGeneratorHandleHelpers(inout output, program);

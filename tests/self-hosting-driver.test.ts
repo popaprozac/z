@@ -7911,6 +7911,40 @@ test("hops awaited main-only calls from methods and the workers they spawn nativ
     "launcher launch 5\nlauncher measured 7\npanel launch 7\npanel measured 7\n");
 }, 300_000);
 
+test("spawns workers from class constructors and deinit as from synchronous functions natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "constructor-workers-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  const output = (text: string): string => text.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  const program = resolve(project, "main.zs");
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/native-constructor-workers.zs"), "utf8");
+  writeFileSync(program, source);
+
+  // A dropped worker joins before the constructor returns, a block worker's
+  // `return` is its own, an awaiting worker and a worker hopping back to
+  // thread.main lift as frames, a Task held in a field joins when its object
+  // is destroyed, and a deinit's dropped worker joins before the deinit ends.
+  const run = native("run", program);
+  assert.equal(run.signal, null, "the program hung");
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(output(run.stdout), "dropped worker 1\ndropped 1\nreturning worker 3\nreturning 2\n"
+    + "awaiting worker 6\nawaiting 3\nholder made\nheld worker h\nholder gone\ncloser 5\nclosing worker 5\n"
+    + "closer gone\npanel worker 5\npanel 4\n");
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.equal(new Set(emit.stdout.match(/__z_worker_\d+/g)).size, 3);
+
+  // A `return` of the constructor's own still stops at the native boundary.
+  const spawned = "    const worker = thread.spawn(move (): void => {\n      sleepMs(20);";
+  assert.ok(source.includes(spawned));
+  writeFileSync(program, source.replace(spawned, `    if (base > 0) return;\n${spawned}`));
+  const direct = native("check", program);
+  assert.equal(direct.status, 1);
+  assert.match(direct.stderr,
+    /error\[Z1000\]: explicit return from constructor for class "Dropped" is not executable in the first native constructor tier/);
+}, 300_000);
+
 test("keeps the main executor running while main waits for an async call natively", () => {
   const { directory, driver } = standaloneDriver();
   // Workers hop to thread.main while `main` waits for the async function and
