@@ -116,7 +116,7 @@ import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies } from "./native-lowerability.zs";
-import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -26655,20 +26655,27 @@ function collectLiftedTreeClosures(
     // elsewhere keeps its own tier.
     let places = false;
     for (const owned of operation.body.nodes) {
-      match (in owned.expression) {
-        some(ownedSyntax) => match (in ownedSyntax.tree) {
-          some(ownedTree) => for (const expression of ownedTree.nodes) {
-            if (isMainHopNode(expression) || expression.kind == ExpressionKind.executorPlacementExpression) {
-              places = true;
-            }
-          }
-          none => {}
-        }
-        none => {}
-      }
+      if (syntaxPlacesWork(owned.expression) || syntaxPlacesWork(owned.secondExpression)) places = true;
     }
     if (!places && functionUsesGeneralFrame(program, operation)) lifted.push(operation);
   }
+}
+
+// A placement or hop anywhere in the expression.
+function syntaxPlacesWork(in value: Option<ExpressionSyntax>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let places = false;
+        for (const expression of tree.nodes) {
+          if (expression.kind == ExpressionKind.executorPlacementExpression) places = true;
+        }
+        select places;
+      }
+      none => false;
+    }
+    none => false;
+  };
 }
 
 // The callable type of a lifted closure body's frame function. No source call
@@ -26931,14 +26938,15 @@ function liftedMainHopCallDeclaration(
     returnType = copy signature.returnType;
     errorName = copy signature.errorType;
   }
-  let body = copy tree;
-  // The hop node itself stays behind in the copy, inert.
-  body.nodes[hop].value = "lifted";
-  let root = call;
+  // Only the call's own nodes: another hop in the statement is lifted from
+  // the statement, not again from this body.
+  let body = subtreeOf(tree, call);
+  let root = body.root;
   if (asynchronous) {
+    const operand = root;
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.awaitExpression, value: "", optionalAccess: false,
-      children: Array<usize>(call), statements: Array<usize>(), labels: Array<String>(),
+      children: Array<usize>(operand), statements: Array<usize>(), labels: Array<String>(),
       typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column }));
   }
   if (errorName.byteLength > 0) {
@@ -41486,8 +41494,9 @@ function lowerInlinePlacedBlock(
   return block;
 }
 
-// `main` runs on the main executor: its `on thread.main` placements are the
-// placed operations themselves (normalizeMainPlacements).
+// `main` and other `@thread(main)` functions run on the main executor: their
+// `on thread.main` placements are the placed operations themselves
+// (normalizeMainPlacements).
 function lowerFreeFunction(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -41495,7 +41504,7 @@ function lowerFreeFunction(
   in declaration: FunctionDeclaration,
   in sourcePath: String
 ): LoweredFunction throws String {
-  if (declaration.name != "main") {
+  if (declaration.name != "main" && declaration.executorAffinity != "thread.main") {
     return try lowerFunction(program, importedTypes, evidence, declaration, declaration.name, sourcePath,
       "", LoweredTypeKind.voidType, ReceiverMode.none);
   }
@@ -41786,9 +41795,11 @@ function appendLoweredProgram(
         hoppedIndices.push(functionIndex);
         hopped.push(move candidate);
       }
-    } else if (program.functions[functionIndex].asynchronous && program.functions[functionIndex].name == "main") {
-      // `main` runs its awaited placements in place; a `task on thread.main
-      // { ... }` block it spawns is a child frame on its own executor.
+    } else if (program.functions[functionIndex].asynchronous && (program.functions[functionIndex].name == "main"
+      || program.functions[functionIndex].executorAffinity == "thread.main")) {
+      // `main` and other `@thread(main)` functions run their awaited
+      // placements in place; a `task on thread.main { ... }` block one spawns
+      // is a child frame on its own executor.
       let asyncCallOffsets = Array<usize>();
       for (const resolution of evidence.callResolutions) {
         if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
@@ -41805,15 +41816,7 @@ function appendLoweredProgram(
   let liftedHops = false;
   for (const worker of lifted) {
     for (const node of worker.body.nodes) {
-      match (in node.expression) {
-        some(syntax) => match (in syntax.tree) {
-          some(tree) => for (const expression of tree.nodes) {
-            if (isMainHopNode(expression)) liftedHops = true;
-          }
-          none => {}
-        }
-        none => {}
-      }
+      if (syntaxPlacesWork(node.expression) || syntaxPlacesWork(node.secondExpression)) liftedHops = true;
     }
   }
   if (lifted.length == 0 && hopped.length == 0) {

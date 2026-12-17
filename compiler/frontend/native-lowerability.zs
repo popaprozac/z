@@ -64,43 +64,6 @@ function loweringBoundary(
   );
 }
 
-// The line and column of the first call through a function value that an
-// assignment's value places on thread.main. `main` runs its own placements in
-// place, so only its closures count there.
-function assignedMainValueCall(
-  in arena: StatementArena, in evidence: ModuleSemanticEvidence, mainBody: boolean
-): Option<Array<usize>> {
-  const owned = closureOwnedStatements(arena);
-  let statement: usize = 0;
-  while (statement < arena.nodes.length) {
-    if (!mainBody || owned[statement]) {
-      match (in arena.nodes[statement].secondExpression) {
-        some(syntax) => match (in syntax.tree) {
-          some(tree) => {
-            let index: usize = 0;
-            while (index < tree.nodes.length) {
-              const node = view tree.nodes[index];
-              if (node.kind == ExpressionKind.executorPlacementExpression && node.labels.length >= 3
-                && node.labels[2] == "call" && node.children.length == 3
-                && evidence.valueCalls.has(tree.nodes[node.children[2]].offset)) {
-                let found = Array<usize>();
-                found.push(tree.nodes[node.children[2]].line);
-                found.push(tree.nodes[node.children[2]].column);
-                return Option.some(found);
-              }
-              index = index + 1;
-            }
-          }
-          none => {}
-        }
-        none => {}
-      }
-    }
-    statement = statement + 1;
-  }
-  return Option<Array<usize>>.none;
-}
-
 function validateMainTimerExpression(
   in program: Program, in arena: StatementArena, in tree: ExpressionTree,
   index: usize, in path: String
@@ -2253,6 +2216,9 @@ function validateThreadSpawnBlocks(
             });
             for (const statement of tree.nodes[closure].statements) {
               try validateThreadBlockStatementCaptures(path, moduleIndex, graph, body, enclosing, statement);
+              // An async worker runs as a general frame, which hoists its
+              // nested awaits as a function's frame does.
+              if (enclosing.framed) try validateWorkerHoistedAwaits(path, moduleIndex, graph, body, statement);
             }
           }
           index = index + 1;
@@ -2261,6 +2227,33 @@ function validateThreadSpawnBlocks(
       none => {}
     }
     none => {}
+  }
+}
+
+function validateWorkerHoistedAwaits(
+  in path: String,
+  moduleIndex: usize,
+  in graph: ModuleGraph,
+  in body: StatementArena,
+  index: usize
+): void throws ModuleResolveError {
+  const statement = view body.nodes[index];
+  match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, true, false);
+      none => {}
+    }
+    none => {}
+  }
+  match (in statement.secondExpression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, false, false);
+      none => {}
+    }
+    none => {}
+  }
+  for (const child of statement.children) {
+    try validateWorkerHoistedAwaits(path, moduleIndex, graph, body, child);
   }
 }
 
@@ -5068,21 +5061,11 @@ export function validateNativeLowerability(
           "task on thread.main inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
           declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
       }
-      if (graphModuleIndex < graph.modules.length) {
-        // shortcut: hops are lifted from statement values but not from
-        // assigned values, so a value call there has no hop to run; lift
-        // assigned values in normalizeMainHops to allow it.
-        match (assignedMainValueCall(declaration.body, graph.modules[graphModuleIndex].semanticEvidence,
-          declaration.name == "main")) {
-          some(site) => throw loweringBoundary(module.path, "Z0700",
-            "an assigned value calling a function value on thread.main is not executable in the native compiler yet; bind the call's result with const first",
-            site[0], site[1], 1);
-          none => {}
-        }
-      }
-      // `main` runs on the main executor: its `on thread.main` placements are
-      // the placed operations themselves, as lowering normalizes them.
-      if (declaration.name == "main" && graphModuleIndex < graph.modules.length) {
+      // `main` and other `@thread(main)` functions run on the main executor:
+      // their `on thread.main` placements are the placed operations
+      // themselves, as lowering normalizes them.
+      if ((declaration.name == "main" || declaration.executorAffinity == "thread.main")
+        && graphModuleIndex < graph.modules.length) {
         let asyncCallOffsets = Array<usize>();
         for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
           if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);

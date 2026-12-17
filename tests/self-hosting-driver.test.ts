@@ -7802,13 +7802,42 @@ test("runs `@thread(main)` function values on thread.main and carries them throu
   rejects("  console.log(`parameter ${parameter}`);",
     "  console.log(`parameter ${parameter}`);\n  const operation: Publish = publish;\n  const direct = await operation(1);",
     /error\[Z0701\]: this call is already on thread\.main and cannot suspend; call it directly/);
-  rejects(call, "let measured: usize = 0;\n    measured = await measure(2);",
-    /error\[Z0700\]: an assigned value calling a function value on thread\.main is not executable in the native compiler yet/);
   // A function value in a field would carry its whole holder across.
   const parameterHop = "// Not on thread.main, so each call through a function value hops there.";
   rejects(parameterHop,
     `struct Holder {\n  operation: Publish;\n}\n\nasync function runHeld(holder: Holder): i32 {\n  return await holder.operation(40);\n}\n\n${parameterHop}`,
     /error\[Z0700\]: a call through a function value held in a field or element cannot run on thread\.main from another thread yet/);
+}, 300_000);
+
+test("hops awaited main-only calls in assigned values and larger expressions natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-hop-shapes-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-hop-shapes.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // Assigned hops, two hops in one expression, and an expression-bodied
+  // worker whose hop is one operand all run on thread.main.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "run 236\nsettled 8\nsized 7\nvalued 7\nassigned 12\n",
+  );
+
+  // A worker's nested await whose result owns storage is a located boundary,
+  // as it is in a function.
+  const method = "  function measure(suffix: String): usize {";
+  const sized = '(await window.measure("ab")) + 1';
+  assert.ok(source.includes(method) && source.includes(sized));
+  writeFileSync(program, source
+    .replace(method, `  function name(): String {\n    return copy this.title;\n  }\n\n${method}`)
+    .replace(sized, "(await window.name()).byteLength"));
+  const check = native("check", program);
+  assert.equal(check.status, 1);
+  assert.match(check.stderr, /error\[Z0700\]: an ownership-bearing nested await result is not executable yet/);
 }, 300_000);
 
 test("keeps the main executor running while main waits for an async call natively", () => {
