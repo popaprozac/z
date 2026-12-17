@@ -5,6 +5,7 @@ import {
   ExpressionSyntax, Statement, StatementArena, StatementKind, TypeReference,
 } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
+import { ModuleClosureCaptures } from "./semantic-model.zs";
 
 // Statements of closure bodies and hopped placement blocks: they run in their
 // own invocation (a worker thread, a callback, the main executor), not in the
@@ -358,6 +359,45 @@ function collectForeignStatements(in tree: ExpressionTree, inout pending: Array<
 // executor (a lifted function hopped there).
 export function isMainHopNode(in node: ExpressionNode): boolean {
   return node.kind == ExpressionKind.executorPlacementExpression && node.value == "hop";
+}
+
+// Whether a hop among the function's own statements captures `this`. A hop
+// runs as a free function, so a method with one keeps its earlier tiers.
+export function hopCapturesReceiver(in body: StatementArena, in captures: Array<ModuleClosureCaptures>): boolean {
+  let receivers = Array<usize>();
+  for (const entry of captures) {
+    for (const name of entry.names) {
+      if (name == "this") receivers.push(entry.offset);
+    }
+  }
+  if (receivers.length == 0) return false;
+  const owned = closureOwnedStatements(body);
+  let index: usize = 0;
+  while (index < body.nodes.length) {
+    if (!owned[index] && (syntaxHopIsAt(body.nodes[index].expression, receivers)
+      || syntaxHopIsAt(body.nodes[index].secondExpression, receivers))) return true;
+    index = index + 1;
+  }
+  return false;
+}
+
+function syntaxHopIsAt(in value: Option<ExpressionSyntax>, in offsets: Array<usize>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let found = false;
+        for (const node of tree.nodes) {
+          if (!isMainHopNode(node)) continue;
+          for (const offset of offsets) {
+            if (offset == node.offset) found = true;
+          }
+        }
+        select found;
+      }
+      none => false;
+    }
+    none => false;
+  };
 }
 
 // Rewrites each placed block `await on thread.main { ... }` and placed call
@@ -729,7 +769,7 @@ export function normalizeWorkerHops(
 // thread.main runs as the block `{ return value; }`: it lifts as a frame whose
 // placements hop, as a block worker's do, instead of making blocking direct
 // calls, which reach only named functions. Runs once after checking, before
-// lowerability and lowering; workers lift from free functions only.
+// lowerability and lowering, over functions and methods.
 export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
   let moduleIndex: usize = 0;
   while (moduleIndex < modules.length) {
@@ -740,6 +780,19 @@ export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
         let body = copy modules[moduleIndex].program.functions[index].body;
         blockPlacingWorkerExpressions(inout body, threadNames);
         modules[moduleIndex].program.functions[index].body = body;
+      }
+      index = index + 1;
+    }
+    index = 0;
+    while (threadNames.length > 0 && index < modules[moduleIndex].program.aggregates.length) {
+      let methodIndex: usize = 0;
+      while (methodIndex < modules[moduleIndex].program.aggregates[index].methods.length) {
+        if (arenaHasPlacingWorker(modules[moduleIndex].program.aggregates[index].methods[methodIndex].body, threadNames)) {
+          let body = copy modules[moduleIndex].program.aggregates[index].methods[methodIndex].body;
+          blockPlacingWorkerExpressions(inout body, threadNames);
+          modules[moduleIndex].program.aggregates[index].methods[methodIndex].body = body;
+        }
+        methodIndex = methodIndex + 1;
       }
       index = index + 1;
     }
@@ -915,11 +968,11 @@ export function subtreeOf(in tree: ExpressionTree, top: usize): ExpressionTree {
 // placed operation itself, as in Stage 0: `await on thread.main f()` awaits
 // `f` (or calls it when `f` is synchronous) and `task on thread.main f()`
 // spawns it. Statements in closure bodies keep their placements: a closure
-// may run on a worker thread.
+// may run on a worker thread. True when the body had a placement.
 export function normalizeMainPlacements(
   inout body: StatementArena, in threadNames: Array<String>, in asyncCallOffsets: Array<usize>
-): void {
-  if (threadNames.length == 0) return;
+): boolean {
+  if (threadNames.length == 0) return false;
   let pending = Array<usize>();
   for (const statement of body.nodes) {
     match (in statement.expression) {
@@ -952,6 +1005,7 @@ export function normalizeMainPlacements(
     }
   }
   let inlineStatements = Array<usize>();
+  let changed = false;
   let index: usize = 0;
   while (index < body.nodes.length) {
     if (!foreign[index]) {
@@ -971,7 +1025,10 @@ export function normalizeMainPlacements(
         none => {}
       }
       match (expression) {
-        some(replaced) => body.nodes[index].expression = Option.some(replaced);
+        some(replaced) => {
+          body.nodes[index].expression = Option.some(replaced);
+          changed = true;
+        }
         none => {}
       }
       let second = Option<ExpressionSyntax>.none;
@@ -990,7 +1047,10 @@ export function normalizeMainPlacements(
         none => {}
       }
       match (second) {
-        some(replaced) => body.nodes[index].secondExpression = Option.some(replaced);
+        some(replaced) => {
+          body.nodes[index].secondExpression = Option.some(replaced);
+          changed = true;
+        }
         none => {}
       }
     }
@@ -1009,6 +1069,7 @@ export function normalizeMainPlacements(
       inlineStatements.push(child);
     }
   }
+  return changed;
 }
 
 export function isFrameSchedulerYield(

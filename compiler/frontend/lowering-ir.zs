@@ -116,7 +116,7 @@ import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies } from "./native-lowerability.zs";
-import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -26266,11 +26266,12 @@ function collectLiftedWorkers(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
+  in body: StatementArena,
+  in ownerName: String,
   inout lifted: Array<FunctionDeclaration>
 ): void throws String {
   const liftThreadNames = mainPlacementThreadNames(program);
-  for (const statement of declaration.body.nodes) {
+  for (const statement of body.nodes) {
     match (in statement.expression) {
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
@@ -26289,10 +26290,12 @@ function collectLiftedWorkers(
                 }
               }
             }
-            if (closure < tree.nodes.length
-              && workerClosureLifts(declaration.body, tree, closure, liftThreadNames)) {
-              const worker = try liftedWorkerDeclaration(program, importedTypes, evidence, declaration.body,
-                declaration.name, tree, closure);
+            // A frame function is a free function: a worker that captures
+            // `this` keeps its earlier tier.
+            if (closure < tree.nodes.length && workerClosureLifts(body, tree, closure, liftThreadNames)
+              && !closureCapturesReceiver(evidence, tree.nodes[closure].offset)) {
+              const worker = try liftedWorkerDeclaration(program, importedTypes, evidence, body,
+                ownerName, tree, closure);
               // A TaskScope capture keeps the worker tier that propagates
               // child cancellation through the scope.
               let capturesScope = false;
@@ -26311,6 +26314,15 @@ function collectLiftedWorkers(
       none => {}
     }
   }
+}
+
+// Whether the closure at `offset` captures `this`.
+function closureCapturesReceiver(in evidence: ModuleSemanticEvidence, offset: usize): boolean {
+  for (const entry of evidence.closureCaptures) {
+    if (entry.offset != offset) continue;
+    for (const name of entry.names) { if (name == "this") return true; }
+  }
+  return false;
 }
 
 function liftedOperationName(closureOffset: usize): String {
@@ -26634,12 +26646,7 @@ function collectLiftedTreeClosures(
     if (worker) continue;
     // The frame function is a free function: a block that needs `this`
     // keeps the earlier limit.
-    let capturesReceiver = false;
-    for (const entry of evidence.closureCaptures) {
-      if (entry.offset != node.offset) continue;
-      for (const name of entry.names) { if (name == "this") capturesReceiver = true; }
-    }
-    if (capturesReceiver) continue;
+    if (closureCapturesReceiver(evidence, node.offset)) continue;
     const captures = try liftedOperationCaptures(program, importedTypes, evidence, declaration.body,
       ownerName, statement, tree, index);
     let modes = valueCaptureModes(captures.length);
@@ -41873,7 +41880,7 @@ function appendLoweredProgram(
   // Async worker bodies that need frames lower as functions of their own.
   let lifted = Array<FunctionDeclaration>();
   for (const declaration of program.functions) {
-    try collectLiftedWorkers(program, liftingTypes, evidence, declaration, inout lifted);
+    try collectLiftedWorkers(program, liftingTypes, evidence, declaration.body, declaration.name, inout lifted);
     try collectLiftedOperations(program, liftingTypes, evidence, declaration, declaration.name, inout lifted);
   }
   // A closure written in a method lifts the same way. A generic aggregate's
@@ -41883,12 +41890,17 @@ function appendLoweredProgram(
     for (const method of aggregate.methods) {
       if (method.typeParameters.length > 0) continue;
       const methodOwner = semanticMethodOwnerName(aggregate.name, method.name);
+      try collectLiftedWorkers(program, liftingTypes, evidence, method.body, methodOwner, inout lifted);
       try collectLiftedOperations(program, liftingTypes, evidence, method, methodOwner, inout lifted);
     }
   }
   // Outside `main`, placed work hops to the main executor: the function may
   // run on any executor, so its placed work is never run in place.
   const threadNames = mainPlacementThreadNames(program);
+  let asyncCallOffsets = Array<usize>();
+  for (const resolution of evidence.callResolutions) {
+    if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
+  }
   let hoppedIndices = Array<usize>();
   let hopped = Array<FunctionDeclaration>();
   let functionIndex: usize = 0;
@@ -41905,10 +41917,6 @@ function appendLoweredProgram(
       // `main` and other `@thread(main)` functions run their awaited
       // placements in place; a `task on thread.main { ... }` block one spawns
       // is a child frame on its own executor.
-      let asyncCallOffsets = Array<usize>();
-      for (const resolution of evidence.callResolutions) {
-        if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
-      }
       let candidate = copy program.functions[functionIndex];
       normalizeMainPlacements(inout candidate.body, threadNames, asyncCallOffsets);
       if (normalizeMainHops(inout candidate.body, threadNames)) {
@@ -41918,13 +41926,43 @@ function appendLoweredProgram(
     }
     functionIndex = functionIndex + 1;
   }
+  // A method follows the same rule: on thread.main by its own `@thread(main)`,
+  // or by its type's unless `@thread(any)` opts it out, it runs its awaited
+  // placements in place; elsewhere they hop.
+  let hoppedAggregates = Array<usize>();
+  let hoppedMethodIndices = Array<usize>();
+  let hoppedMethods = Array<FunctionDeclaration>();
+  let aggregateIndex: usize = 0;
+  while (aggregateIndex < program.aggregates.length) {
+    const aggregate = view program.aggregates[aggregateIndex];
+    let methodIndex: usize = 0;
+    while (aggregate.typeParameters.length == 0 && methodIndex < aggregate.methods.length) {
+      const method = view aggregate.methods[methodIndex];
+      if (method.asynchronous && method.typeParameters.length == 0) {
+        let candidate = copy method;
+        let placed = false;
+        if (method.executorAffinity == "thread.main"
+          || (aggregate.executorAffinity == "thread.main" && method.threadContract != "thread.any")) {
+          placed = normalizeMainPlacements(inout candidate.body, threadNames, asyncCallOffsets);
+        }
+        const methodHops = normalizeMainHops(inout candidate.body, threadNames);
+        if ((placed || methodHops) && !hopCapturesReceiver(candidate.body, evidence.closureCaptures)) {
+          hoppedAggregates.push(aggregateIndex);
+          hoppedMethodIndices.push(methodIndex);
+          hoppedMethods.push(move candidate);
+        }
+      }
+      methodIndex = methodIndex + 1;
+    }
+    aggregateIndex = aggregateIndex + 1;
+  }
   let liftedHops = false;
   for (const worker of lifted) {
     for (const node of worker.body.nodes) {
       if (syntaxPlacesWork(node.expression) || syntaxPlacesWork(node.secondExpression)) liftedHops = true;
     }
   }
-  if (lifted.length == 0 && hopped.length == 0) {
+  if (lifted.length == 0 && hopped.length == 0 && hoppedMethods.length == 0) {
     try appendLoweredProgramBody(program, sourcePath, inout importedTypes, genericStructUses, genericMethodUses,
       genericFunctionUses, structInstances, evidence, nativeCExportNames, privateTypeCollisionNames, moduleIndex,
       entryIndex, includeTests, inout embeddedBytes, inout constants, inout fixedArrays, inout arrays, inout slices,
@@ -41937,10 +41975,17 @@ function appendLoweredProgram(
     extended.functions[hoppedIndices[hoppedIndex]] = copy hopped[hoppedIndex];
     hoppedIndex = hoppedIndex + 1;
   }
+  hoppedIndex = 0;
+  while (hoppedIndex < hoppedMethods.length) {
+    const replacedAggregate = hoppedAggregates[hoppedIndex];
+    const replacedMethod = hoppedMethodIndices[hoppedIndex];
+    extended.aggregates[replacedAggregate].methods[replacedMethod] = copy hoppedMethods[hoppedIndex];
+    hoppedIndex = hoppedIndex + 1;
+  }
   for (const worker of lifted) {
     extended.functions.push(copy worker);
   }
-  if (hopped.length == 0 && !liftedHops) {
+  if (hopped.length == 0 && hoppedMethods.length == 0 && !liftedHops) {
     try appendLoweredProgramBody(extended, sourcePath, inout importedTypes, genericStructUses, genericMethodUses,
       genericFunctionUses, structInstances, evidence, nativeCExportNames, privateTypeCollisionNames, moduleIndex,
       entryIndex, includeTests, inout embeddedBytes, inout constants, inout fixedArrays, inout arrays, inout slices,
@@ -41952,6 +41997,14 @@ function appendLoweredProgram(
   let hops = Array<FunctionDeclaration>();
   for (const declaration of extended.functions) {
     try collectMainHops(extended, importedTypes, evidence, declaration, threadNames, inout hops);
+  }
+  // A method's hops name its bindings by its owned name.
+  hoppedIndex = 0;
+  while (hoppedIndex < hoppedMethods.length) {
+    let owner = copy hoppedMethods[hoppedIndex];
+    owner.name = semanticMethodOwnerName(program.aggregates[hoppedAggregates[hoppedIndex]].name, owner.name);
+    try collectMainHops(extended, importedTypes, evidence, owner, threadNames, inout hops);
+    hoppedIndex = hoppedIndex + 1;
   }
   let hopCursor: usize = 0;
   while (hopCursor < hops.length) {

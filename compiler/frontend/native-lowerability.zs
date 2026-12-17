@@ -19,7 +19,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -4921,7 +4921,19 @@ function validateNativeAggregate(
       false
     );
   }
+  // A generic type's methods lower per instance and keep the earlier limit:
+  // lowering neither lifts their workers nor hops their placed work.
+  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
   for (const method of aggregate.methods) {
+    if (parsedModule < modules.length && typeParameters.length == 0 && method.typeParameters.length == 0) {
+      // A method runs on thread.main by its own `@thread(main)`, or by its
+      // type's unless `@thread(any)` opts it out.
+      const mainAffine = method.executorAffinity == "thread.main"
+        || (aggregate.executorAffinity == "thread.main" && method.threadContract != "thread.any");
+      try validateNormalizedNativeFunction(path, moduleIndex, modules, graph, modules[parsedModule].program, method,
+        aggregate.name, typeParameters, mainAffine);
+      continue;
+    }
     try validateNativeFunction(
       path,
       moduleIndex,
@@ -5056,54 +5068,65 @@ export function validateNativeLowerability(
       }
     }
     for (const declaration of module.program.functions) {
-      const placementThreadNames = mainPlacementThreadNames(module.program);
-      const nestedTask = nestedClosureMainTask(declaration.body, placementThreadNames);
-      if (nestedTask < declaration.body.nodes.length) {
-        throw loweringBoundary(module.path, "Z0700",
-          "task on thread.main inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
-          declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
-      }
-      // `main` and other `@thread(main)` functions run on the main executor:
-      // their `on thread.main` placements are the placed operations
-      // themselves, as lowering normalizes them.
-      if ((declaration.name == "main" || declaration.executorAffinity == "thread.main")
-        && graphModuleIndex < graph.modules.length) {
-        let asyncCallOffsets = Array<usize>();
-        for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
-          if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
-        }
-        let normalized = copy declaration;
-        const threadNames = mainPlacementThreadNames(module.program);
-        normalizeMainPlacements(inout normalized.body, threadNames, asyncCallOffsets);
-        const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
-        normalizeWorkerHops(inout normalized.body, threadNames, keptWorkers);
-        normalizeMainHops(inout normalized.body, threadNames);
-        try validateNativeFunction(module.path, graphModuleIndex, modules, graph, normalized, "", Array<String>());
-        continue;
-      }
-      // Elsewhere a placed block hops to the main executor, as lowering
-      // normalizes it.
-      if (declaration.asynchronous && declaration.executorAffinity.byteLength == 0) {
-        let hopped = copy declaration;
-        const threadNames = mainPlacementThreadNames(module.program);
-        const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
-        const workerHops = normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
-        const mainHops = normalizeMainHops(inout hopped.body, threadNames);
-        if (mainHops || workerHops) {
-          try validateNativeFunction(module.path, graphModuleIndex, modules, graph, hopped, "", Array<String>());
-          continue;
-        }
-      }
-      try validateNativeFunction(
-        module.path,
-        graphModuleIndex,
-        modules,
-        graph,
-        declaration,
-        "",
-        Array<String>()
-      );
+      try validateNormalizedNativeFunction(module.path, graphModuleIndex, modules, graph, module.program,
+        declaration, "", Array<String>(), declaration.name == "main" || declaration.executorAffinity == "thread.main");
     }
     graphModuleIndex = graphModuleIndex + 1;
   }
+}
+
+// A function or method as lowering normalizes it. On the main executor
+// (`main`, or a function or method on thread.main) its `on thread.main`
+// placements are the placed operations themselves. Elsewhere an async one's
+// placed work hops to the main executor. Either way so does the placed work
+// of each worker it lifts.
+function validateNormalizedNativeFunction(
+  in path: String,
+  graphModuleIndex: usize,
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  in program: Program,
+  in declaration: FunctionDeclaration,
+  in owner: String,
+  in ownerTypeParameters: Array<String>,
+  mainAffine: boolean
+): void throws ModuleResolveError {
+  const threadNames = mainPlacementThreadNames(program);
+  const nestedTask = nestedClosureMainTask(declaration.body, threadNames);
+  if (nestedTask < declaration.body.nodes.length) {
+    throw loweringBoundary(path, "Z0700",
+      "task on thread.main inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
+      declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
+  }
+  if (mainAffine && graphModuleIndex < graph.modules.length) {
+    let asyncCallOffsets = Array<usize>();
+    for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
+      if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
+    }
+    let normalized = copy declaration;
+    normalizeMainPlacements(inout normalized.body, threadNames, asyncCallOffsets);
+    const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
+    normalizeWorkerHops(inout normalized.body, threadNames, keptWorkers);
+    normalizeMainHops(inout normalized.body, threadNames);
+    if (!nativeHopCapturesReceiver(graph, graphModuleIndex, normalized.body)) {
+      try validateNativeFunction(path, graphModuleIndex, modules, graph, normalized, owner, ownerTypeParameters);
+      return;
+    }
+  } else if (declaration.asynchronous && declaration.executorAffinity.byteLength == 0) {
+    let hopped = copy declaration;
+    const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
+    const workerHops = normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
+    const mainHops = normalizeMainHops(inout hopped.body, threadNames);
+    if ((mainHops || workerHops) && !nativeHopCapturesReceiver(graph, graphModuleIndex, hopped.body)) {
+      try validateNativeFunction(path, graphModuleIndex, modules, graph, hopped, owner, ownerTypeParameters);
+      return;
+    }
+  }
+  try validateNativeFunction(path, graphModuleIndex, modules, graph, declaration, owner, ownerTypeParameters);
+}
+
+// hopCapturesReceiver by the module's checked captures.
+function nativeHopCapturesReceiver(in graph: ModuleGraph, graphModuleIndex: usize, in body: StatementArena): boolean {
+  return graphModuleIndex < graph.modules.length
+    && hopCapturesReceiver(body, graph.modules[graphModuleIndex].semanticEvidence.closureCaptures);
 }
