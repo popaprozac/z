@@ -7722,7 +7722,7 @@ test("returns scalar, owned, and typed-error values through native thread.main p
     }
 
     for (const [fixture, line] of [
-      ["self-host-emit-thread-main-match-payload-invalid.zs", 16],
+      ["self-host-emit-thread-main-match-payload-invalid.zs", 17],
       ["self-host-borrowed-match-scalar-suspension-invalid.zs", 11],
       ["self-host-borrowed-match-expression-suspension-invalid.zs", 11],
     ] as const) {

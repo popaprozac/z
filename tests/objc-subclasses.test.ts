@@ -727,7 +727,7 @@ hostToolchainTest("executes native subclass lifecycle and reentrant receiver acc
       ["move field", stored.replace("return super.value() + this.offset;", "const moved = move this.text; return 0;"), /borrow|move|consum/],
       ["captured field", stored.replace("return super.value() + this.offset;", "const callback = (): i32 => this.offset; return callback();"), /captur/],
       ["unsupported storage", stored.replace("private text: String;", "private text: Array<String>;"), /stored fields currently support/],
-      ["source subclass storage", baseline.slice(baseline.indexOf("class Counter"), baseline.indexOf("function main")).replaceAll("Counter", "Companion")
+      ["source subclass storage", baseline.slice(baseline.indexOf("@thread(main)\nclass Counter"), baseline.indexOf("function main")).replaceAll("Counter", "Companion")
         + stored.replace("private text: String;", "private text: Companion;"), /stored fields currently support/],
       ["nonnull field initialized null", nativeStored.replace("this.owned = native.z_subclass_stored_resource(1)", "this.owned = null"), /null|assign|expected/],
       ["nullable field dereference", nativeStored.replace("return super.value() + this.offset;", "return this.optional.value();"), /null/],

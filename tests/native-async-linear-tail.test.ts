@@ -290,15 +290,13 @@ test("composes native-thread joins independently of TaskScope and through main-b
       .replace("  const updates = new TaskScope();\n", "")
       .replace("  await updates.cancel();\n", "");
     const mainMethod = withoutScope.replace("thread as threads", "thread").replaceAll("threads.spawn", "thread.spawn")
-      .replace("async function startup(", "readonly class Reader {\nasync function startup(")
-      .replace("input: Message): Message throws Failure {\n  const before", "@thread(main)\ninput: Message): Message throws Failure {\n  const before")
+      .replace("async function startup(", "readonly class Reader {\n@thread(main)\nasync function startup(")
       .replace("\nfunction inspect(", "\n}\nfunction inspect(")
       .replace("async function main(): i32 {", "@thread(main)\nasync function main(): i32 {\n  const reader = new Reader({});")
       .replaceAll("attempt await startup(", "attempt await reader.startup(");
     const mainHop = withoutScope.replace("thread as threads", "thread").replaceAll("threads.spawn", "thread.spawn")
-      .replace("async function startup(", "@thread(main)\nfunction publish(value: String): String { return value; }\nasync function startup(")
-      .replace("async (): String => await listen()", "async (): String => await publish(\"worker result\")")
-      .replace("input: Message): Message throws Failure {\n  const before", "@thread(main)\ninput: Message): Message throws Failure {\n  const before")
+      .replace("async function startup(", "@thread(main)\nfunction publish(value: String): String { return value; }\n@thread(main)\nasync function startup(")
+      .replace("async (): String => await listen()", "async (): String => await on thread.main publish(\"worker result\")")
       .replace("async function main(): i32 {", "@thread(main)\nasync function main(): i32 {");
     const expected = "released parent\nreleased continuation\nreleased parent\n".repeat(2);
     for (const source of [withoutScope, mainMethod, ...(process.platform === "darwin" ? [mainHop] : [])]) {

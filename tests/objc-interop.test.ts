@@ -776,7 +776,7 @@ hostToolchainTest("builds the interactive Z Notes AppKit and sqlite3 application
   assert.match(artifact.source, /saveNoteToPath\(/);
   assert.match(artifact.source, /z_task_scope_join\(frame->value_updates, &frame->task, false\)/);
   assert.match(artifact.source, /z_async_start___z_executor_main_/);
-  assert.match(artifact.source, /frame->result = _z_function_runApplication\(/);
+  assert.match(artifact.source, /frame->value_applicationStatus = _z_function_runApplication\(/);
   assert.match(artifact.source, /z_async_release_SaveStatusPresenter_on_executor/);
   assert.match(
     artifact.source,
@@ -2713,8 +2713,8 @@ test("dispatches through borrowed Objective-C protocol existential callback valu
   assert.ok(memberItems.some((item) => item.label === "didReceiveData"));
 
   const stored = source.replace(
-    "@thread(main)\nclass SchemeHandler implements WebKit.WKURLSchemeHandler {",
-    "struct Stored { task: WebKit.WKURLSchemeTask; }\n@thread(main)\nclass SchemeHandler implements WebKit.WKURLSchemeHandler {",
+    "@thread(main)\n    class SchemeHandler implements WebKit.WKURLSchemeHandler {",
+    "struct Stored { task: WebKit.WKURLSchemeTask; }\n    @thread(main)\n    class SchemeHandler implements WebKit.WKURLSchemeHandler {",
   );
   assert.match(diagnostics(stored, fileName)[0]?.message ?? "", /borrowed callback capabilities/);
 }, 20_000);

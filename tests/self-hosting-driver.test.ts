@@ -1693,7 +1693,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "  });",
       "}",
       "@thread(main)\nfunction main(): i32 { const tasks = new TaskScope(); c<i32>(tasks, 2); return 0; }",
-    ], "4:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
+    ], "5:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
   ] as const) {
     writeFileSync(frameLimit, `${source.join("\n")}\n`);
     const rejection = spawnSync(driver, ["run", frameLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -1789,16 +1789,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   for (const [declaration, message] of [
     ["@thread(main)\nasync function start(in run: @thread(main) async (input: i32) => i32, input: i32): i32 {\n"
       + "  const loading = task run(input);\n  return await loading;\n}",
-      '6:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
+      '7:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
     ["@thread(main)\nasync function twice(value: i32): i32 { return value * 2; }\n"
       + "@thread(main)\nasync function pick(flag: boolean): i32 {\n"
       + "  if (flag) { const note = await twice(1); return note; }\n  const note = await twice(2);\n  return note;\n}",
-      '7:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+      '9:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
     ["@thread(main)\nfunction begin(tasks: TaskScope, flag: boolean): TaskControl {\n"
       + "  return tasks.schedule(thread.main, async move (): void => {\n    await delay(1);\n"
       + "    if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
       + "  });\n}",
-      '7:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+      '8:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
   ]) {
     writeFileSync(unframed, [
       "import console from \"std/console\";",
@@ -2409,7 +2409,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(localCallableCheck.status, 1, localCallableCheck.stderr);
   assert.ok(localCallableCheck.stderr.includes(
-    `${localCallableCapture}:4:31: error[Z0704]: capture "work" of type async () => void cannot cross to the scope executor`,
+    `${localCallableCapture}:5:31: error[Z0704]: capture "work" of type async () => void cannot cross to the scope executor`,
   ), localCallableCheck.stderr);
   // A function that cannot fail widens to its type plus `throws E`; Stage 0
   // requires the exact type.
@@ -2781,7 +2781,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "Panel is bound to thread.main, so it can become a Shape value only if Shape is declared on thread.main"],
     ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  const handle = thread.spawn(move () => s.area());\n  return handle.join();\n}",
       'capture "s" of type Shape cannot cross a native thread boundary'],
-    ["@thread(any)\ntrait Drawn {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }",
+    ["trait Drawn on thread.any {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }",
       "trait Drawn can only be bound to thread.main, found thread.any"],
     ["@thread(main)\ntrait View {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
       'method "View.measure" requires thread.main executor context'],
@@ -3266,7 +3266,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // capability to it (native accepted one and passed a pointer to it).
   const cstringCapabilityErrors: [string, string][] = [
     ["@raw(c)\nfunction label(in text: cstring): i32 {\n  return text[0] == 0;\n}\nfunction main(): i32 { return 0; }",
-      ":1:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
+      ":2:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
     ["function main(): i32 {\n  const f = (inout text: cstring): i32 => 0;\n  return 0;\n}",
       ":2:20: error: cstring already represents a borrowed C string; it cannot use in or inout"],
   ];
@@ -3302,13 +3302,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   const callbackExecutorErrors: [string, string][] = [
     ["function keep(in run: () => i32): () => i32 { return run; }\n@thread(main)\nfunction main(): i32 {\n"
       + "  const box = new Box({ value: 3 });\n  const kept = keep(move (): i32 => box.get());\n  return kept();\n}",
-      ':10:44: error[Z0711]: method "Box.get" requires thread.main executor context'],
+      ':12:44: error[Z0711]: method "Box.get" requires thread.main executor context'],
     ["@thread(main)\nfunction main(): i32 {\n  const box = new Box({ value: 3 });\n  return measure(move (): i32 => {\n"
       + "    const later = move (): i32 => box.get();\n    return later();\n  });\n}",
-      ':10:42: error[Z0711]: method "Box.get" requires thread.main executor context'],
+      ':12:42: error[Z0711]: method "Box.get" requires thread.main executor context'],
     ["function helper(in box: Box): i32 {\n  return measure(move (): i32 => box.get());\n}\n"
       + "@thread(main)\nfunction main(): i32 {\n  const box = new Box({ value: 3 });\n  return helper(box);\n}",
-      ':8:41: error[Z0711]: method "Box.get" requires thread.main executor context'],
+      ':9:41: error[Z0711]: method "Box.get" requires thread.main executor context'],
   ];
   callbackExecutorErrors.forEach(([source, expected], position) => {
     const callbackSource = resolve(directory, `callback-executor-error-${position}.zs`);
@@ -5582,7 +5582,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
         "function main(): i32 { return 0; }",
         "",
       ].join("\n"),
-      line: 6,
+      line: 7,
       column: 9,
       marker: "^^^^^",
       code: "Z0700",
@@ -7914,7 +7914,7 @@ test("hops awaited main-only calls from methods and the workers they spawn nativ
 
   // Each worker a method spawns lifts as a frame and hops; so do the calls
   // of the method off thread.main. Methods on thread.main, by their own
-  // `@thread(main)` or their type's, run theirs and their placements in place.
+  // `@thread(main)` or their type's, run theirs in place.
   const run = native("run", program);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(output(run.stdout), "launcher launch 5\nlauncher sized 4\nlauncher settle 14\nlauncher placed 5\n"

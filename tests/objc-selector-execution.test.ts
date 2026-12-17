@@ -96,7 +96,7 @@ hostToolchainTest("executes checked target/selector pairs and explicit invalidat
     };
     const indirect = source.replace("this.total = value;", "this.total = value; registerReceiver(this);")
       + "\n@thread(main)\nfunction registerReceiver(in receiver: Receiver): void { " + registration + " }";
-    const split = source.indexOf("function exercise");
+    const split = source.indexOf("@thread(main)\nfunction exercise");
     const companion = resolve(temporary, "receiver.zs");
     writeFileSync(companion, source.slice(0, split).replace("class Receiver", "export class Receiver"));
     const crossModule = 'import native from "./objc-subclass.h"; import objc from "std/objc"; import { thread } from "std/thread"; import { Receiver as Listener } from "./receiver.zs";\n'

@@ -4480,12 +4480,17 @@ test("preserves thread-any callable contracts and emits atomic closure environme
   const execution = spawnSync(executable, [], { encoding: "utf8" });
   assert.equal(execution.status, 0, execution.stderr);
 
+  // The attribute names no import: a file without std/thread resolves.
+  const unimported = resolve(directory, "attribute-without-thread-import.zs");
+  writeFileSync(unimported, "type Handler = @thread(any) () => i32;\n");
+  const unimportedResolution = spawnSync(
+    process.execPath,
+    [cli, "self-host-resolve", unimported],
+    { encoding: "utf8" },
+  );
+  assert.equal(unimportedResolution.status, 0, unimportedResolution.stderr);
+
   const invalidCases = [
-    {
-      name: "missing-thread-import",
-      source: "type Handler = @thread(any) () => i32;\n",
-      expected: /on thread\.any.*require.*std\/thread/,
-    },
     {
       name: "weaker-local-function",
       source:

@@ -196,5 +196,5 @@ function run(): i32 {
 }
 
 async function main(): i32 {
-  return await run();
+  return run();
 }
