@@ -118,8 +118,8 @@ Use `unsafe` when all of these are true:
 4. No arbitrary native-language expression is required.
 
 Promote the fact into `.zd` when it should become reusable ownership,
-nullability, cleanup, callback, lifetime, or threading semantics. Use `raw`
-when the operation cannot be represented through Z's types at all.
+nullability, cleanup, callback, lifetime, or threading semantics. Use a `@raw`
+function when the operation cannot be represented through Z's types at all.
 
 :::caution[Current narrow tier]
 The first implementation rejects nested unsafe blocks, async functions,

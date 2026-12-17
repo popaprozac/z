@@ -209,7 +209,8 @@ does not erase failure.
 
 Synchronous and asynchronous callable types are distinct even when their
 ordinary parameters and results match. Executor contracts such as
-`on thread.main` and `on thread.any` are also part of callable identity; they
+`@thread(main)` and `@thread(any)`, written in front of the function type, are
+also part of callable identity; they
 constrain where construction, capture, storage, and invocation are legal rather
 than scheduling work implicitly.
 
