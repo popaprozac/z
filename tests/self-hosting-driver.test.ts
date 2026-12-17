@@ -1492,6 +1492,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A constructor body that uses collection and formatting helpers and a
     // class declared after it.
     "tests/fixtures/native-constructor-helpers.zs",
+    // A `return` in a closure written in a constructor is the closure's.
+    "tests/fixtures/native-constructor-closures.zs",
     // Optional chaining: members and methods of stored, borrowed, and made
     // receivers, views of stored values, chains, and calls that throw.
     "tests/fixtures/native-optional-chaining.zs",

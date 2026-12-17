@@ -4875,11 +4875,16 @@ function validateNativeAggregate(
         }
         none => {}
       }
+      // A closure's `return` leaves the closure, not the constructor.
+      const closureOwned = closureOwnedStatements(initializer.body);
+      let statementIndex: usize = 0;
       for (const statement of initializer.body.nodes) {
         // Native subclass validation walks lexical scopes and rejects returns
         // from the initializer itself, while allowing nested closure returns.
         if (nativeSubclass) break;
-        if (statement.kind != StatementKind.returnStatement) continue;
+        const owned = closureOwned[statementIndex];
+        statementIndex = statementIndex + 1;
+        if (owned || statement.kind != StatementKind.returnStatement) continue;
         throw loweringBoundary(
           path,
           "Z1000",
