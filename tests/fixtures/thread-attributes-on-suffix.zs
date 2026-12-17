@@ -2,19 +2,15 @@
 // same C.
 import { thread } from "std/thread";
 
-@thread(main)
-class Window {
+class Window on thread.main {
   title: String;
 }
 
 class Counter {
   readonly name: String;
+  clicks: i32 on thread.main;
 
-  @thread(main)
-  clicks: i32;
-
-  @thread(main)
-  function next(): i32 {
+  function next(): i32 on thread.main {
     return this.clicks + 1;
   }
 }
@@ -22,30 +18,25 @@ class Counter {
 class Note {
   readonly text: String;
 
-  @thread(any)
-  deinit {
+  deinit on thread.any {
   }
 }
 
-type Measure = @thread(any) (in value: i32) => i32;
+type Measure = (in value: i32) => i32 on thread.any;
 
-@thread(any)
-function double(value: i32): i32 {
+function double(value: i32): i32 on thread.any {
   return value * 2;
 }
 
-@thread(main)
-function rename(window: Window, title: String): void {
+function rename(window: Window, title: String): void on thread.main {
   window.title = title;
 }
 
-@thread(main)
-function measure(callback: Measure, value: i32): i32 {
+function measure(callback: Measure, value: i32): i32 on thread.main {
   return callback(value);
 }
 
-@thread(main)
-async function main(): i32 {
+async function main(): i32 on thread.main {
   const window = new Window({ title: "draft" });
   rename(window, "final");
   const counter = new Counter({ name: "clicks", clicks: 1 });

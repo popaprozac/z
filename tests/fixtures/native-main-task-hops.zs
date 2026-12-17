@@ -2,14 +2,40 @@ import console from "std/console";
 import { delay } from "std/time";
 import { thread } from "std/thread";
 
-function announce(value: i32): void {
+@thread(main)
+async function announce(value: i32): void {
   console.log(`announce ${value}`);
 }
 
+@thread(main)
+async function printNote(value: i32): void {
+  console.log(`note ${value}`);
+}
+
+@thread(main)
+async function printBlock(label: String, answer: i32): void {
+  console.log(`${label} block ${answer}`);
+}
+
+@thread(main)
+async function finishChild(): void {
+  await delay(2);
+  console.log("async child done");
+}
+
+@thread(main)
+async function nextSeed(seed: i32): i32 {
+  await delay(1);
+  return seed + 1;
+}
+
+@thread(main)
+async function printStatementChild(): void {
+  console.log("statement child");
+}
+
 async function note(value: i32): i32 {
-  task on thread.main {
-    console.log(`note ${value}`);
-  }
+  task printNote(value);
   await delay(1);
   return value + 1;
 }
@@ -19,9 +45,7 @@ async function main(): i32 {
   const label = "sync";
   const first = thread.spawn(move (): i32 => {
     const answer = 42;
-    task on thread.main {
-      console.log(`${label} block ${answer}`);
-    }
+    task printBlock(copy label, answer);
     task announce(answer);
     return answer;
   });
@@ -34,24 +58,16 @@ async function main(): i32 {
   const second = thread.spawn(async (): i32 => {
     const noted = await note(7);
     console.log(`worker noted ${noted}`);
-    task on thread.main {
-      await delay(2);
-      console.log("async child done");
-    }
+    task finishChild();
     return noted;
   });
   const secondValue = await second;
   console.log(`second ${secondValue}`);
 
-  // `main` spawns placed children on its own executor.
+  // `main` spawns children of @thread(main) functions on its own executor.
   const seed = 5;
-  const child = task on thread.main: i32 {
-    await delay(1);
-    select seed + 1;
-  };
-  task on thread.main {
-    console.log("statement child");
-  }
+  const child = task nextSeed(seed);
+  task printStatementChild();
   const result = await child;
   console.log(`result ${result}`);
   return firstValue + secondValue + result - 56;

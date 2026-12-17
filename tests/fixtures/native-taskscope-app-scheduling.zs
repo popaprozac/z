@@ -49,6 +49,12 @@ function press(tasks: TaskScope, slot: Slot, id: i32): void {
   spawnIn(tasks, async move (): void => await loadName(slot, id));
 }
 
+@thread(main)
+function pressBoth(in tasks: TaskScope, in good: Slot, in bad: Slot): void {
+  press(tasks, good, 1);
+  press(tasks, bad, -1);
+}
+
 async function main(): i32 {
   // A class field holds a scope, passed in or made by the constructor.
   const holder = new Holder(new TaskScope());
@@ -63,18 +69,14 @@ async function main(): i32 {
   if (owned.accepted) console.log("owned accepted");
   await owner.tasks.close();
 
-  // A placed block lends the scope and a main-isolated class on.
+  // A @thread(main) function borrows the scope and main-isolated classes and
+  // lends them on.
   const tasks = new TaskScope();
   const good = new Slot();
   const bad = new Slot();
-  await on thread.main using (in tasks, in good, in bad) {
-    press(tasks, good, 1);
-    press(tasks, bad, -1);
-  }
+  pressBoth(in tasks, in good, in bad);
   await tasks.close();
-  await on thread.main using (in good, in bad) {
-    console.log(good.text);
-    console.log(bad.text);
-  }
+  console.log(good.text);
+  console.log(bad.text);
   return 0;
 }

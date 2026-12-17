@@ -127,7 +127,7 @@ test("checks thread.spawn captures and results in both compilers", () => {
     return resource.value;
   `), /thread\.spawn result type "Resource" cannot cross a native thread boundary yet/,
     undefined, ["self-host-resolve"]);
-  // A callable not `on thread.any` keeps its captures on its executor.
+  // A callable not `@thread(any)` keeps its captures on its executor.
   rejects(program(`
     class Counter { value: i32; }
     function make(counter: Counter): () => i32 {

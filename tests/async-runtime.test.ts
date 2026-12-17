@@ -1673,6 +1673,7 @@ test("requires loop-created child tasks to join before the back-edge", () => {
 
   const placedTask = `
     import { thread } from "std/thread";
+    @thread(main)
     async function work(): void {}
     async function main(): i32 {
       let index = 0;
@@ -2460,6 +2461,11 @@ test("routes arbitrary-thread callbacks through named TaskScope ownership", () =
     }
 
     @thread(main)
+    function publishFrom(in presenter: Presenter): void {
+      presenter.publish(40);
+    }
+
+    @thread(main)
     async function main(): i32 {
       const taskScope = new TaskScope();
       const presenter = new Presenter({ offset: 2 });
@@ -2468,9 +2474,7 @@ test("routes arbitrary-thread callbacks through named TaskScope ownership", () =
         async move (): void => {
           const worker = thread.spawn(async move (): void => {
             await delay(1);
-            await on thread.main using (in presenter) {
-              presenter.publish(40);
-            }
+            await publishFrom(in presenter);
           });
           await worker;
         }
@@ -3436,9 +3440,7 @@ test("suspends and resumes async closures on one dedicated native thread", () =>
     }
     async function main(): i32 {
       const worker = thread.spawn(async (): i32 throws WorkError => {
-        return try await on thread.main: i32 throws WorkError {
-          select try await fail();
-        };
+        return try await fail();
       });
       const observed = attempt await worker;
       return match (in observed) {
@@ -3454,12 +3456,14 @@ test("suspends and resumes async closures on one dedicated native thread", () =>
   writeFileSync(cancellationFile, `
     import { delay } from "std/time";
     import { thread } from "std/thread";
+    @thread(main)
+    async function sleepLong(): i32 {
+      await delay(1000);
+      return 42;
+    }
     async function main(): i32 {
       const worker = thread.spawn(async (): i32 => {
-        return await on thread.main: i32 {
-          await delay(1000);
-          select 42;
-        };
+        return await sleepLong();
       });
       await delay(1);
       await worker.cancel();
@@ -3504,13 +3508,16 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
     }
 
     @thread(main)
+    function publishFrom(in presenter: Presenter): i32 {
+      return presenter.publish(40);
+    }
+
+    @thread(main)
     async function main(): i32 {
       const presenter = new Presenter({ offset: 2 });
       const worker = thread.spawn(async move (): i32 => {
         await delay(1);
-        return await on thread.main using (in presenter) {
-          select presenter.publish(40);
-        };
+        return await publishFrom(in presenter);
       });
       const answer = await worker;
       return answer - 42;
@@ -3542,7 +3549,7 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
 
   // \`await presenter.publish(40)\` hops the same call to thread.main.
   const awaitedHop = source.replace(
-    "return await on thread.main using (in presenter) {\n          select presenter.publish(40);\n        };",
+    "return await publishFrom(in presenter);",
     "return await presenter.publish(40);",
   );
   assert.notEqual(awaitedHop, source);
@@ -3558,7 +3565,7 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
   assert.equal(returned.code, "Z0711");
 
   const directAccess = source.replace(
-    "return await on thread.main using (in presenter) {\n          select presenter.publish(40);\n        };",
+    "return await publishFrom(in presenter);",
     "return presenter.publish(40);",
   );
   const directDiagnostic = diagnostics(directAccess, "executor-bound-direct.zs")[0];
@@ -3570,8 +3577,8 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
     "await delay(1);",
     "await delay(1);\n        const escaped = presenter;",
   ).replace(
-    "using (in presenter) {\n          select presenter.publish(40);",
-    "using (in escaped) {\n          select escaped.publish(40);",
+    "await publishFrom(in presenter);",
+    "await publishFrom(in escaped);",
   );
   const aliasDiagnostic = diagnostics(escapedAlias, "executor-bound-alias.zs")[0];
   assert.equal(aliasDiagnostic.code, "Z0704");
@@ -4161,9 +4168,15 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
     hover(source, example, handlerOffset)?.contents.value ?? "",
     /\(in message: Message\) => i32 on thread\.any/,
   );
-  const anyOffset = source.indexOf("thread.any") + "thread.".length + 1;
+  // Stage 0's editor support for the contract reads the older suffix spelling.
+  const suffixSource = source.replace(
+    "type Handler = @thread(any) (in message: Message) => i32;",
+    "type Handler = (in message: Message) => i32 on thread.any;",
+  );
+  assert.notEqual(suffixSource, source);
+  const anyOffset = suffixSource.indexOf("thread.any") + "thread.".length + 1;
   assert.match(
-    hover(source, example, anyOffset)?.contents.value ?? "",
+    hover(suffixSource, example, anyOffset)?.contents.value ?? "",
     /does not schedule or hop/,
   );
   const incrementOffset = source.indexOf("function increment") + "function ".length + 1;
@@ -4176,24 +4189,23 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
     hover(source, example, handlerBindingOffset)?.contents.value ?? "",
     /captured: Handler[\s\S]*\(in message: Message\) => i32 on thread\.any; callable concurrently/,
   );
-  const tokens = decodeSemanticTokens(semanticTokens(source, example).data);
-  const anyPosition = positionForOffset(source, source.indexOf("thread.any") + "thread.".length);
+  const tokens = decodeSemanticTokens(semanticTokens(suffixSource, example).data);
+  const anyPosition = positionForOffset(suffixSource, suffixSource.indexOf("thread.any") + "thread.".length);
   assert.ok(tokens.some((token) => (
     token.line === anyPosition.line
     && token.character === anyPosition.character
     && token.type === semanticTokenTypes.indexOf("property")
   )));
-  const completionSource = source.replace("on thread.any;", "on thread.a;");
+  const completionSource = suffixSource.replace("on thread.any;", "on thread.a;");
   const completionOffset = completionSource.indexOf("thread.a;") + "thread.a".length;
   assert.ok(completions(completionSource, example, completionOffset).some((item) => item.label === "any"));
 
-  const missingImport = `
+  // `@thread(any)` names a built-in thread, so it needs no `std/thread` import.
+  const withoutImport = `
     type Handler = @thread(any) () => i32;
     function main(): i32 { return 0; }
   `;
-  const importDiagnostic = diagnostics(missingImport, "thread-any-import.zs")[0];
-  assert.equal(importDiagnostic?.code, "Z0712");
-  assert.match(importDiagnostic?.message ?? "", /require the standard thread capability/);
+  assert.deepEqual(diagnostics(withoutImport, "thread-any-import.zs"), []);
 
   const weakerNamedFunction = `
     import { thread } from "std/thread";
@@ -4237,7 +4249,7 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
   assert.match(mainDiagnostic?.message ?? "", /requires thread\.main/);
 
   const localHandlerGraph = source
-    .replace(" => i32 on thread.any;", " => i32;")
+    .replace("@thread(any) (in message: Message) => i32;", "(in message: Message) => i32;")
     .replace("@thread(any)\nfunction increment(in message: Message): i32", "function increment(in message: Message): i32");
   const localDiagnostic = diagnostics(localHandlerGraph, example)[0];
   assert.equal(localDiagnostic?.code, "Z0704");
@@ -4270,7 +4282,12 @@ test("preserves thread.main placement on stored callable values", () => {
     hover(source, example, registryOffset)?.contents.value ?? "",
     /registry: Registry[\s\S]*executor-isolated to thread\.main[\s\S]*handler/,
   );
-  const completionSource = source.replace("on thread.main;", "on thread.m;");
+  // Stage 0 completes the thread in the older suffix spelling.
+  const completionSource = source.replace(
+    "type Handler = @thread(main) () => i32;",
+    "type Handler = () => i32 on thread.m;",
+  );
+  assert.notEqual(completionSource, source);
   const completionOffset = completionSource.indexOf("thread.m;") + "thread.m".length;
   assert.ok(completions(completionSource, example, completionOffset).some((item) => item.label === "main"));
 
