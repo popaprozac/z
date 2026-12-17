@@ -1,6 +1,7 @@
 // `await f()` and `task f()` run a `@thread(main)` function on thread.main
 // from another thread: the callee decides where it runs, and `await` marks
-// the hop. The same program written as placed calls is awaited-hop-placed.zs.
+// the hop. The arguments are evaluated before the hop, on the calling thread.
+// The same program written as placed calls is awaited-hop-placed.zs.
 import { delay } from "std/time";
 import { thread } from "std/thread";
 

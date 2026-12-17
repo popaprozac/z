@@ -641,6 +641,16 @@ export type ExecutorPlacementExpression = {
   // An `await f()` or `task f()` whose callee is marked `@thread(main)`: the
   // checker made this placed call of it, so no `on thread.main` was written.
   readonly implicit?: boolean;
+  // Such a hop of a synchronous callee: its arguments, which the caller
+  // evaluates before it hops. `call` passes each by its parameter `name`.
+  readonly hopArguments?: readonly HopArgument[];
+};
+
+export type HopArgument = {
+  readonly name: string;
+  readonly mode: "value" | "in" | "inout" | "out";
+  readonly type: string;
+  readonly expression: Expression;
 };
 
 export type ExecutorPlacementCapture = {

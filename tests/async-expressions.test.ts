@@ -435,15 +435,22 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.match(capabilityDiagnostic.message, /requires the thread\.main executor capability/);
 });
 
-test("checks `await f()` of a `@thread(main)` function as the placed call that runs it on thread.main", () => {
+test("checks `await f()` of a `@thread(main)` function as a hop that runs only the call on thread.main", () => {
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const hop = readFileSync(resolve(fixtures, "awaited-hop.zs"), "utf8");
-  const placed = readFileSync(resolve(fixtures, "awaited-hop-placed.zs"), "utf8");
-  // Names numbered by source offset and line numbers differ between the spellings.
-  const normalized = (source: string): string => compileToC(source, "awaited-hop.zs")
-    .replace(/#line \d+/g, "#line N")
-    .replace(/([A-Za-z]_)\d+\b/g, "$1N");
-  assert.equal(normalized(hop), normalized(placed));
+  // The worker evaluates `publish(seed)`'s argument and passes it into the
+  // function that runs the call on thread.main.
+  assert.match(compileToC(hop, "awaited-hop.zs"), /int32_t value___z_hop_\d+_0;/);
+  const directory = mkdtempSync("/tmp/z-awaited-hop-arguments-");
+  try {
+    // Arguments run on the caller in order: computed from values that never
+    // cross, hopping on their own, and passed by `in`, `inout`, `out`, and `move`.
+    const program = resolve(directory, "main.zs");
+    writeFileSync(program, readFileSync(resolve(fixtures, "thread-main-hop-arguments.zs"), "utf8"));
+    const run = spawnSync(process.execPath, [cli, "run", program], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "ordered 123\ndoubled 8\ncount 20\nfilled 3\ntotal 45\n");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 
   const publish = "@thread(main)\nfunction publish(value: i32): i32 {\n  return value + 1;\n}\n";
   const onMain = diagnostics(
