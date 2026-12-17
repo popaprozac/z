@@ -79,20 +79,6 @@ struct NativeTypeArity {
   maximum: usize;
 }
 
-function moduleImportsThreadCapability(in module: ParsedModule): boolean {
-  if (module.program.threadAttributes) return true;
-  for (const declaration of module.program.imports) {
-    if (declaration.header != "std/thread" || !declaration.selective) continue;
-    for (const binding of declaration.bindings) {
-      if (
-        binding.importedName == "thread"
-        && binding.localName == "thread"
-      ) return true;
-    }
-  }
-  return false;
-}
-
 struct NativeTypeParameterBinding {
   name: String;
   constraints: Array<String>;
@@ -520,16 +506,6 @@ function validateTypeNameShape(
   }
   match (nativeFunctionSignature(name)) {
     some(signature) => {
-      if (
-        signature.threadContract.byteLength > 0
-        && !moduleImportsThreadCapability(module)
-      ) throw validationError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        "`@thread(any)` and `@thread(main)` function types require `import { thread } from \"std/thread\"`",
-        line,
-        column
-      );
       for (const parameterType of signature.parameterTypes) {
         try validateTypeNameShape(
           module,
@@ -982,13 +958,6 @@ function validateFunctionTypes(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
       "callable thread contracts currently support only `@thread(any)`",
-      declaration.line,
-      declaration.column
-    );
-    if (!moduleImportsThreadCapability(module)) throw validationError(
-      ModuleResolveErrorKind.typeMismatch,
-      module.path,
-      "`@thread(any)` requires `import { thread } from \"std/thread\"`",
       declaration.line,
       declaration.column
     );
@@ -1584,14 +1553,6 @@ function validateAggregateTypes(
   match (in declaration.deinitializer) {
     some(deinitializer) => {
       if (deinitializer.threadContract.byteLength > 0) {
-        if (
-          deinitializer.threadContract != "thread.any"
-          || !moduleImportsThreadCapability(module)
-        ) throw validationError(
-          ModuleResolveErrorKind.typeMismatch, module.path,
-          "`@thread(any) deinit` requires the imported thread capability from std/thread",
-          deinitializer.line, deinitializer.column
-        );
         let nativeBase = false;
         match (in declaration.nativeBase) { some(_) => nativeBase = true; none => {} }
         if (nativeBase || typeHasMainExecutorLifecycle(modules, moduleIndex, declaration.name)) {
