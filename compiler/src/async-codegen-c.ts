@@ -513,7 +513,9 @@ export function generateAsyncC(
   ): PlacementTarget => {
     const existing = placementTargets.get(expression.location.offset);
     if (existing) return existing;
-    const created = createPlacementTarget(expression, locals, types, fileName, fromNativeThread);
+    // An awaited hop's caller is not known to be on thread.main, so it may
+    // run on a worker and its arguments cross threads as a worker's would.
+    const created = createPlacementTarget(expression, locals, types, fileName, fromNativeThread || Boolean(expression.implicit));
     placementTargets.set(expression.location.offset, created);
     targets.push(created.target);
     functions.set(created.target.declaration.name, created.target);
@@ -4080,6 +4082,33 @@ function generateRuntime(
     "  z_async_enqueue(task->executor, task);",
     "}",
     "",
+    ...(usesMainPlacement ? [
+      // A frame other than a native thread's body runs on the executor that
+      // started it, which may be a worker's, so a call it places on
+      // thread.main crosses to the main executor unless it is already there.
+      "static Z_AsyncExecutor *z_async_main_executor = NULL;",
+      "",
+      "static __attribute__((unused)) void z_async_enqueue_on_main(Z_AsyncExecutor *current, Z_AsyncTask *task) {",
+      ...(usesThreads ? [
+        "  if (current != z_async_main_executor) {",
+        "    z_async_enqueue_from_thread(z_async_main_executor, task);",
+        "    return;",
+        "  }",
+      ] : []),
+      "  z_async_enqueue(current, task);",
+      "}",
+      "",
+      "static __attribute__((unused)) void z_async_cancel_on_main(Z_AsyncExecutor *current, Z_AsyncTask *task) {",
+      ...(usesThreads ? [
+        "  if (current != z_async_main_executor) {",
+        "    z_async_cancel_from_thread(z_async_main_executor, task);",
+        "    return;",
+        "  }",
+      ] : ["  (void)current;"]),
+      "  z_async_cancel(task);",
+      "}",
+      "",
+    ] : []),
     "static __attribute__((unused)) bool z_async_wait(Z_AsyncTask *parent, Z_AsyncTask *child) {",
     ...(usesThreads ? [
       "  if (child->native_thread || child->external_completion) {",
@@ -4198,6 +4227,7 @@ function generateRuntime(
       ...(usesThreads
         ? ["  Z_AsyncExecutor executor;", "  z_async_executor_init(&executor, true);"]
         : ["  Z_AsyncExecutor executor = { .main_executor = true, .head = NULL, .tail = NULL, .timers = NULL };"]),
+      ...(usesMainPlacement ? ["  z_async_main_executor = &executor;"] : []),
       ...(usesForeignRuntimeEntry ? [
         "  z_foreign_runtime_context = &executor;",
         `  z_foreign_runtime_enqueue = ${usesExecutorBoundReleases ? "z_async_enqueue_executor_bound_release" : "NULL"};`,
@@ -4939,24 +4969,20 @@ function emitFrameSliceConversion(
   return `(${cFrameType(conversion.targetType, plan.types)}){ .data = (${value}).data, .length = ${length} }`;
 }
 
+// A child placed on thread.main runs on the main executor. A native thread's
+// body reaches it across threads, even from a worker another worker spawned.
+// Any other frame runs on the executor that started it, which may be a
+// worker's, so the runtime checks where it is.
 function schedulePlacedChild(
   site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">,
   parent: Pick<AsyncFunctionPlan, "nativeThread">,
   child: string,
 ): string[] {
-  if ("placement" in site && site.placement && parent.nativeThread) {
-    return [`z_async_enqueue_from_thread(frame->task.completion_executor, &${child}->task);`];
-  }
-  return [`z_async_enqueue(frame->task.executor, &${child}->task);`];
+  return [scheduleChildTask(site, parent, `&${child}->task`)];
 }
 
-function childExecutor(
-  site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">,
-  parent: Pick<AsyncFunctionPlan, "nativeThread">,
-): string {
-  return "placement" in site && site.placement && parent.nativeThread
-    ? "frame->task.completion_executor"
-    : "frame->task.executor";
+function childExecutor(site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">): string {
+  return site.placement ? "z_async_main_executor" : "frame->task.executor";
 }
 
 function scheduleCallableChild(
@@ -4964,9 +4990,18 @@ function scheduleCallableChild(
   parent: Pick<AsyncFunctionPlan, "nativeThread">,
   child: string,
 ): string {
-  return site.placement && parent.nativeThread
-    ? `z_async_enqueue_from_thread(frame->task.completion_executor, ${child}.task);`
-    : `z_async_enqueue(frame->task.executor, ${child}.task);`;
+  return scheduleChildTask(site, parent, `${child}.task`);
+}
+
+function scheduleChildTask(
+  site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">,
+  parent: Pick<AsyncFunctionPlan, "nativeThread">,
+  task: string,
+): string {
+  if (!site.placement) return `z_async_enqueue(frame->task.executor, ${task});`;
+  return parent.nativeThread
+    ? `z_async_enqueue_from_thread(z_async_main_executor, ${task});`
+    : `z_async_enqueue_on_main(frame->task.executor, ${task});`;
 }
 
 function cancelChild(
@@ -4974,9 +5009,10 @@ function cancelChild(
   parent: Pick<AsyncFunctionPlan, "nativeThread">,
   child: string,
 ): string {
-  return site?.placement && parent.nativeThread
-    ? `z_async_cancel_from_thread(frame->task.completion_executor, ${child});`
-    : `z_async_cancel(${child});`;
+  if (!site?.placement) return `z_async_cancel(${child});`;
+  return parent.nativeThread
+    ? `z_async_cancel_from_thread(z_async_main_executor, ${child});`
+    : `z_async_cancel_on_main(frame->task.executor, ${child});`;
 }
 
 function beginAwait(
@@ -5001,7 +5037,7 @@ function beginAwait(
     const child = `frame->child_${site.index}`;
     return [
       ...initializeAwaitBorrowTemporaries(site, parent, fileName),
-      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site, parent)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
+      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
       scheduleCallableChild(site, parent, child),
       `frame->state = ${nextState};`,
       "continue;",
@@ -5011,7 +5047,7 @@ function beginAwait(
   const arguments_ = emitAwaitArguments(site, parent, fileName);
   return [
     ...initializeAwaitBorrowTemporaries(site, parent, fileName),
-    `frame->child_${site.index} = ${target.startName}(${[childExecutor(site, parent), ...arguments_].join(", ")});`,
+    `frame->child_${site.index} = ${target.startName}(${[childExecutor(site), ...arguments_].join(", ")});`,
     ...schedulePlacedChild(site, parent, `frame->child_${site.index}`),
     `frame->state = ${nextState};`,
     "continue;",
@@ -5030,14 +5066,14 @@ function beginSpawn(
   if (site.callable) {
     const callable = emitFrameExpression(site.call.callee, parent, fileName);
     return [
-      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site, parent)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
+      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
       ...(binding ? [`frame->${frameField(binding)} = ${child}.task;`] : []),
       scheduleCallableChild(site, parent, child),
     ];
   }
   const target = planByKey.get(targetKey(site.target))!;
   return [
-    `${child} = ${target.startName}(${[childExecutor(site, parent), ...arguments_].join(", ")});`,
+    `${child} = ${target.startName}(${[childExecutor(site), ...arguments_].join(", ")});`,
     ...(binding ? [`frame->${frameField(binding)} = &${child}->task;`] : []),
     site.nativeThread
       ? `z_async_start_native_thread(&${child}->task, ${site.asyncNativeThread ? "true" : "false"});`
@@ -6517,7 +6553,7 @@ function awaitCompletion(
   const child = `frame->child_${site.index}`;
   if (site.intrinsic === "cancel") {
     const lines = [
-      `z_async_cancel(&${child}->task);`,
+      cancelChild(site.spawn ?? site, parent, `&${child}->task`),
       `if (!z_async_wait(&frame->task, &${child}->task)) return;`,
       `z_async_destroy_${targetPart(site.target)}(${child});`,
       `free(${child});`,

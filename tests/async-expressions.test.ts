@@ -506,6 +506,34 @@ test("checks `await f()` of a `@thread(main)` function as a hop that runs only t
   );
 });
 
+test("hops an awaited `@thread(main)` call from a relay that a worker awaits", () => {
+  // The fixture reads pthread_main_np, which only Apple platforms provide.
+  if (process.platform !== "darwin") return;
+  const directory = mkdtempSync("/tmp/z-thread-main-relay-hop-");
+  try {
+    // Unannotated async functions, a method, an `async scope` child, and a
+    // worker spawned by a worker each run their `@thread(main)` callee on
+    // thread.main; from thread.main the same relays call it in place.
+    const program = resolve(directory, "main.zs");
+    writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-relay-hop.zs"), "utf8"));
+    const run = spawnSync(process.execPath, [cli, "run", program], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "async 11\nsync 12\nnested 13\nmethod 14\nscope 15\ninner 16\nmain 17\n");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+
+  // A relay may itself be running on a worker, so its arguments cross
+  // threads as a worker's would.
+  const box = "class Box {\n  value: i32;\n  constructor(value: i32) {\n    this.value = value;\n  }\n}\n";
+  const read = "@thread(main)\nfunction read(box: Box): i32 {\n  return box.value;\n}\n";
+  assert.throws(
+    () => compileToC(
+      `${box}\n${read}\nasync function relay(): i32 {\n  return await read(new Box(7));\n}\n\nasync function main(): i32 {\n  return await relay();\n}\n`,
+      "thread-main-relay-hop-argument.zs",
+    ),
+    /an argument of type "Box" cannot cross to thread\.main/,
+  );
+});
+
 test("reads `@thread` attributes as declaration-header executor affinity", () => {
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const attributes = readFileSync(resolve(fixtures, "thread-attributes.zs"), "utf8");

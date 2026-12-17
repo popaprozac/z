@@ -3383,9 +3383,9 @@ test("suspends and resumes async closures on one dedicated native thread", () =>
 
   assert.match(artifact.source, /z_async_start_native_thread\(&frame->child_\d+->task, true\)/);
   assert.match(artifact.source, /z_async_executor_init\(task->native_executor, false\)/);
-  assert.match(artifact.source, /frame->task\.completion_executor/);
+  assert.match(artifact.source, /z_async_enqueue_from_thread\(z_async_main_executor, &frame->child_\d+->task\)/);
   assert.match(artifact.source, /z_async_enqueue_from_thread\(waiter->executor, waiter\)/);
-  assert.match(artifact.source, /z_async_cancel_from_thread\(frame->task\.completion_executor/);
+  assert.match(artifact.source, /z_async_cancel_from_thread\(z_async_main_executor/);
   assert.match(artifact.source, /z_async_schedule_delay\(&frame->task, 1ULL\)/);
   assert.match(artifact.source, /while \(!task->native_body_completed\)/);
 
@@ -3528,11 +3528,11 @@ test("carries main-isolated ARC identity opaquely through a native worker", () =
   assert.match(artifact.source, /z_async_release_from_thread\(frame->task\.completion_executor, frame->value_presenter/);
   assert.match(
     artifact.source,
-    /z_async_start___z_executor_main_\d+\(frame->task\.completion_executor, frame->value_presenter\)/,
+    /z_async_start___z_executor_main_\d+\(z_async_main_executor, frame->value_presenter\)/,
   );
   assert.doesNotMatch(
     artifact.source,
-    /z_async_start___z_executor_main_\d+\(frame->task\.completion_executor, Z_Presenter_retain/,
+    /z_async_start___z_executor_main_\d+\(z_async_main_executor, Z_Presenter_retain/,
   );
   const workerUseOffset = source.indexOf("presenter.publish") + 1;
   assert.match(

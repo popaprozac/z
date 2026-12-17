@@ -7864,6 +7864,24 @@ test("hops awaited main-only calls in assigned values and larger expressions nat
   assert.match(owned.stdout, /^sized 4$/m);
 }, 300_000);
 
+test("hops an awaited `@thread(main)` call from a relay that a worker awaits natively", () => {
+  // The fixture reads pthread_main_np, which only Apple platforms provide.
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-relay-hop-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-relay-hop.zs"), "utf8"));
+
+  // The same output as Stage 0: every relay's callee runs on thread.main.
+  const run = spawnSync(driver, ["run", program], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "async 11\nsync 12\nnested 13\nmethod 14\nscope 15\ninner 16\nmain 17\n",
+  );
+}, 300_000);
+
 test("evaluates an awaited hop's arguments on the calling thread natively", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "main-hop-arguments-project");
