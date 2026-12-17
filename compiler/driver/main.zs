@@ -14,7 +14,7 @@ import { fillDefaultArguments, lowerModules } from "../frontend/lowering-ir.zs";
 import { foldCompileTimeBranches } from "../frontend/comptime.zs";
 import { emitProgramMetadata } from "../frontend/program-metadata.zs";
 import { validateNativeLowerability } from "../frontend/native-lowerability.zs";
-import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
+import { blockPlacingWorkers, programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import {
   decodeRawForeignDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
@@ -476,6 +476,7 @@ function loadProject(
   // The build mode decides each `build.<fact>` and keeps only the live branch
   // of each `if comptime`, so neither lowerability nor lowering sees the other.
   foldCompileTimeBranches(inout modules, graph, release);
+  blockPlacingWorkers(inout modules);
   const lowerabilityOutcome = attempt validateNativeLowerability(modules, graph);
   match (lowerabilityOutcome) {
     success => {}
