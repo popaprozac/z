@@ -19808,11 +19808,16 @@ static void z_stage1_async_cancel_from_thread(Z_AsyncExecutor *executor, Z_Async
   z_stage1_async_external_unlock(executor);
 }
 
-static void z_stage1_async_run_cancellations(Z_AsyncTask *cancelled) {
+// Each task leaves the list under the lock that queues it: a cancellation
+// posted meanwhile finds it still queued instead of relinking it.
+static void z_stage1_async_run_cancellations(Z_AsyncExecutor *executor, Z_AsyncTask *cancelled) {
   while (cancelled != NULL) {
     Z_AsyncTask *task = cancelled;
+    z_stage1_async_external_lock(executor);
     cancelled = task->cancel_next;
     task->cancel_next = NULL;
+    task->cancel_queued = false;
+    z_stage1_async_external_unlock(executor);
     z_stage1_async_request_cancel(task);
   }
 }
@@ -19821,10 +19826,9 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   z_stage1_async_external_lock(executor);
   Z_AsyncTask *cancelled = executor->cancellations;
   executor->cancellations = NULL;
-  for (Z_AsyncTask *pending = cancelled; pending != NULL; pending = pending->cancel_next) pending->cancel_queued = false;
   task->cross_wake_sent = true;
   z_stage1_async_external_unlock(executor);
-  z_stage1_async_run_cancellations(cancelled);
+  z_stage1_async_run_cancellations(executor, cancelled);
   // The waiter completes with its child; after this report the child belongs
   // to the waiter's thread.
   if (task->cancelled) waiter->cancelled = true;
@@ -19845,7 +19849,7 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   else output.append("  (void)executor;\n  (void)task;\n");
   output.append("  z_stage1_async_enqueue(waiter->executor, waiter);\n}\n\n");
   if (usesExternalCompletion) {
-    output.append(`static bool z_stage1_async_drain_external_completions(Z_AsyncExecutor *executor) {\n  z_stage1_async_external_lock(executor);\n  Z_AsyncTask *completed = executor->external_completions;\n  executor->external_completions = NULL;\n  for (Z_AsyncTask *task = completed; task != NULL; task = task->completion_next) task->completion_queued = false;\n${usesHop ? "  Z_AsyncTask *posted = executor->posted_head;\n  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  Z_AsyncTask *cancelled = executor->cancellations;\n  executor->cancellations = NULL;\n  for (Z_AsyncTask *task = cancelled; task != NULL; task = task->cancel_next) task->cancel_queued = false;\n" : ""}  z_stage1_async_external_unlock(executor);\n${usesHop ? "  const bool observed = completed != NULL || posted != NULL || cancelled != NULL;\n  z_stage1_async_run_cancellations(cancelled);\n  while (posted != NULL) {\n    Z_AsyncTask *task = posted;\n    posted = task->posted_next;\n    task->posted_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n" : "  const bool observed = completed != NULL;\n"}  while (completed != NULL) {\n    Z_AsyncTask *task = completed;\n    completed = task->completion_next;\n    task->completion_next = NULL;\n    if (task->external_resume) {\n      task->external_completion = false;\n      z_stage1_async_enqueue(task->executor, task);\n      continue;\n    }\n    // A reported task completes here, on its own executor and already off\n    // the completion list, so whoever sees it completed may free it.\n    task->cancelled = task->cancelled || task->cancellation_requested;\n    task->completed = true;\n    if (task->waiter != NULL) {\n      Z_AsyncTask *waiter = task->waiter;\n      task->waiter = NULL;\n      z_stage1_async_wake_waiter(executor, task, waiter);\n    }\n  }\n  return observed;\n}\n\n`);
+    output.append(`static bool z_stage1_async_drain_external_completions(Z_AsyncExecutor *executor) {\n  z_stage1_async_external_lock(executor);\n  Z_AsyncTask *completed = executor->external_completions;\n  executor->external_completions = NULL;\n  for (Z_AsyncTask *task = completed; task != NULL; task = task->completion_next) task->completion_queued = false;\n${usesHop ? "  Z_AsyncTask *posted = executor->posted_head;\n  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  Z_AsyncTask *cancelled = executor->cancellations;\n  executor->cancellations = NULL;\n" : ""}  z_stage1_async_external_unlock(executor);\n${usesHop ? "  const bool observed = completed != NULL || posted != NULL || cancelled != NULL;\n  z_stage1_async_run_cancellations(executor, cancelled);\n  while (posted != NULL) {\n    Z_AsyncTask *task = posted;\n    posted = task->posted_next;\n    task->posted_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n" : "  const bool observed = completed != NULL;\n"}  while (completed != NULL) {\n    Z_AsyncTask *task = completed;\n    completed = task->completion_next;\n    task->completion_next = NULL;\n    if (task->external_resume) {\n      task->external_completion = false;\n      z_stage1_async_enqueue(task->executor, task);\n      continue;\n    }\n    // A reported task completes here, on its own executor and already off\n    // the completion list, so whoever sees it completed may free it.\n    task->cancelled = task->cancelled || task->cancellation_requested;\n    task->completed = true;\n    if (task->waiter != NULL) {\n      Z_AsyncTask *waiter = task->waiter;\n      task->waiter = NULL;\n      z_stage1_async_wake_waiter(executor, task, waiter);\n    }\n  }\n  return observed;\n}\n\n`);
   }
   if (usesDelay) {
     output.append("static __attribute__((unused)) void z_stage1_async_schedule_delay(Z_AsyncTask *task, uint64_t milliseconds) {\n  if (task == NULL || task->executor == NULL || task->queued || task->completed) abort();\n  z_stage1_async_remove_timer(task);\n  const uint64_t now = z_stage1_async_now_ms();\n  task->wake_at_ms = milliseconds > UINT64_MAX - now ? UINT64_MAX : now + milliseconds;\n  task->timer_scheduled = true;\n  Z_AsyncTask **link = &task->executor->timers;\n  while (*link != NULL && (*link)->wake_at_ms <= task->wake_at_ms) link = &(*link)->timer_next;\n  task->timer_next = *link;\n  *link = task;\n}\n\n");
