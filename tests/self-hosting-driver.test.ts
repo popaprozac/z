@@ -9663,3 +9663,22 @@ function main(): i32 {
   const run = spawnSync(driver, ["run", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(run.status, 0, run.stderr);
 }, 300_000);
+
+test("asks a native subclass for `@thread(main)`, not an import, natively", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "unmarked-subclass");
+  mkdirSync(project, { recursive: true });
+  copyFileSync(resolve(projectRoot, "tests/fixtures/objc-subclass.h"), resolve(project, "objc-subclass.h"));
+  const input = resolve(project, "main.zs");
+  // No attribute and no std/thread import anywhere in the file.
+  writeFileSync(input, `import native from "./objc-subclass.h";
+class Counter extends native.ZSubclassFixture {
+  constructor(value: i32) { super.initWithValue(value); }
+}
+function main(): i32 { return 0; }
+`);
+  const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(check.status, 1, check.stderr);
+  assert.ok(check.stderr.includes(`${input}:2:1: error[Z0814]: a native subclass must be marked \`@thread(main)\``), check.stderr);
+}, 300_000);

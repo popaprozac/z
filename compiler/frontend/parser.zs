@@ -460,9 +460,6 @@ export struct Program {
   // Module conditional chains, an outer chain before those inside it.
   // Their branches' items sit in the lists above until loading prunes them.
   conditionals: Array<ModuleConditional> = Array<ModuleConditional>();
-  // The file uses a compiler attribute such as `@thread(main)`, whose thread
-  // names are built in and need no `std/thread` import.
-  threadAttributes: boolean = false;
 }
 
 export struct ParserError {
@@ -4080,12 +4077,8 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   // `@thread(main);` at the top of the file: the default thread of its
   // functions, tests, classes, structs, and traits.
   let fileThread = "";
-  let threadAttributes = false;
   // The one-branch chain an `@if(...)` opened, closed after its declaration.
   let pendingCondition = Option<ModuleBlockFrame>.none;
-  for (const token of tokens) {
-    if (token.kind == TokenKind.at) threadAttributes = true;
-  }
   while (tokens[current].kind != TokenKind.eof) {
     const here = programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums);
     match (in pendingCondition) {
@@ -4402,7 +4395,6 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
   }
   return Program({
     declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums, conditionals,
-    threadAttributes,
   });
 }
 
