@@ -2216,6 +2216,9 @@ function validateThreadSpawnBlocks(
             });
             for (const statement of tree.nodes[closure].statements) {
               try validateThreadBlockStatementCaptures(path, moduleIndex, graph, body, enclosing, statement);
+              // An async worker runs as a general frame, which hoists its
+              // nested awaits as a function's frame does.
+              if (enclosing.framed) try validateWorkerHoistedAwaits(path, moduleIndex, graph, body, statement);
             }
           }
           index = index + 1;
@@ -2224,6 +2227,33 @@ function validateThreadSpawnBlocks(
       none => {}
     }
     none => {}
+  }
+}
+
+function validateWorkerHoistedAwaits(
+  in path: String,
+  moduleIndex: usize,
+  in graph: ModuleGraph,
+  in body: StatementArena,
+  index: usize
+): void throws ModuleResolveError {
+  const statement = view body.nodes[index];
+  match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, true, false);
+      none => {}
+    }
+    none => {}
+  }
+  match (in statement.secondExpression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, false, false);
+      none => {}
+    }
+    none => {}
+  }
+  for (const child of statement.children) {
+    try validateWorkerHoistedAwaits(path, moduleIndex, graph, body, child);
   }
 }
 
