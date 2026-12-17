@@ -13,6 +13,7 @@ struct ServiceRequest {
 struct RoutedResponse {
   message: String;
 
+  @thread(any)
   deinit {
     console.log(`released routed ${this.message}`);
   }

@@ -5,6 +5,7 @@ import { thread } from "std/thread";
 struct BranchResource {
   id: i32;
 
+  @thread(any)
   deinit {
     console.log(`released match branch ${this.id}`);
   }

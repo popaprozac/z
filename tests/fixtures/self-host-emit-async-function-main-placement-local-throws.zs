@@ -5,6 +5,7 @@ import { thread } from "std/thread";
 struct PublishRequest {
   message: String;
 
+  @thread(any)
   deinit {
     console.log(`released request ${this.message}`);
   }

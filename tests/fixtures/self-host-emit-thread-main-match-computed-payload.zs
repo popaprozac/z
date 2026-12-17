@@ -5,6 +5,7 @@ import { thread } from "std/thread";
 struct ComputedPayload {
   id: i32;
 
+  @thread(any)
   deinit {
     console.log(`released computed match payload ${this.id}`);
   }

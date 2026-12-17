@@ -6,6 +6,7 @@ import { thread } from "std/thread";
 struct PendingPublish {
   message: String;
 
+  @thread(any)
   deinit {
     console.log(`released ${this.message}`);
   }

@@ -5,6 +5,7 @@ import { thread } from "std/thread";
 struct MatchPayload {
   id: i32;
 
+  @thread(any)
   deinit {
     console.log(`released failed match payload ${this.id}`);
   }
