@@ -27,7 +27,7 @@ readonly class PublishService {
   }
 
   async function invoke(): i32 {
-    return await this.publish();
+    return await on thread.main this.publish();
   }
 }
 

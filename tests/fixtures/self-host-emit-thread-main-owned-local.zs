@@ -18,7 +18,7 @@ async function publish(value: String): String {
 async function main(): i32 {
   const worker = thread.spawn(async (): String => {
     const input = duplicate("owned frame");
-    return await publish(move input);
+    return await on thread.main publish(move input);
   });
   const result = await worker;
   return result == "owned frame" ? 0 : 1;

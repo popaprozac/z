@@ -33,7 +33,7 @@ async function publish(
 async function handle(
   request: PublishRequest
 ): i32 throws PublishError {
-  const status = try await publish(
+  const status = try await on thread.main publish(
     request
   );
   console.log(`published ${status}`);

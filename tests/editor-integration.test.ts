@@ -321,7 +321,7 @@ test("keeps generic service methods fully classified in source and hover signatu
     import { Mutex } from "std/sync";
 
     internal type AsyncHandler =
-      @thread(any) async (in invocation: String) => String;
+      async (in invocation: String) => String on thread.any;
 
     trait Service {}
     trait ServiceLifecycle {}
@@ -352,14 +352,12 @@ test("keeps generic service methods fully classified in source and hover signatu
       internal routes: Routes;
 
       internal function registerGeneratedWithLifecycle<
-
-        @thread(main)
         T: Service & ServiceLifecycle
       >(
         inout this,
         name: String,
         service: T
-      ): void {
+      ): void on thread.main {
         this.routes.register(move name, service);
       }
     }

@@ -26,7 +26,7 @@ async function callUpdateOnMain(
 }
 
 async function dispatch(service: Service, value: i32): i32 {
-  const called = attempt await callUpdateOnMain(
+  const called = attempt await on thread.main callUpdateOnMain(
     move service,
     value
   );

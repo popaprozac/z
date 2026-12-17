@@ -58,7 +58,7 @@ async function handle(
   request: ServiceRequest
 ): i32 {
   const routed = await router.route(in request);
-  const published = await publish(routed);
+  const published = await on thread.main publish(routed);
   console.log(`observed ${published.message}`);
   return published.code == 42 ? 0 : 1;
 }

@@ -19,10 +19,10 @@ async function publish(value: i32, increase: boolean): i32 {
 @thread(main)
 async function main(): i32 {
   const increasing = thread.spawn(async (): i32 => {
-    return await publish(40, true);
+    return await on thread.main publish(40, true);
   });
   const decreasing = thread.spawn(async (): i32 => {
-    return await publish(44, false);
+    return await on thread.main publish(44, false);
   });
   const increased = await increasing;
   const decreased = await decreasing;

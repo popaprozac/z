@@ -28,7 +28,7 @@ async function publish(): String {
 @thread(main)
 async function main(): i32 {
   const worker = thread.spawn(async (): String => {
-    return await publish();
+    return await on thread.main publish();
   });
   const result = await worker;
   return result == "computed constructor" ? 0 : 1;

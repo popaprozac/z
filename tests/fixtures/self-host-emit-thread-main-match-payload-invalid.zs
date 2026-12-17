@@ -27,7 +27,7 @@ async function publish(in route: Route): i32 {
 async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
     const route = Route.publish(duplicate("payload"));
-    return await publish(in route);
+    return await on thread.main publish(in route);
   });
   return await worker - 7;
 }

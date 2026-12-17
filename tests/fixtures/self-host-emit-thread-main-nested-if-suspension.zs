@@ -14,7 +14,7 @@ async function publish(value: i32): i32 {
 @thread(main)
 async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
-    return await publish(42);
+    return await on thread.main publish(42);
   });
   return await worker;
 }

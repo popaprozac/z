@@ -49,7 +49,7 @@ async function load(): i32 {
   return selected;
 }
 async function main(): i32 {
-  const worker = thread.spawn(async move (): i32 => { return await load(); });
+  const worker = thread.spawn(async move (): i32 => { return await on thread.main load(); });
   return await worker;
 }`);
       const native = spawnSync(process.execPath, [cli, "self-host-emit", input], {

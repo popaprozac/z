@@ -230,7 +230,9 @@ function runApplication(
         const saveTask = thread.spawn(async move (): Note throws i32 => {
           await delay(1);
           const savedNote = try saveNoteToPath(workerPath, workerNote);
-          await saveStatus.persisted(noteId);
+          await on thread.main using (inout saveStatus) {
+            saveStatus.persisted(noteId);
+          }
           return savedNote;
         });
         const saved = attempt await saveTask;

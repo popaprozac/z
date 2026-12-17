@@ -38,16 +38,16 @@ async function publish(base: i32, route: Route): i32 {
 @thread(main)
 async function main(): i32 {
   const publishedTask = thread.spawn(async (): i32 => {
-    return await publish(20, Route.publish(21));
+    return await on thread.main publish(20, Route.publish(21));
   });
   const adjustedTask = thread.spawn(async (): i32 => {
-    return await publish(
+    return await on thread.main publish(
       40,
       Route.adjust(Adjustment({ amount: 2 }))
     );
   });
   const idleTask = thread.spawn(async (): i32 => {
-    return await publish(42, Route.idle);
+    return await on thread.main publish(42, Route.idle);
   });
   const published = await publishedTask;
   const adjusted = await adjustedTask;

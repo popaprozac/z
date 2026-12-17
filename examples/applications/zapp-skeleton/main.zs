@@ -24,7 +24,7 @@ async function main(): i32 {
 
     // Native work stays on its dedicated worker until the API explicitly hops
     // back to the application's owning executor.
-    return try await publishApplicationStatus(ticket);
+    return try await on thread.main publishApplicationStatus(ticket);
   });
 
   const refreshed = attempt await refresh;

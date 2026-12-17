@@ -38,13 +38,13 @@ async function publish(
 @thread(main)
 async function main(): i32 {
   const increasing = thread.spawn(async (): i32 => {
-    return await publish(40, Direction.increase);
+    return await on thread.main publish(40, Direction.increase);
   });
   const decreasing = thread.spawn(async (): i32 => {
-    return await publish(44, Direction.decrease);
+    return await on thread.main publish(44, Direction.decrease);
   });
   const unchanged = thread.spawn(async (): i32 => {
-    return await publish(42, Direction.unchanged);
+    return await on thread.main publish(42, Direction.unchanged);
   });
   const increased = await increasing;
   const decreased = await decreasing;

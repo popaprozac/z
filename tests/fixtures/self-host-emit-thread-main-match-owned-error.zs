@@ -40,7 +40,7 @@ async function main(): i32 {
   const worker = thread.spawn(async (): i32 throws PublishError => {
     const payload = MatchPayload({ id: 42 });
     const route = Route.fail(move payload);
-    return try await publish(move route);
+    return try await on thread.main publish(move route);
   });
   const result = attempt await worker;
   return match (result) {

@@ -10,7 +10,7 @@ async function publish(value: i32): i32 {
 }
 
 async function invoke(): i32 {
-  return await publish(42);
+  return await on thread.main publish(42);
 }
 
 @thread(main)

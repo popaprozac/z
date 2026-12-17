@@ -31,7 +31,7 @@ async function main(): i32 {
   const worker = thread.spawn(async (): String => {
     const payload = duplicate("owned match payload");
     const route = Route.publish(move payload);
-    return await publish(move route);
+    return await on thread.main publish(move route);
   });
   const result = await worker;
   return result == "owned match payload" ? 0 : 1;

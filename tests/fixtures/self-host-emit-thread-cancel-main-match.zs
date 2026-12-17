@@ -45,7 +45,7 @@ async function main(): i32 {
       message: duplicate("match payload frame"),
     });
     const route = Route.publish(move resource);
-    return await publish(move route);
+    return await on thread.main publish(move route);
   });
   sleep(10);
   await worker.cancel();

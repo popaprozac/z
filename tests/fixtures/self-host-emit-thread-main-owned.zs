@@ -15,7 +15,7 @@ async function publish(value: String): String {
 async function main(): i32 {
   const worker = thread.spawn(async (): String => {
     const payload = duplicate("owned main result");
-    return await publish(move payload);
+    return await on thread.main publish(move payload);
   });
   const value = await worker;
   return i32(value.byteLength) - 17;
