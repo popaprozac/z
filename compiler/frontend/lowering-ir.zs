@@ -115,8 +115,9 @@ import { TextBuffer } from "std/text";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
-import { requireNativeInstanceCopies } from "./native-lowerability.zs";
-import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
+import { foldCompileTimeBranches } from "./comptime.zs";
+import { blockPlacingWorkers, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -43713,6 +43714,22 @@ export function fillDefaultArguments(
     }
     moduleIndex = moduleIndex + 1;
   }
+}
+
+// Every emitting command runs these after checking and before lowering, in
+// this order: the build mode folds `build.<fact>` reads and `if comptime`
+// branches and turns awaited hops into placed calls, placing workers become
+// blocks, lowerability is validated, and left-off default arguments are
+// filled in.
+export function prepareCheckedModules(
+  inout modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  release: boolean
+): void throws ModuleResolveError {
+  foldCompileTimeBranches(inout modules, graph, release);
+  blockPlacingWorkers(inout modules);
+  try validateNativeLowerability(modules, graph);
+  fillDefaultArguments(inout modules, graph);
 }
 
 function fillProgramDefaultArguments(

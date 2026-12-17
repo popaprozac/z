@@ -4094,6 +4094,32 @@ test("runs a worker frame awaiting a function with a placed call", () => {
   }
 });
 
+test("hops a worker's `await` and `task` of a `@thread(main)` function to main", () => {
+  // self-host-emit runs the same post-check step as the driver, which turns
+  // these awaited calls into hops.
+  const input = resolve(projectRoot, "tests/fixtures/self-host-emit-awaited-hop.zs");
+  const emission = spawnSync(process.execPath, [cli, "self-host-emit", input], {
+    encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(emission.status, 0, emission.stderr);
+  assert.match(emission.stdout, /z_stage1_async_hop_start\(task->executor, /);
+  const directory = mkdtempSync("/tmp/z-self-host-emit-awaited-hop-");
+  try {
+    const executable = resolve(directory, "program");
+    const compilation = spawnSync(
+      "clang",
+      ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-", "-o", executable],
+      { encoding: "utf8", input: emission.stdout },
+    );
+    assert.equal(compilation.status, 0, compilation.stderr);
+    const execution = spawnSync(executable, [], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+    assert.equal(execution.status, 0, execution.stderr);
+    assert.equal(execution.stdout, "result 11121314\n");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 240_000);
+
 test("joins and cancels hopped work without racing the executor that reports it", () => {
   // A worker freed a hop whose completion the main executor had reported but
   // the worker had not yet drained (abort at executor teardown), and a hop's
