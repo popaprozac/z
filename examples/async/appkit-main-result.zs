@@ -26,9 +26,7 @@ async function main(): i32 {
   const work = thread.spawn((): String => buildStatus());
   const status = await work;
 
-  await on thread.main using (in app, in status) {
-    publishStatus(app, status);
-  }
+  publishStatus(app, status);
 
   return 0;
 }

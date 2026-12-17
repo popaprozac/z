@@ -72,6 +72,11 @@ function observeSwiftCallback(updates: TaskScope): void {
 }
 
 @thread(main)
+async function calculateOnMain(value: i32): i32 {
+  return await Swift.ZSwiftMainActorWorker.calculate(value);
+}
+
+@thread(main)
 async function main(): i32 {
   const applicationValue = new Application({
     state: Mutex(ApplicationState({ observed: 0 })),
@@ -81,9 +86,7 @@ async function main(): i32 {
 
   const value = await Swift.ZSwiftBackgroundWorker.calculate(40);
   const mainActorWork = thread.spawn(async (): i32 => {
-    return await on thread.main {
-      select await Swift.ZSwiftMainActorWorker.calculate(40);
-    };
+    return await calculateOnMain(40);
   });
   const mainActorValue = await mainActorWork;
   const checked = attempt await Swift.ZSwiftBackgroundWorker.calculateChecked(
@@ -108,13 +111,11 @@ async function main(): i32 {
       select 0;
     }
   };
-  await on thread.main {
-    const label = AppKit.NSTextField.alloc().initWithFrame(
-      AppKit.NSMakeRect(0.0, 0.0, 240.0, 24.0)
-    );
-    label.sizeToFit();
-    console.log(value);
-  }
+  const label = AppKit.NSTextField.alloc().initWithFrame(
+    AppKit.NSMakeRect(0.0, 0.0, 240.0, 24.0)
+  );
+  label.sizeToFit();
+  console.log(value);
   const cancelled = task Swift.ZSwiftBackgroundWorker.calculateDelayed(1);
   await delay(1);
   await cancelled.cancel();
