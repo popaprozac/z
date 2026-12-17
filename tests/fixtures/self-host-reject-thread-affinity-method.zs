@@ -7,18 +7,22 @@ struct State {
 
 class Application {
   readonly state: Mutex<State>;
-  published: i32 on thread.main;
 
-  function publishedValue(): i32 on thread.main {
+  @thread(main)
+  published: i32;
+
+  @thread(main)
+  function publishedValue(): i32 {
     return this.published;
   }
 }
 
 const application = Once<Application>();
 
+@thread(main)
 function initializeApplication(
   value: Application
-): OnceLifetime<Application> on thread.main {
+): OnceLifetime<Application> {
   return application.initialize(move value);
 }
 
@@ -26,7 +30,8 @@ function currentApplication(): Application {
   return application.get();
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const lifetime = initializeApplication(new Application({
     state: Mutex(State({ value: 42 })),
     published: 7,

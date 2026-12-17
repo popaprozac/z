@@ -3,13 +3,17 @@ import { thread } from "std/thread";
 
 export class Application {
   value: i32;
-  marker: i32 on thread.main;
 
-  function increment(inout this): void on thread.main {
+  @thread(main)
+  marker: i32;
+
+  @thread(main)
+  function increment(inout this): void {
     this.value = this.value + 1;
   }
 
-  function read(): i32 on thread.main {
+  @thread(main)
+  function read(): i32 {
     return this.value;
   }
 }

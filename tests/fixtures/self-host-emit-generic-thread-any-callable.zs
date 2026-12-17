@@ -4,7 +4,7 @@ struct Invocation {
   value: i32;
 }
 
-type Handler = (in invocation: Invocation) => i32 on thread.any;
+type Handler = @thread(any) (in invocation: Invocation) => i32;
 
 trait Service {
   function invoke(in invocation: Invocation): i32;

@@ -9,26 +9,29 @@ export struct LifecycleError {
 }
 
 export trait Lifecycle {
+  @thread(main)
   function start(in context: Context): void
-    throws LifecycleError on thread.main;
+    throws LifecycleError;
 }
 
-export type LifecycleHook = (
+export type LifecycleHook = @thread(main) (
   in context: Context
-) => Result<void, LifecycleError> on thread.main;
+) => Result<void, LifecycleError>;
 
 export readonly class LifecycleAdapter {
   hook: LifecycleHook;
 
+  @thread(main)
   function invoke(in context: Context): Result<void, LifecycleError>
-    on thread.main {
+ {
     return this.hook(in context);
   }
 }
 
+@thread(main)
 export function adapt<T: Lifecycle>(
   service: T
-): LifecycleAdapter on thread.main {
+): LifecycleAdapter {
   const hook: LifecycleHook = move (
     in context: Context
   ): Result<void, LifecycleError> => attempt service.start(in context);

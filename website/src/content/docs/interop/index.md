@@ -118,18 +118,20 @@ compiler cannot prove yet. Values crossing back into ordinary Z remain checked.
 It is useful for exploration and narrow gaps, but it is not a reusable safety
 contract.
 
-## 4. Isolate native source with `raw`
+## 4. Isolate native source with `@raw`
 
 ```z
-const status = raw c using (): i32 {
+@raw(c)
+function vendorStatus(): i32 {
   return vendor_expression_macro(42);
-};
+}
 ```
 
-`raw c`, `raw cpp`, and `raw objc` leave Z's type system inside the block. The
-native compiler resolves the source; `using` defines the audited boundary for Z
-values entering it. Raw blocks are the last resort for constructs that cannot
-yet be represented by the checked importer.
+`@raw(c)`, `@raw(cpp)`, and `@raw(objc)` leave Z's type system inside the
+function body. The native compiler resolves the source; the function's
+parameters define the audited boundary for Z values entering it. Raw functions
+are the last resort for constructs that cannot yet be represented by the
+checked importer.
 
 ## What the tiers protect
 
@@ -138,7 +140,7 @@ yet be represented by the checked importer.
 | Header import | Direct ABI-checked access | Only ordinary Z code |
 | `.zd` | Reusable checked semantic contract | Accuracy of non-ABI facts |
 | `unsafe` | Local typed assertion | The proof at that site |
-| `raw` | Full native-language escape | The entire native block and boundary |
+| `@raw` | Full native-language escape | The entire native body and its signature |
 
 Z's interop thesis is not that native APIs need no modeling. It is that the
 header remains the ABI truth, missing semantics are additive and reusable, and

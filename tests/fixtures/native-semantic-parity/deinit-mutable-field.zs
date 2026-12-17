@@ -7,7 +7,9 @@ struct Backend {
     console.log(`${this.handle}`);
     this.handle = 0;
   }
-  deinit on thread.any { console.log(`${this.handle}`); }
+
+  @thread(any)
+  deinit { console.log(`${this.handle}`); }
 }
 
 struct Owner {
@@ -17,7 +19,9 @@ struct Owner {
 
 struct TransferableOwner {
   backend: Backend;
-  deinit on thread.any { this.backend.release(); }
+
+  @thread(any)
+  deinit { this.backend.release(); }
 }
 
 class SharedOwner {

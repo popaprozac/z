@@ -1,7 +1,7 @@
 import { thread } from "std/thread";
 
 type AsyncHandler =
-  async (in value: i32) => i32 on thread.any;
+  @thread(any) async (in value: i32) => i32;
 
 struct HandlerSlot {
   handler: AsyncHandler;

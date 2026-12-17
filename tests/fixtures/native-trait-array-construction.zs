@@ -26,16 +26,19 @@ function square(side: i32): Square {
   return Square({ side });
 }
 
-trait Piece on thread.main {
+@thread(main)
+trait Piece {
   function size(): i32;
 }
 
-struct Text on thread.main implements Piece {
+@thread(main)
+struct Text implements Piece {
   value: String;
   function size(): i32 { return 1; }
 }
 
-struct Column on thread.main implements Piece {
+@thread(main)
+struct Column implements Piece {
   children: Array<Piece>;
   function size(): i32 {
     let total: i32 = 0;

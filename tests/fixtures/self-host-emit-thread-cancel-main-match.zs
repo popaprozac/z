@@ -23,7 +23,8 @@ function identity(route: Route): Route {
   return route;
 }
 
-async function publish(route: Route): i32 on thread.main {
+@thread(main)
+async function publish(route: Route): i32 {
   match (identity(route)) {
     publish(staged) => {
       console.log("entered match main segment");
@@ -37,7 +38,8 @@ async function publish(route: Route): i32 on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
     const resource = MatchFrameResource({
       message: duplicate("match payload frame"),

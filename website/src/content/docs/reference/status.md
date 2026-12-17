@@ -193,7 +193,7 @@ production or compatibility-sensitive use.
   ordinary reusable async free function whose heap-owned frame advances through
   two awaited children. Parameters and owned locals remain stable across both
   joins and cancellation follows the active child. The second join may be an
-  explicit `await on thread.main publish(value)` call after an ordinary service
+  `await publish(value)` hop to a `@thread(main)` function after an ordinary service
   method await; borrowed value parameters are addressed from stable parent-frame
   storage rather than a transient poll-stack alias. Imported `TaskScope` and
   `TaskControl` identities are canonical across modules; aggregate field copies
@@ -210,9 +210,9 @@ production or compatibility-sensitive use.
   owns a serial fallback executor on the current thread; it does not create an
   OS thread. Z Notes now runs this complete path through the standalone native
   driver without a Stage 0 override. A class field may hold the scope, whether
-  passed in or made by the constructor, and an `await on thread.main using
-  (in ...)` block may lend it on. An operation scheduled from main may capture
-  a function value typed `on thread.main`, and a `schedule` call may discard
+  passed in or made by the constructor, and an awaited `@thread(main)` call may
+  borrow it with an `in` parameter. An operation scheduled from main may capture
+  a function value typed `@thread(main)`, and a `schedule` call may discard
   its `TaskControl`. Dropping the last reference to an unclosed scope cancels
   its operations and, on its own thread outside its own work, joins them.
 - The native launch-listener prerequisite now retains a `TaskScope` captured by

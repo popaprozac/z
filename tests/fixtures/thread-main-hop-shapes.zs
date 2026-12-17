@@ -41,7 +41,7 @@ async function run(operation: Publish): i32 {
 @thread(main)
 async function settled(): i32 {
   let total: i32 = 0;
-  total = await on thread.main settle(4);
+  total = await settle(4);
   return total;
 }
 

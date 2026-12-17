@@ -5,13 +5,14 @@ import { importedAdd } from "./named-callable-library.zs";
 struct Counter { value: i32; }
 type Handler = (inout counter: Counter, delta: i32) => i32;
 type Unary = (value: i32) => i32;
-type SharedUnary = (value: i32) => i32 on thread.any;
+type SharedUnary = @thread(any) (value: i32) => i32;
 function add(inout counter: Counter, delta: i32): i32 {
   counter.value = counter.value + delta;
   return counter.value;
 }
 function increment(value: i32): i32 { return value + 1; }
-function sharedIncrement(value: i32): i32 on thread.any { return value + 1; }
+@thread(any)
+function sharedIncrement(value: i32): i32 { return value + 1; }
 function install(handler: Handler, inout counter: Counter): i32 { return handler(inout counter, 2); }
 function apply(handler: Unary, value: i32): i32 { return handler(value); }
 function applyInline(handler: (value: i32) => i32): i32 { return handler(41); }

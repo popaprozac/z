@@ -26,7 +26,7 @@ The example combines the four framework foundations:
    capabilities cannot treat two lookups as unrelated objects.
 2. `Mutex<RuntimeState>` makes selected state readable and writable from a
    worker without making the whole class freely mutable.
-3. `status: String on thread.main` makes presentation and lifecycle
+3. A `@thread(main)` `status: String` field makes presentation and lifecycle
    main-bound. The worker cannot read or write it directly.
 4. `thread.spawn(async ...)` performs blocking native work on a dedicated
    worker, then `try await on thread.main publishApplicationStatus(ticket)`

@@ -214,7 +214,7 @@ function inspect(in path: String, in sourcePath: String, in mode: String, in pla
       // A caller assembling its own unchecked graph cannot accidentally get
       // an ordinary Z ARC class from a native subclass declaration either.
       const detachedSource = ModuleSource({ path: "unlinked.zs", source:
-        "class Probe extends MissingBase on thread.main { constructor() { super.init(); } } function main(): i32 { return 0; }",
+        "@thread(main) class Probe extends MissingBase { constructor() { super.init(); } } function main(): i32 { return 0; }",
         packageSpecifiers: Array<String>(),
       });
       const detached = match (attempt parseModule(detachedSource)) {

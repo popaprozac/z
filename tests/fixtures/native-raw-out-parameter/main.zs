@@ -1,6 +1,7 @@
 import console from "std/console";
 
-function step(in left: i32, inout right: i32, out output: i32): i32 = raw c {
+@raw(c)
+function step(in left: i32, inout right: i32, out output: i32): i32 {
   *right += *left;
   *output = *right * 2;
   return *output + 1;

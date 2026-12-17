@@ -10,17 +10,19 @@ readonly struct WorkRequest {
 }
 
 type WorkOutcome = Result<i32, WorkError>;
-type WorkOperation = async () => WorkOutcome on thread.main;
+type WorkOperation = @thread(main) async () => WorkOutcome;
 
 struct WorkBackend {
   operation: WorkOperation;
 }
 
-async function produce(): i32 throws WorkError on thread.main {
+@thread(main)
+async function produce(): i32 throws WorkError {
   return 42;
 }
 
-class WorkState on thread.main {
+@thread(main)
+class WorkState {
   backend: WorkBackend;
 
   async function read(): i32 throws WorkError {
@@ -32,7 +34,8 @@ class WorkState on thread.main {
   }
 }
 
-async function main(): i32 throws WorkError on thread.main {
+@thread(main)
+async function main(): i32 throws WorkError {
   const operation: WorkOperation = async () => attempt await produce();
   const state = new WorkState({ backend: WorkBackend({ operation }) });
   const title = "Notification";

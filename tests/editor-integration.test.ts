@@ -190,7 +190,7 @@ test("keeps service-style callable registries clean across diagnostics, hover, c
       failure String,
     }
     export type Handler =
-      (in invocation: Invocation) => Outcome on thread.any;
+      @thread(any) (in invocation: Invocation) => Outcome;
     export struct Registry { handlers: Map<String, Handler>; }
     export function createRegistry(): Registry {
       return Registry({ handlers: Map<String, Handler>() });
@@ -207,7 +207,8 @@ test("keeps service-style callable registries clean across diagnostics, hover, c
     import { Map } from "std/collections";
     import { thread } from "std/thread";
 
-    function invokeAny(in invocation: Invocation): Outcome on thread.any {
+    @thread(any)
+    function invokeAny(in invocation: Invocation): Outcome {
       return Outcome.success(copy invocation.method);
     }
 
@@ -439,7 +440,8 @@ test("keeps package diagnostics and definitions available past native-only async
       return;
     }
 
-    function nativeMarker(): i32 = raw c {
+    @raw(c)
+    function nativeMarker(): i32 {
       return 42;
     }
 

@@ -3,7 +3,8 @@ import complete from "./objc-subclass.h";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class Reader extends complete.ZSubclassFixture on thread.main {
+@thread(main)
+class Reader extends complete.ZSubclassFixture {
   constructor() { super.initWithValue(0); }
   function observe(in object: complete.ZSubclassFixture): i32 as "observe:" {
     return object.value();

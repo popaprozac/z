@@ -5,7 +5,8 @@
 import console from "std/console";
 import { thread } from "std/thread";
 
-function sleepMs(ms: i32): void = raw c {
+@raw(c)
+function sleepMs(ms: i32): void {
   struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
   nanosleep(&t, 0);
 }

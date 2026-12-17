@@ -136,7 +136,7 @@ test("keeps field storage spelling consistent across C backends without changing
     assert.equal(cFieldName(name), name);
   }
   assert.throws(() => compileToC("struct Item { _z_field_signed: i32; }", "reserved-field.zs"), /reserved for compiler-generated storage/);
-  assert.throws(() => compileToC("export c struct Item { signed: i32; }", "public-field.zs"), /not a valid public C identifier/);
+  assert.throws(() => compileToC("@abi(c)\nexport struct Item { signed: i32; }", "public-field.zs"), /not a valid public C identifier/);
 });
 import type {
   ForeignFunctionDeclaration,
@@ -2858,7 +2858,9 @@ test("keeps linked module identities out of source-facing diagnostics", () => {
 
       export class Application {
         readonly name: String;
-        status: i32 on thread.main;
+
+        @thread(main)
+        status: i32;
       }
 
       export struct Status {
@@ -4133,8 +4135,10 @@ test("borrows disjoint fixed-layout value-struct fields independently", () => {
   check(asyncProjection, "projected-async-inout.zs");
   const asyncProjectionRejections: Array<[string, string, RegExp]> = [
     [
-      "await increment(inout point.x);",
-      "await on thread.main increment(inout point.x);",
+      "async function main(): i32 {",
+      "@thread(main)\n    async function incrementOnMain(inout value: i32): void { value = value + 1; }\n"
+        + "    async function work(): void {\n      let point = Point({ x: 40 });\n      await incrementOnMain(inout point.x);\n    }\n"
+        + "    async function main(): i32 {",
       /a projected field borrow cannot cross to another executor/,
     ],
     [

@@ -10,10 +10,11 @@ struct ReturnResource {
   }
 }
 
+@thread(main)
 async function selectValue(
   limit: i32,
   beforeWait: boolean
-): i32 on thread.main {
+): i32 {
   let current = 0;
   while (current < limit) {
     current = current + 1;
@@ -25,7 +26,8 @@ async function selectValue(
   return 0;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const immediateWorker = thread.spawn(async (): i32 => {
     return await on thread.main selectValue(4, true);
   });

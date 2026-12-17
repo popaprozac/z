@@ -1,15 +1,18 @@
 import Foundation from "Foundation/Foundation.h";
 import console from "std/console";
 
-function nativeLength(in text: Foundation.NSString): i32 = raw objc {
+@raw(objc)
+function nativeLength(in text: Foundation.NSString): i32 {
   return (int32_t)text.length;
 }
 
-function readCount(in value: i32): i32 = raw c {
+@raw(c)
+function readCount(in value: i32): i32 {
   return *value;
 }
 
-function increment(inout value: i32): void = raw c {
+@raw(c)
+function increment(inout value: i32): void {
   *value += 1;
 }
 

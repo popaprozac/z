@@ -208,7 +208,7 @@ the same cross-module stability reason as an exported constant.
 
 `internal` governs Z package visibility; it has no direct C spelling and is not
 a native-code security boundary. A function cannot be both `internal` and
-`export c`: only an explicit `export c function` becomes a supported C entry
+`@abi(c)`: only an explicit `@abi(c)` function becomes a supported C entry
 point or appears in the generated consumer header. Public C wrappers may call
 internal Z operations, which keeps implementation details behind the checked
 ABI boundary. If a non-exported C-layout type is reachable through a public C
@@ -234,13 +234,15 @@ introducing module initialization order:
 import { Once, OnceState } from "std/sync";
 import { thread } from "std/thread";
 
-class Application on thread.main {
+@thread(main)
+class Application {
   readonly name: String;
 }
 
 const application = Once<Application>();
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   if (application.state() != OnceState.empty) return 1;
   const value = new Application({ name: "Notes" });
   const lifetime = application.initialize(move value);
@@ -323,8 +325,9 @@ const work = thread.spawn((): i32 => {
 ```
 
 A worker may carry a whole-class-isolated identity opaquely and use it only
-after explicit main placement. Natively, the worker may also hop its methods
-and field reads with `await`, and use its `@thread(any)` members directly (see
+as an argument to a `@thread(main)` function it calls with `await`. Natively,
+the worker may also hop its methods and field reads with `await`, and use its
+`@thread(any)` members directly (see
 [Task, TaskScope, and TaskControl](#task-taskscope-and-taskcontrol)). A
 mixed-affinity class can expose readonly
 thread-safe metadata and synchronized methods directly while its main-only
@@ -361,7 +364,7 @@ scope. This is an ordering contract, not a use-after-free race.
 
 Compiler-proven shareable ARC classes are also supported: readonly state and
 `Mutex<T>`-protected mutable state use the existing thread-shareability rules.
-Custom cleanup must be checked with `deinit on thread.any`. For these payloads,
+Custom cleanup must be checked with `@thread(any) deinit`. For these payloads,
 initialization and guard cleanup can run on any registered thread. A
 `OnceLifetime<T>` remains move-only but may be transferred to another thread.
 No reset, replacement, or lazy initialization is introduced.
@@ -374,7 +377,8 @@ struct Registry { count: usize; }
 class Engine { readonly registry: Mutex<Registry>; }
 const engine = Once<Engine>();
 
-function start(): OnceLifetime<Engine> on thread.any {
+@thread(any)
+function start(): OnceLifetime<Engine> {
   return engine.initialize(new Engine({
     registry: Mutex(Registry({ count: 0 }))
   }));
@@ -570,48 +574,36 @@ endpoints remain future work. The first tier requires direct
 `await receiver.receive()` rather than creating a separate child task for a
 unique receive operation.
 
-`export c function` adds a stable C ABI entry point without removing the
-ordinary Z export:
-
-```z
-export c function z_math_add(left: i32, right: i32): i32 {
-  return left + right;
-}
-```
-
-Z callers import and call `z_math_add` normally. Native consumers use the exact
-source name from the generated header. `c struct` independently guarantees
-target C field layout while retaining ordinary Z value semantics:
-
-```z
-c struct Point {
-  x: f64;
-  y: f64;
-}
-```
-
-c enums add a mandatory scalar representation and retain exhaustive matching:
-
-```z
-c enum Status: i32 {
-  ready,
-  stopped,
-}
-```
-
-`@abi(c)` written before the declaration means the same as the `c` modifier,
-for a function, struct, or enum. A declaration uses one spelling, not both:
+`@abi(c)` on an exported function adds a stable C ABI entry point without
+removing the ordinary Z export:
 
 ```z
 @abi(c)
 export function z_math_add(left: i32, right: i32): i32 {
   return left + right;
 }
+```
 
+Z callers import and call `z_math_add` normally. Native consumers use the exact
+source name from the generated header. `@abi(c)` on a struct independently
+guarantees target C field layout while retaining ordinary Z value semantics:
+
+```z
 @abi(c)
 struct Point {
   x: f64;
   y: f64;
+}
+```
+
+On an enum, `@abi(c)` adds a mandatory scalar representation and retains
+exhaustive matching:
+
+```z
+@abi(c)
+enum Status: i32 {
+  ready,
+  stopped,
 }
 ```
 
@@ -705,9 +697,9 @@ cleanup and end only the current test; the runner continues with later tests.
 Cleanup-bearing expression results must be bound before they are checked, and
 tests do not gain an implicit source-level `throws` channel.
 
-`test "name" on thread.main { ... }` makes the body main-thread code, so it may
-use main-thread classes, functions, and callables. `on thread.main` is the only
-executor a test accepts, and only the native compiler parses it.
+`@thread(main)` before `test "name" { ... }` makes the body main-thread code, so
+it may use main-thread classes, functions, and callables. `main` is the only
+thread a test accepts, and only the native compiler parses it.
 
 Ordinary builds exclude test declarations and their helper machinery
 completely. `z test <file.zs>` discovers the tests in that module and its
@@ -1707,9 +1699,10 @@ type states the stronger contract explicitly:
 import { thread } from "std/thread";
 
 type Handler =
-  (in message: Message) => i32 throws RouteError on thread.any;
+  @thread(any) (in message: Message) => i32 throws RouteError;
 
-function route(in message: Message): i32 throws RouteError on thread.any {
+@thread(any)
+function route(in message: Message): i32 throws RouteError {
   return message.value;
 }
 
@@ -1717,7 +1710,7 @@ const offset = new Offset({ value: 20 });
 const handler: Handler = move (in message) => message.value + offset.value;
 ```
 
-`on thread.any` does not create a thread, schedule work, or hop executors. It
+`@thread(any)` does not create a thread, schedule work, or hop executors. It
 is a semantic promise that the callable may be invoked concurrently wherever
 its owner is valid. Z therefore uses atomic ownership for a capturing closure's
 environment and recursively checks every capture. The first tier accepts
@@ -1733,9 +1726,10 @@ ownership proof.
 A stored callable may instead preserve main-executor isolation:
 
 ```z
-type LifecycleOperation = () => i32 on thread.main;
+type LifecycleOperation = @thread(main) () => i32;
 
-function prepareWindow(): i32 on thread.main {
+@thread(main)
+function prepareWindow(): i32 {
   return 42;
 }
 
@@ -1743,19 +1737,22 @@ struct LifecycleEntry {
   start: LifecycleOperation;
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const operation: LifecycleOperation = prepareWindow;
   const entry = LifecycleEntry({ start: operation });
   return entry.start() - 42;
 }
 ```
 
-`on thread.main` also does not schedule or hop. It preserves the proof required
-to construct, invoke, store, and destroy the callable environment. Aggregates
-containing such a callable inherit main lifecycle affinity. A `thread.any`
-callable may satisfy a `thread.main` destination, but a main-only callable
-cannot be weakened to an ordinary executor-local type or transferred to a
-worker. Contextually typed `move` closures receive main proof in their bodies,
+`@thread(main)` on a function type also schedules nothing by itself. It
+preserves the proof required to construct, invoke, store, and destroy the
+callable environment; an off-main async caller hops the call with `await`, as
+for a `@thread(main)` function. Aggregates containing such a callable inherit
+main lifecycle affinity. A `@thread(any)` callable may satisfy a
+`@thread(main)` destination, but a main-only callable cannot be weakened to an
+ordinary executor-local type or transferred to a worker, except natively as an
+opaque capture. Contextually typed `move` closures receive main proof in their bodies,
 so they may safely capture and use main-isolated state.
 
 Stored async operations use the same function-type shape with an explicit
@@ -1763,9 +1760,9 @@ Stored async operations use the same function-type shape with an explicit
 
 ```z
 type AsyncHandler =
-  async (in invocation: ServiceInvocation) => ServiceOutcome
+  @thread(any) async (in invocation: ServiceInvocation) => ServiceOutcome
   throws ServiceError
-  on thread.any;
+;
 
 const handler: AsyncHandler = async move (in invocation) => {
   return try await dispatch(in invocation);
@@ -1784,7 +1781,7 @@ A bare call is rejected because it would neither acknowledge nor own the async
 work. `async`, parameter capabilities, `throws`, and the executor contract are
 all part of the callable type; a synchronous closure cannot silently satisfy an
 async destination. Capturing async closures own their environment through ARC,
-and `on thread.any` applies the same recursive shareability proof used by
+and `@thread(any)` applies the same recursive shareability proof used by
 synchronous callables.
 
 The executable Stage 0 stored-async tier accepts contextually typed async
@@ -1893,7 +1890,7 @@ the method completes or cancellation finishes unwinding the child.
 The expression body may retain a fallible child as an ordinary result:
 
 ```z
-type Operation = async () => Result<Value, OperationError> on thread.main;
+type Operation = @thread(main) async () => Result<Value, OperationError>;
 
 const operation: Operation = async () =>
   attempt await loadValue();
@@ -2229,7 +2226,9 @@ import { thread } from "std/thread";
 
 struct Resource {
   descriptor: i32;
-  deinit on thread.any {
+
+  @thread(any)
+  deinit {
     closeDescriptor(this.descriptor);
   }
 }
@@ -2245,7 +2244,7 @@ The annotation adds no scheduling or lock: cleanup runs once, synchronously on
 the thread releasing the final owner. It permits uniquely owned resources to
 move across threads and participate in `Mutex<T>` ownership. A class still
 needs a deeply readonly/shareable graph for shared cross-thread identity;
-`deinit on thread.any` alone does not make a mutable class shareable. Move-only
+`@thread(any) deinit` alone does not make a mutable class shareable. Move-only
 values remain move-only. As with ordinary cleanup, the body cannot suspend or
 propagate errors, and native superclass destruction cannot be opted into this
 contract.
@@ -2402,7 +2401,7 @@ struct Runtime {
 - `cold function` runs rarely: it stays out of line, apart from the hot code,
   and is optimized for size rather than speed.
 
-Neither applies to `main`, an `export c` function, a raw native body, or an
+Neither applies to `main`, an `@abi(c)` function, a `@raw` function, or an
 async function, and one function takes at most one of them. They change only
 where code goes, never what it does.
 
@@ -2822,36 +2821,7 @@ rules treat the statement as an ordinary `if`. Once checking passes, the
 compiler keeps only the live branch: native lowering and C emission never see
 the other. The build mode is part of the build cache key.
 
-At module scope, `if comptime` chooses imports and declarations:
-
-```zs
-import { target } from "std/target";
-
-if comptime (target.windows) {
-  export { WindowsHost as Host } from "./windows/host.zs";
-} else if comptime (target.linux) {
-  export { LinuxHost as Host } from "./linux/host.zs";
-} else {
-  export { MacHost as Host } from "./macos/host.zs";
-}
-```
-
-The live branch's items behave as if written at top level, and the other
-branches are dropped as soon as the module is parsed: their imports never
-resolve, so a file or C header that exists only on another platform is never
-opened, and their declarations are never checked. A branch holds only what
-module scope may hold, and chains may nest. `export` and `internal` go on the
-declarations inside a branch, not on the block. A plain `if` at module scope
-is a syntax error.
-
-A module-level condition is decided when the module loads, before its imports
-resolve. It may use target facts, `true`, `false`, boolean constants of the
-same module that these decide, and the forms above; build facts and imported
-constants are `Z0620`. A constant declared inside a chain counts only once
-that chain keeps it: a later chain may read it, an earlier one may not. Every
-condition in a chain is checked, so a misspelled fact in another platform's
-branch is reported on this one.
-
+`if comptime` is a statement inside function bodies. At module scope,
 `@if(condition)` before a declaration keeps it only where the condition holds.
 It goes on imports, re-exports, module constants, type aliases, functions,
 classes, structs, traits, enums, and on the fields and methods of a class or
@@ -2872,22 +2842,33 @@ export const SEPARATOR: String = "\\";
 
 export class Window {
   title: String;
+
   @if(target.windows)
   hwnd: i64;
+
   @if(!target.windows)
   surface: i32;
 }
 ```
 
-The condition follows the module-level rules above, and a dropped declaration
-or member is handled like a dead branch: its imports never resolve, and its
-types and body are never checked. There is no `else`; a fallback writes out its
-condition. Two kept declarations with the same name are a duplicate binding or
-member, and a name no platform keeps is missing where it is imported. A group
-of platform-only declarations can live in its own file, chosen by one `@if`
-import or re-export. Inside a function body, choose with `if comptime`. `@if`
-cannot go on a constructor, a `deinit` block, a trait requirement, a type, an
-`if comptime` block, or a file. Only the native compiler accepts `@if`.
+A dropped declaration or member is removed as soon as the module is parsed:
+its imports never resolve, so a file or C header that exists only on another
+platform is never opened, and its types and body are never checked. There is
+no `else`; a fallback writes out its condition. Two kept declarations with the
+same name are a duplicate binding or member, and a name no platform keeps is
+missing where it is imported. A group of platform-only declarations can live in
+its own file, chosen by one `@if` import or re-export. A plain `if` at module
+scope is a syntax error.
+
+A module-level condition is decided when the module loads, before its imports
+resolve. It may use target facts, `true`, `false`, boolean constants of the
+same module that these decide, and the forms above; build facts and imported
+constants are `Z0620`. A constant marked `@if` counts only where its condition
+keeps it: a later condition may read it, an earlier one may not. Every
+condition is checked, so a misspelled fact in another platform's condition is
+reported on this one. `@if` cannot go on a constructor, a `deinit` block, a
+trait requirement, a type, an `if comptime` statement, or a file. Only the
+native compiler accepts `@if`.
 
 Stage 0 does not implement compile-time conditions: it reports `comptime` as a
 syntax error and `std/build` and `std/target` as unknown standard modules.
@@ -3982,7 +3963,7 @@ for (const child of children) { total = total + child.measure(width); }
 - Every non-static requirement without type parameters can be called. `inout
   this` needs a `let` binding, `move this` consumes the trait value, and a
   throwing requirement is called with `try` or `attempt`.
-- A trait value does not cross threads. `trait View on thread.main` binds every
+- A trait value does not cross threads. `@thread(main) trait View` binds every
   requirement to the main thread; an implementor bound to `thread.main` becomes
   a value only of such a trait.
 - A generic trait instance is its own trait type. `Source<i32>` holds
@@ -4181,14 +4162,15 @@ known implementation, not to the structural function type.
 The same proof carries executor isolation. A closure literal passed to a proven
 non-escaping callback parameter runs only during the call, on the caller's
 executor, so its body receives the caller's executor proof. A thread-free helper
-can therefore take a callback from `on thread.main` code that uses main-isolated
+can therefore take a callback from `@thread(main)` code that uses main-isolated
 state:
 
 ```z
 function measure(in run: () => i32): i32 { return run(); }
 
-function render(in box: Box): i32 on thread.main {
-  return measure(move (): i32 => box.get()); // Box is `on thread.main`
+@thread(main)
+function render(in box: Box): i32 {
+  return measure(move (): i32 => box.get()); // Box is `@thread(main)`
 }
 ```
 
@@ -4292,9 +4274,7 @@ Nested closures forward free captures automatically:
 const save = move (): void => {
   const control = scope.schedule(thread.main, async move (): void => {
     const worker = thread.spawn(async move (): void => {
-      await on thread.main {
-        presenter.saved();
-      }
+      await presenter.saved();
     });
     await worker;
   });
@@ -4305,9 +4285,8 @@ const save = move (): void => {
 `presenter` is captured through every intervening closure without relay
 bindings. Each boundary still applies its own rules: borrowed closures cannot
 escape, escaping closures require `move`, native-thread captures must be
-transferable, and executor-isolated identity remains opaque outside its
-executor placement. Parameters and locals in an intervening closure shadow
-outer names normally.
+transferable, and executor-isolated identity remains opaque off its executor.
+Parameters and locals in an intervening closure shadow outer names normally.
 
 ## Strings and console
 
@@ -4589,7 +4568,7 @@ beside an application; it does not expose the compiler host's executable.
 `process.args()` and `process.executablePath()` currently require an executable
 target, because only Z `main` receives and installs the process argument vector.
 Static and shared libraries receive a source diagnostic; their host should pass
-required arguments through an explicit `export c function` until an embedding
+required arguments through an explicit `@abi(c)` function until an embedding
 argument contract is designed.
 
 `z run file.zs -- one two` forwards `one` and `two` to the native program.
@@ -4673,7 +4652,7 @@ scope with no `select` has none and succeeds by reaching its end, giving
 `Result<void, E>`. `E` is the error type of the binding's annotation, or the
 first `try` or `throw` in the scope decides it, and every other one must
 agree. Something in the scope must be able to fail. `return` still exits the
-function. A `try` in a closure or placed block inside the scope belongs to
+function. A `try` in a closure inside the scope belongs to
 that body, and an attempted scope inside another catches its own failures.
 The enclosing function needs no error type of its own, and a `try` outside
 the scope still propagates to it. Only the native compiler implements the
@@ -4730,7 +4709,7 @@ that was not closed, such as one held in a class field, cancels it: every
 accepted operation is cancelled, and the thread that dropped it waits for them
 to finish. Dropped by one of its own operations or from another thread, the
 scope cancels its operations without waiting; they unwind where they run. In a
-program that awaits work `on thread.main`, a scope made on the main thread
+program that awaits work on `thread.main`, a scope made on the main thread
 outside an async function runs on the main thread's one executor: waiting for
 it also runs work other threads post to main, and a drop from inside any
 main-thread operation cancels without waiting.
@@ -4810,9 +4789,7 @@ const fallible = thread.spawn(move (): i32 throws CalculationError => {
 const result = attempt await fallible;
 
 const threadAffine = thread.spawn(async move (): i32 throws CalculationError => {
-  const value = try await on thread.main: i32 throws CalculationError {
-    select try await calculateForMain(input);
-  };
+  const value = try await calculateForMain(input); // a @thread(main) function
   return value;
 });
 const published = try await threadAffine;
@@ -4822,12 +4799,12 @@ This is distinct from keyword `task`: `task operation()` schedules an async
 child on the current executor, while `thread.spawn(operation)` starts exactly
 one OS thread. A synchronous closure runs once; an explicitly `async` closure
 owns a private executor bound to that worker, may suspend, and resumes on the
-same worker after `await on thread.main`. Child `task` operations inherit the
+same worker after an awaited hop to main. Child `task` operations inherit the
 worker executor. The transfer classifier copies recursively cleanup-free
 values, moves unique owners, and retains deeply readonly ARC class identity
 atomically. A main-isolated Z class, or natively a `@thread(main)` function
-value, may instead cross opaquely: the worker can use it only in a nested main
-placement or an awaited hop, or natively through its `@thread(any)` members,
+value, may instead cross opaquely: the worker can use it only in an awaited
+hop, or natively through its `@thread(any)` members,
 and its transferred retain is released on main. A capturing closure
 must spell `move`. Copy and shareable ARC captures
 remain valid in the parent; moved unique owners do not. `Array`, owned `String`,
@@ -4836,71 +4813,50 @@ consuming path and may return ownership through `await`. Other mutable classes,
 borrows, views, raw native references, `Arena`, unannotated custom `deinit`, and
 cross-thread `Weak<T>` remain rejected. Results follow the same rules.
 
-The thread namespace also supplies typed placement targets. The first target is
-`thread.main`:
+A `@thread(main)` callee runs on the main thread. From an async caller on
+another thread, `await` hops to it and waits, and `task` creates a hot
+structured child there:
 
 ```z
-const direct = await on thread.main refreshUI(model);
-const directChild = task on thread.main loadUI(model);
-const updated = await on thread.main using (in model) {
-  select refreshUI(model);
-};
-const child = task on thread.main using (move work) {
-  consume(move work);
-};
+@thread(main)
+function refreshUI(in model: Model): Status { /* ... */ }
+
+@thread(main)
+async function loadUI(model: Model): void { /* ... */ }
+
+const updated = await refreshUI(in model);
+const child = task loadUI(model);
 ```
 
-`await on` hops and waits, while `task on` creates a hot structured child on
-main. When the callee is itself marked `@thread(main)`, the plain `await
-refreshUI(model)` and `task loadUI(model)` hop the same way: the callee's
-attribute decides where it runs, and `await` marks the hop. The plain hop
-evaluates its arguments on the calling thread first, and only the call runs on
-main; `await on thread.main f(...)` runs the arguments there too. A direct call uses its declared parameter capabilities; block placement
-is for anonymous multi-statement work and uses lexical captures. A contextual
-`using (in value, inout state, move owner)` clause makes ownership-bearing
-captures explicit without repeating their types. Cleanup-free recursively Copy
-values and owned String snapshots may be omitted and become private copies.
-`in` is read-only access until join, `inout` is an exclusive mutable loan until
-join, and `move` consumes the source binding. A borrowed `task on` capture
-requires an enclosing `async scope`; direct `await on` already joins it. `out`
-capture is reserved for a later definite-initialization tier. Value-storage
-`inout` requires `let`; a `const` ARC class reference may use `inout` to invoke
-mutable instance behavior because binding immutability and object mutation are
-separate. Async direct
-calls schedule the callee frame itself, so their result is `T`/`Result<T, E>`
-when awaited or `Task<T, E>` when forked—never a nested task. Code already
-proven to run on main accesses isolated state directly; there is no bare
-`on thread.main { ... }` proof block. A native worker can
-create a placed main child without blocking main. While a loop the program
-handed the main thread to owns it, main still runs that work: AppKit and Win32
-message loops do so on their own, and a Linux loop watches
-`thread.mainWakeDescriptor()` and calls `thread.drainMain()`
-([Executor placement](executor-placement.md) has the details). A placement used as a statement is a block statement
-and does not require a trailing semicolon; bindings and other value expressions
-still do. Other ownership shapes and platform UI-loop adapters remain bounded
-work. See
-[`executor-placement.md`](executor-placement.md).
-The returned task remains scope-bound and is joined explicitly by `await` or
-implicitly at scope exit.
-
-Awaited operations can suspend inside an awaited placement:
-
-```z
-const updated = await on thread.main {
-  select await refreshUI();
-};
-```
-
-The outer `await` joins the executor placement. The inner `await` is the
-operation performed on that executor. Its continuation retains main-executor
-proof; after the placement completes, a native-worker caller resumes on its
-original private executor.
+The callee's attribute decides where it runs, and `await` marks the hop. The
+hop evaluates its arguments on the calling thread first, and only the call runs
+on main. Work that needs several statements on main is a named `@thread(main)`
+function; its parameters state what it takes from the caller. `in` is read-only
+access until the call completes, `inout` is an exclusive mutable loan until
+then, and a value parameter receives a copy or a moved owner. A borrowed
+argument to `task` requires an enclosing `async scope`; `await` already joins
+it. Value-storage `inout` requires `let`; a `const` ARC class reference may use
+`inout` to invoke mutable instance behavior because binding immutability and
+object mutation are separate. Async callees run as their own frame, so the
+result is `T`/`Result<T, E>` when awaited or `Task<T, E>` when forked—never a
+nested task. An async `@thread(main)` callee keeps main-executor proof across
+its own suspensions; after it completes, a native-worker caller resumes on its
+original private executor. Code already proven to run on main accesses
+isolated state directly. A native worker can create a main child with `task`
+without blocking main. While a loop the program handed the main thread to owns
+it, main still runs that work: AppKit and Win32 message loops do so on their
+own, and a Linux loop watches `thread.mainWakeDescriptor()` and calls
+`thread.drainMain()` ([Executor placement](executor-placement.md) has the
+details). Other ownership shapes and platform UI-loop adapters remain bounded
+work. The returned task remains scope-bound and is joined explicitly by `await`
+or implicitly at scope exit.
 
 The current fixed-point slice can execute ordered main segments around more
 than one timer suspension:
 
 ```z
-async function publish(value: i32): i32 on thread.main {
+@thread(main)
+async function publish(value: i32): i32 {
   let progress = beginLoading(value); // main segment 1
   await delay(10);                    // cancellable worker wait
   progress = refreshWindow(progress); // main segment 2
@@ -4913,7 +4869,8 @@ async function publish(value: i32): i32 on thread.main {
 One top-level braced conditional may instead own the suspensions:
 
 ```z
-async function publish(value: i32, refresh: boolean): i32 on thread.main {
+@thread(main)
+async function publish(value: i32, refresh: boolean): i32 {
   let progress = value;
   if (refresh) {
     progress = beginRefresh(progress);
@@ -4937,7 +4894,8 @@ enum Direction {
   unchanged,
 }
 
-async function publish(value: i32, direction: Direction): i32 on thread.main {
+@thread(main)
+async function publish(value: i32, direction: Direction): i32 {
   let progress = value;
   match (direction) {
     increase(amount) => {
@@ -4970,7 +4928,8 @@ function ownedText(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function forward(delivery: Delivery): String on thread.main {
+@thread(main)
+async function forward(delivery: Delivery): String {
   match (delivery) {
     publish(message) => {
       await delay(10);
@@ -5037,25 +4996,35 @@ a structured suspension, a computed delay duration, or code after the placed
 call fails closed in native lowering for now. Stage 0 retains the broader async
 surface described above.
 
-Executor-isolated declarations place the contract after the declaration
-signature and before the body:
+Executor-isolated declarations carry the `@thread(main)` attribute on the line
+above them. Its argument names a built-in thread, so it needs no `std/thread`
+import:
 
 ```z
-class NotesController on thread.main { /* ... */ }
-struct WindowState on thread.main { /* ... */ }
-function updateWindow(): void on thread.main { /* ... */ }
+@thread(main)
+class NotesController { /* ... */ }
+
+@thread(main)
+struct WindowState { /* ... */ }
+
+@thread(main)
+function updateWindow(): void { /* ... */ }
 ```
 
-Stored fields use the same suffix after their type:
+Stored fields and methods take the same attribute:
 
 ```z
 class Application {
   readonly name: String;
   readonly state: Mutex<ApplicationState>;
-  window: AppKit.NSWindow on thread.main;
+
+  @thread(main)
+  window: AppKit.NSWindow;
 
   function revision(): i32 { /* any-thread synchronized read */ }
-  function show(): void on thread.main { /* may access window */ }
+
+  @thread(main)
+  function show(): void { /* may access window */ }
 }
 ```
 
@@ -5064,42 +5033,27 @@ automatically isolating every member. An unannotated field is accessible
 off-main only when it is readonly and transitively thread-safe; mutable or
 non-shareable fields are conservatively main-only. Unrestricted methods are
 checked without main proof and bare `this` cannot escape from them. A whole
-`class Application on thread.main` remains wholly isolated.
+`@thread(main) class Application` remains wholly isolated.
 
-The `@thread(main)` and `@thread(any)` attributes are the same contracts
-written before a declaration, usually on the line above it. Their argument
-names a built-in thread, so they need no `std/thread` import, and they compile
-to the same program as the `on thread.*` suffix. A declaration uses one
-spelling, not both:
+`@thread(any)` marks a function callable from any thread, and a function type
+takes the attribute in front:
 
 ```z
-@thread(main)
-class NotesController { /* ... */ }
-
-class Application {
-  @thread(main)
-  window: AppKit.NSWindow;
-
-  @thread(main)
-  function show(): void { /* may access window */ }
-}
-
 @thread(any)
 function double(value: i32): i32 { /* callable from any thread */ }
 
 type Refresh = @thread(main) () => void;
 ```
 
-A function type takes the attribute in front. `@thread(any) deinit` is the
-any-thread cleanup contract, and `@thread(main) test` runs a test with main
-proof. A constructor, enum, import, module constant, or type alias cannot carry
-the attribute.
+`@thread(any) deinit` is the any-thread cleanup contract, and `@thread(main)
+test` runs a test with main proof. A constructor, enum, import, module
+constant, or type alias cannot carry the attribute.
 
 `@thread(main);` on its own line at the top of a file, before its imports,
 makes main the default thread of every function, test, class, and struct in the
 file. A declaration's own attribute overrides it: `@thread(any)` opts a function
 into the any-thread contract and leaves a class or struct unpinned. Function
-types, C-layout structs, and `export c` functions do not take the file default.
+types, C-layout structs, and `@abi(c)` functions do not take the file default.
 Trait affinity (`@thread(main) trait`, or the default on a trait) is native-only.
 
 An attribute sits directly on its declaration: the declaration starts on the
@@ -5135,15 +5089,6 @@ A closure literal takes the attribute in front, as its function type does
 (native-only): `@thread(main) (value: i32): i32 => show(value)`. The closure's
 body is checked on that thread. With no expected type, the closure's type
 carries the attribute; with one, the two must name the same thread.
-
-For a long public return contract, prefer a semantic type alias so the executor
-requirement remains easy to scan:
-
-```z
-type LoadNotesResult = Result<Map<String, Array<Note>>, StorageError>;
-
-function loadNotes(): LoadNotesResult on thread.main { /* ... */ }
-```
 
 An isolated aggregate establishes main proof inside all of its methods and
 lifecycle bodies. A struct or class that stores an isolated aggregate inherits
@@ -5322,48 +5267,31 @@ constructible.
 ### Raw native source
 
 Use raw source only when header import plus `.zd` cannot represent the native
-operation. A standalone raw expression must declare every Z operand and its
-result:
-
-```z
-const value = raw c
-  using (in input, inout state, out output)
-  : i32 {
-    *state += *input;
-    *output = *state;
-    return *output;
-  };
-```
-
-`in` permits reads, `inout` permits reads and replacement, and `out` must
-initialize a mutable binding without relying on its prior value. The compiler
-lowers the expression to an isolated helper function, so native `return` cannot
-return from the enclosing Z function or bypass its cleanup. Nothing outside
-`using` is visible to the native body.
-
-When the whole function is native, its ordinary signature is the boundary:
-
-```z
-function add(left: i32, right: i32): i32 = raw c {
-  return left + right;
-}
-```
-
-`@raw(c)` before the function means the same, with the native source as its
-body:
+operation. `@raw(c)` before a top-level function makes its body native source,
+and its ordinary Z signature is the boundary:
 
 ```z
 @raw(c)
 function add(left: i32, right: i32): i32 {
   return left + right;
 }
+
+@raw(c)
+function accumulate(in input: i32, inout state: i32, out output: i32): i32 {
+  *state += *input;
+  *output = *state;
+  return *output;
+}
 ```
 
-`@raw` applies only to a top-level function, and a function uses one spelling,
-not both.
+A value parameter arrives as a native value. `in` permits reads, `inout`
+permits reads and replacement, and `out` must initialize a mutable binding
+without relying on its prior value; the body reaches each of these through a
+pointer. Native `return` returns from the raw function only. Native code that
+needs Z values from a caller gets them as parameters.
 
-The supported language tags are `c`, `cpp`, and `objc`. A raw function may
-retain an `on thread.main` declaration. The first tier rejects `async`,
+The supported language tags are `c`, `cpp`, and `objc`, as in `@raw(objc)`. A
+raw function may also be `@thread(main)`. The first tier rejects `async`,
 `throws`, generics, raw methods, `move` operands, and Z-owned representations.
 Boundary types are currently ABI-stable scalars, `cstring`, and imported native
 types. An `in` Objective-C reference passes the object pointer itself, including
@@ -5475,7 +5403,7 @@ requirements, and all of them join the build cache key and header import.
 
 Every manifest target also supplies a portable `target.name` and a `.zs`
 `target.entry`. Omitting `target.kind` selects an executable; `static-library`
-and `shared-library` entries are export-only graphs using checked `export c`
+and `shared-library` entries are export-only graphs using checked `@abi(c)`
 boundaries. Project-directory `check`, `run`, and `build` select that entry,
 while an explicit `.zs` argument is an entry override that retains the
 surrounding target configuration.
@@ -5671,7 +5599,8 @@ The lifetime may be owned by a longer-lived aggregate rather than a local:
 import objc from "std/objc";
 
 class Application {
-  actionConnection: objc.Connection on thread.main;
+  @thread(main)
+  actionConnection: objc.Connection;
 }
 ```
 

@@ -402,7 +402,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       "  }",
       "}",
       "",
-      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "@thread(main)",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration {",
       "  const handler = new Handler({});",
       "  const registration = objc.register({",
       '    add: owner.addHandler(handler, "zapp"),',
@@ -483,7 +484,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [
       'import native from "objc-registration-wire.h";',
       "",
-      "function main(): i32 on thread.main {",
+      "@thread(main)",
+      "function main(): i32 {",
       "  const owner = native.ZRegistrationOwner.sharedOwner();",
       '  owner.removeHandlerForName("zapp");',
       "  return 0;",
@@ -546,7 +548,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [
       'import native from "objc-registration-wire.h";',
       "",
-      "function main(): i32 on thread.main {",
+      "@thread(main)",
+      "function main(): i32 {",
       "  const first: native.ZRegistrationOwner | null = native.ZRegistrationOwner.maybeOwner();",
       "  const second: native.ZRegistrationOwner | null = native.ZRegistrationOwner.maybeOwner();",
       "  if (first == null || second == null) return 0;",
@@ -612,20 +615,23 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       'import native from "objc-registration-wire.h";',
       'import { thread } from "std/thread";',
       "",
-      "type OwnerOperation = async () => i32 on thread.main;",
+      "type OwnerOperation = @thread(main) async () => i32;",
       "",
-      "async function compareOwners(): i32 on thread.main {",
+      "@thread(main)",
+      "async function compareOwners(): i32 {",
       "  const owner = native.ZRegistrationOwner.sharedOwner();",
       "  const received = await owner.fetchOwner();",
       "  return owner.compareOwner(received);",
       "}",
       "",
-      "function ownerOperation(): OwnerOperation on thread.main {",
+      "@thread(main)",
+      "function ownerOperation(): OwnerOperation {",
       "  const operation: OwnerOperation = async () => await compareOwners();",
       "  return operation;",
       "}",
       "",
-      "async function main(): i32 on thread.main {",
+      "@thread(main)",
+      "async function main(): i32 {",
       "  const operation = ownerOperation();",
       "  return await operation();",
       "}",
@@ -706,7 +712,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       "class Handler {",
       "}",
       "",
-      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "@thread(main)",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration {",
       "  const handler = new Handler({});",
       "  const registration = objc.register({",
       '    add: owner.addHandler(handler, "zapp"),',
@@ -745,7 +752,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       "class Handler implements native.ZRegistrationHandler {",
       "}",
       "",
-      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "@thread(main)",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration {",
       "  const handler = new Handler({});",
       "  const registration = objc.register({",
       '    add: owner.addHandler(handler, "zapp"),',
@@ -1192,7 +1200,7 @@ test("builds a library and plain fixtures through the standalone native driver",
   // A shared root cannot erase an unrelated main-bound requirement in the library.
   const sharedRootEntry = resolve(sharedRootProject, "library.zs");
   writeFileSync(sharedRootEntry, readFileSync(sharedRootEntry, "utf8")
-    + "\nclass MainIdentity on thread.main { readonly value: i32; }\n");
+    + "\n@thread(main)\nclass MainIdentity { readonly value: i32; }\n");
   const mixedRootBuild = spawnSync(driver, ["build", sharedRootProject], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -1351,8 +1359,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "examples/language/control-flow/async-for-await.zs",
     "examples/language/control-flow/async-for-await-errors.zs",
     "tests/fixtures/native-async-generator-frames.zs",
-    // `on thread.main` placement from `main`: placed calls, awaits, tasks, and
-    // `using` blocks run where they are, as in Stage 0.
+    // Calls to `@thread(main)` functions from `main`: direct calls, awaits,
+    // and tasks run where they are, as in Stage 0.
     "examples/async/executor-placement.zs",
     "examples/async/appkit-main-result.zs",
     "tests/fixtures/native-main-placement.zs",
@@ -1365,25 +1373,26 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // executor: awaits, delays, spawned children, owned captures, typed
     // errors, and prompt cancellation of a sleeping worker.
     "tests/fixtures/native-async-worker-frames.zs",
-    // Outside `main`, `await on thread.main { ... }` hops: the block runs as
-    // its own frame on the main executor and is awaited across executors,
-    // with copied captures, typed errors, and cancellation routed to main.
+    // Outside `main`, `await` of a `@thread(main)` function hops: the call
+    // runs as its own frame on the main executor and is awaited across
+    // executors, with copied arguments, typed errors, and cancellation routed
+    // to main.
     "examples/async/thread-affine-worker.zs",
     "tests/fixtures/native-main-hops.zs",
-    // `await on thread.main f(...)` outside `main` hops too: synchronous,
-    // throwing, and main-affine looping callees, from main and a worker.
+    // Synchronous, throwing, and main-affine looping `@thread(main)` callees
+    // hop the same way, from main and a worker.
     "tests/fixtures/native-main-hop-calls.zs",
     "examples/async/thread-main-loop.zs",
-    // `task on thread.main ...` spawns a hopped child that its frame joins:
-    // from a synchronous worker body (lifted to a frame), an async worker, an
-    // ordinary async function, and `main` itself.
+    // `task` of a `@thread(main)` function spawns a hopped child that its
+    // frame joins: from a synchronous worker body (lifted to a frame), an
+    // async worker, an ordinary async function, and `main` itself.
     "examples/async/thread-main-placement.zs",
     "tests/fixtures/native-main-task-hops.zs",
     // A worker's placed child runs while `main` is inside the Darwin main
     // run loop: work posted to the main executor also wakes the main queue.
     "examples/async/darwin-main-run-loop.zs",
-    // A hopped block's `using (in|inout|move ...)` captures: the caller's
-    // storage is lent for the block, or the value moves to it.
+    // A hopped call's `in`, `inout`, and `move` arguments: the caller's
+    // storage is lent for the call, or the value moves to it.
     "tests/fixtures/native-main-hop-capabilities.zs",
     // A synchronous worker owns its captures: copies it may assign, and
     // moved Array, String, TextBuffer, and aggregate owners released once.
@@ -1678,13 +1687,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     [[
       'import { TaskScope } from "std/async";',
       'import { thread } from "std/thread";',
-      "function c<T>(tasks: TaskScope, value: T): void on thread.main {",
+      "@thread(main)\nfunction c<T>(tasks: TaskScope, value: T): void {",
       "  const started = tasks.schedule(thread.main, async move (): void => {",
       "    const kept = value;",
       "  });",
       "}",
-      "function main(): i32 on thread.main { const tasks = new TaskScope(); c<i32>(tasks, 2); return 0; }",
-    ], "4:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
+      "@thread(main)\nfunction main(): i32 { const tasks = new TaskScope(); c<i32>(tasks, 2); return 0; }",
+    ], "5:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
   ] as const) {
     writeFileSync(frameLimit, `${source.join("\n")}\n`);
     const rejection = spawnSync(driver, ["run", frameLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -1778,18 +1787,18 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // main-thread function no frame takes; a frame's repeated binding.
   const unframed = resolve(directory, "unframed-async.zs");
   for (const [declaration, message] of [
-    ["async function start(in run: async (input: i32) => i32 on thread.main, input: i32): i32 on thread.main {\n"
+    ["@thread(main)\nasync function start(in run: @thread(main) async (input: i32) => i32, input: i32): i32 {\n"
       + "  const loading = task run(input);\n  return await loading;\n}",
-      '6:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
-    ["async function twice(value: i32): i32 on thread.main { return value * 2; }\n"
-      + "async function pick(flag: boolean): i32 on thread.main {\n"
+      '7:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
+    ["@thread(main)\nasync function twice(value: i32): i32 { return value * 2; }\n"
+      + "@thread(main)\nasync function pick(flag: boolean): i32 {\n"
       + "  if (flag) { const note = await twice(1); return note; }\n  const note = await twice(2);\n  return note;\n}",
-      '7:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
-    ["function begin(tasks: TaskScope, flag: boolean): TaskControl on thread.main {\n"
+      '9:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+    ["@thread(main)\nfunction begin(tasks: TaskScope, flag: boolean): TaskControl {\n"
       + "  return tasks.schedule(thread.main, async move (): void => {\n    await delay(1);\n"
       + "    if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
       + "  });\n}",
-      '7:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+      '8:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
   ]) {
     writeFileSync(unframed, [
       "import console from \"std/console\";",
@@ -2329,9 +2338,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "idle job ran", "dropping an idle scope", "idle dropped",
     "control accepted", "dropping a scope with a control kept", "nothing left to cancel", "",
   ].join("\n"));
-  // With `await on thread.main`, main's scopes share its one executor: a drop
-  // waits by running it, so a worker's queued hop to main runs instead of
-  // hanging, and a drop from inside main-thread work does not wait.
+  // With a hop to a `@thread(main)` function, main's scopes share its one
+  // executor: a drop waits by running it, so a worker's queued hop to main
+  // runs instead of hanging, and a drop from inside main-thread work does not
+  // wait.
   const mainHopDropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -2387,7 +2397,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   writeFileSync(localCallableCapture, [
     'import { TaskScope } from "std/async";',
     'import { thread } from "std/thread";',
-    "function spawnIn(tasks: TaskScope, work: async () => void): void on thread.main {",
+    "@thread(main)",
+    "function spawnIn(tasks: TaskScope, work: async () => void): void {",
     "  tasks.schedule(thread.main, async move (): void => await work());",
     "}",
     "function main(): i32 { return 0; }",
@@ -2398,7 +2409,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(localCallableCheck.status, 1, localCallableCheck.stderr);
   assert.ok(localCallableCheck.stderr.includes(
-    `${localCallableCapture}:4:31: error[Z0704]: capture "work" of type async () => void cannot cross to the scope executor`,
+    `${localCallableCapture}:5:31: error[Z0704]: capture "work" of type async () => void cannot cross to the scope executor`,
   ), localCallableCheck.stderr);
   // A function that cannot fail widens to its type plus `throws E`; Stage 0
   // requires the exact type.
@@ -2766,19 +2777,19 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "type Shape has no field side"],
     ["struct Other { x: i32; }\nfunction main(): i32 {\n  const s: Shape = Other({ x: 1 });\n  return 0;\n}",
       "expected Shape, found Other"],
-    ["class Panel on thread.main implements Shape {\n  width: i32;\n  function area(): i32 { return this.width; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 on thread.main {\n  const s: Shape = new Panel({ width: 2 });\n  return 0;\n}",
+    ["@thread(main)\nclass Panel implements Shape {\n  width: i32;\n  function area(): i32 { return this.width; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\n@thread(main)\nfunction main(): i32 {\n  const s: Shape = new Panel({ width: 2 });\n  return 0;\n}",
       "Panel is bound to thread.main, so it can become a Shape value only if Shape is declared on thread.main"],
     ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  const handle = thread.spawn(move () => s.area());\n  return handle.join();\n}",
       'capture "s" of type Shape cannot cross a native thread boundary'],
     ["trait Drawn on thread.any {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }",
       "trait Drawn can only be bound to thread.main, found thread.any"],
-    ["trait View on thread.main {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
+    ["@thread(main)\ntrait View {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
       'method "View.measure" requires thread.main executor context'],
     // An async method awaited through a trait value runs in its general
     // frame; one the frame cannot take is reported at the method.
     ["trait Loader {\n  async function load(move this, key: i32): i32;\n}\nasync function tick(): i32 { return 1; }\nstruct Disk implements Loader {\n  async function load(move this, key: i32): i32 {\n    if (key > 0) {\n      const value = await tick();\n      return value;\n    }\n    const value = await tick();\n    return value;\n  }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load(1);\n}",
       'error[Z1000]: async method Disk.load is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it stores one binding per name, and "value" is declared twice'],
-    ["trait Panel on thread.main {\n  async function refresh(key: i32): i32;\n}\nclass Screen on thread.main implements Panel {\n  constructor() {}\n  async function refresh(key: i32): i32 { return key + 1; }\n}\nasync function main(): i32 {\n  const panel: Panel = new Screen();\n  return await panel.refresh(1);\n}",
+    ["@thread(main)\ntrait Panel {\n  async function refresh(key: i32): i32;\n}\n@thread(main)\nclass Screen implements Panel {\n  constructor() {}\n  async function refresh(key: i32): i32 { return key + 1; }\n}\nasync function main(): i32 {\n  const panel: Panel = new Screen();\n  return await panel.refresh(1);\n}",
       "error[Z1000]: async method Screen.refresh is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it runs on a bound executor"],
     // A generic trait constraint holds only at its type arguments.
     ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell<T> implements Holder<T> {\n  value: T;\n  function get(): T { return copy this.value; }\n}\nfunction want<S: Holder<i32>>(in s: S): i32 {\n  return s.get();\n}\nfunction main(): i32 {\n  const cell = Cell<String>({ value: \"x\" });\n  return want(cell);\n}",
@@ -2805,7 +2816,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "instanceof needs the type arguments of Pair, as in Pair<...>"],
     ["trait Other { function name(): i32; }\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Other ? 1 : 0;\n}",
       "instanceof on a Shape value expects a struct or class that implements Shape"],
-    ["class Panel on thread.main implements Shape {\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Panel ? 1 : 0;\n}",
+    ["@thread(main)\nclass Panel implements Shape {\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Panel ? 1 : 0;\n}",
       "Panel is bound to thread.main and Shape is not, so a Shape value is never one"],
     ["function make(): Shape { return Square({ side: 1 }); }\nfunction main(): i32 { return make() instanceof Square ? 1 : 0; }",
       "instanceof needs a Shape value in storage; bind it to a name first"],
@@ -2916,8 +2927,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A raw function initializes its own `out` parameters (native refused
     // them as possibly uninitialized).
     ["native-raw-out-parameter", "45 22 44\n"],
-    // Raw native expressions: each operand kind, a cstring operand, a void
-    // result, a closure, a method, and a raw operand of an operator.
+    // Raw functions in place of raw expressions: each parameter kind, a
+    // cstring parameter, a void result, a call from a closure and from a
+    // method, and a raw call as the operand of an operator.
     ["native-raw-expression", "45 22 44 114 15 5 2.5 15 24\n"],
     // embed.bytes inside bodies, generic instances included, reads its file
     // relative to its own module (native emitted the call itself as C).
@@ -3184,9 +3196,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(targetCheck.status, 1, targetCheck.stderr);
     assert.ok(targetCheck.stderr.includes(`${targetSource}${expected}`), targetCheck.stderr);
   });
-  // Module-level `if comptime` (native only) keeps one branch's imports and
+  // `@if` at module level (native only) keeps one platform's imports and
   // declarations when the module loads; the other platforms' files are never
-  // loaded, and a block dead everywhere names a missing file and header.
+  // loaded, and declarations dead everywhere name a missing file and header.
   const moduleProgram = resolve(directory, "module-comptime");
   const moduleBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-module-comptime/main.zs"), moduleProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(moduleBuild.status, 0, moduleBuild.stderr);
@@ -3253,8 +3265,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // cstring is already a borrowed C string, so a parameter cannot add a
   // capability to it (native accepted one and passed a pointer to it).
   const cstringCapabilityErrors: [string, string][] = [
-    ["function label(in text: cstring): i32 = raw c {\n  return text[0] == 0;\n}\nfunction main(): i32 { return 0; }",
-      ":1:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
+    ["@raw(c)\nfunction label(in text: cstring): i32 {\n  return text[0] == 0;\n}\nfunction main(): i32 { return 0; }",
+      ":2:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
     ["function main(): i32 {\n  const f = (inout text: cstring): i32 => 0;\n  return 0;\n}",
       ":2:20: error: cstring already represents a borrowed C string; it cannot use in or inout"],
   ];
@@ -3285,18 +3297,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // A callback inherits its caller's executor only when the callee provably
   // runs it during the call; a kept callback, a nested closure, or a caller
   // without proof gains nothing.
-  const callbackExecutorPrelude = "import { thread } from \"std/thread\";\nclass Box on thread.main {\n  value: i32;\n"
+  const callbackExecutorPrelude = "import { thread } from \"std/thread\";\n@thread(main)\nclass Box {\n  value: i32;\n"
     + "  function get(): i32 { return this.value; }\n}\nfunction measure(in run: () => i32): i32 { return run(); }\n";
   const callbackExecutorErrors: [string, string][] = [
-    ["function keep(in run: () => i32): () => i32 { return run; }\nfunction main(): i32 on thread.main {\n"
+    ["function keep(in run: () => i32): () => i32 { return run; }\n@thread(main)\nfunction main(): i32 {\n"
       + "  const box = new Box({ value: 3 });\n  const kept = keep(move (): i32 => box.get());\n  return kept();\n}",
-      ':10:44: error[Z0711]: method "Box.get" requires thread.main executor context'],
-    ["function main(): i32 on thread.main {\n  const box = new Box({ value: 3 });\n  return measure(move (): i32 => {\n"
+      ':12:44: error[Z0711]: method "Box.get" requires thread.main executor context'],
+    ["@thread(main)\nfunction main(): i32 {\n  const box = new Box({ value: 3 });\n  return measure(move (): i32 => {\n"
       + "    const later = move (): i32 => box.get();\n    return later();\n  });\n}",
-      ':10:42: error[Z0711]: method "Box.get" requires thread.main executor context'],
+      ':12:42: error[Z0711]: method "Box.get" requires thread.main executor context'],
     ["function helper(in box: Box): i32 {\n  return measure(move (): i32 => box.get());\n}\n"
-      + "function main(): i32 on thread.main {\n  const box = new Box({ value: 3 });\n  return helper(box);\n}",
-      ':8:41: error[Z0711]: method "Box.get" requires thread.main executor context'],
+      + "@thread(main)\nfunction main(): i32 {\n  const box = new Box({ value: 3 });\n  return helper(box);\n}",
+      ':9:41: error[Z0711]: method "Box.get" requires thread.main executor context'],
   ];
   callbackExecutorErrors.forEach(([source, expected], position) => {
     const callbackSource = resolve(directory, `callback-executor-error-${position}.zs`);
@@ -3306,7 +3318,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(check.stderr.includes(`${callbackSource}${expected}`), check.stderr);
   });
   // A raw native expression follows Stage 0's raw boundary rules, with its
-  // codes; `raw cpp` source makes the program C++.
+  // codes.
   const rawExpressionErrors: [string, string][] = [
     ["async function work(): i32 {\n  return raw c using (): i32 { return 1; };\n}\nfunction main(): i32 { return 0; }",
       ":2:10: error[Z0820]: raw native expressions are not executable in async functions in the first tier"],
@@ -3330,10 +3342,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${rawSource}${expected}`), check.stderr);
   });
-  const rawCpp = resolve(directory, "raw-cpp-expression.zs");
-  writeFileSync(rawCpp, "import console from \"std/console\";\nfunction main(): i32 {\n  const width: i32 = 3;\n"
-    + "  const doubled = raw cpp using (in width): i32 {\n    return static_cast<int32_t>(*width * 2);\n  };\n"
-    + "  console.log(`${doubled}`);\n  return 0;\n}\n");
+  // A `@raw(cpp)` function makes the program C++.
+  const rawCpp = resolve(directory, "raw-cpp-function.zs");
+  writeFileSync(rawCpp, "import console from \"std/console\";\n@raw(cpp)\nfunction doubled(in width: i32): i32 {\n"
+    + "  return static_cast<int32_t>(*width * 2);\n}\nfunction main(): i32 {\n  const width: i32 = 3;\n"
+    + "  console.log(`${doubled(in width)}`);\n  return 0;\n}\n");
   const rawCppRun = spawnSync(driver, ["run", rawCpp], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(rawCppRun.status, 0, rawCppRun.stderr);
   assert.match(rawCppRun.stdout, /^6$/m);
@@ -3422,7 +3435,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(defaultsCheck.stderr.includes(message), `${message}\n${defaultsCheck.stderr}`);
   }
   // A closure literal in an optional callback field takes the field's
-  // function type, including `on thread.main` and parameter types.
+  // function type, including `@thread(main)` and parameter types.
   const optionalMainRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-main-closure.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -4131,13 +4144,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'import AppKit from "AppKit/AppKit.h";',
       'import objc from "std/objc";',
       'import { thread } from "std/thread";',
-      "class Counter on thread.main implements AppKit.NSMenuDelegate {",
+      "@thread(main)",
+      "class Counter implements AppKit.NSMenuDelegate {",
       "  opened: i32;",
       '  function needsUpdate(inout this, in menu: AppKit.NSMenu): void as "menuNeedsUpdate:" {',
       "    this.opened = this.opened + 1;",
       "  }",
       "}",
-      "function main(): i32 on thread.main {",
+      "@thread(main)",
+      "function main(): i32 {",
       '  const menu = AppKit.NSMenu.alloc().initWithTitle("");',
       "  const counter = new Counter({ opened: 0 });",
       "  const delegate = objc.adapt<AppKit.NSMenuDelegate>(counter);",
@@ -5271,16 +5286,20 @@ test("builds C export libraries through the standalone native driver", () => {
       "",
       "class RuntimeRoot {",
       "  readonly label: String;",
-      "  uiRevision: i32 on thread.main;",
+      "",
+      "  @thread(main)",
+      "  uiRevision: i32;",
       "}",
       "",
-      "function initializeRuntime(): RuntimeRoot on thread.main {",
+      "@thread(main)",
+      "function initializeRuntime(): RuntimeRoot {",
       '  return new RuntimeRoot({ label: "native",',
       "    uiRevision: 1,",
       "  });",
       "}",
       "",
-      "export c function z_native_runtime_answer(): i32 { return 42; }",
+      "@abi(c)",
+      "export function z_native_runtime_answer(): i32 { return 42; }",
       "",
     ].join("\n"),
   );
@@ -5419,11 +5438,13 @@ test("builds runtime exports and reports lowering boundaries through the standal
     [
       'import { thread } from "std/thread";',
       "",
-      "class MainIdentity on thread.main {",
+      "@thread(main)",
+      "class MainIdentity {",
       "  value: i32;",
       "}",
       "",
-      "export c function z_release_marker(): i32 { return 42; }",
+      "@abi(c)",
+      "export function z_release_marker(): i32 { return 42; }",
       "",
     ].join("\n"),
   );
@@ -5526,7 +5547,8 @@ test("builds runtime exports and reports lowering boundaries through the standal
   writeFileSync(
     invalidNativeExport,
     [
-      "export c function z_invalid(): String {",
+      "@abi(c)",
+      "export function z_invalid(): String {",
       '  return "unsupported";',
       "}",
       "",
@@ -5549,17 +5571,18 @@ test("builds runtime exports and reports lowering boundaries through the standal
       source: [
         'import { thread } from "std/thread";',
         "readonly class Service {",
-        "  function publish(): i32 on thread.main {",
+        "  @thread(main)",
+        "  function publish(): i32 {",
         "    return 42;",
         "  }",
         "  async function invoke(): i32 {",
-        "    return await on thread.main this.publish();",
+        "    return await this.publish();",
         "  }",
         "}",
         "function main(): i32 { return 0; }",
         "",
       ].join("\n"),
-      line: 6,
+      line: 7,
       column: 9,
       marker: "^^^^^",
       code: "Z0700",
@@ -5724,7 +5747,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
   mkdirSync(runtimeCollisionProject);
   writeFileSync(
     resolve(runtimeCollisionProject, "library.zs"),
-    "export c function runtime_collision_runtime_is_main_thread(): i32 { return 0; }\n",
+    "@abi(c)\nexport function runtime_collision_runtime_is_main_thread(): i32 { return 0; }\n",
   );
   writeFileSync(
     resolve(runtimeCollisionProject, "z.json"),
@@ -7739,10 +7762,9 @@ test("carries a main-isolated class through a worker opaquely natively", () => {
   const program = resolve(project, "main.zs");
   writeFileSync(program, source);
 
-  // `await window.measure(...)`, `await on thread.main window.measure(...)`,
-  // and a main function taking the window all run on thread.main. Each
-  // window is released once, on main, including the one only an idle worker
-  // still holds.
+  // `await window.measure(...)` and a main function taking the window run on
+  // thread.main. Each window is released once, on main, including the one
+  // only an idle worker still holds.
   const run = native("run", program);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(
@@ -7761,7 +7783,7 @@ test("carries a main-isolated class through a worker opaquely natively", () => {
     assert.match(check.stderr, expected, to);
   };
   const opaque = /error\[Z0704\]: main-isolated capture "window" is only opaque while crossing a native thread boundary/;
-  const placed = 'const placed = await on thread.main window.measure("o");';
+  const placed = 'const placed = await window.measure("o");';
   rejects(placed, 'const placed = window.measure("o");',
     /error\[Z0711\]: method "Window\.measure" requires thread\.main executor context/);
   rejects(placed, "const kept = window;\n    const placed: usize = 5;", opaque);
@@ -7903,7 +7925,7 @@ test("hops awaited main-only calls from methods and the workers they spawn nativ
 
   // Each worker a method spawns lifts as a frame and hops; so do the calls
   // of the method off thread.main. Methods on thread.main, by their own
-  // `@thread(main)` or their type's, run theirs and their placements in place.
+  // `@thread(main)` or their type's, run theirs in place.
   const run = native("run", program);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(output(run.stdout), "launcher launch 5\nlauncher sized 4\nlauncher settle 14\nlauncher placed 5\n"
@@ -9201,7 +9223,7 @@ test("builds manifest and package projects through the standalone native driver"
   mkdirSync(sharedProject);
   writeFileSync(
     resolve(sharedProject, "library.zs"),
-    "export c function z_native_shared_answer(): i32 { return 42; }\n",
+    "@abi(c)\nexport function z_native_shared_answer(): i32 { return 42; }\n",
   );
   writeFileSync(
     resolve(sharedProject, "z.json"),
@@ -9255,7 +9277,7 @@ test("builds manifest and package projects through the standalone native driver"
   mkdirSync(staticFileModeProject);
   writeFileSync(
     resolve(staticFileModeProject, "library.zs"),
-    "export c function z_static_answer(): i32 { return 42; }\n",
+    "@abi(c)\nexport function z_static_answer(): i32 { return 42; }\n",
   );
   const staticFileModeMain = resolve(staticFileModeProject, "main.zs");
   writeFileSync(

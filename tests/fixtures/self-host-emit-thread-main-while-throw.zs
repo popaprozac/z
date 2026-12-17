@@ -18,7 +18,8 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function publish(limit: i32): i32 throws LoopError on thread.main {
+@thread(main)
+async function publish(limit: i32): i32 throws LoopError {
   let current = 0;
   while (current < limit) {
     current = current + 1;
@@ -31,7 +32,8 @@ async function publish(limit: i32): i32 throws LoopError on thread.main {
   return 0;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 throws LoopError => {
     return try await on thread.main publish(4);
   });

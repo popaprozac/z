@@ -13,7 +13,8 @@ class NativeRegistrationHandler implements native.ZNativeRegistrationHandler {
   }
 }
 
-class NativeRegistrationRoot on thread.main {
+@thread(main)
+class NativeRegistrationRoot {
   owner: native.ZNativeRegistrationOwner;
   registration: objc.Registration;
 
@@ -22,7 +23,8 @@ class NativeRegistrationRoot on thread.main {
   }
 }
 
-function createRegistrationRoot(): NativeRegistrationRoot on thread.main {
+@thread(main)
+function createRegistrationRoot(): NativeRegistrationRoot {
   const owner = native.ZNativeRegistrationOwner.alloc().init();
   const handler = new NativeRegistrationHandler({});
   const registration = objc.register({
@@ -32,7 +34,8 @@ function createRegistrationRoot(): NativeRegistrationRoot on thread.main {
   return new NativeRegistrationRoot({ owner, registration });
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const root = createRegistrationRoot();
   root.publish();
   return 0;

@@ -29,8 +29,8 @@ const cases: [string, string, RegExp][] = [
   ["constructing alias", source.replace("this.total = value;", "this.total = value; const alias = this; alias.registerTarget(alias, selector: objc.selector(Receiver.receive));"), /constructing or dying/],
   ["dying receiver", source.replace("private total: i32;", 'private total: i32; deinit { this.registerTarget(this, selector: objc.selector(Receiver.receive)); }'), /dying receiver/],
   ["indirect dying receiver", source.replace("private total: i32;", "private total: i32; deinit { registerReceiver(this); }")
-    + "\nfunction registerReceiver(in receiver: Receiver): void on thread.main { " + registration + " }", /dying receiver/],
-  ["off main", source.replace("function exercise(): i32 on thread.main", "function exercise(): i32"), /thread.main|main.thread/],
+    + "\n@thread(main)\nfunction registerReceiver(in receiver: Receiver): void { " + registration + " }", /dying receiver/],
+  ["off main", source.replace("@thread(main)\nfunction exercise(): i32", "function exercise(): i32"), /thread.main|main.thread/],
 ];
 
 hostToolchainTest("checks selector declaration evidence and surfaces the intrinsic in the editor", () => {
@@ -95,8 +95,8 @@ hostToolchainTest("executes checked target/selector pairs and explicit invalidat
       return spawnSync(oracle, [wire, input, companion, contract], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 });
     };
     const indirect = source.replace("this.total = value;", "this.total = value; registerReceiver(this);")
-      + "\nfunction registerReceiver(in receiver: Receiver): void on thread.main { " + registration + " }";
-    const split = source.indexOf("function exercise");
+      + "\n@thread(main)\nfunction registerReceiver(in receiver: Receiver): void { " + registration + " }";
+    const split = source.indexOf("@thread(main)\nfunction exercise");
     const companion = resolve(temporary, "receiver.zs");
     writeFileSync(companion, source.slice(0, split).replace("class Receiver", "export class Receiver"));
     const crossModule = 'import native from "./objc-subclass.h"; import objc from "std/objc"; import { thread } from "std/thread"; import { Receiver as Listener } from "./receiver.zs";\n'

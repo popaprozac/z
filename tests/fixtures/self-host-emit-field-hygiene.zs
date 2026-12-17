@@ -21,7 +21,8 @@ class Record {
 }
 
 // Explicit public C layouts retain valid ABI field names unchanged.
-export c struct PublicRecord {
+@abi(c)
+export struct PublicRecord {
   id: i32;
   self: i32;
   z_field_signed: i32;

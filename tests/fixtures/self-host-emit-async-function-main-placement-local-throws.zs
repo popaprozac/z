@@ -22,9 +22,10 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
+@thread(main)
 async function publish(
   request: PublishRequest
-): i32 throws PublishError on thread.main {
+): i32 throws PublishError {
   await delay(1);
   throw PublishError({ message: duplicate(request.message) });
 }
@@ -39,7 +40,8 @@ async function handle(
   return status;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const handled = attempt await handle(
     PublishRequest({ message: duplicate("typed publish") })
   );

@@ -4,7 +4,9 @@ import console from "std/console";
 
 class Engine {
   readonly name: String;
-  deinit on thread.any { console.log(`released ${this.name}`); }
+
+  @thread(any)
+  deinit { console.log(`released ${this.name}`); }
 }
 
 const owned = Once<Engine>();

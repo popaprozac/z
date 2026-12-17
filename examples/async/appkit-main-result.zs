@@ -5,7 +5,8 @@ import console from "std/console";
 import { thread } from "std/thread";
 import AppKit from "AppKit/AppKit.h";
 
-function currentApplication(): AppKit.NSApplication on thread.main {
+@thread(main)
+function currentApplication(): AppKit.NSApplication {
   return AppKit.NSApplication.sharedApplication;
 }
 
@@ -13,19 +14,19 @@ function buildStatus(): String {
   return "background work completed";
 }
 
-function publishStatus(app: AppKit.NSApplication, in status: String): void on thread.main {
+@thread(main)
+function publishStatus(app: AppKit.NSApplication, in status: String): void {
   console.log(status);
   app.setActivationPolicy(AppKit.NSApplicationActivationPolicyProhibited);
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const app = currentApplication();
   const work = thread.spawn((): String => buildStatus());
   const status = await work;
 
-  await on thread.main using (in app, in status) {
-    publishStatus(app, status);
-  }
+  publishStatus(app, status);
 
   return 0;
 }

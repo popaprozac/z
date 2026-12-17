@@ -5,7 +5,8 @@ import console from "std/console";
 import { delay } from "std/time";
 import { thread } from "std/thread";
 
-async function publishProgress(stepCount: i32): i32 on thread.main {
+@thread(main)
+async function publishProgress(stepCount: i32): i32 {
   let completed = 0;
   while (completed < stepCount) {
     completed = completed + 1;
@@ -15,9 +16,10 @@ async function publishProgress(stepCount: i32): i32 on thread.main {
   return completed;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
-    return await on thread.main publishProgress(3);
+    return await publishProgress(3);
   });
   const completed = await worker;
   return completed == 3 ? 0 : 1;
