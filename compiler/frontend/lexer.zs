@@ -18,7 +18,6 @@ export enum TokenKind {
   functionKeyword,
   asyncKeyword,
   awaitKeyword,
-  onKeyword,
   scopeKeyword,
   structKeyword,
   classKeyword,
@@ -192,7 +191,6 @@ export function keywordKind(in text: String): Option<TokenKind> {
   if (text == "function") return Option.some(TokenKind.functionKeyword);
   if (text == "async") return Option.some(TokenKind.asyncKeyword);
   if (text == "await") return Option.some(TokenKind.awaitKeyword);
-  if (text == "on") return Option.some(TokenKind.onKeyword);
   if (text == "scope") return Option.some(TokenKind.scopeKeyword);
   if (text == "struct") return Option.some(TokenKind.structKeyword);
   if (text == "class") return Option.some(TokenKind.classKeyword);
@@ -816,7 +814,6 @@ export function tokenKindName(kind: TokenKind): String {
     functionKeyword => "function";
     asyncKeyword => "async";
     awaitKeyword => "await";
-    onKeyword => "on";
     scopeKeyword => "scope";
     structKeyword => "struct";
     classKeyword => "class";

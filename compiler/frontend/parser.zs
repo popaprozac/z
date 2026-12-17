@@ -518,10 +518,7 @@ function expectEnumVariantName(
   inout current: usize
 ): Token throws ParserError {
   const token = snapshot(tokens[current]);
-  if (
-    token.kind != TokenKind.identifier
-    && token.kind != TokenKind.onKeyword
-  ) throw fail(token, `expected an enum variant name, found ${token.text}`);
+  if (token.kind != TokenKind.identifier) throw fail(token, `expected an enum variant name, found ${token.text}`);
   current = current + 1;
   return token;
 }

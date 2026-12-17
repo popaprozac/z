@@ -9635,3 +9635,31 @@ test("reads `@thread(main)` in declaration files in both compilers", () => {
       unmarked.stderr);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 300_000);
+
+test("reads `on` as an ordinary name natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const input = resolve(directory, "on-identifier.zs");
+  writeFileSync(input, `struct Switch {
+  on: boolean;
+}
+
+function on(): i32 {
+  return 41;
+}
+
+function bump(on: i32): i32 {
+  return on + 1;
+}
+
+function flipped(): boolean {
+  const on = Switch({ on: true });
+  return on.on;
+}
+
+function main(): i32 {
+  return flipped() ? bump(on()) - 42 : 1;
+}
+`);
+  const run = spawnSync(driver, ["run", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+}, 300_000);
