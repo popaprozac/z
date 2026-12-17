@@ -311,8 +311,8 @@ const lifetime = application.initialize(
 );
 ```
 
-For ARC class payloads whose lifecycle belongs to
-`thread.main`, either through a whole-class declaration or a main-bound field,
+For ARC class payloads whose lifecycle is main-thread-bound, either because the
+class is marked `@thread(main)` or through a main-bound field,
 construction, initialization, and guard cleanup require main-executor proof.
 `get()` is synchronized and may run on any Z-managed thread; it retains and
 returns the same identity without granting permission to use main-only members:
@@ -1716,7 +1716,7 @@ its owner is valid. Z therefore uses atomic ownership for a capturing closure's
 environment and recursively checks every capture. The first tier accepts
 primitives, immutable owned snapshots, frozen collections, deeply readonly ARC
 classes, `Mutex<T>`, and other values already proven shareable. Mutable,
-borrowed, view, weak, native-without-contract, and `thread.main`-bound captures
+borrowed, view, weak, native-without-contract, and main-thread-bound captures
 are rejected.
 
 A thread-any callable may be passed to an ordinary executor-local function
@@ -3964,7 +3964,7 @@ for (const child of children) { total = total + child.measure(width); }
   this` needs a `let` binding, `move this` consumes the trait value, and a
   throwing requirement is called with `try` or `attempt`.
 - A trait value does not cross threads. `@thread(main) trait View` binds every
-  requirement to the main thread; an implementor bound to `thread.main` becomes
+  requirement to the main thread; an implementor marked `@thread(main)` becomes
   a value only of such a trait.
 - A generic trait instance is its own trait type. `Source<i32>` holds
   implementors that name `Source<i32>` in `implements`, directly or as
@@ -4016,7 +4016,7 @@ async function show(in loader: Loader): String {
   `move this`, so its requirement does too: the call consumes the trait value.
 - A method whose body that frame cannot hold yet is a located `Z1000` on the
   method, with the reason. The commonest is a local name declared twice; rename
-  one. A method of a type bound to `thread.main` is a `Z1000` too.
+  one. A method of a `@thread(main)` type is a `Z1000` too.
 - A program that never awaits the requirement through a trait value leaves
   its implementors' methods as they are.
 
@@ -5161,7 +5161,7 @@ readonly` fields and call its `@thread(any)` methods directly, without
 
 Native declarations use the same contract. Explicit Clang
 `swift_attr("@UIActor")` and `swift_attr("@MainActor")` facts automatically map
-to `thread.main`. Swift-generated Objective-C headers omit the source
+to `@thread(main)`. Swift-generated Objective-C headers omit the source
 `@MainActor` attribute, so a Swift target declared in `z.json` also emits a
 compiler-consumed symbol graph; its actor-isolated Objective-C types and methods
 enter the same FIIR fact automatically. A reviewed `.zd` fallback handles
@@ -5689,7 +5689,7 @@ parameter without allocation or a source-level cast. The reverse direction is
 not implicit: narrowing untyped `id` to a specific class still uses
 `instanceof`, and a specific protocol requires checked protocol provenance.
 
-This first tier is conservatively `thread.main`-bound for construction, use,
+This first tier is conservatively main-thread-bound for construction, use,
 and destruction. It is intended for stored handler properties such as
 `WKWebViewConfiguration.setURLSchemeHandler`. Use `objc.bind` for zeroing weak
 protocol properties, `objc.register` when add/remove calls define the lifetime,

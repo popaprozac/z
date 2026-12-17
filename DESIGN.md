@@ -1905,9 +1905,9 @@ empty. The failure is not stored and a later `get()` cannot replay it. This
 keeps `Once<T>` responsible only for publication and lifetime, while ordinary
 `try`/`attempt` remain responsible for creating the value.
 
-`Once` accepts ARC class payloads whose lifecycle belongs to
-`thread.main`, whether that affinity is declared on the class or inherited
-from a main-bound field. Construction and initialization require main-executor
+`Once` accepts ARC class payloads whose lifecycle is main-thread-bound,
+whether the class is marked `@thread(main)` or inherits that affinity from a
+main-bound field. Construction and initialization require main-executor
 proof. `get()` itself is intentionally unrestricted: it returns retained ARC
 identity, after which each field and method enforces its own executor contract.
 A worker may therefore use readonly thread-safe metadata and `Mutex`-guarded
@@ -2396,7 +2396,7 @@ cases the worker's retain is released back on main.
 
 Foreign declarations carry the same FIIR affinity fact. Explicit Clang
 `swift_attr("@UIActor")` and `swift_attr("@MainActor")` metadata maps
-automatically to `thread.main`. Generated Objective-C headers omit a Swift
+automatically to `@thread(main)`. Generated Objective-C headers omit a Swift
 source declaration's `@MainActor`, so a Swift target declared in `z.json`
 additionally emits a symbol graph; Z maps its Objective-C runtime identities
 onto the Clang ABI declarations before FIIR normalization. Reviewed API notes

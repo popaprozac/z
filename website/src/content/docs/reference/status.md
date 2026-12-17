@@ -128,8 +128,8 @@ production or compatibility-sensitive use.
   in both semantic frontends, including aliased and generic payloads; supported
   owned value fields and ARC aliases remain available
 - Stored synchronous callables and a Stage 0 stored-async task tier that
-  preserve either `thread.main` isolation or arbitrary-thread `thread.any`
-  sharing without scheduling implicitly. Native lowering now preserves the
+  preserve either `@thread(main)` isolation or `@thread(any)` sharing without
+  scheduling implicitly. Native lowering now preserves the
   distinct asynchronous start-frame ABI through aggregate storage and executes
   captured, nonthrowing expression closures. Primitive and ownership-bearing
   results transfer exactly once; an unclaimed owned result is destroyed with
@@ -176,7 +176,7 @@ production or compatibility-sensitive use.
   A generic captured async closure may directly await a non-consuming service
   method; each cold invocation retains its environment, preserves borrowed
   arguments through the join, and forwards cancellation to the child.
-- An opt-in application pressure test stores `thread.any` async service handlers in a
+- An opt-in application pressure test stores `@thread(any)` async service handlers in a
   frozen map and executes a complete headless bridge request through a real
   suspension and typed response. The native semantic frontend agrees on the
   graph. Its retained, cleanup-bearing `SearchService.invoke` method and the

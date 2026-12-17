@@ -334,7 +334,7 @@ The current executable tier applies these concrete rules:
 - `inout` exclusively borrows mutable caller storage until join;
 - `move` transfers a unique owner into the placed task frame;
 - a native worker may capture a deeply readonly/shareable Z class normally;
-- it may carry a `thread.main`-isolated Z class or `@thread(main)` function
+- it may carry a `@thread(main)` Z class or `@thread(main)` function
   value opaquely, use it only in an awaited hop of its methods and field reads
   or as an argument to a `@thread(main)` callee, and release that transferred
   retain back on main; natively it may also read the class's `@thread(any)

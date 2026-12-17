@@ -493,7 +493,7 @@ arguments, captured or extracted `super`, and constructor returns hidden in
 expression blocks. A nested closure may still return to its own caller. The
 first native body-typing tier checks names, argument/result types, inherited
 properties, nominal base conversions, and receiver alias exclusivity using the
-ordinary checker. It also requires the imported `thread.main` capability.
+ordinary checker. The class must be marked `@thread(main)`, which needs no import.
 Native Objective-C references retain shared identity on ordinary assignment;
 explicit `move` does not apply to these references. Direct `this` capture is
 still outside the initial closure tier. A named alias can be retained in a typed
@@ -699,7 +699,7 @@ contain Objective-C objects or `id<Protocol>` remain outside the checked
 header-only function tier for now; prefer an imported Objective-C method or a
 reviewed declaration at that boundary.
 
-This first tier is conservatively `thread.main`-bound. It is distinct from
+This first tier is conservatively main-thread-bound. It is distinct from
 `objc.bind`, which owns adapters installed in zeroing weak properties, and from
 `objc.register`, which owns a checked add/remove lifetime.
 
