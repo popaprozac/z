@@ -2,7 +2,7 @@
 // This is an implementation boundary, not a second set of ownership rules.
 import {
   ExpressionKind, ExpressionNode, ExpressionTree, FunctionDeclaration, ObjectBinding, ParameterMode, Program,
-  ExpressionSyntax, Statement, StatementArena, StatementKind, TypeReference,
+  ConstructorDeclaration, ExpressionSyntax, Statement, StatementArena, StatementKind, TypeReference,
 } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import { ModuleClosureCaptures } from "./semantic-model.zs";
@@ -777,7 +777,7 @@ export function normalizeWorkerHops(
 // thread.main runs as the block `{ return value; }`: it lifts as a frame whose
 // placements hop, as a block worker's do, instead of making blocking direct
 // calls, which reach only named functions. Runs once after checking, before
-// lowerability and lowering, over functions and methods.
+// lowerability and lowering, over functions, methods, and constructors.
 export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
   let moduleIndex: usize = 0;
   while (moduleIndex < modules.length) {
@@ -801,6 +801,23 @@ export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
           modules[moduleIndex].program.aggregates[index].methods[methodIndex].body = body;
         }
         methodIndex = methodIndex + 1;
+      }
+      let blocked = Option<ConstructorDeclaration>.none;
+      match (in modules[moduleIndex].program.aggregates[index].constructorDeclaration) {
+        some(initializer) => {
+          if (arenaHasPlacingWorker(initializer.body, threadNames)) {
+            let replaced = copy initializer;
+            let body = copy replaced.body;
+            blockPlacingWorkerExpressions(inout body, threadNames);
+            replaced.body = body;
+            blocked = Option.some(replaced);
+          }
+        }
+        none => {}
+      }
+      match (blocked) {
+        some(initializer) => modules[moduleIndex].program.aggregates[index].constructorDeclaration = Option.some(initializer);
+        none => {}
       }
       index = index + 1;
     }

@@ -41928,6 +41928,14 @@ function appendLoweredProgram(
       try collectLiftedWorkers(program, liftingTypes, evidence, method.body, methodOwner, inout lifted);
       try collectLiftedOperations(program, liftingTypes, evidence, method, methodOwner, inout lifted);
     }
+    // A constructor spawns workers as any synchronous function does.
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        const constructorOwner = semanticMethodOwnerName(aggregate.name, "constructor");
+        try collectLiftedWorkers(program, liftingTypes, evidence, initializer.body, constructorOwner, inout lifted);
+      }
+      none => {}
+    }
   }
   // Outside `main`, placed work hops to the main executor: the function may
   // run on any executor, so its placed work is never run in place.
