@@ -403,7 +403,9 @@ int main(void) {
     for (int early = 0; early <= 1; ++early) {
       for (int fail = 0; fail <= 1; ++fail) {
         for (int steps = 0; steps <= 40; ++steps) {
+          // Scheduling on a scope gives the runtime cross-thread executors.
           Z_AsyncExecutor executor = {0};
+          z_stage1_async_executor_init_external(&executor);
           createdScopes = releasedScopes = activeJobs = finishedJobs = guardDrops = messageDrops = errorDrops = 0;
           Z_AsyncInvocation parent = ${start}(NULL, &executor, early, fail,
             (Z_Message){ .text = Z_STRING_LITERAL("owned") });
@@ -428,6 +430,7 @@ int main(void) {
           }
           if (messageDrops != (steps == 0 ? 1 : 2) || errorDrops > fail) return 4;
           if (executor.head != NULL || executor.tail != NULL || executor.timers != NULL) return 5;
+          z_stage1_async_executor_destroy_external(&executor);
         }
       }
     }
@@ -459,6 +462,7 @@ static void native_callback(void) {
 }
 int main(void) {
   Z_AsyncExecutor executor = {0};
+  z_stage1_async_executor_init_external(&executor);
   scope = z_stage1_task_scope_new(&executor);
   boundaryHook = native_callback;
   z_stage1_current_executor = &executor;
@@ -471,6 +475,7 @@ int main(void) {
   Z_TaskControl_release(direct); Z_TaskControl_release(callbackControl);
   if (scope->refcount != 1 || executor.head != NULL || executor.timers != NULL) return 4;
   Z_TaskScope_release(scope);
+  z_stage1_async_executor_destroy_external(&executor);
   return 0;
 }`);
 }, 240_000);
