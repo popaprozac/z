@@ -13724,6 +13724,14 @@ function inferExpressionNodeKind(
           for (const argument of children) {
             if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
             const captures = closureCaptureNames(arena, tree, argument, bindings);
+            // The worker owns a snapshot of every capture, as in Stage 0.
+            if (captures.length > 0 && tree.nodes[argument].value != "move") {
+              throw codedModuleResolutionError(
+                ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+                "thread.spawn requires `move` for a capturing closure",
+                tree.nodes[argument].line, tree.nodes[argument].column, 1
+              );
+            }
             for (const capture of captures) {
               const captureType = valueBindingType(bindings, capture);
               const actualCaptureType = transparentTypeName(modules, moduleIndex, captureType);

@@ -93,6 +93,16 @@ test("checks thread.spawn captures and results in both compilers", () => {
       ${body}
     }
   `;
+  // A worker owns a snapshot of every capture, so it cannot borrow one.
+  for (const operation of ["(): void => { readings[0] = readings[0] + 1; }", "(): i32 => readings[0]",
+    "async (): i32 => readings[0]"]) {
+    rejects(program("", `
+      let readings = Array<i32>(20, 22);
+      const worker = thread.spawn(${operation});
+      await worker;
+      return 0;
+    `), /thread\.spawn requires `move` for a capturing closure/);
+  }
   rejects(program(`
     readonly class Managed { readonly value: i32; deinit {} }
   `, `
