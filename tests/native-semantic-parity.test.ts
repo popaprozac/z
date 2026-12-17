@@ -257,6 +257,33 @@ test("keeps named callable signatures and executor contracts checked", () => {
   `, /thread|executor|expected/, /thread|executor|expected/);
 }, 240_000);
 
+test("evaluates an awaited hop's arguments on the calling thread in both compilers", () => {
+  // Only the call hops to thread.main: an argument that needs thread.main
+  // hops on its own, as in `await show(await window.currentTitle())`.
+  const source = `
+    import { thread } from "std/thread";
+    @thread(main)
+    class Window {
+      title: String;
+      constructor(title: String) { this.title = title; }
+      function currentTitle(): String { return copy this.title; }
+    }
+    @thread(main)
+    function show(title: String): usize { return title.byteLength; }
+    @thread(main)
+    async function main(): i32 {
+      const window = new Window("main");
+      const worker = thread.spawn(async move (): usize => {
+        return await show(window.currentTitle());
+      });
+      return i32(await worker);
+    }
+  `;
+  rejects(source, /method "Window"\."currentTitle" requires thread\.main executor context/,
+    /error\[Z0711\]: method "Window\.currentTitle" requires thread\.main executor context/);
+  assert.throws(() => check(source, "hop-argument.zs"), (error: unknown) => (error as { code?: string }).code === "Z0711");
+}, 240_000);
+
 test("does not permit mutable callable arguments from immutable receivers", () => {
   rejects(`
     struct Counter {
