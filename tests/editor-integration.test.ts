@@ -410,8 +410,8 @@ test("keeps generic service methods fully classified in source and hover signatu
     tokenAt("name", movedNameOffset, "parameter");
 
     const methodHover = hover(source, fileName, methodOffset + 2)?.contents.value ?? "";
-    assert.match(methodHover, /```z\ninternal function registerGeneratedWithLifecycle<T: Service & ServiceLifecycle>/);
-    assert.match(methodHover, /name: String, service: T\): void on thread\.main/);
+    assert.match(methodHover, /```z\n@thread\(main\) internal function registerGeneratedWithLifecycle<T: Service & ServiceLifecycle>/);
+    assert.match(methodHover, /name: String, service: T\): void/);
     assert.match(hover(source, fileName, invocationOffset + 2)?.contents.value ?? "", /in invocation: String/);
     assert.match(hover(source, fileName, stringOffset + 2)?.contents.value ?? "", /owned UTF-8 value/);
     assert.match(hover(source, fileName, nameOffset + 2)?.contents.value ?? "", /name: String/);
@@ -831,4 +831,26 @@ test("reports the native compiler's check on open and save over LSP", async () =
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("hovers thread and raw facts in their attribute spellings", () => {
+  const source = `import { thread } from "std/thread";
+class Resource {
+  id: i32;
+  @thread(any)
+  deinit {}
+}
+@thread(main)
+function show(callback: @thread(main) (value: i32) => void): void {}
+@raw(c)
+function answer(): i32 { return 42; }
+function main(): i32 { return 0; }
+`;
+  const fileName = "attribute-hover.zs";
+  assert.deepEqual(diagnostics(source, fileName), []);
+  const at = (needle: string) => hover(source, fileName, source.indexOf(needle) + 1)?.contents.value ?? "";
+  assert.match(at("deinit"), /```z\n@thread\(any\) deinit\n/);
+  assert.match(at("show"), /```z\n@thread\(main\) function show\(callback: @thread\(main\) \(value: i32\) => void\): void\n/);
+  assert.match(at("callback"), /callback: @thread\(main\) \(value: i32\) => void/);
+  assert.match(at("raw(c)"), /@raw\(c\) \| @raw\(cpp\) \| @raw\(objc\)/);
 });

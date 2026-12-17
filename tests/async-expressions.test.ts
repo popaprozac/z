@@ -422,11 +422,11 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.equal(modelAffinity, undefined);
 
   const controllerOffset = source.indexOf("Controller {") + 1;
-  assert.match(hover(source, "executor-affinity.zs", controllerOffset)?.contents.value ?? "", /class Controller on thread\.main/);
+  assert.match(hover(source, "executor-affinity.zs", controllerOffset)?.contents.value ?? "", /@thread\(main\) class Controller/);
   const modelTypeOffset = source.indexOf("WindowModel {") + 1;
   const modelTypeHover = hover(source, "executor-affinity.zs", modelTypeOffset)?.contents.value ?? "";
   assert.match(modelTypeHover, /struct WindowModel/);
-  assert.doesNotMatch(modelTypeHover, /on thread\.main/);
+  assert.doesNotMatch(modelTypeHover, /@thread\(main\)/);
   const controllerFieldOffset = source.indexOf("controller: Controller") + 1;
   const controllerFieldHover = hover(
     source,
@@ -436,7 +436,7 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.match(controllerFieldHover, /transportable ARC handle/);
   assert.match(controllerFieldHover, /isolated Controller members still require thread\.main/);
   const functionOffset = source.indexOf("readModel") + 1;
-  assert.match(hover(source, "executor-affinity.zs", functionOffset)?.contents.value ?? "", /function readModel.*on thread\.main/);
+  assert.match(hover(source, "executor-affinity.zs", functionOffset)?.contents.value ?? "", /@thread\(main\) function readModel/);
   const bindingOffset = source.indexOf("model =") + 1;
   assert.doesNotMatch(
     hover(source, "executor-affinity.zs", bindingOffset)?.contents.value ?? "",
@@ -637,11 +637,11 @@ test("preserves executor affinity across Z module boundaries", () => {
     const source = readFileSync(entry, "utf8");
     check(source, entry);
     const imported = source.indexOf("readModel(model)") + 1;
-    assert.match(hover(source, entry, imported)?.contents.value ?? "", /on thread\.main/);
+    assert.match(hover(source, entry, imported)?.contents.value ?? "", /@thread\(main\) (?:export )?function readModel/);
     const importedModel = source.indexOf("WindowModel") + 1;
     const importedModelHover = hover(source, entry, importedModel)?.contents.value ?? "";
     assert.match(importedModelHover, /struct WindowModel/);
-    assert.doesNotMatch(importedModelHover, /on thread\.main/);
+    assert.doesNotMatch(importedModelHover, /@thread\(main\)/);
 
     const offMain = source.replace(
       "function main(): i32",
@@ -736,7 +736,7 @@ hostToolchainTest("imports native executor affinity from Clang metadata and Z de
   const annotatedClassOffset = source.indexOf("ZAnnotatedMainObject") + 1;
   assert.match(
     hover(source, fileName, annotatedClassOffset)?.contents.value ?? "",
-    /Objective-C class ZAnnotatedMainObject on thread\.main/,
+    /@thread\(main\) Objective-C class ZAnnotatedMainObject/,
   );
   const declaredBindingOffset = source.indexOf("declared =") + 1;
   assert.match(
@@ -744,18 +744,19 @@ hostToolchainTest("imports native executor affinity from Clang metadata and Z de
     /executor-isolated to thread\.main/,
   );
   const refreshOffset = source.indexOf("refresh()") + 1;
-  assert.match(hover(source, fileName, refreshOffset)?.contents.value ?? "", /on thread\.main/);
+  assert.match(hover(source, fileName, refreshOffset)?.contents.value ?? "", /@thread\(main\) refresh\(\)/);
   const nativeFunctionOffset = source.indexOf("z_main_only") + 1;
-  assert.match(hover(source, fileName, nativeFunctionOffset)?.contents.value ?? "", /on thread\.main/);
+  assert.match(hover(source, fileName, nativeFunctionOffset)?.contents.value ?? "", /@thread\(main\) z_main_only\(/);
 
   const declarationFile = resolve(projectRoot, "tests/fixtures/executor-affinity.h.zd");
   const declarationSource = readFileSync(declarationFile, "utf8");
   const declaredTypeOffset = declarationSource.indexOf("ZDeclaredMainObject") + 1;
   assert.match(
     hover(declarationSource, declarationFile, declaredTypeOffset)?.contents.value ?? "",
-    /Objective-C class ZDeclaredMainObject on thread\.main/,
+    /@thread\(main\) type ZDeclaredMainObject: Objective-C class ZDeclaredMainObject/,
   );
-  const incompleteDeclaration = declarationSource.replace("thread.main;", "thread.ma;");
+  // The editor still completes the `on thread.main` suffix Stage 0 accepts.
+  const incompleteDeclaration = declarationSource.replace("@thread(main)\n  export type ZDeclaredMainObject;", "export type ZDeclaredMainObject on thread.ma;");
   const declarationCompletionOffset = incompleteDeclaration.indexOf("thread.ma") + "thread.ma".length;
   assert.ok(completions(
     incompleteDeclaration,

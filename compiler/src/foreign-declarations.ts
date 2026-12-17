@@ -545,6 +545,22 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       locations: { location: start.location, transfer, share, deinit },
     };
   };
+  // `@thread(main)` above `export type` or `export function`, or in front of a
+  // selector callback's function type.
+  const parseThreadAttribute = (): {
+    readonly affinity: "main";
+    readonly location: SourceLocation;
+  } | null => {
+    if (!at("@")) return null;
+    const attribute = take();
+    expectText("thread");
+    expectText("(");
+    const executor = expectIdentifier("`main` in `@thread(...)`");
+    if (executor.text !== "main") fail(executor, "a native declaration can only be marked `@thread(main)`");
+    expectText(")");
+    return { affinity: "main", location: attribute.location };
+  };
+  // The `on thread.main` suffix, still accepted after the name or result.
   const parseExecutorAffinity = (): {
     readonly affinity: "main";
     readonly location: SourceLocation;
@@ -650,6 +666,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       expectText(";");
       continue;
     }
+    const attributeAffinity = parseThreadAttribute();
     expectText("export");
     if (at("type")) {
       const start = take();
@@ -657,7 +674,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       const name = parsedName.name;
       if (typeNames.has(name)) fail(start, `duplicate declaration contract for foreign type ${JSON.stringify(name)}`);
       typeNames.add(name);
-      const executorAffinity = parseExecutorAffinity();
+      const executorAffinity = attributeAffinity ?? parseExecutorAffinity();
       if (at(";")) {
         if (!executorAffinity) fail(peek(), "an affinity-only foreign type declaration requires `on thread.main`");
         take();
@@ -834,7 +851,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
     expectText(")");
     expectText(":");
     const returnType = parseReturnType();
-    const executorAffinity = parseExecutorAffinity();
+    const executorAffinity = attributeAffinity ?? parseExecutorAffinity();
     const returnNullable = returnType.nullable;
     const statusSuccessValues: (number | string)[] = [];
     const statusSuccessLocations: SourceLocation[] = [];
@@ -958,8 +975,9 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
             if (at("type")) {
               if (nativeType || signature) fail(callbackFact, `callback ${JSON.stringify(callback.text)} cannot declare more than one native type`);
               take();
-              if (at("(")) {
-                take();
+              const callbackAffinity = parseThreadAttribute();
+              if (callbackAffinity || at("(")) {
+                expectText("(");
                 // An Objective-C method's type states a SEL's erased signature;
                 // a C function's may also write `_` or `_ | null`, which the
                 // native compiler checks against the header.
@@ -988,7 +1006,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
                 expectText(")");
                 expectText("=>");
                 const result = expectIdentifier("an explicit selector callback return type");
-                if (selector) {
+                if (selector && !callbackAffinity) {
                   expectText("on");
                   expectText("thread");
                   expectText(".");

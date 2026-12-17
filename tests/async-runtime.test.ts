@@ -207,7 +207,7 @@ test("types stored async operations without starting detached work", () => {
   const aliasOffset = source.indexOf("AsyncHandler");
   assert.match(
     hover(source, "async-function-value.zs", aliasOffset + 1)?.contents.value ?? "",
-    /type AsyncHandler = async \(in invocation: Invocation\) => i32 throws ServiceError on thread\.any/,
+    /type AsyncHandler = @thread\(any\) async \(in invocation: Invocation\) => i32 throws ServiceError/,
   );
   const handlerUse = source.indexOf("handler(in invocation)") + 1;
   assert.match(
@@ -4166,7 +4166,7 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
   const handlerOffset = source.indexOf("type Handler") + "type ".length + 1;
   assert.match(
     hover(source, example, handlerOffset)?.contents.value ?? "",
-    /\(in message: Message\) => i32 on thread\.any/,
+    /@thread\(any\) \(in message: Message\) => i32/,
   );
   // Stage 0's editor support for the contract reads the older suffix spelling.
   const suffixSource = source.replace(
@@ -4182,12 +4182,12 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
   const incrementOffset = source.indexOf("function increment") + "function ".length + 1;
   assert.match(
     hover(source, example, incrementOffset)?.contents.value ?? "",
-    /function increment\(in message: Message\): i32 on thread\.any/,
+    /@thread\(any\) function increment\(in message: Message\): i32/,
   );
   const handlerBindingOffset = source.indexOf("const captured") + "const ".length + 1;
   assert.match(
     hover(source, example, handlerBindingOffset)?.contents.value ?? "",
-    /captured: Handler[\s\S]*\(in message: Message\) => i32 on thread\.any; callable concurrently/,
+    /captured: Handler[\s\S]*@thread\(any\) \(in message: Message\) => i32; callable concurrently/,
   );
   const tokens = decodeSemanticTokens(semanticTokens(suffixSource, example).data);
   const anyPosition = positionForOffset(suffixSource, suffixSource.indexOf("thread.any") + "thread.".length);
@@ -4270,7 +4270,7 @@ test("preserves thread.main placement on stored callable values", () => {
   const handlerOffset = source.indexOf("type Handler") + "type ".length + 1;
   assert.match(
     hover(source, example, handlerOffset)?.contents.value ?? "",
-    /\(\) => i32 on thread\.main/,
+    /@thread\(main\) \(\) => i32/,
   );
   const capturedOffset = source.indexOf("const captured") + "const ".length + 1;
   assert.match(

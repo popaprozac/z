@@ -840,7 +840,7 @@ test("shares mixed-affinity class identity while isolating selected members", ()
       file,
       source.indexOf("windowId:") + 1,
     )?.contents.value ?? "";
-    assert.match(windowHover, /windowId: i32 on thread\.main/);
+    assert.match(windowHover, /@thread\(main\) windowId: i32/);
     const windowUseHover = hover(
       source,
       file,

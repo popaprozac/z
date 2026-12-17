@@ -12,7 +12,8 @@ export struct PkgConfigOutput {
 // `--cflags` and 3 runs `--libs` for it. A run returns "<exit code>\n<stdout>".
 // shortcut: raw C cannot take a String, so the name arrives one byte at a time;
 // use a std/process output call once the driver no longer builds with Stage 0.
-function pkgConfigStep(operation: i32, byte: u8): cstring = raw c {
+@raw(c)
+function pkgConfigStep(operation: i32, byte: u8): cstring {
   static char name[256];
   static size_t name_length = 0;
   static char *result = NULL;

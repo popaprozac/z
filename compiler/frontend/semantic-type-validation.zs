@@ -526,7 +526,7 @@ function validateTypeNameShape(
       ) throw validationError(
         ModuleResolveErrorKind.typeMismatch,
         module.path,
-        "`on thread.any` and `on thread.main` function types require `import { thread } from \"std/thread\"`",
+        "`@thread(any)` and `@thread(main)` function types require `import { thread } from \"std/thread\"`",
         line,
         column
       );
@@ -981,14 +981,14 @@ function validateFunctionTypes(
     if (declaration.threadContract != "thread.any") throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "callable thread contracts currently support only `on thread.any`",
+      "callable thread contracts currently support only `@thread(any)`",
       declaration.line,
       declaration.column
     );
     if (!moduleImportsThreadCapability(module)) throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "`on thread.any` requires `import { thread } from \"std/thread\"`",
+      "`@thread(any)` requires `import { thread } from \"std/thread\"`",
       declaration.line,
       declaration.column
     );
@@ -1013,7 +1013,7 @@ function validateFunctionTypes(
     if (suspending) throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "`on thread.any` currently requires a synchronous function",
+      "`@thread(any)` currently requires a synchronous function",
       declaration.line,
       declaration.column
     );
@@ -1589,7 +1589,7 @@ function validateAggregateTypes(
           || !moduleImportsThreadCapability(module)
         ) throw validationError(
           ModuleResolveErrorKind.typeMismatch, module.path,
-          "deinit on thread.any requires the imported thread capability from std/thread",
+          "`@thread(any) deinit` requires the imported thread capability from std/thread",
           deinitializer.line, deinitializer.column
         );
         let nativeBase = false;
@@ -1597,7 +1597,7 @@ function validateAggregateTypes(
         if (nativeBase || typeHasMainExecutorLifecycle(modules, moduleIndex, declaration.name)) {
           throw validationError(
             ModuleResolveErrorKind.typeMismatch, module.path,
-            "deinit on thread.any cannot override executor-bound or native superclass destruction",
+            "`@thread(any) deinit` cannot override executor-bound or native superclass destruction",
             deinitializer.line, deinitializer.column
           );
         }

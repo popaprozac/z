@@ -410,7 +410,7 @@ hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor i
     declarationFile,
     declarationSource.indexOf("ZSwiftMainActorWorker.calculate") + "ZSwiftMainActorWorker.".length + 2,
   )?.contents.value ?? "";
-  assert.match(mainActorDeclarationHover, /async calculate\(value: i32\): i32 on thread\.main/);
+  assert.match(mainActorDeclarationHover, /@thread\(main\) async calculate\(value: i32\): i32/);
   assert.match(
     definition(
       declarationSource,
@@ -465,13 +465,13 @@ hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor i
     example,
     source.indexOf("ZSwiftMainActorWorker.calculate") + "ZSwiftMainActorWorker.".length + 2,
   )?.contents.value ?? "";
-  assert.match(mainActorSourceHover, /async calculate\(value: i32\): i32 on thread\.main/);
+  assert.match(mainActorSourceHover, /@thread\(main\) async calculate\(value: i32\): i32/);
   const mainActorTypeHover = hover(
     source,
     example,
     source.indexOf("ZSwiftMainActorWorker") + 2,
   )?.contents.value ?? "";
-  assert.match(mainActorTypeHover, /Objective-C class ZSwiftMainActorWorker on thread\.main/);
+  assert.match(mainActorTypeHover, /@thread\(main\) Objective-C class ZSwiftMainActorWorker/);
   const checkedSourceHover = hover(
     source,
     example,

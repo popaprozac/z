@@ -475,7 +475,7 @@ function validateNativeObjCSubclassDeclaration(
   if (aggregate.typeParameters.length > 0) throw subclassError(module,
     "generic native subclasses are not supported in the first tier", aggregate.line, aggregate.column);
   if (aggregate.executorAffinity != "thread.main") throw subclassError(module,
-    "a native subclass must declare `on thread.main`", aggregate.line, aggregate.column);
+    "a native subclass must be marked `@thread(main)`", aggregate.line, aggregate.column);
   for (const field of aggregate.fields) {
     if (field.visibility != Visibility.privateVisibility) throw subclassError(module,
       "native subclass stored fields must be private; expose state through guarded overrides", field.line, field.column);

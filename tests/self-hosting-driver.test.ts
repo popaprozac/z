@@ -360,7 +360,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     objcContractPath,
     [
       'declare module "objc-registration-wire.h" {',
-      "  export type ZPropertyOwner on thread.main;",
+      "  @thread(main)",
+      "  export type ZPropertyOwner;",
       "  export function ZRegistrationOwner.fetchValue(move completionHandler: _): _ {",
       "    callback completionHandler {",
       "      thread any;",
@@ -3220,7 +3221,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   const moduleMain = "function main(): i32 { return 0; }";
   const moduleErrors: [string, string][] = [
     [`${targetHeader}if (target.linux) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
-      ":2:1: error: module scope holds declarations, not statements: choose declarations with `if comptime (...)`, or move a run-time `if` into a function"],
+      ":2:1: error: module scope holds declarations, not statements: choose declarations with `@if(...)`, or move a run-time `if` into a function"],
     [`${targetHeader}export if comptime (target.linux) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
       ":2:8: error: mark the declarations inside a module-level `if comptime` block, not the block"],
     [`${targetHeader}if comptime (target.linux) {\n  const A: i32 = 1;\n} else if (target.macos) {\n  const A: i32 = 2;\n}\n${moduleMain}`,
@@ -9577,4 +9578,109 @@ test("passes arguments and reuses the run cache through the standalone native dr
   );
   assert.match(changedSourceRunning.stdout, /compiled 1 Z modules/);
   assert.ok(statSync(cachedArgumentApplication).mtimeMs > 0);
+}, 300_000);
+
+test("spells the awaited call in a main-only call's Z0711 error", () => {
+  const { directory, driver } = standaloneDriver();
+  const cases: [string, string][] = [
+    ["@thread(main)\nfunction currentTitle(): i32 { return 1; }\nasync function show(value: i32): void {}\n"
+      + "async function work(): void {\n  await show(currentTitle());\n}\nfunction main(): i32 { return 0; }",
+      ':5:26: error[Z0711]: function "currentTitle" requires thread.main executor context; write `await currentTitle()`'],
+    ["@thread(main)\nclass Window {\n  width: i32;\n  constructor(width: i32) { this.width = width; }\n"
+      + "  function currentTitle(): i32 { return this.width; }\n}\n"
+      + "async function work(window: Window): void {\n  const title = window.currentTitle();\n}\nfunction main(): i32 { return 0; }",
+      ':8:36: error[Z0711]: method "Window.currentTitle" requires thread.main executor context; write `await window.currentTitle()`'],
+    ['import { thread } from "std/thread";\n@thread(main)\nfunction measure(width: i32): i32 { return width; }\n'
+      + "async function main(): i32 {\n  const worker = thread.spawn((): i32 => {\n    return measure(3);\n  });\n"
+      + "  const value = await worker;\n  return 0;\n}",
+      ':6:19: error[Z0711]: function "measure" requires thread.main executor context; make this closure `async` and write `await measure(...)`'],
+    ["@thread(main)\nfunction measure(): i32 { return 1; }\nfunction helper(): i32 { return measure(); }\nfunction main(): i32 { return 0; }",
+      ':3:40: error[Z0711]: function "measure" requires thread.main executor context\n'],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `main-only-hint-${position}.zs`);
+    writeFileSync(input, `${source}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+  });
+}, 300_000);
+
+test("shows a function type's thread in front of it in native type names", () => {
+  const { directory, driver } = standaloneDriver();
+  const main = "function main(): i32 { return 0; }";
+  const cases: [string, string][] = [
+    [`function take(callback: @thread(main) (value: i32) => void): i32 { return callback; }\n${main}`,
+      ":1:75: error: expected i32, found @thread(main) (value: i32) => void"],
+    [`function take(callbacks: Array<@thread(any) async () => void>): i32 { return callbacks; }\n${main}`,
+      ":1:78: error: expected i32, found Array<@thread(any) async () => void>"],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `thread-type-name-${position}.zs`);
+    writeFileSync(input, `${source}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+  });
+}, 300_000);
+
+test("reads `@thread(main)` in declaration files in both compilers", () => {
+  if (process.platform !== "darwin") return;
+  const { driver, foreignAdapterEnvironment } = standaloneDriver();
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const directory = mkdtempSync("/tmp/z-declaration-thread-");
+  try {
+    for (const file of ["executor-affinity.h", "objc-selector.h"]) {
+      copyFileSync(resolve(fixtures, file), resolve(directory, file));
+    }
+    const affinity = readFileSync(resolve(fixtures, "executor-affinity.h.zd"), "utf8");
+    const selector = readFileSync(resolve(fixtures, "objc-selector.h.zd"), "utf8");
+    const nativeCheck = (input: string) => spawnSync(driver, ["check", input], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    // The attribute marks a type, an Objective-C method, and a C function main-only.
+    const offMain: [string, string][] = [
+      ["return native.ZDeclaredMainObject.shared().value();", 'method "native.ZDeclaredMainObject.shared"'],
+      ["const object = native.ZMethodMainObject.shared(); return object.refresh();", 'method "native.ZMethodMainObject.refresh"'],
+      ["return native.z_main_only(42);", 'function "z_main_only"'],
+    ];
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"), affinity);
+    offMain.forEach(([body, subject], position) => {
+      const input = resolve(directory, `off-main-${position}.zs`);
+      const source = `import native from "executor-affinity.h";\nfunction background(): i32 { ${body} }\nfunction main(): i32 { return 0; }\n`;
+      writeFileSync(input, source);
+      const result = nativeCheck(input);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, new RegExp(`error\\[Z0711\\]: ${subject.replace(/[.]/g, "\\.")} requires thread\\.main executor context`));
+      assert.equal(diagnostics(source, input)[0]?.code, "Z0711", source);
+    });
+    const input = resolve(directory, "off-main-0.zs");
+    const source = readFileSync(input, "utf8");
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"),
+      affinity.replace("@thread(main)\n  export type ZDeclaredMainObject;", "@thread(any)\n  export type ZDeclaredMainObject;"));
+    const anyThread = nativeCheck(input);
+    assert.equal(anyThread.status, 1, anyThread.stderr);
+    assert.ok(anyThread.stderr.includes("error[Z0801]: a native declaration can only be marked `@thread(main)`"), anyThread.stderr);
+    // Stage 0 still reads the `on thread.main` suffix.
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"),
+      affinity.replace("@thread(main)\n  export type ZDeclaredMainObject;", "export type ZDeclaredMainObject on thread.main;"));
+    assert.equal(diagnostics(source, input)[0]?.code, "Z0711");
+    // A selector callback's function type takes the attribute in front.
+    const callback = resolve(directory, "callback.zs");
+    writeFileSync(callback, 'import native from "objc-selector.h";\nfunction main(): i32 { return 0; }\n');
+    writeFileSync(resolve(directory, "objc-selector.h.zd"), selector);
+    const accepted = nativeCheck(callback);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.deepEqual(diagnostics(selector, resolve(directory, "objc-selector.h.zd")), []);
+    const suffixedCallback = selector.replace(
+      "type @thread(main) (in link: ZSelectorLink) => void;", "type (in link: ZSelectorLink) => void on thread.main;");
+    assert.notEqual(suffixedCallback, selector);
+    assert.deepEqual(diagnostics(suffixedCallback, resolve(directory, "objc-selector.h.zd")), []);
+    writeFileSync(resolve(directory, "objc-selector.h.zd"), selector.replace("type @thread(main) (", "type ("));
+    const unmarked = nativeCheck(callback);
+    assert.equal(unmarked.status, 1, unmarked.stderr);
+    assert.ok(unmarked.stderr.includes(
+      "objc-selector.h.zd:5:44: error[Z0801]: a selector callback runs on main: write `type @thread(main) (...) => void;`"),
+      unmarked.stderr);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 300_000);
