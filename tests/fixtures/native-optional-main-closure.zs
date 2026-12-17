@@ -1,5 +1,5 @@
 // A closure literal in an optional callback field takes the field's function
-// type: its `on thread.main` contract and its parameter types.
+// type: its `@thread(main)` contract and its parameter types.
 import console from "std/console";
 import { thread } from "std/thread";
 

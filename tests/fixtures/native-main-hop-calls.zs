@@ -6,10 +6,12 @@ struct CallError {
   code: i32;
 }
 
+@thread(main)
 function double(value: i32): i32 {
   return value * 2;
 }
 
+@thread(main)
 async function check(value: i32): i32 throws CallError {
   await delay(1);
   if (value < 0) throw CallError({ code: -value });

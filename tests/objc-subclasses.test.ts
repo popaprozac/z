@@ -133,10 +133,10 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     assert.match(renamedEntry.stdout, /- \(int\)value;/);
     assert.doesNotMatch(renamedEntry.stdout, /observed/);
     const cases: [string, string, RegExp][] = [
-      ["ordinary base", nativeBaseline.replace("native.ZWireBase", "Parent").replace("class Counter", "class Parent {}\nclass Counter"), /imported Objective-C class/],
+      ["ordinary base", nativeBaseline.replace("native.ZWireBase", "Parent").replace("@thread(main)\nclass Counter", "class Parent {}\n@thread(main)\nclass Counter"), /imported Objective-C class/],
       ["struct", nativeBaseline.replace("class Counter", "struct Counter"), /native Objective-C class declaration/],
       ["generic", nativeBaseline.replace("class Counter", "class Counter<T>"), /generic native subclasses/],
-      ["affinity", nativeBaseline.replace(" on thread.main", ""), /must declare `on thread.main`/],
+      ["affinity", nativeBaseline.replace("@thread(main)\nclass Counter", "class Counter"), /must declare `on thread.main`/],
       ["state", nativeBaseline.replace("constructor(value", "stored: i32; constructor(value"), /must be private/],
       ["dying receiver", nativeBaseline.replace("constructor(value", "deinit { const alias = this; } constructor(value"), /dying receiver/],
       ["constructor", nativeBaseline.replace("constructor(value: i32) { super.initWithValue(value); }", ""), /explicit constructor/],
@@ -258,7 +258,6 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     }
     for (const [name, source, expected] of [
       ["initializer argument type", nativeBaseline.replace("super.initWithValue(value)", 'super.initWithValue("bad")'), /i32.*String|String.*i32/],
-      ["missing executor capability", nativeBaseline.replace('import { thread } from "std/thread";', ''), /imported thread.main capability/],
       ["super argument type", overrideBody('return super.add(20, to: "bad");'), /i32.*String|String.*i32/],
       ["override result type", overrideBody('return "bad";'), /i32.*String|String.*i32/],
       ["unknown receiver property", overrideBody("return this.missing;"), /missing/],
@@ -297,6 +296,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     assert.throws(() => compileToNative(copyReceiver, decoder), undefined, "Stage 0: copy native receiver");
     for (const [name, source] of [
       ["native this dispatch", overrideBody("return this.add(20, to: 22);")],
+      ["attribute without a thread import", nativeBaseline.replace('import { thread } from "std/thread";', '')],
       ["native base conversion", overrideBody("const base: native.ZWireBase = this; return base.add(20, to: 22);")],
       ["native receiver argument", overrideBody("return super.readObject(this);")],
       ["ordinary local computation", overrideBody("let total = super.value(); if (total > 0) { total = total + 2; } return total;")],
@@ -488,9 +488,9 @@ hostToolchainTest("surfaces native subclass identity, overrides, and superclass 
 hostToolchainTest("rejects unsupported native subclass construction, effects, and lifecycle shapes", () => {
   if (process.platform !== "darwin") return;
   const cases: [string, string, RegExp][] = [
-    ["ordinary inheritance", baseline.replace("native.ZSubclassFixture", "Parent").replace("class Counter", "class Parent {}\nclass Counter"), /imported Objective-C class/],
+    ["ordinary inheritance", baseline.replace("native.ZSubclassFixture", "Parent").replace("@thread(main)\nclass Counter", "class Parent {}\n@thread(main)\nclass Counter"), /imported Objective-C class/],
     ["struct inheritance", baseline.replace("class Counter", "struct Counter"), /native Objective-C class declaration/],
-    ["missing affinity", baseline.replace(" on thread.main", ""), /must declare `on thread.main`/],
+    ["missing affinity", baseline.replace("@thread(main)\nclass Counter", "class Counter"), /must declare `on thread.main`/],
     ["public stored state", baseline.replace("constructor(value", "stored: i32; constructor(value"), /must be private/],
     ["dying receiver", baseline.replace("constructor(value", "deinit { const alias = this; } constructor(value"), /dying receiver/],
     ["missing constructor", baseline.replace("constructor(value: i32) { super.initWithValue(value); }", ""), /explicit constructor/],

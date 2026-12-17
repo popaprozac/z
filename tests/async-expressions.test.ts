@@ -465,6 +465,10 @@ test("checks `await f()` of a `@thread(main)` function as a hop that runs only t
   // The worker evaluates `publish(seed)`'s argument and passes it into the
   // function that runs the call on thread.main.
   assert.match(compileToC(hop, "awaited-hop.zs"), /int32_t value___z_hop_\d+_0;/);
+  // Stage 0 still accepts the placed call spelling, `await on thread.main f()`
+  // and `task on thread.main f()`.
+  const placed = readFileSync(resolve(fixtures, "awaited-hop-placed.zs"), "utf8");
+  assert.deepEqual(diagnostics(placed, "awaited-hop-placed.zs"), []);
   const directory = mkdtempSync("/tmp/z-awaited-hop-arguments-");
   try {
     // Arguments run on the caller in order: computed from values that never

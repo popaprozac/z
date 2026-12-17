@@ -4135,8 +4135,10 @@ test("borrows disjoint fixed-layout value-struct fields independently", () => {
   check(asyncProjection, "projected-async-inout.zs");
   const asyncProjectionRejections: Array<[string, string, RegExp]> = [
     [
-      "await increment(inout point.x);",
-      "await increment(inout point.x);",
+      "async function main(): i32 {",
+      "@thread(main)\n    async function incrementOnMain(inout value: i32): void { value = value + 1; }\n"
+        + "    async function work(): void {\n      let point = Point({ x: 40 });\n      await incrementOnMain(inout point.x);\n    }\n"
+        + "    async function main(): i32 {",
       /a projected field borrow cannot cross to another executor/,
     ],
     [

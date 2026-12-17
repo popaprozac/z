@@ -1359,8 +1359,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "examples/language/control-flow/async-for-await.zs",
     "examples/language/control-flow/async-for-await-errors.zs",
     "tests/fixtures/native-async-generator-frames.zs",
-    // `on thread.main` placement from `main`: placed calls, awaits, tasks, and
-    // `using` blocks run where they are, as in Stage 0.
+    // Calls to `@thread(main)` functions from `main`: direct calls, awaits,
+    // and tasks run where they are, as in Stage 0.
     "examples/async/executor-placement.zs",
     "examples/async/appkit-main-result.zs",
     "tests/fixtures/native-main-placement.zs",
@@ -1373,25 +1373,26 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // executor: awaits, delays, spawned children, owned captures, typed
     // errors, and prompt cancellation of a sleeping worker.
     "tests/fixtures/native-async-worker-frames.zs",
-    // Outside `main`, `await on thread.main { ... }` hops: the block runs as
-    // its own frame on the main executor and is awaited across executors,
-    // with copied captures, typed errors, and cancellation routed to main.
+    // Outside `main`, `await` of a `@thread(main)` function hops: the call
+    // runs as its own frame on the main executor and is awaited across
+    // executors, with copied arguments, typed errors, and cancellation routed
+    // to main.
     "examples/async/thread-affine-worker.zs",
     "tests/fixtures/native-main-hops.zs",
-    // `await on thread.main f(...)` outside `main` hops too: synchronous,
-    // throwing, and main-affine looping callees, from main and a worker.
+    // Synchronous, throwing, and main-affine looping `@thread(main)` callees
+    // hop the same way, from main and a worker.
     "tests/fixtures/native-main-hop-calls.zs",
     "examples/async/thread-main-loop.zs",
-    // `task on thread.main ...` spawns a hopped child that its frame joins:
-    // from a synchronous worker body (lifted to a frame), an async worker, an
-    // ordinary async function, and `main` itself.
+    // `task` of a `@thread(main)` function spawns a hopped child that its
+    // frame joins: from a synchronous worker body (lifted to a frame), an
+    // async worker, an ordinary async function, and `main` itself.
     "examples/async/thread-main-placement.zs",
     "tests/fixtures/native-main-task-hops.zs",
     // A worker's placed child runs while `main` is inside the Darwin main
     // run loop: work posted to the main executor also wakes the main queue.
     "examples/async/darwin-main-run-loop.zs",
-    // A hopped block's `using (in|inout|move ...)` captures: the caller's
-    // storage is lent for the block, or the value moves to it.
+    // A hopped call's `in`, `inout`, and `move` arguments: the caller's
+    // storage is lent for the call, or the value moves to it.
     "tests/fixtures/native-main-hop-capabilities.zs",
     // A synchronous worker owns its captures: copies it may assign, and
     // moved Array, String, TextBuffer, and aggregate owners released once.
@@ -2337,9 +2338,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "idle job ran", "dropping an idle scope", "idle dropped",
     "control accepted", "dropping a scope with a control kept", "nothing left to cancel", "",
   ].join("\n"));
-  // With `await on thread.main`, main's scopes share its one executor: a drop
-  // waits by running it, so a worker's queued hop to main runs instead of
-  // hanging, and a drop from inside main-thread work does not wait.
+  // With a hop to a `@thread(main)` function, main's scopes share its one
+  // executor: a drop waits by running it, so a worker's queued hop to main
+  // runs instead of hanging, and a drop from inside main-thread work does not
+  // wait.
   const mainHopDropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -2925,8 +2927,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A raw function initializes its own `out` parameters (native refused
     // them as possibly uninitialized).
     ["native-raw-out-parameter", "45 22 44\n"],
-    // Raw native expressions: each operand kind, a cstring operand, a void
-    // result, a closure, a method, and a raw operand of an operator.
+    // Raw functions in place of raw expressions: each parameter kind, a
+    // cstring parameter, a void result, a call from a closure and from a
+    // method, and a raw call as the operand of an operator.
     ["native-raw-expression", "45 22 44 114 15 5 2.5 15 24\n"],
     // embed.bytes inside bodies, generic instances included, reads its file
     // relative to its own module (native emitted the call itself as C).
@@ -3193,9 +3196,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(targetCheck.status, 1, targetCheck.stderr);
     assert.ok(targetCheck.stderr.includes(`${targetSource}${expected}`), targetCheck.stderr);
   });
-  // Module-level `if comptime` (native only) keeps one branch's imports and
+  // `@if` at module level (native only) keeps one platform's imports and
   // declarations when the module loads; the other platforms' files are never
-  // loaded, and a block dead everywhere names a missing file and header.
+  // loaded, and declarations dead everywhere name a missing file and header.
   const moduleProgram = resolve(directory, "module-comptime");
   const moduleBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-module-comptime/main.zs"), moduleProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(moduleBuild.status, 0, moduleBuild.stderr);
@@ -3432,7 +3435,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(defaultsCheck.stderr.includes(message), `${message}\n${defaultsCheck.stderr}`);
   }
   // A closure literal in an optional callback field takes the field's
-  // function type, including `on thread.main` and parameter types.
+  // function type, including `@thread(main)` and parameter types.
   const optionalMainRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-main-closure.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -7748,10 +7751,9 @@ test("carries a main-isolated class through a worker opaquely natively", () => {
   const program = resolve(project, "main.zs");
   writeFileSync(program, source);
 
-  // `await window.measure(...)`, `await on thread.main window.measure(...)`,
-  // and a main function taking the window all run on thread.main. Each
-  // window is released once, on main, including the one only an idle worker
-  // still holds.
+  // `await window.measure(...)` and a main function taking the window run on
+  // thread.main. Each window is released once, on main, including the one
+  // only an idle worker still holds.
   const run = native("run", program);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(

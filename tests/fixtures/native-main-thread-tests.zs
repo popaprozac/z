@@ -1,5 +1,5 @@
-// `test "name" on thread.main` runs a test body as main-thread code, so it
-// can construct a main-thread class and call main-thread functions and
+// A `@thread(main)` test runs its body as main-thread code, so it can
+// construct a main-thread class and call main-thread functions and
 // callables. The runner calls every test on the process main thread.
 import { expect } from "std/test";
 import { thread } from "std/thread";

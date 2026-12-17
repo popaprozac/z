@@ -53,17 +53,26 @@ export enum LoadState {
   empty,
 }
 
+@thread(main)
+async function hop(in id: i32): i32 throws LoadError {
+  return id;
+}
+
+@thread(main)
+async function echo(in hopped: i32): i32 {
+  return hopped;
+}
+
+@thread(main)
+async function copyOnMain(id: i32): void {
+  const copied = id;
+}
+
 export async function load(id: i32): Reading {
   await scheduler.yield();
-  const hopped = await on thread.main using (in id): i32 throws LoadError {
-    select id;
-  };
-  const task = task on thread.main using (in hopped): i32 {
-    select hopped;
-  };
-  task on thread.main {
-    const copied = id;
-  }
+  const hopped = try await hop(in id);
+  const task = task echo(in hopped);
+  task copyOnMain(id);
   const placed = await task;
   async scope {
     const observed = id;
