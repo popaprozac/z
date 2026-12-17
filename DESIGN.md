@@ -2400,8 +2400,8 @@ automatically to `thread.main`. Generated Objective-C headers omit a Swift
 source declaration's `@MainActor`, so a Swift target declared in `z.json`
 additionally emits a symbol graph; Z maps its Objective-C runtime identities
 onto the Clang ABI declarations before FIIR normalization. Reviewed API notes
-and `.zd` declarations such as
-`export type LegacyWindow on thread.main;` cover external, legacy, or
+and `.zd` declarations such as `@thread(main)` above
+`export type LegacyWindow;` cover external, legacy, or
 incompletely annotated surfaces. The fact applies transitively to Z aggregates
 storing the native identity and is visible in editor hover. It changes
 compile-time placement and transfer legality, not the native ABI or call

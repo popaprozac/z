@@ -501,7 +501,8 @@ encode while preserving the imported ABI:
 
 ```z
 declare module "AppKit/AppKit.h" {
-  export function display(in window: NSWindow): void on thread.main;
+  @thread(main)
+  export function display(in window: NSWindow): void;
 }
 ```
 

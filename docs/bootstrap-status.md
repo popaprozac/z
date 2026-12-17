@@ -167,8 +167,8 @@ binding acquire their own guard. Constructor/deinit work stays inline and
 New synchronous `function ... as "selector:"` entries also execute with checked
 source-declared scalar/enum/borrowed-object ABIs. They trap outside Ready instead
 of sending to a nonexistent superclass entry, and keep the main/access guards.
-Both compilers validate `.zd` `callback selector { target target; type (...) =>
-void on thread.main; invoked repeatedly; }` and pair inline
+Both compilers validate `.zd` `callback selector { target target; type
+@thread(main) (...) => void; invoked repeatedly; }` and pair inline
 `objc.selector(Type.method)` references with a non-null target of the declaring
 native subclass. Method visibility, concrete signature/capability identity,
 main-executor context, and known constructing/dying aliases are checked.
