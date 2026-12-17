@@ -813,6 +813,15 @@ sit at the function root or inside a branch or loop, where each iteration
 releases what it bound; the bound fields are released on completion, error,
 and cancellation. Positional patterns in async functions remain deferred.
 
+An `await` nested in a larger expression may also give a value that owns
+storage there (native-only), such as `(await load(name)).byteLength` with a
+`String` result or `(await numbers()).length` with an `Array`. The frame holds
+the result in a hidden temporary until its statement has used it and releases
+it after the statement, or on error or cancellation before then, as it does a
+call's temporary in synchronous code. A result holding an Objective-C
+reference, a borrowed view, or other native storage remains outside this tier
+(Z0700).
+
 Fixed arrays, `Array<T>`, and `Slice<T>` support positional local patterns:
 
 ```z

@@ -9981,6 +9981,11 @@ function inferExpressionNodeKind(
               task.arguments[1]
             );
           }
+          // An await inside a larger expression hands its result to a frame
+          // temporary of this type before the rest runs, as a hop does.
+          if (index != tree.root) {
+            recordExpressionResolution(modules, moduleIndex, tree, index, task.arguments[0], inout evidence);
+          }
           return task.arguments[0].copyBytes(
             0,
             task.arguments[0].byteLength
@@ -9993,6 +9998,9 @@ function inferExpressionNodeKind(
       some(call) => {
         if (call.errorType.byteLength > 0) {
           return pendingThrowingCallType(call.successType, call.errorType);
+        }
+        if (index != tree.root) {
+          recordExpressionResolution(modules, moduleIndex, tree, index, call.successType, inout evidence);
         }
         return call.successType.copyBytes(0, call.successType.byteLength);
       }

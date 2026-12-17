@@ -21493,7 +21493,7 @@ function lowerExpressionNode(
     ) {
       throw `native lowering does not support indexing ${receiverTypeName} yet`;
     }
-    const receiver = try lowerExpression(
+    let receiver = try lowerExpression(
       program,
       importedTypes,
       evidence,
@@ -21501,6 +21501,13 @@ function lowerExpressionNode(
       receiverInput,
       inout output
     );
+    // An Array a call or an await made is held for the statement.
+    if (receiverType.kind == LoweredTypeKind.arrayType && !receiverView
+      && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+        || makesAwaitedValue(tree, receiverInput))) {
+      receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+        receiverType.name, Array<usize>(receiver), Array<String>());
+    }
     const offsetInput = tree.nodes[index].children[1];
     const offset = try lowerExpression(
       program,
@@ -21700,7 +21707,7 @@ function lowerExpressionNode(
             || receiverType.kind == LoweredTypeKind.sliceType
             || receiverType.kind == LoweredTypeKind.staticBytesType
           ) {
-            const receiver = try lowerExpression(
+            let receiver = try lowerExpression(
               program,
               importedTypes,
               evidence,
@@ -21708,6 +21715,13 @@ function lowerExpressionNode(
               receiverInput,
               inout output
             );
+            // An Array a call or an await made is held for the statement.
+            if (receiverType.kind == LoweredTypeKind.arrayType && !receiverView
+              && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+                || makesAwaitedValue(tree, receiverInput))) {
+              receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+                receiverType.name, Array<usize>(receiver), Array<String>());
+            }
             let children = Array<usize>();
             children.push(receiver);
             let labels = Array<String>();
@@ -21726,7 +21740,7 @@ function lowerExpressionNode(
             receiverType.kind == LoweredTypeKind.mapType
             || receiverType.kind == LoweredTypeKind.setType
           ) {
-            const receiver = try lowerExpression(
+            let receiver = try lowerExpression(
               program,
               importedTypes,
               evidence,
@@ -21734,6 +21748,12 @@ function lowerExpressionNode(
               receiverInput,
               inout output
             );
+            // So is a Map or Set.
+            if (!receiverView && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+              || makesAwaitedValue(tree, receiverInput))) {
+              receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+                receiverType.name, Array<usize>(receiver), Array<String>("discarded"));
+            }
             let children = Array<usize>();
             children.push(receiver);
             let labels = Array<String>();
@@ -25621,17 +25641,26 @@ function testBorrowInput(in tree: ExpressionTree, index: usize): usize {
   return index;
 }
 
-// Whether a String expression makes a String no place owns: a call, a
-// template, a `copy` or `move`, or a conditional with such an arm.
+// Whether a String expression makes a String no place owns: a call, an
+// await, a template, a `copy` or `move`, or a conditional with such an arm.
 function makesUnownedText(in tree: ExpressionTree, input: usize): boolean {
   const kind = tree.nodes[input].kind;
-  if (kind == ExpressionKind.callExpression || kind == ExpressionKind.templateExpression) return true;
+  if (kind == ExpressionKind.callExpression || kind == ExpressionKind.templateExpression
+    || makesAwaitedValue(tree, input)) return true;
   if (kind == ExpressionKind.unaryExpression) {
     return tree.nodes[input].value == "copy" || tree.nodes[input].value == "move";
   }
   if (kind != ExpressionKind.conditionalExpression || tree.nodes[input].children.length != 3) return false;
   return makesUnownedText(tree, tree.nodes[input].children[1])
     || makesUnownedText(tree, tree.nodes[input].children[2]);
+}
+
+// Whether the expression is an await, which gives a value no place owns, as
+// a call does.
+function makesAwaitedValue(in tree: ExpressionTree, input: usize): boolean {
+  const kind = tree.nodes[input].kind;
+  return kind == ExpressionKind.awaitExpression
+    || (kind == ExpressionKind.executorPlacementExpression && tree.nodes[input].value == "await");
 }
 
 // Whether the lowered value of a makesUnownedText expression is still the

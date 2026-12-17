@@ -12820,32 +12820,6 @@ function yieldFrameHoistedAwaits(in declaration: LoweredFunction, index: usize):
   return found;
 }
 
-// Whether the statement's value moves a hoisted await's result straight
-// into its destination: the await is the value's root or sits under enum
-// payload or move construction only.
-function yieldFrameHoistMovesIntoValue(in declaration: LoweredFunction, statementIndex: usize, site: usize): boolean {
-  const statement = view declaration.statements[statementIndex];
-  let current = declaration.expressions.length;
-  if (statement.kind == LoweredStatementKind.assignmentStatement) {
-    match (in statement.secondExpression) { some(value) => current = value; none => {} }
-  } else if (statement.kind == LoweredStatementKind.localStatement
-    || statement.kind == LoweredStatementKind.returnStatement
-    // A match owns its subject: its arms take or release what it holds.
-    || statement.kind == LoweredStatementKind.matchStatement
-    // A scope's `select` stores its value before the scope starts to leave.
-    || (statement.kind == LoweredStatementKind.breakStatement && labelsContain(statement.labels, "scope-select"))) {
-    match (in statement.expression) { some(value) => current = value; none => {} }
-  }
-  while (current < declaration.expressions.length) {
-    if (current == site) return true;
-    const node = view declaration.expressions[current];
-    if ((node.kind != LoweredExpressionKind.enumValue && node.kind != LoweredExpressionKind.enumPayloadValue
-      && node.kind != LoweredExpressionKind.moveValue) || node.children.length != 1) return false;
-    current = node.children[0];
-  }
-  return false;
-}
-
 // Whether running this statement can suspend the frame.
 function yieldFrameStatementSuspends(in declaration: LoweredFunction, index: usize): boolean {
   const statement = view declaration.statements[index];
@@ -13396,6 +13370,10 @@ function appendYieldFrameHoistedAwait(
     appendYieldFrameStoreStart(inout output, program, resultType, `_z_binding__z_await_value_${site}`);
     output.append(yieldFrameMovedValue(program, resultType, `_z_child_result_${virtual}`));
     appendYieldFrameStoreEnd(inout output, program, resultType);
+    if (loweredTypeNeedsDeinit(program, resultType)) {
+      appendIndent(inout output, depth + 1);
+      output.append(`_z_await_value_${site}_live = true;\n`);
+    }
   }
   appendIndent(inout output, depth);
   output.append("}\n");
@@ -14192,10 +14170,21 @@ function appendYieldFrameStatement(
     output.append(`return;\n_z_resume_${index}:;\n`);
     return;
   }
-  // Awaits nested in this statement's expressions run first.
+  // Awaits nested in this statement's expressions run first. Then the
+  // statement owns their results: it moves each owned one on, or holds it in
+  // a borrowed temporary it releases.
   const hoisted = yieldFrameHoistedAwaits(declaration, index);
   for (const site of hoisted) {
     try appendYieldFrameHoistedAwait(inout output, program, declaration, site, depth);
+  }
+  for (const site of hoisted) {
+    const moved = declaration.expressions[site].hoistedAwait - 1;
+    const resultType = yieldFrameAwaitsChild(declaration.expressions[moved])
+      ? try yieldFrameAwaitType(program, declaration, moved)
+      : try taskResultType(program, declaration.expressions[moved].value);
+    if (!loweredTypeNeedsDeinit(program, resultType)) continue;
+    appendIndent(inout output, depth);
+    output.append(`_z_await_value_${site}_live = false;\n`);
   }
   if (scopeSelect) {
     try appendYieldFrameScopeSelect(inout output, program, declaration, index, leftScopes, depth);
@@ -15157,14 +15146,11 @@ function appendYieldFrameHelpers(
           ? try yieldFrameAwaitType(program, declaration, moved)
           : try taskResultType(program, declaration.expressions[moved].value);
         if (yieldFrameAwaitsChild(declaration.expressions[moved])) hasChild = true;
-        // A value whose root (an assignment's value, a returned or initialized
-        // value, a match arm's selection) is the await, or wraps it only in
-        // enum or move construction, takes the result with no suspension
-        // between: the temporary never owns it across a resume.
-        const ownedHandoff = yieldFrameHoistMovesIntoValue(declaration, hoistStatement, site);
-        if ((!ownedHandoff && loweredTypeNeedsDeinit(program, resultType))
-          || typeContainsObjectiveCStrongSlot(program, resultType)) {
-          throw "native async frame received a hoisted await with an owned result";
+        // An owned result stays in the frame, live, until its statement runs
+        // and takes or releases it; if the frame ends first (a later hoisted
+        // await fails or is cancelled), its cleanup releases it.
+        if (typeContainsObjectiveCStrongSlot(program, resultType)) {
+          throw "native async frame received a hoisted await holding an Objective-C reference";
         }
         declaration.expressions[site].kind = LoweredExpressionKind.localValue;
         declaration.expressions[site].value = `_z_await_value_${site}`;
@@ -15188,6 +15174,9 @@ function appendYieldFrameHelpers(
     while (hoistedField < hoistedSites.length) {
       if (hoistedTypes[hoistedField].kind != LoweredTypeKind.voidType) {
         try appendYieldFrameField(inout output, program, hoistedTypes[hoistedField], `_z_binding__z_await_value_${hoistedSites[hoistedField]}`);
+        if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedField])) {
+          output.append(`  bool _z_await_value_${hoistedSites[hoistedField]}_live;\n`);
+        }
       }
       hoistedField = hoistedField + 1;
     }
@@ -15375,6 +15364,9 @@ function appendYieldFrameHelpers(
       const site = hoistedSites[hoistedMacro];
       appendYieldFrameMacro(inout output, program, hoistedTypes[hoistedMacro],
         `_z_stage1_frame_binding__z_await_value_${site}`, `_z_binding__z_await_value_${site}`);
+      if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedMacro])) {
+        output.append(`#define _z_await_value_${site}_live (frame->_z_await_value_${site}_live)\n`);
+      }
       hoistedMacro = hoistedMacro + 1;
     }
     appendYieldFramePayloadMacros(inout output, payloads, true);
@@ -15441,6 +15433,16 @@ function appendYieldFrameHelpers(
       if (statement.liveFlag.byteLength == 0
         && !typeContainsObjectiveCStrongSlot(program, type)) continue;
       cleanup.push(LoweredCleanup({ name: copy statement.name, type, guard: copy statement.liveFlag }));
+    }
+    let hoistedCleanup: usize = 0;
+    while (hoistedCleanup < hoistedSites.length) {
+      if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedCleanup])) {
+        const site = hoistedSites[hoistedCleanup];
+        cleanup.push(LoweredCleanup({
+          name: `_z_await_value_${site}`, type: copy hoistedTypes[hoistedCleanup], guard: `_z_await_value_${site}_live`,
+        }));
+      }
+      hoistedCleanup = hoistedCleanup + 1;
     }
     let borrowCleanup: usize = 0;
     while (borrowCleanup < borrowNames.length) {
@@ -15685,8 +15687,12 @@ function appendYieldFrameHelpers(
       output.append("\n");
       if (statement.liveFlag.byteLength > 0) output.append(`#undef ${statement.liveFlag}\n`);
     }
-    for (const site of hoistedSites) {
+    let hoistedUndef: usize = 0;
+    while (hoistedUndef < hoistedSites.length) {
+      const site = hoistedSites[hoistedUndef];
       output.append(`#undef _z_stage1_frame_binding__z_await_value_${site}\n`);
+      if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedUndef])) output.append(`#undef _z_await_value_${site}_live\n`);
+      hoistedUndef = hoistedUndef + 1;
     }
     appendYieldFramePayloadMacros(inout output, payloads, false);
     let borrowUndef: usize = 0;

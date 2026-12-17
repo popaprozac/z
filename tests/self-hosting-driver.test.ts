@@ -7827,17 +7827,17 @@ test("hops awaited main-only calls in assigned values and larger expressions nat
     "run 236\nsettled 8\nsized 7\nvalued 7\nassigned 12\n",
   );
 
-  // A worker's nested await whose result owns storage is a located boundary,
-  // as it is in a function.
+  // A worker's nested await whose result owns storage holds it until its
+  // statement is done, as it does in a function.
   const method = "  function measure(suffix: String): usize {";
   const sized = '(await window.measure("ab")) + 1';
   assert.ok(source.includes(method) && source.includes(sized));
   writeFileSync(program, source
     .replace(method, `  function name(): String {\n    return copy this.title;\n  }\n\n${method}`)
     .replace(sized, "(await window.name()).byteLength"));
-  const check = native("check", program);
-  assert.equal(check.status, 1);
-  assert.match(check.stderr, /error\[Z0700\]: an ownership-bearing nested await result is not executable yet/);
+  const owned = native("run", program);
+  assert.equal(owned.status, 0, owned.stderr);
+  assert.match(owned.stdout, /^sized 4$/m);
 }, 300_000);
 
 test("evaluates an awaited hop's arguments on the calling thread natively", () => {
