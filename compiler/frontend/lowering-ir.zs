@@ -116,7 +116,7 @@ import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies } from "./native-lowerability.zs";
-import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -26938,14 +26938,15 @@ function liftedMainHopCallDeclaration(
     returnType = copy signature.returnType;
     errorName = copy signature.errorType;
   }
-  let body = copy tree;
-  // The hop node itself stays behind in the copy, inert.
-  body.nodes[hop].value = "lifted";
-  let root = call;
+  // Only the call's own nodes: another hop in the statement is lifted from
+  // the statement, not again from this body.
+  let body = subtreeOf(tree, call);
+  let root = body.root;
   if (asynchronous) {
+    const operand = root;
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.awaitExpression, value: "", optionalAccess: false,
-      children: Array<usize>(call), statements: Array<usize>(), labels: Array<String>(),
+      children: Array<usize>(operand), statements: Array<usize>(), labels: Array<String>(),
       typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column }));
   }
   if (errorName.byteLength > 0) {

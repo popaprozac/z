@@ -705,6 +705,43 @@ export function normalizeWorkerHops(
   return changed;
 }
 
+// The nodes under `top` as a tree of their own, in their order in `tree`.
+export function subtreeOf(in tree: ExpressionTree, top: usize): ExpressionTree {
+  let under = Array<boolean>();
+  while (under.length < tree.nodes.length) {
+    under.push(false);
+  }
+  let pending = Array<usize>(top);
+  let cursor: usize = 0;
+  while (cursor < pending.length) {
+    const index = pending[cursor];
+    cursor = cursor + 1;
+    if (under[index]) continue;
+    under[index] = true;
+    for (const child of tree.nodes[index].children) {
+      pending.push(child);
+    }
+  }
+  let mapped = Array<usize>();
+  let nodes = Array<ExpressionNode>();
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    mapped.push(nodes.length);
+    if (under[index]) nodes.push(copy tree.nodes[index]);
+    index = index + 1;
+  }
+  let position: usize = 0;
+  while (position < nodes.length) {
+    let children = Array<usize>();
+    for (const child of nodes[position].children) {
+      children.push(mapped[child]);
+    }
+    nodes[position].children = children;
+    position = position + 1;
+  }
+  return ExpressionTree({ nodes, root: mapped[top] });
+}
+
 // Placement onto `thread.main` from code already on the main executor is the
 // placed operation itself, as in Stage 0: `await on thread.main f()` awaits
 // `f` (or calls it when `f` is synchronous) and `task on thread.main f()`
