@@ -3315,7 +3315,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(check.stderr.includes(`${callbackSource}${expected}`), check.stderr);
   });
   // A raw native expression follows Stage 0's raw boundary rules, with its
-  // codes; `raw cpp` source makes the program C++.
+  // codes.
   const rawExpressionErrors: [string, string][] = [
     ["async function work(): i32 {\n  return raw c using (): i32 { return 1; };\n}\nfunction main(): i32 { return 0; }",
       ":2:10: error[Z0820]: raw native expressions are not executable in async functions in the first tier"],
@@ -3339,10 +3339,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${rawSource}${expected}`), check.stderr);
   });
-  const rawCpp = resolve(directory, "raw-cpp-expression.zs");
-  writeFileSync(rawCpp, "import console from \"std/console\";\nfunction main(): i32 {\n  const width: i32 = 3;\n"
-    + "  const doubled = raw cpp using (in width): i32 {\n    return static_cast<int32_t>(*width * 2);\n  };\n"
-    + "  console.log(`${doubled}`);\n  return 0;\n}\n");
+  // A `@raw(cpp)` function makes the program C++.
+  const rawCpp = resolve(directory, "raw-cpp-function.zs");
+  writeFileSync(rawCpp, "import console from \"std/console\";\n@raw(cpp)\nfunction doubled(in width: i32): i32 {\n"
+    + "  return static_cast<int32_t>(*width * 2);\n}\nfunction main(): i32 {\n  const width: i32 = 3;\n"
+    + "  console.log(`${doubled(in width)}`);\n  return 0;\n}\n");
   const rawCppRun = spawnSync(driver, ["run", rawCpp], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(rawCppRun.status, 0, rawCppRun.stderr);
   assert.match(rawCppRun.stdout, /^6$/m);

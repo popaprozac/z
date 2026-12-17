@@ -56,7 +56,7 @@ import { relative } from "./nested/relative.zs";
 `;
     const sum = "native.entry_value() + configured.configured_value() + bare() + relative()";
     writeFileSync(resolve(entry, "main.zs"), `${imports}\nfunction main(): i32 { return ${sum} - 126; }\n`);
-    writeFileSync(resolve(entry, "library.zs"), `${imports}\nexport c function header_answer(): i32 { return ${sum}; }\n`);
+    writeFileSync(resolve(entry, "library.zs"), `${imports}\n@abi(c)\nexport function header_answer(): i32 { return ${sum}; }\n`);
 
     configure("executable", "main.zs");
     run(["check", project]);

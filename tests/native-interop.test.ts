@@ -593,7 +593,7 @@ test("checks the first C-export ABI tier and its editor surface", () => {
   );
   assert.throws(
     () => compileToNative(
-      "export c async function z_work(): i32 { return 42; }",
+      "@abi(c)\nexport async function z_work(): i32 { return 42; }",
       "async-export.zs",
       { requireMain: false },
     ),
@@ -627,17 +627,20 @@ test("checks the first C-export ABI tier and its editor surface", () => {
   }
 
   const source = "@abi(c)\nexport function z_value(): i32 { return 42; }";
+  // The Stage 0 language service completes and hovers the `c` modifier that
+  // `@abi(c)` replaced; Stage 0 still accepts that spelling.
   const completionSource = "export c";
   assert.equal(
     completions(completionSource, "export-completion.zs", completionSource.length)
       .find((item) => item.label === "c")?.detail,
     "declare a checked public C ABI function or C-layout value type",
   );
-  const cOffset = source.indexOf("@abi(c)\nfunction");
-  assert.match(hover(source, "export-hover.zs", cOffset)?.contents.value ?? "", /checked C ABI contract/);
-  const layoutSource = "@abi(c)\nstruct Point { x: i32; }";
+  const hoverSource = "export c function z_value(): i32 { return 42; }";
+  const cOffset = hoverSource.indexOf("c function");
+  assert.match(hover(hoverSource, "export-hover.zs", cOffset)?.contents.value ?? "", /checked C ABI contract/);
+  const layoutSource = "c struct Point { x: i32; }";
   assert.match(hover(layoutSource, "layout-hover.zs", 0)?.contents.value ?? "", /C ABI contract/);
-  const enumLayoutSource = "@abi(c)\nenum Status: i32 { ready }";
+  const enumLayoutSource = "c enum Status: i32 { ready }";
   assert.match(hover(enumLayoutSource, "enum-layout-hover.zs", 0)?.contents.value ?? "", /C ABI contract/);
   const grammar = readFileSync(resolve(projectRoot, "editors/vscode/syntaxes/z.tmLanguage.json"), "utf8");
   assert.match(grammar, /export\\\\s\)c/);
@@ -834,7 +837,7 @@ test("keeps embedded runtime shutdown safe across host-created threads", () => {
   const source = readFileSync(entry, "utf8");
   assert.throws(
     () => compileToNative(
-      `${source}\nexport c function z_embed_invalid_ui_revision(): i32 {\n  const current = application.get();\n  return current.uiRevision;\n}\n`,
+      `${source}\n@abi(c)\nexport function z_embed_invalid_ui_revision(): i32 {\n  const current = application.get();\n  return current.uiRevision;\n}\n`,
       entry,
     ),
     /(?:uiRevision|main).*(?:thread\.main|main executor)|(?:thread\.main|main executor).*uiRevision/i,
@@ -922,14 +925,13 @@ hostToolchainTest("builds the shared Z-to-C example and runs its handwritten C c
   assert.equal(run.stdout, "shared=42\n");
 });
 
-test("lowers raw native expressions through isolated helpers and supports raw function bodies", () => {
+test("lowers raw function bodies with in, inout, and out parameters", () => {
   const example = resolve(projectRoot, "examples/interop/raw/native-boundary.zs");
   const source = readFileSync(example, "utf8");
   const artifact = compileToNative(source, example);
   assert.equal(artifact.language, "c");
-  assert.match(artifact.source, /static int32_t _z_raw_expression_/);
-  assert.match(artifact.source, /const int32_t \*left, int32_t \*right, int32_t \*output/);
-  assert.match(artifact.source, /#line 15 .*native-boundary\.zs/);
+  assert.match(artifact.source, /static int32_t _z_function_accumulate\(const int32_t \*left, int32_t \*right, int32_t \*output\)/);
+  assert.match(artifact.source, /#line 10 .*native-boundary\.zs/);
   assert.match(artifact.source, /static int32_t _z_function_add\(int32_t left, int32_t right\)/);
 
   const result = spawnSync(process.execPath, [cli, "run", example], { encoding: "utf8" });
@@ -982,9 +984,11 @@ test("checks raw native boundary capabilities and supported representations", ()
   );
 
   const unsupported = `
+    @raw(c)
+    function inspect(in value: String): i32 { return 0; }
     function main(): i32 {
       const value = "owned";
-      return raw c using (in value): i32 { return 0; };
+      return inspect(in value);
     }
   `;
   assert.throws(
@@ -1005,7 +1009,8 @@ test("checks raw native boundary capabilities and supported representations", ()
   );
 
   const asyncRaw = `
-    async function operation(): i32 = raw c { return 42; }
+    @raw(c)
+    async function operation(): i32 { return 42; }
     function main(): i32 { return 0; }
   `;
   assert.throws(
@@ -1034,18 +1039,18 @@ test("checks raw native boundary capabilities and supported representations", ()
   `;
   assert.throws(
     () => compileToNative(rawMethod, "raw-method.zs"),
-    /raw native method bodies are deferred/,
+    /`@raw` cannot modify a class, struct, or trait member/,
   );
 
   const generatedSymbol = `
     struct Guard { id: i32; }
-    function main(): i32 {
-      return raw c using (): i32 {
-        Z_Guard guard;
-        guard.id = 1;
-        return guard.id;
-      };
+    @raw(c)
+    function guardId(): i32 {
+      Z_Guard guard;
+      guard.id = 1;
+      return guard.id;
     }
+    function main(): i32 { return guardId(); }
   `;
   assert.throws(
     () => compileToNative(generatedSymbol, "raw-generated-symbol.zs"),
@@ -1053,22 +1058,22 @@ test("checks raw native boundary capabilities and supported representations", ()
   );
 
   const localZPrefix = `
-    function main(): i32 {
-      return raw c using (): i32 {
-        int Z_OK = 0;
-        return Z_OK;
-      };
+    @raw(c)
+    function status(): i32 {
+      int Z_OK = 0;
+      return Z_OK;
     }
+    function main(): i32 { return status(); }
   `;
   assert.match(compileToC(localZPrefix, "raw-local-z-prefix.zs"), /int Z_OK = 0/);
 
   const importedZPrefix = `
     import native from "tests/fixtures/raw-z-prefix.h";
-    function main(): i32 {
-      return raw c using (): i32 {
-        return Z_VENDOR_STATUS() + Z_OK;
-      };
+    @raw(c)
+    function status(): i32 {
+      return Z_VENDOR_STATUS() + Z_OK;
     }
+    function main(): i32 { return status(); }
   `;
   const importedGenerated = compileToC(
     importedZPrefix,
@@ -1077,13 +1082,13 @@ test("checks raw native boundary capabilities and supported representations", ()
   assert.match(importedGenerated, /return Z_VENDOR_STATUS\(\) \+ Z_OK;/);
 
   const harmlessText = `
-    function main(): i32 {
-      return raw c using (): i32 {
-        // Z_NotAReference and _z_not_a_reference remain ordinary comment text.
-        const char *message = "Z_AlsoNotAReference";
-        return message[0] == 'Z' ? 0 : 1;
-      };
+    @raw(c)
+    function status(): i32 {
+      // Z_NotAReference and _z_not_a_reference remain ordinary comment text.
+      const char *message = "Z_AlsoNotAReference";
+      return message[0] == 'Z' ? 0 : 1;
     }
+    function main(): i32 { return status(); }
   `;
   assert.match(compileToC(harmlessText, "raw-generated-text.zs"), /Z_AlsoNotAReference/);
 });
@@ -1196,6 +1201,37 @@ test("selects native dialects for raw bodies and preserves executor affinity", (
     function main(): i32 { return operation() - 42; }
   `;
   assert.equal(compileToNative(objc, "raw-objc.zs").language, "objective-c");
+});
+
+// Projects built on Stage 0 still use the spellings the attributes replaced,
+// so Stage 0 keeps accepting them and emits the same C boundary.
+test("Stage 0 still accepts export c, c struct, c enum, and = raw c bodies", () => {
+  const old = `
+    export c struct Point { x: i32; y: i32; }
+    export c enum Status: i32 { ready, stopped, }
+    export c function z_point_sum(point: Point): i32 { return point.x + point.y; }
+    export c function z_status_code(status: Status): i32 { return status == Status.ready ? 0 : 1; }
+    function doubled(value: i32): i32 = raw c { return value * 2; }
+    function main(): i32 { return doubled(z_point_sum(Point({ x: 1, y: 2 }))) - 6; }
+  `;
+  const current = `
+    @abi(c)
+    export struct Point { x: i32; y: i32; }
+    @abi(c)
+    export enum Status: i32 { ready, stopped, }
+    @abi(c)
+    export function z_point_sum(point: Point): i32 { return point.x + point.y; }
+    @abi(c)
+    export function z_status_code(status: Status): i32 { return status == Status.ready ? 0 : 1; }
+    @raw(c)
+    function doubled(value: i32): i32 { return value * 2; }
+    function main(): i32 { return doubled(z_point_sum(Point({ x: 1, y: 2 }))) - 6; }
+  `;
+  const artifact = compileToNative(old, "old-spellings.zs");
+  assert.match(artifact.header ?? "", /Z_API int32_t z_point_sum\(Point point\);/);
+  assert.match(artifact.header ?? "", /typedef int32_t Status;/);
+  assert.match(artifact.source, /static int32_t _z_function_doubled\(int32_t value\) \{/);
+  assert.equal(artifact.header, compileToNative(current, "old-spellings.zs").header);
 });
 
 test("maps native raw-body diagnostics back to Z source", () => {

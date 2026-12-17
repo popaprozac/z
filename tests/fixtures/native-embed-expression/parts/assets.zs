@@ -10,9 +10,12 @@ export function doubled<T>(in value: T): usize {
   return bytes.length + bytes.length;
 }
 
+@raw(c)
+function twice(in n: i32): i32 { return *n * 2; }
+
 export function rawDoubled<T>(in value: T): i32 {
   const n: i32 = 21;
-  return raw c using (in n): i32 { return *n * 2; };
+  return twice(in n);
 }
 
 export struct Shelf {
