@@ -519,9 +519,10 @@ function syntaxTreeSuspends(in arena: StatementArena, in value: Option<Expressio
 // tier, which both main callers and the worker-to-main bridge run. Any other
 // suspending shape takes the general frame when it fits; the bridge's
 // loop/if/match segments remain only for bodies the general frame does not
-// take yet.
+// take yet. The caller decides the function is main-affine: by its own
+// `@thread(main)`, or as a method, by its type's.
 export function mainAffineUsesGeneralFrame(in program: Program, in declaration: FunctionDeclaration): boolean {
-  if (!declaration.asynchronous || declaration.executorAffinity != "thread.main") return false;
+  if (!declaration.asynchronous) return false;
   if (functionContainsFrameDelay(program, declaration)) {
     let linear = true;
     let structured = false;

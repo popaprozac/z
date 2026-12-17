@@ -4589,10 +4589,12 @@ function validateNativeFunction(
         declaration.line, declaration.column, 1);
     }
   }
+  // A method of a `@thread(main)` type takes it as a main-affine function does.
   const generalFrame = !yieldFrame && !firstTierSchedulerYield && !firstTierTailAwait
-    && ownerAffinity.byteLength == 0
     && declaration.name != "main" && parsedModule < modules.length
-    && (traitDispatched || functionUsesGeneralFrame(modules[parsedModule].program, declaration));
+    && (ownerAffinity.byteLength == 0
+      ? traitDispatched || functionUsesGeneralFrame(modules[parsedModule].program, declaration)
+      : ownerAffinity == "thread.main" && mainAffineUsesGeneralFrame(modules[parsedModule].program, declaration));
   if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
   if (declaration.asynchronous && declaration.name != "main"
     && functionUsesFirstTierLinearAwait(moduleIndex, modules, graph, declaration)
