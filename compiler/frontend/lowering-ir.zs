@@ -115,8 +115,9 @@ import { TextBuffer } from "std/text";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
-import { requireNativeInstanceCopies } from "./native-lowerability.zs";
-import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
+import { foldCompileTimeBranches } from "./comptime.zs";
+import { blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -26688,10 +26689,17 @@ function collectLiftedTreeClosures(
     const operation = liftedClosureDeclaration(program, evidence, declaration.body, tree, index, captures,
       modes, forwarded, name);
     // The body already runs on its caller's executor: one that places work
-    // elsewhere keeps its own tier.
+    // elsewhere keeps its own tier. A worker it spawns runs on its own thread
+    // and lifts on its own (collectLiftedWorkers), so its placements do not
+    // count.
+    const threadNames = mainPlacementThreadNames(program);
+    const workerStatements = spawnedWorkerStatements(operation.body, threadNames);
     let places = false;
+    let ownedIndex: usize = 0;
     for (const owned of operation.body.nodes) {
-      if (syntaxPlacesWork(owned.expression) || syntaxPlacesWork(owned.secondExpression)) places = true;
+      if (!workerStatements[ownedIndex]
+        && (syntaxPlacesWork(owned.expression) || syntaxPlacesWork(owned.secondExpression))) places = true;
+      ownedIndex = ownedIndex + 1;
     }
     if (!places && functionUsesGeneralFrame(program, operation)) lifted.push(operation);
   }
@@ -43713,6 +43721,22 @@ export function fillDefaultArguments(
     }
     moduleIndex = moduleIndex + 1;
   }
+}
+
+// Every emitting command runs these after checking and before lowering, in
+// this order: the build mode folds `build.<fact>` reads and `if comptime`
+// branches and turns awaited hops into placed calls, placing workers become
+// blocks, lowerability is validated, and left-off default arguments are
+// filled in.
+export function prepareCheckedModules(
+  inout modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  release: boolean
+): void throws ModuleResolveError {
+  foldCompileTimeBranches(inout modules, graph, release);
+  blockPlacingWorkers(inout modules);
+  try validateNativeLowerability(modules, graph);
+  fillDefaultArguments(inout modules, graph);
 }
 
 function fillProgramDefaultArguments(
