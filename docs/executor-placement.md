@@ -94,6 +94,15 @@ parameter takes it, so its type must be able to cross threads; an `in` or
 placed form `await on thread.main f(...)` evaluates the arguments on `main` as
 well.
 
+A field of a main-isolated value is read the same way (native-only):
+`await window.count` or `await copy window.title` reads the field on `main` and
+brings the value back, copying an ownership-bearing field there as any read of
+one does. Only the read hops, so `(await copy window.title).byteLength` measures
+the copy on the caller. A field path in front of a hopped call or read, such as
+`await app.window.measure()`, is read on `main` in the same trip; a call in that
+path needs its own `await`. A field whose value is itself main-isolated cannot
+come back (Z0712), and writes never hop: they go through an awaited method.
+
 If the current task is already proven to run on `main`, the implementation may
 take a zero-hop fast path. `await on thread.main` does not promise an event-loop
 yield; `await scheduler.yield()` explicitly cooperates with the current
@@ -418,8 +427,10 @@ The current executable tier applies these concrete rules:
 - `move` transfers a unique owner into the placed task frame;
 - a native worker may capture a deeply readonly/shareable Z class normally;
 - it may carry a `thread.main`-isolated Z class or `@thread(main)` function
-  value opaquely, use it only inside a nested main placement, and release that
-  transferred retain back on main;
+  value opaquely, use it only inside a nested main placement or an awaited hop
+  of its methods and field reads, and release that transferred retain back on
+  main; natively it may also read the class's `@thread(any) readonly` fields
+  and call its `@thread(any)` methods directly;
 - it may not carry raw Objective-C identity through itself merely to place it
   back on main;
 - `out` capture remains deferred until failure, cancellation, and definite
@@ -515,7 +526,10 @@ const worker = thread.spawn(async move (): i32 => {
 ```
 
 The worker has no permission to dereference, alias, return, retain, or release
-`presenter`. The placement child uses the reference only on main. Once the
+`presenter`. The placement child uses the reference only on main. Natively, the
+worker may also write `await presenter.publish(...)`, which hops the call the
+same way, read a Z field with an awaited read, and use the class's
+`@thread(any)` members directly, since those reach no main-only state. Once the
 worker is done, its transferred retain goes back to main for release. This is
 transport of an executor-bound capability, not general thread sharing. Its ARC
 counter is atomic for transport, while member access and final destruction

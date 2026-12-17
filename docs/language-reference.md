@@ -323,7 +323,10 @@ const work = thread.spawn((): i32 => {
 ```
 
 A worker may carry a whole-class-isolated identity opaquely and use it only
-after explicit main placement. A mixed-affinity class can expose readonly
+after explicit main placement. Natively, the worker may also hop its methods
+and field reads with `await`, and use its `@thread(any)` members directly (see
+[Task, TaskScope, and TaskControl](#task-taskscope-and-taskcontrol)). A
+mixed-affinity class can expose readonly
 thread-safe metadata and synchronized methods directly while its main-only
 fields and methods continue to produce `Z0711`. ARC retain is atomic, the cell
 transition is mutex-protected, and a worker's final release is queued back to
@@ -4824,7 +4827,8 @@ worker executor. The transfer classifier copies recursively cleanup-free
 values, moves unique owners, and retains deeply readonly ARC class identity
 atomically. A main-isolated Z class, or natively a `@thread(main)` function
 value, may instead cross opaquely: the worker can use it only in a nested main
-placement, and its transferred retain is released on main. A capturing closure
+placement or an awaited hop, or natively through its `@thread(any)` members,
+and its transferred retain is released on main. A capturing closure
 must spell `move`. Copy and shareable ARC captures
 remain valid in the parent; moved unique owners do not. `Array`, owned `String`,
 mutable `TextBuffer`, and supported aggregates containing them use the
@@ -5183,6 +5187,32 @@ Objective-C method hops the same way, whether Clang or a `.zd` file marks it,
 and so does a function value whose type is `@thread(main)` when a local,
 parameter, or capture names it (native-only). The hop cannot hand a
 main-isolated value back to another thread (Z0712).
+
+A field of a main-isolated value hops the same way when it is read with
+`await` (native-only). The read runs on thread.main and only the value comes
+back; an ownership-bearing field is copied there with `copy`, as any read of
+one is. The hop covers the read alone, so the rest of the expression runs on
+the calling thread. A field path in front of a hopped call or read is read on
+thread.main in the same trip, since reaching a field does no work; a call in
+that path needs its own `await`:
+
+```z
+async function report(app: Application): usize {
+  const count = await app.window.count;          // one hop reads the path and the field
+  const size = (await copy app.window.title).byteLength; // byteLength runs here
+  await app.window.measure();                    // app.window is read on thread.main
+  await app.currentWindow().measure();           // error Z0711: currentWindow needs thread.main
+  return size;
+}
+```
+
+Without `await`, such a read from another thread is Z0711, and a field whose
+value is itself main-isolated cannot come back (Z0712). Writes do not hop: a
+worker changes main-isolated state by calling a method with `await`. On
+thread.main the read is direct, and `await` on it is Z0701. A worker that
+carries a main-isolated object opaquely may also read its `@thread(any)
+readonly` fields and call its `@thread(any)` methods directly, without
+`await`, since they reach no main-only state.
 
 Native declarations use the same contract. Explicit Clang
 `swift_attr("@UIActor")` and `swift_attr("@MainActor")` facts automatically map
