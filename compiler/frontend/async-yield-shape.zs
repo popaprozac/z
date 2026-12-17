@@ -48,6 +48,53 @@ function collectInvokedStatements(in value: Option<ExpressionSyntax>, inout pend
   }
 }
 
+// Statements of the `thread.spawn` worker bodies an arena starts, and of
+// everything nested in them: they run on the worker's own thread.
+export function spawnedWorkerStatements(in arena: StatementArena, in threadNames: Array<String>): Array<boolean> {
+  let pending = Array<usize>();
+  for (const statement of arena.nodes) {
+    collectSpawnedStatements(statement.expression, threadNames, inout pending);
+    collectSpawnedStatements(statement.secondExpression, threadNames, inout pending);
+  }
+  let owned = Array<boolean>();
+  while (owned.length < arena.nodes.length) {
+    owned.push(false);
+  }
+  let cursor: usize = 0;
+  while (cursor < pending.length) {
+    const statement = pending[cursor];
+    cursor = cursor + 1;
+    if (statement >= owned.length || owned[statement]) continue;
+    owned[statement] = true;
+    for (const child of arena.nodes[statement].children) {
+      pending.push(child);
+    }
+  }
+  return owned;
+}
+
+function collectSpawnedStatements(
+  in value: Option<ExpressionSyntax>, in threadNames: Array<String>, inout pending: Array<usize>
+): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          if (isThreadSpawnCall(tree, index, threadNames) && tree.nodes[index].children.length == 2) {
+            for (const owned of tree.nodes[tree.nodes[index].children[1]].statements) {
+              pending.push(owned);
+            }
+          }
+          index = index + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
 // `attempt async scope { ... }`: the scope an `attempt` node wraps, which
 // runs as the scope does and leaves a Result. Otherwise the node count.
 export function attemptedScope(in tree: ExpressionTree, index: usize): usize {

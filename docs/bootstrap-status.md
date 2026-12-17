@@ -215,7 +215,8 @@ may lend a capture to the call it awaits the same way. Such a closure may
 throw: its caller receives the typed error as the closure's result. A closure
 written in a method of a non-generic aggregate lifts the same way. A
 block-bodied async closure that borrows its environment (captures without
-`move`) or places work on an executor is not lowered natively yet, and no
+`move`) or itself places work on an executor is not lowered natively yet (a
+`thread.spawn` worker it starts may place work), and no
 async closure may capture `this` natively yet. Stage 0 refuses every `this`
 capture; native synchronous closures, `Mutex.withLock`, `objc.pool`, and
 `thread.spawn` closures capture it as a parameter with the receiver's mode.

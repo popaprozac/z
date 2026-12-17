@@ -435,6 +435,17 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.match(capabilityDiagnostic.message, /requires the thread\.main executor capability/);
 });
 
+test("hops from a worker spawned inside a closure scheduled on thread.main", () => {
+  const directory = mkdtempSync("/tmp/z-scheduled-spawn-hop-");
+  try {
+    const program = resolve(directory, "main.zs");
+    writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-scheduled-spawn-hop.zs"), "utf8"));
+    const run = spawnSync(process.execPath, [cli, "run", program], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "persisted 17\n");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("checks `await f()` of a `@thread(main)` function as a hop that runs only the call on thread.main", () => {
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const hop = readFileSync(resolve(fixtures, "awaited-hop.zs"), "utf8");

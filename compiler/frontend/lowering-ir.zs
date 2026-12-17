@@ -117,7 +117,7 @@ import { validateSpecializedExpressions } from "./semantic-specialization-expres
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
-import { blockPlacingWorkers, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -26689,10 +26689,17 @@ function collectLiftedTreeClosures(
     const operation = liftedClosureDeclaration(program, evidence, declaration.body, tree, index, captures,
       modes, forwarded, name);
     // The body already runs on its caller's executor: one that places work
-    // elsewhere keeps its own tier.
+    // elsewhere keeps its own tier. A worker it spawns runs on its own thread
+    // and lifts on its own (collectLiftedWorkers), so its placements do not
+    // count.
+    const threadNames = mainPlacementThreadNames(program);
+    const workerStatements = spawnedWorkerStatements(operation.body, threadNames);
     let places = false;
+    let ownedIndex: usize = 0;
     for (const owned of operation.body.nodes) {
-      if (syntaxPlacesWork(owned.expression) || syntaxPlacesWork(owned.secondExpression)) places = true;
+      if (!workerStatements[ownedIndex]
+        && (syntaxPlacesWork(owned.expression) || syntaxPlacesWork(owned.secondExpression))) places = true;
+      ownedIndex = ownedIndex + 1;
     }
     if (!places && functionUsesGeneralFrame(program, operation)) lifted.push(operation);
   }
