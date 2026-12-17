@@ -260,8 +260,16 @@ function mainPlacementCall(in tree: ExpressionTree, index: usize, in threadNames
   }
   if (!threadBinding) return tree.nodes.length;
   const call = node.children[2];
-  if (tree.nodes[call].kind != ExpressionKind.callExpression) return tree.nodes.length;
+  if (tree.nodes[call].kind != ExpressionKind.callExpression && !isPlacedFieldRead(tree, call)) return tree.nodes.length;
   return call;
+}
+
+// The field read an awaited hop such as `await copy window.title` places on
+// thread.main where a placed call has its call.
+export function isPlacedFieldRead(in tree: ExpressionTree, index: usize): boolean {
+  const kind = tree.nodes[index].kind;
+  return kind == ExpressionKind.memberExpression
+    || (kind == ExpressionKind.unaryExpression && tree.nodes[index].value == "copy");
 }
 
 // `await on thread.main using (...) { ... }`: a synchronous placed block.

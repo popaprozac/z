@@ -7829,17 +7829,17 @@ test("hops awaited main-only calls in assigned values and larger expressions nat
     "run 236\nsettled 8\nsized 7\nvalued 7\nassigned 12\n",
   );
 
-  // A worker's nested await whose result owns storage is a located boundary,
-  // as it is in a function.
+  // A worker's nested await whose result owns storage holds it until its
+  // statement is done, as it does in a function.
   const method = "  function measure(suffix: String): usize {";
   const sized = '(await window.measure("ab")) + 1';
   assert.ok(source.includes(method) && source.includes(sized));
   writeFileSync(program, source
     .replace(method, `  function name(): String {\n    return copy this.title;\n  }\n\n${method}`)
     .replace(sized, "(await window.name()).byteLength"));
-  const check = native("check", program);
-  assert.equal(check.status, 1);
-  assert.match(check.stderr, /error\[Z0700\]: an ownership-bearing nested await result is not executable yet/);
+  const owned = native("run", program);
+  assert.equal(owned.status, 0, owned.stderr);
+  assert.match(owned.stdout, /^sized 4$/m);
 }, 300_000);
 
 test("evaluates an awaited hop's arguments on the calling thread natively", () => {
@@ -7943,6 +7943,79 @@ test("spawns workers from class constructors and deinit as from synchronous func
   assert.equal(direct.status, 1);
   assert.match(direct.stderr,
     /error\[Z1000\]: explicit return from constructor for class "Dropped" is not executable in the first native constructor tier/);
+}, 300_000);
+
+test("reads crossed main-isolated members from another thread natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-member-access-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-member-access.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // `@thread(any)` members are used in place; awaited field reads, field
+  // paths, and calls hop to thread.main; owned nested await results live
+  // until their statement is done.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "any 7 14 panel 5\nread 3 main 4 4 2\npath 7 inner 5\nnested 50 8\nmixed 5\nworker 14\nreport 7\nlengths 7\n",
+  );
+
+  // Each edit is a [from, to] replacement of the fixture.
+  const rejects = (edits: Array<[string, string]>, expected: RegExp): void => {
+    let edited = source;
+    for (const [from, to] of edits) {
+      assert.ok(edited.includes(from), from);
+      edited = edited.replace(from, to);
+    }
+    writeFileSync(program, edited);
+    const check = native("check", program);
+    assert.equal(check.status, 1, edits.map(([, to]) => to).join("\n"));
+    assert.match(check.stderr, expected);
+  };
+  const read = "    const count = await window.count;";
+  const field = /error\[Z0711\]: field "Window\.count" requires thread\.main executor context/;
+  const returned = (type: string): RegExp => new RegExp(
+    `error\\[Z0712\\]: executor placement cannot return main-isolated type "${type}" to a non-main continuation`);
+  // Without `await`, a read or a write stays on the worker.
+  rejects([[read, "    const count = window.count;"]], field);
+  rejects([[read, "    window.count = 4;\n    const count: i32 = 3;"]], field);
+  rejects([[read, "    await window.count = 4;\n    const count: i32 = 3;"]],
+    /error: an awaited value is never an assignment target; change state on thread\.main through an awaited method call/);
+  const innerCount = "    const innerCount = await app.window.count;";
+  rejects([[innerCount, "    const innerCount = app.window.count;"]],
+    /error\[Z0711\]: field "Application\.window" requires thread\.main executor context/);
+  // An ownership-bearing field is copied, as anywhere.
+  rejects([["    const title = await copy window.title;", "    const title = await window.title;"]],
+    /error: cannot move an ownership-bearing field or element out of its owner/);
+  // A main-isolated value cannot come back to the worker.
+  rejects([[innerCount, "    const inner = await app.window;\n    const innerCount: i32 = 5;"]], returned("Window"));
+  rejects([
+    ["  tags: Array<String>;\n", "  tags: Array<String>;\n  publish: @thread(main) (value: i32) => i32;\n"],
+    ["    this.count = count;\n", "    this.count = count;\n    this.publish = (value: i32): i32 => value;\n"],
+    [read, `${read}\n    const publish = await window.publish;`],
+  ], returned("[^\"]* on thread\\.main"));
+  // A call in the receiver needs its own `await`, and its result is main's.
+  const constructor = "  constructor(window: Window) {\n    this.window = window;\n  }\n";
+  const currentWindow = [constructor,
+    `${constructor}\n  function currentWindow(): Window {\n    return this.window;\n  }\n`] as [string, string];
+  const measured = '    const measured = await app.window.measure("ab");';
+  rejects([currentWindow, [measured, `${measured}\n    const unplaced = await app.currentWindow().measure("ab");`]],
+    /error\[Z0711\]: method "Application\.currentWindow" requires thread\.main executor context/);
+  rejects([currentWindow, [measured, `${measured}\n    const placed = await (await app.currentWindow()).measure("ab");`]],
+    returned("Window"));
+  // On thread.main the read is direct.
+  rejects([["  const holder = new Holder(1);", "  const holder = new Holder(1);\n  const early = await window.count;"]],
+    /error\[Z0701\]: this field read is already on thread\.main and cannot suspend; read it directly/);
+  // `@thread(any)` members need no hop, and a nested closure can outlive the
+  // worker, so it cannot reach them through the capture either.
+  const id = "    const id = window.id;";
+  rejects([[id, "    const id = await window.id;"]], /error: await requires an async call or Task value/);
+  rejects([[id, "    const later = (): i32 => window.id;\n    const id = later();"]],
+    /error\[Z0704\]: main-isolated capture "window" is only opaque while crossing a native thread boundary/);
 }, 300_000);
 
 test("keeps the main executor running while main waits for an async call natively", () => {
