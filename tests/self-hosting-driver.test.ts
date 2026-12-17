@@ -7879,6 +7879,36 @@ test("evaluates an awaited hop's arguments on the calling thread natively", () =
   }
 }, 300_000);
 
+test("hops awaited main-only calls from methods and the workers they spawn natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-method-hops-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const output = (text: string): string => text.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-method-hops.zs"), "utf8"));
+
+  // Each worker a method spawns lifts as a frame and hops; so do the calls
+  // of the method off thread.main. Methods on thread.main, by their own
+  // `@thread(main)` or their type's, run theirs and their placements in place.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(output(run.stdout), "launcher launch 5\nlauncher sized 4\nlauncher settle 14\nlauncher placed 5\n"
+    + "launcher onMain 3\nlauncher invoke 101\npanel launch 7\npanel settle 3\npanel placed 15\npanel direct 11\n");
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.equal(new Set(emit.stdout.match(/__z_worker_\d+/g)).size, 3);
+  assert.equal(new Set(emit.stdout.match(/__z_executor_main_\d+/g)).size, 8);
+
+  // A method returning its worker's Task, and a worker hopping through a
+  // `@thread(main)` function value, which Stage 0 cannot run.
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-method-hops-native.zs"), "utf8"));
+  const nativeOnly = native("run", program);
+  assert.equal(nativeOnly.status, 0, nativeOnly.stderr);
+  assert.equal(output(nativeOnly.stdout),
+    "launcher launch 5\nlauncher measured 7\npanel launch 7\npanel measured 7\n");
+}, 300_000);
+
 test("keeps the main executor running while main waits for an async call natively", () => {
   const { directory, driver } = standaloneDriver();
   // Workers hop to thread.main while `main` waits for the async function and
