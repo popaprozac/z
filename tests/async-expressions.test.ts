@@ -534,6 +534,29 @@ test("hops an awaited `@thread(main)` call from a relay that a worker awaits", (
   );
 });
 
+hostToolchainTest("wakes workers whose hops to thread.main complete while they register as the waiter", () => {
+  // A lost wake-up hangs a worker, and main with it; each run is short, so
+  // repeated runs make the race likely if it comes back.
+  const fileName = resolve(projectRoot, "tests/fixtures/thread-main-hop-stress.zs");
+  const artifact = compileToNative(readFileSync(fileName, "utf8"), fileName);
+  const directory = mkdtempSync("/tmp/z-thread-main-hop-stress-");
+  try {
+    const program = resolve(directory, "program.c");
+    writeFileSync(program, artifact.source);
+    const executable = resolve(directory, "program");
+    const frameworks = artifact.frameworks.flatMap((name) => ["-framework", name]);
+    const build = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-O1", "-pthread", program, ...frameworks, "-o", executable,
+    ], { encoding: "utf8" });
+    assert.equal(build.status, 0, build.stderr);
+    for (let run = 0; run < 25; run += 1) {
+      const result = spawnSync(executable, { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+      assert.equal(result.status, 0, `run ${run}: ${result.signal ?? result.stderr}`);
+      assert.equal(result.stdout, "total 24000\n");
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 120_000);
+
 test("reads `@thread` attributes as declaration-header executor affinity", () => {
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const attributes = readFileSync(resolve(fixtures, "thread-attributes.zs"), "utf8");

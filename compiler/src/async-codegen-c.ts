@@ -3039,6 +3039,8 @@ function generateRuntime(
       "  Z_NativeThreadHandle native_handle;",
       "  bool completion_queued;",
       "  bool thread_queued;",
+      "  bool remote_completion;",
+      "  bool remote_reported;",
       "  Z_AsyncTask *completion_next;",
       "  Z_AsyncTask *thread_next;",
     ] : []),
@@ -3282,6 +3284,24 @@ function generateRuntime(
       "  z_async_thread_unlock(executor);",
       "}",
       "",
+      // A child that ran on another executor comes back to the executor that
+      // started it, which wakes its waiter there; this is the last access to
+      // the child from the executor that ran it.
+      "static void z_async_report_remote_completion(Z_AsyncTask *task) {",
+      "  Z_AsyncExecutor *executor = task->completion_executor;",
+      "  z_async_thread_lock(executor);",
+      "  task->remote_reported = true;",
+      "  task->completion_queued = true;",
+      "  task->completion_next = executor->thread_completions;",
+      "  executor->thread_completions = task;",
+      "#if defined(_WIN32)",
+      "  WakeConditionVariable(&executor->thread_condition);",
+      "#else",
+      "  if (pthread_cond_signal(&executor->thread_condition) != 0) abort();",
+      "#endif",
+      "  z_async_thread_unlock(executor);",
+      "}",
+      "",
       "static __attribute__((unused)) void z_async_begin_external_completion(Z_AsyncTask *task) {",
       "  Z_AsyncExecutor *executor = task->executor;",
       "  task->external_completion = true;",
@@ -3470,6 +3490,12 @@ function generateRuntime(
       "  z_async_thread_unlock(executor);",
       "}",
       "",
+      "static __attribute__((unused)) void z_async_enqueue_remote(Z_AsyncExecutor *executor, Z_AsyncExecutor *current, Z_AsyncTask *task) {",
+      "  task->remote_completion = true;",
+      "  task->completion_executor = current;",
+      "  z_async_enqueue_from_thread(executor, task);",
+      "}",
+      "",
       "static __attribute__((unused)) void z_async_resume_from_thread(Z_AsyncTask *task) {",
       "  Z_AsyncExecutor *executor = task->executor;",
       "  z_async_thread_lock(executor);",
@@ -3651,7 +3677,10 @@ function generateRuntime(
       "    Z_AsyncTask *task = completed;",
       "    completed = task->completion_next;",
       "    task->completion_next = NULL;",
-      "    if (z_async_is_completed(task) && task->waiter != NULL) {",
+      // A foreign callback finished a child that another executor started.
+      "    if (task->remote_completion && task->completion_executor != executor) {",
+      "      z_async_report_remote_completion(task);",
+      "    } else if (z_async_is_completed(task) && task->waiter != NULL) {",
       "      Z_AsyncTask *waiter = task->waiter;",
       "      task->waiter = NULL;",
       "      waiter->suspended = false;",
@@ -3878,8 +3907,15 @@ function generateRuntime(
     "  task->next = NULL;",
     "  if (!z_async_is_completed(task)) task->poll(task);",
     "  if (z_async_is_completed(task)) {",
-    ...(usesThreads ? ["    z_async_drain_native_completions(executor);"] : []),
-    "    if (task->waiter != NULL) {",
+    ...(usesThreads ? [
+      "    z_async_drain_native_completions(executor);",
+      // A foreign callback's completion reaches the drain instead.
+      "    if (task->remote_completion) {",
+      "      if (!task->external_completion) z_async_report_remote_completion(task);",
+      "    } else if (task->waiter != NULL) {",
+    ] : [
+      "    if (task->waiter != NULL) {",
+    ]),
     "      Z_AsyncTask *waiter = task->waiter;",
     "      task->waiter = NULL;",
     "      waiter->suspended = false;",
@@ -4091,7 +4127,7 @@ function generateRuntime(
       "static __attribute__((unused)) void z_async_enqueue_on_main(Z_AsyncExecutor *current, Z_AsyncTask *task) {",
       ...(usesThreads ? [
         "  if (current != z_async_main_executor) {",
-        "    z_async_enqueue_from_thread(z_async_main_executor, task);",
+        "    z_async_enqueue_remote(z_async_main_executor, current, task);",
         "    return;",
         "  }",
       ] : []),
@@ -4111,12 +4147,16 @@ function generateRuntime(
     ] : []),
     "static __attribute__((unused)) bool z_async_wait(Z_AsyncTask *parent, Z_AsyncTask *child) {",
     ...(usesThreads ? [
-      "  if (child->native_thread || child->external_completion) {",
-      "    Z_AsyncExecutor *executor = child->native_thread",
+      // A child that runs elsewhere is done here once its completion is
+      // reported to this executor, under the lock that report takes.
+      "  if (child->remote_completion || child->native_thread || child->external_completion) {",
+      "    Z_AsyncExecutor *executor = child->remote_completion || child->native_thread",
       "      ? child->completion_executor",
       "      : child->executor;",
       "    z_async_thread_lock(executor);",
-      "    const bool completed = __atomic_load_n(&child->completed, __ATOMIC_ACQUIRE);",
+      "    const bool completed = child->remote_completion",
+      "      ? child->remote_reported",
+      "      : __atomic_load_n(&child->completed, __ATOMIC_ACQUIRE);",
       "    if (completed) {",
       "      if (child->completion_queued) {",
       "        Z_AsyncTask **link = &executor->thread_completions;",
@@ -5000,7 +5040,7 @@ function scheduleChildTask(
 ): string {
   if (!site.placement) return `z_async_enqueue(frame->task.executor, ${task});`;
   return parent.nativeThread
-    ? `z_async_enqueue_from_thread(z_async_main_executor, ${task});`
+    ? `z_async_enqueue_remote(z_async_main_executor, frame->task.executor, ${task});`
     : `z_async_enqueue_on_main(frame->task.executor, ${task});`;
 }
 

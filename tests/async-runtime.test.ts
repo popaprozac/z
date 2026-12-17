@@ -3383,7 +3383,7 @@ test("suspends and resumes async closures on one dedicated native thread", () =>
 
   assert.match(artifact.source, /z_async_start_native_thread\(&frame->child_\d+->task, true\)/);
   assert.match(artifact.source, /z_async_executor_init\(task->native_executor, false\)/);
-  assert.match(artifact.source, /z_async_enqueue_from_thread\(z_async_main_executor, &frame->child_\d+->task\)/);
+  assert.match(artifact.source, /z_async_enqueue_remote\(z_async_main_executor, frame->task\.executor, &frame->child_\d+->task\)/);
   assert.match(artifact.source, /z_async_enqueue_from_thread\(waiter->executor, waiter\)/);
   assert.match(artifact.source, /z_async_cancel_from_thread\(z_async_main_executor/);
   assert.match(artifact.source, /z_async_schedule_delay\(&frame->task, 1ULL\)/);
