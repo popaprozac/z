@@ -11,18 +11,8 @@ import {
 export function closureOwnedStatements(in arena: StatementArena): Array<boolean> {
   let pending = Array<usize>();
   for (const statement of arena.nodes) {
-    match (in statement.expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => for (const node of tree.nodes) {
-          if (node.kind != ExpressionKind.closureExpression && !isMainHopNode(node)) continue;
-          for (const owned of node.statements) {
-            pending.push(owned);
-          }
-        }
-        none => {}
-      }
-      none => {}
-    }
+    collectInvokedStatements(statement.expression, inout pending);
+    collectInvokedStatements(statement.secondExpression, inout pending);
   }
   let owned = Array<boolean>();
   while (owned.length < arena.nodes.length) {
@@ -39,6 +29,21 @@ export function closureOwnedStatements(in arena: StatementArena): Array<boolean>
     }
   }
   return owned;
+}
+
+function collectInvokedStatements(in value: Option<ExpressionSyntax>, inout pending: Array<usize>): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => for (const node of tree.nodes) {
+        if (node.kind != ExpressionKind.closureExpression && !isMainHopNode(node)) continue;
+        for (const owned of node.statements) {
+          pending.push(owned);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
 }
 
 // `attempt async scope { ... }`: the scope an `attempt` node wraps, which
@@ -372,31 +377,49 @@ export function normalizeMainHops(inout body: StatementArena, in threadNames: Ar
       index = index + 1;
       continue;
     }
-    let expression = Option<ExpressionSyntax>.none;
-    match (in body.nodes[index].expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => match (hoppedPlacementTree(tree, threadNames)) {
-          some(updated) => {
-            let replaced = copy syntax;
-            replaced.tree = Option.some(updated);
-            expression = Option.some(replaced);
-          }
-          none => {}
-        }
-        none => {}
-      }
-      none => {}
-    }
-    match (expression) {
-      some(replaced) => {
-        body.nodes[index].expression = Option.some(replaced);
-        changed = true;
-      }
-      none => {}
-    }
+    if (hopStatementPlacements(inout body, index, threadNames)) changed = true;
     index = index + 1;
   }
   return changed;
+}
+
+// Hops the placements of a statement's expression and of its assigned value.
+function hopStatementPlacements(inout body: StatementArena, index: usize, in threadNames: Array<String>): boolean {
+  const expression = hoppedPlacementSyntax(body.nodes[index].expression, threadNames);
+  const second = hoppedPlacementSyntax(body.nodes[index].secondExpression, threadNames);
+  let changed = false;
+  match (expression) {
+    some(replaced) => {
+      body.nodes[index].expression = Option.some(replaced);
+      changed = true;
+    }
+    none => {}
+  }
+  match (second) {
+    some(replaced) => {
+      body.nodes[index].secondExpression = Option.some(replaced);
+      changed = true;
+    }
+    none => {}
+  }
+  return changed;
+}
+
+function hoppedPlacementSyntax(in value: Option<ExpressionSyntax>, in threadNames: Array<String>): Option<ExpressionSyntax> {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => match (hoppedPlacementTree(tree, threadNames)) {
+        some(updated) => {
+          let replaced = copy syntax;
+          replaced.tree = Option.some(updated);
+          select Option.some(replaced);
+        }
+        none => Option<ExpressionSyntax>.none;
+      }
+      none => Option<ExpressionSyntax>.none;
+    }
+    none => Option<ExpressionSyntax>.none;
+  };
 }
 
 function hoppedPlacementTree(in tree: ExpressionTree, in threadNames: Array<String>): Option<ExpressionTree> {
@@ -456,7 +479,16 @@ function statementTreeSuspends(in arena: StatementArena, index: usize): boolean 
   const kind = arena.nodes[index].kind;
   if (kind == StatementKind.yieldStatement || kind == StatementKind.forAwaitStatement
     || kind == StatementKind.forTryAwaitStatement || kind == StatementKind.asyncScopeStatement) return true;
-  match (in arena.nodes[index].expression) {
+  if (syntaxTreeSuspends(arena, arena.nodes[index].expression)
+    || syntaxTreeSuspends(arena, arena.nodes[index].secondExpression)) return true;
+  for (const child of arena.nodes[index].children) {
+    if (statementTreeSuspends(arena, child)) return true;
+  }
+  return false;
+}
+
+function syntaxTreeSuspends(in arena: StatementArena, in value: Option<ExpressionSyntax>): boolean {
+  match (in value) {
     some(syntax) => match (in syntax.tree) {
       some(tree) => {
         if (frameExpressionSuspends(tree, tree.root)) return true;
@@ -470,9 +502,6 @@ function statementTreeSuspends(in arena: StatementArena, index: usize): boolean 
       none => {}
     }
     none => {}
-  }
-  for (const child of arena.nodes[index].children) {
-    if (statementTreeSuspends(arena, child)) return true;
   }
   return false;
 }
@@ -671,28 +700,7 @@ export function normalizeWorkerHops(
     for (const child of body.nodes[statement].children) {
       pending.push(child);
     }
-    let expression = Option<ExpressionSyntax>.none;
-    match (in body.nodes[statement].expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => match (hoppedPlacementTree(tree, threadNames)) {
-          some(updated) => {
-            let replaced = copy syntax;
-            replaced.tree = Option.some(updated);
-            expression = Option.some(replaced);
-          }
-          none => {}
-        }
-        none => {}
-      }
-      none => {}
-    }
-    match (expression) {
-      some(replaced) => {
-        body.nodes[statement].expression = Option.some(replaced);
-        changed = true;
-      }
-      none => {}
-    }
+    if (hopStatementPlacements(inout body, statement, threadNames)) changed = true;
   }
   return changed;
 }
@@ -1387,6 +1395,16 @@ export function functionUsesYieldFrame(
   return frameTaskLocalsAreJoinOnly(declaration, threadNames);
 }
 
+function syntaxSuspends(in value: Option<ExpressionSyntax>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => frameExpressionSuspends(tree, tree.root);
+      none => false;
+    }
+    none => false;
+  };
+}
+
 function frameExpressionSuspends(in tree: ExpressionTree, index: usize): boolean {
   if (tree.nodes[index].kind == ExpressionKind.awaitExpression
     || tree.nodes[index].kind == ExpressionKind.spawnExpression) return true;
@@ -1422,15 +1440,7 @@ export function functionUsesGeneralFrame(
     if (statement.kind == StatementKind.asyncScopeStatement && statement.name.byteLength != 0) suspends = true;
     // A value-producing scope joins before it hands its value over.
     if (statementRunsValueScope(declaration.body, suspendIndex - 1)) suspends = true;
-    match (in statement.expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => {
-          if (frameExpressionSuspends(tree, tree.root)) suspends = true;
-        }
-        none => {}
-      }
-      none => {}
-    }
+    if (syntaxSuspends(statement.expression) || syntaxSuspends(statement.secondExpression)) suspends = true;
   }
   // A spawned child must not run its body at `task f()`: Stage 0 starts it
   // when the parent suspends. A non-suspending spawned function takes the

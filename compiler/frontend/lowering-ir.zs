@@ -26655,20 +26655,27 @@ function collectLiftedTreeClosures(
     // elsewhere keeps its own tier.
     let places = false;
     for (const owned of operation.body.nodes) {
-      match (in owned.expression) {
-        some(ownedSyntax) => match (in ownedSyntax.tree) {
-          some(ownedTree) => for (const expression of ownedTree.nodes) {
-            if (isMainHopNode(expression) || expression.kind == ExpressionKind.executorPlacementExpression) {
-              places = true;
-            }
-          }
-          none => {}
-        }
-        none => {}
-      }
+      if (syntaxPlacesWork(owned.expression) || syntaxPlacesWork(owned.secondExpression)) places = true;
     }
     if (!places && functionUsesGeneralFrame(program, operation)) lifted.push(operation);
   }
+}
+
+// A placement or hop anywhere in the expression.
+function syntaxPlacesWork(in value: Option<ExpressionSyntax>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let places = false;
+        for (const expression of tree.nodes) {
+          if (expression.kind == ExpressionKind.executorPlacementExpression) places = true;
+        }
+        select places;
+      }
+      none => false;
+    }
+    none => false;
+  };
 }
 
 // The callable type of a lifted closure body's frame function. No source call
@@ -41805,15 +41812,7 @@ function appendLoweredProgram(
   let liftedHops = false;
   for (const worker of lifted) {
     for (const node of worker.body.nodes) {
-      match (in node.expression) {
-        some(syntax) => match (in syntax.tree) {
-          some(tree) => for (const expression of tree.nodes) {
-            if (isMainHopNode(expression)) liftedHops = true;
-          }
-          none => {}
-        }
-        none => {}
-      }
+      if (syntaxPlacesWork(node.expression) || syntaxPlacesWork(node.secondExpression)) liftedHops = true;
     }
   }
   if (lifted.length == 0 && hopped.length == 0) {

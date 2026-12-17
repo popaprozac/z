@@ -64,43 +64,6 @@ function loweringBoundary(
   );
 }
 
-// The line and column of the first call through a function value that an
-// assignment's value places on thread.main. `main` runs its own placements in
-// place, so only its closures count there.
-function assignedMainValueCall(
-  in arena: StatementArena, in evidence: ModuleSemanticEvidence, mainBody: boolean
-): Option<Array<usize>> {
-  const owned = closureOwnedStatements(arena);
-  let statement: usize = 0;
-  while (statement < arena.nodes.length) {
-    if (!mainBody || owned[statement]) {
-      match (in arena.nodes[statement].secondExpression) {
-        some(syntax) => match (in syntax.tree) {
-          some(tree) => {
-            let index: usize = 0;
-            while (index < tree.nodes.length) {
-              const node = view tree.nodes[index];
-              if (node.kind == ExpressionKind.executorPlacementExpression && node.labels.length >= 3
-                && node.labels[2] == "call" && node.children.length == 3
-                && evidence.valueCalls.has(tree.nodes[node.children[2]].offset)) {
-                let found = Array<usize>();
-                found.push(tree.nodes[node.children[2]].line);
-                found.push(tree.nodes[node.children[2]].column);
-                return Option.some(found);
-              }
-              index = index + 1;
-            }
-          }
-          none => {}
-        }
-        none => {}
-      }
-    }
-    statement = statement + 1;
-  }
-  return Option<Array<usize>>.none;
-}
-
 function validateMainTimerExpression(
   in program: Program, in arena: StatementArena, in tree: ExpressionTree,
   index: usize, in path: String
@@ -5067,18 +5030,6 @@ export function validateNativeLowerability(
         throw loweringBoundary(module.path, "Z0700",
           "task on thread.main inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
           declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
-      }
-      if (graphModuleIndex < graph.modules.length) {
-        // shortcut: hops are lifted from statement values but not from
-        // assigned values, so a value call there has no hop to run; lift
-        // assigned values in normalizeMainHops to allow it.
-        match (assignedMainValueCall(declaration.body, graph.modules[graphModuleIndex].semanticEvidence,
-          declaration.name == "main")) {
-          some(site) => throw loweringBoundary(module.path, "Z0700",
-            "an assigned value calling a function value on thread.main is not executable in the native compiler yet; bind the call's result with const first",
-            site[0], site[1], 1);
-          none => {}
-        }
       }
       // `main` runs on the main executor: its `on thread.main` placements are
       // the placed operations themselves, as lowering normalizes them.

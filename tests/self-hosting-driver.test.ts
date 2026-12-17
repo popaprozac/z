@@ -7802,8 +7802,6 @@ test("runs `@thread(main)` function values on thread.main and carries them throu
   rejects("  console.log(`parameter ${parameter}`);",
     "  console.log(`parameter ${parameter}`);\n  const operation: Publish = publish;\n  const direct = await operation(1);",
     /error\[Z0701\]: this call is already on thread\.main and cannot suspend; call it directly/);
-  rejects(call, "let measured: usize = 0;\n    measured = await measure(2);",
-    /error\[Z0700\]: an assigned value calling a function value on thread\.main is not executable in the native compiler yet/);
   // A function value in a field would carry its whole holder across.
   const parameterHop = "// Not on thread.main, so each call through a function value hops there.";
   rejects(parameterHop,
