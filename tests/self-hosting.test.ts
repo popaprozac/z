@@ -145,7 +145,6 @@ hostToolchainTest("preserves checked thread-any cleanup through native modules a
       `struct Inner { deinit {} } struct Owner { inner: Inner; @thread(any) deinit {} }`,
       `@thread(main)\nclass UI { @thread(any) deinit {} }`,
       `@thread(main)\nfunction update(): void {} struct Owner { @thread(any) deinit { update(); } }`,
-      `struct Owner { deinit on fake.any {} }`,
     ];
     for (const declarations of invalid) {
       writeFileSync(entry, `import { thread } from "std/thread"; ${declarations} function main(): i32 { return 0; }`);
@@ -3983,9 +3982,6 @@ function touch(inout point: Point): void { point.x = 2; }
     touch(inout point);
   }
   return 0;`, "22:11: error[Z0704]: cannot mutate \"point\" while a child task borrows it"],
-    ["placed-field", `let point = Point({ x: 40, y: 41 });
-  await on thread.main bump(inout point.x);
-  return 0;`, "20:41: error[Z0704]: a projected field borrow cannot cross to another executor in this tier"],
     ["class-root-field", `let counter = new Counter({ value: 1 });
   await bump(inout counter.value);
   return 0;`, "20:28: error[Z0704]: a projected borrow across an async suspension requires a stored value-struct field without ARC class or view storage"],
@@ -4030,10 +4026,6 @@ function touch(inout point: Point): void { point.x = 2; }
     index = index + 1;
   }
   return 0;`, "25:7: error[Z0704]: cannot read \"point\" while a child task mutably borrows it"],
-    ["placed-capture-no-scope", `let point = Point({ x: 40, y: 41 });
-  const child = task on thread.main using (inout point) { point.x = 2; };
-  await child;
-  return 0;`, "20:50: error[Z0704]: child-task inout capture of \"point\" requires an explicit async scope"],
   ];
   try {
     for (const [name, body, expected] of cases) {

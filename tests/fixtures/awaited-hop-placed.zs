@@ -1,5 +1,5 @@
-// awaited-hop.zs written as placed calls: `await on thread.main f()` names
-// the thread the callee already declares.
+// awaited-hop.zs written as placed calls, which only Stage 0 still reads:
+// `await on thread.main f()` names the thread the callee already declares.
 import { delay } from "std/time";
 import { thread } from "std/thread";
 

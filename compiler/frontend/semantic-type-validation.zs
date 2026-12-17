@@ -1634,15 +1634,6 @@ function validateTraitTypes(
     empty,
     declaration.typeParameters
   );
-  if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
-    throw validationError(
-      ModuleResolveErrorKind.typeMismatch,
-      module.path,
-      `trait ${declaration.name} can only be bound to thread.main, found ${declaration.executorAffinity}`,
-      declaration.line,
-      declaration.column
-    );
-  }
   for (const method of declaration.methods) {
     try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false, "");
     let returnViewVisiting = Array<String>();

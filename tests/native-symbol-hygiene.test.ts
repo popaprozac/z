@@ -44,8 +44,8 @@ test("keeps authored self bindings distinct from receivers and raw native bounda
     assert.equal(native.status, 0, native.stderr || String(native.error));
     const rawBlockSource = source.replace("const observed = rawIdentity(self);",
       "const observed = raw c using (in self): i32 { return *self; };");
-    // Named raw functions work in both emitters; raw expression helpers still
-    // use Stage 0. Preserve authored boundary names in both supported paths.
+    // `@raw` functions work in both emitters; the `raw c using` expression is
+    // Stage 0's alone. Preserve authored boundary names in each.
     for (const [emitter, emission] of [["Stage 0", compileToC(source, input)],
       ["Stage 0 raw block", compileToC(rawBlockSource, input)], ["native", native.stdout]]) {
       for (const language of emitter === "native" ? ["c"] : ["c", "c++"]) {

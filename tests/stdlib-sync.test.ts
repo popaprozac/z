@@ -730,7 +730,6 @@ test("checks thread-any deinitializers without weakening ownership or isolation"
     { source: `@thread(main)\nfunction update(): void {}
         struct Owner { @thread(any) deinit { update(); } }`, error: /requires thread.main/ },
     { source: `struct Owner { @thread(main) deinit {} }`, error: /runs anywhere only as `@thread\(any\) deinit`/ },
-    { source: `struct Owner { deinit on fake.any {} }`, error: /thread.any capability/ },
     { source: `struct Owner { value: i32; @thread(any) deinit {} }
         function consume(value: Owner): void {}
         function check(): void { const value = Owner({value: 1}); consume(move value); consume(move value); }`, error: /moved value|after.*mov/ },
@@ -754,7 +753,7 @@ test("surfaces the checked deinitializer contract in editor hover", () => {
   const source = `import { thread } from "std/thread";
     struct Resource { value: i32; @thread(any) deinit {} }`;
   assert.match(hover(source, "/tmp/z-deinit-hover.zs", source.indexOf("deinit") + 2)?.contents.value ?? "",
-    /deinit on thread.any[\s\S]*final owner[\s\S]*nested field cleanup/);
+    /@thread\(any\) deinit[\s\S]*final owner[\s\S]*nested field cleanup/);
   const tokens = decodeSemanticTokens(semanticTokens(source, "/tmp/z-deinit-hover.zs").data);
   for (const [word, kind] of [["deinit", "keyword"], ["thread", "namespace"]]) {
     const position = positionForOffset(source, source.lastIndexOf(word));

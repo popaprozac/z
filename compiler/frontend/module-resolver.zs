@@ -9389,7 +9389,7 @@ function inferPlacedCallType(
   if (currentExecutorContext(bindings) != "thread.main"
     && typeStaysOnMain(modules, moduleIndex, successType)) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
-      `executor placement cannot return main-isolated type "${successType}" to a non-main continuation`,
+      `executor placement cannot return main-isolated type "${sourceTypeDisplayName(modules, moduleIndex, successType)}" to a non-main continuation`,
       tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
   }
   if (mode == "spawn") {
@@ -9445,7 +9445,7 @@ function inferPlacedReadType(
   recordExpressionResolution(modules, moduleIndex, tree, operand, readType, inout evidence);
   if (typeStaysOnMain(modules, moduleIndex, readType)) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
-      `executor placement cannot return main-isolated type "${readType}" to a non-main continuation`,
+      `executor placement cannot return main-isolated type "${sourceTypeDisplayName(modules, moduleIndex, readType)}" to a non-main continuation`,
       tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
   }
   return readType;

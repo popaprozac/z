@@ -777,7 +777,7 @@
         "match": "\\bmove(?=\\s+this\\b)"
       }, {
         "name": "keyword.control.concurrent.z",
-        "match": "\\btask(?=\\s+(?:on\\b|[A-Za-z_][A-Za-z0-9_]*))"
+        "match": "\\btask(?=\\s+[A-Za-z_][A-Za-z0-9_]*)"
       }, {
         "name": "keyword.control.concurrent.capture.z",
         "match": "\\busing(?=\\s*\\()"
