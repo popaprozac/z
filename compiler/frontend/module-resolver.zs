@@ -6190,6 +6190,8 @@ function requireThreadSpawnClassCapture(
 // Stage 0 (Z0704): the worker may use it only inside a call placed on
 // thread.main, `await on thread.main f(...)` or the awaited hop `await f(...)`
 // (`hops`), so it never reaches, copies, returns, or keeps the reference.
+// Natively, it may also read the class's `@thread(any)` fields and call its
+// `@thread(any)` methods directly, which reach no main-only state.
 // A `@thread(main)` function value crosses the same way.
 function requireOpaqueThreadSpawnCapture(
   in module: ParsedModule,
@@ -6207,6 +6209,7 @@ function requireOpaqueThreadSpawnCapture(
     some(signature) => signature.threadContract == "thread.main";
     none => false;
   };
+  let openMembers = Array<String>();
   if (!isolated) {
     const location = match (typeSymbolLocation(modules, moduleIndex, actual)) {
       some(found) => found;
@@ -6215,7 +6218,15 @@ function requireOpaqueThreadSpawnCapture(
     const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
     if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
     isolated = match (in symbol.typeSignature) {
-      some(signature) => signature.executorAffinity.byteLength > 0;
+      some(signature) => {
+        for (const field of signature.fields) {
+          if (field.executorAffinity == "thread.any") openMembers.push(copy field.name);
+        }
+        for (const method of signature.methods) {
+          if (method.signature.threadContract == "thread.any" && !method.staticMethod) openMembers.push(copy method.name);
+        }
+        select signature.executorAffinity.byteLength > 0;
+      }
       none => false;
     };
     if (!isolated && !typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return;
@@ -6227,12 +6238,13 @@ function requireOpaqueThreadSpawnCapture(
   let escapes = false;
   for (const child of tree.nodes[closureIndex].children) {
     if (!escapes && tree.nodes[child].kind != ExpressionKind.closureParameterExpression) {
-      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, false, memberRoots, hops, inout line, inout column);
+      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, false, memberRoots, openMembers, hops,
+        inout line, inout column);
     }
   }
   if (!escapes) {
     escapes = opaqueCaptureStatementsEscape(arena, tree.nodes[closureIndex].statements, capture, false, false, memberRoots,
-      hops, inout line, inout column);
+      openMembers, hops, inout line, inout column);
   }
   if (!escapes) return;
   throw codedModuleResolutionError(
@@ -6244,7 +6256,8 @@ function requireOpaqueThreadSpawnCapture(
 
 // Whether the worker uses `name` at `index` outside a call placed on
 // thread.main, locating the first such use. A nested closure can outlive the
-// worker, so nothing inside one is placed (`nested`), not even its own hops.
+// worker, so nothing inside one is placed (`nested`), not even its own hops,
+// and nothing there reaches a member (`openMembers`) through it either.
 function opaqueCaptureEscapes(
   in arena: StatementArena,
   in tree: ExpressionTree,
@@ -6253,6 +6266,7 @@ function opaqueCaptureEscapes(
   placed: boolean,
   nested: boolean,
   memberRoots: boolean,
+  in openMembers: Array<String>,
   in hops: Array<usize>,
   inout line: usize,
   inout column: usize
@@ -6265,9 +6279,16 @@ function opaqueCaptureEscapes(
     column = node.column;
     return true;
   }
-  if (memberRoots && node.kind == ExpressionKind.memberExpression && node.children.length == 1
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression
-    && identifierLookupName(tree.nodes[node.children[0]].value) == name) return false;
+    && identifierLookupName(tree.nodes[node.children[0]].value) == name) {
+    if (memberRoots) return false;
+    if (!nested) {
+      for (const member of openMembers) {
+        if (member == node.value) return false;
+      }
+    }
+  }
   let nestedPlaced = placed || (!nested && node.kind == ExpressionKind.executorPlacementExpression);
   if (!nested && (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression)) {
     let hopped = false;
@@ -6287,8 +6308,8 @@ function opaqueCaptureEscapes(
         const kind = tree.nodes[passed].kind;
         const crosses = argument == 0 || ((kind == ExpressionKind.identifierExpression
           || kind == ExpressionKind.argumentBindingExpression) && identifierLookupName(tree.nodes[passed].value) == name);
-        if (opaqueCaptureEscapes(arena, tree, call.children[argument], name, placed || crosses, nested, memberRoots, hops,
-          inout line, inout column)) return true;
+        if (opaqueCaptureEscapes(arena, tree, call.children[argument], name, placed || crosses, nested, memberRoots,
+          openMembers, hops, inout line, inout column)) return true;
         argument = argument + 1;
       }
       return false;
@@ -6303,13 +6324,13 @@ function opaqueCaptureEscapes(
     inClosure = true;
   }
   for (const child of node.children) {
-    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, inClosure, nestedRoots, hops,
+    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, inClosure, nestedRoots, openMembers, hops,
       inout line, inout column)) {
       return true;
     }
   }
-  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, inClosure, nestedRoots, hops,
-    inout line, inout column);
+  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, inClosure, nestedRoots, openMembers,
+    hops, inout line, inout column);
 }
 
 function opaqueCaptureStatementsEscape(
@@ -6319,6 +6340,7 @@ function opaqueCaptureStatementsEscape(
   placed: boolean,
   nested: boolean,
   memberRoots: boolean,
+  in openMembers: Array<String>,
   in hops: Array<usize>,
   inout line: usize,
   inout column: usize
@@ -6327,7 +6349,7 @@ function opaqueCaptureStatementsEscape(
     match (in arena.nodes[statement].expression) {
       some(syntax) => match (in syntax.tree) {
         some(owned) => {
-          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, hops,
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, openMembers, hops,
             inout line, inout column)) return true;
         }
         none => {}
@@ -6337,15 +6359,15 @@ function opaqueCaptureStatementsEscape(
     match (in arena.nodes[statement].secondExpression) {
       some(syntax) => match (in syntax.tree) {
         some(owned) => {
-          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, hops,
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, openMembers, hops,
             inout line, inout column)) return true;
         }
         none => {}
       }
       none => {}
     }
-    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, nested, memberRoots, hops,
-      inout line, inout column)) return true;
+    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, nested, memberRoots,
+      openMembers, hops, inout line, inout column)) return true;
   }
   return false;
 }
