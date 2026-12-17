@@ -460,14 +460,21 @@ function hoppedPlacementTree(in tree: ExpressionTree, in threadNames: Array<Stri
 }
 
 // An async `thread.spawn` worker body runs as a lifted general frame unless it
-// is one terminal `return await f()`.
+// is one terminal `return await f()` whose operands do not suspend first.
 export function threadWorkerNeedsFrame(in arena: StatementArena, in statements: Array<usize>): boolean {
   if (statements.length != 1) return true;
   const only = view arena.nodes[statements[0]];
   if (only.kind != StatementKind.returnStatement) return true;
   return match (in only.expression) {
     some(syntax) => match (in syntax.tree) {
-      some(tree) => tree.nodes[tree.root].kind != ExpressionKind.awaitExpression;
+      some(tree) => {
+        const root = view tree.nodes[tree.root];
+        if (root.kind != ExpressionKind.awaitExpression) return true;
+        for (const child of root.children) {
+          if (operandSuspends(tree, child)) return true;
+        }
+        return false;
+      }
       none => true;
     }
     none => true;
@@ -638,6 +645,17 @@ export function programPlacesWorkFromThreads(in program: Program): boolean {
     }
   }
   return places && spawns;
+}
+
+// An await, a task, or a hop (a placement) outside closure bodies.
+function operandSuspends(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.executorPlacementExpression) return true;
+  if (frameExpressionSuspends(tree, index)) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (operandSuspends(tree, child)) return true;
+  }
+  return false;
 }
 
 // Whether a `thread.spawn` block closure's body runs as a lifted frame.
