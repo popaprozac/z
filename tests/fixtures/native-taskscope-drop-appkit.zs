@@ -7,12 +7,14 @@ import { TaskScope } from "std/async";
 import { thread } from "std/thread";
 import { delay } from "std/time";
 
-class Holder on thread.main {
+@thread(main)
+class Holder {
   tasks: TaskScope;
   constructor() { this.tasks = new TaskScope(); }
 }
 
-function stopApp(): void on thread.main {
+@thread(main)
+function stopApp(): void {
   const application = AppKit.NSApplication.sharedApplication;
   application.stop(null);
   const noModifiers = AppKit.NSEventModifierFlagCapsLock ^ AppKit.NSEventModifierFlagCapsLock;
@@ -26,7 +28,8 @@ function stopApp(): void on thread.main {
 
 // Dropped while a job waits: the job is cancelled and joined at the drop.
 // (Left running, it would finish inside a run-loop wake of its executor.)
-function dropPending(): void on thread.main {
+@thread(main)
+function dropPending(): void {
   const tasks = new TaskScope();
   tasks.schedule(thread.main, async move (): void => {
     await delay(100);
@@ -38,7 +41,8 @@ function dropPending(): void on thread.main {
 // After this returns, the short job holds the holder's last reference, so
 // finishing it drops the scope from inside the scope's own work. The long
 // job is cancelled then.
-function dropFromOwnJob(): void on thread.main {
+@thread(main)
+function dropFromOwnJob(): void {
   const holder = new Holder();
   holder.tasks.schedule(thread.main, async move (): void => {
     await delay(120000);

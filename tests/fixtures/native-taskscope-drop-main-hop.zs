@@ -9,7 +9,8 @@ import { delay } from "std/time";
 // only: Stage 0 makes a TaskScope only in an async function.
 
 // Test pacing: a plain blocking sleep, so a hop is queued while main is busy.
-function sleepMs(ms: i32): void = raw c {
+@raw(c)
+function sleepMs(ms: i32): void {
 #if defined(_WIN32)
   Sleep((DWORD)ms);
 #else
@@ -21,7 +22,8 @@ function sleepMs(ms: i32): void = raw c {
 // Test pacing: each worker marks its slot when its thread starts. Cancelling
 // a worker before its thread starts skips it, so a drop that must wait for a
 // worker first waits for the mark instead of guessing with a sleep.
-function workerStarted(slot: i32, mark: i32): i32 = raw c {
+@raw(c)
+function workerStarted(slot: i32, mark: i32): i32 {
   static int started[3];
   if (mark) __atomic_store_n(&started[slot], 1, __ATOMIC_SEQ_CST);
   return __atomic_load_n(&started[slot], __ATOMIC_SEQ_CST);
@@ -35,20 +37,22 @@ function waitForWorker(slot: i32): void {
   }
 }
 
-function hello(): void on thread.main {
+@thread(main)
+function hello(): void {
   console.log("worker hopped to main");
 }
 
 async function hopToMain(slot: i32): i32 {
   workerStarted(slot, 1);
   sleepMs(30);
-  await on thread.main hello();
+  await hello();
   return 7;
 }
 
 // The worker's hop to main is queued when main drops the scope. The drop
 // cancels the job, which waits for the worker, whose hop must run on main.
-function dropWithQueuedHop(): void on thread.main {
+@thread(main)
+function dropWithQueuedHop(): void {
   const tasks = new TaskScope();
   tasks.schedule(thread.main, async move (): void => {
     const worker = thread.spawn(async move (): i32 => await hopToMain(0));
@@ -60,7 +64,8 @@ function dropWithQueuedHop(): void on thread.main {
   console.log("dropping with a hop queued");
 }
 
-class Holder on thread.main {
+@thread(main)
+class Holder {
   tasks: TaskScope;
   constructor() { this.tasks = new TaskScope(); }
 }
@@ -68,7 +73,8 @@ class Holder on thread.main {
 // The short job holds the holder's last reference, so finishing it drops
 // the scope from inside main-thread work: the long job is cancelled without
 // waiting, and unwinds on main.
-function dropFromOwnJob(): void on thread.main {
+@thread(main)
+function dropFromOwnJob(): void {
   const holder = new Holder();
   holder.tasks.schedule(thread.main, async move (): void => {
     await delay(120000);

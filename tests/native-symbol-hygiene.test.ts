@@ -98,7 +98,8 @@ test("preserves C trigraph sequences in literals, templates, async frames, and t
 ${async ? 'import { scheduler } from "std/async";' : ""}
 const embedded: String = ${literal};
 const nativeValue: cstring = ${literal};
-function nativeText(value: cstring): void = raw c { puts(value); }
+@raw(c)
+function nativeText(value: cstring): void { puts(value); }
 function sourceText(): String { return ${literal}; }
 ${async ? "async " : ""}function main(): i32 {
   const stored = ${literal};
@@ -245,7 +246,8 @@ test("mangles private async bridges that collide with imported native functions"
     const source = `import native from "./native.h";
 import { scheduler } from "std/async";
 async function listen(): i32 { await scheduler.yield(); return 40; }
-function nativeListen(): i32 = raw c { return listen(1, 1); }
+@raw(c)
+function nativeListen(): i32 { return listen(1, 1); }
 async function main(): i32 {
   const result = await listen();
   return result + nativeListen() - 42;
@@ -286,8 +288,10 @@ function write(depth: i32): i32 {
 function pause(): i32 { return 2; }
 export function puts(): i32 { return 3; }
 export function customHook(): i32 { return 4; }
-function nativeHook(): i32 = raw c { return customHook(10); }
-function releases(delta: i32): i32 = raw c {
+@raw(c)
+function nativeHook(): i32 { return customHook(10); }
+@raw(c)
+function releases(delta: i32): i32 {
   static int count = 0;
   count += delta;
   return count;

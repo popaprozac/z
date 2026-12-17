@@ -6,7 +6,8 @@ import AppKit from "AppKit/AppKit.h";
 import console from "std/console";
 import { thread } from "std/thread";
 
-class Responder extends AppKit.NSResponder on thread.main {
+@thread(main)
+class Responder extends AppKit.NSResponder {
   private calls: i32;
 
   constructor() {

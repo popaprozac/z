@@ -38,7 +38,8 @@ identity, overrides, or superclass dispatch.
 import AppKit from "AppKit/AppKit.h";
 import { thread } from "std/thread";
 
-class SmoothWindow extends AppKit.NSWindow on thread.main {
+@thread(main)
+class SmoothWindow extends AppKit.NSWindow {
   constructor(frame: AppKit.NSRect) {
     super.initWithContentRect(
       frame,
@@ -69,7 +70,7 @@ uses `new SmoothWindow(frame)`, not an object-literal initializer.
 - `as "selector:"` reuses the existing explicit native-selector mapping.
 - `super` invokes the superclass implementation on the same native object;
   ordinary virtual dispatch back into the override would be incorrect.
-- `on thread.main` uses the existing executor vocabulary. Declaring affinity
+- `@thread(main)` uses the existing executor vocabulary. Declaring affinity
   does not prove that arbitrary native callers honor it; callback provenance
   and inherited requirements remain part of checking.
 - Ordinary Z-to-Z inheritance is not enabled. Existing Z ARC classes and
@@ -500,7 +501,8 @@ freshly bootstrapped compiler rather than Stage 0.
 ### Inline owned storage
 
 ```zs
-class Counter extends native.CounterBase on thread.main {
+@thread(main)
+class Counter extends native.CounterBase {
   private offset: i32;
   private title: String;
 

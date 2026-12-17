@@ -2,7 +2,11 @@
 /* Block comments are trivia too: café 😀.
    Quotes, braces, and line-comment markers are inert here: " } // */
 import console from "std/console";
-import { thread } from "std/thread";
+
+@thread(main)
+function show(text: String): void {
+  console.log(text);
+}
 
 export async function render(in value: i32): String {
   const escaped = "line\nvalue";
@@ -13,8 +17,6 @@ export async function render(in value: i32): String {
     + 1} end`;
   const commented = `block ${value /* interpolation
     } remains inside trivia */ + 2} end`;
-  await on thread.main {
-    console.log(`${escaped}: ${state} / ${multiline} / ${commented} / ${afterUnicode} / ${afterTemplate}`);
-  }
+  await show(`${escaped}: ${state} / ${multiline} / ${commented} / ${afterUnicode} / ${afterTemplate}`);
   return state;
 }

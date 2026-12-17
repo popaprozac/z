@@ -211,7 +211,7 @@ bun run z run path/to/project/smoke.zs
 
 An executable build publishes the target's named native binary. The
 `"static-library"` and `"shared-library"` kinds instead require one or more
-checked `export c function` declarations and publish a guarded C/C++ header
+checked `@abi(c)` function declarations and publish a guarded C/C++ header
 plus the selected native library. The header includes target-scoped runtime
 initialization and shutdown; native hosts initialize before their first export
 call and shut down after joining native workers and releasing callbacks. See

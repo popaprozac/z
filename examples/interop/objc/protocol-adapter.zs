@@ -2,7 +2,8 @@ import WebKit from "WebKit/WebKit.h";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class SchemeHandler on thread.main implements WebKit.WKURLSchemeHandler {
+@thread(main)
+class SchemeHandler implements WebKit.WKURLSchemeHandler {
   function start(
     in webView: WebKit.WKWebView,
     in task: WebKit.WKURLSchemeTask
@@ -18,7 +19,8 @@ class SchemeHandler on thread.main implements WebKit.WKURLSchemeHandler {
   ): void as "webView:stopURLSchemeTask:" {}
 }
 
-class SchemeHandlerOwner on thread.main {
+@thread(main)
+class SchemeHandlerOwner {
   readonly id: i32;
   readonly adapter: objc.Adapter<WebKit.WKURLSchemeHandler>;
 }

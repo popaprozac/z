@@ -4,11 +4,12 @@ import { thread } from "std/thread";
 enum Status { loading, failed, }
 struct Async<T> { status: Status; value: Option<T>; }
 
-class Cell<T> on thread.main {
+@thread(main)
+class Cell<T> {
   value: T;
 
   // Calling a function value whose result is a generic struct instance.
-  function latest(change: (in current: T) => T on thread.main): T {
+  function latest(change: @thread(main) (in current: T) => T): T {
     return change(this.value);
   }
 }
@@ -24,7 +25,8 @@ function describe(in state: Async<String>): String {
   };
 }
 
-function run(): i32 on thread.main {
+@thread(main)
+function run(): i32 {
   const cell = new Cell<Async<String>>({ value: Async<String>({ status: Status.loading, value: Option.some("first") }) });
   const next = cell.latest((in current: Async<String>): Async<String> => Async<String>({
     status: Status.failed,
@@ -38,5 +40,5 @@ function run(): i32 on thread.main {
 }
 
 async function main(): i32 {
-  return await on thread.main run();
+  return run();
 }

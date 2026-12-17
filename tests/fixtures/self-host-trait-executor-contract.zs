@@ -5,5 +5,6 @@ export trait AsyncService {
 }
 
 export trait MainReadable {
-  function read(): i32 on thread.main;
+  @thread(main)
+  function read(): i32;
 }

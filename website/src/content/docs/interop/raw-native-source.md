@@ -5,68 +5,61 @@ sidebar:
   order: 5
 ---
 
-`raw` is the final interop escape hatch. Inside the body you are writing the
-selected native language, not unchecked Z.
+`@raw` is the final interop escape hatch. It marks a top-level function whose
+body is written in the selected native language, not unchecked Z. The
+function's ordinary Z signature is the complete audited boundary between the
+caller's storage and the native body:
 
 ```z
-const observed = raw c
-  using (in left, inout right, out output)
-  : i32 {
-    *right += *left;
-    *output = *right;
-    return *output;
-  };
-```
+@raw(c)
+function accumulate(in left: i32, inout right: i32, out output: i32): i32 {
+  *right += *left;
+  *output = *right;
+  return *output;
+}
 
-The compiler lowers this expression to an isolated helper. The `using` clause
-is the complete audited boundary between surrounding Z storage and the native
-body.
+function main(): i32 {
+  const left: i32 = 20;
+  let right: i32 = 2;
+  let output: i32;
+  const observed = accumulate(in left, inout right, out output);
+  return observed - 22;
+}
+```
 
 ## Boundary capabilities
 
-| Capture | Native permission |
+| Parameter | Native permission |
 | --- | --- |
-| `in value` | Read the borrowed input |
-| `inout value` | Read and replace caller storage |
-| `out value` | Initialize previously uninitialized caller storage |
+| `value: T` | Receive a copy |
+| `in value: T` | Read the borrowed input through a pointer |
+| `inout value: T` | Read and replace caller storage through a pointer |
+| `out value: T` | Initialize previously uninitialized caller storage through a pointer |
 
-Every lexical Z value used by the body must appear in `using`. `out` must be
-initialized on every successful helper path, and its binding becomes readable
-after the raw expression completes.
+The body sees only its parameters. An `out` parameter must be initialized on
+every successful path, and the caller's binding becomes readable after the call
+returns.
 
 The first tier accepts ABI-stable scalars, `cstring`, and imported native types.
-It rejects `move` captures and Z-owned representations whose native lifetime
-cannot be described by this small helper boundary.
+It rejects `move` parameters and Z-owned representations whose native lifetime
+cannot be described by this small function boundary.
 
 ## Native `return` stays local
 
-The helper is an important semantic boundary:
+The function is an important semantic boundary. A native `return` exits the raw
+function only; it cannot skip the caller's Z cleanup. Surrounding owners remain
+under ordinary Z lifetime rules.
+
+## More native bodies
 
 ```z
-function calculate(left: i32, right: i32): i32 {
-  const answer = raw c using (in left, in right): i32 {
-    return *left + *right;
-  };
-
-  return answer;
-}
-```
-
-The first `return` exits the generated C helper. It cannot skip Z cleanup or
-return from `calculate`. Surrounding owners remain under ordinary Z lifetime
-rules.
-
-## Give a whole function a native body
-
-When the function signature already describes the complete boundary, use a raw
-function body:
-
-```z
-function add(left: i32, right: i32): i32 = raw c {
+@raw(c)
+function add(left: i32, right: i32): i32 {
   return left + right;
 }
 
-function nativeCount(input: i32): i32 = raw cpp {
+@raw(cpp)
+function nativeCount(input: i32): i32 {
   return static_cast<int32_t>(input);
 }
 ```
@@ -75,7 +68,9 @@ Objective-C bodies use the same form and may retain an explicit main-executor
 contract:
 
 ```z
-function activateNative(): i32 on thread.main = raw objc {
+@thread(main)
+@raw(objc)
+function activateNative(): i32 {
   // Objective-C source
   return 0;
 }
@@ -103,7 +98,7 @@ explicitly imported by the containing module. A header remains available even
 when the raw body is its only consumer.
 
 The Z editor extension embeds the platform C, C++, or Objective-C TextMate
-grammar inside both named and anonymous raw bodies. Nested native braces remain
+grammar inside raw function bodies. Nested native braces remain
 inside the embedded language, while Z semantic tokens stop at the raw-source
 boundary. Native completion, hover, and go-to-definition are a later
 Clang-backed editor tier; highlighting does not imply that Z has type-checked
@@ -131,7 +126,7 @@ the source developers should debug.
 | A supported header declaration | Direct import |
 | Reusable ownership, cleanup, callback, error, or lifetime facts | `.zd` |
 | One local typed interpretation of a native value | `unsafe` |
-| Native syntax or a type-system escape | `raw c/cpp/objc` |
+| Native syntax or a type-system escape | `@raw(c/cpp/objc)` function |
 
 Raw source should remain visibly less convenient than the checked path. If a
 pattern recurs, it is evidence that the importer or `.zd` vocabulary should

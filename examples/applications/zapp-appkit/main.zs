@@ -24,7 +24,8 @@ import {
   createRouteRegistry,
 } from "../message-router/router.zs";
 
-function createApplication(): Application on thread.main {
+@thread(main)
+function createApplication(): Application {
   const nativeApp = AppKit.NSApplication.sharedApplication;
   nativeApp.setActivationPolicy(AppKit.NSApplicationActivationPolicyRegular);
 
@@ -94,7 +95,8 @@ function createApplication(): Application on thread.main {
   });
 }
 
-function runNativeApplication(): void on thread.main {
+@thread(main)
+function runNativeApplication(): void {
   const nativeApp = AppKit.NSApplication.sharedApplication;
   const current = currentApplication();
   const center = AppKit.NSNotificationCenter.defaultCenter;
@@ -126,7 +128,8 @@ function runNativeApplication(): void on thread.main {
   center.removeObserver(closeObserver);
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const value = createApplication();
   const lifetime = initializeApplication(value);
   value.show();
@@ -135,10 +138,10 @@ async function main(): i32 on thread.main {
   const refresh = thread.spawn(async (): i32 => {
     const ticket = refreshProject();
     console.log(`worker completed AppKit job ${ticket}`);
-    await on thread.main publishApplicationStatus(ticket);
+    await publishApplicationStatus(ticket);
     console.log(`worker resumed after publishing AppKit job ${ticket}`);
     sleep(2000);
-    await on thread.main closeApplication();
+    await closeApplication();
     return ticket;
   });
 

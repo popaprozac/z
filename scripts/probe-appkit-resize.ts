@@ -24,13 +24,15 @@ const controller = original.slice(0, original.indexOf("function main():"));
 const scenarios = `
 import probe from "./objc-subclass.h";
 import console from "std/console";
-class ZoomDelegate on thread.main implements AppKit.NSWindowDelegate {
+@thread(main)
+class ZoomDelegate implements AppKit.NSWindowDelegate {
   veto: boolean;
   function shouldZoom(in window: AppKit.NSWindow, frame: AppKit.NSRect): boolean as "windowShouldZoom:toFrame:" {
     return !this.veto;
   }
 }
-function pump(seconds: f64): void on thread.main {
+@thread(main)
+function pump(seconds: f64): void {
   const deadline = clock.CACurrentMediaTime() + seconds;
   while (clock.CACurrentMediaTime() < deadline) {
     AppKit.NSRunLoop.mainRunLoop.runUntilDate(AppKit.NSDate.dateWithTimeIntervalSinceNow(0.005));
@@ -195,7 +197,8 @@ function main(): i32 {
 const pageObserver = `
 import probe from "./objc-subclass.h";
 import console from "std/console";
-class PageObserver on thread.main implements WebKit.WKScriptMessageHandler {
+@thread(main)
+class PageObserver implements WebKit.WKScriptMessageHandler {
   readonly window: AppKit.NSWindow;
   status: i32;
   function receive(inout this, in controller: WebKit.WKUserContentController, in message: WebKit.WKScriptMessage): void as "userContentController:didReceiveScriptMessage:" {

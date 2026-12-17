@@ -13,20 +13,23 @@ struct MetadataCounter implements MetadataSource<i32> {
 }
 
 export struct MetadataService {
-  function count(): u64 on thread.main {
+  @thread(main)
+  function count(): u64 {
     return 1;
   }
 }
 
+@thread(main)
 export function register(
   name: String,
   service: MetadataService
-): void on thread.main {
+): void {
   if (name == "") return;
   service.count();
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   let counter = MetadataCounter({ value: 1 });
   if (counter.read() != 1) return 1;
   register("notes", MetadataService());

@@ -3,19 +3,27 @@ import { thread } from "std/thread";
 import probe from "./async-worker-scope.h";
 
 // Native-only test instrumentation; no polling or lifetime logic lives here.
-function initializeProbe(): void = raw c { initialize(); }
-function listenerEntered(): void = raw c { listener_entered(); }
-function listenerReleased(): void = raw c { listener_released(); }
-function publishOnMain(): void = raw c { publish_on_main(); }
-function resetEntry(): void = raw c { reset_entry(); }
-function waitForEntry(): void = raw c { wait_for_entry(); }
-function verifyProbe(): i32 = raw c { return verify(); }
+@raw(c)
+function initializeProbe(): void { initialize(); }
+@raw(c)
+function listenerEntered(): void { listener_entered(); }
+@raw(c)
+function listenerReleased(): void { listener_released(); }
+@raw(c)
+function publishOnMain(): void { publish_on_main(); }
+@raw(c)
+function resetEntry(): void { reset_entry(); }
+@raw(c)
+function waitForEntry(): void { wait_for_entry(); }
+@raw(c)
+function verifyProbe(): i32 { return verify(); }
 
 struct ListenerResource {
   deinit { listenerReleased(); }
 }
 
-function publish(): void on thread.main { publishOnMain(); }
+@thread(main)
+function publish(): void { publishOnMain(); }
 
 function queueWake(updates: TaskScope): boolean {
   const control = updates.schedule(thread.main, async (): void => publish());
@@ -37,7 +45,8 @@ async function listen(updates: TaskScope, limit: i32): i32 {
   return turns;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   initializeProbe();
   const updates = new TaskScope();
   const completed = thread.spawn(async move (): i32 => await listen(updates, 2));

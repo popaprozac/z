@@ -10,7 +10,8 @@ async function prepare(message: String): Option<Delivery> {
   return Option.some(Delivery({ payload: move message }));
 }
 
-async function route(message: String): void on thread.main {
+@thread(main)
+async function route(message: String): void {
   const delivery = await prepare(move message);
   match (delivery) {
     some(value) => console.log(value.payload);
@@ -26,7 +27,8 @@ function submit(updates: TaskScope, message: String): boolean {
   return control.accepted;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const updates = new TaskScope();
   const accepted = submit(updates, "native owned delivery");
   await updates.close();

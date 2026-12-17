@@ -10,7 +10,8 @@ import {
 } from "./application.zs";
 import { refreshProject } from "./background.zs";
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const applicationRoot = new Application({
     name: "Zapp",
     state: Mutex(RuntimeState({ started: 0, completed: 0 })),

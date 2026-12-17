@@ -3,7 +3,9 @@ import { thread } from "std/thread";
 import pthread from "pthread.h";
 import io from "stdio.h";
 
-function publish(): void on thread.main = raw c {
+@thread(main)
+@raw(c)
+function publish(): void {
 #if defined(__APPLE__)
   if (pthread_main_np() == 0) abort();
 #endif
@@ -33,7 +35,8 @@ async function holdControl(control: TaskControl): void {
   await scheduler.yield();
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const updates = new TaskScope();
   const sent = await listen(updates, 2);
   await updates.close();

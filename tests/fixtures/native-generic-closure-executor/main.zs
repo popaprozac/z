@@ -1,17 +1,23 @@
 import console from "std/console";
 import { thread } from "std/thread";
 
-class Box on thread.main {
+@thread(main)
+class Box {
   value: i32;
   function get(): i32 { return this.value; }
 }
 
-function plain(run: () => i32 on thread.main): i32 on thread.main { return run(); }
-function generic<T>(run: () => T on thread.main): T on thread.main { return run(); }
-function fromValue<T>(value: T, run: (in current: T) => T on thread.main): T on thread.main { return run(value); }
-function closureFirst<T>(run: (in current: T) => T on thread.main, value: T): T on thread.main { return run(value); }
+@thread(main)
+function plain(run: @thread(main) () => i32): i32 { return run(); }
+@thread(main)
+function generic<T>(run: @thread(main) () => T): T { return run(); }
+@thread(main)
+function fromValue<T>(value: T, run: @thread(main) (in current: T) => T): T { return run(value); }
+@thread(main)
+function closureFirst<T>(run: @thread(main) (in current: T) => T, value: T): T { return run(value); }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const box = new Box({ value: 2 });
   const a = plain(move (): i32 => box.get());
   const b = generic<i32>(move (): i32 => box.get());

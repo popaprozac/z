@@ -1,12 +1,14 @@
 import { delay } from "std/time";
 import { thread } from "std/thread";
 
-async function publish(value: i32): i32 on thread.main {
+@thread(main)
+async function publish(value: i32): i32 {
   await delay(1);
   return value;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
     const published = await on thread.main publish(40);
     return published + 2;

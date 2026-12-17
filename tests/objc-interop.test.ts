@@ -244,7 +244,8 @@ hostToolchainTest("gives every Objective-C C export an autorelease pool", () => 
   const source = `
     import Foundation from "Foundation/Foundation.h";
 
-    export c function applicationReady(): boolean {
+    @abi(c)
+    export function applicationReady(): boolean {
       return true;
     }
 
@@ -326,10 +327,11 @@ hostToolchainTest("merges Objective-C category methods into their interface surf
     import AppKit from "AppKit/AppKit.h";
     import { thread } from "std/thread";
 
+    @thread(main)
     function postWakeEvent(
       app: AppKit.NSApplication,
       event: AppKit.NSEvent
-    ): void on thread.main {
+    ): void {
       app.postEvent(event, atStart: true);
     }
 
@@ -409,7 +411,9 @@ hostToolchainTest("preserves property nullability obscured by availability macro
   assert.throws(() => compileToNative(source.replace("if (optional == null) return 0;", "optional.required;"), fileName), /nullable Objective-C/);
   const appKit = `import AppKit from "AppKit/AppKit.h";
     import { thread } from "std/thread";
-    function inspect(item: AppKit.NSStatusItem): i32 on thread.main {
+
+    @thread(main)
+    function inspect(item: AppKit.NSStatusItem): i32 {
       const button = item.button;
       if (button == null) return 0;
       button.toolTip = "Tray";
@@ -503,7 +507,9 @@ hostToolchainTest("narrows nullable Objective-C references before member access"
         this.window = window;
       }
     }
-    function inspect(window: AppKit.NSWindow | null): i32 on thread.main {
+
+    @thread(main)
+    function inspect(window: AppKit.NSWindow | null): i32 {
       if (window == null) return 0;
       window.center();
       return 1;
@@ -770,7 +776,7 @@ hostToolchainTest("builds the interactive Z Notes AppKit and sqlite3 application
   assert.match(artifact.source, /saveNoteToPath\(/);
   assert.match(artifact.source, /z_task_scope_join\(frame->value_updates, &frame->task, false\)/);
   assert.match(artifact.source, /z_async_start___z_executor_main_/);
-  assert.match(artifact.source, /frame->result = _z_function_runApplication\(/);
+  assert.match(artifact.source, /frame->value_applicationStatus = _z_function_runApplication\(/);
   assert.match(artifact.source, /z_async_release_SaveStatusPresenter_on_executor/);
   assert.match(
     artifact.source,
@@ -2268,7 +2274,7 @@ hostToolchainTest("enters the captured Z runtime for arbitrary-thread Objective-
   const mainCallerLeak = source
     .replace(
       "function observeNativeCallback(updates: TaskScope): void {",
-      "function observeNativeCallback(updates: TaskScope): void on thread.main {",
+      "@thread(main)\nfunction observeNativeCallback(updates: TaskScope): void {",
     )
     .replace("current.record(value);", "current.published = value;");
   const mainCallerDiagnostic = diagnostics(mainCallerLeak, fixture).find((item) => item.code === "Z0711");
@@ -2470,7 +2476,8 @@ test("owns standalone Objective-C protocol adapters as storable ARC values", () 
     import objc from "std/objc";
     import { thread } from "std/thread";
 
-    class SchemeHandler on thread.main implements WebKit.WKURLSchemeHandler {
+    @thread(main)
+    class SchemeHandler implements WebKit.WKURLSchemeHandler {
       function start(
         in webView: WebKit.WKWebView,
         in task: WebKit.WKURLSchemeTask
@@ -2485,7 +2492,8 @@ test("owns standalone Objective-C protocol adapters as storable ARC values", () 
       ): void as "webView:stopURLSchemeTask:" {}
     }
 
-    class AdapterOwner on thread.main {
+    @thread(main)
+    class AdapterOwner {
       readonly id: i32;
       readonly adapter: objc.Adapter<WebKit.WKURLSchemeHandler>;
     }
@@ -2530,7 +2538,8 @@ test("owns standalone Objective-C protocol adapters as storable ARC values", () 
     import objc from "std/objc";
     import { thread } from "std/thread";
 
-    export class ImportedAdapterOwner on thread.main
+    @thread(main)
+    export class ImportedAdapterOwner
       implements WebKit.WKURLSchemeHandler {
       readonly adapter: objc.Adapter<WebKit.WKURLSchemeHandler>;
 
@@ -2547,7 +2556,8 @@ test("owns standalone Objective-C protocol adapters as storable ARC values", () 
       ): void as "webView:stopURLSchemeTask:" {}
     }
 
-    export class ImportedMessageHandler on thread.main
+    @thread(main)
+    export class ImportedMessageHandler
       implements WebKit.WKScriptMessageHandler {
       function receive(
         in controller: WebKit.WKUserContentController,
@@ -2561,11 +2571,13 @@ test("owns standalone Objective-C protocol adapters as storable ARC values", () 
     import { ImportedMessageHandler } from "./owner.zs";
     import objc from "std/objc";
     import { thread } from "std/thread";
+
+    @thread(main)
     function install(
       in controller: EntryWebKit.WKUserContentController,
       in handler: ImportedMessageHandler,
       in name: Foundation.NSString
-    ): objc.Registration on thread.main {
+    ): objc.Registration {
       return objc.register({
         add: controller.addScriptMessageHandler(handler, name),
         remove: controller.removeScriptMessageHandlerForName(name),
@@ -2586,7 +2598,8 @@ test("owns standalone Objective-C protocol adapters as storable ARC values", () 
     import Foundation from "Foundation/Foundation.h";
     import { thread } from "std/thread";
 
-    class CrossHeaderNavigationDelegate on thread.main
+    @thread(main)
+    class CrossHeaderNavigationDelegate
       implements WebKit.WKNavigationDelegate {
       function fail(
         in webView: WebKit.WKWebView,
@@ -2630,16 +2643,19 @@ test("dispatches through borrowed Objective-C protocol existential callback valu
     import WebKit from "WebKit/WebKit.h";
     import { thread } from "std/thread";
 
-    function finishTask(in task: WebKit.WKURLSchemeTask): void on thread.main {
+    @thread(main)
+    function finishTask(in task: WebKit.WKURLSchemeTask): void {
       task.didFinish();
     }
 
-    function forwardTask(in task: WebKit.WKURLSchemeTask): void on thread.main {
+    @thread(main)
+    function forwardTask(in task: WebKit.WKURLSchemeTask): void {
       finishTask(task);
       finishTask(in task);
     }
 
-    class SchemeHandler on thread.main implements WebKit.WKURLSchemeHandler {
+    @thread(main)
+    class SchemeHandler implements WebKit.WKURLSchemeHandler {
       function start(
         in webView: WebKit.WKWebView,
         in urlSchemeTask: WebKit.WKURLSchemeTask
@@ -2674,7 +2690,9 @@ test("dispatches through borrowed Objective-C protocol existential callback valu
   const completionSource = `
     import WebKit from "WebKit/WebKit.h";
     import { thread } from "std/thread";
-    class SchemeHandler on thread.main implements WebKit.WKURLSchemeHandler {
+
+    @thread(main)
+    class SchemeHandler implements WebKit.WKURLSchemeHandler {
       sta
     }
     function main(): i32 { return 0; }
@@ -2695,8 +2713,8 @@ test("dispatches through borrowed Objective-C protocol existential callback valu
   assert.ok(memberItems.some((item) => item.label === "didReceiveData"));
 
   const stored = source.replace(
-    "class SchemeHandler on thread.main implements WebKit.WKURLSchemeHandler {",
-    "struct Stored { task: WebKit.WKURLSchemeTask; }\nclass SchemeHandler on thread.main implements WebKit.WKURLSchemeHandler {",
+    "@thread(main)\n    class SchemeHandler implements WebKit.WKURLSchemeHandler {",
+    "struct Stored { task: WebKit.WKURLSchemeTask; }\n    @thread(main)\n    class SchemeHandler implements WebKit.WKURLSchemeHandler {",
   );
   assert.match(diagnostics(stored, fileName)[0]?.message ?? "", /borrowed callback capabilities/);
 }, 20_000);
@@ -2722,7 +2740,9 @@ test("invokes received Objective-C protocol blocks through borrowed Z callables"
   const completionSource = `
     import WebKit from "WebKit/WebKit.h";
     import { thread } from "std/thread";
-    class NavigationHandler on thread.main implements WebKit.WKNavigationDelegate {
+
+    @thread(main)
+    class NavigationHandler implements WebKit.WKNavigationDelegate {
       dec
     }
     function main(): i32 { return 0; }
@@ -2913,7 +2933,7 @@ test("stages Z String notification names once and retains caller block executor 
     assert.equal(rejectedNested.status, 1, rejectedNested.stderr);
     assert.match(rejectedNested.stderr, /thread.main/);
     const worker = source.replace("if (observed.read() == 1) state.observe();",
-      "const nested: () => void on thread.any = move (): void => { state.observe(); }; nested();");
+      "const nested: @thread(any) () => void = move (): void => { state.observe(); }; nested();");
     assert.match(diagnostics(worker, fixture).map((item) => item.message).join("\n"), /thread.main|thread.any|thread-any/);
     const rejectedWorker = emit(worker);
     assert.equal(rejectedWorker.status, 1, rejectedWorker.stderr);

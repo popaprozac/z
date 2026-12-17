@@ -1,23 +1,27 @@
 import console from "std/console";
 
-function add(left: i32, right: i32): i32 = raw c {
+@raw(c)
+function add(left: i32, right: i32): i32 {
   /* Braces in comments and strings stay native source: { */
   const char *close = "}";
   (void)close;
   return left + right;
 }
 
-c struct Point {
+@abi(c)
+struct Point {
   x: f64;
   y: f64;
 }
 
-c enum Status: i32 {
+@abi(c)
+enum Status: i32 {
   ready,
   stopped,
 }
 
-export c function z_attribute_fixture_sum(left: i32, right: i32): i32 {
+@abi(c)
+export function z_attribute_fixture_sum(left: i32, right: i32): i32 {
   return add(left, right);
 }
 

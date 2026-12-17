@@ -6,23 +6,28 @@ import console from "std/console";
 import { thread } from "std/thread";
 import { TaskControl, TaskScope } from "std/async";
 
-class Counter on thread.main {
+@thread(main)
+class Counter {
   count: i32;
 }
 
-class Box<T> on thread.main {
+@thread(main)
+class Box<T> {
   value: T;
 }
 
-async function show(box: Box<i32>): i32 on thread.main {
+@thread(main)
+async function show(box: Box<i32>): i32 {
   return box.value;
 }
 
-async function bump(counter: Counter): i32 on thread.main {
+@thread(main)
+async function bump(counter: Counter): i32 {
   return counter.count + 1;
 }
 
-function begin(tasks: TaskScope, box: Box<i32>, counter: Counter): TaskControl on thread.main {
+@thread(main)
+function begin(tasks: TaskScope, box: Box<i32>, counter: Counter): TaskControl {
   const held = box;
   const tally = counter;
   return tasks.schedule(thread.main, async move (): void => {
@@ -32,7 +37,8 @@ function begin(tasks: TaskScope, box: Box<i32>, counter: Counter): TaskControl o
   });
 }
 
-function setup(tasks: TaskScope): void on thread.main {
+@thread(main)
+function setup(tasks: TaskScope): void {
   const box = new Box<i32>({ value: 7 });
   const counter = new Counter({ count: 41 });
   const control = begin(tasks, box, counter);
@@ -40,7 +46,8 @@ function setup(tasks: TaskScope): void on thread.main {
   console.log(`accepted ${accepted}`);
 }
 
-async function run(): i32 on thread.main {
+@thread(main)
+async function run(): i32 {
   const tasks = new TaskScope();
   setup(tasks);
   await tasks.close();
@@ -48,5 +55,5 @@ async function run(): i32 on thread.main {
 }
 
 async function main(): i32 {
-  return await on thread.main run();
+  return await run();
 }

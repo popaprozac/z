@@ -5,20 +5,24 @@ import { thread } from "std/thread";
 // An expression-bodied async closure in generic code awaits a generic async
 // function at the instance's types: each instance starts it through its own
 // callable type.
-class Label on thread.main { text: String; }
+@thread(main)
+class Label { text: String; }
 
-async function finish<T>(value: T, in name: String): void on thread.main {
+@thread(main)
+async function finish<T>(value: T, in name: String): void {
   await scheduler.yield();
   const kept = value;
   await scheduler.yield();
   console.log(name);
 }
 
-function later<T>(tasks: TaskScope, value: T, name: String): void on thread.main {
+@thread(main)
+function later<T>(tasks: TaskScope, value: T, name: String): void {
   const started = tasks.schedule(thread.main, async move (): void => await finish<T>(value, in name));
 }
 
-class Queue on thread.main {
+@thread(main)
+class Queue {
   tasks: TaskScope;
 
   function add<T>(value: T, name: String): void {
@@ -26,7 +30,8 @@ class Queue on thread.main {
   }
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const tasks = new TaskScope();
   later<i32>(tasks, 2, "number");
   later<String>(tasks, "text", "string");

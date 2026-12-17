@@ -8,7 +8,8 @@ import { delay } from "std/time";
 // elsewhere a loop that waits on main's wake descriptor (Linux) or briefly
 // (macOS) and calls thread.drainMain(). Native only.
 
-function sleepMs(ms: i32): void = raw c {
+@raw(c)
+function sleepMs(ms: i32): void {
 #if defined(_WIN32)
   Sleep((DWORD)ms);
 #else
@@ -17,7 +18,8 @@ function sleepMs(ms: i32): void = raw c {
 #endif
 }
 
-function hostLoopState(stop: boolean): boolean = raw c {
+@raw(c)
+function hostLoopState(stop: boolean): boolean {
   static int stopped = 0;
   if (stop) {
     stopped = 1;
@@ -28,7 +30,8 @@ function hostLoopState(stop: boolean): boolean = raw c {
   return stopped != 0;
 }
 
-function runsMessageLoop(): boolean = raw c {
+@raw(c)
+function runsMessageLoop(): boolean {
 #if defined(_WIN32)
   return true;
 #else
@@ -36,7 +39,8 @@ function runsMessageLoop(): boolean = raw c {
 #endif
 }
 
-function pumpMessages(): void = raw c {
+@raw(c)
+function pumpMessages(): void {
 #if defined(_WIN32)
   MSG message;
   while (GetMessageW(&message, NULL, 0, 0) > 0) {
@@ -49,7 +53,8 @@ function pumpMessages(): void = raw c {
 // Waits until main's descriptor is readable or the timeout passes (-1: no
 // timer, wait for a wake). The runtime includes <sys/epoll.h> on Linux, and
 // the descriptor is an epoll set, so epoll_wait watches it as poll() would.
-function waitForMain(descriptor: i32, timeout: i32): void = raw c {
+@raw(c)
+function waitForMain(descriptor: i32, timeout: i32): void {
 #if defined(__linux__)
   struct epoll_event event;
   if (epoll_wait(descriptor, &event, 1, timeout) < 0 && errno != EINTR) abort();
@@ -67,7 +72,8 @@ function waitForMain(descriptor: i32, timeout: i32): void = raw c {
 #endif
 }
 
-function hello(): void on thread.main {
+@thread(main)
+function hello(): void {
   console.log("worker hopped to main");
   // Inside a poll of main's executor, a drain runs nothing.
   const nested = thread.drainMain();
@@ -76,7 +82,7 @@ function hello(): void on thread.main {
 
 async function hopToMain(): i32 {
   sleepMs(20);
-  await on thread.main hello();
+  await hello();
   return 7;
 }
 

@@ -21,10 +21,18 @@ export class Application {
   readonly name: String;
   readonly state: Mutex<RuntimeState>;
   readonly router: Router;
-  window: AppKit.NSWindow on thread.main;
-  statusLabel: AppKit.NSTextField on thread.main;
-  actionButton: AppKit.NSButton on thread.main;
-  actionConnection: objc.Connection on thread.main;
+
+  @thread(main)
+  window: AppKit.NSWindow;
+
+  @thread(main)
+  statusLabel: AppKit.NSTextField;
+
+  @thread(main)
+  actionButton: AppKit.NSButton;
+
+  @thread(main)
+  actionConnection: objc.Connection;
 
   function beginWork(): i32 {
     return this.state.withLock((inout state): i32 => {
@@ -61,32 +69,37 @@ export class Application {
     return try this.router.dispatch(in message);
   }
 
-  function show(): void on thread.main {
+  @thread(main)
+  function show(): void {
     this.window.center();
     this.window.makeKeyAndOrderFront(null);
   }
 
-  function triggerAction(): void on thread.main {
+  @thread(main)
+  function triggerAction(): void {
     this.actionButton.performClick(null);
   }
 
-  function publish(ticket: i32): void on thread.main {
+  @thread(main)
+  function publish(ticket: i32): void {
     const status = `Ready after background job ${ticket}`;
     this.window.title = `${this.name} — ${status}`;
     this.statusLabel.stringValue = status;
     console.log(`published AppKit job ${ticket} on main`);
   }
 
-  function close(): void on thread.main {
+  @thread(main)
+  function close(): void {
     this.window.close();
   }
 }
 
 const application = Once<Application>();
 
+@thread(main)
 export function initializeApplication(
   value: Application
-): OnceLifetime<Application> on thread.main {
+): OnceLifetime<Application> {
   return application.initialize(move value);
 }
 
@@ -94,14 +107,16 @@ export function currentApplication(): Application {
   return application.get();
 }
 
+@thread(main)
 export function publishApplicationStatus(
   ticket: i32
-): void on thread.main {
+): void {
   const current = currentApplication();
   current.publish(ticket);
 }
 
-export function closeApplication(): void on thread.main {
+@thread(main)
+export function closeApplication(): void {
   const current = currentApplication();
   console.log("closing AppKit window on main");
   current.close();

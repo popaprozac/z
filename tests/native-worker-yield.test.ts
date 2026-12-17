@@ -115,7 +115,7 @@ test("joins nested yielding worker children and their owned resources on cancell
       .replace('"./async-worker-scope.h"', JSON.stringify(resolve(projectRoot, "tests/fixtures/async-worker-scope.h")))
       .replace('import probe', 'import console from "std/console";\nimport probe')
       .replaceAll("await listen(updates,", "await outerListen(updates,")
-      .replace("async function main()", `
+      .replace("@thread(main)\nasync function main()", `
 struct OuterResource { deinit { console.log("released outer"); } }
 async function outerListen(updates: TaskScope, limit: i32): i32 {
   const resource = OuterResource();
@@ -125,6 +125,7 @@ async function outerListen(updates: TaskScope, limit: i32): i32 {
   if (owned.byteLength == 0) return 0;
   return value;
 }
+@thread(main)
 async function main()`);
     writeFileSync(input, source);
     execute(emit(input), "released outer\nreleased outer\n" + expected, 5);

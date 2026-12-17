@@ -13,7 +13,9 @@ export struct RuntimeState {
 export class Application {
   readonly name: String;
   readonly state: Mutex<RuntimeState>;
-  status: String on thread.main;
+
+  @thread(main)
+  status: String;
 
   function beginWork(): i32 {
     return this.state.withLock((inout state): i32 => {
@@ -34,20 +36,23 @@ export class Application {
     );
   }
 
-  function publish(inout this, ticket: i32): void on thread.main {
+  @thread(main)
+  function publish(inout this, ticket: i32): void {
     this.status = `Ready after background job ${ticket}`;
   }
 
-  function currentStatus(): String on thread.main {
+  @thread(main)
+  function currentStatus(): String {
     return copy this.status;
   }
 }
 
 const application = Once<Application>();
 
+@thread(main)
 export function initializeApplication(
   value: Application
-): OnceLifetime<Application> on thread.main {
+): OnceLifetime<Application> {
   return application.initialize(move value);
 }
 
@@ -55,9 +60,10 @@ export function currentApplication(): Application {
   return application.get();
 }
 
+@thread(main)
 export async function publishApplicationStatus(
   ticket: i32
-): String throws i32 on thread.main {
+): String throws i32 {
   // This suspends without occupying main, then resumes the remaining
   // application publication on main.
   await delay(1);

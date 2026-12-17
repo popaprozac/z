@@ -5,11 +5,13 @@ struct MenuDefinition {
   title: String;
 }
 
-function createMenuItem(): AppKit.NSMenuItem on thread.main {
+@thread(main)
+function createMenuItem(): AppKit.NSMenuItem {
   return AppKit.NSMenuItem.alloc().init();
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const item = createMenuItem();
   const definition = MenuDefinition({ title: "File" });
   item.title = definition.title;

@@ -15,10 +15,10 @@ struct TaskError {
 }
 
 type AsyncInspect =
-  async (in value: TaskOwner) => void on thread.any;
+  @thread(any) async (in value: TaskOwner) => void;
 
 type AsyncCompute =
-  async (value: i32, shouldFail: boolean) => i32 throws TaskError on thread.any;
+  @thread(any) async (value: i32, shouldFail: boolean) => i32 throws TaskError;
 
 async function main(): i32 throws TaskError {
   async scope {

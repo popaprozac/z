@@ -177,11 +177,11 @@ application-shaped pressure test such as Z Notes.
 - [`async-out.zs`](async/async-out.zs): direct-awaited initialization of caller storage across suspension
 - [`async-methods.zs`](async/async-methods.zs)
 - [`thread-native.zs`](async/thread-native.zs): trusted `.zd` thread transfer and receiving-thread destruction for a move-only C++ owner
-- [`thread-affine-worker.zs`](async/thread-affine-worker.zs): an `async` closure bound to one dedicated worker, inherited child tasks, typed failure, scheduler delay, `await on thread.main`, and resumption back on the worker
-- [`thread-any-callables.zs`](language/concurrency/thread-any-callables.zs): synchronous `on thread.any` handler types, named and capturing implementations, frozen Map publication, atomic closure environments, and arbitrary-thread invocation through a deeply readonly Router
+- [`thread-affine-worker.zs`](async/thread-affine-worker.zs): an `async` closure bound to one dedicated worker, inherited child tasks, typed failure, scheduler delay, an awaited hop to a `@thread(main)` function, and resumption back on the worker
+- [`thread-any-callables.zs`](language/concurrency/thread-any-callables.zs): synchronous `@thread(any)` handler types, named and capturing implementations, frozen Map publication, atomic closure environments, and arbitrary-thread invocation through a deeply readonly Router
 - [`foreign-thread-application-root.zs`](async/foreign-thread-application-root.zs): automatic scoped runtime entry for a `.zd` `thread any` pthread callback, synchronized `Once<Application>` access, and structured publication through `TaskScope` onto `thread.main`
-- [`executor-affinity.zs`](async/executor-affinity.zs): declaration-header `on thread.main` contracts, main-isolated methods, and transitive affinity inherited through stored fields
-- [`member-affinity.zs`](async/member-affinity.zs): field-level `on thread.main`, main-bound ARC lifecycle, retained `Mutex<T>` state, and unrestricted worker-safe methods on the same application identity
+- [`executor-affinity.zs`](async/executor-affinity.zs): `@thread(main)` declaration contracts, main-isolated methods, and transitive affinity inherited through stored fields
+- [`member-affinity.zs`](async/member-affinity.zs): field-level `@thread(main)`, main-bound ARC lifecycle, retained `Mutex<T>` state, and unrestricted worker-safe methods on the same application identity
 
 ## Native interop
 

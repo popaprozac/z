@@ -127,7 +127,7 @@ test("checks thread.spawn captures and results in both compilers", () => {
     return resource.value;
   `), /thread\.spawn result type "Resource" cannot cross a native thread boundary yet/,
     undefined, ["self-host-resolve"]);
-  // A callable not `on thread.any` keeps its captures on its executor.
+  // A callable not `@thread(any)` keeps its captures on its executor.
   rejects(program(`
     class Counter { value: i32; }
     function make(counter: Counter): () => i32 {
@@ -261,8 +261,10 @@ test("keeps named callable signatures and executor contracts checked", () => {
   `, /expected|assign|function type/, /expected|assign|function type/);
   rejects(`
     import { thread } from "std/thread";
-    function mainOnly(value: i32): i32 on thread.main { return value; }
-    function apply(handler: (value: i32) => i32 on thread.any): i32 { return handler(1); }
+
+    @thread(main)
+    function mainOnly(value: i32): i32 { return value; }
+    function apply(handler: @thread(any) (value: i32) => i32): i32 { return handler(1); }
     function main(): i32 { return apply(mainOnly); }
   `, /thread|executor|expected/, /thread|executor|expected/);
 }, 240_000);
@@ -479,11 +481,15 @@ test("does not permit main-only cleanup inside a thread-any deinitializer", () =
     import { thread } from "std/thread";
     struct Backend {
       handle: i32;
-      function release(inout this): void on thread.main { this.handle = 0; }
+
+      @thread(main)
+      function release(inout this): void { this.handle = 0; }
     }
     struct Owner {
       backend: Backend;
-      deinit on thread.any { this.backend.release(); }
+
+      @thread(any)
+      deinit { this.backend.release(); }
     }
     function main(): i32 { return 0; }
   `, /thread.main/);

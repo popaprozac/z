@@ -16,7 +16,7 @@ readonly class PrefixSource implements Source {
   }
 }
 
-type Handler = async (in request: Request) => String on thread.any;
+type Handler = @thread(any) async (in request: Request) => String;
 
 function createHandler<T: Source>(source: T): Handler {
   return async move (

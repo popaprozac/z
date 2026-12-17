@@ -115,7 +115,7 @@ callback-taking overload for callers that need it.
 Main-actor metadata enters the same executor model as Objective-C:
 
 ```z
-const value = await on thread.main worker.calculate(42);
+const value = await worker.calculate(42);
 ```
 
 ## What remains future work

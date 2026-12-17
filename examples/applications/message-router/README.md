@@ -5,7 +5,7 @@ inside a long-lived router. Setup uses a uniquely owned mutable
 `RouteRegistry`; `finish(move this)` consumes that builder and transfers its
 sole owned Map into a deeply readonly `Router`. Registration is therefore
 impossible after publication, and the resulting router can be shared across
-threads because every `Handler` is declared `on thread.any`.
+threads because every `Handler` is declared `@thread(any)`.
 
 A route can be a direct function value or an owned capturing closure. Insertion
 retains the handler, lookup returns an independently retained `Option<Handler>`,

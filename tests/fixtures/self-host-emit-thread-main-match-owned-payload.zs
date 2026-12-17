@@ -10,7 +10,8 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function publish(route: Route): String on thread.main {
+@thread(main)
+async function publish(route: Route): String {
   match (route) {
     publish(value) => {
       const before = value.byteLength;
@@ -25,7 +26,8 @@ async function publish(route: Route): String on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): String => {
     const payload = duplicate("owned match payload");
     const route = Route.publish(move payload);

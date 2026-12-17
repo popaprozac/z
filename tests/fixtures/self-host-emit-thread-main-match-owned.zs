@@ -15,7 +15,8 @@ enum Route {
   idle,
 }
 
-async function publish(route: Route): i32 on thread.main {
+@thread(main)
+async function publish(route: Route): i32 {
   match (route) {
     release(resource) => {
       const before = resource.id;
@@ -29,7 +30,8 @@ async function publish(route: Route): i32 on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
     const resource = BranchResource({ id: 42 });
     const route = Route.release(move resource);

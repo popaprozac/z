@@ -20,7 +20,7 @@ explicit and fail closed rather than relying on a generated-call error as the
 first type check.
 
 The reverse direction has a separate accepted design:
-`export c function` deliberately publishes a Z implementation through a stable
+an `@abi(c)` function deliberately publishes a Z implementation through a stable
 C ABI, generated header, and native library artifact. That syntax is not
 executable yet; its scalar-first boundary and ownership growth path are recorded
 in [the C export design](c-exports.md).
@@ -361,32 +361,29 @@ lifetime such as raylib's window/graphics context. Future `lifetime` facts may
 relax that wall by tying borrowed records to an explicit owner.
 
 Raw native source is the final escape hatch when an API cannot be represented
-as a Z call even with `.zd` facts. The anonymous form is an immediately applied
-generated helper, never an inline statement expression:
+as a Z call even with `.zd` facts. `@raw(c)`, `@raw(cpp)`, or `@raw(objc)` on
+a top-level function makes its body native source, and its ordinary Z
+signature is the boundary:
 
 ```z
-const status = raw c
-  using (in input, inout state, out result)
-  : i32 {
-    *result = native_operation(input, state);
-    return *result;
-  };
-```
+@raw(c)
+function nativeStatus(in input: i32, inout state: i32, out result: i32): i32 {
+  *result = native_operation(*input, *state);
+  return *result;
+}
 
-The helper boundary makes native `return` local, prevents access to undeclared
-lexical Z values, and preserves enclosing Z cleanup. `out` initializes its
-mutable Z binding on successful helper return. Tier 1 accepts only ABI-stable
-scalars, `cstring`, and imported native types; `move` operands and Z-owned
-representations are rejected.
-
-A whole function can use native source without repeating its declared
-contract:
-
-```z
-function nativeCount(input: i32): i32 = raw cpp {
+@raw(cpp)
+function nativeCount(input: i32): i32 {
   return static_cast<int32_t>(input);
 }
 ```
+
+The function boundary makes native `return` local, gives the body only its
+parameters, and preserves the caller's Z cleanup. `in`, `inout`, and `out`
+parameters reach the body through pointers, and an `out` argument initializes
+its mutable Z binding when the function returns. Tier 1 accepts only ABI-stable
+scalars, `cstring`, and imported native types; `move` operands and Z-owned
+representations are rejected.
 
 Both compiler frontends retain the body verbatim and include the native
 headers explicitly imported by that Z module, even when no ordinary checked Z
@@ -402,7 +399,7 @@ nested native blocks without pretending to provide native type evidence.
 Clang-backed completion, hover, diagnostics, and definition lookup remain a
 separate future layer.
 
-`raw objc` may be combined with `on thread.main`. Async, throwing, generic, and
+`@raw(objc)` may be combined with `@thread(main)`. Async, throwing, generic, and
 method raw bodies remain outside the first tier. Clang diagnostics are mapped
 back to the raw source location. Until helpers move to separate translation
 units, embedded identifiers are compared with the symbols this compilation
@@ -901,9 +898,7 @@ synthesize an async sequence:
 const events = native.watchEvents();
 
 try for await (const event of events) {
-  await on thread.main {
-    display(event);
-  }
+  await display(event); // a @thread(main) function
 }
 ```
 
@@ -927,7 +922,7 @@ richer metadata.
 ## Direct Objective-C imports versus `std/objc`
 
 For APIs that require a genuine native subclass, both compilers now have a bounded stateful
-`class ... extends NativeClass on thread.main` tier. `constructor` begins with a
+`@thread(main) class ... extends NativeClass` tier. `constructor` begins with a
 checked designated `super.init...(...)`; explicit `override function ... as
 "selector:"` bodies use native dispatch and ARC identity, not a protocol adapter.
 See [native subclass construction and restrictions](objc-subclass-design.md).

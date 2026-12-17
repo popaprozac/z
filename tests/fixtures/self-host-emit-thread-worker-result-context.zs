@@ -13,10 +13,12 @@ function storeText(in source: String): void throws String {
   if (source.byteLength == 0) throw "empty source";
 }
 
-readonly class Files on thread.main {
+@thread(main)
+readonly class Files {
+  @thread(main)
   async function readText(
     in source: String
-  ): String throws FileError on thread.main {
+  ): String throws FileError {
     const snapshot = copy source;
     const worker = thread.spawn(move (): String throws String => {
       return try loadText(in snapshot);
@@ -28,9 +30,10 @@ readonly class Files on thread.main {
     };
   }
 
+  @thread(main)
   async function writeText(
     in source: String
-  ): void throws FileError on thread.main {
+  ): void throws FileError {
     const snapshot = copy source;
     const worker = thread.spawn(move (): void throws String => {
       try storeText(in snapshot);
@@ -43,7 +46,8 @@ readonly class Files on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const files = new Files({});
   const source = "worker result context";
   const read = attempt await files.readText(in source);

@@ -106,16 +106,18 @@ test("rejects unsafe Once sharing and preserves unique and main-bound lifetime r
     `class Root { readonly value: i32; deinit {} } const root = Once<Root>();`,
     `class Mutable { value: i32; } class Root { readonly state: Mutex<Mutable>; }
       const root = Once<Root>();`,
-    `class UI on thread.main {} class Root { readonly ui: UI; } const root = Once<Root>();`,
-    `function touch(): void on thread.main {}
-      class Root { readonly value: i32; deinit on thread.any { touch(); } }
+    `@thread(main)\nclass UI {} class Root { readonly ui: UI; } const root = Once<Root>();`,
+    `@thread(main)\nfunction touch(): void {}
+      class Root { readonly value: i32; @thread(any) deinit { touch(); } }
       const root = Once<Root>();`,
-    `class Root on thread.main {} const root = Once<Root>();
+    `@thread(main)\nclass Root {} const root = Once<Root>();
       function start(): OnceLifetime<Root> { return root.initialize(new Root({})); }`,
-    `class Root on thread.main {} const root = Once<Root>();
+    `@thread(main)\nclass Root {} const root = Once<Root>();
       function publish(value: Root): OnceLifetime<Root> { return root.initialize(move value); }`,
-    `class Root on thread.main {} const root = Once<Root>();
-      async function transfer(): i32 on thread.main {
+    `@thread(main)\nclass Root {} const root = Once<Root>();
+
+      @thread(main)
+      async function transfer(): i32 {
         const lifetime = root.initialize(new Root({}));
         const worker = thread.spawn(move (): i32 => { const owner = move lifetime; return 0; });
         return await worker;
@@ -169,7 +171,7 @@ test("embeds a worker-initialized shared Once root without main-thread hooks", (
   assert.equal(result.stdout, "released shared root\nworker-first lifecycle ok\n");
   const file = resolve(project, "library.zs");
   const mixed = compileToNative(readFileSync(file, "utf8")
-    + "\nclass MainIdentity on thread.main { readonly value: i32; }\n", file);
+    + "\n@thread(main)\nclass MainIdentity { readonly value: i32; }\n", file);
   assert.match(mixed.header ?? "", /SHARED_ROOT_RUNTIME_REQUIRES_MAIN_THREAD 1/);
   assert.match(mixed.header ?? "", /SHARED_ROOT_RUNTIME_REQUIRES_ENQUEUE_RELEASE 1/);
 });
@@ -1286,7 +1288,8 @@ test("owns a main-affine class in Once until the inferred lifetime leaves scope"
       import { Once } from "std/sync";
       import { thread } from "std/thread";
 
-      export class Application on thread.main {
+      @thread(main)
+      export class Application {
         readonly id: i32;
 
         deinit {
@@ -1342,7 +1345,8 @@ test("traps when Once is read before initialization, after lifetime cleanup, or 
       import { Once } from "std/sync";
       import { thread } from "std/thread";
 
-      export class Application on thread.main {
+      @thread(main)
+      export class Application {
         readonly id: i32;
       }
 
@@ -1419,7 +1423,8 @@ test("observes synchronized Once lifecycle state without weakening its invariant
       import { Once, OnceState } from "std/sync";
       import { thread } from "std/thread";
 
-      class Application on thread.main {
+      @thread(main)
+      class Application {
         readonly id: i32;
       }
 
@@ -1514,13 +1519,15 @@ test("keeps a class retained by get alive after its Once lifetime closes", () =>
       import { Once } from "std/sync";
       import { thread } from "std/thread";
 
-      class Application on thread.main {
+      @thread(main)
+      class Application {
         readonly id: i32;
       }
 
       const application = Once<Application>();
 
-      function retainApplication(): Application on thread.main {
+      @thread(main)
+      function retainApplication(): Application {
         const lifetime = application.initialize(
           new Application({ id: 42 })
         );
@@ -1557,7 +1564,8 @@ test("cleans a Once lifetime when an async frame throws", () => {
         code: i32;
       }
 
-      class Application on thread.main {
+      @thread(main)
+      class Application {
         readonly id: i32;
 
         deinit {
@@ -1567,14 +1575,16 @@ test("cleans a Once lifetime when an async frame throws", () => {
 
       const application = Once<Application>();
 
-      async function failAfterPublish(): i32 throws StartupError on thread.main {
+      @thread(main)
+      async function failAfterPublish(): i32 throws StartupError {
         const lifetime = application.initialize(
           new Application({ id: 42 })
         );
         throw StartupError({ code: 7 });
       }
 
-      async function main(): i32 on thread.main {
+      @thread(main)
+      async function main(): i32 {
         const outcome = attempt await failAfterPublish();
         return match (outcome) {
           success(value) => value + 1;
@@ -1606,7 +1616,8 @@ test("leaves Once empty when evaluating its class value throws", () => {
         code: i32;
       }
 
-      class Application on thread.main {
+      @thread(main)
+      class Application {
         readonly id: i32;
 
         constructor(id: i32, shouldFail: boolean) throws StartupError {
@@ -1617,12 +1628,14 @@ test("leaves Once empty when evaluating its class value throws", () => {
 
       const application = Once<Application>();
 
-      function initializeFailure(): void throws StartupError on thread.main {
+      @thread(main)
+      function initializeFailure(): void throws StartupError {
         const value = try new Application(7, true);
         const lifetime = application.initialize(move value);
       }
 
-      function initializeSuccessfully(): i32 throws StartupError on thread.main {
+      @thread(main)
+      function initializeSuccessfully(): i32 throws StartupError {
         const ready = try new Application(42, false);
         const lifetime = application.initialize(move ready);
         const current = application.get();
@@ -1688,7 +1701,8 @@ test("restricts Once to main-lifecycle or safely shareable classes", () => {
     import { Once } from "std/sync";
     import { thread } from "std/thread";
 
-    class Controller on thread.main {
+    @thread(main)
+    class Controller {
       readonly id: i32;
     }
 
@@ -1712,7 +1726,8 @@ test("restricts Once to main-lifecycle or safely shareable classes", () => {
     import { thread } from "std/thread";
 
     struct WindowState {
-      id: i32 on thread.main;
+      @thread(main)
+      id: i32;
     }
 
     class Application {
@@ -1734,7 +1749,8 @@ test("restricts Once to main-lifecycle or safely shareable classes", () => {
     import { Once } from "std/sync";
     import { thread } from "std/thread";
 
-    class Application on thread.main {
+    @thread(main)
+    class Application {
       readonly id: i32;
     }
 
@@ -1772,7 +1788,9 @@ test("retrieves a mixed-affinity Once identity on a worker and routes final clea
 
       class Application {
         readonly state: Mutex<State>;
-        windowId: i32 on thread.main;
+
+        @thread(main)
+        windowId: i32;
 
         function value(): i32 {
           return this.state.withLock(
@@ -1780,7 +1798,8 @@ test("retrieves a mixed-affinity Once identity on a worker and routes final clea
           );
         }
 
-        function window(): i32 on thread.main {
+        @thread(main)
+        function window(): i32 {
           return this.windowId;
         }
       }
@@ -1791,7 +1810,8 @@ test("retrieves a mixed-affinity Once identity on a worker and routes final clea
         return application.get();
       }
 
-      async function main(): i32 on thread.main {
+      @thread(main)
+      async function main(): i32 {
         const lifetime = application.initialize(
           new Application({
             state: Mutex(State({ value: 42 })),
@@ -1843,13 +1863,17 @@ test("tracks one canonical ARC identity through a transparent Once accessor", ()
 
       export class Application {
         value: i32;
-        marker: i32 on thread.main;
 
-        function increment(inout this): void on thread.main {
+        @thread(main)
+        marker: i32;
+
+        @thread(main)
+        function increment(inout this): void {
           this.value = this.value + 1;
         }
 
-        function read(): i32 on thread.main {
+        @thread(main)
+        function read(): i32 {
           return this.value;
         }
       }
@@ -1873,15 +1897,17 @@ test("tracks one canonical ARC identity through a transparent Once accessor", ()
         previewApplication,
       } from "./state.zs";
 
+      @thread(main)
       function updateAndInspect(
         inout updated: Application,
         in observed: Application
-      ): i32 on thread.main {
+      ): i32 {
         updated.increment();
         return observed.read();
       }
 
-      function main(): i32 on thread.main {
+      @thread(main)
+      function main(): i32 {
         let primary = currentApplication();
         const alias = currentApplication();
         return updateAndInspect(inout primary, alias);
@@ -1917,7 +1943,8 @@ test("keeps Once cell identity confined to its declaring module constant", () =>
     import { Once } from "std/sync";
     import { thread } from "std/thread";
 
-    class Application on thread.main {
+    @thread(main)
+    class Application {
       readonly id: i32;
     }
 
@@ -1975,13 +2002,15 @@ test("keeps OnceLifetime payloads main-affine and emits their standalone ABI sha
     import { OnceLifetime } from "std/sync";
     import { thread } from "std/thread";
 
-    class Application on thread.main {
+    @thread(main)
+    class Application {
       readonly id: i32;
     }
 
+    @thread(main)
     function pass(
       value: OnceLifetime<Application>
-    ): OnceLifetime<Application> on thread.main {
+    ): OnceLifetime<Application> {
       return move value;
     }
 
@@ -2014,7 +2043,8 @@ test("canonicalizes generic and aliased main-affine class payloads", () => {
       import { Once } from "std/sync";
       import { thread } from "std/thread";
 
-      class Root<T> on thread.main {
+      @thread(main)
+      class Root<T> {
         readonly value: T;
       }
 
@@ -2044,7 +2074,8 @@ test("requires named Once values to move into initialize and makes its lifetime 
     import { Once } from "std/sync";
     import { thread } from "std/thread";
 
-    class Application on thread.main {
+    @thread(main)
+    class Application {
       readonly id: i32;
     }
 
@@ -2101,7 +2132,8 @@ test("surfaces Once imports, aliases, members, and inferred lifetimes in the edi
       import { Once } from "std/sync";
       import { thread } from "std/thread";
 
-      export class Application on thread.main {
+      @thread(main)
+      export class Application {
         readonly id: i32;
       }
 

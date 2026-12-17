@@ -107,7 +107,7 @@ hostToolchainTest("preserves checked thread-any cleanup through native modules a
     const genericEntry = resolve(directory, "generic.zs");
     writeFileSync(genericEntry, `import { Mutex } from "std/sync";
       import { thread } from "std/thread";
-      struct Parcel<T> { value: T; deinit on thread.any {} }
+      struct Parcel<T> { value: T; @thread(any) deinit {} }
       readonly class Holder { value: Mutex<Parcel<i32>>; }
       async function main(): i32 {
         const owner = new Holder({value: Mutex(Parcel<i32>({value: 42}))});
@@ -142,9 +142,9 @@ hostToolchainTest("preserves checked thread-any cleanup through native modules a
       }
     }
     const invalid = [
-      `struct Inner { deinit {} } struct Owner { inner: Inner; deinit on thread.any {} }`,
-      `class UI on thread.main { deinit on thread.any {} }`,
-      `function update(): void on thread.main {} struct Owner { deinit on thread.any { update(); } }`,
+      `struct Inner { deinit {} } struct Owner { inner: Inner; @thread(any) deinit {} }`,
+      `@thread(main)\nclass UI { @thread(any) deinit {} }`,
+      `@thread(main)\nfunction update(): void {} struct Owner { @thread(any) deinit { update(); } }`,
       `struct Owner { deinit on fake.any {} }`,
     ];
     for (const declarations of invalid) {
@@ -284,7 +284,7 @@ test("parses declarations, function bodies, and type shapes in native Z", () => 
     { encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /self-host-parser-input\.zs: stage-1 parser matches 17 declarations, 4 imports, 7 function signatures, 7 function bodies, and 6 type shapes/);
+  assert.match(result.stdout, /self-host-parser-input\.zs: stage-1 parser matches 20 declarations, 4 imports, 10 function signatures, 10 function bodies, and 6 type shapes/);
   assert.match(result.stdout, /self-host-parser-async-closure\.zs: stage-1 parser matches 4 declarations, 1 imports, 3 function signatures, 3 function bodies, and 0 type shapes/);
   assert.match(result.stdout, /lexer\.zs: stage-1 parser matches 21 declarations, 1 imports, 16 function signatures, 16 function bodies, and 4 type shapes/);
   assert.match(result.stdout, /parser\.zs: stage-1 parser matches \d+ declarations, \d+ imports, \d+ function signatures, \d+ function bodies, and \d+ type shapes/);
@@ -346,7 +346,7 @@ test("keeps raw native bodies opaque across native lexer and parser parity", () 
   assert.equal(structural.status, 0, structural.stderr);
   assert.match(
     structural.stdout,
-    /native-boundary\.zs: stage-1 parser matches 2 declarations, 0 imports, 2 function signatures, 2 function bodies, and 0 type shapes/,
+    /native-boundary\.zs: stage-1 parser matches 4 declarations, 0 imports, 4 function signatures, 4 function bodies, and 0 type shapes/,
   );
 
   const native = spawnSync(
@@ -361,15 +361,15 @@ test("keeps raw native bodies opaque across native lexer and parser parity", () 
   const authoritativeExpressions = native.stdout.match(
     /uses (\d+) expression native-authoritative contracts/,
   )?.[1];
-  // Native checks the two raw expressions too, so their resolutions count.
-  assert.equal(observedExpressions, "11");
+  // The calls to the two raw functions resolve like any other call.
+  assert.equal(observedExpressions, "10");
   assert.equal(authoritativeExpressions, observedExpressions);
 
   const rawEmissionDirectory = mkdtempSync("/tmp/z-native-raw-emission-");
   const rawEmissionInput = resolve(rawEmissionDirectory, "main.zs");
   writeFileSync(
     rawEmissionInput,
-    "function add(left: i32, right: i32): i32 = raw c {\n"
+    "@raw(c)\nfunction add(left: i32, right: i32): i32 {\n"
       + "  return left + right;\n"
       + "}\n"
       + "function main(): i32 { return add(20, 22) - 42; }\n",
@@ -3700,17 +3700,19 @@ test("rejects readonly intermediate assignment paths in both semantic frontends"
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 180_000);
 
-test("checks where task and await on thread.main may be written in both semantic frontends", () => {
+test("checks where task and await may hop to a main-thread function in both semantic frontends", () => {
   const directory = mkdtempSync("/tmp/z-native-placement-context-");
   const input = resolve(directory, "main.zs");
   const rejected: Array<[string, RegExp]> = [
     // A synchronous helper has no task scope to own the child.
     [`import console from "std/console";
 import { thread } from "std/thread";
+@thread(main)
+function report(): void {
+  console.log("nope");
+}
 function helper(): void {
-  task on thread.main {
-    console.log("nope");
-  }
+  task report();
 }
 async function main(): i32 {
   const worker = thread.spawn((): void => {
@@ -3718,34 +3720,39 @@ async function main(): i32 {
   });
   await worker;
   return 0;
-}`, /:4:3: (error(\[Z0711\])?: )?task on thread\.main requires an enclosing async function or a direct synchronous thread\.spawn closure/],
+}`, /:8:3: (error(\[Z0703\])?: )?task requires an enclosing async function/],
     [`import { thread } from "std/thread";
+@thread(main)
 function value(): i32 { return 1; }
 function helper(): i32 {
-  return await on thread.main value();
+  return await value();
 }
 function main(): i32 { return helper(); }`,
-    /:4:10: (error(\[Z0711\])?: )?await on thread\.main requires an enclosing async function/],
+    /:5:10: (error(\[Z0701\])?: )?await requires an enclosing async function/],
   ];
   // Directly in a synchronous worker body, and in a closure nested in one.
   const accepted = [`import console from "std/console";
 import { thread } from "std/thread";
+@thread(main)
+function report(): void {
+  console.log("direct");
+}
 async function main(): i32 {
   const worker = thread.spawn((): void => {
-    task on thread.main {
-      console.log("direct");
-    }
+    task report();
   });
   await worker;
   return 0;
 }`, `import console from "std/console";
 import { thread } from "std/thread";
+@thread(main)
+function report(): void {
+  console.log("nested");
+}
 async function main(): i32 {
   const worker = thread.spawn((): void => {
     const nested = (): void => {
-      task on thread.main {
-        console.log("nested");
-      }
+      task report();
     };
     nested();
   });
@@ -3778,7 +3785,7 @@ async function main(): i32 {
       encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.notEqual(nested.status, 0);
-    assert.match(nested.stderr, /:6:7: error\[Z0700\]: task on thread\.main inside a closure nested in a worker is not executable in the native compiler yet/);
+    assert.match(nested.stderr, /:9:11: error\[Z0700\]: native yield-frame local "nested" requires supported owned frame storage/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -7715,7 +7722,7 @@ test("returns scalar, owned, and typed-error values through native thread.main p
     }
 
     for (const [fixture, line] of [
-      ["self-host-emit-thread-main-match-payload-invalid.zs", 16],
+      ["self-host-emit-thread-main-match-payload-invalid.zs", 17],
       ["self-host-borrowed-match-scalar-suspension-invalid.zs", 11],
       ["self-host-borrowed-match-expression-suspension-invalid.zs", 11],
     ] as const) {
@@ -9183,7 +9190,9 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     writeFileSync(subclassAvailabilitySource, `
       import native from "objc-subclass-availability.h";
       import { thread } from "std/thread";
-      class Future extends native.ZWireFuture on thread.main {
+
+      @thread(main)
+      class Future extends native.ZWireFuture {
         constructor(value: i32) { super.initWithValue(value); }
       }
       function main(): i32 { return 0; }
@@ -9613,9 +9622,9 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     "test result: FAILED. 6 passed; 1 failed", "",
   ].join("\n"));
 
-  // `test "name" on thread.main` is main-thread code, so it may use
-  // main-thread classes, functions, and callables; a test without it may
-  // not. Stage 0 is frozen and does not parse it.
+  // A `@thread(main)` test is main-thread code, so it may use main-thread
+  // classes, functions, and callables; a test without it may not. Stage 0 is
+  // frozen and does not parse it.
   const mainThreadTests = spawnSync(
     executable,
     ["test", resolve(projectRoot, "tests/fixtures/native-main-thread-tests.zs")],
@@ -9627,30 +9636,31 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     "test a main-thread class in a test ... ok",
     "test an ordinary test beside it ... ok",
     "test a failing main-thread test ... FAILED",
-    "native-main-thread-tests.zs:28:3: expected main to equal other",
+    "native-main-thread-tests.zs:32:3: expected main to equal other",
     "test result: FAILED. 2 passed; 1 failed", "",
   ].join("\n"));
   const mainThreadTestFile = resolve(directory, "main-thread-test.zs");
-  for (const [executor, message] of [
-    ["", "9:20: error[Z0711]: function \"hello\" requires thread.main executor context"],
-    [" on thread.any", "8:16: error: a test can only run `on thread.main`"],
+  for (const [attribute, message] of [
+    ["", "10:20: error[Z0711]: function \"hello\" requires thread.main executor context"],
+    ["@thread(any)", "8:1: error: a test can only run on the main thread: `@thread(main)`"],
   ]) {
     writeFileSync(mainThreadTestFile, [
       "import { expect } from \"std/test\";",
       "",
-      "function hello(): String on thread.main {",
+      "@thread(main)",
+      "function hello(): String {",
       "  return \"main\";",
       "}",
       "",
-      "",
-      `test "main"${executor} {`,
+      attribute,
+      'test "main" {',
       "  const got = hello();",
       "  expect(got).toEqual(\"main\");",
       "}",
       "",
     ].join("\n"));
     const result = spawnSync(executable, ["test", mainThreadTestFile], { encoding: "utf8", timeout: 30_000 });
-    assert.equal(result.status, 1, executor);
+    assert.equal(result.status, 1, attribute);
     assert.ok(result.stderr.includes(`${mainThreadTestFile}:${message}`), result.stderr);
   }
   // Beside a header import: the foreign adapter reads the module's imports
@@ -9662,7 +9672,8 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     "import { thread } from \"std/thread\";",
     "import answers from \"./answer.h\";",
     "",
-    "test \"beside a header\" on thread.main {",
+    "@thread(main)",
+    "test \"beside a header\" {",
     "  const answer: i32 = answers.Z_ANSWER;",
     "  expect(answer).toEqual(42);",
     "}",

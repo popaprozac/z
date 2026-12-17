@@ -1,7 +1,8 @@
 import { thread } from "std/thread";
 
-export type FrameworkAction = () => void on thread.main;
+export type FrameworkAction = @thread(main) () => void;
 
-export class FrameworkCommand on thread.main {
+@thread(main)
+export class FrameworkCommand {
   readonly value: i32;
 }

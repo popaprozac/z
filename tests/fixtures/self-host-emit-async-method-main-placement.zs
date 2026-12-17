@@ -16,7 +16,8 @@ function duplicate(in value: String): String {
 }
 
 readonly class PublishService {
-  async function publish(): i32 on thread.main {
+  @thread(main)
+  async function publish(): i32 {
     const pending = PendingPublish({
       message: duplicate("delegated publish"),
     });
@@ -35,7 +36,8 @@ async function runPublish(service: PublishService): void {
   if (result != 42) console.log("unexpected publish result");
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const updates = new TaskScope();
   const service = new PublishService({});
   const control = updates.schedule(

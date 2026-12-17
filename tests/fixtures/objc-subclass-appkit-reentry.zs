@@ -7,7 +7,8 @@ import console from "std/console";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class ProbeWindow extends AppKit.NSWindow on thread.main {
+@thread(main)
+class ProbeWindow extends AppKit.NSWindow {
   private changes: i32;
 
   constructor(frame: AppKit.NSRect) {

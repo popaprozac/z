@@ -1,7 +1,7 @@
 // A method reaches thread.main as a function does. A worker a method spawns
 // hops its awaited main-only calls there, whatever thread the method is on.
 // A method off thread.main hops its own; one on thread.main, by its own
-// `@thread(main)` or its type's, runs them, and its placements, in place.
+// `@thread(main)` or its type's, runs them in place.
 import console from "std/console";
 import { thread } from "std/thread";
 
@@ -63,14 +63,14 @@ class Launcher {
 
   async function placed(value: i32): i32 {
     let total: i32 = 0;
-    total = await on thread.main publish(value);
+    total = await publish(value);
     return total;
   }
 
   @thread(main)
   async function onMain(): i32 {
     let total: i32 = 0;
-    total = await on thread.main publish(this.base);
+    total = await publish(this.base);
     total = await publish(total);
     return total;
   }
@@ -112,9 +112,9 @@ class Panel {
 
   async function placed(): i32 {
     let sum: i32 = 0;
-    sum = await on thread.main publish(this.base);
-    const more = await on thread.main publish(sum);
-    return more + await on thread.main bump(sum);
+    sum = await publish(this.base);
+    const more = await publish(sum);
+    return more + bump(sum);
   }
 
   function direct(): i32 {

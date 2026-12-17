@@ -9,7 +9,9 @@ struct EmbeddedState {
 
 class EmbeddedApplication {
   readonly state: Mutex<EmbeddedState>;
-  uiRevision: i32 on thread.main;
+
+  @thread(main)
+  uiRevision: i32;
 
   function completeJob(job: i32): i32 {
     return this.state.withLock((inout state): i32 => {
@@ -32,14 +34,16 @@ class EmbeddedApplication {
 
 const application = Once<EmbeddedApplication>();
 
-function initializeRuntime(): OnceLifetime<EmbeddedApplication> on thread.main {
+@thread(main)
+function initializeRuntime(): OnceLifetime<EmbeddedApplication> {
   return application.initialize(new EmbeddedApplication({
     state: Mutex(EmbeddedState({ completedJobs: 0, lastJob: 0 })),
     uiRevision: 1,
   }));
 }
 
-export c function z_embed_complete_job(job: i32): i32 {
+@abi(c)
+export function z_embed_complete_job(job: i32): i32 {
   const current = application.get();
   const completed = current.completeJob(job);
   host.z_runtime_host_entered();
@@ -47,7 +51,8 @@ export c function z_embed_complete_job(job: i32): i32 {
   return completed;
 }
 
-export c function z_embed_completion_checksum(): i32 {
+@abi(c)
+export function z_embed_completion_checksum(): i32 {
   const current = application.get();
   return current.completionChecksum();
 }

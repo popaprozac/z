@@ -15,7 +15,8 @@ function chooseRoute(route: Route): Route {
   return route;
 }
 
-async function publish(base: i32, route: Route): i32 on thread.main {
+@thread(main)
+async function publish(base: i32, route: Route): i32 {
   match (chooseRoute(route)) {
     publish(value) => {
       let result = base + value;
@@ -34,7 +35,8 @@ async function publish(base: i32, route: Route): i32 on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const publishedTask = thread.spawn(async (): i32 => {
     return await on thread.main publish(20, Route.publish(21));
   });

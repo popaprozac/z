@@ -21,9 +21,10 @@ async function produce(fail: boolean, input: Message): Message throws Failure {
   return input;
 }
 
+@thread(main)
 async function startup(
   early: boolean, fail: boolean, input: Message, updates: Scope
-): Message throws Failure on thread.main {
+): Message throws Failure {
   const before = Guard({ name: "parent" });
   if (early) return try await produce(fail, copy input);
   const later = Guard({ name: "continuation" });
@@ -38,7 +39,9 @@ async function startup(
 
 readonly class Reader {
   async function value(): i32 { return 42; }
-  async function read(early: boolean, updates: Scope): i32 on thread.main {
+
+  @thread(main)
+  async function read(early: boolean, updates: Scope): i32 {
     if (early) return await this.value();
     const answer = await this.value();
     await updates.cancel();
@@ -53,7 +56,8 @@ function inspect(result: Result<Message, Failure>, fail: boolean): i32 {
   };
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const updates = new Scope();
   const reader = new Reader({});
   const early = attempt await startup(true, false, Message({ text: "owned" }), updates);

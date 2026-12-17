@@ -1,10 +1,12 @@
 import { thread } from "std/thread";
 
-function publishedValue(): i32 on thread.main {
+@thread(main)
+function publishedValue(): i32 {
   return 42;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const job = thread.spawn(
     move (): i32 => publishedValue()
   );

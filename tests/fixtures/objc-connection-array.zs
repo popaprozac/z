@@ -3,11 +3,13 @@ import objc from "std/objc";
 import console from "std/console";
 import { thread } from "std/thread";
 
-class Owner on thread.main {
+@thread(main)
+class Owner {
   deinit { console.log("released callback"); }
   function run(): void {}
 }
-function add(inout connections: Array<objc.Connection>): void on thread.main {
+@thread(main)
+function add(inout connections: Array<objc.Connection>): void {
   const button = AppKit.NSButton.alloc().init();
   const owner = new Owner({});
   const connection = objc.connect(button, move (): void => owner.run());

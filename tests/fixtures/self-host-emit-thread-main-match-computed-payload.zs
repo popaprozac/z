@@ -19,7 +19,8 @@ function identity(route: Route): Route {
   return route;
 }
 
-async function publish(route: Route): i32 on thread.main {
+@thread(main)
+async function publish(route: Route): i32 {
   match (identity(route)) {
     publish(payload) => {
       const before = payload.id;
@@ -32,7 +33,8 @@ async function publish(route: Route): i32 on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
     const payload = ComputedPayload({ id: 42 });
     const route = Route.publish(move payload);
