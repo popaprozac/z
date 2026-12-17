@@ -26122,8 +26122,8 @@ function appendThreadFrameBody(
       output.append("*");
     } else if (loweredTypeNeedsDeinit(program, captureType)) {
       // A shared capture stays the context's; the frame holds its own reference.
-      if (captureType.kind != LoweredTypeKind.classType) {
-        throw "native async worker frames share only class captures in this tier";
+      if (captureType.kind != LoweredTypeKind.classType && captureType.kind != LoweredTypeKind.functionType) {
+        throw "native async worker frames share only class and `@thread(main)` function captures in this tier";
       }
       output.append(`Z_${captureType.name}_retain(*`);
       appendCBindingName(inout output, spawn.labels[captureLabel]);
@@ -26493,6 +26493,18 @@ function appendThreadSpawnHelpers(
       captureLabel = 6;
       while (captureLabel + 1 < expression.labels.length) {
         const captureType = try loweredTypeForIdentity(program, expression.labels[captureLabel + 1]);
+        if (captureType.kind == LoweredTypeKind.functionType
+          && !threadSpawnOwnsCapture(declaration, expression, bodyChildCount, (captureLabel - 6) / 2)) {
+          output.append("  if (worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(`.release != NULL) Z_${taskName}_run_on_main(storage, worker_context->`);
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(".release, worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(".context);\n  worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(".release = NULL;\n");
+        }
         for (const aggregate of program.structs) {
           if (captureType.kind != LoweredTypeKind.classType || !aggregate.executorBound
             || aggregate.name != captureType.name) continue;
@@ -26588,8 +26600,12 @@ function appendThreadSpawnHelpers(
           )) output.append(
             `  worker_context->_z_stage1_capture_live_${initializedCapture} = true;\n`
           );
+          // A function capture the worker does not own is a `@thread(main)`
+          // one, shared as a main-isolated class is.
           if (captureType.kind == LoweredTypeKind.classType
-            || captureType.kind == LoweredTypeKind.taskScopeType) {
+            || captureType.kind == LoweredTypeKind.taskScopeType
+            || (captureType.kind == LoweredTypeKind.functionType
+              && !threadSpawnOwnsCapture(declaration, expression, bodyChildCount, initializedCapture))) {
             output.append("  Z_");
             output.append(captureType.name);
             output.append("_retain(worker_context->");

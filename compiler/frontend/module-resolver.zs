@@ -6187,6 +6187,7 @@ function requireThreadSpawnClassCapture(
 // Stage 0 (Z0704): the worker may use it only inside a call placed on
 // thread.main, `await on thread.main f(...)` or the awaited hop `await f(...)`
 // (`hops`), so it never reaches, copies, returns, or keeps the reference.
+// A `@thread(main)` function value crosses the same way.
 function requireOpaqueThreadSpawnCapture(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6199,17 +6200,23 @@ function requireOpaqueThreadSpawnCapture(
   in hops: Array<usize>
 ): void throws ModuleResolveError {
   const actual = transparentTypeName(modules, moduleIndex, captureType);
-  const location = match (typeSymbolLocation(modules, moduleIndex, actual)) {
-    some(found) => found;
-    none => return;
-  };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
-  if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
-  const isolated = match (in symbol.typeSignature) {
-    some(signature) => signature.executorAffinity.byteLength > 0;
+  let isolated = match (nativeFunctionSignature(actual)) {
+    some(signature) => signature.threadContract == "thread.main";
     none => false;
   };
-  if (!isolated && !typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return;
+  if (!isolated) {
+    const location = match (typeSymbolLocation(modules, moduleIndex, actual)) {
+      some(found) => found;
+      none => return;
+    };
+    const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+    if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
+    isolated = match (in symbol.typeSignature) {
+      some(signature) => signature.executorAffinity.byteLength > 0;
+      none => false;
+    };
+    if (!isolated && !typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return;
+  }
   // A class that is not itself isolated keeps members a worker may reach.
   const memberRoots = !isolated;
   let line: usize = 0;
@@ -6346,9 +6353,10 @@ function earliestNameUse(
 // A value captured by thread.spawn moves to the worker, so it must be
 // transferable, as in Stage 0 (Z0704): no custom deinit of unknown thread
 // affinity and no unshareable class identity in its storage. A captured class
-// reports its own reasons above. Only what this can name rejects here: a type
-// it cannot classify (a foreign type, a standard handle under any import
-// name) is left to native lowering.
+// reports its own reasons above, and a `@thread(main)` function value crosses
+// opaquely (requireOpaqueThreadSpawnCapture). Only what this can name rejects
+// here: a type it cannot classify (a foreign type, a standard handle under any
+// import name) is left to native lowering.
 function requireThreadSpawnValueCapture(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6359,6 +6367,10 @@ function requireThreadSpawnValueCapture(
   in captureType: String
 ): void throws ModuleResolveError {
   let actual = transparentTypeName(modules, moduleIndex, captureType);
+  match (nativeFunctionSignature(actual)) {
+    some(signature) => { if (signature.threadContract == "thread.main") return; }
+    none => {}
+  }
   const nullableTarget = nullableTargetType(actual);
   if (nullableTarget.byteLength > 0) actual = transparentTypeName(modules, moduleIndex, nullableTarget);
   match (typeSymbolLocation(modules, moduleIndex, actual)) {
@@ -9267,9 +9279,12 @@ function inferPlacedCallType(
     inout evidence
   );
   copyBindingFlowStates(inout bindings, placedBindings);
-  if (evidence.valueCalls.has(tree.nodes[callIndex].offset)) {
+  // A function value a binding names crosses as that binding; one held in a
+  // field or an element would carry its whole holder.
+  if (evidence.valueCalls.has(tree.nodes[callIndex].offset)
+    && tree.nodes[tree.nodes[callIndex].children[0]].kind != ExpressionKind.identifierExpression) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0700", module.path,
-      "a call through a function value cannot run on thread.main from another thread yet; call a named `@thread(main)` function",
+      "a call through a function value held in a field or element cannot run on thread.main from another thread yet; pass the function value itself",
       tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1);
   }
   if (outcome.byteLength == 0) return "";

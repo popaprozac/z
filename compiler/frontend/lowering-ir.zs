@@ -666,6 +666,9 @@ struct LoweredClosureCapture {
   scopeStatementStart: usize = 0;
   // The captured binding is itself a view: capture its pointer, not its address.
   view: boolean = false;
+  // A `@thread(main)` function value's module type, whose thread its lowered
+  // identity drops: a call through it from a worker hops on that thread.
+  mainFunctionType: String = "";
 }
 
 export struct LoweredFunction {
@@ -11204,20 +11207,45 @@ function collectThreadClosureCaptures(
         );
       }
     };
-    captures.push(try threadClosureCapture(program, importedTypes, captureName, type));
+    let typeName = "";
+    if (type.kind == LoweredTypeKind.functionType) {
+      match (namedValueTypeName(program, evidence, ownerName, captureName, useOffset)) {
+        some(name) => typeName = move name;
+        none => {}
+      }
+    }
+    captures.push(try threadClosureCapture(program, importedTypes, captureName, type, typeName));
     index = index + 1;
   }
   return captures;
 }
 
-// The thread transfer rule for one capture: which types may cross, and
-// which the worker owns (moved in) rather than shares.
+// Whether a module type names a `@thread(main)` function value.
+function moduleTypeIsMainFunction(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in name: String
+): boolean {
+  const target = moduleCallableAliasTarget(program, importedTypes, name);
+  return match (nativeFunctionSignature(target)) {
+    some(signature) => signature.threadContract == "thread.main";
+    none => false;
+  };
+}
+
+// The thread transfer rule for one capture of module type `typeName` (empty
+// where unknown): which types may cross, and which the worker owns (moved in)
+// rather than shares. A `@thread(main)` function value crosses opaquely, as a
+// main-isolated class does: the worker shares it only with calls placed on
+// thread.main, and its owner releases it.
 function threadClosureCapture(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in captureName: String,
-  in type: LoweredType
+  in type: LoweredType,
+  in typeName: String
 ): LoweredClosureCapture throws String {
+    const mainFunction = moduleTypeIsMainFunction(program, importedTypes, typeName);
     const needsCleanup = moduleTypeNeedsCleanup(
       program,
       importedTypes,
@@ -11252,7 +11280,8 @@ function threadClosureCapture(
     return LoweredClosureCapture({
       name: copy captureName,
       type: copy type,
-      owned: needsCleanup && !sharedArc && !sharedScope,
+      owned: needsCleanup && !sharedArc && !sharedScope && !mainFunction,
+      mainFunctionType: mainFunction ? copy typeName : "",
     });
 }
 
@@ -14829,6 +14858,9 @@ function lowerExpressionNode(
         0,
         resolution.errorType.byteLength
       );
+    } else if (evidence.valueCalls.has(tree.nodes[callInput].offset)) {
+      // Native lowerability rejects these: only a lifted hop calls a function value.
+      throw "native main placement lost the hop for a call through a function value";
     }
     let returnType = try lowerModuleTypeName(
       program,
@@ -22914,8 +22946,9 @@ function lowerExpressionExpected(
               try lowerModuleTypeName(program, importedTypes, parameterType)
             );
           }
-          output[closure].threadSafe = signature.threadContract
-            == "thread.any";
+          // A worker carrying a `@thread(main)` closure opaquely retains and
+          // releases it off main too.
+          output[closure].threadSafe = signature.threadContract.byteLength > 0;
           return closure;
         }
         if (!liftedAwait && bodyInput >= tree.nodes.length) {
@@ -23309,7 +23342,9 @@ function lowerExpressionExpected(
           children,
           labels
         );
-        output[closure].threadSafe = signature.threadContract == "thread.any";
+        // A worker carrying a `@thread(main)` closure opaquely retains and
+        // releases it off main too.
+        output[closure].threadSafe = signature.threadContract.byteLength > 0;
         output[closure].closureAsynchronous = closureAsynchronous;
         output[closure].closureParameterCount = parameterNames.length;
         for (const flag of parameterFlags) {
@@ -26084,7 +26119,7 @@ function liftedWorkerCaptures(
         none => throw `native async worker frame cannot resolve capture ${name}`;
       };
       const type = try lowerModuleTypeName(program, importedTypes, typeName);
-      captures.push(try threadClosureCapture(program, importedTypes, name, type));
+      captures.push(try threadClosureCapture(program, importedTypes, name, type, typeName));
     }
   }
   if (!found) throw "native async worker frame lost its checked closure captures";
@@ -26167,10 +26202,12 @@ function liftedClosureDeclaration(
   let parameters = Array<Parameter>();
   let captureIndex: usize = 0;
   for (const capture of captures) {
+    const typeName = capture.mainFunctionType.byteLength > 0 ? copy capture.mainFunctionType
+      : loweredTypeIdentity(capture.type);
     parameters.push(Parameter({
       name: copy capture.name,
       mode: modes[captureIndex],
-      type: TypeReference({ name: loweredTypeIdentity(capture.type), references: Array<TypeNameReference>(),
+      type: TypeReference({ name: typeName, references: Array<TypeNameReference>(),
         offset: bodyOffset, line: bodyLine, column: bodyColumn }),
       offset: bodyOffset, line: bodyLine, column: bodyColumn,
     }));
@@ -26768,6 +26805,7 @@ function mainHopName(offset: usize): String {
 // by the bindings visible at the block; its own `select` returns the result.
 function liftedMainHopDeclaration(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in owner: FunctionDeclaration,
   statementIndex: usize,
@@ -26778,7 +26816,7 @@ function liftedMainHopDeclaration(
   const node = view tree.nodes[hop];
   const offset = node.offset;
   if (node.labels.length > 2 && node.labels[2] == "call") {
-    return try liftedMainHopCallDeclaration(program, evidence, owner, statementIndex, tree, hop);
+    return try liftedMainHopCallDeclaration(program, importedTypes, evidence, owner, statementIndex, tree, hop);
   }
   if (node.statements.length == 0) throw "native placed block lowering requires a non-empty block";
   let body = extractStatementArena(owner.body, node.statements);
@@ -26851,6 +26889,7 @@ function liftedMainHopDeclaration(
 // main-affine `f` starts there.
 function liftedMainHopCallDeclaration(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in owner: FunctionDeclaration,
   statementIndex: usize,
@@ -26875,22 +26914,34 @@ function liftedMainHopCallDeclaration(
       pending.push(child);
     }
   }
+  let asynchronous = false;
+  let returnType = "";
+  let errorName = "";
   const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, call);
-  if (resolutionIndex >= evidence.callResolutions.length) {
-    throw "native placed call lost its checked call resolution";
+  if (resolutionIndex < evidence.callResolutions.length) {
+    asynchronous = evidence.callResolutions[resolutionIndex].asynchronous;
+    returnType = copy evidence.callResolutions[resolutionIndex].returnType;
+    errorName = copy evidence.callResolutions[resolutionIndex].errorType;
+  } else {
+    const signature = match (placedValueCallSignature(program, importedTypes, evidence, owner.name, tree, call)) {
+      some(found) => found;
+      none => throw "native placed call lost its checked call resolution";
+    };
+    asynchronous = signature.asynchronous;
+    returnType = copy signature.returnType;
+    errorName = copy signature.errorType;
   }
-  const resolution = view evidence.callResolutions[resolutionIndex];
   let body = copy tree;
   // The hop node itself stays behind in the copy, inert.
   body.nodes[hop].value = "lifted";
   let root = call;
-  if (resolution.asynchronous) {
+  if (asynchronous) {
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.awaitExpression, value: "", optionalAccess: false,
       children: Array<usize>(call), statements: Array<usize>(), labels: Array<String>(),
       typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column }));
   }
-  if (resolution.errorType.byteLength > 0) {
+  if (errorName.byteLength > 0) {
     const operand = root;
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.tryExpression, value: "", optionalAccess: false,
@@ -26900,7 +26951,7 @@ function liftedMainHopCallDeclaration(
   body.root = root;
   let statement = copy owner.body.nodes[statementIndex];
   // A void callee has no value to return: the call is the whole body.
-  statement.kind = resolution.returnType == "void"
+  statement.kind = returnType == "void"
     ? StatementKind.expressionStatement
     : StatementKind.returnStatement;
   statement.mutableBinding = false;
@@ -26915,8 +26966,8 @@ function liftedMainHopCallDeclaration(
   let nodes = Array<Statement>();
   nodes.push(move statement);
   let errorType = Option<TypeReference>.none;
-  if (resolution.errorType.byteLength > 0) {
-    errorType = Option.some(TypeReference({ name: copy resolution.errorType, references: Array<TypeNameReference>(),
+  if (errorName.byteLength > 0) {
+    errorType = Option.some(TypeReference({ name: copy errorName, references: Array<TypeNameReference>(),
       offset, line: node.line, column: node.column }));
   }
   return FunctionDeclaration({
@@ -26930,7 +26981,7 @@ function liftedMainHopCallDeclaration(
     typeParameters: Array<TypeParameter>(),
     receiverMode: ReceiverMode.none,
     parameters: try mainHopParameters(program, evidence, owner, tree, hop),
-    returnType: TypeReference({ name: copy resolution.returnType, references: Array<TypeNameReference>(),
+    returnType: TypeReference({ name: returnType, references: Array<TypeNameReference>(),
       offset, line: node.line, column: node.column }),
     errorType,
     executorAffinity: "",
@@ -26941,6 +26992,27 @@ function liftedMainHopCallDeclaration(
     line: node.line,
     column: node.column,
   });
+}
+
+// The function type a placed call through a function value calls, which
+// records no call resolution: its callee binding's, through any alias.
+function placedValueCallSignature(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in ownerName: String,
+  in tree: ExpressionTree,
+  call: usize
+): Option<ModuleFunctionSignature> {
+  if (tree.nodes[call].children.length == 0) return Option<ModuleFunctionSignature>.none;
+  const callee = view tree.nodes[tree.nodes[call].children[0]];
+  if (callee.kind != ExpressionKind.identifierExpression) return Option<ModuleFunctionSignature>.none;
+  const name = match (namedValueTypeName(program, evidence, ownerName, callee.value, callee.offset)) {
+    some(found) => found;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  const target = moduleCallableAliasTarget(program, importedTypes, name);
+  return nativeFunctionSignature(target);
 }
 
 // A hop's parameters: the placement's checked captures, typed by the
@@ -27001,6 +27073,7 @@ function mainHopParameters(
 // lifted function.
 function collectMainHops(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in declaration: FunctionDeclaration,
   in threadNames: Array<String>,
@@ -27013,16 +27086,16 @@ function collectMainHops(
     if (!owned[statementIndex]) {
       match (in declaration.body.nodes[statementIndex].expression) {
         some(syntax) => match (in syntax.tree) {
-          some(tree) => try collectTreeMainHops(program, evidence, declaration, statementIndex, tree, threadNames,
-            inout lifted);
+          some(tree) => try collectTreeMainHops(program, importedTypes, evidence, declaration, statementIndex, tree,
+            threadNames, inout lifted);
           none => {}
         }
         none => {}
       }
       match (in declaration.body.nodes[statementIndex].secondExpression) {
         some(syntax) => match (in syntax.tree) {
-          some(tree) => try collectTreeMainHops(program, evidence, declaration, statementIndex, tree, threadNames,
-            inout lifted);
+          some(tree) => try collectTreeMainHops(program, importedTypes, evidence, declaration, statementIndex, tree,
+            threadNames, inout lifted);
           none => {}
         }
         none => {}
@@ -27034,6 +27107,7 @@ function collectMainHops(
 
 function collectTreeMainHops(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in declaration: FunctionDeclaration,
   statementIndex: usize,
@@ -27044,8 +27118,8 @@ function collectTreeMainHops(
   let index: usize = 0;
   while (index < tree.nodes.length) {
     if (isMainHopNode(tree.nodes[index])) {
-      lifted.push(try liftedMainHopDeclaration(program, evidence, declaration, statementIndex, tree, index,
-        threadNames));
+      lifted.push(try liftedMainHopDeclaration(program, importedTypes, evidence, declaration, statementIndex, tree,
+        index, threadNames));
     }
     index = index + 1;
   }
@@ -27114,7 +27188,7 @@ function lowerMainHop(
   const identity = try moduleCallFunctionTypeIdentity(program, importedTypes, resolution);
   const callable = pushExpression(inout output, LoweredExpressionKind.directFunctionValue, name,
     Array<usize>(), Array<String>(copy identity));
-  const moved = mainHopMovedCaptures(evidence, tree, hop);
+  const moved = mainHopMovedCaptures(program, importedTypes, evidence, tree, hop);
   let children = Array<usize>(callable);
   let labels = Array<String>();
   for (const parameter of parameters) {
@@ -27131,15 +27205,17 @@ function lowerMainHop(
       if (movedName == parameter.name) consumed = true;
     }
     const needsCleanup = moduleTypeNeedsCleanup(program, importedTypes, type);
-    if (consumed && type.kind != LoweredTypeKind.classType) {
+    const mainFunction = moduleTypeIsMainFunction(program, importedTypes, parameter.type.name);
+    if (consumed && type.kind != LoweredTypeKind.classType && !mainFunction) {
       // `using (move x)`, or a value argument of the placed call, moves to
       // the main executor under the same transfer rule as a worker capture.
-      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type);
+      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type, parameter.type.name);
       value = pushThreadCaptureValue(program, importedTypes, inout output, capture);
-    } else if (type.kind == LoweredTypeKind.classType && needsCleanup) {
-      // A shareable class is shared with the main executor: the hop's frame
-      // holds its own reference (the transfer rule rejects other classes).
-      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type);
+    } else if ((type.kind == LoweredTypeKind.classType && needsCleanup) || mainFunction) {
+      // A shareable class, or a `@thread(main)` function value, is shared
+      // with the main executor: the hop's frame holds its own reference (the
+      // transfer rule rejects other classes).
+      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type, parameter.type.name);
       if (capture.owned) throw `native placed calls cannot transfer ${parameter.name} of type ${type.name}`;
       value = pushExpression(inout output, LoweredExpressionKind.retainValue, type.name,
         Array<usize>(value), Array<String>());
@@ -27160,14 +27236,27 @@ function lowerMainHop(
 
 // The captures a placed call consumes: names passed directly (or with
 // `move`) as value arguments of the call, which the call would have moved.
-function mainHopMovedCaptures(in evidence: ModuleSemanticEvidence, in tree: ExpressionTree, hop: usize): Array<String> {
+function mainHopMovedCaptures(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  hop: usize
+): Array<String> {
   let moved = Array<String>();
   const node = view tree.nodes[hop];
   if (node.labels.length < 3 || node.labels[2] != "call" || node.children.length != 3) return moved;
   const call = node.children[2];
   const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, call);
-  if (resolutionIndex >= evidence.callResolutions.length) return moved;
-  const modes = view evidence.callResolutions[resolutionIndex].parameterModes;
+  let modes = Array<String>();
+  if (resolutionIndex < evidence.callResolutions.length) {
+    modes = copy evidence.callResolutions[resolutionIndex].parameterModes;
+  } else {
+    match (placedValueCallSignature(program, importedTypes, evidence, "", tree, call)) {
+      some(signature) => modes = copy signature.parameterModes;
+      none => return moved;
+    }
+  }
   let argument: usize = 1;
   while (argument < tree.nodes[call].children.length) {
     let value = tree.nodes[call].children[argument];
@@ -41754,12 +41843,12 @@ function appendLoweredProgram(
   // a function of its own, called through checked call evidence of its shape.
   let hops = Array<FunctionDeclaration>();
   for (const declaration of extended.functions) {
-    try collectMainHops(extended, evidence, declaration, threadNames, inout hops);
+    try collectMainHops(extended, importedTypes, evidence, declaration, threadNames, inout hops);
   }
   let hopCursor: usize = 0;
   while (hopCursor < hops.length) {
     const nested = copy hops[hopCursor];
-    try collectMainHops(extended, evidence, nested, threadNames, inout hops);
+    try collectMainHops(extended, importedTypes, evidence, nested, threadNames, inout hops);
     hopCursor = hopCursor + 1;
   }
   for (const hop of hops) {

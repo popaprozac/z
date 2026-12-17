@@ -399,8 +399,9 @@ The current executable tier applies these concrete rules:
 - `inout` exclusively borrows mutable caller storage until join;
 - `move` transfers a unique owner into the placed task frame;
 - a native worker may capture a deeply readonly/shareable Z class normally;
-- it may carry a `thread.main`-isolated Z class opaquely, access it only inside
-  a nested main placement, and release that transferred retain back on main;
+- it may carry a `thread.main`-isolated Z class or `@thread(main)` function
+  value opaquely, use it only inside a nested main placement, and release that
+  transferred retain back on main;
 - it may not carry raw Objective-C identity through itself merely to place it
   back on main;
 - `out` capture remains deferred until failure, cancellation, and definite
@@ -655,10 +656,16 @@ function main(): i32 on thread.main {
 
 Construction and invocation require main proof, and storing the callable gives
 the containing aggregate main lifecycle affinity. The qualifier schedules
-nothing: an off-main caller must still use an explicit placement operation.
-An `on thread.any` callable may satisfy this destination, but a main-only value
-cannot be weakened to an ordinary local callable or transferred to a worker.
-Suspending and method-valued callables remain later tiers.
+nothing by itself: an off-main async caller writes `await operation()` or
+`task operation()`, the placed call on thread.main, as for a named
+`@thread(main)` function. The native compiler lifts such a call when a local,
+parameter, or capture names the value; one held in a field or element is
+rejected (Z0700). An `on thread.any` callable may satisfy this destination, but
+a main-only value cannot be weakened to an ordinary local callable. A native
+worker may carry one opaquely, as it carries a main-isolated class: it may only
+call it on thread.main, and its transferred retain goes back to main, so the
+closure's captures are destroyed there. Suspending and method-valued callables
+remain later tiers.
 
 A closure literal lent to a callee's proven non-escaping `in` callback
 parameter needs no qualifier. It runs during the call on the caller's executor,

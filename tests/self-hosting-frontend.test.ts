@@ -4542,9 +4542,10 @@ test("preserves thread.main callable placement through native resolution and emi
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /environment->_z_refcount \+= 1/);
-  assert.match(emission.stdout, /environment->_z_refcount -= 1/);
-  assert.doesNotMatch(emission.stdout, /__atomic_(?:add|sub)_fetch\(&environment->_z_refcount/);
+  // A `@thread(main)` closure may cross into a worker, so its environment is
+  // counted atomically, as every class reference already is.
+  assert.match(emission.stdout, /__atomic_add_fetch\(&environment->_z_refcount, 1, __ATOMIC_RELAXED\)/);
+  assert.match(emission.stdout, /__atomic_sub_fetch\(&environment->_z_refcount, 1, __ATOMIC_ACQ_REL\)/);
   assert.match(
     emission.stdout,
     /Z_Controller \* const stored = Z_Controller_retain\(\(\(\(Z___z_Array_Controller_ConstData\)\(controllers\)\.data\)\[z_stage1_bounds_index\(0, \(controllers\)\.length\)\]\)\);/,
