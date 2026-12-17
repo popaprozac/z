@@ -70,7 +70,7 @@ uses `new SmoothWindow(frame)`, not an object-literal initializer.
 - `as "selector:"` reuses the existing explicit native-selector mapping.
 - `super` invokes the superclass implementation on the same native object;
   ordinary virtual dispatch back into the override would be incorrect.
-- `on thread.main` uses the existing executor vocabulary. Declaring affinity
+- `@thread(main)` uses the existing executor vocabulary. Declaring affinity
   does not prove that arbitrary native callers honor it; callback provenance
   and inherited requirements remain part of checking.
 - Ordinary Z-to-Z inheritance is not enabled. Existing Z ARC classes and

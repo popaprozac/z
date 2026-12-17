@@ -45,8 +45,8 @@ binding. It removes the global root and releases that strong reference on the
 main executor. No module deinitializer or arbitrary mutable global is involved.
 
 `get()` is synchronized across Z-managed threads, but it does not erase
-executor contracts. A wholly `on thread.main` class is opaque on a worker until
-explicit main placement. This mixed class exposes only its readonly thread-safe
+executor contracts. A wholly `@thread(main)` class is opaque on a worker except
+as an argument to an awaited `@thread(main)` call. This mixed class exposes only its readonly thread-safe
 and mutex-backed surface there; `current.windowId` and
 `current.currentWindowId()` still require main proof. ARC retain is atomic, and
 when the worker releases its handle the final cleanup is queued back to the

@@ -35,7 +35,7 @@ await publishApplicationStatus(ticket);
 The application root also owns an `objc.Connection` for the button's
 target/action lifetime. That connection owns a Z closure, while the application
 and closure share a reusable readonly `Router` whose immutable Map stores only
-`on thread.any` handlers. The deterministic
+`@thread(any)` handlers. The deterministic
 smoke path clicks the button after `Once<Application>` is initialized, so the
 native callback enters Z, dispatches `Message({ operation: "appkit-action" })`,
 retrieves the current application, and publishes the routed result on main.

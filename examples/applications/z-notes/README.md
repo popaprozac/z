@@ -10,8 +10,8 @@ The application currently combines:
   `sqlite.sqlite3` native owner, pressure-testing long-lived native storage;
 - async startup loading on one dedicated `thread.spawn` worker, including a
   private worker executor, scheduler suspension, a worker-local SQLite owner,
-  owned `Array<Note>` transfer, typed failure, and `await on thread.main`
-  delivery;
+  owned `Array<Note>` transfer, typed failure, and delivery to the main
+  task;
 - opaque transfer of a main-isolated Z presenter through the background save
   worker, with access and eventual release proven back on `thread.main`;
 - per-save `TaskControl` storage in the main-isolated presenter, with an
@@ -32,7 +32,7 @@ button plus editable title and body fields. The bound connection owns the
 button and callback, so AppKit's weak target cannot silently expire while the
 application is running.
 
-The AppKit helpers are explicitly declared `on thread.main`. Z imports explicit
+The AppKit helpers are explicitly declared `@thread(main)`. Z imports explicit
 Clang `@UIActor` metadata when present and supplements AppKit's incompletely
 annotated Objective-C headers with reviewed compiler API notes. As a result,
 `NSApplication`, `NSWindow`, view/control identities, and Z aggregates storing
@@ -46,8 +46,8 @@ worker suspends once through scheduler-aware `delay`, opens a second
 worker-local database, creates/seeds/loads the table, closes that handle on the
 worker, and transfers only owned `Array<Note>` model data back through
 `Task<Array<Note>, i32>`. No mutable ARC database or raw SQLite handle crosses
-threads. The main task materializes that result into `NoteStore`, then
-`await on thread.main` enters the synchronous AppKit lifetime. Interactive
+threads. The main task materializes that result into `NoteStore`, then calls
+the `@thread(main)` `runApplication` to enter the synchronous AppKit lifetime. Interactive
 saves deliberately open a worker-local `NoteDatabase`; the long-lived main
 instance is not used for those calls. Each successful save then
 mutates the ARC-managed `NoteStore`, selects it, updates native AppKit labels
@@ -165,17 +165,17 @@ the snapshot into a dedicated worker, opens and closes its own SQLite handle,
 and reports completion after resuming on main. The button callback returns
 immediately, and `main` closes the scope after `app.run()` so every accepted
 save is joined before shutdown. The source names `saveStatus` directly in the
-innermost worker placement; capture analysis automatically forwards it through
+innermost worker's awaited call; capture analysis automatically forwards it through
 the Objective-C action, scheduled async root, and worker without relay aliases.
 
 The UI applies an accepted note optimistically on the main thread. A
-`SaveStatusPresenter on thread.main` owns the status label and an
+`@thread(main)` `SaveStatusPresenter` owns the status label and an
 `Option<TaskControl>` for the active save. The Cancel Save button synchronously
 requests cancellation through that non-joining control; the main task's
 `TaskScope` still joins the save and its worker before shutdown. The worker may
 carry that ARC identity only as an opaque capability: it cannot inspect,
-alias, return, retain, or release the presenter on the worker. Its nested
-`await on thread.main` region may call `persisted`, and worker teardown queues
+alias, return, retain, or release the presenter on the worker. It may call
+`persisted` with `await`, which hops to main, and worker teardown queues
 the transferred retain's release to the main executor. The enclosing
 main-executor scope handles typed persistence failures through the same
 presenter. This deliberately proves that AppKit identity can participate in a

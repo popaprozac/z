@@ -1575,11 +1575,11 @@ thread transfer must still pass transfer checking, and executor-bound identity
 remains unusable outside its placement. Closure parameters and locals shadow
 outer bindings before capture forwarding is computed.
 
-An ordinary or `on thread.main` capturing environment uses executor-local ARC.
+An ordinary or `@thread(main)` capturing environment uses executor-local ARC.
 The main-qualified type preserves construction, invocation, storage, and
 destruction affinity through aliases and aggregate fields; it may capture
 main-isolated state but cannot be weakened to an ordinary local callable or
-transferred to a worker. `on thread.any` uses atomic environment ownership and
+transferred to a worker. `@thread(any)` uses atomic environment ownership and
 requires a recursively shareable capture graph. Explicit weak values can be
 captured to break class/closure cycles. Inferred single-parameter syntax, weak
 capture-list sugar, direct strong capturing of `this`, and automatic cycle
@@ -1917,7 +1917,7 @@ retain their lifecycle affinity.
 
 Compiler-proven shareable ARC classes are also valid payloads. Their immutable
 graph may contain `Mutex<T>`-protected mutable state; the existing shareability
-and worker-destruction rules apply, including checked `deinit on thread.any`
+and worker-destruction rules apply, including checked `@thread(any) deinit`
 for custom cleanup. Initialization and guard cleanup then require no main-thread
 placement. The guard remains move-only and may transfer to another thread;
 closing it releases the cell's reference, not handles already retained by callers.
@@ -2192,7 +2192,7 @@ executable. Project-directory `check`, `run`, and `build` use that entry, while
 an explicit `.zs` argument overrides entry selection without discarding the
 surrounding deployment and native-link configuration. This keeps module
 identity in the import/build graph rather than duplicating it in source syntax.
-Static and shared libraries use the same checked `export c` boundary and
+Static and shared libraries use the same checked `@abi(c)` boundary and
 generated header; their target kind selects archive or host-native dynamic
 linkage. Versioned shared-library identities, installation layouts, Windows
 import libraries, and installation-oriented artifact emission remain later
@@ -2309,8 +2309,8 @@ remains a separate standard-library operation whose method spelling is not yet
 committed. Its closure may be synchronous or explicitly `async`. An async
 closure runs a private executor bound to that one worker, may suspend without
 blocking the main executor, and resumes ordinary continuations on the same
-worker thread. `task` inside it inherits that worker executor. An explicit
-`await on thread.main` hops to the main executor and returns the continuation
+worker thread. `task` inside it inherits that worker executor. `await` on a
+`@thread(main)` callee hops to the main executor and returns the continuation
 to the worker. The worker OS thread intentionally remains alive while its task
 is suspended; a pool-backed design may make a different tradeoff later.
 
@@ -2334,33 +2334,28 @@ work. Atomic reference counts protect lifetime, not mutable
 class fields; isolation or an explicit concurrency contract must address those
 data races.
 
-Explicit placement composes the same `task` boundary with typed targets from
-the thread namespace:
-
-```z
-await on thread.main { /* hop and wait */ }
-task on thread.main { /* structured dispatch */ }
-```
-
-Existing executor proof comes from the enclosing declaration or placement and
-permits direct access. Z has no bare `on thread.main { ... }` form because it
-would have no subject describing an execution effect and would add no authority.
-
-Declarations use the same subject-on-executor ordering:
+A declaration states where its code runs with the `@thread(main)` attribute:
 
 ```z
 @thread(main)
 class NotesController { /* ... */ }
+
 @thread(main)
 struct WindowState { /* ... */ }
+
 @thread(main)
 function updateWindow(): void { /* ... */ }
 ```
 
-The declaration establishes an execution requirement while a placement block
-establishes proof that the requirement is satisfied. Aggregate affinity is
-transitive through stored fields and is reported by editor hover, including
-the field path that introduced inferred isolation.
+The callee's attribute decides where a call runs. From an async caller on
+another thread, `await updateWindow()` hops to the main executor and waits, and
+`task updateWindow()` starts a structured child there; on main the call is
+direct. The arguments are evaluated on the caller's thread before the hop.
+Existing executor proof comes from the enclosing declaration and permits direct
+access. Z has no block that runs statements on another executor: such work is a
+named `@thread(main)` function whose parameters state what it borrows or takes.
+Aggregate affinity is transitive through stored fields and is reported by
+editor hover, including the field path that introduced inferred isolation.
 
 Stored members may narrow that contract without isolating every operation on
 the containing ARC identity:
@@ -2380,8 +2375,10 @@ class Application {
 }
 ```
 
-The positive suffix remains `field: Type on thread.main`; there is no
-`nonisolated` escape from a whole-class declaration. The selected field makes
+The positive attribute marks the field or method. A member of a whole
+`@thread(main)` class opts out only with `@thread(any)` (native-only), which
+the language reference restricts to readonly thread-safe state. The selected
+field makes
 construction and destruction main-bound. Other fields are usable off-main only
 when they are readonly and transitively thread-safe, including a retained
 `Mutex<T>` handle. An unrestricted method is checked under no executor proof,
@@ -2394,9 +2391,8 @@ The current tier rejects off-main use of the affected calls, construction,
 member access, function-value erasure, and placement results. A native worker
 may carry a fully isolated Z ARC identity only opaquely. A mixed-affinity class
 additionally exposes its proven readonly thread-safe members and unrestricted
-methods; selected members still require a nested main placement. In both cases
-the worker's retain is released back on main. Async isolated functions do not
-auto-hop yet; callers use `await on thread.main`.
+methods; selected members are reached through awaited hops to main. In both
+cases the worker's retain is released back on main.
 
 Foreign declarations carry the same FIIR affinity fact. Explicit Clang
 `swift_attr("@UIActor")` and `swift_attr("@MainActor")` metadata maps
@@ -2411,68 +2407,42 @@ storing the native identity and is visible in editor hover. It changes
 compile-time placement and transfer legality, not the native ABI or call
 sequence.
 
-The runtime executes placement blocks through structured task frames.
-Cleanup-free Copy values and owned `String` snapshots may be inferred;
-ownership-bearing lexical captures use explicit `in`, `inout`, or `move`
-contracts. A synchronous `thread.spawn`
-closure can create a structured child with `task on thread.main` without
-becoming async itself. OS-thread exit and Z-task completion are distinct, so an
-async main task awaiting that worker suspends rather than blocking main. Darwin
-publishes cross-thread children through a protected inbound queue and wakes a
-`CFRunLoopSource`; Windows message-loop and Linux toolkit/event-loop adapters
-remain platform-runtime work behind the same `thread.main` capability. An
-executor-isolated Z class may cross a native worker as an opaque retained
-pointer. The worker cannot inspect, alias, return, copy, or destroy it; a nested
-main placement borrows it, and worker cleanup posts the release to the owning
-executor. This permits a main-isolated Z presenter to store Objective-C fields
-without declaring that presenter generally thread-safe. Raw Objective-C
-identity, mutable captures, cross-executor borrows, and broader native-owner
-transfer remain later capture-contract tiers.
-An `async` worker closure may instead `await on thread.main`; after the placed
-operation finishes, its continuation is enqueued back onto the private worker
+The runtime executes hops through structured task frames. Arguments cross as
+their parameters take them: values copy or move, and `in` and `inout` lend the
+caller's storage until the call is joined. A synchronous `thread.spawn`
+closure can create a structured child with `task` on a `@thread(main)` callee
+without becoming async itself. OS-thread exit and Z-task completion are
+distinct, so an async main task awaiting that worker suspends rather than
+blocking main. Darwin publishes cross-thread children through a protected
+inbound queue and wakes a `CFRunLoopSource`; Windows message-loop and Linux
+toolkit/event-loop adapters remain platform-runtime work behind the same
+`thread.main` capability. An executor-isolated Z class may cross a native
+worker as an opaque retained pointer. The worker cannot inspect, alias, return,
+copy, or destroy it; a hopped call borrows it on main, and worker cleanup posts
+the release to the owning executor. This permits a main-isolated Z presenter to
+store Objective-C fields without declaring that presenter generally
+thread-safe. Raw Objective-C identity, mutable captures, cross-executor
+borrows, and broader native-owner transfer remain later capture-contract tiers.
+An `async` worker closure may instead `await` a `@thread(main)` callee; after
+the call finishes, its continuation is enqueued back onto the private worker
 executor. Detailed semantics and lowering order live in
 [`docs/executor-placement.md`](docs/executor-placement.md).
 
-The source contract for placed-block captures is a contextual `using` clause
-after the executor expression:
-
-```z
-const task = task on thread.main
-  using (in config, inout value, move buffer)
-  : i32 throws WorkError {
-    value += config.increment;
-    consume(move buffer);
-    select value;
-  };
-```
-
-A committed follow-up makes placement orthogonal to a direct function call:
+The callee's parameters are the capability boundary:
 
 ```z
 const loading = task load(model);
 const value = try await refresh(inout state);
 ```
 
-The callee's argument list is already the capability boundary, so direct placed
-calls do not repeat those arguments in `using`. Placement blocks retain
-`using (...)` for lexical captures and multi-statement anonymous operations.
-This direct-call spelling is executable. Async callees reuse their original
-task frame, so placement does not create `Task<Task<T, E>>`; synchronous
-nonthrowing calls use a minimal one-shot placed frame. Throwing synchronous
-direct calls still require an async adapter until synchronous `try` lowering is
-available inside task frames.
-
-The executor configures the target; `using (...)` declares access to existing
-bindings. Its entries reuse the ordinary `in`, `inout`, and `move` capabilities
-without repeating types. Cleanup-free recursively Copy captures and owned
-String snapshots may remain inferred private snapshots. `out` is reserved until
-child-task initialization has sound failure, cancellation, and
-definite-assignment semantics. A borrowed
-capture remains unavailable to conflicting parent access until the task is
-actually joined, explicitly or by the enclosing `async scope`; cancellation
-request alone does not end the loan. A moved binding remains consumed unless
-the task explicitly returns ownership. This capture tier is executable for
-`thread.main` placement blocks; future pool targets reuse the same contract.
+Async callees reuse their original task frame, so a hop does not create
+`Task<Task<T, E>>`; synchronous nonthrowing calls use a minimal one-shot placed
+frame. Throwing synchronous calls still require an async adapter until
+synchronous `try` lowering is available inside task frames. A borrowed argument
+remains unavailable to conflicting parent access until the task is actually
+joined, explicitly or by the enclosing `async scope`; cancellation request alone
+does not end the loan. A moved argument remains consumed unless the task
+explicitly returns ownership.
 
 The error contract is the same as local `task`: a worker closure
 declared `(): T throws E` produces `Task<T, E>`, `try await` propagates `E`, and
@@ -2625,7 +2595,7 @@ operations, not the default cross-platform architecture. The eventual syntax
 must preserve that DRY module shape without introducing textual preprocessing.
 
 Interop is bidirectional. Z modules use ordinary `export` for source-module
-visibility and the accepted `export c function` qualifier for implementations
+visibility and the accepted `@abi(c)` attribute for implementations
 that deliberately enter the global C ABI:
 
 ```z
@@ -2639,8 +2609,8 @@ The source name is initially the exact C symbol. The compiler must reject
 cross-module collisions rather than silently module-mangling public ABI names.
 Its implemented value tier accepts ABI-stable scalars, owned UTF-8 `String`
 inputs, borrowed read-only `Slice<u8>` inputs, checked by-value
-`c struct` records, and payload-free `c enum Name: integerType` values; emits a
-public wrapper plus a C/C++-compatible header; validates enum inputs from C; and
+`@abi(c)` struct records, and payload-free `@abi(c)` `enum Name: integerType`
+values; emits a public wrapper plus a C/C++-compatible header; validates enum inputs from C; and
 rejects generics, errors, async, affinity, and Z-owned representations at the
 source declaration. Static-library output and a handwritten strict-C consumer
 prove that boundary before general slices, projected errors, owned results,

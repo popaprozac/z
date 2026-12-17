@@ -150,7 +150,7 @@ values are not implicitly converted; comparing `u32` and `i32` bindings still
 requires an explicit numeric conversion. Failure messages preserve the full
 signed or unsigned value, including 64-bit bounds.
 
-A test that uses main-thread code says so with `on thread.main`:
+A test that uses main-thread code says so with `@thread(main)`:
 
 ```z
 import { expect } from "std/test";
@@ -167,11 +167,11 @@ test "the greeting" {
 }
 ```
 
-Its body is then main-thread code, like a function declared `on thread.main`,
+Its body is then main-thread code, like a `@thread(main)` function,
 so it may construct main-thread classes and call main-thread functions and
 callables. Without it, such a call is rejected (`Z0711`). The runner calls
-every test on the process main thread. `on thread.main` is the only executor
-a test accepts, and only the native compiler parses it; frozen Stage 0 does
+every test on the process main thread. `main` is the only thread a test
+accepts, and only the native compiler parses it; frozen Stage 0 does
 not.
 
 Expectation failures preserve deterministic cleanup, return an internal owned

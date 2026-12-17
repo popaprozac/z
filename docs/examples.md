@@ -51,8 +51,8 @@ smoke programs.
 | Framework composition | [`zapp-skeleton`](../examples/applications/zapp-skeleton) | A user-owned Application API with synchronized global lookup, mutex-backed worker state, bounded ARC alias exclusivity, async dedicated-thread work, and explicit delivery back to `thread.main` |
 | AppKit framework composition | [`zapp-appkit`](../examples/applications/zapp-appkit) | Real AppKit identity plus one mutable-build/deeply-readonly handler router shared by a target/action callback and native worker, with a payload-matching route-context factory that transports the mixed-affinity ARC root without weakening main-only members |
 | Scoped shared state | [`mutex-state.zs`](../examples/language/ownership/mutex-state.zs) | A deployment coordinator whose counters are protected by `Mutex<T>` through non-escaping `in` and `inout` critical-section closures |
-| Concurrent handler router | [`thread-any-callables.zs`](../examples/language/concurrency/thread-any-callables.zs) | `on thread.any` named and capturing handlers, a frozen function-valued Map, atomic closure ownership, deeply readonly ARC publication, and native-worker invocation |
-| Main-isolated stored operations | [`thread-main-callables.zs`](../examples/language/concurrency/thread-main-callables.zs) | `on thread.main` callable aliases, main-isolated captures, aggregate lifecycle affinity, checked invocation, and safe adaptation from `thread.any` |
+| Concurrent handler router | [`thread-any-callables.zs`](../examples/language/concurrency/thread-any-callables.zs) | `@thread(any)` named and capturing handlers, a frozen function-valued Map, atomic closure ownership, deeply readonly ARC publication, and native-worker invocation |
+| Main-isolated stored operations | [`thread-main-callables.zs`](../examples/language/concurrency/thread-main-callables.zs) | `@thread(main)` callable aliases, main-isolated captures, aggregate lifecycle affinity, checked invocation, and safe adaptation from `@thread(any)` |
 | Application walkthrough | [`document-workspace`](../examples/applications/document-workspace) | A native document model combining modules, errors, arrays, named enums, optional views, mutation, and deterministic cleanup |
 | Collection pressure test | [`project-index`](../examples/applications/project-index) | Borrowed Map lookups, owned snapshots, dirty-path Sets, typed IO errors, and an unchanged dense-to-hashed benchmark |
 | Self-hosting groundwork | [`source-stager`](../examples/applications/source-stager) | File IO, owned argv, typed OS failures, and direct no-shell child launch |
@@ -86,7 +86,7 @@ bun run z run examples/language/control-flow/result.zs
 
 | Boundary | Example | Notes |
 | --- | --- | --- |
-| Z library called from C | [`z-export`](../examples/interop/c/z-export) | Scalar, `c struct`, and fixed-representation `c enum` exports; generated guarded header/static archive; ordinary Z-to-Z calls; and a handwritten strict-C consumer |
+| Z library called from C | [`z-export`](../examples/interop/c/z-export) | Scalar, `@abi(c)` struct, and fixed-representation `@abi(c)` enum exports; generated guarded header/static archive; ordinary Z-to-Z calls; and a handwritten strict-C consumer |
 | Z runtime embedded by C | [`z-runtime-export`](../examples/interop/c/z-runtime-export) | A main-bound `Once` root owned by generated initialize/shutdown, pthread retrieval and `Mutex` mutation through exported calls, rejected main-only access, deterministic `busy` teardown, and exactly-once `deinit` |
 | Shared Z library called from C | [`z-shared-export`](../examples/interop/c/z-shared-export) | The same checked C export boundary published as a host-native dynamic library plus generated header |
 | Selective C import | [`selective-import.zs`](../examples/interop/c/selective-import.zs) | Header declarations with local aliases |
@@ -94,7 +94,7 @@ bun run z run examples/language/control-flow/result.zs
 | C enum conversion | [`foreign-enum-conversion.zs`](../examples/interop/c/foreign-enum-conversion.zs) | Explicit nominal-enum extraction through checked integer construction |
 | C union output | [`native-union.zs`](../examples/interop/c/native-union.zs) | ABI-preserving `out` initialization plus checked borrowed matching over contracted tag and payload members |
 | C scalar pointers | [`scalar-pointers.zs`](../examples/interop/c/scalar-pointers.zs) | `.zd`-checked `in`, `inout`, and definitely initialized `out` scalar storage |
-| Raw native boundary | [`native-boundary.zs`](../examples/interop/raw/native-boundary.zs) | Isolated anonymous C helper with `in` / `inout` / `out`, definite output initialization, and a whole-function `= raw c` body |
+| Raw native boundary | [`native-boundary.zs`](../examples/interop/raw/native-boundary.zs) | `@raw(c)` functions with value, `in`, `inout`, `out`, and `cstring` parameters, and definite output initialization |
 | C pointers | [`foreign-pointers.zs`](../examples/interop/c/foreign-pointers.zs), [`foreign-handle.zs`](../examples/interop/c/foreign-handle.zs) | Borrowed and owned `.zd` contracts |
 | Z declaration contract | [`declared-handle.zs`](../examples/interop/c/declared-handle.zs), [`declared-handle.h.zd`](../examples/interop/c/declared-handle.h.zd) | Adjacent `.zd` capabilities, niche-backed `Option.fromNullable`, borrowed/consuming match, and `deinit` release |
 | C callbacks | [`callbacks.zs`](../examples/interop/c/callbacks.zs), [`callbacks.h.zd`](../examples/interop/c/callbacks.h.zd) | `.zd` call-only borrowing plus escaping ownership, named context/release pairing, and caller-thread guarantees |

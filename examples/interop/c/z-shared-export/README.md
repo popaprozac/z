@@ -1,6 +1,6 @@
 # Calling a shared Z library from C
 
-This project uses the same checked `export c` boundary as the static-library
+This project uses the same checked `@abi(c)` boundary as the static-library
 example while selecting a dynamically linked artifact in `z.json`:
 
 ```json
