@@ -2173,7 +2173,7 @@ test("surfaces Once imports, aliases, members, and inferred lifetimes in the edi
         mainFile,
         source.indexOf("initialize") + 1,
       )?.contents.value ?? "",
-      /initialize\(move value: Application\): OnceLifetime<Application>.*thread\.main/s,
+      /@thread\(main\) initialize\(move value: Application\): OnceLifetime<Application>/,
     );
     assert.match(
       hover(

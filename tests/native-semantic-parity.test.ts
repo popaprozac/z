@@ -761,7 +761,8 @@ test("places inline and cold functions in both compilers and rejects marks with 
     [`inline cold function both(): i32 { return 1; }
       function main(): i32 { return both() - 1; }`, /a function cannot be both `inline` and `cold`/],
     ["inline function main(): i32 { return 0; }", /`main` cannot be inline/],
-    [`export c inline function answer(): i32 { return 42; }
+    [`@abi(c)
+      export inline function answer(): i32 { return 42; }
       function main(): i32 { return 0; }`, /a C-exported function cannot be inline; C calls it by its symbol/],
   ] as const) {
     rejects(source, message);

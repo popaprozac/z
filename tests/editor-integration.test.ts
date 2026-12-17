@@ -259,7 +259,7 @@ test("keeps service-style callable registries clean across diagnostics, hover, c
 
     const someOffset = services.indexOf("some(handler)") + 2;
     const someHover = hover(services, servicesFile, someOffset)?.contents.value ?? "";
-    assert.match(someHover, /Option<.*Invocation.*Outcome.*thread\.any>\.some/s);
+    assert.match(someHover, /Option<@thread\(any\) .*Invocation.*Outcome>\.some/s);
     assert.doesNotMatch(someHover, /__z_/);
 
     const freezeOffset = services.indexOf("freeze(move this)") + 2;
@@ -280,7 +280,7 @@ test("keeps service-style callable registries clean across diagnostics, hover, c
     const completionOffset = completionSource.indexOf("this.handlers.") + "this.handlers.".length;
     const getCompletion = completions(completionSource, servicesFile, completionOffset)
       .find((item) => item.label === "get");
-    assert.match(getCompletion?.detail ?? "", /Invocation.*Outcome.*thread\.any/s);
+    assert.match(getCompletion?.detail ?? "", /@thread\(any\) .*Invocation.*Outcome/s);
     assert.doesNotMatch(getCompletion?.detail ?? "", /__z_/);
 
     const contractTokens = decodeSemanticTokens(semanticTokens(contract, contractFile).data);
