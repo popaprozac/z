@@ -76,6 +76,24 @@ uses `select` to provide its value. If necessary, either form schedules the
 operation on `main`, suspends the current task, and resumes with its value. It
 does not expose a task handle because the operation is immediately awaited.
 
+When the callee itself runs on `main` (a `@thread(main)` function or method, a
+main-only C or Objective-C function, or a `@thread(main)` function value), an
+off-main async caller writes the plain `await f(...)` or `task f(...)`, and the
+callee decides where it runs. This awaited hop evaluates its arguments on the
+calling thread, in order, before it hops; only the call itself runs on `main`.
+An argument that needs `main` hops on its own:
+
+```z
+await show(await readWindowTitle(window)); // two hops
+```
+
+`await show(readWindowTitle(window))` from another thread is an error (Z0711):
+`readWindowTitle` would run on the caller. Each argument crosses as its
+parameter takes it, so its type must be able to cross threads; an `in` or
+`inout` argument lends the caller's storage, which waits for the hop. The
+placed form `await on thread.main f(...)` evaluates the arguments on `main` as
+well.
+
 If the current task is already proven to run on `main`, the implementation may
 take a zero-hop fast path. `await on thread.main` does not promise an event-loop
 yield; `await scheduler.yield()` explicitly cooperates with the current
@@ -657,7 +675,7 @@ function main(): i32 on thread.main {
 Construction and invocation require main proof, and storing the callable gives
 the containing aggregate main lifecycle affinity. The qualifier schedules
 nothing by itself: an off-main async caller writes `await operation()` or
-`task operation()`, the placed call on thread.main, as for a named
+`task operation()`, which hops only the call to thread.main, as for a named
 `@thread(main)` function. The native compiler lifts such a call when a local,
 parameter, or capture names the value; one held in a field or element is
 rejected (Z0700). An `on thread.any` callable may satisfy this destination, but
