@@ -9714,6 +9714,7 @@ function inferExpressionNodeKind(
           }
           none => {}
         }
+        evidence.functionValueReads.add(node.offset);
         return move callableType;
       }
       none => {}
