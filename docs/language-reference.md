@@ -1361,7 +1361,7 @@ Objective-C reference `T | null`, or a fallback `T` when there is none:
 ```zs
 const port = config.port ?? 8080;               // port: Option<u16>; gives u16
 const name = session?.displayName ?? "guest";   // view String
-const greeting: String = saved ?? "guest";      // saved: Foundation.NSString | null
+console.log(`Hello ${saved ?? "guest"}`);       // saved: Foundation.NSString | null
 ```
 
 The left side is evaluated once, and the fallback only when the left side is

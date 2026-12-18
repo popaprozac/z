@@ -29,9 +29,7 @@ function avatar(present: boolean, in spare: Foundation.NSObject): Foundation.NSO
 function main(): i32 {
   const missing = saved(false);
   const found = saved(true);
-  const greeting: String = missing ?? "guest";
-  const name: String = found ?? "guest";
-  console.log(`Hello ${greeting} and ${name}`);
+  console.log(`Hello ${missing ?? "guest"} and ${found ?? "guest"}`);
   const first: String = missing ?? found ?? "nobody";
   const last: String = missing ?? missing ?? "nobody";
   console.log(`names ${first} ${last}`);
