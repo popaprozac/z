@@ -66,6 +66,7 @@ export enum TokenKind {
   rightBracket,
   colon,
   question,
+  questionQuestion,
   comma,
   semicolon,
   dot,
@@ -242,6 +243,7 @@ function pairedSymbolKind(first: u8, second: u8): Option<TokenKind> {
   if (first == 62 && second == 61) return Option.some(TokenKind.greaterEqual);
   if (first == 38 && second == 38) return Option.some(TokenKind.andAnd);
   if (first == 124 && second == 124) return Option.some(TokenKind.orOr);
+  if (first == 63 && second == 63) return Option.some(TokenKind.questionQuestion);
   if (first == 60 && second == 60) return Option.some(TokenKind.shiftLeft);
   if (first == 62 && second == 62) return Option.some(TokenKind.shiftRight);
   return Option.none;
@@ -862,6 +864,7 @@ export function tokenKindName(kind: TokenKind): String {
     rightBracket => "rightBracket";
     colon => "colon";
     question => "question";
+    questionQuestion => "questionQuestion";
     comma => "comma";
     semicolon => "semicolon";
     dot => "dot";

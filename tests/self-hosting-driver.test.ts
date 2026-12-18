@@ -3642,6 +3642,63 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.doesNotMatch(result.stderr, /internal compiler error/, body);
     }
   }
+  // `??` gives the left side's payload, or its fallback only when there is
+  // none. Stage 0 does not parse it, so the native output is recorded.
+  const fallbackRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-nullish-fallback.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(fallbackRun.status, 0, fallbackRun.stderr);
+  assert.equal(fallbackRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "port 8080 3000", "kept 3000", "lookup 443 80", "nick ada anon 3", "stored spare",
+    "fallback ran for owned", "owned! made true", "took spare part", "tried loaded true unloaded",
+    "chain second last", "numbers 3000",
+    "label main none", "nickname acct anon", "session port 7 80", "account main guest unnamed",
+    "badge pinned fallback", "local local local", "fallback ran for fresh", "issued issued fresh",
+    "chain pinned", "released unused", "card carded", "clicked", "noop", "watch fallback",
+    "unwatched pinned", "sent true true", "released carded", "released fresh", "released issued",
+    "released local", "released fallback", "released pinned", "",
+  ].join("\n"));
+  // It does not mix with `||` or `&&` unparenthesized, its fallback has the
+  // payload's type, a lent result's fallback outlives it, and the owner of a
+  // lent result cannot change while the result is live.
+  const fallbackProgram = (body: string) => `
+    function made(present: boolean): Option<String> {
+      if (present) return Option.some("made");
+      return Option<String>.none;
+    }
+    function name(): String { return \`n \${1}\`; }
+    function parse(): i32 throws String { return 4; }
+    function main(): i32 throws String {
+      ${body}
+      return 0;
+    }
+  `;
+  const fallbackRejects: [string, RegExp][] = [
+    ["const number: Option<i32> = Option.none; const c = number ?? 1 || true;",
+      /`\?\?` cannot be mixed with `\|\|` or `&&` without parentheses; parenthesize one side of `\|\|`/],
+    ["const flag: Option<boolean> = Option.none; const c = true && flag ?? false;",
+      /`\?\?` cannot be mixed with `\|\|` or `&&` without parentheses; parenthesize one side of `\?\?`/],
+    ["const number: Option<i32> = Option.none; const c = number ?? \"nope\";", /expected i32, found String/],
+    ["const n = 3; const c = n ?? 4;",
+      /`\?\?` needs an Option or a nullable Objective-C reference on its left, found i32/],
+    ["const nick: Option<String> = Option.none; const shown = nick ?? name();",
+      /error\[Z0206\]: `\?\?` lends a stored payload here, so its fallback must outlive the result/],
+    ["let nick: Option<String> = Option.some(\"ada\"); const shown = nick ?? \"anon\"; nick = Option<String>.none; const n = shown.byteLength;",
+      /cannot mutate "nick" while view "shown" is live/],
+    ["const nick: Option<String> = Option.some(\"ada\"); const shown = nick ?? \"anon\"; const taken = made(false) ?? shown;",
+      /`\?\?` takes the payload its left side made, so its fallback must be an owned String too, found view String/],
+    ["const number: Option<i32> = Option.none; const c = number ?? try parse();",
+      /error\[Z1000\]: a `\?\?` fallback with `try`, `await`, `task`, or a value-producing block is not executable/],
+  ];
+  const fallbackReject = resolve(directory, "nullish-reject.zs");
+  for (const [body, message] of fallbackRejects) {
+    writeFileSync(fallbackReject, fallbackProgram(body));
+    const result = spawnSync(driver, ["check", fallbackReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, body);
+    assert.match(result.stderr, /nullish-reject\.zs:\d+:\d+:/, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
+  }
   // A view that a method returns is tied to its receiver, and a function's
   // own view results may be returned where their owner outlives the call.
   // Stage 0 rejects a view method that forwards another's result or returns
@@ -4032,6 +4089,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.bind: one adapter answers both weak protocol properties until the
       // binding is released, then both read nil.
       ["tests/fixtures/native-objc-bind.zs", "3 7 -1 false\n"],
+      // `??` on a nullable NSString gives the string, or the fallback for nil,
+      // and on an Option of an Objective-C object it shares the payload.
+      ["tests/fixtures/native-objc-nullish-fallback.zs",
+        "Hello guest and ada\nnames ada nobody\navatar true false true false false true false true\n"],
       // A non-null NSString template part is its UTF-8 bytes, stored, a
       // message result, narrowed, and among other values, as in Stage 0.
       ["tests/fixtures/native-objc-string-templates.zs", [
