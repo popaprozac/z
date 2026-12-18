@@ -4299,6 +4299,11 @@ import console from "std/console";
 console.log(`answer=${answer}`);
 ```
 
+`${...}` accepts the values console formats: numbers, booleans, `String` and
+`view String`, `cstring` (its bytes up to the NUL, or `null`), and Z structs,
+enums, classes, `Option`/`Result`, and arrays or Slices of them. On Apple
+targets a non-null `NSString` part is copied in as its UTF-8 bytes.
+
 String storage operations name their unit explicitly:
 
 ```z

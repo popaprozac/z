@@ -4029,6 +4029,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.bind: one adapter answers both weak protocol properties until the
       // binding is released, then both read nil.
       ["tests/fixtures/native-objc-bind.zs", "3 7 -1 false\n"],
+      // A non-null NSString template part is its UTF-8 bytes, stored, a
+      // message result, narrowed, and among other values, as in Stage 0.
+      ["tests/fixtures/native-objc-string-templates.zs", [
+        "stored=héllo empty=[]", "temporary=héllo wörld property=HÉLLO", "narrowed=maybe",
+        "count=3 héllo/HÉLLO! ok=true ratio=0.5", "total=9890 closure=HÉLLO", "",
+      ].join("\n")],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -4054,6 +4060,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(requiredBlockCheck.stderr.includes(
       `${requiredBlock}:4:25: error: expected (value0: i32) => void, found null`,
     ), requiredBlockCheck.stderr);
+    // A nullable NSString template part is not written natively until it is
+    // narrowed; Stage 0 writes `null` for nil.
+    const nullableTemplate = resolve(directory, "nullable-nsstring-template.zs");
+    writeFileSync(nullableTemplate, [
+      'import Foundation from "Foundation/Foundation.h";',
+      "function label(): Foundation.NSString | null { return null; }",
+      "function main(): i32 {",
+      "  const text = `value=${label()}`;",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const nullableTemplateCheck = spawnSync(driver, ["check", nullableTemplate], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(nullableTemplateCheck.status, 1, nullableTemplateCheck.stderr);
+    assert.ok(nullableTemplateCheck.stderr.includes(
+      `${nullableTemplate}:4:30: error[Z1000]: template interpolation of "Foundation.NSString | null" is not executable in the native compiler yet`,
+    ), nullableTemplateCheck.stderr);
     // objc.action checks the literal against declared actions at compile time.
     const actionTypo = resolve(directory, "action-typo.zs");
     for (const [argument, message] of [
@@ -5630,7 +5655,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
       column: 24,
       marker: "^^^^^",
       code: "Z1000",
-      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64',
+      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, f64, and non-null NSString',
     },
   ] as const;
   for (const boundary of nativeLoweringBoundaries) {

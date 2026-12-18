@@ -34,6 +34,7 @@ import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLoc
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
+import { isNativeObjectiveCStringType } from "./semantic-expression-types.zs";
 import {
   ModuleFunctionSignature,
   ModuleGraph,
@@ -2645,6 +2646,9 @@ function validateNativeExpressionTree(
           );
         }
         const actualType = transparentTypeName(graph.modules, moduleIndex, interpolationType);
+        // A non-null NSString is copied out as a fresh String the template
+        // frees; ARC releases a temporary one, so it needs no storage.
+        if (isNativeObjectiveCStringType(graph.modules, moduleIndex, actualType)) continue;
         // A struct, enum, class, or collection is written by a generated
         // function that reads it in place, so one that owns storage has to
         // be in storage: a temporary would have no owner to release it.
@@ -2679,7 +2683,7 @@ function validateNativeExpressionTree(
           throw loweringBoundary(
             path,
             "Z1000",
-            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64`,
+            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, f64, and non-null NSString`,
             tree.nodes[child].line,
             tree.nodes[child].column,
             length
