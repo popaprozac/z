@@ -4092,6 +4092,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.bind: one adapter answers both weak protocol properties until the
       // binding is released, then both read nil.
       ["tests/fixtures/native-objc-bind.zs", "3 7 -1 false\n"],
+      // A stored Option of an Objective-C object or protocol value, read,
+      // passed, returned, copied, captured, matched, and replaced while a
+      // reader holds it. A read copied the payload without retaining it, so
+      // both holders released it.
+      ["tests/fixtures/native-objc-option-reads.zs", [
+        "reads 1 1 2 true true true 2", "passes 3 3 3 3 1", "returns 3 true true 1", "captures 4 4 4 1",
+        "cleared 5 -1 1", "replaced 5 6 7 3", "matches 8 8 8 8 true 1", "protocol 9 9 9 1", "kept 9 9 1",
+        "after 0", "",
+      ].join("\n")],
       // `??` on a nullable NSString gives the string, or the fallback for nil,
       // and on an Option of an Objective-C object it shares the payload.
       ["tests/fixtures/native-objc-nullish-fallback.zs",

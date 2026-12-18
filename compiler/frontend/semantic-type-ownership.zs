@@ -1313,9 +1313,10 @@ export function typeMovesOnOwnedUse(
   return typeHasCleanup(modules, moduleIndex, typeName, visiting);
 }
 
-// An Option of a shared value (an ARC class, a Weak, a function value, or a
-// sending channel endpoint) is shared like what it holds: reading, passing,
-// or matching a stored one retains or lends it instead of moving it.
+// An Option of a shared value (an ARC class, an Objective-C reference, a
+// Weak, a function value, or a sending channel endpoint) is shared like what
+// it holds: reading, passing, or matching a stored one retains or lends it
+// instead of moving it.
 export function typeIsSharedOption(
   in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
 ): boolean {
@@ -1331,7 +1332,10 @@ export function typeIsSharedOption(
 function optionPayloadIsShared(
   in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
 ): boolean {
-  if (typeIsClassSymbol(modules, moduleIndex, typeName)) return true;
+  if (
+    typeIsClassSymbol(modules, moduleIndex, typeName)
+    || typeIsNativeObjCReference(modules, moduleIndex, typeName)
+  ) return true;
   const actual = transparentTypeName(modules, moduleIndex, typeName);
   if (
     stringStartsWith(actual, "Weak<")

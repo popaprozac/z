@@ -28136,8 +28136,8 @@ function loweredTypeCopiesByRetain(
   if (type.kind == LoweredTypeKind.enumType) {
     match (loweredEnumIndex(program, type.name)) {
       some(index) => {
-        const payload = optionSharedPayloadName(program.enums[index]);
-        return payload.byteLength > 0;
+        const retain = optionSharedPayloadRetain(program.enums[index]);
+        return retain.byteLength > 0;
       }
       none => {}
     }
@@ -30159,20 +30159,23 @@ function appendMapRuntime(
   }
 }
 
-// The shared value (class, Weak, function value, or sending channel
-// endpoint) an `__z_Option_` enum holds, or "" for any other enum.
-function optionSharedPayloadName(in declaration: LoweredEnum): String {
+// The function that retains the shared value (class, Objective-C reference,
+// Weak, function value, or sending channel endpoint) an `__z_Option_` enum
+// holds, or "" for any other enum.
+function optionSharedPayloadRetain(in declaration: LoweredEnum): String {
   if (!stringStartsWith(declaration.name, "__z_Option_")) return "";
   for (const variant of declaration.variants) {
     if (variant.name != "some") continue;
     match (in variant.payload) {
       some(type) => {
+        // An Objective-C payload is held by a manual reference.
+        if (type.kind == LoweredTypeKind.foreignObjCType) return "z_stage1_objc_owned_copy";
         if (type.kind == LoweredTypeKind.classType
           || type.kind == LoweredTypeKind.weakType
-          || type.kind == LoweredTypeKind.functionType) return copy type.name;
+          || type.kind == LoweredTypeKind.functionType) return `Z_${type.name}_retain`;
         if (type.kind == LoweredTypeKind.channelEndpointType) {
           const kind = channelIdentityKind(type.name);
-          if (channelKindRetains(kind)) return copy type.name;
+          if (channelKindRetains(kind)) return `Z_${type.name}_retain`;
         }
       }
       none => {}
@@ -33366,8 +33369,8 @@ function emitLoweredC(
       output.append(declaration.name);
       output.append(" *self);\n");
     }
-    const sharedPayload = optionSharedPayloadName(declaration);
-    if (sharedPayload.byteLength > 0) {
+    const sharedPayloadRetain = optionSharedPayloadRetain(declaration);
+    if (sharedPayloadRetain.byteLength > 0) {
       output.append(`static inline __attribute__((unused)) Z_${declaration.name} Z_${declaration.name}_retain(Z_${declaration.name} value);\n`);
     }
   }
@@ -34115,10 +34118,10 @@ function emitLoweredC(
   }
   for (const declaration of program.enums) {
     // An Option of a shared value is shared like that value: retain its payload.
-    const sharedPayload = optionSharedPayloadName(declaration);
-    if (sharedPayload.byteLength > 0) {
+    const sharedPayloadRetain = optionSharedPayloadRetain(declaration);
+    if (sharedPayloadRetain.byteLength > 0) {
       output.append(`static inline __attribute__((unused)) Z_${declaration.name} Z_${declaration.name}_retain(Z_${declaration.name} value) {\n`);
-      output.append(`  if (value.tag == Z_${declaration.name}Tag_some) value.payload.some = Z_${sharedPayload}_retain(value.payload.some);\n  return value;\n}\n\n`);
+      output.append(`  if (value.tag == Z_${declaration.name}Tag_some) value.payload.some = ${sharedPayloadRetain}(value.payload.some);\n  return value;\n}\n\n`);
     }
   }
   for (const declaration of program.enums) {

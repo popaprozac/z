@@ -1252,13 +1252,13 @@ already supplies the `none` default. Native Z values remain non-null:
 `Option<T>` is Z optionality, while `T | null` primarily represents honest
 nullable foreign values.
 
-An `Option` of an ARC class, a `Weak<T>`, a function value, or a sending
-channel endpoint (`Sender<T>`, `SyncSender<T>`) is shared like the value it
-holds (native compiler only). Reading, passing, plainly spreading, or capturing
-a stored one retains its payload, and matching a field or element by value
-lends the payload in place; the source stays usable and every holder releases
-its own reference. A by-value match on a local still consumes it. `copy` still
-does not apply, and `move value` still transfers:
+An `Option` of an ARC class, an Objective-C reference, a `Weak<T>`, a function
+value, or a sending channel endpoint (`Sender<T>`, `SyncSender<T>`) is shared
+like the value it holds (native compiler only). Reading, passing, plainly
+spreading, or capturing a stored one retains its payload, and matching a field
+or element by value lends the payload in place; the source stays usable and
+every holder releases its own reference. A by-value match on a local still
+consumes it. `copy` still does not apply, and `move value` still transfers:
 
 ```zs
 struct Panel {
@@ -1271,6 +1271,9 @@ const badge = panel.badge;      // shares the Label when present
 const again = Panel({ ...panel });
 show(panel.badge);              // by value: retains for the call
 ```
+
+A struct that holds an Objective-C reference, directly or in an `Option`,
+cannot be spread.
 
 Stage 0 treats `Option<T>` as a unique owner for every `T`: it rejects these
 reads with `Z0204` and requires `match (in panel.badge)`, `panel.badge?.member`,
@@ -2655,8 +2658,8 @@ The compiler currently synthesizes recursive copies for `String`, fixed and
 growable arrays, and Z structs/enums whose entire value graph is copyable.
 Cleanup-free values use their ordinary value copy. A `.zd` native value must
 explicitly declare `copy`. A value that ordinary assignment shares (an ARC
-class or Objective-C identity, an `Option` of an ARC class, a `Weak<T>`, a
-function value, or a sending channel endpoint) is copied by sharing it the same
+class or Objective-C identity, an `Option` of either, a `Weak<T>`, a function
+value, or a sending channel endpoint) is copied by sharing it the same
 way: `copy` retains the identity and never deep-clones the object. A struct,
 array, or generic `T` that holds one is therefore copyable, and its copy refers
 to the same objects. A receiving channel endpoint and other uniquely owned
