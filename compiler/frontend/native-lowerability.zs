@@ -34,6 +34,7 @@ import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLoc
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
+import { isNativeObjectiveCStringType } from "./semantic-expression-types.zs";
 import {
   ModuleFunctionSignature,
   ModuleGraph,
@@ -2645,6 +2646,22 @@ function validateNativeExpressionTree(
           );
         }
         const actualType = transparentTypeName(graph.modules, moduleIndex, interpolationType);
+        // A non-null NSString is copied out as a fresh String the template
+        // frees; ARC releases a temporary one, so it needs no storage.
+        if (isNativeObjectiveCStringType(graph.modules, moduleIndex, actualType)) continue;
+        // A nullable one is narrowed first, so nil never reaches the text.
+        const nonNullType = nullableTargetType(actualType);
+        if (isNativeObjectiveCStringType(graph.modules, moduleIndex, nonNullType)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            "Z0401",
+            path,
+            `template interpolation of "${interpolationType}" requires a non-null value; narrow it with a != null check first`,
+            tree.nodes[child].line,
+            tree.nodes[child].column,
+            1
+          );
+        }
         // A struct, enum, class, or collection is written by a generated
         // function that reads it in place, so one that owns storage has to
         // be in storage: a temporary would have no owner to release it.
@@ -2679,7 +2696,7 @@ function validateNativeExpressionTree(
           throw loweringBoundary(
             path,
             "Z1000",
-            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64`,
+            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, f64, and non-null NSString`,
             tree.nodes[child].line,
             tree.nodes[child].column,
             length
@@ -4006,6 +4023,9 @@ function nativeYieldFrameStorageSupported(
   return match (in symbol.typeSignature) {
     some(signature) => {
       if (signature.foreignKind.byteLength != 0) return false;
+      // A class value in a frame is a counted reference; its fields stay in
+      // the instance, so they need no frame storage of their own.
+      if (symbol.kind == ModuleSymbolKind.classSymbol) return true;
       let next = copy visiting;
       next.push(identity);
       for (const field of signature.fields) {
