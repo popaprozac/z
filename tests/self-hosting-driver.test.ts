@@ -4063,8 +4063,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(requiredBlockCheck.stderr.includes(
       `${requiredBlock}:4:25: error: expected (value0: i32) => void, found null`,
     ), requiredBlockCheck.stderr);
-    // A nullable NSString template part is not written natively until it is
-    // narrowed; Stage 0 writes `null` for nil.
+    // A nullable NSString template part must be narrowed first, so nil never
+    // reaches the text; Stage 0 writes `null` for nil.
     const nullableTemplate = resolve(directory, "nullable-nsstring-template.zs");
     writeFileSync(nullableTemplate, [
       'import Foundation from "Foundation/Foundation.h";',
@@ -4080,7 +4080,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     });
     assert.equal(nullableTemplateCheck.status, 1, nullableTemplateCheck.stderr);
     assert.ok(nullableTemplateCheck.stderr.includes(
-      `${nullableTemplate}:4:30: error[Z1000]: template interpolation of "Foundation.NSString | null" is not executable in the native compiler yet`,
+      `${nullableTemplate}:4:30: error[Z0401]: template interpolation of "Foundation.NSString | null" requires a non-null value; narrow it with a != null check first`,
     ), nullableTemplateCheck.stderr);
     // Z Notes builds natively, and its headless smokes match Stage 0.
     const notes = resolve(projectRoot, "examples/applications/z-notes");

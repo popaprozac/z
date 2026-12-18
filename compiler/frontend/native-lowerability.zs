@@ -2649,6 +2649,19 @@ function validateNativeExpressionTree(
         // A non-null NSString is copied out as a fresh String the template
         // frees; ARC releases a temporary one, so it needs no storage.
         if (isNativeObjectiveCStringType(graph.modules, moduleIndex, actualType)) continue;
+        // A nullable one is narrowed first, so nil never reaches the text.
+        const nonNullType = nullableTargetType(actualType);
+        if (isNativeObjectiveCStringType(graph.modules, moduleIndex, nonNullType)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            "Z0401",
+            path,
+            `template interpolation of "${interpolationType}" requires a non-null value; narrow it with a != null check first`,
+            tree.nodes[child].line,
+            tree.nodes[child].column,
+            1
+          );
+        }
         // A struct, enum, class, or collection is written by a generated
         // function that reads it in place, so one that owns storage has to
         // be in storage: a temporary would have no owner to release it.
