@@ -5326,7 +5326,9 @@ function fallbackRunsAheadNode(in tree: ExpressionTree, index: usize): usize {
 // payload with cleanup is lent, as `?.` lends one: the result is a view tied
 // to the left side's owner, so the fallback must outlive it too (a literal or
 // a stored value). A payload the left side made is taken, so the fallback
-// must then be owned as well.
+// must then be owned as well. A shared identity (a class, an Objective-C
+// object, a Weak, a function value, or a sending channel endpoint) is shared
+// as a plain read shares it: the result is an owned reference either way.
 function inferFallbackExpressionType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -5342,6 +5344,7 @@ function inferFallbackExpressionType(
   const fallbackNode = tree.nodes[index].children[1];
   let payload = "";
   let nullableReference = false;
+  let shared = false;
   if (left.byteLength > 0) {
     let optionType = transparentTypeName(modules, moduleIndex, left);
     if (stringStartsWith(optionType, "view ")) {
@@ -5352,6 +5355,7 @@ function inferFallbackExpressionType(
       some(found) => payload = copy found;
       none => {}
     }
+    shared = typeIsSharedOption(modules, moduleIndex, optionType);
     const target = nullableTargetType(optionType);
     if (payload.byteLength == 0 && target.byteLength > 0
       && typeIsNativeObjCReference(modules, moduleIndex, target)) {
@@ -5376,19 +5380,17 @@ function inferFallbackExpressionType(
   let owner = "";
   if (payloadView) owner = storedViewOwnerForExpression(bindings, tree, leftNode);
   if (cleanup) {
-    if (typeIsClassReference(module, modules, moduleIndex, payloadValue)
-      || typeIsNativeObjCReference(modules, moduleIndex, payloadValue)) {
-      throw codedModuleResolutionError(ModuleResolveErrorKind.unsupportedLowering, "Z1000", module.path,
-        `\`??\` on an Option of a reference (${payloadValue}) is not executable in the native compiler yet; match on it`,
-        tree.nodes[index].line, tree.nodes[index].column, 2);
-    }
+    if (typeIsNativeObjCReference(modules, moduleIndex, payloadValue)) shared = true;
     const leftRoot = expressionStorageRootName(tree, leftNode);
     const leftKind = tree.nodes[leftNode].kind;
     if (leftRoot.byteLength > 0) {
-      lent = true;
-      owner = expressionViewOrigin(bindings, tree.nodes[leftNode].offset);
-      if (owner.byteLength == 0) owner = valueBindingViewOwner(bindings, leftRoot);
-      if (owner.byteLength == 0) owner = copy leftRoot;
+      // A stored shared payload is retained, not lent.
+      if (!shared) {
+        lent = true;
+        owner = expressionViewOrigin(bindings, tree.nodes[leftNode].offset);
+        if (owner.byteLength == 0) owner = valueBindingViewOwner(bindings, leftRoot);
+        if (owner.byteLength == 0) owner = copy leftRoot;
+      }
     } else if (leftKind == ExpressionKind.memberExpression || leftKind == ExpressionKind.indexExpression) {
       throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
         "`??` cannot lend or take a payload with cleanup from a field of a temporary; bind the temporary first",

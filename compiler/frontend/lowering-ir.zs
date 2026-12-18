@@ -353,10 +353,13 @@ export enum LoweredExpressionKind {
   optionalChain,
   // `left ?? fallback`. Children: the left side, then the fallback, which
   // runs only when the left side has no payload. Labels: the left side's
-  // form ("option" with a tag, "view-option" a pointer to the payload, or a
-  // nullable Objective-C "reference"); its C type; whether the result is
-  // the payload's "value" or, for a lent payload, a view "pointer"; and how
-  // the fallback gives that ("value", its "address", or a view "pointer").
+  // form ("option" with a tag, "view-option" a pointer to the payload, a
+  // nullable Objective-C "reference", or an Option of an Objective-C object
+  // whose payload is read in place, "objc-borrow", or taken, "objc-take");
+  // its C type; whether the result is the payload's "value" or, for a lent
+  // payload, a view "pointer"; how the fallback gives that ("value", its
+  // "address", or a view "pointer"); and the Objective-C payload type ("" for
+  // the other forms).
   optionalFallback,
   optionFromNullable,
   directCall,
@@ -14472,16 +14475,27 @@ function lowerOptionalFallback(
   if (nullableTarget.byteLength > 0) form = "reference";
   else if (stringStartsWith(sourceType.name, "__z_NicheViewOption_")) form = "view-option";
   const pointer = isPointerViewTypeName(resultTypeName);
+  const valueType = try lowerModuleTypeName(program, importedTypes, valueTypeName);
+  let objectiveCPayload = "";
+  if (form == "option" && valueType.kind == LoweredTypeKind.foreignObjCType) {
+    // ARC retains an Objective-C payload wherever the result is stored, so a
+    // stored left side is read in place and one the left side made gives up
+    // its own reference.
+    objectiveCPayload = copy valueType.name;
+    form = expressionBorrowsStoredReference(tree, leftInput) ? "objc-borrow" : "objc-take";
+  }
   let source = try lowerExpression(program, importedTypes, evidence, tree, leftInput, inout output);
   let fallback = try lowerExpressionExpected(program, importedTypes, evidence, tree, fallbackInput,
     valueTypeName, inout output);
-  if (!pointer && form == "option") {
+  if (!pointer && (form == "option" || form == "objc-take")) {
     // A taken payload leaves the left side, so a `try` or `match` result
-    // lowering holds in a local is not destroyed after the move.
+    // lowering holds in a local is not destroyed after the move. A stored
+    // shared payload (a class, Weak, function value, or sending endpoint) is
+    // retained instead, as a plain read retains it.
     source = wrapOwnedStorageType(program, importedTypes, tree, leftInput, sourceType, source, inout output);
     // An owned fallback moves into the result only when it is chosen, as a
     // conditional arm does, so a named one keeps a live flag for its cleanup.
-    const valueType = try lowerModuleTypeName(program, importedTypes, valueTypeName);
+    // A stored shared fallback is retained.
     fallback = wrapOwnedStorageType(program, importedTypes, tree, fallbackInput, valueType, fallback, inout output);
   }
   let fallbackForm = "value";
@@ -14502,6 +14516,7 @@ function lowerOptionalFallback(
   labels.push(copy sourceType.name);
   labels.push(pointer ? "pointer" : "value");
   labels.push(move fallbackForm);
+  labels.push(move objectiveCPayload);
   let children = Array<usize>();
   children.push(source);
   children.push(fallback);

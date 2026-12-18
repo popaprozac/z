@@ -8894,14 +8894,16 @@ function appendOptionalChain(
 // `left ?? fallback` (LoweredExpressionKind.optionalFallback names its
 // children and labels). The left side is evaluated once into a local; the
 // fallback, with its own borrowed temporaries, runs only when that local has
-// no payload. A lent payload is read in place, so the result is a view.
+// no payload. A lent payload is read in place, so the result is a view. An
+// Objective-C payload is read in place or taken from a made Option, and ARC
+// retains it where the result is stored.
 function appendOptionalFallback(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   index: usize
 ): void throws String {
   const expression = view declaration.expressions[index];
-  if (expression.children.length != 2 || expression.labels.length != 4) {
+  if (expression.children.length != 2 || expression.labels.length != 5) {
     throw "native C emission received a malformed `??`";
   }
   const source = expression.children[0];
@@ -8921,7 +8923,11 @@ function appendOptionalFallback(
     try appendExpression(inout output, declaration, source);
     output.append("; ");
     if (form == "option") output.append(`${sourceName}.tag == Z_${sourceType}Tag_some ? ${sourceName}.payload.some : `);
-    else if (form == "view-option" && pointer) output.append(`${sourceName} != NULL ? ${sourceName} : `);
+    else if (form == "objc-borrow" || form == "objc-take") {
+      const payloadType = try cType(LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: copy expression.labels[4] }));
+      const access = form == "objc-take" ? "z_stage1_objc_take" : "z_stage1_objc_borrow";
+      output.append(`${sourceName}.tag == Z_${sourceType}Tag_some ? (${payloadType})${access}(&${sourceName}.payload.some) : `);
+    } else if (form == "view-option" && pointer) output.append(`${sourceName} != NULL ? ${sourceName} : `);
     else if (form == "view-option") output.append(`${sourceName} != NULL ? *${sourceName} : `);
     else output.append(`${sourceName} != nil ? ${sourceName} : `);
   }

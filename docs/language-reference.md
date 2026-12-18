@@ -1384,10 +1384,22 @@ const shown = nick ?? "anon";            // view String, tied to nick
 const loaded = load() ?? loadDefault();  // String; loadDefault() runs only when load() gives none
 ```
 
+An `Option` of a shared identity (an ARC class, an Objective-C object, a
+`Weak<T>`, a function value, or a `Sender<T>` or `SyncSender<T>`) gives a
+shared reference, as a plain read does. A stored payload or fallback is
+retained and its source stays usable; a payload or fallback the expression
+made is taken. Either way the result is an ordinary owned reference that can
+be stored, returned, or outlive the source:
+
+```zs
+const badge = panel.badge ?? placeholder;  // Label; panel.badge keeps its own reference
+const onClick = options.onClick ?? noop;   // () => void
+```
+
 `??` is native-only: Stage 0 does not parse it. The native compiler does not
 yet run a fallback that holds `try`, `await`, `task`, or a value-producing
-block (`if`, `match`, a loop, `unsafe`), nor `??` on an `Option` of a class or
-Objective-C reference (located `Z1000`); match on the left side instead.
+block such as `if`, `match`, a loop, or `unsafe` (located `Z1000`); match on
+the left side instead.
 
 `class` declares an ARC-managed reference type with identity. Construction uses
 `new`; copying a class reference shares the instance:

@@ -3649,7 +3649,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "port 8080 3000", "kept 3000", "lookup 443 80", "nick ada anon 3", "stored spare",
     "fallback ran for owned", "owned! made true", "took spare part", "tried loaded true unloaded",
     "chain second last", "numbers 3000",
-    "label main none", "nickname acct anon", "session port 7 80", "account main guest unnamed", "",
+    "label main none", "nickname acct anon", "session port 7 80", "account main guest unnamed",
+    "badge pinned fallback", "local local local", "fallback ran for fresh", "issued issued fresh",
+    "chain pinned", "released unused", "card carded", "clicked", "noop", "watch fallback",
+    "unwatched pinned", "sent true true", "released carded", "released fresh", "released issued",
+    "released local", "released fallback", "released pinned", "",
   ].join("\n"));
   // It does not mix with `||` or `&&` unparenthesized, its fallback has the
   // payload's type, a lent result's fallback outlives it, and the owner of a
@@ -3661,7 +3665,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     }
     function name(): String { return \`n \${1}\`; }
     function parse(): i32 throws String { return 4; }
-    class Label { text: String; }
     function main(): i32 throws String {
       ${body}
       return 0;
@@ -3683,8 +3686,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       /`\?\?` takes the payload its left side made, so its fallback must be an owned String too, found view String/],
     ["const number: Option<i32> = Option.none; const c = number ?? try parse();",
       /error\[Z1000\]: a `\?\?` fallback with `try`, `await`, `task`, or a value-producing block is not executable/],
-    ["const label: Option<Label> = Option.none; const spare = new Label({ text: \"x\" }); const shown = label ?? spare;",
-      /error\[Z1000\]: `\?\?` on an Option of a reference \(Label\) is not executable/],
   ];
   const fallbackReject = resolve(directory, "nullish-reject.zs");
   for (const [body, message] of fallbackRejects) {
@@ -4085,8 +4086,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.bind: one adapter answers both weak protocol properties until the
       // binding is released, then both read nil.
       ["tests/fixtures/native-objc-bind.zs", "3 7 -1 false\n"],
-      // `??` on a nullable NSString gives the string, or the fallback for nil.
-      ["tests/fixtures/native-objc-nullish-fallback.zs", "Hello guest and ada\nnames ada nobody\n"],
+      // `??` on a nullable NSString gives the string, or the fallback for nil,
+      // and on an Option of an Objective-C object it shares the payload.
+      ["tests/fixtures/native-objc-nullish-fallback.zs",
+        "Hello guest and ada\nnames ada nobody\navatar true false true false false true false true\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
