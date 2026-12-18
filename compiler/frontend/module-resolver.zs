@@ -326,6 +326,7 @@ import {
   ModuleResolveErrorKind,
   ModuleSemanticEvidence,
   ModuleSource,
+  ModuleStructLiteralResolution,
   ModuleSymbol,
   ModuleSymbolKind,
   ModuleTypeParameterConstraint,
@@ -3660,6 +3661,49 @@ function inferContextualObjectExpressionNode(
     none => {}
   }
   return constructed;
+}
+
+// A checked `Type({ ... })` of a struct, for program metadata: the struct,
+// its type arguments, and each written entry's checked type.
+function recordStructLiteral(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in location: ModuleSymbolLocation,
+  in constructed: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  let typeArguments = Array<String>();
+  match (genericTypeShape(constructed)) {
+    some(generic) => {
+      for (const argument of generic.arguments) {
+        typeArguments.push(copy argument);
+      }
+    }
+    none => {}
+  }
+  let entryTypes = Array<String>();
+  const object = tree.nodes[index].children[1];
+  for (const label of tree.nodes[object].labels) {
+    if (label == "...") {
+      entryTypes.push(copy constructed);
+      continue;
+    }
+    match (aggregateFieldShape(modules, moduleIndex, constructed, label)) {
+      some(field) => entryTypes.push(copy field.typeName);
+      none => entryTypes.push("");
+    }
+  }
+  evidence.structLiterals.push(ModuleStructLiteralResolution({
+    offset: tree.nodes[index].offset,
+    line: tree.nodes[index].line,
+    column: tree.nodes[index].column,
+    targetModuleIndex: location.moduleIndex,
+    targetSymbolIndex: location.symbolIndex,
+    typeArguments,
+    entryTypes,
+  }));
 }
 
 function inferMatchExpressionNodeType(
@@ -13045,6 +13089,7 @@ function inferExpressionNodeKind(
             inout evidence
           );
           if (contextual.byteLength > 0) {
+            recordStructLiteral(modules, moduleIndex, tree, index, location, contextual, inout evidence);
             const storedViewOwner = expressionViewOrigin(
               bindings,
               tree.nodes[children[1]].offset

@@ -27,11 +27,19 @@ z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 ```
 
 `metadata` emits versioned compiler-owned JSON for tools that need checked
-public symbols and resolved public call sites. Literal call arguments remain
-literal evidence, while non-literals retain only their checked Z type. The
-artifact is framework-neutral: consumers such as Zapp interpret their own
-public builder calls without teaching the Z compiler about services or scanning
-source text.
+public symbols, resolved public call sites (`calls`), and struct literal sites
+(`structLiterals`). A struct literal is listed when its struct is exported,
+wherever it is written; its `fields` are the fields it writes that are public,
+in source order, and a leading `...source` spread appears as a `spread` entry.
+Fields left to their defaults are absent. Literal call arguments and field
+values remain literal evidence, while non-literals retain only their checked Z
+type. A call's `offset`, `line`, and `column` are its opening parenthesis (the
+`new` keyword for a constructor call), and a struct literal's are the `(` of
+`Type({ ... })`; `end` is the offset just past the closing `)`. A call or
+literal written inside another one's parentheses is its own entry, so a
+consumer attributes it by span containment. The artifact is framework-neutral:
+consumers such as Zapp interpret their own public builder calls and literals
+without teaching the Z compiler about services or scanning source text.
 
 This is still narrower than the Stage-0 compiler in language and foreign
 coverage even though it already has a more artifact-oriented command surface.
