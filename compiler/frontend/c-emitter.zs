@@ -16652,7 +16652,13 @@ function appendFunction(
     output.append("  z_stage1_process_argv = argv;\n");
   }
   if (declaration.name == "main" && programUsesExecutorHop(program)) {
-    output.append("  z_stage1_async_main_executor_start();\n");
+    // Work posted to main also wakes the host's loop (the main queue on
+    // Apple, a message-only window on Windows, a descriptor on Linux), so it
+    // runs while main is inside a loop the program handed the thread to. An
+    // async `main` drives main's executor itself, and a loop inside one of
+    // its polls runs no main work, so it attaches none: wakes and timers
+    // nothing services would only slow main's own polls.
+    output.append("  z_stage1_async_main_executor_start();\n  z_stage1_async_host_attach_main(z_stage1_main_executor);\n");
   }
   if (declaration.rawLanguage.byteLength > 0) {
     output.append("#line ");
@@ -19726,10 +19732,6 @@ function appendAsyncCallableRuntime(
     output.append(`static __attribute__((unused)) void z_stage1_async_main_executor_start(void) {
   if (z_stage1_main_executor != NULL) return;
   z_stage1_async_executor_init_external(&z_stage1_main_executor_storage);
-  // Work posted to main also wakes the host's loop (the main queue on Apple,
-  // a message-only window on Windows, a descriptor on Linux), so it runs
-  // while main is inside a loop the program handed the thread to.
-  z_stage1_async_host_attach_main(&z_stage1_main_executor_storage);
 #if defined(_WIN32)
   z_stage1_main_thread = GetCurrentThreadId();
 #else

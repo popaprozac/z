@@ -696,8 +696,10 @@ descriptor. It must run on the main thread. Inside a poll of main's executor,
 such as a nested loop a main-thread task opened for a modal dialog, it runs
 nothing, as a main-queue block nested in another does on macOS; main's work
 resumes when that poll returns. `thread.mainWakeDescriptor(): Option<i32>` is
-`none` off Linux, where the platform wakes the loop itself. Using either
-function gives the program a main executor.
+`none` off Linux, where the platform wakes the loop itself, and in a program
+whose `main` is async: that `main` drives main's executor itself, and a loop it
+runs is inside one of its polls, so native `z` wakes no host loop for it. Using
+either function gives the program a main executor.
 
 These are runtime adapters behind the same `thread.main` semantics, not
 source-language forks.
