@@ -3660,22 +3660,33 @@ function inferContextualObjectExpressionNode(
       tree.nodes[index].column, constructed, inout evidence);
     none => {}
   }
+  recordStructLiteral(modules, moduleIndex, tree, index, constructed, inout evidence);
   return constructed;
 }
 
-// A checked `Type({ ... })` of a struct, for program metadata: the struct,
-// its type arguments, and each written entry's checked type.
+// A checked struct literal, for program metadata: the struct, its type
+// arguments, and each written entry's checked type, under the literal's `{`.
+// A named `Type({ ... })` moves it to its `(` (anchorStructLiteralAtCall).
 function recordStructLiteral(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  index: usize,
-  in location: ModuleSymbolLocation,
+  objectIndex: usize,
   in constructed: String,
   inout evidence: ModuleSemanticEvidence
 ): void {
+  const structType = transparentTypeName(modules, moduleIndex, constructed);
+  const location = match (inferredTypeSymbolLocation(modules, moduleIndex, structType)) {
+    some(found) => found;
+    none => ModuleSymbolLocation({ moduleIndex: modules.length, symbolIndex: 0 });
+  };
+  if (
+    location.moduleIndex >= modules.length
+    || modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      != ModuleSymbolKind.structSymbol
+  ) return;
   let typeArguments = Array<String>();
-  match (genericTypeShape(constructed)) {
+  match (genericTypeShape(structType)) {
     some(generic) => {
       for (const argument of generic.arguments) {
         typeArguments.push(copy argument);
@@ -3684,26 +3695,40 @@ function recordStructLiteral(
     none => {}
   }
   let entryTypes = Array<String>();
-  const object = tree.nodes[index].children[1];
-  for (const label of tree.nodes[object].labels) {
+  for (const label of tree.nodes[objectIndex].labels) {
     if (label == "...") {
-      entryTypes.push(copy constructed);
+      entryTypes.push(copy structType);
       continue;
     }
-    match (aggregateFieldShape(modules, moduleIndex, constructed, label)) {
+    match (aggregateFieldShape(modules, moduleIndex, structType, label)) {
       some(field) => entryTypes.push(copy field.typeName);
       none => entryTypes.push("");
     }
   }
   evidence.structLiterals.push(ModuleStructLiteralResolution({
-    offset: tree.nodes[index].offset,
-    line: tree.nodes[index].line,
-    column: tree.nodes[index].column,
+    offset: tree.nodes[objectIndex].offset,
+    line: tree.nodes[objectIndex].line,
+    column: tree.nodes[objectIndex].column,
     targetModuleIndex: location.moduleIndex,
     targetSymbolIndex: location.symbolIndex,
     typeArguments,
     entryTypes,
   }));
+}
+
+// A named `Type({ ... })` is one site anchored at its `(`, as a call is; its
+// object was just recorded under its `{`.
+function anchorStructLiteralAtCall(
+  in tree: ExpressionTree,
+  callIndex: usize,
+  objectIndex: usize,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  const count = evidence.structLiterals.length;
+  if (count == 0 || evidence.structLiterals[count - 1].offset != tree.nodes[objectIndex].offset) return;
+  evidence.structLiterals[count - 1].offset = tree.nodes[callIndex].offset;
+  evidence.structLiterals[count - 1].line = tree.nodes[callIndex].line;
+  evidence.structLiterals[count - 1].column = tree.nodes[callIndex].column;
 }
 
 function inferMatchExpressionNodeType(
@@ -12973,8 +12998,10 @@ function inferExpressionNodeKind(
         throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
           "Utf8Error construction requires one object literal", node.line, node.column);
       }
-      return try inferContextualObjectExpressionNode(module, modules, moduleIndex, arena, tree,
+      const utf8Error = try inferContextualObjectExpressionNode(module, modules, moduleIndex, arena, tree,
         children[1], constructionType, inout bindings, inout evidence);
+      anchorStructLiteralAtCall(tree, index, children[1], inout evidence);
+      return utf8Error;
     }
     const constructionLocation = authoredConstructionType == constructionType
       ? typeSymbolLocation(modules, moduleIndex, constructionType)
@@ -13089,7 +13116,7 @@ function inferExpressionNodeKind(
             inout evidence
           );
           if (contextual.byteLength > 0) {
-            recordStructLiteral(modules, moduleIndex, tree, index, location, contextual, inout evidence);
+            anchorStructLiteralAtCall(tree, index, children[1], inout evidence);
             const storedViewOwner = expressionViewOrigin(
               bindings,
               tree.nodes[children[1]].offset

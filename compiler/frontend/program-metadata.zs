@@ -416,10 +416,39 @@ function structLiteralFields(
   return output.finish();
 }
 
+// A struct literal is anchored at the `(` of a named `Type({ ... })`, or at
+// the `{` of a literal whose type comes from its context.
+function structLiteralInTree(
+  in tree: ExpressionTree,
+  in site: MetadataSite
+): Option<CallSyntax> {
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    const node = view tree.nodes[index];
+    if (node.offset == site.offset) {
+      if (node.kind == ExpressionKind.objectExpression) {
+        return Option.some(CallSyntax({
+          arguments: structLiteralFields(tree, index, site),
+          end: node.endOffset,
+        }));
+      }
+      if (node.kind == ExpressionKind.callExpression && node.children.length == 2) {
+        return Option.some(CallSyntax({
+          arguments: structLiteralFields(tree, node.children[1], site),
+          end: node.endOffset,
+        }));
+      }
+    }
+    index = index + 1;
+  }
+  return Option<CallSyntax>.none;
+}
+
 function callArgumentsInTree(
   in tree: ExpressionTree,
   in site: MetadataSite
 ): Option<CallSyntax> {
+  if (site.structLiteral) return structLiteralInTree(tree, site);
   for (const node of tree.nodes) {
     if (
       (
@@ -428,12 +457,6 @@ function callArgumentsInTree(
       )
       || node.offset != site.offset
     ) continue;
-    if (site.structLiteral) {
-      return Option.some(CallSyntax({
-        arguments: structLiteralFields(tree, node.children[1], site),
-        end: node.endOffset,
-      }));
-    }
     let output = TextBuffer();
     output.append("[");
     const firstArgument: usize = node.kind == ExpressionKind.callExpression

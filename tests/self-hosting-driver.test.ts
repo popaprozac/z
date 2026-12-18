@@ -5213,11 +5213,12 @@ test("reports struct literal sites in native program metadata", () => {
     typeArguments: string[];
     fields: unknown[];
   };
+  type Call = { offset: number; end: number; target: { name: string }; arguments: unknown[] };
   const document = JSON.parse(metadata.stdout) as {
-    modules: Array<{ path: string; structLiterals: Literal[] }>;
+    modules: Array<{ path: string; calls: Call[]; structLiterals: Literal[] }>;
   };
-  // Each literal as its source span from `(` through `)`, its struct, and
-  // its written public fields.
+  // Each literal as its source span, from the `(` of `Type({ ... })` or the
+  // `{` of a contextual literal, its struct, and its written public fields.
   const sites = (path: string) => {
     const source = readFileSync(path, "utf8");
     const literals = document.modules.find((module) => module.path === path)!.structLiterals;
@@ -5280,7 +5281,53 @@ test("reports struct literal sites in native program metadata", () => {
       typeArguments: ["boolean"],
       fields: [{ name: "value", kind: "boolean", type: "boolean", value: true }],
     },
+    {
+      text: `({
+    name: "nested",
+    signals: Array<Signal>(),
+    commands: Array<Command>(),
+    options: { retries: 3 },
+  })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { name: "name", kind: "string", type: "String", value: "nested" },
+        { name: "signals", kind: "other", type: "Array<Signal>" },
+        { name: "commands", kind: "other", type: "Array<Command>" },
+        { name: "options", kind: "other", type: "Option<Options>" },
+      ],
+    },
+    ...[
+      ["{ retries: 3 }", "retries", "3"],
+      ["{ retries: 1 }", "retries", "1"],
+      ["{}"],
+      ["{ retries: 2 }", "retries", "2"],
+      ["{ verbose: true }", "verbose", true],
+      ["{ retries: 5 }", "retries", "5"],
+    ].map(([text, name, value]) => ({
+      text,
+      symbol: "Options",
+      typeArguments: [],
+      fields: name === undefined ? [] : [typeof value === "boolean"
+        ? { name, kind: "boolean", type: "boolean", value }
+        : { name, kind: "number", type: "i32", value }],
+    })),
   ]);
+  // A contextual literal sits inside the call or literal that holds it.
+  const mainSource = readFileSync(main, "utf8");
+  const mainMetadata = document.modules.find((module) => module.path === main)!;
+  const literalAt = (text: string) => mainMetadata.structLiterals.find((literal) => (
+    mainSource.slice(literal.offset, literal.end) === text
+  ))!;
+  const configureCall = mainMetadata.calls.find((call) => call.target.name === "configure")!;
+  assert.deepEqual(configureCall.arguments, [{ kind: "other", type: "Options" }]);
+  const argument = literalAt("{ retries: 1 }");
+  assert.ok(configureCall.offset < argument.offset && argument.end <= configureCall.end);
+  const nestedBridge = mainMetadata.structLiterals.find((literal) => (
+    mainSource.startsWith('({\n    name: "nested"', literal.offset)
+  ))!;
+  const nestedOptions = literalAt("{ retries: 3 }");
+  assert.ok(nestedBridge.offset < nestedOptions.offset && nestedOptions.end <= nestedBridge.end);
   // Literals in the struct's own module count; its private field and the
   // unexported struct do not.
   assert.deepEqual(sites(bridges), [
@@ -5289,6 +5336,12 @@ test("reports struct literal sites in native program metadata", () => {
       symbol: "Signal",
       typeArguments: [],
       fields: [{ name: "name", kind: "other", type: "String" }],
+    },
+    {
+      text: "{ verbose: false }",
+      symbol: "Options",
+      typeArguments: [],
+      fields: [{ name: "verbose", kind: "boolean", type: "boolean", value: false }],
     },
     {
       text: `({

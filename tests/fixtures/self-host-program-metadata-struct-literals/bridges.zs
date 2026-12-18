@@ -11,10 +11,24 @@ export struct Command {
   enabled: boolean = true;
 }
 
+export struct Options {
+  retries: i32 = 3;
+  verbose: boolean = false;
+}
+
+export function configure(options: Options): i32 {
+  return options.retries;
+}
+
+export function quiet(): Options {
+  return { verbose: false };
+}
+
 export struct Bridge {
   name: String;
   signals: Array<Signal>;
   commands: Array<Command>;
+  options?: Options;
   retries: i32 = 3;
   private token: i32 = 0;
 

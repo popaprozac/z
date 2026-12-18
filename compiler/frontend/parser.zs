@@ -190,7 +190,8 @@ export struct ExpressionNode {
   offset: usize;
   line: usize;
   column: usize;
-  // A call or `new` expression: the offset just past its closing `)`.
+  // A call or `new` expression: the offset just past its closing `)`; an
+  // object literal: the offset just past its closing `}`.
   endOffset: usize = 0;
   syntheticPackageIdentity: String = "";
   // Set on a node lowering makes or retypes: its type, where no checker
@@ -2234,8 +2235,9 @@ function parsePrimaryTree(
       if (!takeIf(tokens, inout current, TokenKind.comma)) break;
       if (tokens[current].kind == TokenKind.rightBrace) break;
     }
+    const objectClose = tokens[current].offset;
     try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` after object fields");
-    return pushExpressionNode(
+    const created = pushExpressionNode(
       inout nodes,
       ExpressionKind.objectExpression,
       "",
@@ -2243,6 +2245,8 @@ function parsePrimaryTree(
       labels,
       start
     );
+    nodes[created].endOffset = objectClose + 1;
+    return created;
   }
   throw fail(start, `expected an expression, found ${start.text}`);
 }
