@@ -2948,6 +2948,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A closure's function-typed parameter passed on to a named function is
     // that local, not a module function (native stopped with an internal error).
     ["native-closure-parameter-function-values", "7 7! 7 7 7 5 9 8 7 1\n"],
+    // A closure's parameters and locals are scoped to it: a sibling closure,
+    // the enclosing function, and module names never type them, nor they
+    // those (native emitted C that called a function value directly).
+    ["native-closure-parameter-shadowing", "2 1 10 8 outer\n4 6 30 30 4\n6 p 16 s\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);

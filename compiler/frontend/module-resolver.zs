@@ -316,6 +316,7 @@ import {
   ModuleMatchSubjectType,
   ModuleOptionalAccessType,
   ModuleClosureCaptures,
+  ModuleClosureScope,
   ModuleDefaultArguments,
   ModuleObjCProtocolMethodResolution,
   ModuleObjCAdapterResolution,
@@ -1349,6 +1350,36 @@ function recordClosureCaptures(
     index = index + 1;
   }
   evidence.closureCaptures.push(ModuleClosureCaptures({ offset, names: copy captures }));
+}
+
+function recordClosureScope(
+  in tree: ExpressionTree,
+  index: usize,
+  in parameterTypes: Array<String>,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  let parameterNames = Array<String>();
+  for (const child of tree.nodes[index].children) {
+    if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) {
+      parameterNames.push(copy tree.nodes[child].value);
+    }
+  }
+  const entry = ModuleClosureScope({
+    offset: tree.nodes[index].offset,
+    endOffset: tree.nodes[index].endOffset,
+    parameterNames,
+    parameterTypes: copy parameterTypes,
+  });
+  let existing: usize = 0;
+  while (existing < evidence.closureScopes.length) {
+    if (evidence.closureScopes[existing].offset == entry.offset) break;
+    existing = existing + 1;
+  }
+  if (existing < evidence.closureScopes.length) {
+    evidence.closureScopes[existing] = move entry;
+  } else {
+    evidence.closureScopes.push(move entry);
+  }
 }
 
 function closureCaptureNames(
@@ -12400,6 +12431,7 @@ function inferExpressionNodeKind(
       }
       parameterIndex = parameterIndex + 1;
     }
+    recordClosureScope(tree, index, closureSignature.parameterTypes, inout evidence);
     addValueBinding(inout closureBindings, "__z_native_function_name", "closure");
     const closureSelectBinding = loopSelectTypeBindingName();
     const noSelectTarget = closedSelectTarget();

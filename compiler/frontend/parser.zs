@@ -190,7 +190,8 @@ export struct ExpressionNode {
   offset: usize;
   line: usize;
   column: usize;
-  // A call or `new` expression: the offset just past its closing `)`.
+  // A call or `new` expression: the offset just past its closing `)`. A
+  // closure: the offset of the first token after its body.
   endOffset: usize = 0;
   syntheticPackageIdentity: String = "";
   // Set on a node lowering makes or retypes: its type, where no checker
@@ -1838,7 +1839,7 @@ function parsePrimaryTree(
       );
       labels.push("block");
       labels.push(asynchronous ? "async" : "");
-      return pushExpressionNodeWithStatementsAndTypes(
+      const blockClosure = pushExpressionNodeWithStatementsAndTypes(
         inout nodes,
         ExpressionKind.closureExpression,
         captureMode,
@@ -1848,6 +1849,8 @@ function parsePrimaryTree(
         signatureTypes,
         start
       );
+      nodes[blockClosure].endOffset = tokens[current].offset;
+      return blockClosure;
     }
     const body = try parseConditionalTree(
       tokens,
@@ -1859,7 +1862,7 @@ function parsePrimaryTree(
     children.push(body);
     labels.push("expression");
     labels.push(asynchronous ? "async" : "");
-    return pushExpressionNodeWithTypes(
+    const closure = pushExpressionNodeWithTypes(
       inout nodes,
       ExpressionKind.closureExpression,
       captureMode,
@@ -1868,6 +1871,8 @@ function parsePrimaryTree(
       signatureTypes,
       start
     );
+    nodes[closure].endOffset = tokens[current].offset;
+    return closure;
   }
   if (start.kind == TokenKind.newKeyword) {
     current = current + 1;
