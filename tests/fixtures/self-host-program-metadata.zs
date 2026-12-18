@@ -20,6 +20,19 @@ export struct MetadataService {
 }
 
 @thread(main)
+export class MetadataHandlers {
+  render: @thread(main) () => String;
+  fallback: Option<@thread(main) () => i32>;
+
+  constructor(render: @thread(main) () => String) {
+    this.render = render;
+    this.fallback = Option<@thread(main) () => i32>.none;
+  }
+}
+
+export function attach(in run: @thread(main) (value: i32) => void): void {}
+
+@thread(main)
 export function register(
   name: String,
   service: MetadataService
