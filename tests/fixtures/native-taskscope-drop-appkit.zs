@@ -13,6 +13,14 @@ class Holder {
   constructor() { this.tasks = new TaskScope(); }
 }
 
+// The late job marks its run, so the stopper waits for it rather than for a
+// fixed time that a loaded machine can outlast.
+@thread(main)
+class Progress {
+  lateRan: boolean;
+  constructor() { this.lateRan = false; }
+}
+
 @thread(main)
 function stopApp(): void {
   const application = AppKit.NSApplication.sharedApplication;
@@ -42,7 +50,7 @@ function dropPending(): void {
 // finishing it drops the scope from inside the scope's own work. The long
 // job is cancelled then.
 @thread(main)
-function dropFromOwnJob(): void {
+function dropFromOwnJob(progress: Progress): void {
   const holder = new Holder();
   holder.tasks.schedule(thread.main, async move (): void => {
     await delay(120000);
@@ -54,8 +62,9 @@ function dropFromOwnJob(): void {
       return 7;
     });
     const value = await worker;
-    const late = holder.tasks.schedule(thread.main, (): void => {
+    const late = holder.tasks.schedule(thread.main, move (): void => {
       console.log("late job ran");
+      progress.lateRan = true;
     });
     if (late.accepted) console.log(`short job got ${value}`);
   });
@@ -64,10 +73,16 @@ function dropFromOwnJob(): void {
 function main(): i32 {
   dropPending();
   console.log("dropped");
-  dropFromOwnJob();
+  const progress = new Progress();
+  dropFromOwnJob(progress);
   const stopper = new TaskScope();
   stopper.schedule(thread.main, async move (): void => {
-    await delay(500);
+    // Bounded, so a late job that never runs fails the test instead of hanging it.
+    let waited = 0;
+    while (!progress.lateRan && waited < 3000) {
+      await delay(10);
+      waited = waited + 1;
+    }
     console.log("stopping");
     stopApp();
   });
