@@ -7204,6 +7204,10 @@ function appendExpression(
     try appendOptionalChain(inout output, declaration, index);
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
+    try appendOptionalFallback(inout output, declaration, index);
+    return;
+  }
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.optionFromNullable
@@ -8623,7 +8627,8 @@ function containsBorrowedTemporary(
     return closureBorrowsEnvironmentStorage(declaration, declaration.expressions[index].children[0]);
   }
   if (isLazyOperation(declaration, index)) return false;
-  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain
+    || declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
     return containsBorrowedTemporary(declaration, declaration.expressions[index].children[0]);
   }
   if (
@@ -8651,7 +8656,8 @@ function appendBorrowedTemporaryInitializers(
     return;
   }
   if (isLazyOperation(declaration, index)) return;
-  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain
+    || declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
     try appendBorrowedTemporaryInitializers(inout output, declaration, declaration.expressions[index].children[0], depth);
     return;
   }
@@ -8720,7 +8726,8 @@ function appendBorrowedTemporaryCleanups(
 ): void {
   if (isInlineBorrowedCallableTemporary(declaration, index)) return;
   if (isLazyOperation(declaration, index)) return;
-  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain
+    || declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
     appendBorrowedTemporaryCleanups(inout output, declaration, declaration.expressions[index].children[0], depth);
     return;
   }
@@ -8882,6 +8889,49 @@ function appendOptionalChain(
   if (sourceForm == "owned-temporary") output.append(`Z_${sourceType}_deinit(&${sourceName}_value); `);
   if (resultType.byteLength > 0) output.append(`${result}; `);
   output.append("})");
+}
+
+// `left ?? fallback` (LoweredExpressionKind.optionalFallback names its
+// children and labels). The left side is evaluated once into a local; the
+// fallback, with its own borrowed temporaries, runs only when that local has
+// no payload. A lent payload is read in place, so the result is a view.
+function appendOptionalFallback(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): void throws String {
+  const expression = view declaration.expressions[index];
+  if (expression.children.length != 2 || expression.labels.length != 4) {
+    throw "native C emission received a malformed `??`";
+  }
+  const source = expression.children[0];
+  const fallback = expression.children[1];
+  const form = view expression.labels[0];
+  const sourceType = view expression.labels[1];
+  const pointer = expression.labels[2] == "pointer";
+  const fallbackForm = view expression.labels[3];
+  const sourceName = `_z_stage1_fallback_source_${index}`;
+  output.append("({ ");
+  if (form == "option" && pointer) {
+    output.append(`Z_${sourceType} const * const ${sourceName} = `);
+    try appendAddressOf(inout output, declaration, source);
+    output.append(`; ${sourceName}->tag == Z_${sourceType}Tag_some ? &${sourceName}->payload.some : `);
+  } else {
+    output.append(`__auto_type ${sourceName} = `);
+    try appendExpression(inout output, declaration, source);
+    output.append("; ");
+    if (form == "option") output.append(`${sourceName}.tag == Z_${sourceType}Tag_some ? ${sourceName}.payload.some : `);
+    else if (form == "view-option" && pointer) output.append(`${sourceName} != NULL ? ${sourceName} : `);
+    else if (form == "view-option") output.append(`${sourceName} != NULL ? *${sourceName} : `);
+    else output.append(`${sourceName} != nil ? ${sourceName} : `);
+  }
+  if (fallbackForm == "address") {
+    if (containsBorrowedTemporary(declaration, fallback)) {
+      throw "native C emission cannot take the address of a `??` fallback with temporaries";
+    }
+    try appendAddressOf(inout output, declaration, fallback);
+  } else try appendScopedValue(inout output, declaration, fallback, "__auto_type");
+  output.append("; })");
 }
 
 function appendBranch(
@@ -10402,7 +10452,8 @@ function appendStatement(
         if (declaration.expressions[expression].kind == LoweredExpressionKind.borrowedTemporary
           // An optional access whose value the statement does not use.
           || (declaration.expressions[expression].kind == LoweredExpressionKind.optionalChain
-            && declaration.expressions[expression].value.byteLength > 0)) output.append("(void)");
+            && declaration.expressions[expression].value.byteLength > 0)
+          || declaration.expressions[expression].kind == LoweredExpressionKind.optionalFallback) output.append("(void)");
         try appendExpression(inout output, declaration, expression);
       }
       none => throw "native C emission received an empty expression statement";

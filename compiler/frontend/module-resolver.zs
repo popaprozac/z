@@ -5293,6 +5293,161 @@ function optionalReceiverPayloadType(in typeName: String): Option<String> {
   return Option<String>.none;
 }
 
+// A node in a `??` fallback that lowering runs ahead of its statement, which
+// would run the fallback when the left side has a payload; tree length if
+// there is none. A closure's body runs later, so it is not searched.
+function fallbackRunsAheadNode(in tree: ExpressionTree, index: usize): usize {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.closureExpression) return tree.nodes.length;
+  if (
+    kind == ExpressionKind.tryExpression
+    || kind == ExpressionKind.attemptExpression
+    || kind == ExpressionKind.awaitExpression
+    || kind == ExpressionKind.spawnExpression
+    || kind == ExpressionKind.matchExpression
+    || kind == ExpressionKind.ifExpression
+    || kind == ExpressionKind.whileExpression
+    || kind == ExpressionKind.forExpression
+    || kind == ExpressionKind.valueBlockExpression
+    || kind == ExpressionKind.unsafeExpression
+    || kind == ExpressionKind.asyncScopeExpression
+    || kind == ExpressionKind.executorPlacementExpression
+    || kind == ExpressionKind.executorOnExpression
+  ) return index;
+  for (const child of tree.nodes[index].children) {
+    const found = fallbackRunsAheadNode(tree, child);
+    if (found < tree.nodes.length) return found;
+  }
+  return tree.nodes.length;
+}
+
+// `left ?? fallback`: the payload of an Option or a nullable Objective-C
+// reference, or the fallback, which runs only when there is none. A stored
+// payload with cleanup is lent, as `?.` lends one: the result is a view tied
+// to the left side's owner, so the fallback must outlive it too (a literal or
+// a stored value). A payload the left side made is taken, so the fallback
+// must then be owned as well.
+function inferFallbackExpressionType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in left: String,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const leftNode = tree.nodes[index].children[0];
+  const fallbackNode = tree.nodes[index].children[1];
+  let payload = "";
+  let nullableReference = false;
+  if (left.byteLength > 0) {
+    let optionType = transparentTypeName(modules, moduleIndex, left);
+    if (stringStartsWith(optionType, "view ")) {
+      const viewed = optionType.copyBytes(5, optionType.byteLength);
+      optionType = transparentTypeName(modules, moduleIndex, viewed);
+    }
+    match (optionalReceiverPayloadType(optionType)) {
+      some(found) => payload = copy found;
+      none => {}
+    }
+    const target = nullableTargetType(optionType);
+    if (payload.byteLength == 0 && target.byteLength > 0
+      && typeIsNativeObjCReference(modules, moduleIndex, target)) {
+      payload = copy target;
+      nullableReference = true;
+    }
+    if (payload.byteLength == 0) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`??\` needs an Option or a nullable Objective-C reference on its left, found ${left}`,
+        tree.nodes[leftNode].line, tree.nodes[leftNode].column);
+    }
+  }
+  const payloadView = stringStartsWith(payload, "view ");
+  const payloadValue = payloadView ? payload.copyBytes(5, payload.byteLength) : copy payload;
+  let cleanupVisiting = Array<String>();
+  const valueCleanup = payload.byteLength > 0 && !nullableReference
+    && typeHasCleanup(modules, moduleIndex, payloadValue, cleanupVisiting);
+  const cleanup = valueCleanup && !payloadView;
+  // A view of a cleanup-free payload, such as a lookup's `Option<view i32>`,
+  // gives the value it looks at, as any scalar payload does.
+  let lent = payloadView && valueCleanup;
+  let owner = "";
+  if (payloadView) owner = storedViewOwnerForExpression(bindings, tree, leftNode);
+  if (cleanup) {
+    if (typeIsClassReference(module, modules, moduleIndex, payloadValue)
+      || typeIsNativeObjCReference(modules, moduleIndex, payloadValue)) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.unsupportedLowering, "Z1000", module.path,
+        `\`??\` on an Option of a reference (${payloadValue}) is not executable in the native compiler yet; match on it`,
+        tree.nodes[index].line, tree.nodes[index].column, 2);
+    }
+    const leftRoot = expressionStorageRootName(tree, leftNode);
+    const leftKind = tree.nodes[leftNode].kind;
+    if (leftRoot.byteLength > 0) {
+      lent = true;
+      owner = expressionViewOrigin(bindings, tree.nodes[leftNode].offset);
+      if (owner.byteLength == 0) owner = valueBindingViewOwner(bindings, leftRoot);
+      if (owner.byteLength == 0) owner = copy leftRoot;
+    } else if (leftKind == ExpressionKind.memberExpression || leftKind == ExpressionKind.indexExpression) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "`??` cannot lend or take a payload with cleanup from a field of a temporary; bind the temporary first",
+        tree.nodes[leftNode].line, tree.nodes[leftNode].column);
+    }
+  }
+  // The fallback runs only on one path, as a conditional's branch does.
+  const beforeFallback = copyValueBindings(bindings);
+  let fallbackBindings = copyValueBindings(bindings);
+  markRegionControlFlow(inout fallbackBindings, "branch");
+  const fallback = try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree, fallbackNode,
+    payloadValue, inout fallbackBindings, inout evidence);
+  try requireSettledExpressionType(module, tree, fallbackNode, fallback);
+  const ahead = fallbackRunsAheadNode(tree, fallbackNode);
+  if (ahead < tree.nodes.length) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.unsupportedLowering, "Z1000", module.path,
+      "a `??` fallback with `try`, `await`, `task`, or a value-producing block is not executable in the native compiler yet; match on the left side instead",
+      tree.nodes[ahead].line, tree.nodes[ahead].column, 1);
+  }
+  if (payload.byteLength > 0 && fallback.byteLength > 0) {
+    const fallbackView = stringStartsWith(fallback, "view ");
+    if (lent) {
+      const fallbackValue = fallbackView ? fallback.copyBytes(5, fallback.byteLength) : copy fallback;
+      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallbackValue);
+      if (tree.nodes[fallbackNode].kind != ExpressionKind.stringExpression) {
+        // The result may be the fallback, so its owner is the result's too.
+        const fallbackRoot = expressionStorageRootName(tree, fallbackNode);
+        if (!fallbackView && fallbackRoot.byteLength == 0) {
+          throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0206", module.path,
+            "`??` lends a stored payload here, so its fallback must outlive the result: use a literal or a stored value",
+            tree.nodes[fallbackNode].line, tree.nodes[fallbackNode].column, 1);
+        }
+        let fallbackOwner = storedViewOwnerForExpression(fallbackBindings, tree, fallbackNode);
+        if (fallbackOwner.byteLength == 0) fallbackOwner = copy fallbackRoot;
+        if (fallbackOwner.byteLength > 0) owner = appendIndependentViewOwner(owner, fallbackOwner);
+      }
+    } else {
+      if (fallbackView && cleanup) {
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `\`??\` takes the payload its left side made, so its fallback must be an owned ${payloadValue} too, found ${fallback}`,
+          tree.nodes[fallbackNode].line, tree.nodes[fallbackNode].column);
+      }
+      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallback);
+      try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, fallbackNode, payloadValue, false,
+        inout fallbackBindings);
+    }
+  }
+  mergeBindingFlowStates(inout bindings, beforeFallback, fallbackBindings);
+  try requireSettledRegionProvenance(module, bindings, tree.nodes[index].line, tree.nodes[index].column);
+  if (payload.byteLength == 0 || fallback.byteLength == 0) return "";
+  let result = copy payloadValue;
+  if (lent) result = `view ${payloadValue}`;
+  recordExpressionResolution(modules, moduleIndex, tree, leftNode, left, inout evidence);
+  recordExpressionResolution(modules, moduleIndex, tree, fallbackNode, fallback, inout evidence);
+  recordExpressionResolution(modules, moduleIndex, tree, index, result, inout evidence);
+  if (lent && owner.byteLength > 0) setExpressionViewOrigin(inout bindings, tree.nodes[index].offset, owner);
+  return result;
+}
+
 function requireNonnullableMemberReceiver(
   in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize,
   in tree: ExpressionTree, index: usize,
@@ -11169,6 +11324,10 @@ function inferExpressionNodeKind(
       ? try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree, children[0], operandContext, inout bindings, inout evidence)
       : try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
     try requireSettledExpressionType(module, tree, children[0], left);
+    if (value == "??") {
+      return try inferFallbackExpressionType(module, modules, moduleIndex, arena, tree, index, left,
+        inout bindings, inout evidence);
+    }
     if (value == "instanceof") {
       if (tree.nodes[children[0]].kind == ExpressionKind.identifierExpression) {
         const checkedName = identifierLookupName(tree.nodes[children[0]].value);
