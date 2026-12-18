@@ -4093,6 +4093,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // and on an Option of an Objective-C object it shares the payload.
       ["tests/fixtures/native-objc-nullish-fallback.zs",
         "Hello guest and ada\nnames ada nobody\navatar true false true false false true false true\n"],
+      // A generic Z class or struct over an imported Objective-C class or a
+      // Z subclass of one, stored, passed, returned, and replaced. Lowering
+      // took the argument for a Z class of its name, which clang refused.
+      // The counts are the tracked objects alive.
+      ["tests/fixtures/native-objc-generic-arguments.zs", [
+        "imported 1 2 2", "subclasses 6 12 3 2", "collections 2 37 4", "passes 18 30 9 10 2", "moved 30",
+        "replaces 11 12 14 3", "returned 15 true 1", "appkit 20 30 true", "after 0", "",
+      ].join("\n")],
       // A non-null NSString template part is its UTF-8 bytes, stored, a
       // message result, narrowed, and among other values, as in Stage 0.
       ["tests/fixtures/native-objc-string-templates.zs", [
