@@ -40636,10 +40636,19 @@ function appendOwnedStructArgumentTypes(
   inout types: Array<LoweredImportedType>
 ): void throws String {
   for (const use of genericStructUses) {
-    if (
-      use.consumerModuleIndex != moduleIndex
-      || use.ownerModuleIndex != moduleIndex
-    ) continue;
+    if (use.consumerModuleIndex != moduleIndex) continue;
+    // A module that only uses the instance spells its arguments as its own
+    // source does, so they are in its table already, unless one of its
+    // generic bodies built the instance for another module's caller: then it
+    // names that caller's types by identity (`Holder<__z_module_0_Item>`),
+    // and its fields' types (`Array<__z_module_0_Item>`) need them too.
+    if (use.ownerModuleIndex != moduleIndex) {
+      let hidden = Set<String>();
+      for (const argument of use.typeArguments) {
+        collectRequiredHiddenTypeNames(argument, inout hidden);
+      }
+      if (hidden.length == 0) continue;
+    }
     try appendGenericDemandArgumentTypes(
       parsed,
       graph,
@@ -40653,49 +40662,6 @@ function appendOwnedStructArgumentTypes(
       use.typeArgumentSymbols,
       inout types
     );
-    // An argument can name a consumer's type inside another one
-    // (`Array<Todo>`, `Option<Todo>`): the owner lays that type out too.
-    let nested = Set<String>();
-    let nests = false;
-    for (const argument of use.typeArguments) {
-      match (genericTypeShape(argument)) {
-        some(_) => {
-          collectRequiredHiddenTypeNames(argument, inout nested);
-          nests = true;
-        }
-        none => {}
-      }
-    }
-    if (!nests) continue;
-    let nestedModuleIndex: usize = 0;
-    while (nestedModuleIndex < graph.modules.length) {
-      let symbolIndex: usize = 0;
-      while (symbolIndex < graph.modules[nestedModuleIndex].symbols.length) {
-        const symbol = view graph.modules[nestedModuleIndex].symbols[symbolIndex];
-        const identityName = `__z_module_${nestedModuleIndex}_${symbol.name}`;
-        const generic = match (in symbol.typeSignature) {
-          some(signature) => signature.typeParameters.length > 0;
-          none => false;
-        };
-        if (nested.has(identityName) && !generic) {
-          try appendGenericDemandArgumentTypes(
-            parsed,
-            graph,
-            structs,
-            enums,
-            privateTypeCollisionNames,
-            genericStructUses,
-            moduleIndex,
-            Array<String>(copy identityName),
-            Array<usize>(nestedModuleIndex),
-            Array<usize>(symbolIndex),
-            inout types
-          );
-        }
-        symbolIndex = symbolIndex + 1;
-      }
-      nestedModuleIndex = nestedModuleIndex + 1;
-    }
   }
 }
 
@@ -40916,6 +40882,40 @@ function appendGenericDemandArgumentTypes(
       }
     }
     argumentIndex = argumentIndex + 1;
+  }
+  // An argument can name another module's type inside another type
+  // (`Array<Todo>`, `Option<Todo>`, `() => Todo`). A type this module can
+  // only name by identity is laid out like a direct argument.
+  for (const argument of typeArguments) {
+    let hidden = Set<String>();
+    collectRequiredHiddenTypeNames(argument, inout hidden);
+    if (hidden.length == 0) continue;
+    let identities = Array<ModuleTypeIdentity>();
+    collectTypeIdentities(graph.modules, moduleIndex, argument, "", inout identities);
+    for (const identity of identities) {
+      // An empty path is the argument itself, laid out above.
+      if (
+        identity.path.byteLength == 0
+        || identity.targetModuleIndex >= graph.modules.length
+        || identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length
+      ) continue;
+      const symbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
+      const identityName = `__z_module_${identity.targetModuleIndex}_${symbol.name}`;
+      if (!hidden.has(identityName)) continue;
+      try appendGenericDemandArgumentTypes(
+        parsed,
+        graph,
+        structs,
+        enums,
+        privateTypeCollisionNames,
+        genericStructUses,
+        moduleIndex,
+        Array<String>(copy identityName),
+        Array<usize>(identity.targetModuleIndex),
+        Array<usize>(identity.targetSymbolIndex),
+        inout types
+      );
+    }
   }
 }
 
