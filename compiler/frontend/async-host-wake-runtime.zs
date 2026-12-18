@@ -275,7 +275,8 @@ static void z_stage1_async_host_timer_perform(void *context) {
 #if ${hostWakePlatforms()}
 static void z_stage1_async_host_arm_timer(Z_AsyncExecutor *executor) {
   Z_AsyncHostWake *wake = executor->host_wake;
-  if (wake == NULL) return;
+  // A wake no host loop services arms nothing, as it signals nothing.
+  if (wake == NULL || !wake->enabled) return;
   const uint64_t deadline = executor->timers == NULL ? 0 : executor->timers->wake_at_ms;
   if (deadline == wake->timer_deadline) return;
   wake->timer_deadline = deadline;

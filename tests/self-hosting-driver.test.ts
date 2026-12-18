@@ -7754,6 +7754,31 @@ test("hops from a worker spawned inside a closure scheduled on thread.main nativ
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "persisted 17\n");
 }, 300_000);
 
+test("runs work a worker's scope schedules on thread.main on main natively", () => {
+  // The fixture reads pthread_main_np, which only Apple platforms provide.
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "scope-main-from-worker-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/native-taskscope-main-from-worker.zs"), "utf8"));
+  const build = spawnSync(driver, ["build", program, resolve(project, "program")], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+
+  // Each job runs on main, and close and cancel join it from the worker.
+  // Repeated runs catch a lost cross-thread wake, which hangs.
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const run = spawnSync(resolve(project, "program"), [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr || String(run.signal));
+    assert.equal(run.stdout, [
+      "async job on main 1", "closed after the async job", "relay 1",
+      "sync job on main 1", "sync 2",
+      "async job on main 1", "closed after the async job", "nested 1",
+      "pending job 1 started on main 1", "pending job released on main 1", "cancelled while pending", "cancelled 3", "",
+    ].join("\n"));
+  }
+}, 300_000);
+
 test("carries a main-isolated class through a worker opaquely natively", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "main-identity-crossing-project");

@@ -126,7 +126,7 @@ async function activate(context) {
     }),
   );
 
-  const completionTriggers = [".", ",", "_", ..."abcdefghijklmnopqrstuvwxyz", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"];
+  const completionTriggers = [".", ",", "_", ..."abcdefghijklmnopqrstuvwxyz", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", "@"];
   context.subscriptions.push(vscode.languages.registerCompletionItemProvider("z", {
     async provideCompletionItems(document, position) {
       const result = await client.request("textDocument/completion", textDocumentPosition(document, position));

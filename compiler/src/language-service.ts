@@ -493,6 +493,8 @@ function serviceDiagnostic(diagnostic: DiagnosticError, fileName: string): Servi
 }
 
 export function completions(source: string, fileName: string, offset: number): CompletionItem[] {
+  const attribute = attributeCompletions(source, fileName, offset);
+  if (attribute) return attribute;
   if (fileName.endsWith(".zd")) return foreignDeclarationCompletions(source, fileName, offset);
   const selectiveImport = selectiveImportCompletions(source, fileName, offset);
   if (selectiveImport) return selectiveImport;
@@ -591,6 +593,162 @@ export function completions(source: string, fileName: string, offset: number): C
   if (protocolMethods) return protocolMethods;
   const labels = labelCompletions(source, fileName, offset);
   return labels.length > 0 ? labels : symbolCompletions(source, fileName, offset);
+}
+
+// The compiler attributes, their arguments, and what each means, as the
+// language reference states them.
+const compilerAttributes: Record<string, { readonly detail: string; readonly arguments: Record<string, string> }> = {
+  thread: {
+    detail: "the thread a declaration runs on: main or any",
+    arguments: {
+      main: "callable only on the main thread; other threads `await` it and hop to main",
+      any: "may run on any thread; it does not schedule or hop",
+    },
+  },
+  abi: {
+    detail: "C symbol and layout for an exported function, struct, or enum",
+    arguments: { c: "C symbol and layout; `name:` sets the C name" },
+  },
+  raw: {
+    detail: "a function body written as C, C++, or Objective-C source",
+    arguments: {
+      c: "the function body is C source",
+      cpp: "the function body is C++ source",
+      objc: "the function body is Objective-C source",
+    },
+  },
+  if: {
+    detail: "keeps a declaration only where a target condition holds",
+    arguments: {},
+  },
+};
+const targetFacts: Record<string, string> = {
+  macos: "compiling for macOS",
+  linux: "compiling for Linux",
+  windows: "compiling for Windows",
+  arm64: "compiling for arm64",
+  x64: "compiling for x64",
+};
+const attributeStart = String.raw`(?:^|[\s=(:,<])@`;
+const attributeNamePattern = new RegExp(`${attributeStart}([A-Za-z_]*)$`);
+// An unclosed `@name(` on the line before the cursor, with its arguments so far.
+const openAttributePattern = new RegExp(
+  `${attributeStart}(thread|abi|raw|if)\\s*\\(((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*)$`,
+);
+
+function lineBefore(source: string, offset: number): string {
+  return source.slice(source.lastIndexOf("\n", offset - 1) + 1, offset);
+}
+
+// Completion for an attribute name after `@`, then for its arguments. A `.zd`
+// file takes only `@thread(main)`. Null when the cursor is not in an attribute.
+function attributeCompletions(source: string, fileName: string, offset: number): CompletionItem[] | null {
+  const declarations = fileName.endsWith(".zd");
+  const line = lineBefore(source, offset);
+  const named = attributeNamePattern.exec(line);
+  if (named) {
+    return filterCompletions(
+      Object.entries(compilerAttributes)
+        .filter(([name]) => !declarations || name === "thread")
+        .map(([name, attribute]) => ({ label: name, kind: completionKinds.keyword, detail: attribute.detail, sortText: `0-${name}` })),
+      named[1],
+      10,
+    );
+  }
+  const open = openAttributePattern.exec(line);
+  if (!open) return null;
+  const [, name, written] = open;
+  if (declarations && name !== "thread") return [];
+  const prefix = /[A-Za-z_]*$/.exec(written)![0];
+  const head = written.slice(0, written.length - prefix.length);
+  const item = (label: string, kind: number, detail: string, insertText?: string): CompletionItem => (
+    { label, kind, detail, sortText: `0-${label}`, ...(insertText ? { insertText } : {}) }
+  );
+  let items: CompletionItem[] = [];
+  if (name === "if") {
+    if (/\btarget\.$/.test(head)) {
+      items = Object.entries(targetFacts)
+        .map(([fact, detail]) => item(fact, completionKinds.property, `target.${fact}: boolean  // ${detail}`));
+    } else if (/(?:^|[\s(!&|])$/.test(head)) {
+      items = [
+        item("target", completionKinds.module, "target facts from std/target: macos, linux, windows, arm64, x64"),
+        item("true", completionKinds.keyword, "always kept"),
+        item("false", completionKinds.keyword, "never kept"),
+      ];
+    }
+  } else if (name === "abi" && /^\s*c\s*,\s*$/.test(head)) {
+    items = [item("name", completionKinds.property, "name: \"symbol\"  // sets the C name", "name: ")];
+  } else if (/^\s*$/.test(head)) {
+    items = Object.entries(compilerAttributes[name].arguments)
+      .filter(([argument]) => !declarations || argument === "main")
+      .map(([argument, detail]) => item(
+        argument,
+        name === "thread" ? completionKinds.property : completionKinds.keyword,
+        `@${name}(${argument})  // ${detail}`,
+      ));
+  }
+  return filterCompletions(items, prefix, 20);
+}
+
+// What the attribute name or argument at `offset` means.
+function attributeHover(source: string, offset: number): Hover | null {
+  const word = wordAt(source, offset);
+  if (!word) return null;
+  const line = lineBefore(source, word.start);
+  const show = (value: string) => markdownHover(value, source, word.start, word.end);
+  let name: string;
+  let argument: string | undefined;
+  if (attributeNamePattern.exec(line)?.[1] === "" && Object.hasOwn(compilerAttributes, word.text)) {
+    name = word.text;
+    argument = /^\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(source.slice(word.end))?.[1];
+  } else {
+    const open = openAttributePattern.exec(line);
+    if (!open) return null;
+    name = open[1];
+    argument = name === "abi" ? "c" : word.text;
+    if (name === "if" && /\btarget\.$/.test(open[2]) && Object.hasOwn(targetFacts, word.text)) {
+      return show(`target.${word.text}: boolean  // ${targetFacts[word.text]}`);
+    }
+  }
+  if (name === "if") return show("@if(condition)  // the declaration exists only when the condition holds");
+  const meaning = argument ? compilerAttributes[name].arguments[argument] : undefined;
+  return meaning
+    ? show(`@${name}(${argument})  // ${meaning}`)
+    : show(`@${name}(${Object.keys(compilerAttributes[name].arguments).join(" | ")})  // ${compilerAttributes[name].detail}`);
+}
+
+// Attribute tokens read as their parts: `@name` as a modifier, a thread as the
+// `thread.main` property it names, a native language as a keyword, `name:` as
+// a parameter label, and an `@if` fact as a property of `target`. Like
+// completion and hover, an attribute is read on its own line.
+function attributeTokenClassifications(
+  tokens: ReturnType<typeof lex>,
+): Map<number, { readonly type: number; readonly modifiers: number }> {
+  const classifications = new Map<number, { readonly type: number; readonly modifiers: number }>();
+  const classify = (token: ReturnType<typeof lex>[number], type: (typeof semanticTokenTypes)[number], modifiers = 0): void => {
+    classifications.set(token.location.offset, { type: semanticTokenTypes.indexOf(type), modifiers });
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const name = tokens[index + 1]?.text ?? "";
+    if (tokens[index].kind !== "at" || !Object.hasOwn(compilerAttributes, name) || tokens[index + 2]?.kind !== "leftParen") continue;
+    classify(tokens[index], "modifier");
+    classify(tokens[index + 1], "modifier");
+    const line = tokens[index].location.line;
+    let depth = 0;
+    for (let cursor = index + 2; cursor < tokens.length && tokens[cursor].location.line === line; cursor += 1) {
+      const token = tokens[cursor];
+      if (token.kind === "leftParen") depth += 1;
+      else if (token.kind === "rightParen") {
+        depth -= 1;
+        if (depth === 0) break;
+      } else if (name === "thread" && (token.text === "main" || token.text === "any")) classify(token, "property", 6);
+      else if (name === "if" && token.text === "target" && tokens[cursor + 1]?.kind === "dot") classify(token, "namespace", 4);
+      else if (name === "if" && tokens[cursor - 1]?.kind === "dot" && tokens[cursor - 2]?.text === "target") classify(token, "property", 6);
+      else if (name !== "if" && Object.hasOwn(compilerAttributes[name].arguments, token.text)) classify(token, "keyword");
+      else if (name === "abi" && token.text === "name" && tokens[cursor + 1]?.kind === "colon") classify(token, "parameter");
+    }
+  }
+  return classifications;
 }
 
 export const semanticTokenTypes = [
@@ -821,7 +979,7 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
       continue;
     }
     const callableAliasParameter = next?.kind === "colon"
-      && /(?:^|\n)\s*(?:(?:export|internal)\s+)?type\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:async\s+)?\([^;]*$/.test(
+      && /(?:^|\n)\s*(?:(?:export|internal)\s+)?type\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:@thread\((?:main|any)\)\s*)?(?:async\s+)?\([^;]*$/.test(
         source.slice(Math.max(0, token.location.offset - 1000), token.location.offset),
       );
     if (callableAliasParameter) {
@@ -1133,6 +1291,7 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
     }
   }
 
+  for (const [offset, classification] of attributeTokenClassifications(tokens)) classifications.set(offset, classification);
   const encoded: number[] = [];
   let previousLine = 0;
   let previousCharacter = 0;
@@ -1150,7 +1309,9 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
 }
 
 export function hover(source: string, fileName: string, offset: number): Hover | null {
-  if (fileName.endsWith(".zd")) return foreignDeclarationHover(source, fileName, offset);
+  if (fileName.endsWith(".zd")) return foreignDeclarationHover(source, fileName, offset) ?? attributeHover(source, offset);
+  const attribute = attributeHover(source, offset);
+  if (attribute) return attribute;
   const word = wordAt(source, offset);
   if (!word) return null;
   const context = safeAnalysis(source, fileName)
@@ -7066,6 +7227,7 @@ function syntacticSemanticTokens(source: string, fileName: string): { readonly d
     }
   }
 
+  for (const [offset, classification] of attributeTokenClassifications(tokens)) classifications.set(offset, classification);
   const encoded: number[] = [];
   let previousLine = 0;
   let previousCharacter = 0;

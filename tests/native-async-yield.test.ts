@@ -61,7 +61,9 @@ test("retains TaskScope and TaskControl handles across native yields and cancell
   execute(source, "wake on main\nwake on main\n", flags);
   execute(`#define main z_fixture_main\n${source}\n#undef main
 int main(void) {
+  // Scheduling on a scope gives the runtime cross-thread executors.
   Z_AsyncExecutor executor = {0};
+  z_stage1_async_executor_init_external(&executor);
   for (int phase = 0; phase < 3; ++phase) {
     Z_TaskScope *scope = z_stage1_task_scope_new(NULL);
     Z_AsyncInvocation invocation = ${nativeYieldStart(source, "listen")}(&executor, Z_TaskScope_retain(scope), 2);
@@ -90,6 +92,7 @@ int main(void) {
     if (control->refcount != 1 || executor.head != NULL) return 8;
     Z_TaskControl_release(control);
   }
+  z_stage1_async_executor_destroy_external(&executor);
   return 0;
 }`, "wake on main\n", flags);
 }, 240_000);
@@ -119,6 +122,7 @@ static void *run_listener(void *context) {
   Probe *probe = context;
   if (pthread_main_np() != 0) abort();
   Z_AsyncExecutor executor = {0};
+  z_stage1_async_executor_init_external(&executor);
   Z_AsyncInvocation invocation = ${nativeYieldStart(source, "listen")}(&executor, Z_TaskScope_retain(probe->scope), 2);
   z_stage1_async_enqueue(&executor, invocation.task);
   for (int tick = 0; !invocation.task->completed; ++tick) {
@@ -129,6 +133,7 @@ static void *run_listener(void *context) {
   else { int result = 0; invocation.take_result(invocation.task, &result); if (result != 2) abort(); }
   invocation.destroy(invocation.task);
   if (executor.head != NULL || executor.tail != NULL) abort();
+  z_stage1_async_executor_destroy_external(&executor);
   probe->status = 1;
   return NULL;
 }
