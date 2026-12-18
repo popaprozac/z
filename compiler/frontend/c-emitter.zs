@@ -19751,9 +19751,10 @@ static __attribute__((unused)) bool z_stage1_async_is_main_thread(void) {
 
 // A blocking wait on the main thread drives the main executor, so work posted
 // to main keeps running; never from inside one of its polls, which would run
-// a frame that is still executing.
+// a frame that is still executing. Only main touches the poll count, so a
+// worker must not read it.
 static __attribute__((unused)) bool z_stage1_async_main_thread_waits(void) {
-  return z_stage1_main_executor_polls == 0 && z_stage1_async_is_main_thread();
+  return z_stage1_async_is_main_thread() && z_stage1_main_executor_polls == 0;
 }
 
 static __attribute__((unused)) Z_AsyncExecutor *z_stage1_async_main_executor(void) {
