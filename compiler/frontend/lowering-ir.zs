@@ -5593,9 +5593,10 @@ function importedHandleShares(
   return false;
 }
 
-// An Option of a shared value (an ARC class, a Weak, a function value, or a
-// sending channel endpoint) is shared like what it holds: a stored one is
-// retained when passed on, not moved out of its owner.
+// An Option of a shared value (an ARC class, an Objective-C reference, a
+// Weak, a function value, or a sending channel endpoint) is shared like what
+// it holds: a stored one is retained when passed on, not moved out of its
+// owner.
 function moduleOptionSharesPayload(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -5608,6 +5609,7 @@ function moduleOptionSharesPayload(
   };
   return match (attempt lowerModuleTypeName(program, importedTypes, payload)) {
     success(lowered) => lowered.kind == LoweredTypeKind.classType
+      || lowered.kind == LoweredTypeKind.foreignObjCType
       || lowered.kind == LoweredTypeKind.weakType
       || lowered.kind == LoweredTypeKind.functionType
       || (lowered.kind == LoweredTypeKind.channelEndpointType
@@ -22747,15 +22749,10 @@ function lowerExpressionExpected(
   // A synchronous function value that cannot fail, where one that may fail is
   // expected, is held by an adapter that returns its result as success. A
   // named function keeps its own callable helper, which the emitter makes
-  // return the function's result as success.
-  let namedFunction = false;
-  if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
-    const name = copy tree.nodes[index].value;
-    match (namedValueTypeName(program, evidence, "", name, tree.nodes[index].offset)) {
-      some(_) => {}
-      none => namedFunction = true;
-    }
-  }
+  // return the function's result as success. The checker says which names
+  // are functions: a closure's parameter is a local lowering cannot type.
+  const namedFunction = tree.nodes[index].kind == ExpressionKind.identifierExpression
+    && evidence.functionValueReads.has(tree.nodes[index].offset);
   if (
     expectedCallableIdentity.byteLength > 0
     && !namedFunction
@@ -22782,35 +22779,22 @@ function lowerExpressionExpected(
     expectedCallableIdentity.byteLength > 0
     && tree.nodes[index].kind == ExpressionKind.identifierExpression
   ) {
-    const bindingName = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    match (namedValueTypeName(
-      program,
-      evidence,
-      "",
-      bindingName,
-      tree.nodes[index].offset
-    )) {
-      some(_) => {
-        const local = try lowerExpression(
-          program, importedTypes, evidence, tree, index, inout output
-        );
-        return pushExpression(
-          inout output,
-          LoweredExpressionKind.retainValue,
-          expectedCallableIdentity,
-          Array<usize>(local),
-          Array<String>()
-        );
-      }
-      none => {}
+    if (!namedFunction) {
+      const local = try lowerExpression(
+        program, importedTypes, evidence, tree, index, inout output
+      );
+      return pushExpression(
+        inout output,
+        LoweredExpressionKind.retainValue,
+        expectedCallableIdentity,
+        Array<usize>(local),
+        Array<String>()
+      );
     }
     const callable = pushExpression(
       inout output,
       LoweredExpressionKind.directFunctionValue,
-      bindingName,
+      tree.nodes[index].value,
       Array<usize>(),
       Array<String>(move expectedCallableIdentity)
     );
