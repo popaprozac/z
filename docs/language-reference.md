@@ -1272,6 +1272,9 @@ const again = Panel({ ...panel });
 show(panel.badge);              // by value: retains for the call
 ```
 
+A struct that holds an Objective-C reference, directly or in an `Option`,
+cannot be spread.
+
 Stage 0 treats `Option<T>` as a unique owner for every `T`: it rejects these
 reads with `Z0204` and requires `match (in panel.badge)`, `panel.badge?.member`,
 or `view panel.badge` instead.
