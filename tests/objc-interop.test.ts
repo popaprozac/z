@@ -784,7 +784,7 @@ hostToolchainTest("builds the interactive Z Notes AppKit and sqlite3 application
   );
   assert.match(
     artifact.source,
-    /z_async_start___z_executor_main_\d+\(frame->task\.completion_executor, Z_SaveStatusPresenter_retain\(frame->value_saveStatus\), frame->value_noteId\)/,
+    /z_async_start___z_executor_main_\d+\(z_async_main_executor, Z_SaveStatusPresenter_retain\(frame->value_saveStatus\), frame->value_noteId\)/,
   );
   assert.match(artifact.source, /_z_function_reportPersisted\(Z_SaveStatusPresenter_retain\(frame->value___z_hop_\d+_0\), frame->value___z_hop_\d+_1\)/);
   assert.match(artifact.source, /Z_SaveStatusPresenter_persisted\(saveStatus, noteId\)/);
