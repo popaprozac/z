@@ -4168,15 +4168,9 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
     hover(source, example, handlerOffset)?.contents.value ?? "",
     /@thread\(any\) \(in message: Message\) => i32/,
   );
-  // Stage 0's editor support for the contract reads the older suffix spelling.
-  const suffixSource = source.replace(
-    "type Handler = @thread(any) (in message: Message) => i32;",
-    "type Handler = (in message: Message) => i32 on thread.any;",
-  );
-  assert.notEqual(suffixSource, source);
-  const anyOffset = suffixSource.indexOf("thread.any") + "thread.".length + 1;
+  const anyOffset = source.indexOf("type Handler = @thread(any)") + "type Handler = @thread(".length;
   assert.match(
-    hover(suffixSource, example, anyOffset)?.contents.value ?? "",
+    hover(source, example, anyOffset + 1)?.contents.value ?? "",
     /does not schedule or hop/,
   );
   const incrementOffset = source.indexOf("function increment") + "function ".length + 1;
@@ -4189,16 +4183,15 @@ test("publishes frozen routers with explicit thread-any callable contracts", () 
     hover(source, example, handlerBindingOffset)?.contents.value ?? "",
     /captured: Handler[\s\S]*@thread\(any\) \(in message: Message\) => i32; callable concurrently/,
   );
-  const tokens = decodeSemanticTokens(semanticTokens(suffixSource, example).data);
-  const anyPosition = positionForOffset(suffixSource, suffixSource.indexOf("thread.any") + "thread.".length);
+  const tokens = decodeSemanticTokens(semanticTokens(source, example).data);
+  const anyPosition = positionForOffset(source, anyOffset);
   assert.ok(tokens.some((token) => (
     token.line === anyPosition.line
     && token.character === anyPosition.character
     && token.type === semanticTokenTypes.indexOf("property")
   )));
-  const completionSource = suffixSource.replace("on thread.any;", "on thread.a;");
-  const completionOffset = completionSource.indexOf("thread.a;") + "thread.a".length;
-  assert.ok(completions(completionSource, example, completionOffset).some((item) => item.label === "any"));
+  const completionSource = source.replace("type Handler = @thread(any)", "type Handler = @thread(a)");
+  assert.ok(completions(completionSource, example, anyOffset + 1).some((item) => item.label === "any"));
 
   // `@thread(any)` names a built-in thread, so it needs no `std/thread` import.
   const withoutImport = `
@@ -4282,13 +4275,9 @@ test("preserves thread.main placement on stored callable values", () => {
     hover(source, example, registryOffset)?.contents.value ?? "",
     /registry: Registry[\s\S]*executor-isolated to thread\.main[\s\S]*handler/,
   );
-  // Stage 0 completes the thread in the older suffix spelling.
-  const completionSource = source.replace(
-    "type Handler = @thread(main) () => i32;",
-    "type Handler = () => i32 on thread.m;",
-  );
+  const completionSource = source.replace("type Handler = @thread(main)", "type Handler = @thread(m)");
   assert.notEqual(completionSource, source);
-  const completionOffset = completionSource.indexOf("thread.m;") + "thread.m".length;
+  const completionOffset = completionSource.indexOf("@thread(m)") + "@thread(m".length;
   assert.ok(completions(completionSource, example, completionOffset).some((item) => item.label === "main"));
 
   const cases = [

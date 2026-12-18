@@ -321,7 +321,7 @@ test("keeps generic service methods fully classified in source and hover signatu
     import { Mutex } from "std/sync";
 
     internal type AsyncHandler =
-      async (in invocation: String) => String on thread.any;
+      @thread(any) async (in invocation: String) => String;
 
     trait Service {}
     trait ServiceLifecycle {}
@@ -351,13 +351,14 @@ test("keeps generic service methods fully classified in source and hover signatu
     export struct ApplicationServicesBuilder {
       internal routes: Routes;
 
+      @thread(main)
       internal function registerGeneratedWithLifecycle<
         T: Service & ServiceLifecycle
       >(
         inout this,
         name: String,
         service: T
-      ): void on thread.main {
+      ): void {
         this.routes.register(move name, service);
       }
     }
@@ -388,8 +389,8 @@ test("keeps generic service methods fully classified in source and hover signatu
     const stringOffset = source.indexOf("name: String", methodOffset) + "name: ".length;
     const nameOffset = source.indexOf("name: String", methodOffset);
     const serviceOffset = source.indexOf("service: T", methodOffset);
-    const threadOffset = source.indexOf("thread.main", methodOffset);
-    const mainOffset = threadOffset + "thread.".length;
+    const threadOffset = source.indexOf("@thread(main)") + "@".length;
+    const mainOffset = threadOffset + "thread(".length;
     const thisOffset = source.indexOf("this.routes", methodOffset);
     const routesOffset = thisOffset + "this.".length;
     const moveOffset = source.indexOf("move name", methodOffset);
@@ -402,7 +403,7 @@ test("keeps generic service methods fully classified in source and hover signatu
     tokenAt("String", stringOffset, "type");
     tokenAt("name", nameOffset, "parameter");
     tokenAt("service", serviceOffset, "parameter");
-    tokenAt("thread", threadOffset, "namespace");
+    tokenAt("thread", threadOffset, "modifier");
     tokenAt("main", mainOffset, "property");
     tokenAt("this", thisOffset, "keyword");
     tokenAt("routes", routesOffset, "property");
@@ -756,7 +757,7 @@ test("speaks the LSP initialize and shutdown protocol over stdio", () => {
   assert.match(result.stdout, /"name":"z-language-server"/);
   assert.match(result.stdout, /"completionProvider"/);
   assert.match(result.stdout, /"semanticTokensProvider"/);
-  assert.match(result.stdout, /"triggerCharacters":\["\.",",","\{","_","a","b"/);
+  assert.match(result.stdout, /"triggerCharacters":\["\.",",","\{","_","a","b".*"Z","@"\]/);
 });
 
 test("reports the native compiler's check on open and save over LSP", async () => {
@@ -852,5 +853,121 @@ function main(): i32 { return 0; }
   assert.match(at("deinit"), /```z\n@thread\(any\) deinit\n/);
   assert.match(at("show"), /```z\n@thread\(main\) function show\(callback: @thread\(main\) \(value: i32\) => void\): void\n/);
   assert.match(at("callback"), /callback: @thread\(main\) \(value: i32\) => void/);
-  assert.match(at("raw(c)"), /@raw\(c\) \| @raw\(cpp\) \| @raw\(objc\)/);
+  assert.match(at("raw(c)"), /@raw\(c\)  \/\/ the function body is C source/);
+});
+
+test("completes compiler attribute names and arguments", () => {
+  const fileName = "attribute-completion.zs";
+  const items = (source: string, needle: string) => completions(
+    source,
+    fileName,
+    source.indexOf(needle) + needle.length,
+  );
+  const labels = (source: string, needle: string) => items(source, needle).map((item) => item.label);
+  const declared = (attribute: string) => `${attribute}\nfunction show(): void {}\n`;
+
+  assert.deepEqual(labels(declared("@"), "@"), ["thread", "abi", "raw", "if"]);
+  assert.deepEqual(labels(declared("@th"), "@th"), ["thread"]);
+  assert.match(items(declared("@"), "@")[0]?.detail ?? "", /the thread a declaration runs on/);
+  assert.deepEqual(labels(declared("@thread()"), "@thread("), ["main", "any"]);
+  assert.deepEqual(labels("type Refresh = @thread(m) () => void;\n", "@thread(m"), ["main"]);
+  assert.equal(items(declared("@thread(a)"), "@thread(a")[0]?.kind, 10);
+  assert.deepEqual(labels(declared("@abi()"), "@abi("), ["c"]);
+  const name = items(declared("@abi(c, )"), "@abi(c, ");
+  assert.deepEqual(name.map((item) => item.label), ["name"]);
+  assert.equal(name[0]?.insertText, "name: ");
+  assert.deepEqual(labels(declared("@raw()"), "@raw("), ["c", "cpp", "objc"]);
+  assert.deepEqual(labels(declared("@if()"), "@if("), ["target", "true", "false"]);
+  assert.deepEqual(labels(declared("@if(!target.)"), "target."), ["macos", "linux", "windows", "arm64", "x64"]);
+  assert.deepEqual(labels(declared("@if(target.macos && )"), "&& "), ["target", "true", "false"]);
+  // A closed attribute no longer completes its arguments.
+  assert.equal(labels(declared("@thread(main) function f(a"), "f(a").includes("main"), false);
+});
+
+test("hovers and classifies compiler attributes by name and argument", () => {
+  const source = `@thread(main)
+function show(): void {}
+@thread(any)
+function anywhere(): i32 { return 0; }
+@abi(c, name: "z_math_add")
+export function add(left: i32, right: i32): i32 { return left + right; }
+@raw(cpp)
+function native(): i32 { return 42; }
+@if(!target.windows)
+const SEPARATOR: String = "/";
+`;
+  const fileName = "attribute-meaning.zs";
+  const at = (needle: string) => hover(source, fileName, source.indexOf(needle) + 1)?.contents.value ?? "";
+  const main = /```z\n@thread\(main\)  \/\/ callable only on the main thread; other threads `await` it and hop to main\n/;
+  assert.match(at("thread(main)"), main);
+  assert.match(at("main)"), main);
+  const any = /@thread\(any\)  \/\/ may run on any thread; it does not schedule or hop/;
+  assert.match(at("thread(any)"), any);
+  assert.match(at("any)"), any);
+  const abi = /@abi\(c\)  \/\/ C symbol and layout; `name:` sets the C name/;
+  assert.match(at("abi("), abi);
+  assert.match(at("name:"), abi);
+  assert.match(at("raw(cpp)"), /@raw\(cpp\)  \/\/ the function body is C\+\+ source/);
+  assert.match(at("cpp)"), /@raw\(cpp\)  \/\/ the function body is C\+\+ source/);
+  assert.match(at("if("), /@if\(condition\)  \/\/ the declaration exists only when the condition holds/);
+  assert.match(at("windows"), /target\.windows: boolean  \/\/ compiling for Windows/);
+
+  const tokens = decodeSemanticTokens(semanticTokens(source, fileName).data);
+  const tokenAt = (text: string, offset: number, type: (typeof semanticTokenTypes)[number], modifiers = 0) => {
+    const position = positionForOffset(source, offset);
+    assert.ok(tokens.some((token) => (
+      token.line === position.line
+      && token.character === position.character
+      && token.length === text.length
+      && semanticTokenTypes[token.type] === type
+      && token.modifiers === modifiers
+    )), `expected ${JSON.stringify(text)} at ${position.line + 1}:${position.character + 1} to be ${type}`);
+  };
+  tokenAt("@", source.indexOf("@thread(main)"), "modifier");
+  tokenAt("thread", source.indexOf("thread(main)"), "modifier");
+  tokenAt("main", source.indexOf("main)"), "property", 6);
+  tokenAt("any", source.indexOf("any)"), "property", 6);
+  tokenAt("abi", source.indexOf("abi("), "modifier");
+  tokenAt("c", source.indexOf("c, name"), "keyword");
+  tokenAt("name", source.indexOf("name:"), "parameter");
+  tokenAt("raw", source.indexOf("raw(cpp)"), "modifier");
+  tokenAt("cpp", source.indexOf("cpp)"), "keyword");
+  tokenAt("if", source.indexOf("if("), "modifier");
+  tokenAt("target", source.indexOf("target."), "namespace", 4);
+  tokenAt("windows", source.indexOf("windows"), "property", 6);
+});
+
+test("completes, hovers, and classifies `@thread(main)` in declaration files", () => {
+  const fileName = "vendor.h.zd";
+  const source = `declare module "vendor.h" {
+  @thread(main)
+  export type NativeValue;
+
+  @thread(main)
+  export function vendor_show(): _;
+}
+`;
+  const labels = (text: string, needle: string) => completions(text, fileName, text.indexOf(needle) + needle.length)
+    .map((item) => item.label);
+  // A declaration file takes only `@thread(main)`.
+  assert.deepEqual(labels(source.replace("@thread(main)", "@"), "@"), ["thread"]);
+  assert.deepEqual(labels(source.replace("@thread(main)", "@thread()"), "@thread("), ["main"]);
+  assert.deepEqual(labels(source.replace("@thread(main)", "@abi()"), "@abi("), []);
+  const callback = `declare module "vendor.h" {\n  export function vendor_visit(in operation: SEL, target: _): _ {\n    callback operation {\n      type @thread(m`;
+  assert.deepEqual(labels(callback, "@thread(m"), ["main"]);
+
+  const mainOffset = source.indexOf("main)");
+  assert.match(
+    hover(source, fileName, mainOffset + 1)?.contents.value ?? "",
+    /@thread\(main\)  \/\/ callable only on the main thread/,
+  );
+  const tokens = decodeSemanticTokens(semanticTokens(source, fileName).data);
+  for (const [offset, type] of [[mainOffset - "thread(".length, "modifier"], [mainOffset, "property"]] as const) {
+    const position = positionForOffset(source, offset);
+    assert.ok(tokens.some((token) => (
+      token.line === position.line
+      && token.character === position.character
+      && semanticTokenTypes[token.type] === type
+    )), `expected ${type} at ${position.line + 1}:${position.character + 1}`);
+  }
 });

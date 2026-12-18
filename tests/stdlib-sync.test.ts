@@ -755,7 +755,7 @@ test("surfaces the checked deinitializer contract in editor hover", () => {
   assert.match(hover(source, "/tmp/z-deinit-hover.zs", source.indexOf("deinit") + 2)?.contents.value ?? "",
     /@thread\(any\) deinit[\s\S]*final owner[\s\S]*nested field cleanup/);
   const tokens = decodeSemanticTokens(semanticTokens(source, "/tmp/z-deinit-hover.zs").data);
-  for (const [word, kind] of [["deinit", "keyword"], ["thread", "namespace"]]) {
+  for (const [word, kind] of [["deinit", "keyword"], ["thread", "modifier"], ["any", "property"]]) {
     const position = positionForOffset(source, source.lastIndexOf(word));
     assert.ok(tokens.some(token => token.line === position.line && token.character === position.character
       && token.length === word!.length && semanticTokenTypes[token.type] === kind), `missing ${word} ${kind}`);
@@ -847,13 +847,13 @@ test("shares mixed-affinity class identity while isolating selected members", ()
     )?.contents.value ?? "";
     assert.match(windowUseHover, /executor-isolated to thread\.main/);
 
-    // Stage 0 completes the thread name in the older suffix spelling only.
     const incompleteAffinity = source.replace(
-      /@thread\(main\)\n\s*windowId: i32;/,
-      "windowId: i32 on thread.ma;",
+      /@thread\(main\)(\n\s*windowId: i32;)/,
+      "@thread(ma)$1",
     );
-    const affinityOffset = incompleteAffinity.indexOf("thread.ma")
-      + "thread.ma".length;
+    assert.notEqual(incompleteAffinity, source);
+    const affinityOffset = incompleteAffinity.indexOf("@thread(ma)")
+      + "@thread(ma".length;
     assert.equal(
       completions(incompleteAffinity, file, affinityOffset)
         .find((item) => item.label === "main")?.kind,
