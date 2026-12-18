@@ -352,6 +352,16 @@ export enum LoweredExpressionKind {
   // Option type ("" for void); the Result the call itself returns ("" unless
   // it throws); and the stored Option type "lend" reads ("" otherwise).
   optionalChain,
+  // `left ?? fallback`. Children: the left side, then the fallback, which
+  // runs only when the left side has no payload. Labels: the left side's
+  // form ("option" with a tag, "view-option" a pointer to the payload, a
+  // nullable Objective-C "reference", or an Option of an Objective-C object
+  // whose payload is read in place, "objc-borrow", or taken, "objc-take");
+  // its C type; whether the result is the payload's "value" or, for a lent
+  // payload, a view "pointer"; how the fallback gives that ("value", its
+  // "address", or a view "pointer"); and the Objective-C payload type ("" for
+  // the other forms).
+  optionalFallback,
   optionFromNullable,
   directCall,
   functionCall,
@@ -7238,7 +7248,8 @@ function cleanupMoveIndex(
     ) hasControlFlow = true;
   }
   for (const expression of expressions) {
-    if (expression.kind == LoweredExpressionKind.conditionalValue) hasControlFlow = true;
+    if (expression.kind == LoweredExpressionKind.conditionalValue
+      || expression.kind == LoweredExpressionKind.optionalFallback) hasControlFlow = true;
     if (expression.kind == LoweredExpressionKind.objectiveCStringFromZ
       && expression.value == "borrowed" && expression.children.length == 1) {
       // Source-level return/call/assignment syntax may look consuming before
@@ -14522,6 +14533,89 @@ function lowerOptionalAccess(
   );
 }
 
+// `left ?? fallback`: the left side is evaluated once, its payload is the
+// value when it has one, and only otherwise does the fallback run. A lent
+// payload is a view, which is a pointer: the payload's address in place, or
+// the fallback's.
+function lowerOptionalFallback(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (tree.nodes[index].children.length != 2) throw "native lowering received a malformed `??`";
+  const leftInput = tree.nodes[index].children[0];
+  const fallbackInput = tree.nodes[index].children[1];
+  let optionTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, leftInput)) {
+    some(name) => name;
+    none => throw "native `??` lowering could not resolve the type of its left side";
+  };
+  if (stringStartsWith(optionTypeName, "view ")) optionTypeName = optionTypeName.copyBytes(5, optionTypeName.byteLength);
+  const resultTypeName = match (resolvedExpressionTypeName(evidence, tree, index)) {
+    some(name) => name;
+    none => throw "native `??` lowering lost its checked type";
+  };
+  const valueTypeName = stringStartsWith(resultTypeName, "view ")
+    ? resultTypeName.copyBytes(5, resultTypeName.byteLength)
+    : copy resultTypeName;
+  const sourceType = try lowerModuleTypeName(program, importedTypes, optionTypeName);
+  let form = "option";
+  const nullableTarget = nullableTargetType(optionTypeName);
+  if (nullableTarget.byteLength > 0) form = "reference";
+  else if (stringStartsWith(sourceType.name, "__z_NicheViewOption_")) form = "view-option";
+  const pointer = isPointerViewTypeName(resultTypeName);
+  const valueType = try lowerModuleTypeName(program, importedTypes, valueTypeName);
+  let objectiveCPayload = "";
+  if (form == "option" && valueType.kind == LoweredTypeKind.foreignObjCType) {
+    // ARC retains an Objective-C payload wherever the result is stored, so a
+    // stored left side is read in place and one the left side made gives up
+    // its own reference.
+    objectiveCPayload = copy valueType.name;
+    form = expressionBorrowsStoredReference(tree, leftInput) ? "objc-borrow" : "objc-take";
+  }
+  let source = try lowerExpression(program, importedTypes, evidence, tree, leftInput, inout output);
+  let fallback = try lowerExpressionExpected(program, importedTypes, evidence, tree, fallbackInput,
+    valueTypeName, inout output);
+  if (!pointer && (form == "option" || form == "objc-take")) {
+    // A taken payload leaves the left side, so a `try` or `match` result
+    // lowering holds in a local is not destroyed after the move. A stored
+    // shared payload (a class, Weak, function value, or sending endpoint) is
+    // retained instead, as a plain read retains it.
+    source = wrapOwnedStorageType(program, importedTypes, tree, leftInput, sourceType, source, inout output);
+    // An owned fallback moves into the result only when it is chosen, as a
+    // conditional arm does, so a named one keeps a live flag for its cleanup.
+    // A stored shared fallback is retained.
+    fallback = wrapOwnedStorageType(program, importedTypes, tree, fallbackInput, valueType, fallback, inout output);
+  }
+  let fallbackForm = "value";
+  if (pointer) {
+    fallbackForm = "address";
+    if (output[fallback].resultView || output[fallback].kind == LoweredExpressionKind.viewProjection) {
+      fallbackForm = "pointer";
+    }
+    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, fallbackInput)) {
+      some(name) => {
+        if (isPointerViewTypeName(name)) fallbackForm = "pointer";
+      }
+      none => {}
+    }
+  }
+  let labels = Array<String>();
+  labels.push(move form);
+  labels.push(copy sourceType.name);
+  labels.push(pointer ? "pointer" : "value");
+  labels.push(move fallbackForm);
+  labels.push(move objectiveCPayload);
+  let children = Array<usize>();
+  children.push(source);
+  children.push(fallback);
+  const value = pushExpression(inout output, LoweredExpressionKind.optionalFallback, "", children, labels);
+  output[value].resultView = pointer;
+  return value;
+}
+
 // `embed.bytes("./file")`, which the checker proved names a file.
 function isEmbedBytesCall(in program: Program, in tree: ExpressionTree, index: usize): boolean {
   const node = view tree.nodes[index];
@@ -14635,6 +14729,9 @@ function lowerExpressionNode(
   }
   if (isOptionalAccess(tree, index)) {
     return try lowerOptionalAccess(program, importedTypes, evidence, tree, index, inout output);
+  }
+  if (tree.nodes[index].kind == ExpressionKind.binaryExpression && tree.nodes[index].value == "??") {
+    return try lowerOptionalFallback(program, importedTypes, evidence, tree, index, inout output);
   }
   if (tree.nodes[index].kind == ExpressionKind.matchExpression) {
     const bindingName = `_z_stage1_nested_match_${tree.nodes[index].offset}`;
@@ -25593,11 +25690,13 @@ function testBorrowInput(in tree: ExpressionTree, index: usize): usize {
 }
 
 // Whether a String expression makes a String no place owns: a call, an
-// await, a template, a `copy` or `move`, or a conditional with such an arm.
+// await, a template, a `copy` or `move`, a `??` that takes its payload (one
+// that lends it gives a `view String`), or a conditional with such an arm.
 function makesUnownedText(in tree: ExpressionTree, input: usize): boolean {
   const kind = tree.nodes[input].kind;
   if (kind == ExpressionKind.callExpression || kind == ExpressionKind.templateExpression
     || makesAwaitedValue(tree, input)) return true;
+  if (kind == ExpressionKind.binaryExpression && tree.nodes[input].value == "??") return true;
   if (kind == ExpressionKind.unaryExpression) {
     return tree.nodes[input].value == "copy" || tree.nodes[input].value == "move";
   }
