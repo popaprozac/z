@@ -1541,6 +1541,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // owned parameters, or a typed error; `let` object destructuring.
     "tests/fixtures/native-async-yield-owned-values.zs",
     "tests/fixtures/async-owned-destructure.zs",
+    // A class held across a suspension, directly or in a Result, whatever
+    // its fields hold: the frame keeps only the counted reference.
+    "tests/fixtures/native-async-class-frame-fields.zs",
     // A value-producing `if` in an async function: awaited conditions and
     // branches, owned values, and one declared inside a loop or a branch.
     "tests/fixtures/native-async-value-if.zs",
@@ -4079,6 +4082,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(nullableTemplateCheck.stderr.includes(
       `${nullableTemplate}:4:30: error[Z1000]: template interpolation of "Foundation.NSString | null" is not executable in the native compiler yet`,
     ), nullableTemplateCheck.stderr);
+    // Z Notes builds natively, and its headless smokes match Stage 0.
+    const notes = resolve(projectRoot, "examples/applications/z-notes");
+    const notesBuild = spawnSync(driver, ["build", resolve(notes, "main.zs"), resolve(directory, "z-notes")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(notesBuild.status, 0, notesBuild.stderr);
+    for (const [smoke, expected, database] of [
+      ["smoke.zs", /^z-notes sqlite=[0-9.]+, notes=1, database=true\n$/, ""],
+      ["persistence-smoke.zs", /^persisted note 3, before=2, after=3\n$/, ".z-cache/z-notes-smoke.sqlite3"],
+      ["background-load-smoke.zs", /^background notes=2\n$/, ".z-cache/z-notes-background-smoke.sqlite3"],
+    ] as const) {
+      if (database) rmSync(resolve(projectRoot, database), { force: true });
+      const smokeRun = spawnSync(driver, ["run", resolve(notes, smoke)], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      if (database) rmSync(resolve(projectRoot, database), { force: true });
+      assert.equal(smokeRun.status, 0, `${smoke}: ${smokeRun.stderr}`);
+      assert.match(smokeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, smoke);
+    }
     // objc.action checks the literal against declared actions at compile time.
     const actionTypo = resolve(directory, "action-typo.zs");
     for (const [argument, message] of [

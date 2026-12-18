@@ -4010,6 +4010,9 @@ function nativeYieldFrameStorageSupported(
   return match (in symbol.typeSignature) {
     some(signature) => {
       if (signature.foreignKind.byteLength != 0) return false;
+      // A class value in a frame is a counted reference; its fields stay in
+      // the instance, so they need no frame storage of their own.
+      if (symbol.kind == ModuleSymbolKind.classSymbol) return true;
       let next = copy visiting;
       next.push(identity);
       for (const field of signature.fields) {
