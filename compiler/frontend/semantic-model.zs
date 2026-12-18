@@ -171,6 +171,9 @@ export struct ModuleSemanticEvidence {
   // Calls through a function value, by call offset: they have no call
   // resolution, which a placed call needs (inferPlacedCallType).
   valueCalls: Set<usize> = Set<usize>();
+  // Names read as a module function's value, by offset: a binding in scope,
+  // a closure's parameter included, is never one.
+  functionValueReads: Set<usize> = Set<usize>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.

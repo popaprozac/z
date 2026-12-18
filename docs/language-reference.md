@@ -1355,6 +1355,52 @@ receiver and await the call in the `some` arm. The native compiler runs
 optional chains inside async functions; Stage 0's Phase-1 async frames check
 them and report that execution is deferred.
 
+`??` gives the payload of an `Option<T>` or of a nullable imported
+Objective-C reference `T | null`, or a fallback `T` when there is none:
+
+```zs
+const port = config.port ?? 8080;               // port: Option<u16>; gives u16
+const name = session?.displayName ?? "guest";   // view String
+console.log(`Hello ${saved ?? "guest"}`);       // saved: Foundation.NSString | null
+```
+
+The left side is evaluated once, and the fallback only when the left side is
+absent. `??` is right-associative: `a ?? b ?? c` is `a ?? (b ?? c)`, so `b` may
+itself be optional only when another `??` follows it. It has the precedence of
+`||`, and, as in TypeScript, mixing it with `||` or `&&` needs parentheses:
+`(a ?? b) || c` or `a ?? (b && c)`.
+
+A stored payload with cleanup is lent, as `?.` lends one. With
+`nick: Option<String>`, `nick ?? "anon"` is a `view String` tied to `nick`, so
+the fallback must outlive the result too: a literal or a stored value, whose
+owner the view is then tied to as well (anything else is `Z0206`). While the
+view is live, neither owner can be reassigned, mutated, or moved (`Z0205`). A
+payload the left side made, such as the `Option<String>` a call returns, is
+taken instead: the result is an owned `String`, and the fallback must be owned
+too. A cleanup-free payload, such as a number, is a plain value:
+
+```zs
+const shown = nick ?? "anon";            // view String, tied to nick
+const loaded = load() ?? loadDefault();  // String; loadDefault() runs only when load() gives none
+```
+
+An `Option` of a shared identity (an ARC class, an Objective-C object, a
+`Weak<T>`, a function value, or a `Sender<T>` or `SyncSender<T>`) gives a
+shared reference, as a plain read does. A stored payload or fallback is
+retained and its source stays usable; a payload or fallback the expression
+made is taken. Either way the result is an ordinary owned reference that can
+be stored, returned, or outlive the source:
+
+```zs
+const badge = panel.badge ?? placeholder;  // Label; panel.badge keeps its own reference
+const onClick = options.onClick ?? noop;   // () => void
+```
+
+`??` is native-only: Stage 0 does not parse it. The native compiler does not
+yet run a fallback that holds `try`, `await`, `task`, or a value-producing
+block such as `if`, `match`, a loop, or `unsafe` (located `Z1000`); match on
+the left side instead.
+
 `class` declares an ARC-managed reference type with identity. Construction uses
 `new`; copying a class reference shares the instance:
 

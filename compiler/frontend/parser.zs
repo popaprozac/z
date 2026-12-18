@@ -2372,7 +2372,7 @@ function parsePostfixTree(
 }
 
 function binaryPrecedence(kind: TokenKind): i32 {
-  if (kind == TokenKind.orOr) return 1;
+  if (kind == TokenKind.orOr || kind == TokenKind.questionQuestion) return 1;
   if (kind == TokenKind.andAnd) return 2;
   if (kind == TokenKind.bitOr) return 3;
   if (kind == TokenKind.bitXor) return 4;
@@ -2455,13 +2455,19 @@ function parseBinaryTree(
   inout statementNodes: Array<Statement>
 ): usize throws ParserError {
   let left = try parseUnaryTree(tokens, inout current, end, inout nodes, inout statementNodes);
+  // The operator that last joined `left` in this loop, so `a || b ?? c` is
+  // caught without parentheses to tell it from `(a || b) ?? c`.
+  let joined = TokenKind.eof;
   while (current < end) {
     const precedence = binaryPrecedence(tokens[current].kind);
     if (precedence < minimumPrecedence) break;
     const operator = snapshot(tokens[current]);
     current = current + 1;
     let right: usize = 0;
-    if (
+    if (operator.kind == TokenKind.questionQuestion) {
+      if (joined == TokenKind.orOr || joined == TokenKind.andAnd) throw mixedFallbackError(operator);
+      right = try parseFallbackTree(tokens, inout current, end, inout nodes, inout statementNodes);
+    } else if (
       operator.kind == TokenKind.instanceofKeyword
       && current + 1 < end
       && tokens[current].kind == TokenKind.identifier
@@ -2489,8 +2495,44 @@ function parseBinaryTree(
       Array<String>(),
       operator
     );
+    joined = operator.kind;
   }
   return left;
+}
+
+function mixedFallbackError(in operator: Token): ParserError {
+  return fail(operator, `\`??\` cannot be mixed with \`||\` or \`&&\` without parentheses; parenthesize one side of \`${operator.text}\``);
+}
+
+// The right side of `??`: an operand that binds tighter than `&&`, then
+// another `?? ...` if one follows, so `a ?? b ?? c` is `a ?? (b ?? c)`.
+function parseFallbackTree(
+  in tokens: Array<Token>,
+  inout current: usize,
+  end: usize,
+  inout nodes: Array<ExpressionNode>,
+  inout statementNodes: Array<Statement>
+): usize throws ParserError {
+  const operand = try parseBinaryTree(tokens, inout current, end, 3, inout nodes, inout statementNodes);
+  if (current >= end) return operand;
+  if (tokens[current].kind == TokenKind.orOr || tokens[current].kind == TokenKind.andAnd) {
+    throw mixedFallbackError(tokens[current]);
+  }
+  if (tokens[current].kind != TokenKind.questionQuestion) return operand;
+  const operator = snapshot(tokens[current]);
+  current = current + 1;
+  const rest = try parseFallbackTree(tokens, inout current, end, inout nodes, inout statementNodes);
+  let children = Array<usize>();
+  children.push(operand);
+  children.push(rest);
+  return pushExpressionNode(
+    inout nodes,
+    ExpressionKind.binaryExpression,
+    operator.text.copyBytes(0, operator.text.byteLength),
+    children,
+    Array<String>(),
+    operator
+  );
 }
 
 function parseConditionalTree(
