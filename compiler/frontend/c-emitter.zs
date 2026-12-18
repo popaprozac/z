@@ -16652,7 +16652,13 @@ function appendFunction(
     output.append("  z_stage1_process_argv = argv;\n");
   }
   if (declaration.name == "main" && programUsesExecutorHop(program)) {
-    output.append("  z_stage1_async_main_executor_start();\n");
+    // Work posted to main also wakes the host's loop (the main queue on
+    // Apple, a message-only window on Windows, a descriptor on Linux), so it
+    // runs while main is inside a loop the program handed the thread to. An
+    // async `main` drives main's executor itself, and a loop inside one of
+    // its polls runs no main work, so it attaches none: wakes and timers
+    // nothing services would only slow main's own polls.
+    output.append("  z_stage1_async_main_executor_start();\n  z_stage1_async_host_attach_main(z_stage1_main_executor);\n");
   }
   if (declaration.rawLanguage.byteLength > 0) {
     output.append("#line ");
@@ -19726,10 +19732,6 @@ function appendAsyncCallableRuntime(
     output.append(`static __attribute__((unused)) void z_stage1_async_main_executor_start(void) {
   if (z_stage1_main_executor != NULL) return;
   z_stage1_async_executor_init_external(&z_stage1_main_executor_storage);
-  // Work posted to main also wakes the host's loop (the main queue on Apple,
-  // a message-only window on Windows, a descriptor on Linux), so it runs
-  // while main is inside a loop the program handed the thread to.
-  z_stage1_async_host_attach_main(&z_stage1_main_executor_storage);
 #if defined(_WIN32)
   z_stage1_main_thread = GetCurrentThreadId();
 #else
@@ -19749,9 +19751,10 @@ static __attribute__((unused)) bool z_stage1_async_is_main_thread(void) {
 
 // A blocking wait on the main thread drives the main executor, so work posted
 // to main keeps running; never from inside one of its polls, which would run
-// a frame that is still executing.
+// a frame that is still executing. Only main touches the poll count, so a
+// worker must not read it.
 static __attribute__((unused)) bool z_stage1_async_main_thread_waits(void) {
-  return z_stage1_main_executor_polls == 0 && z_stage1_async_is_main_thread();
+  return z_stage1_async_is_main_thread() && z_stage1_main_executor_polls == 0;
 }
 
 static __attribute__((unused)) Z_AsyncExecutor *z_stage1_async_main_executor(void) {
@@ -19808,11 +19811,16 @@ static void z_stage1_async_cancel_from_thread(Z_AsyncExecutor *executor, Z_Async
   z_stage1_async_external_unlock(executor);
 }
 
-static void z_stage1_async_run_cancellations(Z_AsyncTask *cancelled) {
+// Each task leaves the list under the lock that queues it: a cancellation
+// posted meanwhile finds it still queued instead of relinking it.
+static void z_stage1_async_run_cancellations(Z_AsyncExecutor *executor, Z_AsyncTask *cancelled) {
   while (cancelled != NULL) {
     Z_AsyncTask *task = cancelled;
+    z_stage1_async_external_lock(executor);
     cancelled = task->cancel_next;
     task->cancel_next = NULL;
+    task->cancel_queued = false;
+    z_stage1_async_external_unlock(executor);
     z_stage1_async_request_cancel(task);
   }
 }
@@ -19821,10 +19829,9 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   z_stage1_async_external_lock(executor);
   Z_AsyncTask *cancelled = executor->cancellations;
   executor->cancellations = NULL;
-  for (Z_AsyncTask *pending = cancelled; pending != NULL; pending = pending->cancel_next) pending->cancel_queued = false;
   task->cross_wake_sent = true;
   z_stage1_async_external_unlock(executor);
-  z_stage1_async_run_cancellations(cancelled);
+  z_stage1_async_run_cancellations(executor, cancelled);
   // The waiter completes with its child; after this report the child belongs
   // to the waiter's thread.
   if (task->cancelled) waiter->cancelled = true;
@@ -19845,7 +19852,7 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   else output.append("  (void)executor;\n  (void)task;\n");
   output.append("  z_stage1_async_enqueue(waiter->executor, waiter);\n}\n\n");
   if (usesExternalCompletion) {
-    output.append(`static bool z_stage1_async_drain_external_completions(Z_AsyncExecutor *executor) {\n  z_stage1_async_external_lock(executor);\n  Z_AsyncTask *completed = executor->external_completions;\n  executor->external_completions = NULL;\n  for (Z_AsyncTask *task = completed; task != NULL; task = task->completion_next) task->completion_queued = false;\n${usesHop ? "  Z_AsyncTask *posted = executor->posted_head;\n  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  Z_AsyncTask *cancelled = executor->cancellations;\n  executor->cancellations = NULL;\n  for (Z_AsyncTask *task = cancelled; task != NULL; task = task->cancel_next) task->cancel_queued = false;\n" : ""}  z_stage1_async_external_unlock(executor);\n${usesHop ? "  const bool observed = completed != NULL || posted != NULL || cancelled != NULL;\n  z_stage1_async_run_cancellations(cancelled);\n  while (posted != NULL) {\n    Z_AsyncTask *task = posted;\n    posted = task->posted_next;\n    task->posted_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n" : "  const bool observed = completed != NULL;\n"}  while (completed != NULL) {\n    Z_AsyncTask *task = completed;\n    completed = task->completion_next;\n    task->completion_next = NULL;\n    if (task->external_resume) {\n      task->external_completion = false;\n      z_stage1_async_enqueue(task->executor, task);\n      continue;\n    }\n    // A reported task completes here, on its own executor and already off\n    // the completion list, so whoever sees it completed may free it.\n    task->cancelled = task->cancelled || task->cancellation_requested;\n    task->completed = true;\n    if (task->waiter != NULL) {\n      Z_AsyncTask *waiter = task->waiter;\n      task->waiter = NULL;\n      z_stage1_async_wake_waiter(executor, task, waiter);\n    }\n  }\n  return observed;\n}\n\n`);
+    output.append(`static bool z_stage1_async_drain_external_completions(Z_AsyncExecutor *executor) {\n  z_stage1_async_external_lock(executor);\n  Z_AsyncTask *completed = executor->external_completions;\n  executor->external_completions = NULL;\n  for (Z_AsyncTask *task = completed; task != NULL; task = task->completion_next) task->completion_queued = false;\n${usesHop ? "  Z_AsyncTask *posted = executor->posted_head;\n  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  Z_AsyncTask *cancelled = executor->cancellations;\n  executor->cancellations = NULL;\n" : ""}  z_stage1_async_external_unlock(executor);\n${usesHop ? "  const bool observed = completed != NULL || posted != NULL || cancelled != NULL;\n  z_stage1_async_run_cancellations(executor, cancelled);\n  while (posted != NULL) {\n    Z_AsyncTask *task = posted;\n    posted = task->posted_next;\n    task->posted_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n" : "  const bool observed = completed != NULL;\n"}  while (completed != NULL) {\n    Z_AsyncTask *task = completed;\n    completed = task->completion_next;\n    task->completion_next = NULL;\n    if (task->external_resume) {\n      task->external_completion = false;\n      z_stage1_async_enqueue(task->executor, task);\n      continue;\n    }\n    // A reported task completes here, on its own executor and already off\n    // the completion list, so whoever sees it completed may free it.\n    task->cancelled = task->cancelled || task->cancellation_requested;\n    task->completed = true;\n    if (task->waiter != NULL) {\n      Z_AsyncTask *waiter = task->waiter;\n      task->waiter = NULL;\n      z_stage1_async_wake_waiter(executor, task, waiter);\n    }\n  }\n  return observed;\n}\n\n`);
   }
   if (usesDelay) {
     output.append("static __attribute__((unused)) void z_stage1_async_schedule_delay(Z_AsyncTask *task, uint64_t milliseconds) {\n  if (task == NULL || task->executor == NULL || task->queued || task->completed) abort();\n  z_stage1_async_remove_timer(task);\n  const uint64_t now = z_stage1_async_now_ms();\n  task->wake_at_ms = milliseconds > UINT64_MAX - now ? UINT64_MAX : now + milliseconds;\n  task->timer_scheduled = true;\n  Z_AsyncTask **link = &task->executor->timers;\n  while (*link != NULL && (*link)->wake_at_ms <= task->wake_at_ms) link = &(*link)->timer_next;\n  task->timer_next = *link;\n  *link = task;\n}\n\n");
@@ -19904,13 +19911,15 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
     output.append("    z_stage1_current_executor = previous_executor;\n");
   }
   output.append("  }\n");
+  // A waiter woken on another thread may free the task: read it first.
+  if (usesTaskScope) output.append("  void (*retire)(Z_AsyncTask *) = task->completed ? task->retire : NULL;\n");
   output.append("  if (task->completed && task->waiter != NULL) {\n");
   output.append("    Z_AsyncTask *waiter = task->waiter;\n");
   output.append("    task->waiter = NULL;\n");
   output.append("    z_stage1_async_wake_waiter(executor, task, waiter);\n");
   output.append("  }\n");
   if (usesTaskScope) {
-    output.append("  if (task->completed && task->retire != NULL) {\n    void (*retire)(Z_AsyncTask *) = task->retire;\n    task->retire = NULL;\n    retire(task);\n  }\n");
+    output.append("  if (retire != NULL) {\n    task->retire = NULL;\n    retire(task);\n  }\n");
   }
   output.append("  return true;\n}\n\n");
   if (usesExternalCompletion) {
@@ -20117,10 +20126,24 @@ function appendTaskScopeRuntime(
   output.append("#if defined(_WIN32)\n  InitializeCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_init(&scope->mutex, NULL) != 0) abort();\n#endif\n  return scope;\n}\n\n");
   output.append("static void z_stage1_task_scope_job_cancel(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->control != NULL) job->control->cancellation_requested = true;\n  if (job->child.task != NULL) z_stage1_async_request_cancel(job->child.task);\n}\n\n");
   output.append("static void z_stage1_task_scope_release_callable(Z_TaskScopeJob *job) {\n  void (*release)(void *) = job->release;\n  void *context = job->context;\n  job->start = NULL;\n  job->call = NULL;\n  job->context = NULL;\n  job->release = NULL;\n  if (release != NULL) release(context);\n}\n\n");
-  output.append("static void z_stage1_task_scope_job_finish(Z_TaskScopeJob *job) {\n  job->task.completed = true;\n  Z_TaskScope *scope = job->scope;\n  Z_TaskControl *control = job->control;\n  z_stage1_task_scope_lock(scope);\n  if (scope->pending == 0) abort();\n  scope->pending -= 1;\n  if (control != NULL) control->job = NULL;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_wake_joiners(scope);\n}\n\n");
+  output.append("static void z_stage1_task_scope_job_finish(Z_TaskScopeJob *job) {\n  job->task.completed = true;\n  Z_TaskScope *scope = job->scope;\n");
+  // A job's run on main has no scope: it reports through its hop.
+  if (usesHop) output.append("  if (scope == NULL) return;\n");
+  output.append("  Z_TaskControl *control = job->control;\n  z_stage1_task_scope_lock(scope);\n  if (scope->pending == 0) abort();\n  scope->pending -= 1;\n  if (control != NULL) control->job = NULL;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_wake_joiners(scope);\n}\n\n");
   // The job's control holds the scope's memory, and the scope holds the job.
   output.append("static void z_stage1_task_scope_job_retire(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  Z_TaskControl *control = job->control;\n  job->control = NULL;\n  Z_TaskControl_release(control);\n}\n\n");
-  output.append("static void z_stage1_task_scope_job_step(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->state == 0) {\n    job->state = 1;\n    if (task->cancellation_requested) {\n      task->cancelled = true;\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    }\n    // A synchronous operation is the whole job.\n    if (job->call != NULL) {\n      job->call(job->context);\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    }\n    if (job->start == NULL) abort();\n    job->child = job->start(job->context, task->executor);\n    z_stage1_task_scope_release_callable(job);\n    if (task->cancellation_requested) z_stage1_async_request_cancel(job->child.task);\n    if (job->child.task == NULL) abort();\n    if (job->child.task->completed) z_stage1_async_enqueue(task->executor, task);\n    else {\n      if (job->child.task->waiter != NULL) abort();\n      job->child.task->waiter = task;\n      z_stage1_async_enqueue(task->executor, job->child.task);\n    }\n    return;\n  }\n  if (job->state != 1 || job->child.task == NULL || !job->child.task->completed) abort();\n  task->cancelled = task->cancellation_requested || job->child.task->cancelled;\n  z_stage1_task_scope_release_invocation(&job->child);\n  z_stage1_task_scope_job_finish(job);\n}\n\n");
+  if (usesHop) {
+    // A job's work is placed on thread.main. Polled off main, it runs there
+    // as a second job without a scope, awaited through a hop, so the job and
+    // the scope's bookkeeping stay on the scope's executor.
+    output.append("static void z_stage1_task_scope_job_step(Z_AsyncTask *task);\n\nstatic void z_stage1_task_scope_main_run_destroy(Z_AsyncTask *task) {\n  Z_TaskScopeJob *run = (Z_TaskScopeJob *)task;\n  z_stage1_task_scope_release_callable(run);\n  free(run);\n}\n\n");
+    output.append("static Z_AsyncInvocation z_stage1_task_scope_hop_to_main(Z_TaskScopeJob *job, Z_AsyncExecutor *executor) {\n  Z_TaskScopeJob *run = (Z_TaskScopeJob *)calloc(1, sizeof(*run));\n  if (run == NULL) abort();\n  run->task.poll = z_stage1_task_scope_job_step;\n  run->task.request_cancel = z_stage1_task_scope_job_cancel;\n  run->task.executor = z_stage1_main_executor;\n  run->start = job->start;\n  run->call = job->call;\n  run->context = job->context;\n  run->release = job->release;\n  job->start = NULL;\n  job->call = NULL;\n  job->context = NULL;\n  job->release = NULL;\n  return z_stage1_async_hop_start(executor, (Z_AsyncInvocation){ .task = &run->task, .destroy = z_stage1_task_scope_main_run_destroy });\n}\n\n");
+  }
+  output.append("static void z_stage1_task_scope_job_step(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->state == 0) {\n    job->state = 1;\n    if (task->cancellation_requested) {\n      task->cancelled = true;\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    }\n");
+  // Without a Z main there is no main executor to place work on.
+  if (usesHop) output.append("    if (z_stage1_main_executor != NULL && !z_stage1_async_is_main_thread()) job->child = z_stage1_task_scope_hop_to_main(job, task->executor);\n    else ");
+  else output.append("    ");
+  output.append("if (job->call != NULL) {\n      // A synchronous operation is the whole job.\n      job->call(job->context);\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    } else {\n      if (job->start == NULL) abort();\n      job->child = job->start(job->context, task->executor);\n    }\n    z_stage1_task_scope_release_callable(job);\n    if (task->cancellation_requested) z_stage1_async_request_cancel(job->child.task);\n    if (job->child.task == NULL) abort();\n    if (job->child.task->completed) z_stage1_async_enqueue(task->executor, task);\n    else {\n      if (job->child.task->waiter != NULL) abort();\n      job->child.task->waiter = task;\n      z_stage1_async_enqueue(task->executor, job->child.task);\n    }\n    return;\n  }\n  if (job->state != 1 || job->child.task == NULL || !job->child.task->completed) abort();\n  task->cancelled = task->cancellation_requested || job->child.task->cancelled;\n  z_stage1_task_scope_release_invocation(&job->child);\n  z_stage1_task_scope_job_finish(job);\n}\n\n");
   output.append("static void z_stage1_task_scope_job_poll(Z_AsyncTask *task) {\n  Z_TaskScope *scope = ((Z_TaskScopeJob *)task)->scope;\n  scope->polling += 1;\n  z_stage1_task_scope_job_step(task);\n  scope->polling -= 1;\n}\n\n");
   output.append("static void z_stage1_task_scope_drain_external(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  Z_TaskScopeJob *job = scope->external_head;\n  scope->external_head = NULL;\n  scope->external_tail = NULL;\n  z_stage1_task_scope_unlock(scope);\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->external_next;\n    job->external_next = NULL;\n    z_stage1_async_enqueue(scope->executor, &job->task);\n    job = next;\n  }\n}\n\n");
   output.append("#if defined(__APPLE__)\nstatic void z_stage1_task_scope_dispatch_perform(void *context);\n#endif\n\n");
@@ -32281,11 +32304,13 @@ function programUsesObjectiveCAsyncCompletion(
   return false;
 }
 
-// A main-executor hop: an awaited child started on another executor.
+// A main-executor hop: an awaited child started on another executor, or work
+// scheduled on thread.main that a scope off main may poll.
 function programUsesExecutorHop(in program: LoweredProgram): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (expression.placedExecutor.byteLength > 0) return true;
+      if (expression.kind == LoweredExpressionKind.taskScopeSchedule) return true;
     }
   }
   // A host loop that drives main needs the main executor to exist.
