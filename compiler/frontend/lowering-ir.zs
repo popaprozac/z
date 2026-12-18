@@ -15186,6 +15186,18 @@ function lowerExpressionNode(
         && !isIntegerTypeName(typeName)
         && typeName != "f64"
       ) {
+        // A non-null NSString part is its fresh owned UTF-8 copy, through the
+        // same conversion a String destination uses; the template frees it.
+        const objectiveCString = match (attempt lowerModuleTypeName(program, importedTypes, typeName)) {
+          success(type) => type.kind == LoweredTypeKind.foreignObjCType && type.name == "NSString";
+          failure(_) => false;
+        };
+        if (objectiveCString) {
+          children[children.length - 1] = pushExpression(inout output, LoweredExpressionKind.objectiveCStringToZ, "",
+            Array<usize>(child), Array<String>());
+          labels.push("owned String");
+          continue;
+        }
         const childKind = expressionKindName(tree.nodes[childInput].kind);
         throw `native template lowering does not support ${childKind} interpolation of ${typeName} at ${tree.nodes[childInput].line}:${tree.nodes[childInput].column}`;
       }
