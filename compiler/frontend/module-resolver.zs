@@ -11378,18 +11378,17 @@ function inferExpressionNodeKind(
       }
       const targetName = typeExpressionName(tree, children[1]);
       let targetIsObjectiveCClass = false;
-      let targetWasResolved = false;
       if (targetName.byteLength > 0) {
         match (typeSymbolLocation(modules, moduleIndex, targetName)) {
           some(location) => {
-            targetWasResolved = true;
             const symbol = view modules[location.moduleIndex]
               .symbols[location.symbolIndex];
             if (symbol.kind == ModuleSymbolKind.classSymbol) {
               match (in symbol.typeSignature) {
                 some(signature) => {
-                  targetIsObjectiveCClass =
-                    signature.foreignKind == "objcInterface";
+                  // A Z class that extends an Objective-C class is one too.
+                  targetIsObjectiveCClass = signature.foreignKind == "objcInterface"
+                    || signature.foreignKind == "objcSubclass";
                 }
                 none => {}
               }
@@ -11398,14 +11397,16 @@ function inferExpressionNodeKind(
           none => {}
         }
       }
+      // A built-in type such as `i32` names no symbol; only a header type
+      // without attached metadata is left for a later check.
       if (
         targetName.byteLength == 0
-        || (targetWasResolved && !targetIsObjectiveCClass)
+        || (!targetIsObjectiveCClass && !isUnresolvedExternalType(modules, moduleIndex, targetName))
       ) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          "instanceof expects an imported Objective-C class on the right",
+          "instanceof expects an imported Objective-C class or a Z class that extends one on the right",
           tree.nodes[children[1]].line,
           tree.nodes[children[1]].column
         );
