@@ -609,9 +609,10 @@ function syntaxTreeSuspends(in arena: StatementArena, in value: Option<Expressio
   return false;
 }
 
-// A main-affine async function whose suspensions are all top-level delays
-// with only plain statements ahead of them keeps its linear delay-segment
-// tier, which both main callers and the worker-to-main bridge run. Any other
+// A main-affine async function whose suspensions are all top-level
+// `await delay(<integer literal>)` statements (and scope or task joins) with
+// only plain statements ahead of them keeps its linear delay-segment tier,
+// which both main callers and the worker-to-main bridge run. Any other
 // suspending shape takes the general frame when it fits; the bridge's
 // loop/if/match segments remain only for bodies the general frame does not
 // take yet. The caller decides the function is main-affine: by its own
@@ -627,6 +628,9 @@ export function mainAffineUsesGeneralFrame(in program: Program, in declaration: 
         || kind == StatementKind.matchStatement;
       // The delay tier resumes neither into control flow nor past it.
       if ((control || structured) && statementTreeSuspends(declaration.body, root)) linear = false;
+      // Nor does it await anything but a literal delay or a join.
+      if (!control && statementTreeSuspends(declaration.body, root)
+        && !isLiteralFrameDelay(program, declaration.body, root) && !isFrameJoinAwait(declaration.body, root)) linear = false;
       if (kind != StatementKind.expressionStatement && kind != StatementKind.variableStatement
         && kind != StatementKind.assignmentStatement) structured = true;
     }
@@ -1203,6 +1207,41 @@ export function isFrameDelay(
           }
         }
         select false;
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
+// `await delay(<integer literal>)` as a whole statement.
+function isLiteralFrameDelay(in program: Program, in arena: StatementArena, index: usize): boolean {
+  if (!isFrameDelay(program, arena, index)) return false;
+  return match (in arena.nodes[index].expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        const call = tree.nodes[tree.root].children[0];
+        select tree.nodes[tree.nodes[call].children[1]].kind == ExpressionKind.numberExpression;
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
+// `await x.close()` or `await x.cancel()` as a whole statement: the joins the
+// delay tier runs between its delays.
+function isFrameJoinAwait(in arena: StatementArena, index: usize): boolean {
+  if (arena.nodes[index].kind != StatementKind.expressionStatement) return false;
+  return match (in arena.nodes[index].expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        const root = view tree.nodes[tree.root];
+        if (root.kind != ExpressionKind.awaitExpression || root.children.length != 1) return false;
+        const call = view tree.nodes[root.children[0]];
+        if (call.kind != ExpressionKind.callExpression || call.children.length != 1) return false;
+        const callee = view tree.nodes[call.children[0]];
+        select callee.kind == ExpressionKind.memberExpression && (callee.value == "close" || callee.value == "cancel");
       }
       none => false;
     }

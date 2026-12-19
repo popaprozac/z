@@ -3189,9 +3189,9 @@ test("emits synchronous channel storage while retaining the async waiter boundar
     const asynchronous = spawnSync(process.execPath, [
       cli, "self-host-emit", resolve(projectRoot, "tests/fixtures/self-host-channel-parity.zs"),
     ], { encoding: "utf8", timeout: 60_000 });
+    // Its async receive lowers; its async send is not native yet.
     assert.equal(asynchronous.status, 1);
-    assert.match(asynchronous.stderr, /error\[Z0700\]: native asynchronous channel/);
-    assert.match(asynchronous.stderr, /requires waiter lowering/);
+    assert.match(asynchronous.stderr, /:28:24: error\[Z0700\]: native asynchronous Sender\.send is not available yet/);
     assert.doesNotMatch(asynchronous.stderr, /internal compiler error/);
 
     // Neither a lookalike generic name nor an unused import reserves storage.
