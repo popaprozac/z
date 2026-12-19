@@ -1,24 +1,31 @@
 // Native bounded MPSC runtime emission. `await receiver.receive()` parks in
 // the storage's FIFO of receive waiters; async send waiters are a separate
-// tier.
+// tier. A oneshot channel is a capacity-one channel whose sender's first
+// successful send also closes it.
 import { TextBuffer } from "std/text";
 
-export function channelHandleDefinitions(in id: String): String {
+export function channelHandleDefinitions(in id: String, oneshot: boolean): String {
   let output = TextBuffer();
   output.append(`typedef struct Z_ChannelStorage_${id} Z_ChannelStorage_${id};\n`);
-  const kinds = Array<String>("Sender", "Receiver", "SyncSender", "SyncReceiver");
+  let kinds = Array<String>("Sender", "Receiver", "SyncSender", "SyncReceiver");
+  if (oneshot) kinds.push("OneshotSender");
   for (const kind of kinds) {
     output.append(`typedef struct { Z_ChannelStorage_${id} *storage; } Z___z_Channel_${kind}_${id};\n`);
   }
   return output.finish();
 }
 
-export function channelRuntimeDeclarations(in id: String, in value: String, asyncReceive: boolean): String {
+export function channelRuntimeDeclarations(in id: String, in value: String, asyncReceive: boolean, oneshot: boolean): String {
   let output = TextBuffer();
-  const kinds = Array<String>("Sender", "Receiver", "SyncSender", "SyncReceiver");
+  let kinds = Array<String>("Sender", "Receiver", "SyncSender", "SyncReceiver");
+  if (oneshot) kinds.push("OneshotSender");
   for (const kind of kinds) {
     output.append(`static __attribute__((unused)) void Z___z_Channel_${kind}_${id}_deinit(Z___z_Channel_${kind}_${id} *self);\n`);
   }
+  if (oneshot) output.append(`static __attribute__((unused)) Z___z_Channel_OneshotSender_${id} Z___z_Channel_OneshotSender_${id}_retain(Z___z_Channel_OneshotSender_${id} self);
+static __attribute__((unused)) Z___z_Channel_OneshotEndpoints_${id} Z___z_Channel_OneshotEndpoints_${id}_oneshot(void);
+static __attribute__((unused)) Z___z_Result_void___z_Channel_Closed_${id} Z___z_Channel_OneshotSender_${id}_send(Z___z_Channel_OneshotSender_${id} self, ${value} value);
+`);
   const senders = Array<String>("Sender", "SyncSender");
   for (const kind of senders) {
     output.append(`static __attribute__((unused)) Z___z_Channel_${kind}_${id} Z___z_Channel_${kind}_${id}_retain(Z___z_Channel_${kind}_${id} self);\n`);
@@ -60,7 +67,7 @@ function appendReceiveWake(inout output: TextBuffer, in id: String, asyncReceive
 `);
 }
 
-export function channelRuntimeDefinitions(in id: String, in value: String, in cleanup: String, asyncReceive: boolean): String {
+export function channelRuntimeDefinitions(in id: String, in value: String, in cleanup: String, asyncReceive: boolean, oneshot: boolean): String {
   let output = TextBuffer();
   const full = asyncReceive ? "s->length + s->held == s->capacity" : "s->length == s->capacity";
   const receiveFields = asyncReceive
@@ -179,9 +186,10 @@ ${sequenceAllocation}#if defined(_WIN32)
   return (Z___z_Channel_Endpoints_${id}){ .sender = { .storage = s }, .receiver = { .storage = s } };
 }
 `);
-  const kinds = Array<String>("Sender", "Receiver", "SyncSender", "SyncReceiver");
+  let kinds = Array<String>("Sender", "Receiver", "SyncSender", "SyncReceiver");
+  if (oneshot) kinds.push("OneshotSender");
   for (const kind of kinds) {
-    const sender = kind == "Sender" || kind == "SyncSender";
+    const sender = kind != "Receiver" && kind != "SyncReceiver";
     output.append(`static __attribute__((unused)) void Z___z_Channel_${kind}_${id}_deinit(Z___z_Channel_${kind}_${id} *self) {
   if (self == NULL || self->storage == NULL) return;
   Z_ChannelStorage_${id} *s = self->storage;
@@ -198,7 +206,8 @@ ${sequenceAllocation}#if defined(_WIN32)
   __atomic_add_fetch(&self.storage->senders, 1, __ATOMIC_RELAXED);
   return self;
 }
-static __attribute__((unused)) void Z___z_Channel_${kind}_${id}_close(Z___z_Channel_${kind}_${id} self) { z_channel_${id}_close(self.storage); }
+`);
+      if (kind != "OneshotSender") output.append(`static __attribute__((unused)) void Z___z_Channel_${kind}_${id}_close(Z___z_Channel_${kind}_${id} self) { z_channel_${id}_close(self.storage); }
 `);
     }
   }
@@ -262,8 +271,46 @@ static __attribute__((unused)) Z___z_Option_${id} Z___z_Channel_SyncReceiver_${i
   return (Z___z_Option_${id}){ .tag = Z___z_Option_${id}Tag_some, .payload = { .some = value } };
 }
 `);
+  if (oneshot) appendOneshotSend(inout output, id, value, asyncReceive);
   if (asyncReceive) appendReceiveLeaf(inout output, id);
   return output.finish();
+}
+
+// The first send buffers its value and closes the channel in one step, so it
+// never waits for room; the longest-parked receive is handed the value and
+// any other receive wakes to the closed channel. A later send, or one after
+// the receiver is gone, finds it closed and returns its value.
+function appendOneshotSend(inout output: TextBuffer, in id: String, in value: String, asyncReceive: boolean): void {
+  output.append(`static __attribute__((unused)) Z___z_Channel_OneshotEndpoints_${id} Z___z_Channel_OneshotEndpoints_${id}_oneshot(void) {
+  Z___z_Channel_Endpoints_${id} pair = Z___z_Channel_Endpoints_${id}_bounded(1);
+  return (Z___z_Channel_OneshotEndpoints_${id}){ .sender = { .storage = pair.sender.storage }, .receiver = pair.receiver };
+}
+static __attribute__((unused)) Z___z_Result_void___z_Channel_Closed_${id} Z___z_Channel_OneshotSender_${id}_send(Z___z_Channel_OneshotSender_${id} self, ${value} value) {
+  Z_ChannelStorage_${id} *s = self.storage;
+  z_channel_${id}_lock(s);
+  if (s->closed) {
+    z_channel_${id}_unlock(s);
+    return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value = value } } };
+  }
+  s->items[s->tail] = value;
+${asyncReceive ? "  s->sequences[s->tail] = s->sent++;\n" : ""}  s->tail = (s->tail + 1) % s->capacity;
+  s->length += 1;
+  s->closed = true;
+#if defined(_WIN32)
+  WakeAllConditionVariable(&s->readable);
+#else
+  if (pthread_cond_broadcast(&s->readable) != 0) abort();
+#endif
+`);
+  let unlock = `  z_channel_${id}_unlock(s);\n`;
+  if (asyncReceive) {
+    output.append(`  z_channel_${id}_receive_task *handed = z_channel_${id}_hand_off(s);\n`);
+    unlock = `  z_channel_${id}_unlock(s);\n  if (handed != NULL) z_stage1_async_report_external_completion(&handed->task);\n`;
+  }
+  appendReceiveWake(inout output, id, asyncReceive, true, unlock);
+  output.append(`  return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_success };
+}
+`);
 }
 
 // `await receiver.receive()`: a leaf task on the awaiting executor that holds

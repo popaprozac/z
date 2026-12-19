@@ -2503,6 +2503,7 @@ function standardChannelTypeKind(
     "Receiver",
     "SyncSender",
     "SyncReceiver",
+    "OneshotSender",
     "ChannelClosed"
   );
   for (const name of names) {
@@ -14715,18 +14716,29 @@ function inferExpressionNodeKind(
                 if (optionalMethodCall) throw resolutionError(
                   ModuleResolveErrorKind.typeMismatch,
                   module.path,
-                  "optional call cannot invoke Channel.bounded",
+                  `optional call cannot invoke Channel.${methodName}`,
                   tree.nodes[calleeIndex].line,
                   tree.nodes[calleeIndex].column
                 );
-                if (methodName != "bounded") throw resolutionError(
+                if (methodName != "bounded" && methodName != "oneshot") throw resolutionError(
                   ModuleResolveErrorKind.unknownMember,
                   module.path,
-                  `Channel has no static method "${methodName}"; use Channel<T>.bounded(capacity)`,
+                  `Channel has no static method "${methodName}"; use Channel<T>.bounded(capacity) or Channel<T>.oneshot()`,
                   tree.nodes[calleeIndex].line,
                   tree.nodes[calleeIndex].column
                 );
                 const argumentNodes = callArgumentNodes(children);
+                if (methodName == "oneshot") {
+                  if (argumentNodes.length != 0) throw resolutionError(
+                    ModuleResolveErrorKind.typeMismatch,
+                    module.path,
+                    `Channel.oneshot expects no arguments, received ${argumentNodes.length}`,
+                    tree.nodes[index].line,
+                    tree.nodes[index].column
+                  );
+                  const payload = view channel.arguments[0];
+                  return `Channel.OneshotEndpoints<${payload}>`;
+                }
                 if (argumentNodes.length != 1) throw resolutionError(
                   ModuleResolveErrorKind.typeMismatch,
                   module.path,
@@ -15247,6 +15259,7 @@ function inferExpressionNodeKind(
                 || endpointKind == "Receiver"
                 || endpointKind == "SyncSender"
                 || endpointKind == "SyncReceiver"
+                || endpointKind == "OneshotSender"
               )
             ) {
               if (optionalMethodCall) throw resolutionError(
@@ -15278,7 +15291,11 @@ function inferExpressionNodeKind(
               let receiverMode = "";
               if (
                 methodName == "send"
-                && (endpointKind == "Sender" || endpointKind == "SyncSender")
+                && (
+                  endpointKind == "Sender"
+                  || endpointKind == "SyncSender"
+                  || endpointKind == "OneshotSender"
+                )
               ) {
                 signature = channelCallSignature(
                   endpointKind == "Sender",

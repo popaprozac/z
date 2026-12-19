@@ -205,8 +205,10 @@ function intrinsicTypeArity(in name: String): Option<NativeTypeArity> {
     || name == "Receiver"
     || name == "SyncSender"
     || name == "SyncReceiver"
+    || name == "OneshotSender"
     || name == "ChannelClosed"
     || name == "Channel.Endpoints"
+    || name == "Channel.OneshotEndpoints"
   ) return Option.some(NativeTypeArity({ minimum: 1, maximum: 1 }));
   if (name == "Map") {
     return Option.some(NativeTypeArity({ minimum: 2, maximum: 2 }));
@@ -284,7 +286,9 @@ function mutexPayloadTypeSupported(in name: String): boolean {
         || generic.base == "Receiver"
         || generic.base == "SyncSender"
         || generic.base == "SyncReceiver"
+        || generic.base == "OneshotSender"
         || generic.base == "Channel.Endpoints"
+        || generic.base == "Channel.OneshotEndpoints"
         || generic.base == "Task"
       ) return false;
       for (const argument of generic.arguments) {

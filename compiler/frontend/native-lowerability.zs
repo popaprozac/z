@@ -206,6 +206,7 @@ function nativeExplicitCopyTypeSupported(
     || stringStartsWith(name, "Weak<")
     || stringStartsWith(name, "Sender<")
     || stringStartsWith(name, "SyncSender<")
+    || stringStartsWith(name, "OneshotSender<")
     || stringStartsWith(name, "__z_native_function:")
   ) return true;
   match (nativeFunctionSignature(name)) {
@@ -1952,6 +1953,7 @@ function requireNativeThreadCaptureType(
   const channelEndpoint = optionalTarget.byteLength == 0 && (
     stringStartsWith(actualType, "Sender<")
     || stringStartsWith(actualType, "SyncSender<")
+    || stringStartsWith(actualType, "OneshotSender<")
     || stringStartsWith(actualType, "Receiver<")
     || stringStartsWith(actualType, "SyncReceiver<")
   ) && typeIsThreadTransferable(graph.modules, moduleIndex, actualType);

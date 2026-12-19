@@ -2303,6 +2303,115 @@ test("awaits channel receives natively", () => {
   }
 }, 600_000);
 
+test("makes oneshot channels natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  // Native only: Stage 0 has no oneshot channel.
+  const run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-oneshot-channel.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(strip(run.stdout), [
+    "sent then awaited 5, then none", "a worker sent 42, sent 1", "second send returned message 2",
+    "received message 1", "every sender dropped: none", "receiver dropped: send returned 3",
+    "blocking receive got 8, then none", "raced 100 values and 100 nones", "",
+  ].join("\n"));
+  // Two receives wait on one oneshot channel: its send hands the value to the
+  // one that waited longest and wakes the other to the closed channel.
+  const emitted = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-oneshot-channel.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(emitted.status, 0, emitted.stderr);
+  const harness = resolve(directory, "oneshot-hand-off.c");
+  writeFileSync(harness, emitted.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "int main(void) {",
+    "  Z___z_Channel_OneshotEndpoints_i32 endpoints = Z___z_Channel_OneshotEndpoints_i32_oneshot();",
+    "  Z_AsyncExecutor executor = {0};",
+    "  z_stage1_async_executor_init_external(&executor);",
+    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  z_stage1_async_enqueue(&executor, first.task);",
+    "  z_stage1_async_enqueue(&executor, second.task);",
+    "  while (z_stage1_async_run_one(&executor)) {}",
+    "  if (first.task->completed || second.task->completed) abort();",
+    "  Z___z_Result_void___z_Channel_Closed_i32 sent = Z___z_Channel_OneshotSender_i32_send(endpoints.sender, 7);",
+    "  Z___z_Result_void___z_Channel_Closed_i32 again = Z___z_Channel_OneshotSender_i32_send(endpoints.sender, 9);",
+    "  while (!first.task->completed || !second.task->completed) if (!z_stage1_async_drive_one(&executor)) abort();",
+    "  Z___z_Option_i32 a, b;",
+    "  first.take_result(first.task, &a);",
+    "  second.take_result(second.task, &b);",
+    "  if (sent.tag != Z___z_Result_void___z_Channel_Closed_i32Tag_success) abort();",
+    "  if (a.tag != Z___z_Option_i32Tag_some || b.tag != Z___z_Option_i32Tag_none) abort();",
+    "  if (again.tag != Z___z_Result_void___z_Channel_Closed_i32Tag_failure) abort();",
+    "  printf(\"first %d, second none, refused %d\\n\", a.payload.some, again.payload.failure.value);",
+    "  first.destroy(first.task);",
+    "  second.destroy(second.task);",
+    "  Z___z_Channel_OneshotSender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_Receiver_i32_deinit(&endpoints.receiver);",
+    "  z_stage1_async_executor_destroy_external(&executor);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const harnessProgram = resolve(directory, "oneshot-hand-off");
+  const harnessBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+    "-Wno-unused-function", harness, "-o", harnessProgram,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+  const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(harnessRun.status, 0, harnessRun.stderr);
+  assert.equal(harnessRun.stdout, "first 7, second none, refused 9\n");
+  const header = 'import { Channel, OneshotSender } from "std/channel";\n';
+  const cases: [string, string][] = [
+    ["function make(): void {\n  const { sender, receiver } = Channel<i32>.oneshot(1);\n}\n",
+      ":3:52: error: Channel.oneshot expects no arguments, received 1"],
+    ["function end(sender: OneshotSender<i32>): void {\n  sender.close();\n}\n",
+      ':3:10: error: OneshotSender<i32> has no method "close"'],
+    ["function give(sender: OneshotSender<String>, text: String): void {\n  const sent = attempt sender.send(text);\n}\n",
+      ":3:36: error: sending an existing message owner requires an explicit move"],
+    // The send is synchronous: there is nothing to await.
+    ["async function give(sender: OneshotSender<i32>): void {\n  const sent = attempt await sender.send(1);\n}\n",
+      ":3:24: error: await requires an async call or Task value"],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `oneshot-boundary-${position}.zs`);
+    writeFileSync(input, `${header}${source}function main(): i32 { return 0; }\n`);
+    const check = spawnSync(driver, ["emit", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+    assert.doesNotMatch(check.stderr, /internal compiler error/);
+  });
+  if (process.platform !== "darwin") return;
+  // An Objective-C completion block the main queue runs sends the value a
+  // `@thread(main)` function awaits; both run on main. Every channel is
+  // released.
+  const program = resolve(directory, "oneshot-appkit");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-oneshot-channel-appkit.zs"), program], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
+  const source = readFileSync(`${program}.m`, "utf8");
+  assert.ok([...source.matchAll(releases)].length > 0);
+  const counted = resolve(directory, "oneshot-appkit-counted.m");
+  writeFileSync(counted, "static long z_test_live_channels;\n" + source
+    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
+    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
+    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { if (__atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED) != 0) abort(); }\n");
+  const countedProgram = resolve(directory, "oneshot-appkit-counted");
+  const compiled = spawnSync("clang", [
+    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  for (const executable of [program, countedProgram]) {
+    const appRun = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(appRun.status, 0, appRun.stderr);
+    assert.equal(appRun.stdout, "the completion block sent 42\nanswer 42\nrun returned\n");
+  }
+}, 600_000);
+
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   // `copy` of a class reference, an Option of one, a Weak, a function value,

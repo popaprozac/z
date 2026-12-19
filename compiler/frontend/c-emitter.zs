@@ -3840,6 +3840,15 @@ function programAwaitsChannel(in program: LoweredProgram, in id: String): boolea
   return false;
 }
 
+// Whether a oneshot sender of this payload identity appears in the program.
+function programUsesOneshotChannel(in program: LoweredProgram, in id: String): boolean {
+  for (const aggregate of program.structs) {
+    if (channelIdentityKind(aggregate.name) == "OneshotEndpoints"
+      && channelPayloadIdentity(aggregate.name) == id) return true;
+  }
+  return false;
+}
+
 function appendChannelRuntime(inout output: TextBuffer, in program: LoweredProgram, declarations: boolean): void throws String {
   for (const aggregate of program.structs) {
     if (channelIdentityKind(aggregate.name) != "Closed") continue;
@@ -3847,8 +3856,9 @@ function appendChannelRuntime(inout output: TextBuffer, in program: LoweredProgr
     const valueType = view aggregate.fields[0].type;
     const nativeType = try cType(valueType);
     const asyncReceive = programAwaitsChannel(program, id);
+    const oneshot = programUsesOneshotChannel(program, id);
     if (declarations) {
-      output.append(channelRuntimeDeclarations(id, nativeType, asyncReceive));
+      output.append(channelRuntimeDeclarations(id, nativeType, asyncReceive, oneshot));
     } else {
       let cleanup = "";
       if (loweredTypeNeedsDeinit(program, valueType)) {
@@ -3856,7 +3866,7 @@ function appendChannelRuntime(inout output: TextBuffer, in program: LoweredProgr
           ? `Z_${valueType.name}_release(s->items[index]);`
           : `Z_${valueType.name}_deinit(&s->items[index]);`;
       }
-      output.append(channelRuntimeDefinitions(id, nativeType, cleanup, asyncReceive));
+      output.append(channelRuntimeDefinitions(id, nativeType, cleanup, asyncReceive, oneshot));
     }
   }
 }
@@ -4047,7 +4057,7 @@ function loweredTypeForIdentity(
   if (identity == "TaskScope") return LoweredType({ kind: LoweredTypeKind.taskScopeType, name: "TaskScope" });
   if (identity == "TaskControl") return LoweredType({ kind: LoweredTypeKind.taskControlType, name: "TaskControl" });
   const channelKind = channelIdentityKind(identity);
-  if (channelKind == "Sender" || channelKind == "SyncSender"
+  if (channelKind == "Sender" || channelKind == "SyncSender" || channelKind == "OneshotSender"
     || channelKind == "Receiver" || channelKind == "SyncReceiver") {
     return LoweredType({ kind: LoweredTypeKind.channelEndpointType, name: copy identity });
   }
@@ -29436,7 +29446,7 @@ function appendTypeDefinitions(
   for (const aggregate of program.structs) {
     if (channelIdentityKind(aggregate.name) != "Closed") continue;
     const id = channelPayloadIdentity(aggregate.name);
-    output.append(channelHandleDefinitions(id));
+    output.append(channelHandleDefinitions(id, programUsesOneshotChannel(program, id)));
   }
   for (const mutexName of mutexNames) {
     output.append("typedef struct Z_");
