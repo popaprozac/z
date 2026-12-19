@@ -2211,6 +2211,50 @@ test("awaits channel receives natively", () => {
     "received 3000, total 4501500, early nones 0", "received 2000, total 2001000, early nones 0",
     "after both were cancelled: 1 then 2, 0 taken", "",
   ].join("\n"));
+  // The scheduler destroys those two receives newest first; destroyed in the
+  // order they waited, their items still go back in send order.
+  const raceEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(raceEmit.status, 0, raceEmit.stderr);
+  const harness = resolve(directory, "channel-put-back-order.c");
+  writeFileSync(harness, raceEmit.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "int main(void) {",
+    "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(2);",
+    "  Z_AsyncExecutor executor = {0};",
+    "  z_stage1_async_executor_init_external(&executor);",
+    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  z_stage1_async_enqueue(&executor, first.task);",
+    "  z_stage1_async_enqueue(&executor, second.task);",
+    "  while (z_stage1_async_run_one(&executor)) {}",
+    "  Z___z_Channel_SyncSender_i32 send = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  Z___z_Channel_SyncSender_i32_send(send, 1);",
+    "  Z___z_Channel_SyncSender_i32_send(send, 2);",
+    "  while (!first.task->completed || !second.task->completed) if (!z_stage1_async_drive_one(&executor)) abort();",
+    "  first.destroy(first.task);",
+    "  second.destroy(second.task);",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  Z___z_Option_i32 a = Z___z_Channel_SyncReceiver_i32_receive(receive);",
+    "  Z___z_Option_i32 b = Z___z_Channel_SyncReceiver_i32_receive(receive);",
+    "  printf(\"%d then %d\\n\", a.payload.some, b.payload.some);",
+    "  Z___z_Channel_SyncSender_i32_deinit(&send);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
+    "  z_stage1_async_executor_destroy_external(&executor);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const harnessProgram = resolve(directory, "channel-put-back-order");
+  const harnessBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+    "-Wno-unused-function", harness, "-o", harnessProgram,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+  const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(harnessRun.status, 0, harnessRun.stderr);
+  assert.equal(harnessRun.stdout, "1 then 2\n");
   const header = 'import { Channel, Receiver, Sender } from "std/channel";\n';
   const cases: [string, string][] = [
     // Stage 0's check: one receive at a time on the unique endpoint.
