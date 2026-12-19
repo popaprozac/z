@@ -346,7 +346,10 @@ before that scope ended failed the regression oracle. The gate name is protected
 by raw-source generated-symbol hygiene. Native subclass bindings also enforce Z's
 existing reserved `_z_` prefix, and generated accesses qualify the receiver. A
 superclass initializer returning an already-ready receiver is rejected instead
-of letting another construction operate on its live state. This is internal ABI
+of letting another construction operate on its live state. It must also return an
+instance of the Z class or of a subclass the runtime derives from it, as
+key-value observation does when a superclass observes itself during
+initialization; any other object traps. This is internal ABI
 hygiene and lifecycle enforcement, not a raw sandbox.
 
 The differential fixture checks 200 iterations / 400 objects per run, with

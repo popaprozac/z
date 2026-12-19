@@ -4093,6 +4093,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // An override of a selector declared only in a deprecated NSObject
       // category builds under -Werror.
       ["tests/fixtures/native-objc-deprecated-override.zs", "first true\nsecond false\ncalls 2\n"],
+      // A subclass of a class that observes itself in its initializer: the
+      // observation swaps in a runtime subclass of the Z class, which the
+      // generated initializer took for a foreign object and aborted.
+      ["tests/fixtures/native-objc-subclass-kvo-init.zs", "swapped true true\nobserved 2 23 4\nalive 2\nafter 0\n"],
       // objc.action: declared, standard undeclared, and native subclass actions.
       ["tests/fixtures/native-objc-action.zs", "true true true\ntrue true\n"],
       // objc.connect validate: answers validateMenuItem: from a Z closure.
