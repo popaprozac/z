@@ -1429,6 +1429,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A consumer's own types inside an argument of another module's generic
     // aggregate (Cell<Array<Todo>>): the declaring module lays them out too.
     "tests/fixtures/native-generic-nested-argument-modules/main.zs",
+    // A consumer's own type given to another module's generic functions:
+    // one builds a third module's generic aggregate around it, the other
+    // takes it inside an Array. Neither module can name it.
+    "tests/fixtures/native-generic-forwarded-argument-modules/main.zs",
     // A Mutex passed on by value moves to the callee, which drops it; a
     // channel sender is shared, and the channel is released with its last
     // holder.
