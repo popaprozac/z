@@ -9357,6 +9357,52 @@ function markCxxMovedLocals(inout functions: Array<LoweredFunction>): void {
   }
 }
 
+// The passes over every lowered body walk `functions`. A class's constructor
+// and deinit join them at the end for those passes, and
+// restoreClassBodiesAfterPasses returns them to their class. Returns where the
+// class bodies start.
+function appendClassBodiesForPasses(
+  in structs: Array<LoweredStruct>,
+  inout functions: Array<LoweredFunction>
+): usize {
+  const first = functions.length;
+  for (const aggregate of structs) {
+    match (in aggregate.initializer) {
+      some(body) => functions.push(copy body);
+      none => {}
+    }
+    match (in aggregate.deinitializer) {
+      some(body) => functions.push(copy body);
+      none => {}
+    }
+  }
+  return first;
+}
+
+function restoreClassBodiesAfterPasses(
+  first: usize,
+  inout structs: Array<LoweredStruct>,
+  inout functions: Array<LoweredFunction>
+): void throws String {
+  let structIndex = structs.length;
+  while (structIndex > 0) {
+    structIndex = structIndex - 1;
+    let deinitializer = false;
+    match (in structs[structIndex].deinitializer) {
+      some(_) => deinitializer = true;
+      none => {}
+    }
+    if (deinitializer) structs[structIndex].deinitializer = functions.pop();
+    let initializer = false;
+    match (in structs[structIndex].initializer) {
+      some(_) => initializer = true;
+      none => {}
+    }
+    if (initializer) structs[structIndex].initializer = functions.pop();
+  }
+  if (functions.length != first) throw "native lowering lost track of class bodies";
+}
+
 function wrapOwnedStorage(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -42511,10 +42557,6 @@ function appendLoweredProgramBody(
             emittedName,
             source
           );
-          annotateObjectiveCEnumPayloadsInFunction(
-            enums,
-            inout loweredInitializer
-          );
           rewriteModuleCallTargets(program, nativeCExportNames,
             moduleIndex, entryIndex, inout loweredInitializer);
           initializer = Option.some(move loweredInitializer);
@@ -42534,7 +42576,6 @@ function appendLoweredProgramBody(
           source.body
         );
         body.name = `Z_${emittedName}___deinitializer`;
-        annotateObjectiveCEnumPayloadsInFunction(enums, inout body);
         rewriteModuleCallTargets(program, nativeCExportNames,
           moduleIndex, entryIndex, inout body);
         deinitializer = Option.some(move body);
@@ -42788,10 +42829,6 @@ function appendLoweredProgramBody(
           use.emittedName,
           source
         );
-        annotateObjectiveCEnumPayloadsInFunction(
-          enums,
-          inout loweredInitializer
-        );
         rewriteModuleCallTargets(
           program,
           nativeCExportNames,
@@ -42842,10 +42879,6 @@ function appendLoweredProgramBody(
           source.body
         );
         loweredDeinitializer.name = `Z_${use.emittedName}___deinitializer`;
-        annotateObjectiveCEnumPayloadsInFunction(
-          enums,
-          inout loweredDeinitializer
-        );
         rewriteModuleCallTargets(
           program,
           nativeCExportNames,
@@ -43708,43 +43741,6 @@ function appendDeferredGenericFunction(
   functions.push(move loweredFunction);
 }
 
-function annotateObjectiveCEnumPayloadsInFunction(
-  in enums: Array<LoweredEnum>,
-  inout declaration: LoweredFunction
-): void {
-  let expressionIndex: usize = 0;
-  while (expressionIndex < declaration.expressions.length) {
-    if (
-      declaration.expressions[expressionIndex].kind
-        == LoweredExpressionKind.enumPayloadValue
-      && declaration.expressions[expressionIndex].labels.length > 0
-    ) {
-      for (const enumeration of enums) {
-        if (
-          enumeration.name
-            != declaration.expressions[expressionIndex].value
-        ) continue;
-        for (const variant of enumeration.variants) {
-          if (
-            variant.name
-              != declaration.expressions[expressionIndex].labels[0]
-          ) continue;
-          match (in variant.payload) {
-            some(payload) => {
-              if (payload.kind == LoweredTypeKind.foreignObjCType) {
-                declaration.expressions[expressionIndex]
-                  .objectiveCOwnedPayload = true;
-              }
-            }
-            none => {}
-          }
-        }
-      }
-    }
-    expressionIndex = expressionIndex + 1;
-  }
-}
-
 function annotateObjectiveCEnumPayloads(
   in enums: Array<LoweredEnum>,
   inout functions: Array<LoweredFunction>
@@ -43851,12 +43847,14 @@ function lowerProgramUnchecked(
   let traits = Array<LoweredTrait>();
   try appendLoweredTraits(program, importedTypes, genericStructUses, 0, inout enums, inout traits);
   rewriteNativeCExportCallTargets(inout functions);
+  const classBodies = appendClassBodiesForPasses(structs, inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
   let cxxValueNames = Array<String>();
   let cxxMoveOnlyNames = Array<String>();
   collectCxxTypeNames(importedTypes, inout cxxValueNames, inout cxxMoveOnlyNames);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
+  try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
   appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({
     foreignHeaders,
@@ -45219,10 +45217,12 @@ function lowerModulesIncludingTests(
   }
   try rewriteCheckedCallTargets(parsed, graph, nativeCExportNames, inout functions, inout structs);
   rewriteNativeCExportCallTargets(inout functions);
+  const classBodies = appendClassBodiesForPasses(structs, inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
   markUnconvertedTraitInstanceChecks(inout functions);
+  try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
   appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({
     traits,
