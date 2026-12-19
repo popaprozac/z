@@ -27041,15 +27041,16 @@ function appendObjCAutoreleasePoolSignature(
   while (captureLabel + 1 < expression.labels.length) {
     if (captureLabel > 4) output.append(", ");
     const captureType = try loweredTypeForIdentity(program, expression.labels[captureLabel + 1]);
-    // A placed block updates its `inout`/`move` captures in place; others are
-    // read-only. ARC needs an Objective-C reference's ownership spelled out.
+    // A placed block updates its `inout`/`move` captures in place, and a pool
+    // closure its assignable bindings; others are read-only. ARC needs an
+    // Objective-C reference's ownership spelled out.
     let mutable = false;
     for (const name of expression.placedMutableCaptures) {
       if (name == expression.labels[captureLabel]) mutable = true;
     }
     if (captureType.kind == LoweredTypeKind.foreignObjCType) {
       output.append(try cType(captureType));
-      output.append(" const __strong *");
+      output.append(mutable ? " __strong *" : " const __strong *");
     } else {
       match (try placedReadOnlyHandleType(program, expression, (captureLabel - 4) / 2)) {
         some(_) => {
