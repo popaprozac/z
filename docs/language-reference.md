@@ -2703,7 +2703,8 @@ truthiness.
 
 Imported Objective-C object identity additionally supports the runtime nominal
 check `value instanceof NativeClass`. The right operand must be an imported
-Objective-C class, and the true branch narrows the left binding to that class.
+Objective-C class or a Z class that extends one (Stage 0 accepts only an
+imported class), and the true branch narrows the left binding to that class.
 Nullable `id` evaluates false when it is `null`; no separate null guard or cast
 is required:
 
@@ -2726,9 +2727,9 @@ The proof must hold on every continuing path. A check whose branches both
 continue does not by itself narrow the binding after the `if`.
 
 This first tier is intentionally not a general reflection operator: besides
-Objective-C classes, `instanceof` accepts only Z trait values (see Trait
-values). Z class hierarchies, Objective-C protocols, and primitive type
-categories are not accepted by `instanceof` yet.
+Objective-C classes and Z classes that extend one, `instanceof` accepts only Z
+trait values (see Trait values). Z class hierarchies, Objective-C protocols,
+and primitive type categories are not accepted by `instanceof` yet.
 
 `while` and `for...of` may also produce values. A required `else` block handles
 natural exhaustion, including a loop that executes zero times. `select` supplies
