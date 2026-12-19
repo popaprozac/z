@@ -2,12 +2,14 @@ import console from "std/console";
 import { Channel, Receiver } from "std/channel";
 import { scheduler } from "std/async";
 import { thread } from "std/thread";
+import { delay } from "std/time";
 
 // Native only. Three receives drain one channel through a shared class while
 // a worker sends 1..3000 and main keeps starting receives and cancelling
 // them; then receives alone are cancelled as the worker's sends reach them.
 // Every item is received exactly once, and no receive gets `none` before
-// main closes the channel.
+// main closes the channel. Items two cancelled receives were handed go back
+// in the order they were sent.
 
 class Inbox {
   receiver: Receiver<i32>;
@@ -116,8 +118,39 @@ async function cancelAsItemsArrive(): i32 {
   return inbox.total == 2001000 && inbox.earlyNones == 0 ? joined : 2;
 }
 
+async function readValue(inbox: Inbox): i32 {
+  return match (await inbox.receiver.receive()) {
+    some(value) => value;
+    none => -1;
+  };
+}
+
+async function readPair(inbox: Inbox): void {
+  const first = task readOne(inbox);
+  const second = task readOne(inbox);
+  await first;
+  await second;
+}
+
+async function cancelHandedPair(): i32 {
+  const { sender, receiver } = Channel<i32>.bounded(2);
+  const inbox = new Inbox({ receiver: move receiver, total: 0, count: 0, closed: false, earlyNones: 0 });
+  const pair = task readPair(inbox);
+  await delay(5);
+  const producer = sender.sync();
+  const one = attempt producer.send(1);
+  const two = attempt producer.send(2);
+  // Both receives hold their items; neither has resumed.
+  await pair.cancel();
+  const first = await readValue(inbox);
+  const second = await readValue(inbox);
+  console.log(`after both were cancelled: ${first} then ${second}, ${inbox.count} taken`);
+  return first == 1 && second == 2 && inbox.count == 0 ? 0 : 3;
+}
+
 async function main(): i32 {
   const drained = await drainWhileCancelling();
   const cancelled = await cancelAsItemsArrive();
-  return drained + cancelled;
+  const pair = await cancelHandedPair();
+  return drained + cancelled + pair;
 }

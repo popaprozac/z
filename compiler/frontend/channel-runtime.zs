@@ -64,7 +64,11 @@ export function channelRuntimeDefinitions(in id: String, in value: String, in cl
   let output = TextBuffer();
   const full = asyncReceive ? "s->length + s->held == s->capacity" : "s->length == s->capacity";
   const receiveFields = asyncReceive
-    ? `  struct z_channel_${id}_receive_task *receive_head, *receive_tail;\n  size_t held;\n`
+    ? `  struct z_channel_${id}_receive_task *receive_head, *receive_tail;\n  size_t held;\n  uint64_t sent, *sequences;\n`
+    : "";
+  // Each buffered item's send order, so a held item goes back where it was.
+  const sequenceAllocation = asyncReceive
+    ? "  s->sequences = (uint64_t *)calloc(capacity, sizeof(uint64_t));\n  if (s->sequences == NULL) { free(s->items); free(s); abort(); }\n"
     : "";
   output.append(`struct Z_ChannelStorage_${id} {
 #if defined(_WIN32)
@@ -81,16 +85,18 @@ ${receiveFields}};
 `);
   // A receive that completes holds the item it was handed until its frame
   // takes it; `held` counts those items against the capacity, so one whose
-  // frame is cancelled first can go back to the front of the ring.
+  // frame is cancelled first can go back into the ring in send order.
   if (asyncReceive) output.append(`typedef struct z_channel_${id}_receive_task {
   Z_AsyncTask task;
   Z_ChannelStorage_${id} *storage;
   struct z_channel_${id}_receive_task *next;
   bool claimed;
   ${value} value;
+  uint64_t sequence;
 } z_channel_${id}_receive_task;
 static void z_channel_${id}_claim(Z_ChannelStorage_${id} *s, z_channel_${id}_receive_task *frame) {
   frame->value = s->items[s->head];
+  frame->sequence = s->sequences[s->head];
   frame->claimed = true;
   s->head = (s->head + 1) % s->capacity;
   s->length -= 1;
@@ -150,7 +156,7 @@ static void z_channel_${id}_release(Z_ChannelStorage_${id} *s) {
   if (pthread_mutex_destroy(&s->mutex) != 0) abort();
 #endif
   free(s->items);
-  free(s);
+${asyncReceive ? "  free(s->sequences);\n" : ""}  free(s);
 }
 static __attribute__((unused)) Z___z_Channel_Endpoints_${id} Z___z_Channel_Endpoints_${id}_bounded(size_t capacity) {
   if (capacity == 0 || capacity > SIZE_MAX / sizeof(${value})) abort();
@@ -158,7 +164,7 @@ static __attribute__((unused)) Z___z_Channel_Endpoints_${id} Z___z_Channel_Endpo
   if (s == NULL) abort();
   s->items = (__typeof__(s->items))calloc(capacity, sizeof(${value}));
   if (s->items == NULL) { free(s); abort(); }
-#if defined(_WIN32)
+${sequenceAllocation}#if defined(_WIN32)
   InitializeSRWLock(&s->mutex);
   InitializeConditionVariable(&s->readable);
   InitializeConditionVariable(&s->writable);
@@ -219,7 +225,7 @@ static __attribute__((unused)) Z___z_Result_void___z_Channel_Closed_${id} Z___z_
     return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value = value } } };
   }
   s->items[s->tail] = value;
-  s->tail = (s->tail + 1) % s->capacity;
+${asyncReceive ? "  s->sequences[s->tail] = s->sent++;\n" : ""}  s->tail = (s->tail + 1) % s->capacity;
   s->length += 1;
 #if defined(_WIN32)
   WakeConditionVariable(&s->readable);
@@ -266,7 +272,7 @@ static __attribute__((unused)) Z___z_Option_${id} Z___z_Channel_SyncReceiver_${i
 // tail of the receive FIFO. A send hands the parked head its item, a close or
 // its own cancellation unlinks it, and the report polls it again. A receive
 // whose awaiting frame is cancelled before taking its item puts the item back
-// at the front, where the next parked receive is handed it.
+// in send order, and the next parked receive is handed the front one.
 function appendReceiveLeaf(inout output: TextBuffer, in id: String): void {
   output.append(`// Runs on the leaf's executor thread, as its poll does.
 static void z_channel_${id}_receive_request_cancel(Z_AsyncTask *task) {
@@ -348,8 +354,18 @@ static void z_channel_${id}_receive_destroy(Z_AsyncTask *task) {
     z_channel_${id}_lock(s);
     frame->claimed = false;
     s->held -= 1;
+    // Ahead of the first buffered item sent after it.
+    size_t before = 0;
+    while (before < s->length && s->sequences[(s->head + before) % s->capacity] < frame->sequence) before += 1;
     s->head = (s->head + s->capacity - 1) % s->capacity;
-    s->items[s->head] = frame->value;
+    for (size_t index = 0; index < before; index += 1) {
+      const size_t to = (s->head + index) % s->capacity, from = (to + 1) % s->capacity;
+      s->items[to] = s->items[from];
+      s->sequences[to] = s->sequences[from];
+    }
+    const size_t slot = (s->head + before) % s->capacity;
+    s->items[slot] = frame->value;
+    s->sequences[slot] = frame->sequence;
     s->length += 1;
 #if defined(_WIN32)
     WakeConditionVariable(&s->readable);

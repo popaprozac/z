@@ -2208,7 +2208,8 @@ test("awaits channel receives natively", () => {
   });
   assert.equal(raceRun.status, 0, raceRun.stderr);
   assert.equal(strip(raceRun.stdout), [
-    "received 3000, total 4501500, early nones 0", "received 2000, total 2001000, early nones 0", "",
+    "received 3000, total 4501500, early nones 0", "received 2000, total 2001000, early nones 0",
+    "after both were cancelled: 1 then 2, 0 taken", "",
   ].join("\n"));
   const header = 'import { Channel, Receiver, Sender } from "std/channel";\n';
   const cases: [string, string][] = [
