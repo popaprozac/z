@@ -4081,6 +4081,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `null` for a block parameter the header declares `_Nullable`, also
       // behind an attribute macro; Stage 0 requires an inline closure.
       ["tests/fixtures/native-objc-null-block-arguments.zs", "0 5\ngot 4\n1\ngot 7\n8\ngot 9\n2\n"],
+      // objc.pool closures assign captured bindings, also from value-returning
+      // pools; the helper took them as const pointers.
+      ["tests/fixtures/native-objc-pool-captured-assignment.zs",
+        "total 111 doubled 11 label start-pooled word after 5\n"],
       // Block parameters and results spelled through scalar typedefs such as
       // NSInteger; the block literal used Z's own C types, which clang
       // refuses as a different block type.

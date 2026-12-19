@@ -509,7 +509,8 @@ export struct LoweredExpression {
   // An objc.pool-style block helper without an autorelease pool: a placed
   // block that runs where it is (`main`'s `on thread.main` blocks).
   placedInline: boolean = false;
-  // Its `inout` and `move` captures, which the helper may update in place.
+  // The captures its helper may update in place: a placed block's `inout`
+  // and `move` captures, or the assignable bindings an objc.pool closure uses.
   placedMutableCaptures: Array<String> = Array<String>();
   // An async `thread.spawn` worker whose body runs as this lifted general
   // frame (a program function) on the worker's executor; empty otherwise.
@@ -11100,10 +11101,25 @@ function collectObjCPoolClosureCaptures(
         typeName
       );
     };
+    // As for ordinary closures, a lowered local before the body decides, since
+    // binding evidence leaves out annotated locals; evidence covers `inout`
+    // parameters.
+    let mutableBinding = false;
+    if (expressions[index].kind == LoweredExpressionKind.localValue) {
+      mutableBinding = capturedBindingIsMutable(program, evidence, ownerName, captureName, useOffset);
+      let prior: usize = 0;
+      while (prior < statementStart) {
+        if (statements[prior].kind == LoweredStatementKind.localStatement && statements[prior].name == captureName) {
+          mutableBinding = statements[prior].mutableBinding;
+        }
+        prior = prior + 1;
+      }
+    }
     captures.push(LoweredClosureCapture({
       name: move captureName,
       type,
       owned: false,
+      mutableBinding,
     }));
     index = index + 1;
   }
@@ -11545,30 +11561,7 @@ function resolveCallableCaptures(
             importedTypes,
             typeName
           );
-          for (const binding of evidence.bindingResolutions) {
-            if (binding.name == captureName && binding.offset <= useOffset
-              && !closureHidesBinding(evidence, binding.offset, useOffset)) {
-              mutableBinding = binding.mutableBinding;
-            }
-          }
-          for (const declaration of program.functions) {
-            if (declaration.name != ownerName) continue;
-            for (const parameter of declaration.parameters) {
-              if (parameter.name == captureName) {
-                mutableBinding = parameter.mode == ParameterMode.inputOutput;
-              }
-            }
-          }
-          for (const aggregate of program.aggregates) {
-            for (const method of aggregate.methods) {
-              if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
-              for (const parameter of method.parameters) {
-                if (parameter.name == captureName) {
-                  mutableBinding = parameter.mode == ParameterMode.inputOutput;
-                }
-              }
-            }
-          }
+          mutableBinding = capturedBindingIsMutable(program, evidence, ownerName, captureName, useOffset);
           captures.push(LoweredClosureCapture({
             name: move captureName,
             owned: !viewBinding && moduleTypeNeedsCleanup(program, importedTypes, type),
@@ -11585,6 +11578,43 @@ function resolveCallableCaptures(
     }
   }
   return captures;
+}
+
+// Whether a closure may assign a binding it captures from outside the
+// lowered body: a `let` binding, or an `inout` parameter of its owner.
+function capturedBindingIsMutable(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in ownerName: String,
+  in captureName: String,
+  useOffset: usize
+): boolean {
+  let mutableBinding = false;
+  for (const binding of evidence.bindingResolutions) {
+    if (binding.name == captureName && binding.offset <= useOffset
+      && !closureHidesBinding(evidence, binding.offset, useOffset)) {
+      mutableBinding = binding.mutableBinding;
+    }
+  }
+  for (const declaration of program.functions) {
+    if (declaration.name != ownerName) continue;
+    for (const parameter of declaration.parameters) {
+      if (parameter.name == captureName) {
+        mutableBinding = parameter.mode == ParameterMode.inputOutput;
+      }
+    }
+  }
+  for (const aggregate of program.aggregates) {
+    for (const method of aggregate.methods) {
+      if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
+      for (const parameter of method.parameters) {
+        if (parameter.name == captureName) {
+          mutableBinding = parameter.mode == ParameterMode.inputOutput;
+        }
+      }
+    }
+  }
+  return mutableBinding;
 }
 
 function expressionTreeContainsNode(in tree: ExpressionTree, root: usize, target: usize): boolean {
@@ -28428,6 +28458,9 @@ function completeNativeClosureBlocks(
           bodyExpressionStart,
           capture.name
         );
+        if (capture.mutableBinding) {
+          expressions[expressionIndex].placedMutableCaptures.push(copy capture.name);
+        }
         expressions[expressionIndex].labels.push(capture.name.copyBytes(
           0,
           capture.name.byteLength
