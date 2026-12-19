@@ -27,6 +27,7 @@ import {
 } from "./module-symbols.zs";
 import {
   equivalentTypes,
+  objcProtocolChain,
   rebaseTypeName,
   semanticTypeIdentity,
   sourceTypeDisplayName,
@@ -1293,47 +1294,106 @@ function validateTraitConformance(
         }
         none => {}
       }
-      for (const requirement of signature.methods) {
-        if (requirement.staticMethod) continue;
-        let found = false;
-        for (const method of declaration.methods) {
-          if (method.staticMethod || method.name != requirement.name) continue;
-          found = true;
-          let matches = method.executorAffinity.byteLength == 0
-            || requirement.signature.executorAffinity.byteLength > 0;
-          if (matches && zTrait && ownerIndex < modules[moduleIndex].symbols.length) {
-            match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
-              some(owner) => {
-                for (const actual of owner.methods) {
-                  if (actual.staticMethod || actual.name != method.name) continue;
-                  if (!methodMatchesRequirement(modules, moduleIndex, location.moduleIndex,
-                    actual, requirement, substitutions)) matches = false;
+      // An Objective-C protocol's requirements include those of the
+      // protocols it extends; a Z trait is its own chain.
+      const chain = objcProtocolChain(modules, location);
+      for (const declaring of chain) {
+        match (in modules[declaring.moduleIndex].symbols[declaring.symbolIndex].typeSignature) {
+          some(declaringSignature) => {
+            for (const requirement of declaringSignature.methods) {
+              if (requirement.staticMethod) continue;
+              let found = false;
+              for (const method of declaration.methods) {
+                if (method.staticMethod || method.name != requirement.name) continue;
+                found = true;
+                let matches = method.executorAffinity.byteLength == 0
+                  || requirement.signature.executorAffinity.byteLength > 0;
+                if (matches && zTrait && ownerIndex < modules[moduleIndex].symbols.length) {
+                  match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
+                    some(owner) => {
+                      for (const actual of owner.methods) {
+                        if (actual.staticMethod || actual.name != method.name) continue;
+                        if (!methodMatchesRequirement(modules, moduleIndex, location.moduleIndex,
+                          actual, requirement, substitutions)) matches = false;
+                      }
+                    }
+                    none => {}
+                  }
+                }
+                if (!matches) throw validationError(
+                  ModuleResolveErrorKind.typeMismatch,
+                  module.path,
+                  `method ${declaration.name}.${method.name} does not match trait requirement ${traitName}.${requirement.name}`,
+                  method.line,
+                  method.column
+                );
+              }
+              if (!found && zTrait) {
+                const kindName = declaration.kind == DeclarationKind.classDeclaration ? "class" : "struct";
+                throw validationError(
+                  ModuleResolveErrorKind.typeMismatch,
+                  module.path,
+                  `${kindName} "${declaration.name}" does not implement ${implemented.name}.${requirement.name}`,
+                  implemented.line,
+                  implemented.column
+                );
+              }
+            }
+          }
+          none => {}
+        }
+      }
+    }
+    none => {}
+  }
+}
+
+// On a type implementing Objective-C protocols, an `as` selector must name an
+// instance requirement of one of them or of a protocol they extend: no
+// generated adapter forwards any other selector, so the method would never run.
+function requireObjCProtocolSelectors(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in declaration: AggregateDeclaration
+): void throws ModuleResolveError {
+  let implementsObjCProtocol = false;
+  let selectors = Array<String>();
+  for (const implemented of declaration.implementedTraits) {
+    match (typeSymbolLocation(modules, moduleIndex, implemented.name)) {
+      some(location) => {
+        const objcProtocol = match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+          some(signature) => signature.foreignKind == "objcProtocol";
+          none => false;
+        };
+        if (objcProtocol) {
+          implementsObjCProtocol = true;
+          const chain = objcProtocolChain(modules, location);
+          for (const declaring of chain) {
+            match (in modules[declaring.moduleIndex].symbols[declaring.symbolIndex].typeSignature) {
+              some(signature) => {
+                for (const requirement of signature.methods) {
+                  if (!requirement.staticMethod) selectors.push(copy requirement.objectiveCSelector);
                 }
               }
               none => {}
             }
           }
-          if (!matches) throw validationError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            `method ${declaration.name}.${method.name} does not match trait requirement ${traitName}.${requirement.name}`,
-            method.line,
-            method.column
-          );
-        }
-        if (!found && zTrait) {
-          const kindName = declaration.kind == DeclarationKind.classDeclaration ? "class" : "struct";
-          throw validationError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            `${kindName} "${declaration.name}" does not implement ${implemented.name}.${requirement.name}`,
-            implemented.line,
-            implemented.column
-          );
         }
       }
+      none => {}
     }
-    none => {}
+  }
+  if (!implementsObjCProtocol) return;
+  for (const method of declaration.methods) {
+    if (method.objectiveCSelector.byteLength == 0) continue;
+    let declared = false;
+    for (const selector of selectors) {
+      if (selector == method.objectiveCSelector) declared = true;
+    }
+    if (!declared) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0810", module.path,
+      `selector "${method.objectiveCSelector}" is not declared by an implemented Objective-C protocol`,
+      method.line, method.column, 1);
   }
 }
 
@@ -1361,6 +1421,7 @@ function validateAggregateTypes(
       implemented
     );
   }
+  try requireObjCProtocolSelectors(module, modules, moduleIndex, declaration);
   let directArenaFields: usize = 0;
   let carriesStoredViews = false;
   let allFieldsReadonly = true;

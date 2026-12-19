@@ -1212,3 +1212,42 @@ export function typeSatisfiesTrait(
     none => false;
   };
 }
+
+// An imported Objective-C protocol, then every protocol it extends,
+// transitively, each once: an adapter answers the whole chain. The root
+// NSObject protocol is left out, since a generated adapter is an NSObject.
+export function objcProtocolChain(
+  in modules: Array<ResolvedModule>,
+  in protocol: ModuleSymbolLocation
+): Array<ModuleSymbolLocation> {
+  let chain = Array<ModuleSymbolLocation>();
+  chain.push(ModuleSymbolLocation({ moduleIndex: protocol.moduleIndex, symbolIndex: protocol.symbolIndex }));
+  let index: usize = 0;
+  while (index < chain.length) {
+    const moduleIndex = chain[index].moduleIndex;
+    const symbolIndex = chain[index].symbolIndex;
+    index = index + 1;
+    match (in modules[moduleIndex].symbols[symbolIndex].typeSignature) {
+      some(signature) => {
+        for (const inherited of signature.implementedTraits) {
+          match (typeSymbolLocation(modules, moduleIndex, inherited)) {
+            some(parent) => {
+              let kept = match (in modules[parent.moduleIndex].symbols[parent.symbolIndex].typeSignature) {
+                some(parentSignature) => parentSignature.foreignKind == "objcProtocol"
+                  && parentSignature.foreignNativeName != "NSObject";
+                none => false;
+              };
+              for (const known of chain) {
+                if (known.moduleIndex == parent.moduleIndex && known.symbolIndex == parent.symbolIndex) kept = false;
+              }
+              if (kept) chain.push(ModuleSymbolLocation({ moduleIndex: parent.moduleIndex, symbolIndex: parent.symbolIndex }));
+            }
+            none => {}
+          }
+        }
+      }
+      none => {}
+    }
+  }
+  return chain;
+}
