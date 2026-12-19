@@ -682,6 +682,8 @@ struct LoweredClosureCapture {
 }
 
 export struct LoweredFunction {
+  // A copy of a class's constructor or deinit (see LoweredProgram.functions).
+  classBody: boolean = false;
   nativeObjCClass: String = "";
   nativeObjCEntry: Option<ModuleObjCSubclassEntry> = Option<ModuleObjCSubclassEntry>.none;
   name: String;
@@ -841,6 +843,10 @@ export struct LoweredProgram {
   functionTypes: Array<LoweredFunctionType>;
   structs: Array<LoweredStruct>;
   enums: Array<LoweredEnum>;
+  // Every lowered body. The functions come first; after them, a copy of each
+  // class's constructor and deinit marked classBody, so a scan that decides
+  // what helpers to emit sees those bodies too. The class emits its own
+  // bodies from structs, so function emission skips the copies.
   functions: Array<LoweredFunction>;
   // Native spellings of the C++ value types the program uses.
   cxxValueTypes: Array<String> = Array<String>();
@@ -43635,6 +43641,7 @@ function lowerProgramUnchecked(
   collectCxxTypeNames(importedTypes, inout cxxValueNames, inout cxxMoveOnlyNames);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
   try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
+  appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({
     foreignHeaders,
     foreignFunctions,
@@ -43657,6 +43664,29 @@ function lowerProgramUnchecked(
     cxxValueTypes: cxxValueNames,
     traits,
   });
+}
+
+// Appends the copies LoweredProgram.functions keeps of class bodies, after
+// every pass over functions and structs, so they match what is emitted.
+function appendClassBodyCopies(in structs: Array<LoweredStruct>, inout functions: Array<LoweredFunction>): void {
+  for (const aggregate of structs) {
+    match (in aggregate.initializer) {
+      some(body) => {
+        let copied = copy body;
+        copied.classBody = true;
+        functions.push(move copied);
+      }
+      none => {}
+    }
+    match (in aggregate.deinitializer) {
+      some(body) => {
+        let copied = copy body;
+        copied.classBody = true;
+        functions.push(move copied);
+      }
+      none => {}
+    }
+  }
 }
 
 export function lowerProgram(
@@ -44979,6 +45009,7 @@ function lowerModulesIncludingTests(
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
   markUnconvertedTraitInstanceChecks(inout functions);
   try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
+  appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({
     traits,
     foreignHeaders,

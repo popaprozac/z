@@ -3862,17 +3862,6 @@ function programTaskTypeNames(
   for (const declaration of program.functions) {
     appendOwnerTaskTypeNames(inout names, declaration);
   }
-  // A class's constructor and deinit hold their Task locals too.
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => appendOwnerTaskTypeNames(inout names, owner);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => appendOwnerTaskTypeNames(inout names, owner);
-      none => {}
-    }
-  }
   return names;
 }
 
@@ -3948,12 +3937,6 @@ function programUsesTaskScope(in program: LoweredProgram): boolean {
   for (const aggregate of program.structs) {
     for (const field of aggregate.fields) {
       if (typeUsesTaskScope(field.type)) return true;
-    }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        if (expressionsUseTaskScope(deinitializer.expressions)) return true;
-      }
-      none => {}
     }
   }
   for (const declaration of program.enums) {
@@ -4156,16 +4139,6 @@ function programArenaValueTypes(
       inout values
     );
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => try collectArenaValueTypes(
-        program,
-        deinitializer.expressions,
-        inout values
-      );
-      none => {}
-    }
-  }
   return values;
 }
 
@@ -4195,15 +4168,6 @@ function programMemoryReplaceValueTypes(
       declaration.expressions,
       inout values
     );
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => collectMemoryReplaceValueTypes(
-        deinitializer.expressions,
-        inout values
-      );
-      none => {}
-    }
   }
   return values;
 }
@@ -4261,12 +4225,6 @@ function programUsesArena(in program: LoweredProgram): boolean {
     for (const field of aggregate.fields) {
       if (field.type.kind == LoweredTypeKind.arenaType) return true;
     }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        if (expressionsUseArena(deinitializer.expressions)) return true;
-      }
-      none => {}
-    }
   }
   for (const declaration of program.functions) {
     if (declaration.returnType.kind == LoweredTypeKind.arenaType) return true;
@@ -4286,30 +4244,10 @@ function programUsesArena(in program: LoweredProgram): boolean {
   return false;
 }
 
-// Every lowered expression belongs to a function or to a struct's
-// initializer or deinitializer.
 function programUsesStringAffix(in program: LoweredProgram): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (expression.kind == LoweredExpressionKind.stringAffix) return true;
-    }
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(initializer) => {
-        for (const expression of initializer.expressions) {
-          if (expression.kind == LoweredExpressionKind.stringAffix) return true;
-        }
-      }
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        for (const expression of deinitializer.expressions) {
-          if (expression.kind == LoweredExpressionKind.stringAffix) return true;
-        }
-      }
-      none => {}
     }
   }
   return false;
@@ -11206,14 +11144,6 @@ function programUsesOwnedTemplateParts(in program: LoweredProgram): boolean {
   for (const declaration of program.functions) {
     if (functionUsesOwnedTemplateParts(declaration)) return true;
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(declaration) => {
-        if (functionUsesOwnedTemplateParts(declaration)) return true;
-      }
-      none => {}
-    }
-  }
   return false;
 }
 
@@ -11223,16 +11153,6 @@ function programFormatDemands(in program: LoweredProgram): Array<String> {
   let demanded = Array<String>();
   for (const declaration of program.functions) {
     collectFunctionFormatDemands(program, declaration, inout demanded);
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(declaration) => collectFunctionFormatDemands(program, declaration, inout demanded);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(declaration) => collectFunctionFormatDemands(program, declaration, inout demanded);
-      none => {}
-    }
   }
   return demanded;
 }
@@ -17208,9 +17128,12 @@ function appendObjCReceivedBlockRuntime(inout output: TextBuffer): void {
   output.append("@implementation ZStage1ObjCReceivedBlockBox\n- (instancetype)initWithBlock:(id)block {\n  self = [super init];\n  if (self != nil) _z_block = [block copy];\n  return self;\n}\n@end\n\n");
 }
 
+// With `prototypes`, each adapter's block type and declaration; class bodies,
+// emitted before the adapters, call them too.
 function appendObjCBlockArgumentHelpers(
   inout output: TextBuffer,
-  in program: LoweredProgram
+  in program: LoweredProgram,
+  prototypes: boolean
 ): void throws String {
   for (const owner of program.functions) {
     let expressionIndex: usize = 0;
@@ -17248,12 +17171,14 @@ function appendObjCBlockArgumentHelpers(
         throw "native Objective-C block adapter could not resolve its function type";
       }
       const functionType = view program.functionTypes[functionTypeIndex];
-      try appendObjCBlockTypedef(
-        inout output,
-        expression.objectiveCBlockNativeType,
-        owner,
-        expressionIndex
-      );
+      if (prototypes) {
+        try appendObjCBlockTypedef(
+          inout output,
+          expression.objectiveCBlockNativeType,
+          owner,
+          expressionIndex
+        );
+      }
       output.append("static ");
       appendObjCBlockArgumentTypeName(
         inout output,
@@ -17268,6 +17193,11 @@ function appendObjCBlockArgumentHelpers(
       );
       output.append("(Z_");
       output.append(functionType.name);
+      if (prototypes) {
+        output.append(" value);\n");
+        expressionIndex = expressionIndex + 1;
+        continue;
+      }
       output.append(" value) {\n  ZStage1ObjCClosureBox *box = [[ZStage1ObjCClosureBox alloc] initConsumingContext:value.context releaseFunction:value.release];\n  return ^");
       // A scalar is spelled as the header spells it: the block's type must
       // match the parameter's exactly, and `NSModalResponse` (a `long`) is
@@ -17326,16 +17256,6 @@ function appendCallableEnvironmentTypes(
   for (const owner of program.functions) {
     try appendCallableOwnerEnvironmentTypes(inout output, program, owner);
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => try appendCallableOwnerEnvironmentTypes(inout output, program, owner);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => try appendCallableOwnerEnvironmentTypes(inout output, program, owner);
-      none => {}
-    }
-  }
 }
 
 function appendCallableOwnerEnvironmentTypes(
@@ -17387,22 +17307,6 @@ function appendCallableHelpers(
   for (const owner of program.functions) {
     try appendCallableOwnerHelpers(inout output, program, owner);
     try appendDirectCallbackHelpers(inout output, program, owner);
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => {
-        try appendCallableOwnerHelpers(inout output, program, owner);
-        try appendDirectCallbackHelpers(inout output, program, owner);
-      }
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => {
-        try appendCallableOwnerHelpers(inout output, program, owner);
-        try appendDirectCallbackHelpers(inout output, program, owner);
-      }
-      none => {}
-    }
   }
 }
 
@@ -19628,16 +19532,6 @@ function appendCallableValuePrototypes(
 ): void throws String {
   for (const owner of program.functions) {
     try appendCallableOwnerValuePrototypes(inout output, owner);
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => try appendCallableOwnerValuePrototypes(inout output, owner);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => try appendCallableOwnerValuePrototypes(inout output, owner);
-      none => {}
-    }
   }
 }
 
@@ -26091,21 +25985,6 @@ function appendThreadSpawnPrototypes(
   for (const declaration of program.functions) {
     if (try appendOwnerThreadSpawnPrototypes(inout output, program, declaration)) emitted = true;
   }
-  // A class's constructor and deinit spawn as any synchronous function does.
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => {
-        if (try appendOwnerThreadSpawnPrototypes(inout output, program, owner)) emitted = true;
-      }
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => {
-        if (try appendOwnerThreadSpawnPrototypes(inout output, program, owner)) emitted = true;
-      }
-      none => {}
-    }
-  }
   if (emitted) output.append("\n");
 }
 
@@ -26343,16 +26222,6 @@ function appendThreadSpawnHelpers(
 ): void throws String {
   for (const declaration of program.functions) {
     try appendOwnerThreadSpawnHelpers(inout output, program, declaration);
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => try appendOwnerThreadSpawnHelpers(inout output, program, owner);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => try appendOwnerThreadSpawnHelpers(inout output, program, owner);
-      none => {}
-    }
   }
 }
 
@@ -27095,12 +26964,14 @@ function placedReadOnlyHandleType(
 }
 
 // Frames call placed-block helpers before their bodies are emitted.
-function appendPlacedBlockPrototypes(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+// Every objc.pool helper's declaration: placed blocks, callable helpers, and
+// class bodies come before the helpers.
+function appendObjCAutoreleasePoolPrototypes(inout output: TextBuffer, in program: LoweredProgram): void throws String {
   for (const declaration of program.functions) {
     let expressionIndex: usize = 0;
     while (expressionIndex < declaration.expressions.length) {
       const expression = view declaration.expressions[expressionIndex];
-      if (expression.kind == LoweredExpressionKind.objectiveCAutoreleasePool && expression.placedInline
+      if (expression.kind == LoweredExpressionKind.objectiveCAutoreleasePool
         && expression.labels.length >= 4 && expression.labels[3] == "lowered-block") {
         try appendObjCAutoreleasePoolSignature(inout output, program, declaration, expressionIndex);
         output.append(";\n");
@@ -30672,19 +30543,6 @@ function programUsesStandardCall(
       ) return true;
     }
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        for (const expression of deinitializer.expressions) {
-          if (
-            expression.kind == LoweredExpressionKind.localValue
-            && expression.value == name
-          ) return true;
-        }
-      }
-      none => {}
-    }
-  }
   return false;
 }
 
@@ -33457,6 +33315,8 @@ function emitLoweredC(
   // in the generated translation unit. Make every Z callable visible first
   // so constructor bodies can use the same direct calls as ordinary code.
   for (const declaration of program.functions) {
+    // A class's constructor and deinit are emitted with the class, from structs.
+    if (declaration.classBody) continue;
     if (declaration.nativeObjCClass.byteLength > 0 && declaration.compilerIntrinsic != "objcZMethod") continue;
     try appendFunctionSignature(
       inout output,
@@ -33473,6 +33333,8 @@ function emitLoweredC(
   // So may their workers: a class's deinit and constructor spawn them too.
   try appendThreadSpawnPrototypes(inout output, program);
   try appendMutexWithLockHelpers(inout output, program, true);
+  try appendObjCBlockArgumentHelpers(inout output, program, true);
+  try appendObjCAutoreleasePoolPrototypes(inout output, program);
   try appendChannelRuntime(inout output, program, true);
   try appendClassAndOnceRuntime(inout output, program);
   try appendCopyHelperBodies(inout output, program);
@@ -33922,11 +33784,10 @@ function emitLoweredC(
   try appendClassConstructors(inout output, program);
   // Callable bodies can pass another closure to a native Objective-C block
   // parameter. Emit these adapters before every body that can reference them.
-  try appendObjCBlockArgumentHelpers(inout output, program);
+  try appendObjCBlockArgumentHelpers(inout output, program, false);
   try appendTaskScopeScheduleHelpers(inout output, program);
   try appendAsyncMethodAwaitStartPrototypes(inout output, program);
   appendGeneratorHandleHelpers(inout output, program);
-  try appendPlacedBlockPrototypes(inout output, program);
   try appendYieldFrameHelpers(inout output, program);
   try appendGeneratorHelpers(inout output, program);
   try appendCallableHelpers(inout output, program);
@@ -34228,7 +34089,7 @@ function emitLoweredC(
     }
   }
   for (const declaration of program.functions) {
-    if (declaration.nativeObjCClass.byteLength > 0) continue;
+    if (declaration.classBody || declaration.nativeObjCClass.byteLength > 0) continue;
     try appendFunction(
       inout output,
       program,
