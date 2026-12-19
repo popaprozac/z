@@ -4058,6 +4058,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // the reference though the helper holds its address. Stage 0 emits C
       // that clang refuses. The last line captures `this` in pool callbacks.
       ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n6 c!\n"],
+      // objc.pool with no Objective-C header: the std/objc import makes the
+      // program Objective-C; native built it as C, where clang refused
+      // @autoreleasepool.
+      ["tests/fixtures/native-objc-pool-without-header.zs", "pooled 5\n"],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],

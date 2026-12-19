@@ -693,6 +693,13 @@ function projectUsesRawLanguage(in project: NativeProject, in language: String):
 
 function projectUsesObjectiveC(in project: NativeProject): boolean {
   if (projectUsesRawLanguage(project, "objc")) return true;
+  // std/objc forms such as objc.pool emit Objective-C without any Objective-C
+  // header import, so the import alone selects the language, as in Stage 0.
+  for (const module of project.modules) {
+    for (const declaration of module.program.imports) {
+      if (declaration.header == "std/objc") return true;
+    }
+  }
   for (const module of project.graph.modules) {
     for (const resolution of module.semanticEvidence.callResolutions) {
       if (resolution.objectiveCSelector.byteLength > 0) return true;
