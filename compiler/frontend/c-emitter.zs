@@ -4935,25 +4935,6 @@ function appendClassAndOnceRuntime(
     output.append(" *lifetime);\n");
   }
   if (onceNames.length > 0) output.append("\n");
-  // Generic classes can be emitted before an ordinary ARC class stored in one
-  // of their fields. Declare every ARC lifecycle helper before any constructor
-  // or finalizer body so aggregate order never becomes C declaration order.
-  for (const aggregate of program.structs) {
-    if (!aggregate.referenceType) continue;
-    output.append("static inline __attribute__((unused)) Z_");
-    output.append(aggregate.name);
-    output.append(" *Z_");
-    output.append(aggregate.name);
-    output.append("_retain(const Z_");
-    output.append(aggregate.name);
-    output.append(" *borrowed);\n");
-    output.append("static __attribute__((unused)) void Z_");
-    output.append(aggregate.name);
-    output.append("_release(Z_");
-    output.append(aggregate.name);
-    output.append(" *self);\n");
-  }
-  if (program.structs.length > 0) output.append("\n");
   // A class may store Weak<AnotherClass> even when the target class appears
   // later in source/dependency order. Declare every typed weak cleanup helper
   // before emitting any class finalizer so those safe identity cycles remain
@@ -33361,6 +33342,25 @@ function emitLoweredC(
       output.append(" *self);\n");
     }
   }
+  // Generic classes can be emitted before an ordinary ARC class stored in one
+  // of their fields, and trait values drop class implementors. Declare every
+  // ARC lifecycle helper before any constructor, finalizer or trait runtime
+  // body so aggregate order never becomes C declaration order.
+  for (const aggregate of program.structs) {
+    if (!aggregate.referenceType) continue;
+    output.append("static inline __attribute__((unused)) Z_");
+    output.append(aggregate.name);
+    output.append(" *Z_");
+    output.append(aggregate.name);
+    output.append("_retain(const Z_");
+    output.append(aggregate.name);
+    output.append(" *borrowed);\n");
+    output.append("static __attribute__((unused)) void Z_");
+    output.append(aggregate.name);
+    output.append("_release(Z_");
+    output.append(aggregate.name);
+    output.append(" *self);\n");
+  }
   for (const declaration of program.enums) {
     if (declaration.needsDeinit) {
       output.append("static __attribute__((unused)) void Z_");
@@ -33474,9 +33474,10 @@ function emitLoweredC(
   try appendThreadSpawnPrototypes(inout output, program);
   try appendMutexWithLockHelpers(inout output, program, true);
   try appendChannelRuntime(inout output, program, true);
+  // A deinit, emitted in the class runtime, may box, check or call a trait value.
+  try appendTraitRuntime(inout output, program);
   try appendClassAndOnceRuntime(inout output, program);
   try appendCopyHelperBodies(inout output, program);
-  try appendTraitRuntime(inout output, program);
   for (const declaration of program.slices) {
     const elementType = try cType(declaration.elementType);
     const objectiveCElements = declaration.elementType.kind
