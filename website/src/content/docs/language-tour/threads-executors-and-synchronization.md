@@ -435,6 +435,10 @@ through a oneshot channel instead:
 const { sender, receiver } = Channel<i64>.oneshot();
 AppKit.NSOperationQueue.mainQueue.addOperationWithBlock(move (): void => {
   const sent = attempt sender.send(42);
+  match (sent) {
+    success => {}
+    failure(_) => console.log("nobody is waiting for the answer");
+  }
 });
 const answer = await receiver.receive();
 ```
