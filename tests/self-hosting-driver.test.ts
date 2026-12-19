@@ -4088,6 +4088,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.connect validate: answers validateMenuItem: from a Z closure.
       ["tests/fixtures/native-objc-menu-validate.zs",
         "disabled false checks 1\nenabled true checks 2\nfired 1\nreleased\ndone\n"],
+      // Generated helpers used only in a class constructor or deinit: a block
+      // adapter, String and NSString conversion, NSData.copy, objc.connect,
+      // objc.pool, and Mutex.withLock. Helper scans walked functions alone,
+      // so clang found each one undeclared.
+      ["tests/fixtures/native-objc-constructor-bridges.zs",
+        "block 19\nconstructed 2 constructed 3 4 8 1\ndeinit block 9\ndeinit 2\nreleased 1\n"],
       // A re-exported alias named like an imported Objective-C class is the Z
       // type; native lowered the alias as the class, so its literal had no
       // defaults and no trait box, which clang refused.
