@@ -337,9 +337,10 @@ export function fingerprintForeignFunctionDeclarations(
   defines: readonly string[] = [],
 ): ForeignDeclarationFingerprint {
   const sourceDirectory = resolve(dirname(fileName));
+  const declarationDirectory = resolve(dirname(declaration.location.fileName ?? fileName));
   const includeDirectories = [
     ...new Set([
-      resolve(dirname(declaration.location.fileName ?? fileName)),
+      declarationDirectory,
       sourceDirectory,
       ...projectIncludeDirectories.map((directory) => resolve(directory)),
     ]),
@@ -368,7 +369,10 @@ export function fingerprintForeignFunctionDeclarations(
     ...deploymentTargetFlags(deploymentTarget),
     ...defines.map((define) => `-D${define}`),
     ...includeDirectories.flatMap((directory) => ["-I", directory]),
-    "-include", declaration.header,
+    // Clang looks up -include in its working directory before -I: name the
+    // resolved header, and search an SDK header from the importing module.
+    "-working-directory", declarationDirectory,
+    "-include", existsSync(localHeader) ? localHeader : declaration.header,
     "-E",
     "-P",
     // Macro-only edits and Clang's predefined toolchain macros also affect
@@ -533,6 +537,8 @@ function readHeader(
 ): ImportedHeader {
   const clangLanguage = objectiveC ? cPlusPlus ? "objective-c++" : "objective-c" : cPlusPlus ? "c++" : "c";
   const swiftCxxNamespace = cPlusPlus ? swiftCompatibilityNamespace(declaration.header) : null;
+  const declarationDirectory = resolve(dirname(declaration.location.fileName ?? fileName));
+  const localHeader = resolve(headerDirectory, declaration.header);
   const clangBaseArguments = [
     "-x", clangLanguage,
     ...(cPlusPlus ? ["-std=c++20"] : []),
@@ -540,10 +546,13 @@ function readHeader(
     ...deploymentTargetFlags(deploymentTarget),
     ...defines.map((define) => `-D${define}`),
     ...includeDirectories.flatMap((directory) => ["-I", directory]),
+    // Clang looks up -include in its working directory before -I: search an
+    // SDK header from the importing module (local headers are named resolved).
+    "-working-directory", declarationDirectory,
   ];
   const clangArguments = [
     ...clangBaseArguments,
-    "-include", declaration.header,
+    "-include", existsSync(localHeader) ? localHeader : declaration.header,
     "-Xclang", "-ast-dump=json",
     "-fsyntax-only",
     emptyClangInput,
@@ -585,7 +594,6 @@ function readHeader(
     });
   });
 
-  const declarationDirectory = resolve(dirname(declaration.location.fileName ?? fileName));
   const declarationContractPath = [
     resolve(declarationDirectory, `${declaration.header}.zd`),
     resolve(declarationDirectory, `${basename(declaration.header)}.zd`),
