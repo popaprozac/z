@@ -4355,6 +4355,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.connect validate: answers validateMenuItem: from a Z closure.
       ["tests/fixtures/native-objc-menu-validate.zs",
         "disabled false checks 1\nenabled true checks 2\nfired 1\nreleased\ndone\n"],
+      // Generated helpers used only in a class constructor or deinit: a block
+      // adapter, String and NSString conversion, NSData.copy, objc.connect,
+      // objc.pool, and Mutex.withLock. Helper scans walked functions alone,
+      // so clang found each one undeclared.
+      ["tests/fixtures/native-objc-constructor-bridges.zs",
+        "block 19\nconstructed 2 constructed 3 4 8 1\ndeinit block 9\ndeinit 2\nreleased 1\n"],
       // A re-exported alias named like an imported Objective-C class is the Z
       // type; native lowered the alias as the class, so its literal had no
       // defaults and no trait box, which clang refused.
@@ -4397,6 +4403,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "stored=héllo empty=[]", "temporary=héllo wörld property=HÉLLO", "narrowed=maybe",
         "count=3 héllo/HÉLLO! ok=true ratio=0.5", "total=9890 closure=HÉLLO", "",
       ].join("\n")],
+      // An Objective-C enum payload built, stored and matched in a class
+      // constructor and deinit.
+      ["tests/fixtures/native-objc-class-body-enum-payloads.zs", "warm 4\nlength 5\ndeinit 5 3\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -4997,6 +5006,8 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     // C++-payload enums elide a staged replacement move Stage 0 performs.
     ["examples/interop/cpp/cpp-move-only-enum.zs", /^enum answer=42, moves=[1-9][0-9]*, live=0\n$/],
     ["tests/fixtures/native-cpp-array-values.zs", /^len=1 copies=3 drops=5 live=1\n$/],
+    // C++ moves, C++-payload enums and trait checks only in class bodies.
+    ["tests/fixtures/native-cpp-class-body-passes.zs", /^made 40 41 true false\ndeinit 50 51 false\nlive=0\n$/],
   ] as const) {
     const run = spawnSync(driver, ["run", resolve(projectRoot, entry)], {
       encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
