@@ -266,12 +266,14 @@ export function consumeOwnedExpressionNode(
     (kind == ExpressionKind.memberExpression && !consumesWholeReceiver)
     || kind == ExpressionKind.indexExpression
   ) {
-    throw moduleResolutionError(
+    throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
+      "Z0204",
       module.path,
       "cannot move an ownership-bearing field or element out of its owner",
       tree.nodes[index].line,
-      tree.nodes[index].column
+      tree.nodes[index].column,
+      1
     );
   }
   const root = expressionStorageRootName(tree, index);
