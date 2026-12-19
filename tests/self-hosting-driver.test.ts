@@ -2888,6 +2888,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, traitInstanceExpected);
   }
+  // A deinit converts to, checks, and calls through trait values; it was
+  // emitted before the trait runtime, which clang refused.
+  const deinitTraitRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-deinit-trait-values.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(deinitTraitRun.status, 0, deinitTraitRun.stderr);
+  assert.equal(deinitTraitRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "first second\nmade held\ndeinit true true held parting badge\n");
   // Async requirements through trait values: each vtable entry starts the
   // implementor's general frame. Across modules, for a generic implementor
   // and a generic trait, borrowed and `inout` receivers, a consuming struct,
