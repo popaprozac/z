@@ -2201,6 +2201,15 @@ test("awaits channel receives natively", () => {
   assert.equal(strip(cancelRun.stdout), [
     "after a waiting receive was cancelled: 7", "after an arrived receive was cancelled: 8", "",
   ].join("\n"));
+  // Several receives share one channel while a worker sends and receives are
+  // cancelled around them: each item arrives once, and `none` only after close.
+  const raceRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(raceRun.status, 0, raceRun.stderr);
+  assert.equal(strip(raceRun.stdout), [
+    "received 3000, total 4501500, early nones 0", "received 2000, total 2001000, early nones 0", "",
+  ].join("\n"));
   const header = 'import { Channel, Receiver, Sender } from "std/channel";\n';
   const cases: [string, string][] = [
     // Stage 0's check: one receive at a time on the unique endpoint.

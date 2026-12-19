@@ -1,6 +1,6 @@
 // Native bounded MPSC runtime emission. `await receiver.receive()` parks in
-// the storage's one receive-waiter slot (the receiver is unique); async send
-// waiters are a separate tier.
+// the storage's FIFO of receive waiters; async send waiters are a separate
+// tier.
 import { TextBuffer } from "std/text";
 
 export function channelHandleDefinitions(in id: String): String {
@@ -36,20 +36,36 @@ static __attribute__((unused)) Z___z_Option_${id} Z___z_Channel_SyncReceiver_${i
   return output.finish();
 }
 
-// Every wake of the parked receive happens after the channel unlocks: whoever
-// clears the slot under the lock owes the leaf its one report.
-function appendReceiveWake(inout output: TextBuffer, asyncReceive: boolean, in unlock: String): void {
+// Every wake of a parked receive happens after the channel unlocks: whoever
+// unlinks a waiter under the lock owes it its one report. A send hands its
+// item to the longest-parked receive; a close wakes them all.
+function appendReceiveWake(inout output: TextBuffer, in id: String, asyncReceive: boolean, all: boolean, in unlock: String): void {
   if (!asyncReceive) {
     output.append(unlock);
     return;
   }
-  output.append("  Z_AsyncTask *receive_waiter = s->receive_waiter;\n  s->receive_waiter = NULL;\n");
+  if (!all) {
+    output.append(`  z_channel_${id}_receive_task *receive_waiter = z_channel_${id}_hand_off(s);\n`);
+    output.append(unlock);
+    output.append("  if (receive_waiter != NULL) z_stage1_async_report_external_completion(&receive_waiter->task);\n");
+    return;
+  }
+  output.append(`  z_channel_${id}_receive_task *receive_waiters = s->receive_head;\n  s->receive_head = NULL;\n  s->receive_tail = NULL;\n`);
   output.append(unlock);
-  output.append("  if (receive_waiter != NULL) z_stage1_async_report_external_completion(receive_waiter);\n");
+  output.append(`  while (receive_waiters != NULL) {
+    z_channel_${id}_receive_task *next = receive_waiters->next;
+    z_stage1_async_report_external_completion(&receive_waiters->task);
+    receive_waiters = next;
+  }
+`);
 }
 
 export function channelRuntimeDefinitions(in id: String, in value: String, in cleanup: String, asyncReceive: boolean): String {
   let output = TextBuffer();
+  const full = asyncReceive ? "s->length + s->held == s->capacity" : "s->length == s->capacity";
+  const receiveFields = asyncReceive
+    ? `  struct z_channel_${id}_receive_task *receive_head, *receive_tail;\n  size_t held;\n`
+    : "";
   output.append(`struct Z_ChannelStorage_${id} {
 #if defined(_WIN32)
   SRWLOCK mutex;
@@ -61,8 +77,37 @@ export function channelRuntimeDefinitions(in id: String, in value: String, in cl
   size_t references, senders, capacity, head, tail, length;
   bool closed;
   ${value} *items;
-${asyncReceive ? "  Z_AsyncTask *receive_waiter;\n" : ""}};
-static void z_channel_${id}_lock(Z_ChannelStorage_${id} *s) {
+${receiveFields}};
+`);
+  // A receive that completes holds the item it was handed until its frame
+  // takes it; `held` counts those items against the capacity, so one whose
+  // frame is cancelled first can go back to the front of the ring.
+  if (asyncReceive) output.append(`typedef struct z_channel_${id}_receive_task {
+  Z_AsyncTask task;
+  Z_ChannelStorage_${id} *storage;
+  struct z_channel_${id}_receive_task *next;
+  bool claimed;
+  ${value} value;
+} z_channel_${id}_receive_task;
+static void z_channel_${id}_claim(Z_ChannelStorage_${id} *s, z_channel_${id}_receive_task *frame) {
+  frame->value = s->items[s->head];
+  frame->claimed = true;
+  s->head = (s->head + 1) % s->capacity;
+  s->length -= 1;
+  s->held += 1;
+}
+// Under the lock: the front item goes to the longest-parked receive, which
+// the caller reports after unlocking.
+static z_channel_${id}_receive_task *z_channel_${id}_hand_off(Z_ChannelStorage_${id} *s) {
+  z_channel_${id}_receive_task *waiter = s->receive_head;
+  if (waiter == NULL || s->length == 0) return NULL;
+  s->receive_head = waiter->next;
+  if (s->receive_head == NULL) s->receive_tail = NULL;
+  z_channel_${id}_claim(s, waiter);
+  return waiter;
+}
+`);
+  output.append(`static void z_channel_${id}_lock(Z_ChannelStorage_${id} *s) {
   if (s == NULL) abort();
 #if defined(_WIN32)
   AcquireSRWLockExclusive(&s->mutex);
@@ -88,7 +133,7 @@ static void z_channel_${id}_close(Z_ChannelStorage_${id} *s) {
   if (pthread_cond_broadcast(&s->writable) != 0) abort();
 #endif
 `);
-  appendReceiveWake(inout output, asyncReceive, `  z_channel_${id}_unlock(s);\n`);
+  appendReceiveWake(inout output, id, asyncReceive, true, `  z_channel_${id}_unlock(s);\n`);
   output.append(`}
 static void z_channel_${id}_release(Z_ChannelStorage_${id} *s) {
   if (__atomic_sub_fetch(&s->references, 1, __ATOMIC_ACQ_REL) != 0) return;
@@ -162,7 +207,7 @@ static __attribute__((unused)) Z___z_Channel_SyncReceiver_${id} Z___z_Channel_Re
 static __attribute__((unused)) Z___z_Result_void___z_Channel_Closed_${id} Z___z_Channel_SyncSender_${id}_send(Z___z_Channel_SyncSender_${id} self, ${value} value) {
   Z_ChannelStorage_${id} *s = self.storage;
   z_channel_${id}_lock(s);
-  while (s->length == s->capacity && !s->closed) {
+  while (${full} && !s->closed) {
 #if defined(_WIN32)
     if (!SleepConditionVariableSRW(&s->writable, &s->mutex, INFINITE, 0)) abort();
 #else
@@ -182,7 +227,7 @@ static __attribute__((unused)) Z___z_Result_void___z_Channel_Closed_${id} Z___z_
   if (pthread_cond_signal(&s->readable) != 0) abort();
 #endif
 `);
-  appendReceiveWake(inout output, asyncReceive, `  z_channel_${id}_unlock(s);\n`);
+  appendReceiveWake(inout output, id, asyncReceive, false, `  z_channel_${id}_unlock(s);\n`);
   output.append(`  return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_success };
 }
 static __attribute__((unused)) Z___z_Option_${id} Z___z_Channel_SyncReceiver_${id}_receive(Z___z_Channel_SyncReceiver_${id} self) {
@@ -216,54 +261,65 @@ static __attribute__((unused)) Z___z_Option_${id} Z___z_Channel_SyncReceiver_${i
 }
 
 // `await receiver.receive()`: a leaf task on the awaiting executor that holds
-// its own storage reference. Its poll completes when an item is buffered or
-// the channel is closed, and otherwise parks in `receive_waiter`; a sync
-// send, a close, or its own cancellation clears the slot and reports it, and
-// the report polls it again. The item leaves the ring only in take_result, so
-// a receive whose awaiting frame is cancelled before it resumes leaves the
-// message for the next receive.
+// its own storage reference. Its poll completes, holding the front item, when
+// one is buffered, or when the channel is closed; otherwise it parks at the
+// tail of the receive FIFO. A send hands the parked head its item, a close or
+// its own cancellation unlinks it, and the report polls it again. A receive
+// whose awaiting frame is cancelled before taking its item puts the item back
+// at the front, where the next parked receive is handed it.
 function appendReceiveLeaf(inout output: TextBuffer, in id: String): void {
-  output.append(`typedef struct z_channel_${id}_receive_task {
-  Z_AsyncTask task;
-  Z_ChannelStorage_${id} *storage;
-} z_channel_${id}_receive_task;
-// Runs on the leaf's executor thread, as its poll does.
+  output.append(`// Runs on the leaf's executor thread, as its poll does.
 static void z_channel_${id}_receive_request_cancel(Z_AsyncTask *task) {
-  Z_ChannelStorage_${id} *s = ((z_channel_${id}_receive_task *)task)->storage;
+  z_channel_${id}_receive_task *frame = (z_channel_${id}_receive_task *)task;
+  Z_ChannelStorage_${id} *s = frame->storage;
   z_channel_${id}_lock(s);
-  const bool parked = s->receive_waiter == task;
-  if (parked) s->receive_waiter = NULL;
+  z_channel_${id}_receive_task *previous = NULL;
+  z_channel_${id}_receive_task **link = &s->receive_head;
+  while (*link != NULL && *link != frame) {
+    previous = *link;
+    link = &(*link)->next;
+  }
+  const bool parked = *link == frame;
+  if (parked) {
+    *link = frame->next;
+    if (s->receive_tail == frame) s->receive_tail = previous;
+  }
   z_channel_${id}_unlock(s);
   if (parked) z_stage1_async_report_external_completion(task);
 }
 static void z_channel_${id}_receive_poll(Z_AsyncTask *task) {
-  Z_ChannelStorage_${id} *s = ((z_channel_${id}_receive_task *)task)->storage;
+  z_channel_${id}_receive_task *frame = (z_channel_${id}_receive_task *)task;
+  Z_ChannelStorage_${id} *s = frame->storage;
   if (task->cancellation_requested) {
     task->cancelled = true;
     task->completed = true;
     return;
   }
   z_channel_${id}_lock(s);
-  if (s->length > 0 || s->closed) {
+  if (!frame->claimed && s->length > 0) z_channel_${id}_claim(s, frame);
+  if (frame->claimed || s->closed) {
     z_channel_${id}_unlock(s);
     task->completed = true;
     return;
   }
-  if (s->receive_waiter != NULL) abort();
   z_stage1_async_begin_external_completion(task);
-  s->receive_waiter = task;
+  frame->next = NULL;
+  if (s->receive_tail == NULL) s->receive_head = frame;
+  else s->receive_tail->next = frame;
+  s->receive_tail = frame;
   z_channel_${id}_unlock(s);
 }
 static bool z_channel_${id}_receive_failed(Z_AsyncTask *task) { (void)task; return false; }
 static void z_channel_${id}_receive_take_result(Z_AsyncTask *task, void *destination) {
-  Z_ChannelStorage_${id} *s = ((z_channel_${id}_receive_task *)task)->storage;
+  z_channel_${id}_receive_task *frame = (z_channel_${id}_receive_task *)task;
+  Z_ChannelStorage_${id} *s = frame->storage;
   if (destination == NULL || !task->completed || task->cancelled) abort();
   Z___z_Option_${id} result = { .tag = Z___z_Option_${id}Tag_none };
   z_channel_${id}_lock(s);
-  if (s->length > 0) {
-    result = (Z___z_Option_${id}){ .tag = Z___z_Option_${id}Tag_some, .payload = { .some = s->items[s->head] } };
-    s->head = (s->head + 1) % s->capacity;
-    s->length -= 1;
+  if (frame->claimed) {
+    frame->claimed = false;
+    s->held -= 1;
+    result = (Z___z_Option_${id}){ .tag = Z___z_Option_${id}Tag_some, .payload = { .some = frame->value } };
 #if defined(_WIN32)
     WakeConditionVariable(&s->writable);
 #else
@@ -287,6 +343,22 @@ static void z_channel_${id}_receive_destroy(Z_AsyncTask *task) {
   }
   z_stage1_async_remove_queued(task);
   if (task->completion_queued) abort();
+  if (frame->claimed) {
+    Z_ChannelStorage_${id} *s = frame->storage;
+    z_channel_${id}_lock(s);
+    frame->claimed = false;
+    s->held -= 1;
+    s->head = (s->head + s->capacity - 1) % s->capacity;
+    s->items[s->head] = frame->value;
+    s->length += 1;
+#if defined(_WIN32)
+    WakeConditionVariable(&s->readable);
+#else
+    if (pthread_cond_signal(&s->readable) != 0) abort();
+#endif
+`);
+  appendReceiveWake(inout output, id, true, false, `    z_channel_${id}_unlock(s);\n`);
+  output.append(`  }
   z_channel_${id}_release(frame->storage);
   free(frame);
 }
