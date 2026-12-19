@@ -4054,6 +4054,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // A fixed array of Objective-C objects; its accessors returned a
       // pointer with no ownership, which ARC rejects.
       ["tests/fixtures/native-objc-fixed-array-elements.zs", "8 10 8 5 3\n"],
+      // A `for...of` binding over Objective-C objects, returned, passed,
+      // stored, and captured; it pointed to a const object, which clang
+      // refused to convert. The last number on each line counts live objects.
+      ["tests/fixtures/native-objc-for-of-elements.zs", [
+        "returns 2 true 3", "passes 66 3", "stores 3 3 3 3", "captures 312 3", "after 0", "",
+      ].join("\n")],
       // An Array of structs that hold an Objective-C reference: growth,
       // pop, clear, and deinit moved or freed the elements as bytes, which
       // clang refuses under ARC. The counts are the tracked objects alive;

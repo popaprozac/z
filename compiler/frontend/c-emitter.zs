@@ -10772,14 +10772,23 @@ function appendCollectionLoopBindings(
   inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in position: String, depth: usize
 ): void throws String {
   const statement = view declaration.statements[index];
-  const elementType = match (in statement.type) {
-    some(type) => try cType(type);
+  const element = match (in statement.type) {
+    some(type) => copy type;
     none => throw "native C emission received an untyped for binding";
   };
+  const elementType = try cType(element);
   // A loop may count elements without reading its binding.
-  output.append("__attribute__((unused)) const ");
-  output.append(elementType);
-  output.append(" ");
+  output.append("__attribute__((unused)) ");
+  // An Objective-C binding is a const pointer to a mutable object, so it
+  // converts to an ordinary object pointer when returned, passed, or stored.
+  if (element.kind == LoweredTypeKind.foreignObjCType) {
+    output.append(elementType);
+    output.append(" const ");
+  } else {
+    output.append("const ");
+    output.append(elementType);
+    output.append(" ");
+  }
   appendCBindingName(inout output, statement.name);
   output.append(" = ");
   try appendCollectionLoopElement(inout output, declaration, index, position);
