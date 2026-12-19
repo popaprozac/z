@@ -40877,6 +40877,32 @@ function appendGenericDemandArgumentTypes(
       0,
       typeArguments[argumentIndex].byteLength
     );
+    // An Objective-C class, imported or a Z subclass of one, lowers through
+    // its graph-wide foreign entry, found by native name: never as a Z
+    // aggregate under its source spelling (`Card`, `AppKit.NSView`).
+    const objcNativeName = match (in symbol.typeSignature) {
+      some(signature) => signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass"
+        ? copy signature.foreignNativeName : "";
+      none => "";
+    };
+    if (objcNativeName.byteLength > 0) {
+      let abiIndex = types.length;
+      let lastLocal = types.length;
+      let typeIndex: usize = 0;
+      while (typeIndex < types.length) {
+        if (abiIndex == types.length && types[typeIndex].kind == LoweredTypeKind.foreignObjCType
+          && types[typeIndex].nativeTypeName == objcNativeName) abiIndex = typeIndex;
+        if (types[typeIndex].localName == sourceName) lastLocal = typeIndex;
+        typeIndex = typeIndex + 1;
+      }
+      if (abiIndex == types.length) throw `native generic demand lost Objective-C type ${sourceName}`;
+      if (lastLocal == types.length || types[lastLocal].kind != LoweredTypeKind.foreignObjCType
+        || types[lastLocal].nativeTypeName != objcNativeName) {
+        types.push(copyImportedTypeAlias(types[abiIndex], sourceName));
+      }
+      argumentIndex = argumentIndex + 1;
+      continue;
+    }
     // An instance of a generic aggregate (Wire<String>) is emitted under its
     // own name, which the declaring module may never have spelled.
     let instanceName = "";
