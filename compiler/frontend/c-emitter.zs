@@ -3823,17 +3823,26 @@ function programMutexTypeNames(
   return names;
 }
 
-// `await receiver.receive()` of a channel: the frame awaits its receive leaf.
+// A channel operation's leaf task: `await receiver.receive()`,
+// `await sender.send(x)`, or `task sender.send(x)`.
 function yieldFrameAwaitsChannel(in expression: LoweredExpression): boolean {
-  return expression.kind == LoweredExpressionKind.asyncFunctionAwait
-    && expression.labels.length > 0 && expression.labels[0] == "channel-receive";
+  return (expression.kind == LoweredExpressionKind.asyncFunctionAwait
+      || expression.kind == LoweredExpressionKind.asyncFunctionTask)
+    && expression.labels.length > 0
+    && (expression.labels[0] == "channel-receive" || expression.labels[0] == "channel-send");
 }
 
-// Channel payload identities some frame receives from; "" names any.
-function programAwaitsChannel(in program: LoweredProgram, in id: String): boolean {
+function yieldFrameChannelSends(in expression: LoweredExpression): boolean {
+  return yieldFrameAwaitsChannel(expression) && expression.labels[0] == "channel-send";
+}
+
+// Whether some frame runs this channel operation ("" for either) on a
+// channel of this payload identity ("" for any).
+function programAwaitsChannel(in program: LoweredProgram, in id: String, in operation: String): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (yieldFrameAwaitsChannel(expression)
+        && (operation.byteLength == 0 || expression.labels[0] == operation)
         && (id.byteLength == 0 || channelPayloadIdentity(expression.value) == id)) return true;
     }
   }
@@ -3855,18 +3864,20 @@ function appendChannelRuntime(inout output: TextBuffer, in program: LoweredProgr
     const id = channelPayloadIdentity(aggregate.name);
     const valueType = view aggregate.fields[0].type;
     const nativeType = try cType(valueType);
-    const asyncReceive = programAwaitsChannel(program, id);
+    const asyncReceive = programAwaitsChannel(program, id, "channel-receive");
+    const asyncSend = programAwaitsChannel(program, id, "channel-send");
     const oneshot = programUsesOneshotChannel(program, id);
     if (declarations) {
-      output.append(channelRuntimeDeclarations(id, nativeType, asyncReceive, oneshot));
+      output.append(channelRuntimeDeclarations(id, nativeType, asyncReceive, asyncSend, oneshot));
     } else {
       let cleanup = "";
+      let drop = "";
       if (loweredTypeNeedsDeinit(program, valueType)) {
-        cleanup = valueType.kind == LoweredTypeKind.classType
-          ? `Z_${valueType.name}_release(s->items[index]);`
-          : `Z_${valueType.name}_deinit(&s->items[index]);`;
+        const classValue = valueType.kind == LoweredTypeKind.classType;
+        cleanup = classValue ? `Z_${valueType.name}_release(s->items[index]);` : `Z_${valueType.name}_deinit(&s->items[index]);`;
+        drop = classValue ? `Z_${valueType.name}_release(*value);` : `Z_${valueType.name}_deinit(value);`;
       }
-      output.append(channelRuntimeDefinitions(id, nativeType, cleanup, asyncReceive, oneshot));
+      output.append(channelRuntimeDefinitions(id, nativeType, cleanup, drop, asyncReceive, asyncSend, oneshot));
     }
   }
 }
@@ -7852,7 +7863,16 @@ function appendExpression(
       throw "native C emission received a malformed async function-value await";
     }
     // Outside a frame (a worker whose body is `return await receiver.receive()`),
-    // the receive blocks its thread, as every await there does.
+    // the operation blocks its thread, as every await there does.
+    if (yieldFrameChannelSends(declaration.expressions[index])) {
+      const id = channelPayloadIdentity(declaration.expressions[index].value);
+      output.append(`Z___z_Channel_SyncSender_${id}_send((Z___z_Channel_SyncSender_${id}){ .storage = (`);
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+      output.append(").storage }, ");
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[1]);
+      output.append(")");
+      return;
+    }
     if (yieldFrameAwaitsChannel(declaration.expressions[index])) {
       const id = channelPayloadIdentity(declaration.expressions[index].value);
       output.append(`Z___z_Channel_SyncReceiver_${id}_receive((Z___z_Channel_SyncReceiver_${id}){ .storage = (`);
@@ -13059,6 +13079,10 @@ function yieldFrameAwaitType(
   if (yieldFrameAwaitsStream(awaited)) {
     return LoweredType({ kind: LoweredTypeKind.enumType, name: generatorStepName(awaited.value) });
   }
+  if (yieldFrameChannelSends(awaited)) {
+    return LoweredType({ kind: LoweredTypeKind.enumType,
+      name: `__z_Result_void___z_Channel_Closed_${channelPayloadIdentity(awaited.value)}` });
+  }
   if (yieldFrameAwaitsChannel(awaited)) {
     return LoweredType({ kind: LoweredTypeKind.enumType, name: `__z_Option_${channelPayloadIdentity(awaited.value)}` });
   }
@@ -13411,6 +13435,22 @@ function appendYieldFrameHoistedAwait(
   output.append("}\n");
 }
 
+// A channel operation's leaf starts on this frame's executor.
+function appendChannelOperationStart(
+  inout output: TextBuffer, in declaration: LoweredFunction, in operation: LoweredExpression
+): void throws String {
+  const sends = yieldFrameChannelSends(operation);
+  if (operation.children.length != (sends ? 2 : 1)) throw "native async frame received a malformed channel operation";
+  const operationName = sends ? "send" : "receive";
+  output.append(`z_channel_${channelPayloadIdentity(operation.value)}_${operationName}_start(task->executor, `);
+  try appendExpression(inout output, declaration, operation.children[0]);
+  if (sends) {
+    output.append(", ");
+    try appendExpression(inout output, declaration, operation.children[1]);
+  }
+  output.append(");\n");
+}
+
 function appendYieldFrameSpawn(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   statementIndex: usize, expression: usize, depth: usize
@@ -13426,7 +13466,10 @@ function appendYieldFrameSpawn(
     try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth, false);
   }
   appendIndent(inout output, depth);
-  if (spawned.labels.length > 0 && spawned.labels[0] == "method") {
+  if (yieldFrameChannelSends(spawned)) {
+    output.append(`${slot} = `);
+    try appendChannelOperationStart(inout output, declaration, spawned);
+  } else if (spawned.labels.length > 0 && spawned.labels[0] == "method") {
     // A method child starts through its spawn-site helper.
     const method = view declaration.expressions[spawned.children[0]];
     if (method.kind != LoweredExpressionKind.methodCall) throw "native async frame spawns Z methods only in this tier";
@@ -13786,10 +13829,8 @@ function appendYieldFrameAwait(
     try appendAddressOf(inout output, declaration, awaited.children[0]);
     output.append(", task->executor);\n");
   } else if (yieldFrameAwaitsChannel(awaited)) {
-    if (awaited.children.length != 1) throw "native async frame received a malformed channel receive";
-    output.append(`frame->child = z_channel_${channelPayloadIdentity(awaited.value)}_receive_start(task->executor, `);
-    try appendExpression(inout output, declaration, awaited.children[0]);
-    output.append(");\n");
+    output.append("frame->child = ");
+    try appendChannelOperationStart(inout output, declaration, awaited);
   } else if (yieldFrameAwaitsScope(awaited)) {
     if (awaited.children.length != 1) throw "native async frame received a malformed TaskScope join";
     output.append("frame->child = z_stage1_task_scope_join_start(");
@@ -20193,7 +20234,7 @@ function appendAsyncCallableAwaitHelpers(
         || (
           expression.labels.length > 0
           && (expression.labels[0] == "method" || expression.labels[0] == "generator-next"
-            || expression.labels[0] == "channel-receive")
+            || expression.labels[0] == "channel-receive" || expression.labels[0] == "channel-send")
         )
       ) {
         expressionIndex = expressionIndex + 1;
@@ -32309,7 +32350,7 @@ function programUsesExecutorHop(in program: LoweredProgram): boolean {
 // joins, hopped children, and channel receives.
 function programUsesAsyncExternalCompletion(in program: LoweredProgram): boolean {
   return programUsesObjectiveCAsyncCompletion(program) || programUsesAsyncThreadAwait(program)
-    || programUsesExecutorHop(program) || programAwaitsChannel(program, "");
+    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "");
 }
 
 function programUsesAsyncThreadAwait(
@@ -32606,7 +32647,7 @@ function emitLoweredC(
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n");
   }
   if (usesTaskScope || usesObjectiveCAsyncCompletion || programUsesAsyncThreadAwait(program)
-    || programUsesExecutorHop(program) || programAwaitsChannel(program, "")) {
+    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "")) {
     output.append("#if defined(__APPLE__)\n#include <dispatch/dispatch.h>\n#endif\n");
   }
   if (usesSleep || usesMainDelay) {

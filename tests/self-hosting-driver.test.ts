@@ -1664,6 +1664,12 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // and receives on main that a worker's synchronous sends and close wake.
     "tests/fixtures/native-async-channel-receive.zs",
     "tests/fixtures/native-async-channel-thread-wake.zs",
+    // `await sender.send(x)` and `task sender.send(x)`: backpressure, owned
+    // messages, close and receiver drop returning the waiting messages,
+    // cancellation, and sends a worker's blocking receives wake.
+    "tests/fixtures/native-async-channel-send.zs",
+    "tests/fixtures/native-async-channel-send-thread.zs",
+    "examples/async/channels.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -2255,15 +2261,15 @@ test("awaits channel receives natively", () => {
   const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
   assert.equal(harnessRun.status, 0, harnessRun.stderr);
   assert.equal(harnessRun.stdout, "1 then 2\n");
-  const header = 'import { Channel, Receiver, Sender } from "std/channel";\n';
+  const header = 'import { Channel, ChannelClosed, Receiver, Sender } from "std/channel";\n';
   const cases: [string, string][] = [
     // Stage 0's check: one receive at a time on the unique endpoint.
     ["async function read(receiver: Receiver<i32>): void {\n  const pending = task receiver.receive();\n  await pending;\n}\n",
       ":3:40: error[Z0710]: a unique Receiver.receive operation must be awaited directly in the first channel tier"],
-    ["async function write(sender: Sender<i32>): void {\n  const sent = attempt await sender.send(1);\n}\n",
-      ":3:41: error[Z0700]: native asynchronous Sender.send is not available yet"],
     ["async function read(receiver: Receiver<i32>): void {\n  const reading = async move (): Option<i32> => await receiver.receive();\n}\n",
       ":3:71: error[Z0700]: native `await receiver.receive()` cannot run in an expression-bodied closure yet"],
+    ["async function write(sender: Sender<i32>): void {\n  const writing = async move (): Result<void, ChannelClosed<i32>> => attempt await sender.send(1);\n}\n",
+      ":3:95: error[Z0700]: native `await sender.send(value)` cannot run in an expression-bodied closure yet"],
   ];
   cases.forEach(([source, expected], position) => {
     const input = resolve(directory, `channel-receive-boundary-${position}.zs`);
@@ -2301,6 +2307,34 @@ test("awaits channel receives natively", () => {
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "answer 42\nrun returned\n");
   }
+}, 600_000);
+
+test("awaits channel sends natively", () => {
+  const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  const { driver } = standaloneDriver();
+  // Native only: waiting sends take freed slots in the order they waited, a
+  // send cancelled after a slot was freed for it passes the slot to the next
+  // waiting send or a blocked synchronous one, and dropping the last sender
+  // fails a spawned send, which holds no sender.
+  const orderRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-order.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(orderRun.status, 0, orderRun.stderr);
+  assert.equal(strip(orderRun.stdout), [
+    "received zero", "received one", "received two", "received three", "received four",
+    "received zero", "received two", "received none",
+    "received zero", "received blocked",
+    "received zero", "received none", "last sender dropped: send returned one", "",
+  ].join("\n"));
+  // Producers and cancelled sends race a worker's blocking receives, and the
+  // worker frees slots for sends main then cancels.
+  const raceRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(raceRun.status, 0, raceRun.stderr);
+  assert.equal(strip(raceRun.stdout), [
+    "received 3000, total 4501500, failures 0", "after cancelled wakes received 400, cancelled values 0, failures 0", "",
+  ].join("\n"));
 }, 600_000);
 
 test("makes oneshot channels natively", () => {
