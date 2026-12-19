@@ -20351,7 +20351,7 @@ function lowerExpressionNode(
       }
       let children = Array<usize>();
       const argumentInput = tree.nodes[index].children[1];
-      const bytes = try lowerExpressionExpected(
+      const lowered = try lowerExpressionExpected(
         program,
         importedTypes,
         evidence,
@@ -20360,6 +20360,10 @@ function lowerExpressionNode(
         parameterTypes[0],
         inout output
       );
+      // An Array passed where the copy expects Slice<u8> is borrowed as one.
+      const expectedTypeName = resolvedLocalTypeAlias(program, parameterTypes[0]);
+      const bytes = try lowerSliceArgument(program, importedTypes, evidence, tree,
+        argumentInput, expectedTypeName, lowered, inout output);
       children.push(bytes);
       return pushExpression(
         inout output,
