@@ -1,5 +1,6 @@
 import console from "std/console";
 import { TaskControl, TaskScope } from "std/async";
+import { Mutex } from "std/sync";
 import { thread } from "std/thread";
 import { delay } from "std/time";
 
@@ -9,21 +10,44 @@ import { delay } from "std/time";
 
 enum Failure { broken }
 
+// Set once an operation has begun, so a caller can wait for that instead of
+// for a fixed time that a loaded machine can outlast.
+class Started {
+  readonly value: Mutex<boolean>;
+}
+
+function begun(): Started {
+  return new Started({ value: Mutex(false) });
+}
+
+function markStarted(in started: Started): void {
+  started.value.withLock((inout flag): void => {
+    flag = true;
+  });
+}
+
+function hasStarted(in started: Started): boolean {
+  return started.value.withLock((in flag): boolean => flag);
+}
+
 async function announce(value: i32, wait: u64): void {
   console.log(`operation ${value} started`);
   await delay(wait);
   console.log(`operation ${value} finished`);
 }
 
-function submit(jobs: TaskScope, value: i32, wait: u64): boolean {
-  const control: TaskControl = jobs.schedule(thread.main, async move (): void => await announce(value, wait));
+function submit(jobs: TaskScope, value: i32, wait: u64, started: Started): boolean {
+  const control: TaskControl = jobs.schedule(thread.main, async move (): void => {
+    markStarted(in started);
+    await announce(value, wait);
+  });
   return control.accepted;
 }
 
 async function owner(): i32 {
   await delay(1);
   const jobs = new TaskScope();
-  const accepted = submit(jobs, 1, 2);
+  const accepted = submit(jobs, 1, 2, begun());
   console.log(`owner submitted ${accepted}`);
   return 4;
 }
@@ -32,9 +56,9 @@ async function owner(): i32 {
 async function closes(): i32 {
   await delay(1);
   const jobs = new TaskScope();
-  const accepted = submit(jobs, 2, 2);
+  const accepted = submit(jobs, 2, 2, begun());
   await jobs.close();
-  const late = submit(jobs, 3, 2);
+  const late = submit(jobs, 3, 2, begun());
   console.log(`closes submitted ${accepted} then ${late}`);
   return 5;
 }
@@ -42,9 +66,15 @@ async function closes(): i32 {
 async function failing(): i32 throws Failure {
   await delay(1);
   const jobs = new TaskScope();
-  const accepted = submit(jobs, 4, 5000);
-  // The operation starts, then the throw cancels it.
-  await delay(1);
+  const started = begun();
+  const accepted = submit(jobs, 4, 5000, started);
+  // Once the operation has started, the throw cancels it. Bounded, so an
+  // operation that never starts fails the test instead of hanging it.
+  let waited = 0;
+  while (!hasStarted(in started) && waited < 3000) {
+    await delay(1);
+    waited = waited + 1;
+  }
   if (accepted) throw Failure.broken;
   return 6;
 }
