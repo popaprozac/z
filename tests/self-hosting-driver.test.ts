@@ -4126,6 +4126,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "stored=héllo empty=[]", "temporary=héllo wörld property=HÉLLO", "narrowed=maybe",
         "count=3 héllo/HÉLLO! ok=true ratio=0.5", "total=9890 closure=HÉLLO", "",
       ].join("\n")],
+      // objc.pool with no Objective-C header: the std/objc import makes the
+      // program Objective-C; native built it as C, where clang refused
+      // @autoreleasepool.
+      ["tests/fixtures/native-objc-pool-without-header.zs", "pooled 5\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
