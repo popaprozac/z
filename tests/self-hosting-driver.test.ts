@@ -4118,6 +4118,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.bind: one adapter answers both weak protocol properties until the
       // binding is released, then both read nil.
       ["tests/fixtures/native-objc-bind.zs", "3 7 -1 false\n"],
+      // objc.adapt, objc.bind, and objc.register in a constructor and a
+      // method. Constructors come before the adapter helpers in the
+      // generated C, which declared no prototypes for them.
+      ["tests/fixtures/native-objc-adapt-in-constructor.zs", "constructed 324\nreplaced 354\nreleased 50\n"],
       // A stored Option of an Objective-C object or protocol value, read,
       // passed, returned, copied, captured, matched, and replaced while a
       // reader holds it. A read copied the payload without retaining it, so

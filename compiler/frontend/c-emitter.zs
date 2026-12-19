@@ -32122,15 +32122,20 @@ function appendObjCProtocolAdapter(
 
 // One objc.bind call: an adapter per distinct owner, each property set to
 // its owner's adapter, and the binding that retains the object and adapters.
-function appendObjCBinding(inout output: TextBuffer, in binding: LoweredObjCBinding): void {
+function appendObjCBindingSignature(inout output: TextBuffer, in binding: LoweredObjCBinding): void {
   output.append(`static ZObjCBinding *${binding.helperName}(${binding.objectNativeType} *object`);
   let owner: usize = 0;
   while (owner < binding.ownerTypes.length) {
     output.append(`, Z_${binding.ownerTypes[owner]} *owner${owner}`);
     owner = owner + 1;
   }
-  output.append(") {\n");
-  owner = 0;
+  output.append(")");
+}
+
+function appendObjCBinding(inout output: TextBuffer, in binding: LoweredObjCBinding): void {
+  appendObjCBindingSignature(inout output, binding);
+  output.append(" {\n");
+  let owner: usize = 0;
   while (owner < binding.adapterNames.length) {
     const adapter = view binding.adapterNames[owner];
     output.append(`  ${adapter} *adapter${owner} = [[${adapter} alloc] initWithOwner:owner${owner}];\n`);
@@ -32151,7 +32156,7 @@ function appendObjCBinding(inout output: TextBuffer, in binding: LoweredObjCBind
   output.append("]];\n}\n\n");
 }
 
-function appendObjCAdapterFactory(
+function appendObjCAdapterFactorySignature(
   inout output: TextBuffer,
   in factory: LoweredObjCAdapterFactory
 ): void {
@@ -32161,7 +32166,15 @@ function appendObjCAdapterFactory(
   output.append(factory.helperName);
   output.append("(Z_");
   output.append(factory.ownerType);
-  output.append(" *owner) {\n  return [[");
+  output.append(" *owner)");
+}
+
+function appendObjCAdapterFactory(
+  inout output: TextBuffer,
+  in factory: LoweredObjCAdapterFactory
+): void {
+  appendObjCAdapterFactorySignature(inout output, factory);
+  output.append(" {\n  return [[");
   output.append(factory.adapterName);
   output.append(" alloc] initWithOwner:owner];\n}\n\n");
 }
@@ -32171,6 +32184,32 @@ function containsUsize(in values: Array<usize>, candidate: usize): boolean {
     if (value == candidate) return true;
   }
   return false;
+}
+
+function appendObjCRegistrationSignature(
+  inout output: TextBuffer,
+  in registration: LoweredObjCRegistration
+): void {
+  output.append("static ZObjCRegistration *");
+  output.append(registration.helperName);
+  output.append("(");
+  output.append(registration.receiverNativeType);
+  output.append(" *object");
+  let addIndex: usize = 0;
+  while (addIndex < registration.addParameterNativeTypes.length) {
+    output.append(", ");
+    if (addIndex == registration.handlerParameter) {
+      output.append("Z_");
+      output.append(registration.ownerType);
+      output.append(" *owner");
+    } else {
+      output.append(registration.addParameterNativeTypes[addIndex]);
+      output.append(" argument_");
+      output.append(`${addIndex}`);
+    }
+    addIndex = addIndex + 1;
+  }
+  output.append(")");
 }
 
 function appendObjCRegistration(
@@ -32278,26 +32317,9 @@ function appendObjCRegistration(
     registration.removeSelector,
     removeArguments
   );
-  output.append(";\n}\n@end\n\nstatic ZObjCRegistration *");
-  output.append(registration.helperName);
-  output.append("(");
-  output.append(registration.receiverNativeType);
-  output.append(" *object");
-  addIndex = 0;
-  while (addIndex < registration.addParameterNativeTypes.length) {
-    output.append(", ");
-    if (addIndex == registration.handlerParameter) {
-      output.append("Z_");
-      output.append(registration.ownerType);
-      output.append(" *owner");
-    } else {
-      output.append(registration.addParameterNativeTypes[addIndex]);
-      output.append(" argument_");
-      output.append(`${addIndex}`);
-    }
-    addIndex = addIndex + 1;
-  }
-  output.append(") {\n  return [[");
+  output.append(";\n}\n@end\n\n");
+  appendObjCRegistrationSignature(inout output, registration);
+  output.append(" {\n  return [[");
   output.append(className);
   output.append(" alloc] initWithObject:object owner:owner");
   addIndex = 0;
@@ -33474,6 +33496,22 @@ function emitLoweredC(
     output.append(";\n");
   }
   if (program.functions.length > 0) output.append("\n");
+  // Constructor bodies can also call objc.adapt, objc.bind, and objc.register
+  // helpers, which are defined after the protocol adapters they allocate.
+  if (program.objectiveCRegistrations.length > 0) output.append("@class ZObjCRegistration;\n");
+  if (program.objectiveCBindings.length > 0) output.append("@class ZObjCBinding;\n");
+  for (const factory of program.objectiveCAdapterFactories) {
+    appendObjCAdapterFactorySignature(inout output, factory);
+    output.append(";\n");
+  }
+  for (const registration of program.objectiveCRegistrations) {
+    appendObjCRegistrationSignature(inout output, registration);
+    output.append(";\n");
+  }
+  for (const binding of program.objectiveCBindings) {
+    appendObjCBindingSignature(inout output, binding);
+    output.append(";\n");
+  }
   // Initializers contain callable values too, but are emitted in
   // the class runtime before ordinary function bodies and callable helpers.
   try appendCallableEnvironmentTypes(inout output, program);
