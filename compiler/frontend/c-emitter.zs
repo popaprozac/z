@@ -403,6 +403,13 @@ function appendNativeObjCSubclassAccessRuntime(inout output: TextBuffer): void {
   output.append("  _z_native_subclass_access_end(entry);\n  return (_z_native_subclass_handoff){ entry, true };\n}\n");
   output.append("static __attribute__((unused)) void _z_native_subclass_handoff_end(_z_native_subclass_handoff *handoff) {\n");
   output.append("  if (!handoff->active) return;\n  *handoff->entry = _z_native_subclass_access_begin(handoff->entry->state, handoff->entry->exclusive);\n  handoff->active = false;\n}\n");
+  // Whether a superclass initializer returned an instance of the Z class.
+  // Key-value observation swaps the class for a runtime subclass of it, so
+  // walk the real class chain rather than comparing it or sending -class,
+  // which observation and native code override.
+  output.append("static __attribute__((unused)) bool _z_native_subclass_is_instance(id object, Class expected) {\n");
+  output.append("  for (Class current = object_getClass(object); current != Nil; current = class_getSuperclass(current)) {\n");
+  output.append("    if (current == expected) return true;\n  }\n  return false;\n}\n");
 }
 
 function appendNativeObjCStoredCleanup(inout output: TextBuffer, in plan: ModuleObjCSubclassPlan): void {
@@ -10435,9 +10442,9 @@ function appendStatement(
           try appendExpression(inout output, declaration, expression);
           output.append(";\n");
           appendIndent(inout output, depth);
-          output.append("if (self == nil || object_getClass(self) != [");
+          output.append("if (self == nil || !_z_native_subclass_is_instance(self, [");
           output.append(declaration.nativeObjCClass);
-          output.append(" class] || self->_z_native_subclass_ready) abort();\n");
+          output.append(" class]) || self->_z_native_subclass_ready) abort();\n");
           return;
         }
       }

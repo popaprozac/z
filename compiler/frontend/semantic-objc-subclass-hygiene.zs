@@ -84,6 +84,7 @@ export function validateNativeObjCSubclassRawAccess(
   names.add("_z_native_subclass_handoff");
   names.add("_z_native_subclass_handoff_begin");
   names.add("_z_native_subclass_handoff_end");
+  names.add("_z_native_subclass_is_instance");
   names.add("_z_native_subclass_owner");
   names.add("_z_native_subclass_loan");
   for (const module of parsed) {
