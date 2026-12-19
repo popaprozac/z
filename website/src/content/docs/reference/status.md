@@ -92,8 +92,7 @@ production or compatibility-sensitive use.
   matches share one destination and preserve cleanup across suspension, early
   return, failure, and cancellation. These are composition fixes with existing
   syntax, not a general expansion of async storage support. Native
-  asynchronous send/receive still report `Z0700`; async waiter execution uses
-  Stage 0. Native custom-destructor and foreign-resource transfer proofs remain
+  asynchronous send and receive suspend without blocking the executor. Native custom-destructor and foreign-resource transfer proofs remain
   conservative. The hybrid `bun run z check <source> --native-frontend` retains
   native semantic parity coverage. Unbounded and rendezvous storage, selection, timeouts, and
   concurrent receive loans remain future tiers

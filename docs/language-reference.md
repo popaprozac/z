@@ -534,9 +534,13 @@ async function main(): i32 throws ChannelClosed<Job> {
 `bounded(capacity)` requires a positive capacity. `Sender<T>` is a shareable
 asynchronous sending endpoint; `Receiver<T>` is the unique asynchronous
 receiving endpoint. An owned message requires `move`. A full bounded channel
-suspends `send` without blocking its executor. An open empty channel suspends
-`receive`. Closing wakes waiters, buffered messages remain receivable, and
-`receive()` returns `Option.none` after the closed channel is drained.
+suspends `send` without blocking its executor, and waiting sends take freed
+slots in the order they started waiting. `task sender.send(move job)` starts
+the send as its own child task. An open empty channel suspends `receive`.
+Closing the channel (`close()` or dropping the last sender) or dropping the
+receiver fails each waiting send with `ChannelClosed<T>`. Buffered messages
+remain receivable, and `receive()` returns `Option.none` after the closed
+channel is drained. Cancelling a waiting send destroys its message.
 
 Sending is fallible because closure may race the operation:
 
