@@ -5309,6 +5309,170 @@ test("rebuilds the standalone native driver with itself to the same C", () => {
   assert.match(recursiveChecking.stdout, /checked 2 Z modules/);
 }, 300_000);
 
+test("reports struct literal sites in native program metadata", () => {
+  const { driver } = standaloneDriver();
+  const fixture = resolve(projectRoot, "tests/fixtures/self-host-program-metadata-struct-literals");
+  const main = resolve(fixture, "main.zs");
+  const bridges = resolve(fixture, "bridges.zs");
+  const metadata = spawnSync(driver, ["metadata", main], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  type Literal = {
+    offset: number;
+    end: number;
+    line: number;
+    column: number;
+    target: { module: string; symbol: string; kind: string };
+    typeArguments: string[];
+    fields: unknown[];
+  };
+  type Call = { offset: number; end: number; target: { name: string }; arguments: unknown[] };
+  const document = JSON.parse(metadata.stdout) as {
+    modules: Array<{ path: string; calls: Call[]; structLiterals: Literal[] }>;
+  };
+  // Each literal as its source span, from the `(` of `Type({ ... })` or the
+  // `{` of a contextual literal, its struct, and its written public fields.
+  const sites = (path: string) => {
+    const source = readFileSync(path, "utf8");
+    const literals = document.modules.find((module) => module.path === path)!.structLiterals;
+    for (const literal of literals) {
+      assert.deepEqual(literal.target, { module: bridges, symbol: literal.target.symbol, kind: "struct" });
+      const before = source.slice(0, literal.offset).split("\n");
+      assert.deepEqual([literal.line, literal.column], [before.length, before.at(-1)!.length + 1]);
+    }
+    return literals.map((literal) => ({
+      text: source.slice(literal.offset, literal.end),
+      symbol: literal.target.symbol,
+      typeArguments: literal.typeArguments,
+      fields: literal.fields,
+    }));
+  };
+  assert.deepEqual(sites(main), [
+    {
+      text: `({
+    name: "hybrid",
+    signals: Array<Signal>(Signal.write("count", count)),
+    commands: Array<Command>(Command({ name: "reset" })),
+  })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { name: "name", kind: "string", type: "String", value: "hybrid" },
+        { name: "signals", kind: "other", type: "Array<Signal>" },
+        { name: "commands", kind: "other", type: "Array<Command>" },
+      ],
+    },
+    {
+      text: '({ name: "reset" })',
+      symbol: "Command",
+      typeArguments: [],
+      fields: [{ name: "name", kind: "string", type: "String", value: "reset" }],
+    },
+    {
+      text: `({
+    move ...hybrid,
+    name: "plain",
+    retries: 5,
+  })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { kind: "spread", type: "Bridge" },
+        { name: "name", kind: "string", type: "String", value: "plain" },
+        { name: "retries", kind: "number", type: "i32", value: "5" },
+      ],
+    },
+    {
+      text: "({ value: 4 })",
+      symbol: "Box",
+      typeArguments: ["i32"],
+      fields: [{ name: "value", kind: "number", type: "i32", value: "4" }],
+    },
+    {
+      text: "({ value: true })",
+      symbol: "Box",
+      typeArguments: ["boolean"],
+      fields: [{ name: "value", kind: "boolean", type: "boolean", value: true }],
+    },
+    {
+      text: `({
+    name: "nested",
+    signals: Array<Signal>(),
+    commands: Array<Command>(),
+    options: { retries: 3 },
+  })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { name: "name", kind: "string", type: "String", value: "nested" },
+        { name: "signals", kind: "other", type: "Array<Signal>" },
+        { name: "commands", kind: "other", type: "Array<Command>" },
+        { name: "options", kind: "other", type: "Option<Options>" },
+      ],
+    },
+    ...[
+      ["{ retries: 3 }", "retries", "3"],
+      ["{ retries: 1 }", "retries", "1"],
+      ["{}"],
+      ["{ retries: 2 }", "retries", "2"],
+      ["{ verbose: true }", "verbose", true],
+      ["{ retries: 5 }", "retries", "5"],
+    ].map(([text, name, value]) => ({
+      text,
+      symbol: "Options",
+      typeArguments: [],
+      fields: name === undefined ? [] : [typeof value === "boolean"
+        ? { name, kind: "boolean", type: "boolean", value }
+        : { name, kind: "number", type: "i32", value }],
+    })),
+  ]);
+  // A contextual literal sits inside the call or literal that holds it.
+  const mainSource = readFileSync(main, "utf8");
+  const mainMetadata = document.modules.find((module) => module.path === main)!;
+  const literalAt = (text: string) => mainMetadata.structLiterals.find((literal) => (
+    mainSource.slice(literal.offset, literal.end) === text
+  ))!;
+  const configureCall = mainMetadata.calls.find((call) => call.target.name === "configure")!;
+  assert.deepEqual(configureCall.arguments, [{ kind: "other", type: "Options" }]);
+  const argument = literalAt("{ retries: 1 }");
+  assert.ok(configureCall.offset < argument.offset && argument.end <= configureCall.end);
+  const nestedBridge = mainMetadata.structLiterals.find((literal) => (
+    mainSource.startsWith('({\n    name: "nested"', literal.offset)
+  ))!;
+  const nestedOptions = literalAt("{ retries: 3 }");
+  assert.ok(nestedBridge.offset < nestedOptions.offset && nestedOptions.end <= nestedBridge.end);
+  // Literals in the struct's own module count; its private field and the
+  // unexported struct do not.
+  assert.deepEqual(sites(bridges), [
+    {
+      text: "({ name })",
+      symbol: "Signal",
+      typeArguments: [],
+      fields: [{ name: "name", kind: "other", type: "String" }],
+    },
+    {
+      text: "{ verbose: false }",
+      symbol: "Options",
+      typeArguments: [],
+      fields: [{ name: "verbose", kind: "boolean", type: "boolean", value: false }],
+    },
+    {
+      text: `({
+      name,
+      signals: Array<Signal>(),
+      commands: Array<Command>(),
+      token: 7,
+    })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { name: "name", kind: "other", type: "String" },
+        { name: "signals", kind: "other", type: "Array<Signal>" },
+        { name: "commands", kind: "other", type: "Array<Command>" },
+      ],
+    },
+  ]);
+}, 300_000);
+
 test("builds C export libraries through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const cExportProject = resolve(

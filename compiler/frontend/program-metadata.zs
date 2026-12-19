@@ -10,6 +10,7 @@ import {
   ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleGraph,
+  ModuleStructLiteralResolution,
   ModuleSymbol,
   ModuleTypeSignature,
 } from "./semantic-model.zs";
@@ -310,14 +311,23 @@ function resolutionTargetsPublicMember(
   return true;
 }
 
+// A call argument, or a struct literal field when `name` is set: literal
+// values are kept; anything else keeps only its checked type.
 function appendArgument(
   inout output: TextBuffer,
   in tree: ExpressionTree,
   nodeIndex: usize,
+  in name: String,
   in typeName: String
 ): void {
   const node = view tree.nodes[nodeIndex];
-  output.append("{\"kind\":");
+  output.append("{");
+  if (name.byteLength > 0) {
+    output.append("\"name\":");
+    appendQuoted(inout output, name);
+    output.append(",");
+  }
+  output.append("\"kind\":");
   if (node.kind == ExpressionKind.stringExpression) {
     appendQuoted(inout output, "string");
     output.append(",\"type\":");
@@ -349,24 +359,103 @@ function appendArgument(
   output.append("}");
 }
 
-// A resolved call's argument evidence and where the call ends.
+// A resolved call's argument evidence, or a struct literal's field evidence,
+// and where the call or literal ends.
 struct CallSyntax {
   arguments: String;
   end: usize;
 }
 
+// The site metadata reads: a call, whose arguments take their parameter
+// types, or a struct literal, whose written entries take their checked
+// types and list only fields seen outside the struct's module.
+struct MetadataSite {
+  offset: usize;
+  types: Array<String>;
+  structLiteral: boolean = false;
+  publicFields: Array<String> = Array<String>();
+}
+
+function structLiteralFields(
+  in tree: ExpressionTree,
+  objectIndex: usize,
+  in site: MetadataSite
+): String {
+  const object = view tree.nodes[objectIndex];
+  let output = TextBuffer();
+  output.append("[");
+  let emitted: usize = 0;
+  let entry: usize = 0;
+  while (entry < object.children.length && entry < object.labels.length) {
+    let typeName = "";
+    if (entry < site.types.length) typeName = copy site.types[entry];
+    let listed = false;
+    for (const field of site.publicFields) {
+      if (field == object.labels[entry]) listed = true;
+    }
+    if (object.labels[entry] == "...") {
+      if (emitted > 0) output.append(",");
+      output.append("{\"kind\":\"spread\",\"type\":");
+      appendTypeName(inout output, typeName);
+      output.append("}");
+      emitted = emitted + 1;
+    } else if (listed) {
+      if (emitted > 0) output.append(",");
+      appendArgument(
+        inout output,
+        tree,
+        object.children[entry],
+        object.labels[entry],
+        typeName
+      );
+      emitted = emitted + 1;
+    }
+    entry = entry + 1;
+  }
+  output.append("]");
+  return output.finish();
+}
+
+// A struct literal is anchored at the `(` of a named `Type({ ... })`, or at
+// the `{` of a literal whose type comes from its context.
+function structLiteralInTree(
+  in tree: ExpressionTree,
+  in site: MetadataSite
+): Option<CallSyntax> {
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    const node = view tree.nodes[index];
+    if (node.offset == site.offset) {
+      if (node.kind == ExpressionKind.objectExpression) {
+        return Option.some(CallSyntax({
+          arguments: structLiteralFields(tree, index, site),
+          end: node.endOffset,
+        }));
+      }
+      if (node.kind == ExpressionKind.callExpression && node.children.length == 2) {
+        return Option.some(CallSyntax({
+          arguments: structLiteralFields(tree, node.children[1], site),
+          end: node.endOffset,
+        }));
+      }
+    }
+    index = index + 1;
+  }
+  return Option<CallSyntax>.none;
+}
+
 function callArgumentsInTree(
   in tree: ExpressionTree,
-  offset: usize,
-  in parameterTypes: Array<String>
+  in site: MetadataSite
 ): Option<CallSyntax> {
+  if (site.structLiteral) return structLiteralInTree(tree, site);
   for (const node of tree.nodes) {
     if (
       (
         node.kind != ExpressionKind.callExpression
         && node.kind != ExpressionKind.newExpression
       )
-      || node.offset != offset
+      || node.offset != site.offset
     ) continue;
     let output = TextBuffer();
     output.append("[");
@@ -378,13 +467,14 @@ function callArgumentsInTree(
       if (childIndex > firstArgument) output.append(",");
       let typeName = "";
       const parameterIndex = childIndex - firstArgument;
-      if (parameterIndex < parameterTypes.length) {
-        typeName = copy parameterTypes[parameterIndex];
+      if (parameterIndex < site.types.length) {
+        typeName = copy site.types[parameterIndex];
       }
       appendArgument(
         inout output,
         tree,
         node.children[childIndex],
+        "",
         typeName
       );
       childIndex = childIndex + 1;
@@ -397,24 +487,22 @@ function callArgumentsInTree(
 
 function callArgumentsInSyntax(
   in syntax: ExpressionSyntax,
-  offset: usize,
-  in parameterTypes: Array<String>
+  in site: MetadataSite
 ): Option<CallSyntax> {
   return match (in syntax.tree) {
-    some(tree) => callArgumentsInTree(tree, offset, parameterTypes);
+    some(tree) => callArgumentsInTree(tree, site);
     none => Option<CallSyntax>.none;
   };
 }
 
 function callArgumentsInStatements(
   in arena: StatementArena,
-  offset: usize,
-  in parameterTypes: Array<String>
+  in site: MetadataSite
 ): Option<CallSyntax> {
   for (const statement of arena.nodes) {
     match (in statement.expression) {
       some(expression) => match (
-        callArgumentsInSyntax(expression, offset, parameterTypes)
+        callArgumentsInSyntax(expression, site)
       ) {
         some(arguments) => return Option.some(arguments);
         none => {}
@@ -423,7 +511,7 @@ function callArgumentsInStatements(
     }
     match (in statement.secondExpression) {
       some(expression) => match (
-        callArgumentsInSyntax(expression, offset, parameterTypes)
+        callArgumentsInSyntax(expression, site)
       ) {
         some(arguments) => return Option.some(arguments);
         none => {}
@@ -436,17 +524,16 @@ function callArgumentsInStatements(
 
 function callArgumentsInProgram(
   in program: Program,
-  offset: usize,
-  in parameterTypes: Array<String>
+  in site: MetadataSite
 ): Option<CallSyntax> {
   for (const constant of program.constants) {
-    match (callArgumentsInSyntax(constant.initializer, offset, parameterTypes)) {
+    match (callArgumentsInSyntax(constant.initializer, site)) {
       some(arguments) => return Option.some(arguments);
       none => {}
     }
   }
   for (const declaration of program.functions) {
-    match (callArgumentsInStatements(declaration.body, offset, parameterTypes)) {
+    match (callArgumentsInStatements(declaration.body, site)) {
       some(arguments) => return Option.some(arguments);
       none => {}
     }
@@ -454,13 +541,13 @@ function callArgumentsInProgram(
   for (const aggregate of program.aggregates) {
     for (const field of aggregate.fields) {
       match (in field.defaultValue) {
-        some(value) => match (callArgumentsInSyntax(value, offset, parameterTypes)) {
+        some(value) => match (callArgumentsInSyntax(value, site)) {
           some(arguments) => return Option.some(arguments);
           none => {}
         }
         none => {}
       }
-      match (callArgumentsInStatements(field.defaultStatements, offset, parameterTypes)) {
+      match (callArgumentsInStatements(field.defaultStatements, site)) {
         some(arguments) => return Option.some(arguments);
         none => {}
       }
@@ -469,8 +556,7 @@ function callArgumentsInProgram(
       some(constructorDeclaration) => match (
         callArgumentsInStatements(
           constructorDeclaration.body,
-          offset,
-          parameterTypes
+          site
         )
       ) {
         some(arguments) => return Option.some(arguments);
@@ -479,14 +565,14 @@ function callArgumentsInProgram(
       none => {}
     }
     for (const method of aggregate.methods) {
-      match (callArgumentsInStatements(method.body, offset, parameterTypes)) {
+      match (callArgumentsInStatements(method.body, site)) {
         some(arguments) => return Option.some(arguments);
         none => {}
       }
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => match (
-        callArgumentsInStatements(deinitializer.body, offset, parameterTypes)
+        callArgumentsInStatements(deinitializer.body, site)
       ) {
         some(arguments) => return Option.some(arguments);
         none => {}
@@ -507,8 +593,10 @@ function appendCall(
   const call = match (
     callArgumentsInProgram(
       module.program,
-      resolution.offset,
-      resolution.parameterTypes
+      MetadataSite({
+        offset: resolution.offset,
+        types: copy resolution.parameterTypes,
+      })
     )
   ) {
     some(found) => found;
@@ -540,6 +628,47 @@ function appendCall(
   appendNullableTypeName(inout output, resolution.errorType);
   output.append(",\"arguments\":");
   output.append(call.arguments);
+  output.append("}");
+}
+
+function appendStructLiteral(
+  inout output: TextBuffer,
+  in module: ParsedModule,
+  in targetPath: String,
+  in targetSymbol: ModuleSymbol,
+  in literal: ModuleStructLiteralResolution
+): void throws String {
+  let publicFields = Array<String>();
+  match (in targetSymbol.typeSignature) {
+    some(signature) => {
+      for (const field of signature.fields) {
+        if (field.visibility == "public") publicFields.push(copy field.name);
+      }
+    }
+    none => {}
+  }
+  const found = match (
+    callArgumentsInProgram(
+      module.program,
+      MetadataSite({
+        offset: literal.offset,
+        types: copy literal.entryTypes,
+        structLiteral: true,
+        publicFields,
+      })
+    )
+  ) {
+    some(syntax) => syntax;
+    none => throw `program metadata could not find struct literal "${targetSymbol.name}" at ${module.path}:${literal.line}:${literal.column}`;
+  };
+  output.append(`{"offset":${literal.offset},"end":${found.end},"line":${literal.line},"column":${literal.column},"target":{"module":`);
+  appendQuoted(inout output, targetPath);
+  output.append(",\"symbol\":");
+  appendQuoted(inout output, targetSymbol.name);
+  output.append(",\"kind\":\"struct\"},\"typeArguments\":");
+  appendTypeNameArray(inout output, literal.typeArguments);
+  output.append(",\"fields\":");
+  output.append(found.arguments);
   output.append("}");
 }
 
@@ -593,6 +722,47 @@ export function emitProgramMetadata(
         resolution
       );
       emittedCalls = emittedCalls + 1;
+    }
+    output.append("],\"structLiterals\":[");
+    // In source order, once per site: an outer literal is checked after
+    // the literals inside it.
+    const literals = view resolved.semanticEvidence.structLiterals;
+    let order = Array<usize>();
+    let literalIndex: usize = 0;
+    while (literalIndex < literals.length) {
+      const offset = literals[literalIndex].offset;
+      let position = order.length;
+      while (position > 0 && literals[order[position - 1]].offset > offset) {
+        position = position - 1;
+      }
+      if (position == 0 || literals[order[position - 1]].offset != offset) {
+        order.push(literalIndex);
+        let shift = order.length - 1;
+        while (shift > position) {
+          order[shift] = order[shift - 1];
+          shift = shift - 1;
+        }
+        order[position] = literalIndex;
+      }
+      literalIndex = literalIndex + 1;
+    }
+    let emittedLiterals: usize = 0;
+    for (const index of order) {
+      const literal = view literals[index];
+      if (literal.targetModuleIndex >= graph.modules.length) continue;
+      const targetModule = view graph.modules[literal.targetModuleIndex];
+      if (literal.targetSymbolIndex >= targetModule.symbols.length) continue;
+      const targetSymbol = view targetModule.symbols[literal.targetSymbolIndex];
+      if (!targetSymbol.exported) continue;
+      if (emittedLiterals > 0) output.append(",");
+      try appendStructLiteral(
+        inout output,
+        parsed,
+        targetModule.path,
+        targetSymbol,
+        literal
+      );
+      emittedLiterals = emittedLiterals + 1;
     }
     output.append("]}");
     moduleIndex = moduleIndex + 1;

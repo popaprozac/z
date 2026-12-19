@@ -141,10 +141,26 @@ export struct ModuleOptionalAccessType {
   typeName: String;
 }
 
+// A checked `Type({ ... })` literal of a struct, by the offset of its `(`.
+// Program metadata reports these sites; nothing else reads them.
+export struct ModuleStructLiteralResolution {
+  offset: usize;
+  line: usize;
+  column: usize;
+  targetModuleIndex: usize;
+  targetSymbolIndex: usize;
+  typeArguments: Array<String>;
+  // Each written entry's checked type, in source order: a field's type, or
+  // the source type of a leading spread.
+  entryTypes: Array<String>;
+}
+
 export struct ModuleSemanticEvidence {
   callResolutions: Array<ModuleCallResolution>;
   // Derived lookup state; callResolutions remains the protocol truth.
   callResolutionIndices: Map<usize, usize> = Map<usize, usize>();
+  structLiterals: Array<ModuleStructLiteralResolution> =
+    Array<ModuleStructLiteralResolution>();
   bindingResolutions: Array<ModuleBindingResolution>;
   expressionResolutions: Array<ModuleExpressionResolution>;
   matchSubjectTypes: Array<ModuleMatchSubjectType> = Array<ModuleMatchSubjectType>();
