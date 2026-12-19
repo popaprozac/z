@@ -566,7 +566,26 @@ while empty and open. The receiver conversion consumes `Receiver<T>` so receive
 authority stays unique. These operations do not suspend a task and should not
 run on an executor thread that must remain responsive.
 
-Only `Channel<T>.bounded(capacity)` is implemented. The explicit
+A synchronous callback (an Objective-C completion block, a C callback, or a
+`thread.spawn` worker) that hands one value to a task uses a oneshot channel
+instead of a `.sync()` endpoint:
+
+```z
+const { sender, receiver } = Channel<i64>.oneshot();
+AppKit.NSOperationQueue.mainQueue.addOperationWithBlock(move (): void => {
+  const sent = attempt sender.send(42);
+});
+const answer = await receiver.receive();
+```
+
+`OneshotSender<T>` is shareable, and its `send(value): void throws
+ChannelClosed<T>` never blocks or suspends. The first successful send closes the
+channel. A second send, or a send after the receiver is dropped, fails with
+`ChannelClosed<T>`, which owns the value; an owned value needs `move`. The
+receiver is an ordinary `Receiver<T>`: `receive()` returns the value and then
+`Option.none`, or `Option.none` once every sender is dropped without sending.
+
+Only `Channel<T>.bounded(capacity)` and `Channel<T>.oneshot()` are implemented. The explicit
 `Channel<T>.unbounded()` spelling is reserved for a later storage tier; omitted
 capacity will not mean unbounded. Zero-capacity rendezvous, channel selection,
 timeouts, concurrent receive loans, and conversion back from synchronous
