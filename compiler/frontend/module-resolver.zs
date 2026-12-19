@@ -11389,7 +11389,7 @@ function inferExpressionNodeKind(
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          "instanceof expects an imported Objective-C class on the right",
+          "instanceof expects an imported Objective-C class or a Z class that extends one on the right",
           tree.nodes[children[1]].line,
           tree.nodes[children[1]].column
         );
