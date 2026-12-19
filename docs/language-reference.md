@@ -536,7 +536,9 @@ asynchronous sending endpoint; `Receiver<T>` is the unique asynchronous
 receiving endpoint. An owned message requires `move`. A full bounded channel
 suspends `send` without blocking its executor, and waiting sends take freed
 slots in the order they started waiting. `task sender.send(move job)` starts
-the send as its own child task. An open empty channel suspends `receive`.
+the send as its own child task, which counts as a sender until it completes:
+it keeps the channel open after the last `Sender` is dropped. An open empty
+channel suspends `receive`.
 Closing the channel (`close()` or dropping the last sender) or dropping the
 receiver fails each waiting send with `ChannelClosed<T>`. Buffered messages
 remain receivable, and `receive()` returns `Option.none` after the closed
@@ -566,7 +568,9 @@ const next = syncReceiver.receive();
 ```
 
 `SyncSender<T>.send` blocks while full and `SyncReceiver<T>.receive` blocks
-while empty and open. The receiver conversion consumes `Receiver<T>` so receive
+while empty and open. A blocked `SyncSender<T>.send` waits in line with the
+channel's asynchronous sends: whichever started waiting first gets the next
+free slot. The receiver conversion consumes `Receiver<T>` so receive
 authority stays unique. These operations do not suspend a task and should not
 run on an executor thread that must remain responsive.
 
