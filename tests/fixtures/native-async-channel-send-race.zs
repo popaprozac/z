@@ -1,5 +1,5 @@
 import console from "std/console";
-import { Channel, ChannelClosed, Sender, SyncReceiver, SyncSender } from "std/channel";
+import { Channel, ChannelClosed, Receiver, Sender, SyncReceiver, SyncSender } from "std/channel";
 import { scheduler } from "std/async";
 import { thread } from "std/thread";
 import { sleep } from "std/time";
@@ -10,6 +10,8 @@ import { sleep } from "std/time";
 // cancelled send's value at most once, and the producers never see the
 // channel closed. Then the worker's receive frees a slot for a waiting send
 // that main cancels before it can use it, and the send behind it gets it.
+// Last, two producers keep the channel full while a worker's blocking sends
+// wait in line with them, so neither kind starves the other.
 
 class Outbox {
   sender: Sender<i32>;
@@ -155,8 +157,83 @@ async function produceWhileCancelling(): i32 {
   return tally.count == 3000 && tally.total == 4501500 && tally.extra <= attempts && outbox.failures == 0 ? 0 : 1;
 }
 
+async function produceUntilClosed(sender: Sender<i32>, first: i32): void {
+  let value = first;
+  while (true) {
+    match (attempt await sender.send(value)) {
+      success => value = value + 1;
+      failure(_) => break;
+    }
+  }
+}
+
+// Sends each round number the gate carries, blocking while the channel is full.
+function sendOnSignal(gate: SyncReceiver<i32>, blocking: SyncSender<i32>): i32 {
+  while (true) {
+    match (gate.receive()) {
+      some(round) => {
+        match (attempt blocking.send(round)) {
+          success => {}
+          failure(_) => return 1;
+        }
+      }
+      none => break;
+    }
+  }
+  return 0;
+}
+
+// How many producer values arrive before this round's blocking send does.
+async function receiveBlockingSend(in gate: SyncSender<i32>, in receiver: Receiver<i32>, round: i32): i32 {
+  const opened = attempt gate.send(round);
+  // Lets the worker start waiting behind the producers' sends.
+  sleep(5);
+  let ahead = 0;
+  while (ahead < 50) {
+    match (await receiver.receive()) {
+      some(value) => {
+        if (value == round) return ahead;
+        ahead = ahead + 1;
+      }
+      none => return 100;
+    }
+  }
+  return ahead;
+}
+
+async function blockingSendsWaitInLine(): i32 {
+  const { sender, receiver } = Channel<i32>.bounded(1);
+  const { sender: gateSender, receiver: gateReceiving } = Channel<i32>.bounded(4);
+  const gate = gateSender.sync();
+  const gateReceiver = gateReceiving.sync();
+  const blocking = sender.sync();
+  const worker = thread.spawn(move (): i32 => sendOnSignal(move gateReceiver, move blocking));
+  const first = task produceUntilClosed(sender, 100000);
+  const second = task produceUntilClosed(sender, 200000);
+  await pause();
+  let most = 0;
+  let round = 1;
+  while (round <= 20) {
+    const ahead = await receiveBlockingSend(gate, receiver, round);
+    if (ahead > most) most = ahead;
+    round = round + 1;
+  }
+  sender.close();
+  await first;
+  await second;
+  gate.close();
+  const joined = await worker;
+  if (most <= 3) {
+    console.log("each blocking send waited behind at most the buffered value and one send per producer");
+  } else {
+    console.log(`a blocking send waited behind ${most} producer values`);
+  }
+  return most <= 3 ? joined : 1;
+}
+
 async function main(): i32 {
   const raced = await produceWhileCancelling();
   const passed = await cancelWokenSends();
-  return raced + passed;
+  const inLine = await blockingSendsWaitInLine();
+  return raced + passed + inLine;
 }

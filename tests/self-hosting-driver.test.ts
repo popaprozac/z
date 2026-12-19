@@ -2312,10 +2312,10 @@ test("awaits channel receives natively", () => {
 test("awaits channel sends natively", () => {
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
   const { driver } = standaloneDriver();
-  // Native only: waiting sends take freed slots in the order they waited, a
-  // send cancelled after a slot was freed for it passes the slot to the next
-  // waiting send or a blocked synchronous one, and dropping the last sender
-  // fails a spawned send, which holds no sender.
+  // Native only: waiting sends, async or blocked synchronous ones, take freed
+  // slots in the order they waited, and a send cancelled after a slot was
+  // freed for it passes the slot to the next one. A spawned send keeps the
+  // channel open until it completes.
   const orderRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-order.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -2324,16 +2324,21 @@ test("awaits channel sends natively", () => {
     "received zero", "received one", "received two", "received three", "received four",
     "received zero", "received two", "received none",
     "received zero", "received blocked",
-    "received zero", "received none", "last sender dropped: send returned one", "",
+    "received zero", "received sync", "received async",
+    "received zero", "received async", "received sync",
+    "received zero", "received one", "received none",
+    "received zero", "received none", "",
   ].join("\n"));
-  // Producers and cancelled sends race a worker's blocking receives, and the
-  // worker frees slots for sends main then cancels.
+  // Producers and cancelled sends race a worker's blocking receives, the
+  // worker frees slots for sends main then cancels, and a worker's blocking
+  // sends wait in line with producers that keep the channel full.
   const raceRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-race.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(raceRun.status, 0, raceRun.stderr);
   assert.equal(strip(raceRun.stdout), [
-    "received 3000, total 4501500, failures 0", "after cancelled wakes received 400, cancelled values 0, failures 0", "",
+    "received 3000, total 4501500, failures 0", "after cancelled wakes received 400, cancelled values 0, failures 0",
+    "each blocking send waited behind at most the buffered value and one send per producer", "",
   ].join("\n"));
 }, 600_000);
 
