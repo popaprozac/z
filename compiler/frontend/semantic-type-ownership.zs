@@ -158,7 +158,7 @@ function typeIsThreadShareableInner(
         );
       }
       if (
-        (generic.base == "Sender" || generic.base == "SyncSender")
+        (generic.base == "Sender" || generic.base == "SyncSender" || generic.base == "OneshotSender")
         && generic.arguments.length == 1
       ) {
         // Sender identity is shared, while each message is transferred into
@@ -319,7 +319,7 @@ function typeIsThreadTransferableInner(
         return typeIsThreadShareable(modules, moduleIndex, generic.arguments[0]);
       }
       if (
-        (generic.base == "Sender" || generic.base == "SyncSender")
+        (generic.base == "Sender" || generic.base == "SyncSender" || generic.base == "OneshotSender")
         && generic.arguments.length == 1
       ) return typeIsThreadTransferableInner(
         modules,
@@ -782,7 +782,9 @@ function typeHasCleanupInner(
         || generic.base == "Receiver"
         || generic.base == "SyncSender"
         || generic.base == "SyncReceiver"
+        || generic.base == "OneshotSender"
         || generic.base == "Channel.Endpoints"
+        || generic.base == "Channel.OneshotEndpoints"
       ) {
         return true;
       }
@@ -948,7 +950,7 @@ export function typeIsNativeFormattable(
         generic.base == "Map" || generic.base == "Set" || generic.base == "Task"
         || generic.base == "Weak" || generic.base == "Mutex" || generic.base == "Once"
         || generic.base == "OnceLifetime" || generic.base == "Sender" || generic.base == "Receiver"
-        || generic.base == "SyncSender" || generic.base == "SyncReceiver"
+        || generic.base == "SyncSender" || generic.base == "SyncReceiver" || generic.base == "OneshotSender"
         || generic.base == "Generator" || generic.base == "AsyncGenerator"
       ) return false;
       for (const argument of generic.arguments) {
@@ -1186,7 +1188,7 @@ export function typeHoldsUntransferableEndpoint(
   let arguments = Array<String>();
   match (genericTypeShape(actual)) {
     some(generic) => {
-      if (generic.base == "Sender" || generic.base == "SyncSender"
+      if (generic.base == "Sender" || generic.base == "SyncSender" || generic.base == "OneshotSender"
         || generic.base == "Receiver" || generic.base == "SyncReceiver") {
         return !typeIsThreadTransferable(modules, moduleIndex, actual);
       }
@@ -1305,6 +1307,7 @@ export function typeMovesOnOwnedUse(
     stringStartsWith(managedType, "Weak<")
     || stringStartsWith(transparentManagedType, "Sender<")
     || stringStartsWith(transparentManagedType, "SyncSender<")
+    || stringStartsWith(transparentManagedType, "OneshotSender<")
     || stringStartsWith(transparentManagedType, "__z_native_function:")
   ) return false;
   if (typeIsClassSymbol(modules, moduleIndex, managedType)) return false;
@@ -1341,6 +1344,7 @@ function optionPayloadIsShared(
     stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "OneshotSender<")
     || stringStartsWith(actual, "__z_native_function:")
   ) return true;
   return match (nativeFunctionSignature(actual)) {
@@ -1665,6 +1669,7 @@ export function typeSharesOnAssignment(
     || stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "OneshotSender<")
     || stringStartsWith(actual, "__z_native_function:")
   ) return true;
   match (nativeFunctionSignature(actual)) {
@@ -1717,6 +1722,7 @@ export function typeSupportsExplicitCopy(
     || stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "OneshotSender<")
     || stringStartsWith(actual, "__z_native_function:")
   ) return true;
   match (nativeFunctionSignature(actual)) {
@@ -1735,6 +1741,7 @@ export function typeSupportsExplicitCopy(
     || stringStartsWith(actual, "SyncReceiver<")
     || stringStartsWith(actual, "ChannelClosed<")
     || stringStartsWith(actual, "Channel.Endpoints<")
+    || stringStartsWith(actual, "Channel.OneshotEndpoints<")
   ) return false;
   match (fixedArrayShape(actual)) {
     some(array) => return typeSupportsExplicitCopy(

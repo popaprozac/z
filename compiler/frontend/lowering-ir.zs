@@ -3991,7 +3991,7 @@ function intrinsicChannelType(in kind: String, in payload: LoweredType): Lowered
   const identity = loweredTypeIdentity(payload);
   const storedKind = kind == "Channel" ? "Endpoints" : copy kind;
   return LoweredType({
-    kind: kind == "Closed" || kind == "Endpoints" || kind == "Channel"
+    kind: kind == "Closed" || kind == "Endpoints" || kind == "Channel" || kind == "OneshotEndpoints"
       ? LoweredTypeKind.structType : LoweredTypeKind.channelEndpointType,
     name: channelIdentity(storedKind, identity),
   });
@@ -4155,7 +4155,7 @@ function lowerTypeName(
   }
   if (stringStartsWith(name, "__z_Channel_")) {
     const kind = channelIdentityKind(name);
-    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints"
+    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints" || kind == "OneshotEndpoints"
       ? LoweredTypeKind.structType : LoweredTypeKind.channelEndpointType, name: copy name });
   }
   if (stringStartsWith(name, "Mutex_")) {
@@ -4609,7 +4609,7 @@ function lowerModuleTypeName(
   }
   if (stringStartsWith(name, "__z_Channel_")) {
     const kind = channelIdentityKind(name);
-    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints"
+    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints" || kind == "OneshotEndpoints"
       ? LoweredTypeKind.structType : LoweredTypeKind.channelEndpointType, name: copy name });
   }
   if (stringStartsWith(name, "Mutex_")) {
@@ -17695,6 +17695,11 @@ function lowerExpressionNode(
             const payload = try lowerModuleTypeName(program, importedTypes, shape.arguments[0]);
             const type = intrinsicChannelType(kind, payload);
             let children = Array<usize>();
+            if (kind == "Channel" && method == "oneshot") {
+              const pair = intrinsicChannelType("OneshotEndpoints", payload);
+              return pushExpression(inout output, LoweredExpressionKind.channelOperation,
+                `Z_${pair.name}_oneshot`, Array<usize>(), Array<String>());
+            }
             if (kind == "Channel" && method == "bounded") {
               const capacityInput = tree.nodes[index].children[1];
               const capacity = try lowerExpressionExpected(program, importedTypes, evidence, tree,
@@ -24177,7 +24182,8 @@ function directThrowingCallResult(
       const receiver = tree.nodes[callee].children[0];
       match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiver)) {
         some(name) => match (genericTypeShape(name)) {
-          some(shape) => if (channelTypeKind(program, shape.base) == "SyncSender" && shape.arguments.length == 1) {
+          some(shape) => if ((channelTypeKind(program, shape.base) == "SyncSender"
+            || channelTypeKind(program, shape.base) == "OneshotSender") && shape.arguments.length == 1) {
             return try intrinsicResultDeclaration(program, importedTypes, `Result<void, ChannelClosed<${shape.arguments[0]}>>`);
           }
           none => {}
@@ -38044,6 +38050,19 @@ function collectIntrinsicTypeName(
             inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
           try collectIntrinsicTypeName(program, importedTypes, resultName,
             inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+        }
+        // Only a program that names a oneshot type gets the oneshot pair.
+        const oneshotType = intrinsicChannelType("OneshotEndpoints", valueType);
+        if ((channelKind == "OneshotEndpoints" || channelKind == "OneshotSender")
+          && !containsLoweredStruct(structs, oneshotType.name)) {
+          let oneshotFields = Array<LoweredField>();
+          oneshotFields.push(LoweredField({ name: "sender", type: intrinsicChannelType("OneshotSender", valueType),
+            optionalField: false, borrowedView: false, defaultTarget: "" }));
+          oneshotFields.push(LoweredField({ name: "receiver", type: intrinsicChannelType("Receiver", valueType),
+            optionalField: false, borrowedView: false, defaultTarget: "" }));
+          structs.push(LoweredStruct({ name: copy oneshotType.name, nativeCName: "", fields: move oneshotFields,
+            referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
+            needsDeinit: true, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
         }
       }
       if ((generic.base == "Generator" || generic.base == "AsyncGenerator")

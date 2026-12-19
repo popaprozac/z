@@ -95,8 +95,10 @@ export function isIntrinsicTypeName(in name: String): boolean {
     || name == "Receiver"
     || name == "SyncSender"
     || name == "SyncReceiver"
+    || name == "OneshotSender"
     || name == "ChannelClosed"
-    || name == "Channel.Endpoints";
+    || name == "Channel.Endpoints"
+    || name == "Channel.OneshotEndpoints";
 }
 
 export function qualifiedTypeBase(in name: String): String {

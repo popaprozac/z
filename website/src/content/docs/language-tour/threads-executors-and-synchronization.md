@@ -427,8 +427,29 @@ try syncSender.send(move job);
 const next = syncReceiver.receive();
 ```
 
-Only `Channel<T>.bounded(capacity)` is implemented today, and capacity must be
-greater than zero. `Channel<T>.unbounded()` is reserved as a distinct future
+A synchronous callback, such as an Objective-C completion block, should not
+block on a `SyncSender<T>`. To hand one value to an awaiting task, it sends
+through a oneshot channel instead:
+
+```z
+const { sender, receiver } = Channel<i64>.oneshot();
+AppKit.NSOperationQueue.mainQueue.addOperationWithBlock(move (): void => {
+  const sent = attempt sender.send(42);
+  match (sent) {
+    success => {}
+    failure(_) => console.log("nobody is waiting for the answer");
+  }
+});
+const answer = await receiver.receive();
+```
+
+`OneshotSender<T>.send` never blocks. The first successful send closes the
+channel, so a second send fails with `ChannelClosed<T>` holding its value.
+`receive()` returns the value and then `Option.none`, or `Option.none` once
+every sender is dropped without sending.
+
+`Channel<T>.bounded(capacity)` and `Channel<T>.oneshot()` are implemented
+today, and a bounded capacity must be greater than zero. `Channel<T>.unbounded()` is reserved as a distinct future
 factory so storage policy never changes because an argument was omitted.
 
 :::note[Cost model]

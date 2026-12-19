@@ -397,11 +397,12 @@ export function aggregateFieldShape(
         arguments.push(argument.copyBytes(0, argument.byteLength));
       }
       if (
-        generic.base == "Channel.Endpoints"
+        (generic.base == "Channel.Endpoints" || generic.base == "Channel.OneshotEndpoints")
         && generic.arguments.length == 1
         && (fieldName == "sender" || fieldName == "receiver")
       ) {
-        const endpoint = fieldName == "sender" ? "Sender" : "Receiver";
+        const sender = generic.base == "Channel.Endpoints" ? "Sender" : "OneshotSender";
+        const endpoint = fieldName == "sender" ? sender : "Receiver";
         return Option.some(NativeFieldShape({
           name: fieldName.copyBytes(0, fieldName.byteLength),
           ownerName: ownerType.copyBytes(0, ownerType.byteLength),
