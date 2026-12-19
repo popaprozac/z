@@ -11371,8 +11371,9 @@ function inferExpressionNodeKind(
             if (symbol.kind == ModuleSymbolKind.classSymbol) {
               match (in symbol.typeSignature) {
                 some(signature) => {
-                  targetIsObjectiveCClass =
-                    signature.foreignKind == "objcInterface";
+                  // A Z class that extends an Objective-C class is one too.
+                  targetIsObjectiveCClass = signature.foreignKind == "objcInterface"
+                    || signature.foreignKind == "objcSubclass";
                 }
                 none => {}
               }

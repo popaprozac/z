@@ -4026,6 +4026,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `instanceof` narrows a local stored as a typed superclass. Stage 0
       // emits the read uncast, which clang rejects.
       ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // `instanceof` naming a Z class that extends an Objective-C class, which
+      // the resolver refused: false for a plain NSView or a sibling class,
+      // true for the class, and the narrowed binding calls its Z methods.
+      ["tests/fixtures/native-objc-instanceof-subclasses.zs", [
+        "panel 1, view, toggle 3, button", "panel 1, none, none", "true false false true false true false", "",
+      ].join("\n")],
       // The same narrowing through a closure's capture, and a captured `let`
       // a closure assigns. The capture was passed as the storage's class
       // where the closure took the proved one, a narrowed read through it
