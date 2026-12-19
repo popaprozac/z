@@ -4024,6 +4024,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // captured state: its `.zd` contract names no context parameter.
   if (process.platform === "darwin") {
     for (const [fixture, expected] of [
+      // NSData.copy borrows an Array<u8> (stored, `in`, a field) and a fixed
+      // byte array as its Slice<u8>; native passed the Array, which clang refused.
+      ["tests/fixtures/native-objc-data-copy-arrays.zs",
+        "array 3 param 3 field 4\nfixed 2 slice 2 kept 3\nsame true false\n"],
       ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
       ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
       ["tests/fixtures/objc-block-runtime-entry.zs", ""],
@@ -4126,10 +4130,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "stored=héllo empty=[]", "temporary=héllo wörld property=HÉLLO", "narrowed=maybe",
         "count=3 héllo/HÉLLO! ok=true ratio=0.5", "total=9890 closure=HÉLLO", "",
       ].join("\n")],
-      // NSData.copy borrows an Array<u8> (stored, `in`, a field) and a fixed
-      // byte array as its Slice<u8>; native passed the Array, which clang refused.
-      ["tests/fixtures/native-objc-data-copy-arrays.zs",
-        "array 3 param 3 field 4\nfixed 2 slice 2 kept 3\nsame true false\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
