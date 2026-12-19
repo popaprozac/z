@@ -1470,11 +1470,11 @@ class TableController implements AppKit.NSTableViewDataSource {
 ```
 
 The selector is declaration evidence, not a stringly typed runtime lookup. The
-compiler verifies that it belongs to an implemented protocol and checks its
-parameters and result against Clang's SDK declaration. Protocol callbacks are
-synchronous and non-throwing in the first tier. The editor offers
-unimplemented selectors as complete method scaffolds and identifies required
-versus optional requirements.
+compiler verifies that it belongs to an implemented protocol, or to a protocol
+that one extends, and checks its parameters and result against Clang's SDK
+declaration. Protocol callbacks are synchronous and non-throwing in the first
+tier. The editor offers unimplemented selectors as complete method scaffolds
+and identifies required versus optional requirements.
 
 An Objective-C protocol-qualified callback parameter uses the imported
 protocol as its Z type:
@@ -5730,7 +5730,9 @@ configuration.setURLSchemeHandler(adapter, forURLScheme: "zapp");
 ```
 
 The controller must be a stored Z class implementing the exact imported
-protocol. The result has the nominal type
+protocol. The adapter also answers the methods that protocol inherits: an
+`NSTextViewDelegate` adapter conforms to `NSTextDelegate` and receives
+`textDidChange:`. The result has the nominal type
 `objc.Adapter<WebKit.WKURLSchemeHandler>` and may be kept in an ARC class field.
 Its native representation is the direct `id<WKURLSchemeHandler>` reference:
 the generated `NSObject` adapter retains the Z controller, and normal ARC

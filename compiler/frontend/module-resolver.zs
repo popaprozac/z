@@ -249,6 +249,7 @@ import {
   iteratorNextConformance,
   inferredTypeSymbolLocation,
   isUnresolvedExternalType,
+  objcProtocolChain,
   typeIsZTrait,
   typeSymbolLocation,
   weakTargetTypeSupported,
@@ -316,6 +317,7 @@ import {
   ModuleMatchSubjectType,
   ModuleOptionalAccessType,
   ModuleClosureCaptures,
+  ModuleClosureScope,
   ModuleDefaultArguments,
   ModuleObjCProtocolMethodResolution,
   ModuleObjCAdapterResolution,
@@ -1350,6 +1352,36 @@ function recordClosureCaptures(
     index = index + 1;
   }
   evidence.closureCaptures.push(ModuleClosureCaptures({ offset, names: copy captures }));
+}
+
+function recordClosureScope(
+  in tree: ExpressionTree,
+  index: usize,
+  in parameterTypes: Array<String>,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  let parameterNames = Array<String>();
+  for (const child of tree.nodes[index].children) {
+    if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) {
+      parameterNames.push(copy tree.nodes[child].value);
+    }
+  }
+  const entry = ModuleClosureScope({
+    offset: tree.nodes[index].offset,
+    endOffset: tree.nodes[index].endOffset,
+    parameterNames,
+    parameterTypes: copy parameterTypes,
+  });
+  let existing: usize = 0;
+  while (existing < evidence.closureScopes.length) {
+    if (evidence.closureScopes[existing].offset == entry.offset) break;
+    existing = existing + 1;
+  }
+  if (existing < evidence.closureScopes.length) {
+    evidence.closureScopes[existing] = move entry;
+  } else {
+    evidence.closureScopes.push(move entry);
+  }
 }
 
 function closureCaptureNames(
@@ -4742,110 +4774,9 @@ function inferObjCRegistration(
   let protocolNativeNames = Array<String>();
   let protocolMethods = Array<ModuleObjCProtocolMethodResolution>();
   for (const protocol of add.method.objectiveCParameterProtocols) {
-    const protocolLocation = match (typeSymbolLocation(
-      modules,
-      moduleIndex,
-      protocol.protocolName
-    )) {
-      some(location) => location;
-      none => throw objcRegistrationError(
-        module,
-        tree,
-        handlerNode,
-        `objc.register lost Objective-C protocol metadata for ${protocol.protocolName}`
-      );
-    };
-    const protocolSymbol = view modules[protocolLocation.moduleIndex].symbols[
-      protocolLocation.symbolIndex
-    ];
-    match (in protocolSymbol.typeSignature) {
-      some(protocolSignature) => {
-        let protocolNativeName = protocolSymbol.importedName.copyBytes(
-          0,
-          protocolSymbol.importedName.byteLength
-        );
-        if (protocolSignature.foreignNativeName.byteLength > 0) {
-          protocolNativeName = protocolSignature.foreignNativeName.copyBytes(
-            0,
-            protocolSignature.foreignNativeName.byteLength
-          );
-        }
-        let protocolAlreadyPresent = false;
-        for (const existing of protocolNativeNames) {
-          if (existing == protocolNativeName) protocolAlreadyPresent = true;
-        }
-        if (!protocolAlreadyPresent) protocolNativeNames.push(
-          protocolNativeName.copyBytes(0, protocolNativeName.byteLength)
-        );
-        for (const requirement of protocolSignature.methods) {
-          if (
-            requirement.staticMethod
-            || requirement.objectiveCSelector.byteLength == 0
-          ) continue;
-          let targetName = "";
-          match (in modules[handlerLocation.moduleIndex].symbols[
-            handlerLocation.symbolIndex
-          ].typeSignature) {
-            some(handlerSignature) => {
-              for (const method of handlerSignature.methods) {
-                if (
-                  !method.staticMethod
-                  && (
-                    method.objectiveCImplementationSelector
-                      == requirement.objectiveCSelector
-                    || (
-                      method.objectiveCImplementationSelector.byteLength == 0
-                      && method.name == requirement.name
-                    )
-                  )
-                ) {
-                  targetName = method.name.copyBytes(0, method.name.byteLength);
-                }
-              }
-            }
-            none => {}
-          }
-          if (targetName.byteLength == 0) {
-            if (requirement.objectiveCRequired) throw objcRegistrationError(
-              module,
-              tree,
-              handlerNode,
-              `${handlerType} does not provide Objective-C protocol method ${requirement.name}`
-            );
-            continue;
-          }
-          let nativeParameterTypes = Array<String>();
-          for (const nativeType of requirement.objectiveCParameterNativeTypes) {
-            nativeParameterTypes.push(nativeType.copyBytes(
-              0,
-              nativeType.byteLength
-            ));
-          }
-          protocolMethods.push(ModuleObjCProtocolMethodResolution({
-            protocolNativeName: protocolNativeName.copyBytes(
-              0,
-              protocolNativeName.byteLength
-            ),
-            targetName,
-            selector: requirement.objectiveCSelector.copyBytes(
-              0,
-              requirement.objectiveCSelector.byteLength
-            ),
-            nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
-              0,
-              requirement.objectiveCNativeReturnType.byteLength
-            ),
-            nativeParameterTypes,
-          }));
-        }
-      }
-      none => throw objcRegistrationError(
-        module,
-        tree,
-        handlerNode,
-        `objc.register lost Objective-C protocol metadata for ${protocol.protocolName}`
-      );
-    }
+    try appendObjCProtocolAdapterPlan(module, modules, moduleIndex, tree, handlerNode, handlerNode,
+      handlerType, handlerLocation, protocol.protocolName, "objc.register", "Z0812",
+      inout protocolNativeNames, inout protocolMethods);
   }
   let addParameterNativeTypes = Array<String>();
   for (const nativeType of add.method.objectiveCParameterNativeTypes) {
@@ -4890,8 +4821,9 @@ function inferObjCRegistration(
 }
 
 // The methods a Z class's generated Objective-C adapter forwards for one
-// imported protocol, appended with that protocol's native name. objc.adapt
-// and objc.bind share it; `operation` and `code` name the caller.
+// imported protocol and the protocols it extends, appended with that
+// protocol's native name. objc.adapt, objc.bind, and objc.register share it;
+// `operation` and `code` name the caller.
 function appendObjCProtocolAdapterPlan(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -4943,61 +4875,6 @@ function appendObjCProtocolAdapterPlan(
           protocolSignature.foreignNativeName.byteLength
         );
       }
-      for (const requirement of protocolSignature.methods) {
-        if (
-          requirement.staticMethod
-          || requirement.objectiveCSelector.byteLength == 0
-        ) continue;
-        let targetName = "";
-        match (in modules[ownerLocation.moduleIndex].symbols[
-          ownerLocation.symbolIndex
-        ].typeSignature) {
-          some(ownerSignature) => {
-            for (const method of ownerSignature.methods) {
-              if (
-                !method.staticMethod
-                && (
-                  method.objectiveCImplementationSelector
-                    == requirement.objectiveCSelector
-                  || (
-                    method.objectiveCImplementationSelector.byteLength == 0
-                    && method.name == requirement.name
-                  )
-                )
-              ) targetName = method.name.copyBytes(0, method.name.byteLength);
-            }
-          }
-          none => {}
-        }
-        if (targetName.byteLength == 0) {
-          if (requirement.objectiveCRequired) throw objcCodedError(module, tree, ownerNode, code, `${ownerType} does not provide Objective-C protocol method ${requirement.name}`
-          );
-          continue;
-        }
-        let nativeParameterTypes = Array<String>();
-        for (const nativeType of requirement.objectiveCParameterNativeTypes) {
-          nativeParameterTypes.push(nativeType.copyBytes(
-            0,
-            nativeType.byteLength
-          ));
-        }
-        protocolMethods.push(ModuleObjCProtocolMethodResolution({
-          protocolNativeName: protocolNativeName.copyBytes(
-            0,
-            protocolNativeName.byteLength
-          ),
-          targetName,
-          selector: requirement.objectiveCSelector.copyBytes(
-            0,
-            requirement.objectiveCSelector.byteLength
-          ),
-          nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
-            0,
-            requirement.objectiveCNativeReturnType.byteLength
-          ),
-          nativeParameterTypes,
-        }));
-      }
     }
     none => {}
   }
@@ -5005,6 +4882,77 @@ function appendObjCProtocolAdapterPlan(
   );
   if (!protocolMetadataValid) throw objcCodedError(module, tree, protocolNode, code, `${operation} requires an imported Objective-C protocol, found ${protocolType}`
   );
+  const chain = objcProtocolChain(modules, protocolLocation);
+  for (const declaring of chain) {
+    const declaringSymbol = view modules[declaring.moduleIndex].symbols[declaring.symbolIndex];
+    match (in declaringSymbol.typeSignature) {
+      some(declaringSignature) => {
+        for (const requirement of declaringSignature.methods) {
+          if (
+            requirement.staticMethod
+            || requirement.objectiveCSelector.byteLength == 0
+          ) continue;
+          // A selector already answered for an earlier protocol, or nearer in
+          // this chain, is forwarded once.
+          let answered = false;
+          for (const known of protocolMethods) {
+            if (known.selector == requirement.objectiveCSelector) answered = true;
+          }
+          if (answered) continue;
+          let targetName = "";
+          match (in modules[ownerLocation.moduleIndex].symbols[
+            ownerLocation.symbolIndex
+          ].typeSignature) {
+            some(ownerSignature) => {
+              for (const method of ownerSignature.methods) {
+                if (
+                  !method.staticMethod
+                  && (
+                    method.objectiveCImplementationSelector
+                      == requirement.objectiveCSelector
+                    || (
+                      method.objectiveCImplementationSelector.byteLength == 0
+                      && method.name == requirement.name
+                    )
+                  )
+                ) targetName = method.name.copyBytes(0, method.name.byteLength);
+              }
+            }
+            none => {}
+          }
+          if (targetName.byteLength == 0) {
+            if (requirement.objectiveCRequired) throw objcCodedError(module, tree, ownerNode, code, `${ownerType} does not provide Objective-C protocol method ${requirement.name}`
+            );
+            continue;
+          }
+          let nativeParameterTypes = Array<String>();
+          for (const nativeType of requirement.objectiveCParameterNativeTypes) {
+            nativeParameterTypes.push(nativeType.copyBytes(
+              0,
+              nativeType.byteLength
+            ));
+          }
+          protocolMethods.push(ModuleObjCProtocolMethodResolution({
+            protocolNativeName: copy declaringSymbol.importedName,
+            targetName,
+            selector: requirement.objectiveCSelector.copyBytes(
+              0,
+              requirement.objectiveCSelector.byteLength
+            ),
+            nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
+              0,
+              requirement.objectiveCNativeReturnType.byteLength
+            ),
+            nativeParameterTypes,
+          }));
+        }
+      }
+      none => {}
+    }
+  }
+  for (const existing of protocolNativeNames) {
+    if (existing == protocolNativeName) return;
+  }
   protocolNativeNames.push(move protocolNativeName);
 }
 
@@ -12630,6 +12578,7 @@ function inferExpressionNodeKind(
       }
       parameterIndex = parameterIndex + 1;
     }
+    recordClosureScope(tree, index, closureSignature.parameterTypes, inout evidence);
     addValueBinding(inout closureBindings, "__z_native_function_name", "closure");
     const closureSelectBinding = loopSelectTypeBindingName();
     const noSelectTarget = closedSelectTarget();

@@ -2952,6 +2952,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A closure's function-typed parameter passed on to a named function is
     // that local, not a module function (native stopped with an internal error).
     ["native-closure-parameter-function-values", "7 7! 7 7 7 5 9 8 7 1\n"],
+    // A closure's parameters and locals are scoped to it: a sibling closure,
+    // the enclosing function, and module names never type them, nor they
+    // those (native emitted C that called a function value directly).
+    ["native-closure-parameter-shadowing", "2 1 10 8 outer\n4 6 30 30 4\n6 p 16 s\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
@@ -4105,10 +4109,21 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "cleared 5 -1 1", "replaced 5 6 7 3", "matches 8 8 8 8 true 1", "protocol 9 9 9 1", "kept 9 9 1",
         "after 0", "",
       ].join("\n")],
+      // objc.adapt answers the methods a protocol inherits from the protocols
+      // it extends, and conforms to them; only the child's own were forwarded.
+      ["tests/fixtures/native-objc-inherited-protocol.zs", "answers 7\ndrive 4209\nchanges 5 kept 1 value 9\n"],
       // `??` on a nullable NSString gives the string, or the fallback for nil,
       // and on an Option of an Objective-C object it shares the payload.
       ["tests/fixtures/native-objc-nullish-fallback.zs",
         "Hello guest and ada\nnames ada nobody\navatar true false true false false true false true\n"],
+      // A generic Z class or struct over an imported Objective-C class or a
+      // Z subclass of one, stored, passed, returned, and replaced. Lowering
+      // took the argument for a Z class of its name, which clang refused.
+      // The counts are the tracked objects alive.
+      ["tests/fixtures/native-objc-generic-arguments.zs", [
+        "imported 1 2 2", "subclasses 6 12 3 2", "collections 2 37 4", "passes 18 30 9 10 2", "moved 30",
+        "replaces 11 12 14 3", "returned 15 true 1", "appkit 20 30 true", "after 0", "",
+      ].join("\n")],
       // A non-null NSString template part is its UTF-8 bytes, stored, a
       // message result, narrowed, and among other values, as in Stage 0.
       ["tests/fixtures/native-objc-string-templates.zs", [
@@ -4342,6 +4357,26 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(unsafeBind.status, 1, unsafeBind.stderr);
     assert.match(unsafeBind.stderr,
       /:7:\d+: error\[Z0810\]: objc\.bind currently requires a zeroing weak protocol property; ZUnsafeBindingOwner\.delegate is unsafeUnretained/);
+    // An `as` selector no implemented protocol, nor one it extends, declares
+    // would never be called; one the parent protocol declares is accepted.
+    const strayHeader = resolve(projectRoot, "tests/fixtures/native-objc-inherited-protocol.h");
+    for (const [selector, status] of [["notAProtocolSelector:", 1], ["measure:", 0]] as const) {
+      writeFileSync(bindReject, [
+        `import native from "${strayHeader}";`,
+        "class Stray implements native.ZInheritedChild {",
+        '  function scaled(value: i32): i32 as "scaled:" { return value; }',
+        `  function extra(in note: native.ZInheritedNote): i32 as "${selector}" { return 0; }`,
+        "}",
+        "function main(): i32 { return 0; }",
+        "",
+      ].join("\n"));
+      const stray = spawnSync(driver, ["check", bindReject], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(stray.status, status, stray.stderr);
+      if (status === 1) assert.match(stray.stderr,
+        /:4:3: error\[Z0810\]: selector "notAProtocolSelector:" is not declared by an implemented Objective-C protocol/);
+    }
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {

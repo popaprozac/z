@@ -101,6 +101,16 @@ export struct ModuleClosureCaptures {
   names: Array<String>;
 }
 
+// A checked closure: where it starts and its body ends, and its parameters'
+// names and checked types. Each name bound inside it, a parameter or a local,
+// is scoped to it: lowering resolves names as the check did.
+export struct ModuleClosureScope {
+  offset: usize;
+  endOffset: usize;
+  parameterNames: Array<String>;
+  parameterTypes: Array<String>;
+}
+
 // A call that omits trailing parameters with defaults, keyed by the offset
 // just past its `)`. Each omitted argument is a call of the hidden function
 // the declaring module emits for that default, of the parameter's type as
@@ -155,6 +165,7 @@ export struct ModuleSemanticEvidence {
   expressionResolutions: Array<ModuleExpressionResolution>;
   matchSubjectTypes: Array<ModuleMatchSubjectType> = Array<ModuleMatchSubjectType>();
   closureCaptures: Array<ModuleClosureCaptures> = Array<ModuleClosureCaptures>();
+  closureScopes: Array<ModuleClosureScope> = Array<ModuleClosureScope>();
   defaultArguments: Array<ModuleDefaultArguments> = Array<ModuleDefaultArguments>();
   // Async requirements this module awaits through a trait value, keyed
   // `traitModule:traitSymbol:requirement`; and, once every module is checked,

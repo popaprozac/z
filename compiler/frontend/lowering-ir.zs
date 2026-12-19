@@ -59,6 +59,7 @@ import {
   ModuleObjCSubclassEntry,
   ModuleObjCSubclassHelper,
   ModuleObjCSubclassPlan,
+  ModuleClosureScope,
   ModuleSemanticEvidence,
   ModuleSymbolKind,
   ModuleTypeIdentity,
@@ -11545,7 +11546,8 @@ function resolveCallableCaptures(
             typeName
           );
           for (const binding of evidence.bindingResolutions) {
-            if (binding.name == captureName && binding.offset <= useOffset) {
+            if (binding.name == captureName && binding.offset <= useOffset
+              && !closureHidesBinding(evidence, binding.offset, useOffset)) {
               mutableBinding = binding.mutableBinding;
             }
           }
@@ -11808,19 +11810,26 @@ function resolvedExpressionTargetName(
   ));
 }
 
+// The latest annotated binding of `name` in scope at `useOffset`, unless one
+// bound later is already `resolved`; `heldOnly` keeps those a closure around
+// the use holds.
 function annotatedBindingTypeInArena(
   in arena: StatementArena,
+  in evidence: ModuleSemanticEvidence,
   in name: String,
-  useOffset: usize
-): Option<String> {
-  let resolved = "";
-  let resolvedOffset: usize = 0;
+  useOffset: usize,
+  heldOnly: boolean,
+  inout resolved: String,
+  inout resolvedOffset: usize
+): void {
   for (const statement of arena.nodes) {
     if (
       statement.kind != StatementKind.variableStatement
       || statement.name != name
       || statement.nameOffset > useOffset
       || statement.nameOffset < resolvedOffset
+      || closureHidesBinding(evidence, statement.nameOffset, useOffset)
+      || (heldOnly && !closureHoldsBinding(evidence, statement.nameOffset, useOffset))
     ) continue;
     match (in statement.typeAnnotation) {
       some(type) => {
@@ -11830,8 +11839,69 @@ function annotatedBindingTypeInArena(
       none => {}
     }
   }
-  if (resolved.byteLength > 0) return Option.some(move resolved);
-  return Option<String>.none;
+}
+
+// Closures are the only scopes a name may be bound again in. A binding inside
+// one is out of scope outside it; a closure's own position is outside it, as
+// its captures are named there.
+function closureHidesBinding(in evidence: ModuleSemanticEvidence, bindingOffset: usize, useOffset: usize): boolean {
+  for (const extent of evidence.closureScopes) {
+    if (closureScopeHolds(extent, bindingOffset) && !closureScopeHolds(extent, useOffset)) return true;
+  }
+  return false;
+}
+
+// Whether a closure around `useOffset` holds the binding at `bindingOffset`.
+function closureHoldsBinding(in evidence: ModuleSemanticEvidence, bindingOffset: usize, useOffset: usize): boolean {
+  for (const extent of evidence.closureScopes) {
+    if (closureScopeHolds(extent, bindingOffset) && closureScopeHolds(extent, useOffset)) return true;
+  }
+  return false;
+}
+
+function closureScopeHolds(in extent: ModuleClosureScope, offset: usize): boolean {
+  return extent.offset < offset && offset < extent.endOffset;
+}
+
+// The innermost binding of `name` a closure around `useOffset` holds: one of
+// its parameters, or a local bound in it before the use. It hides any
+// binding of the name outside the closure.
+function closureHeldBindingTypeName(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in name: String,
+  useOffset: usize
+): Option<String> {
+  let enclosed = false;
+  let resolved = "";
+  let resolvedOffset: usize = 0;
+  for (const extent of evidence.closureScopes) {
+    if (!closureScopeHolds(extent, useOffset)) continue;
+    enclosed = true;
+    let parameter: usize = 0;
+    while (parameter < extent.parameterNames.length && parameter < extent.parameterTypes.length) {
+      if (extent.parameterNames[parameter] == name && extent.offset >= resolvedOffset) {
+        resolved = copy extent.parameterTypes[parameter];
+        resolvedOffset = extent.offset;
+      }
+      parameter = parameter + 1;
+    }
+  }
+  if (!enclosed) return Option<String>.none;
+  for (const binding of evidence.bindingResolutions) {
+    if (
+      binding.name != name
+      || binding.offset > useOffset
+      || binding.offset < resolvedOffset
+      || closureHidesBinding(evidence, binding.offset, useOffset)
+      || !closureHoldsBinding(evidence, binding.offset, useOffset)
+    ) continue;
+    resolved = copy binding.typeName;
+    resolvedOffset = binding.offset;
+  }
+  annotatedLocalBinding(program, evidence, name, useOffset, true, inout resolved, inout resolvedOffset);
+  if (resolved.byteLength == 0) return Option<String>.none;
+  return Option.some(move resolved);
 }
 
 // Where the function, constructor, deinitializer, or method holding a source
@@ -11869,56 +11939,70 @@ function enclosingDeclarationOffset(in program: Program, useOffset: usize, lifte
   return ownerOffset;
 }
 
-function annotatedLocalBindingTypeName(
+// The latest annotated local of `name` in scope at `useOffset`, as
+// annotatedBindingTypeInArena.
+function annotatedLocalBinding(
   in program: Program,
+  in evidence: ModuleSemanticEvidence,
   in name: String,
-  useOffset: usize
-): Option<String> {
+  useOffset: usize,
+  heldOnly: boolean,
+  inout resolved: String,
+  inout resolvedOffset: usize
+): void {
   const ownerOffset = enclosingDeclarationOffset(program, useOffset, true);
-  const found = annotatedBindingTypeInOwner(program, name, useOffset, ownerOffset);
-  if (isSomeString(found)) return found;
+  annotatedBindingTypeInOwner(program, evidence, name, useOffset, ownerOffset, heldOnly,
+    inout resolved, inout resolvedOffset);
   // A lifted closure body sits at the closure's position inside the
   // declaration it was lifted from, so it is the nearest owner of every use
   // after the closure too. A name its body does not bind is that
   // declaration's, as for unannotated bindings.
   const sourceOffset = enclosingDeclarationOffset(program, useOffset, false);
-  if (sourceOffset == ownerOffset) return found;
-  return annotatedBindingTypeInOwner(program, name, useOffset, sourceOffset);
+  if (sourceOffset == ownerOffset) return;
+  annotatedBindingTypeInOwner(program, evidence, name, useOffset, sourceOffset, heldOnly,
+    inout resolved, inout resolvedOffset);
 }
 
 function annotatedBindingTypeInOwner(
   in program: Program,
+  in evidence: ModuleSemanticEvidence,
   in name: String,
   useOffset: usize,
-  ownerOffset: usize
-): Option<String> {
+  ownerOffset: usize,
+  heldOnly: boolean,
+  inout resolved: String,
+  inout resolvedOffset: usize
+): void {
   for (const declaration of program.functions) {
     if (declaration.offset != ownerOffset) continue;
-    return annotatedBindingTypeInArena(
-      declaration.body,
-      name,
-      useOffset
-    );
+    annotatedBindingTypeInArena(declaration.body, evidence, name, useOffset, heldOnly,
+      inout resolved, inout resolvedOffset);
+    return;
   }
   for (const aggregate of program.aggregates) {
     match (in aggregate.constructorDeclaration) {
       some(initializer) => if (initializer.offset == ownerOffset) {
-        return annotatedBindingTypeInArena(initializer.body, name, useOffset);
+        annotatedBindingTypeInArena(initializer.body, evidence, name, useOffset, heldOnly,
+          inout resolved, inout resolvedOffset);
+        return;
       }
       none => {}
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => if (deinitializer.offset == ownerOffset) {
-        return annotatedBindingTypeInArena(deinitializer.body, name, useOffset);
+        annotatedBindingTypeInArena(deinitializer.body, evidence, name, useOffset, heldOnly,
+          inout resolved, inout resolvedOffset);
+        return;
       }
       none => {}
     }
     for (const method of aggregate.methods) {
       if (method.offset != ownerOffset) continue;
-      return annotatedBindingTypeInArena(method.body, name, useOffset);
+      annotatedBindingTypeInArena(method.body, evidence, name, useOffset, heldOnly,
+        inout resolved, inout resolvedOffset);
+      return;
     }
   }
-  return Option<String>.none;
 }
 
 function loweredIntegerSourceType(
@@ -12322,6 +12406,13 @@ function namedValueTypeName(
   in name: String,
   useOffset: usize
 ): Option<String> {
+  // As the checker scopes names: a closure's parameter or local hides any
+  // binding of its name outside the closure, and one inside a closure the
+  // use is not in is out of scope.
+  match (closureHeldBindingTypeName(program, evidence, name, useOffset)) {
+    some(typeName) => return Option.some(move typeName);
+    none => {}
+  }
   if (ownerName.byteLength > 0) {
     for (const declaration of program.functions) {
       if (declaration.name != ownerName) continue;
@@ -12382,6 +12473,7 @@ function namedValueTypeName(
           scopedOwnerFound
           && declaration.offset < scopedOwnerOffset
         )
+        || closureHidesBinding(evidence, declaration.offset, useOffset)
       ) continue;
       scopedOwnerFound = true;
       scopedOwnerOffset = declaration.offset;
@@ -12446,16 +12538,14 @@ function namedValueTypeName(
       return Option.some(move scopedParameterType);
     }
   }
-  match (annotatedLocalBindingTypeName(program, name, useOffset)) {
-    some(typeName) => return Option.some(move typeName);
-    none => {}
-  }
+  let resolved = "";
+  let resolvedOffset: usize = 0;
+  annotatedLocalBinding(program, evidence, name, useOffset, false, inout resolved, inout resolvedOffset);
+  if (resolved.byteLength > 0) return Option.some(move resolved);
   // A binding of this name in an earlier declaration is another variable.
   // A lifted frame's use still sees the bindings of the declaration it was
   // lifted from.
   const ownerOffset = enclosingDeclarationOffset(program, useOffset, false);
-  let resolved = "";
-  let resolvedOffset: usize = 0;
   for (const binding of evidence.bindingResolutions) {
     if (
       binding.name == name
@@ -12465,6 +12555,7 @@ function namedValueTypeName(
         resolved.byteLength == 0
         || binding.offset >= resolvedOffset
       )
+      && !closureHidesBinding(evidence, binding.offset, useOffset)
     ) {
       resolved = binding.typeName.copyBytes(0, binding.typeName.byteLength);
       resolvedOffset = binding.offset;
@@ -26472,7 +26563,8 @@ function liftedOperationCaptures(
         some(parameter) => mutableBinding = parameter.mutableBinding;
         none => {
           for (const binding of evidence.bindingResolutions) {
-            if (binding.name == name && binding.offset <= closureOffset) mutableBinding = binding.mutableBinding;
+            if (binding.name == name && binding.offset <= closureOffset
+              && !closureHidesBinding(evidence, binding.offset, closureOffset)) mutableBinding = binding.mutableBinding;
           }
           for (const candidate of program.functions) {
             if (candidate.name != ownerName) continue;
@@ -40792,6 +40884,32 @@ function appendGenericDemandArgumentTypes(
       0,
       typeArguments[argumentIndex].byteLength
     );
+    // An Objective-C class, imported or a Z subclass of one, lowers through
+    // its graph-wide foreign entry, found by native name: never as a Z
+    // aggregate under its source spelling (`Card`, `AppKit.NSView`).
+    const objcNativeName = match (in symbol.typeSignature) {
+      some(signature) => signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass"
+        ? copy signature.foreignNativeName : "";
+      none => "";
+    };
+    if (objcNativeName.byteLength > 0) {
+      let abiIndex = types.length;
+      let lastLocal = types.length;
+      let typeIndex: usize = 0;
+      while (typeIndex < types.length) {
+        if (abiIndex == types.length && types[typeIndex].kind == LoweredTypeKind.foreignObjCType
+          && types[typeIndex].nativeTypeName == objcNativeName) abiIndex = typeIndex;
+        if (types[typeIndex].localName == sourceName) lastLocal = typeIndex;
+        typeIndex = typeIndex + 1;
+      }
+      if (abiIndex == types.length) throw `native generic demand lost Objective-C type ${sourceName}`;
+      if (lastLocal == types.length || types[lastLocal].kind != LoweredTypeKind.foreignObjCType
+        || types[lastLocal].nativeTypeName != objcNativeName) {
+        types.push(copyImportedTypeAlias(types[abiIndex], sourceName));
+      }
+      argumentIndex = argumentIndex + 1;
+      continue;
+    }
     // An instance of a generic aggregate (Wire<String>) is emitted under its
     // own name, which the declaring module may never have spelled.
     let instanceName = "";
