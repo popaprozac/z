@@ -4165,6 +4165,27 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(nullableTemplateCheck.stderr.includes(
       `${nullableTemplate}:4:30: error[Z0401]: template interpolation of "Foundation.NSString | null" requires a non-null value; narrow it with a != null check first`,
     ), nullableTemplateCheck.stderr);
+    // `instanceof` takes only an Objective-C class on the right. A built-in
+    // type, which names no symbol, reached lowering as an internal error.
+    const instanceofTarget = resolve(directory, "instanceof-target.zs");
+    for (const [target, column] of [["i32", 56], ["Plain", 56], ["objc.Object", 61]] as const) {
+      writeFileSync(instanceofTarget, [
+        'import Foundation from "Foundation/Foundation.h";',
+        'import objc from "std/objc";',
+        "struct Plain { x: i32; }",
+        "function main(): i32 {",
+        `  return Foundation.NSObject.alloc().init() instanceof ${target} ? 1 : 0;`,
+        "}",
+        "",
+      ].join("\n"));
+      const targetCheck = spawnSync(driver, ["check", instanceofTarget], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(targetCheck.status, 1, `${target}: ${targetCheck.stderr}`);
+      assert.ok(targetCheck.stderr.includes(
+        `${instanceofTarget}:5:${column}: error: instanceof expects an imported Objective-C class or a Z class that extends one on the right`,
+      ), `${target}: ${targetCheck.stderr}`);
+    }
     // Z Notes builds natively, and its headless smokes match Stage 0.
     const notes = resolve(projectRoot, "examples/applications/z-notes");
     const notesBuild = spawnSync(driver, ["build", resolve(notes, "main.zs"), resolve(directory, "z-notes")], {

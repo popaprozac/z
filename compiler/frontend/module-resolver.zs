@@ -11361,11 +11361,9 @@ function inferExpressionNodeKind(
       }
       const targetName = typeExpressionName(tree, children[1]);
       let targetIsObjectiveCClass = false;
-      let targetWasResolved = false;
       if (targetName.byteLength > 0) {
         match (typeSymbolLocation(modules, moduleIndex, targetName)) {
           some(location) => {
-            targetWasResolved = true;
             const symbol = view modules[location.moduleIndex]
               .symbols[location.symbolIndex];
             if (symbol.kind == ModuleSymbolKind.classSymbol) {
@@ -11382,9 +11380,11 @@ function inferExpressionNodeKind(
           none => {}
         }
       }
+      // A built-in type such as `i32` names no symbol; only a header type
+      // without attached metadata is left for a later check.
       if (
         targetName.byteLength == 0
-        || (targetWasResolved && !targetIsObjectiveCClass)
+        || (!targetIsObjectiveCClass && !isUnresolvedExternalType(modules, moduleIndex, targetName))
       ) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
