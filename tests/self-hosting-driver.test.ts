@@ -4126,6 +4126,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "stored=héllo empty=[]", "temporary=héllo wörld property=HÉLLO", "narrowed=maybe",
         "count=3 héllo/HÉLLO! ok=true ratio=0.5", "total=9890 closure=HÉLLO", "",
       ].join("\n")],
+      // An Objective-C enum payload built, stored and matched in a class
+      // constructor and deinit.
+      ["tests/fixtures/native-objc-class-body-enum-payloads.zs", "warm 4\nlength 5\ndeinit 5 3\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -4705,6 +4708,8 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     // C++-payload enums elide a staged replacement move Stage 0 performs.
     ["examples/interop/cpp/cpp-move-only-enum.zs", /^enum answer=42, moves=[1-9][0-9]*, live=0\n$/],
     ["tests/fixtures/native-cpp-array-values.zs", /^len=1 copies=3 drops=5 live=1\n$/],
+    // C++ moves, C++-payload enums and trait checks only in class bodies.
+    ["tests/fixtures/native-cpp-class-body-passes.zs", /^made 40 41 true false\ndeinit 50 51 false\nlive=0\n$/],
   ] as const) {
     const run = spawnSync(driver, ["run", resolve(projectRoot, entry)], {
       encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
