@@ -29,7 +29,7 @@ import {
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
-import { channelTypeKind } from "./channel-shapes.zs";
+import { channelTypeKind, programUsesChannels } from "./channel-shapes.zs";
 import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
@@ -4041,30 +4041,111 @@ function nativeYieldFrameStorageSupported(
   };
 }
 
+// The endpoint kind ("Sender", "Receiver") when this node calls that
+// endpoint's asynchronous operation (`send`, `receive`), else "".
+function asyncChannelOperationKind(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in tree: ExpressionTree, index: usize
+): String {
+  const call = view tree.nodes[index];
+  if (call.kind != ExpressionKind.callExpression || call.children.length == 0) return "";
+  const callee = view tree.nodes[call.children[0]];
+  if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) return "";
+  if (callee.value != "send" && callee.value != "receive") return "";
+  const receiver = resolvedExpressionType(graph, moduleIndex, tree, callee.children[0]);
+  const actual = transparentTypeName(graph.modules, moduleIndex, receiver);
+  return match (genericTypeShape(actual)) {
+    some(shape) => {
+      const kind = channelTypeKind(program, shape.base);
+      if ((kind == "Sender" && callee.value == "send") || (kind == "Receiver" && callee.value == "receive")) return kind;
+      select "";
+    }
+    none => "";
+  };
+}
+
+// Whether the function awaits a channel receive itself, outside closures.
+function functionAwaitsChannelReceive(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in declaration: FunctionDeclaration
+): boolean {
+  if (!declaration.asynchronous || !programUsesChannels(program)) return false;
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let statementIndex: usize = 0;
+  for (const statement of declaration.body.nodes) {
+    statementIndex = statementIndex + 1;
+    if (closureOwned[statementIndex - 1]) continue;
+    if (syntaxAwaitsChannelReceive(moduleIndex, program, graph, statement.expression)
+      || syntaxAwaitsChannelReceive(moduleIndex, program, graph, statement.secondExpression)) return true;
+  }
+  return false;
+}
+
+function syntaxAwaitsChannelReceive(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in syntax: Option<ExpressionSyntax>
+): boolean {
+  return match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => treeAwaitsChannelReceive(moduleIndex, program, graph, tree, tree.root);
+      none => false;
+    }
+    none => false;
+  };
+}
+
+function treeAwaitsChannelReceive(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in tree: ExpressionTree, index: usize
+): boolean {
+  const node = view tree.nodes[index];
+  // A closure awaits in a frame of its own.
+  if (node.kind == ExpressionKind.closureExpression) return false;
+  if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1
+    && asyncChannelOperationKind(moduleIndex, program, graph, tree, node.children[0]) == "Receiver") return true;
+  for (const child of node.children) {
+    if (treeAwaitsChannelReceive(moduleIndex, program, graph, tree, child)) return true;
+  }
+  return false;
+}
+
+// A channel receive runs as a leaf task its awaiting frame starts: it must be
+// awaited directly, by a named function or a block-bodied closure. Async
+// sends are not lowered yet.
 function validateNativeChannelExpression(
   in path: String, moduleIndex: usize, in program: Program,
   in graph: ModuleGraph, in syntax: ExpressionSyntax
 ): void throws ModuleResolveError {
   match (in syntax.tree) {
     some(tree) => {
-      for (const call of tree.nodes) {
-        if (call.kind != ExpressionKind.callExpression || call.children.length == 0) continue;
-        const callee = view tree.nodes[call.children[0]];
-        if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) continue;
-        if (callee.value != "send" && callee.value != "receive") continue;
-        const receiver = resolvedExpressionType(graph, moduleIndex, tree, callee.children[0]);
-        const actual = transparentTypeName(graph.modules, moduleIndex, receiver);
-        match (genericTypeShape(actual)) {
-          some(shape) => {
-            const kind = channelTypeKind(program, shape.base);
-            if ((kind == "Sender" && callee.value == "send")
-              || (kind == "Receiver" && callee.value == "receive")) {
-              throw loweringBoundary(path, "Z0700",
-                "native asynchronous channel send/receive requires waiter lowering; use explicit .sync() endpoints for blocking operations on a dedicated thread",
-                call.line, call.column, 1);
-            }
+      let parents = Array<usize>();
+      for (const _ of tree.nodes) { parents.push(tree.nodes.length); }
+      let parent: usize = 0;
+      while (parent < tree.nodes.length) {
+        for (const child of tree.nodes[parent].children) { parents[child] = parent; }
+        parent = parent + 1;
+      }
+      let index: usize = 0;
+      while (index < tree.nodes.length) {
+        const call = view tree.nodes[index];
+        const kind = asyncChannelOperationKind(moduleIndex, program, graph, tree, index);
+        index = index + 1;
+        if (kind == "Sender") {
+          throw loweringBoundary(path, "Z0700",
+            "native asynchronous Sender.send is not available yet; send through an explicit .sync() endpoint on a thread that may block",
+            call.line, call.column, 1);
+        }
+        if (kind != "Receiver") continue;
+        const awaiting = parents[index - 1];
+        if (awaiting >= tree.nodes.length || tree.nodes[awaiting].kind != ExpressionKind.awaitExpression) {
+          throw loweringBoundary(path, "Z0700",
+            "native Receiver.receive must be awaited directly: write `await receiver.receive()`",
+            call.line, call.column, 1);
+        }
+        let ancestor = parents[awaiting];
+        while (ancestor < tree.nodes.length) {
+          if (tree.nodes[ancestor].kind == ExpressionKind.closureExpression) {
+            throw loweringBoundary(path, "Z0700",
+              "native `await receiver.receive()` cannot run in an expression-bodied closure yet; await it in a named async function or a block-bodied closure",
+              call.line, call.column, 1);
           }
-          none => {}
+          ancestor = parents[ancestor];
         }
       }
     }
@@ -4596,11 +4677,16 @@ function validateNativeFunction(
       if (dispatched == ownedName) traitDispatched = true;
     }
   }
+  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
+  // A channel receive is a leaf task only the general frame awaits.
+  const awaitsChannel = parsedModule < modules.length
+    && functionAwaitsChannelReceive(moduleIndex, modules[parsedModule].program, graph, declaration);
   // C++ frame storage and async generator streams exist only in the general
   // frame (mirrors lowering's routing).
   const cxxFrame = nativeAsyncSignatureHoldsCxx(graph, moduleIndex, declaration)
     || nativeAsyncGeneratorBody(declaration) || functionAwaitsStreamStep(declaration)
-    || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration);
+    || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
+    || awaitsChannel;
   const firstTierSchedulerYield = !cxxFrame && functionHasFirstTierSchedulerYieldStorage(
     moduleIndex,
     modules,
@@ -4608,7 +4694,6 @@ function validateNativeFunction(
     declaration,
     owner
   );
-  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
   if (parsedModule < modules.length) {
     let usesChannels = false;
     for (const imported of modules[parsedModule].program.imports) {
@@ -4635,7 +4720,7 @@ function validateNativeFunction(
     && parsedModule < modules.length
     && (functionContainsFrameDelay(modules[parsedModule].program, declaration)
       || functionContainsFrameSpawn(declaration) || functionAwaitsStreamStep(declaration)
-      || functionContainsNamedScope(declaration))
+      || functionContainsNamedScope(declaration) || awaitsChannel)
     && functionUsesGeneralFrame(modules[parsedModule].program, declaration);
   const frameTypeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
   if (generalMain) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
@@ -4680,6 +4765,18 @@ function validateNativeFunction(
       ? traitDispatched || functionUsesGeneralFrame(modules[parsedModule].program, declaration)
       : ownerAffinity == "thread.main" && mainAffineUsesGeneralFrame(modules[parsedModule].program, declaration));
   if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
+  if (awaitsChannel && !yieldFrame && !generalFrame && !generalMain) {
+    let rejection = generalFrameRejection(modules[parsedModule].program, declaration);
+    if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
+      rejection = "it runs on a bound executor other than thread.main";
+    }
+    const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
+    if (repeated.byteLength > 0) rejection = `it stores one binding per name, and "${repeated}" is declared twice`;
+    if (rejection.byteLength == 0) rejection = "its shape is not one the general frame takes yet";
+    throw loweringBoundary(path, "Z0700",
+      `${declaration.name} awaits a channel receive, so it must run in the native general async frame, which cannot take it yet: ${rejection}`,
+      declaration.line, declaration.column, 1);
+  }
   if (declaration.asynchronous && declaration.name != "main"
     && functionUsesFirstTierLinearAwait(moduleIndex, modules, graph, declaration)
     && parsedModule < modules.length) {

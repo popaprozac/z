@@ -1660,6 +1660,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // type parameters' values: the template was refused for storage it
     // cannot have until an instance names its types.
     "tests/fixtures/native-generic-async-frames.zs",
+    // `await receiver.receive()`: buffered items, draining a closed channel,
+    // and receives on main that a worker's synchronous sends and close wake.
+    "tests/fixtures/native-async-channel-receive.zs",
+    "tests/fixtures/native-async-channel-thread-wake.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -2183,6 +2187,120 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   const narrowingRun = spawnSync(driver, ["run", narrowingVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(narrowingRun.status, 134, narrowingRun.stderr);
   assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
+}, 600_000);
+
+test("awaits channel receives natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  // Native only: a receive cancelled while it waits or after its item
+  // arrived leaves the item in the channel.
+  const cancelRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-cancel.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(cancelRun.status, 0, cancelRun.stderr);
+  assert.equal(strip(cancelRun.stdout), [
+    "after a waiting receive was cancelled: 7", "after an arrived receive was cancelled: 8", "",
+  ].join("\n"));
+  // Several receives share one channel while a worker sends and receives are
+  // cancelled around them: each item arrives once, and `none` only after close.
+  const raceRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(raceRun.status, 0, raceRun.stderr);
+  assert.equal(strip(raceRun.stdout), [
+    "received 3000, total 4501500, early nones 0", "received 2000, total 2001000, early nones 0",
+    "after both were cancelled: 1 then 2, 0 taken", "",
+  ].join("\n"));
+  // The scheduler destroys those two receives newest first; destroyed in the
+  // order they waited, their items still go back in send order.
+  const raceEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(raceEmit.status, 0, raceEmit.stderr);
+  const harness = resolve(directory, "channel-put-back-order.c");
+  writeFileSync(harness, raceEmit.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "int main(void) {",
+    "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(2);",
+    "  Z_AsyncExecutor executor = {0};",
+    "  z_stage1_async_executor_init_external(&executor);",
+    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  z_stage1_async_enqueue(&executor, first.task);",
+    "  z_stage1_async_enqueue(&executor, second.task);",
+    "  while (z_stage1_async_run_one(&executor)) {}",
+    "  Z___z_Channel_SyncSender_i32 send = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  Z___z_Channel_SyncSender_i32_send(send, 1);",
+    "  Z___z_Channel_SyncSender_i32_send(send, 2);",
+    "  while (!first.task->completed || !second.task->completed) if (!z_stage1_async_drive_one(&executor)) abort();",
+    "  first.destroy(first.task);",
+    "  second.destroy(second.task);",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  Z___z_Option_i32 a = Z___z_Channel_SyncReceiver_i32_receive(receive);",
+    "  Z___z_Option_i32 b = Z___z_Channel_SyncReceiver_i32_receive(receive);",
+    "  printf(\"%d then %d\\n\", a.payload.some, b.payload.some);",
+    "  Z___z_Channel_SyncSender_i32_deinit(&send);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
+    "  z_stage1_async_executor_destroy_external(&executor);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const harnessProgram = resolve(directory, "channel-put-back-order");
+  const harnessBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+    "-Wno-unused-function", harness, "-o", harnessProgram,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+  const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(harnessRun.status, 0, harnessRun.stderr);
+  assert.equal(harnessRun.stdout, "1 then 2\n");
+  const header = 'import { Channel, Receiver, Sender } from "std/channel";\n';
+  const cases: [string, string][] = [
+    // Stage 0's check: one receive at a time on the unique endpoint.
+    ["async function read(receiver: Receiver<i32>): void {\n  const pending = task receiver.receive();\n  await pending;\n}\n",
+      ":3:40: error[Z0710]: a unique Receiver.receive operation must be awaited directly in the first channel tier"],
+    ["async function write(sender: Sender<i32>): void {\n  const sent = attempt await sender.send(1);\n}\n",
+      ":3:41: error[Z0700]: native asynchronous Sender.send is not available yet"],
+    ["async function read(receiver: Receiver<i32>): void {\n  const reading = async move (): Option<i32> => await receiver.receive();\n}\n",
+      ":3:71: error[Z0700]: native `await receiver.receive()` cannot run in an expression-bodied closure yet"],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `channel-receive-boundary-${position}.zs`);
+    writeFileSync(input, `${header}${source}function main(): i32 { return 0; }\n`);
+    const check = spawnSync(driver, ["emit", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+    assert.doesNotMatch(check.stderr, /internal compiler error/);
+  });
+  if (process.platform !== "darwin") return;
+  // Under AppKit's run loop, an Objective-C block on the main queue answers
+  // a `@thread(main)` function's receive, and a receive nobody answers is
+  // cancelled while it waits. Every channel is released.
+  const program = resolve(directory, "channel-appkit");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-channel-appkit.zs"), program], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
+  const emitted = readFileSync(`${program}.m`, "utf8");
+  assert.ok([...emitted.matchAll(releases)].length > 0);
+  const counted = resolve(directory, "channel-appkit-counted.m");
+  writeFileSync(counted, "static long z_test_live_channels;\n" + emitted
+    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
+    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
+    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { if (__atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED) != 0) abort(); }\n");
+  const countedProgram = resolve(directory, "channel-appkit-counted");
+  const compiled = spawnSync("clang", [
+    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  for (const executable of [program, countedProgram]) {
+    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "answer 42\nrun returned\n");
+  }
 }, 600_000);
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {

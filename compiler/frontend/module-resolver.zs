@@ -15371,6 +15371,17 @@ function inferExpressionNodeKind(
                 "value",
                 inout evidence
               );
+              // As in Stage 0: one receive at a time on the unique endpoint.
+              if (methodName == "receive" && endpointKind == "Receiver") {
+                for (const spawn of tree.nodes) {
+                  if (spawn.kind == ExpressionKind.spawnExpression && spawn.children.length == 1
+                    && spawn.children[0] == index) throw codedModuleResolutionError(
+                    ModuleResolveErrorKind.typeMismatch, "Z0710", module.path,
+                    "a unique Receiver.receive operation must be awaited directly in the first channel tier",
+                    tree.nodes[index].line, tree.nodes[index].column, 1
+                  );
+                }
+              }
               if (receiverMode == "move") {
                 setValueBindingOwnership(
                   inout bindings,

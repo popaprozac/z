@@ -13416,6 +13416,79 @@ function staticallyResolvedExpressionTypeName(
   return Option<String>.none;
 }
 
+// The payload type of `endpoint.operation()` on a channel endpoint of this
+// kind, or "".
+function awaitedChannelPayload(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, call: usize, in kind: String, in operation: String
+): String {
+  if (!programUsesChannels(program) || tree.nodes[call].kind != ExpressionKind.callExpression
+    || tree.nodes[call].children.length == 0) return "";
+  const callee = tree.nodes[call].children[0];
+  if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1
+    || tree.nodes[callee].value != operation) return "";
+  let name = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, tree.nodes[callee].children[0])) {
+    some(found) => found;
+    none => return "";
+  };
+  match (localTypeAliasTarget(program, name)) {
+    some(target) => name = move target;
+    none => {}
+  }
+  return match (genericTypeShape(name)) {
+    some(shape) => shape.arguments.length == 1 && channelTypeKind(program, shape.base) == kind
+      ? copy shape.arguments[0] : "";
+    none => "";
+  };
+}
+
+// An async function that awaits a channel receive itself (outside closures)
+// runs in the general frame, which awaits the receive's leaf task.
+function functionAwaitsChannel(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in declaration: FunctionDeclaration
+): boolean {
+  if (!declaration.asynchronous || !programUsesChannels(program)) return false;
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let statementIndex: usize = 0;
+  for (const statement of declaration.body.nodes) {
+    statementIndex = statementIndex + 1;
+    if (closureOwned[statementIndex - 1]) continue;
+    if (syntaxAwaitsChannel(program, importedTypes, evidence, statement.expression)
+      || syntaxAwaitsChannel(program, importedTypes, evidence, statement.secondExpression)) return true;
+  }
+  return false;
+}
+
+function syntaxAwaitsChannel(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in syntax: Option<ExpressionSyntax>
+): boolean {
+  return match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => treeAwaitsChannel(program, importedTypes, evidence, tree, tree.root);
+      none => false;
+    }
+    none => false;
+  };
+}
+
+function treeAwaitsChannel(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, index: usize
+): boolean {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return false;
+  if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1) {
+    const payload = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Receiver", "receive");
+    if (payload.byteLength > 0) return true;
+  }
+  for (const child of node.children) {
+    if (treeAwaitsChannel(program, importedTypes, evidence, tree, child)) return true;
+  }
+  return false;
+}
+
 function evidenceResolvedExpressionTypeName(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -16376,6 +16449,16 @@ function lowerExpressionNode(
             Array<usize>(stream), Array<String>("generator-next"));
         }
       }
+    }
+    // `await receiver.receive()` starts the channel's receive leaf.
+    const receivedPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Receiver", "receive");
+    if (receivedPayload.byteLength > 0) {
+      const payload = try lowerModuleTypeName(program, importedTypes, receivedPayload);
+      const endpoint = try lowerExpression(program, importedTypes, evidence, tree,
+        tree.nodes[tree.nodes[taskInput].children[0]].children[0], inout output);
+      const receiverType = intrinsicChannelType("Receiver", payload);
+      return pushExpression(inout output, LoweredExpressionKind.asyncFunctionAwait,
+        receiverType.name, Array<usize>(endpoint), Array<String>("channel-receive"));
     }
     if (
       tree.nodes[taskInput].kind == ExpressionKind.callExpression
@@ -35928,7 +36011,8 @@ function lowerFunction(
     }
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
       || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0
-      || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration);
+      || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
+      || functionAwaitsChannel(program, importedTypes, evidence, declaration);
     let firstTierSchedulerYield = !cxxFrame && executorAffinity != "thread.main"
       && functionUsesFirstTierSchedulerYield(program, declaration);
     // The first tier carries cleanup-free values and no error, as the
@@ -36177,7 +36261,8 @@ function lowerFunction(
   // main with a direct timer await runs as a general frame on a root executor.
   if (declaration.name == "main" && receiverName.byteLength == 0 && !yieldFrame
     && (functionContainsFrameDelay(program, declaration) || functionContainsFrameSpawn(declaration)
-      || functionAwaitsStreamStep(declaration) || functionContainsNamedScope(declaration))
+      || functionAwaitsStreamStep(declaration) || functionContainsNamedScope(declaration)
+      || functionAwaitsChannel(program, importedTypes, evidence, declaration))
     && functionUsesGeneralFrame(program, declaration)) generalFrame = true;
   if ((yieldFrame || generalFrame) && asyncSuspension.byteLength == 0) asyncSuspension = "yield-frame";
   // A synchronous generator's body is a frame too: its owners live there and
