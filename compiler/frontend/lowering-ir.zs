@@ -36007,7 +36007,7 @@ export function asyncFrameLocalRoots(
 // `roots` and every statement under them. A closure's or a block helper's
 // statements are not among a statement's children: that callable owns their
 // locals and plans their cleanups itself.
-function collectStatementTree(
+export function collectStatementTree(
   in statements: Array<LoweredStatement>, in roots: Array<usize>, inout found: Array<usize>
 ): void {
   for (const root of roots) {

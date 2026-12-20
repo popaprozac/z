@@ -35,6 +35,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   viewPayloadLoadsAsValue,
   decodedObjCProtocolIdentity,
   asyncFrameLocalRoots,
+  collectStatementTree,
   userMethodTarget,
 } from "./lowering-ir.zs";
 import { ParsedModule } from "./module-symbols.zs";
@@ -12831,6 +12832,34 @@ function appendYieldFrameArguments(
   }
 }
 
+// Which statements declare a local the frame holds: the locals under its
+// roots. A closure's or a block helper's statements are not under them; that
+// callable is its own C function and keeps its locals there.
+function frameHeldLocals(in declaration: LoweredFunction): Array<boolean> {
+  let held = Array<boolean>();
+  while (held.length < declaration.statements.length) {
+    held.push(false);
+  }
+  let own = Array<usize>();
+  collectStatementTree(declaration.statements, declaration.roots, inout own);
+  for (const index of own) {
+    held[index] = declaration.statements[index].kind == LoweredStatementKind.localStatement;
+  }
+  return held;
+}
+
+// The local the frame holds under `name`, or the statement count. Its name is
+// unique in the frame; a closure's local of that name is not the frame's.
+function frameLocalNamed(in declaration: LoweredFunction, in name: String): usize {
+  const held = frameHeldLocals(declaration);
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    if (held[index] && declaration.statements[index].name == name) return index;
+    index = index + 1;
+  }
+  return declaration.statements.length;
+}
+
 function appendYieldFrameCleanups(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   in cleanups: Array<LoweredCleanup>, depth: usize
@@ -12839,12 +12868,8 @@ function appendYieldFrameCleanups(
   while (remaining > 0) {
     remaining = remaining - 1;
     let cleanup = copy cleanups[remaining];
-    for (const local of declaration.statements) {
-      if (local.kind == LoweredStatementKind.localStatement
-        && local.name == cleanup.name) {
-        cleanup.guard = copy local.liveFlag;
-      }
-    }
+    const local = frameLocalNamed(declaration, cleanup.name);
+    if (local < declaration.statements.length) cleanup.guard = copy declaration.statements[local].liveFlag;
     if (loweredTypeNeedsDeinit(program, cleanup.type)) {
       appendAsyncFrameCleanup(inout output, declaration, cleanup, depth);
     }
@@ -13478,11 +13503,10 @@ function appendYieldFrameScopeSelect(
   appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
   // The local owns the value from here on, also if the frame unwinds while
   // the scope is still joining.
-  for (const local of declaration.statements) {
-    if (local.kind != LoweredStatementKind.localStatement || local.name != destination
-      || local.liveFlag.byteLength == 0) continue;
+  const local = frameLocalNamed(declaration, destination);
+  if (local < declaration.statements.length && declaration.statements[local].liveFlag.byteLength > 0) {
     appendIndent(inout output, depth);
-    output.append(`${local.liveFlag} = true;\n`);
+    output.append(`${declaration.statements[local].liveFlag} = true;\n`);
   }
   appendIndent(inout output, depth);
   output.append("}\n");
@@ -13668,13 +13692,10 @@ function appendYieldFrameJoin(
 function appendFrameTaskLiveDisarm(
   inout output: TextBuffer, in declaration: LoweredFunction, in name: String, depth: usize
 ): void {
-  for (const statement of declaration.statements) {
-    if (statement.kind != LoweredStatementKind.localStatement || statement.name != name) continue;
-    if (statement.liveFlag.byteLength == 0) return;
-    appendIndent(inout output, depth);
-    output.append(`${statement.liveFlag} = false;\n`);
-    return;
-  }
+  const local = frameLocalNamed(declaration, name);
+  if (local == declaration.statements.length || declaration.statements[local].liveFlag.byteLength == 0) return;
+  appendIndent(inout output, depth);
+  output.append(`${declaration.statements[local].liveFlag} = false;\n`);
 }
 
 function appendYieldFrameCancel(
@@ -15046,14 +15067,19 @@ function appendGeneratorHelpers(
     const step = generatorStepName(source.returnType.name);
     const shape = try generatorStepShape(program, source.returnType.name);
     let declaration = copy source;
+    // The frame holds its own statements' locals, not a closure's.
+    const held = frameHeldLocals(source);
     for (const parameter of source.parameters) {
       if (parameter.mode != LoweredParameterMode.value) {
         throw "native generators take owned value parameters in this tier";
       }
       declaration.asyncFrameBindings.push(copy parameter.name);
     }
+    let boundStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind == LoweredStatementKind.localStatement) {
+      const frameLocal = held[boundStatement];
+      boundStatement = boundStatement + 1;
+      if (frameLocal) {
         if (asyncFrameBinds(declaration, statement.name)) {
           throw "native generators cannot reuse a local binding name yet";
         }
@@ -15069,8 +15095,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`  bool ${guard};\n`);
     }
+    let fieldStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[fieldStatement];
+      fieldStatement = fieldStatement + 1;
+      if (!frameLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native generator lost local type evidence";
@@ -15087,8 +15116,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#define ${guard} (frame->${guard})\n`);
     }
+    let macroStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[macroStatement];
+      macroStatement = macroStatement + 1;
+      if (!frameLocal) continue;
       output.append("#define _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append(` (frame->${yieldFrameBindingField(statement.name)})\n`);
@@ -15106,8 +15138,9 @@ function appendGeneratorHelpers(
     let cleanupStatement: usize = 0;
     for (const statement of source.statements) {
       appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
+      const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement || statement.liveFlag.byteLength == 0) continue;
+      if (!frameLocal || statement.liveFlag.byteLength == 0) continue;
       match (in statement.type) {
         some(type) => cleanup.push(LoweredCleanup({ name: copy statement.name, type: copy type, guard: copy statement.liveFlag }));
         none => {}
@@ -15163,8 +15196,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#undef ${guard}\n`);
     }
+    let undefStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[undefStatement];
+      undefStatement = undefStatement + 1;
+      if (!frameLocal) continue;
       output.append("#undef _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append("\n");
@@ -15255,11 +15291,16 @@ function appendYieldFrameHelpers(
     const ownsChildren = hasSpawns || scopeHandleNames.length > 0 || ownedScopes.length > 0
       || yieldFrameHasAttemptedScope(source);
     let declaration = copy source;
+    // The frame holds its own statements' locals, not a closure's.
+    const held = frameHeldLocals(source);
     for (const parameter of source.parameters) {
       declaration.asyncFrameBindings.push(copy parameter.name);
     }
+    let boundStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[boundStatement];
+      boundStatement = boundStatement + 1;
+      if (!frameLocal) continue;
       if (asyncFrameBinds(declaration, statement.name)) {
         throw "native yield frames cannot reuse a local binding name yet";
       }
@@ -15494,8 +15535,9 @@ function appendYieldFrameHelpers(
     let localStatement: usize = 0;
     for (const statement of source.statements) {
       const spawnLocal = yieldFrameSpawnExpression(source, localStatement) < source.expressions.length;
+      const frameLocal = held[localStatement];
       localStatement = localStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      if (!frameLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost local type evidence";
@@ -15579,8 +15621,9 @@ function appendYieldFrameHelpers(
     let macroStatement: usize = 0;
     for (const statement of source.statements) {
       const spawnLocal = yieldFrameSpawnExpression(source, macroStatement) < source.expressions.length;
+      const frameLocal = held[macroStatement];
       macroStatement = macroStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      if (!frameLocal) continue;
       output.append("#define _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append(" (frame->_z_binding_");
@@ -15611,8 +15654,9 @@ function appendYieldFrameHelpers(
     for (const statement of source.statements) {
       appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
       const spawnLocal = yieldFrameSpawnExpression(source, cleanupStatement) < source.expressions.length;
+      const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement || spawnLocal) continue;
+      if (!frameLocal || spawnLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost cleanup type evidence";
@@ -15664,8 +15708,7 @@ function appendYieldFrameHelpers(
     while (cxxLocal > 0) {
       cxxLocal = cxxLocal - 1;
       const statement = view source.statements[cxxLocal];
-      if (statement.kind != LoweredStatementKind.localStatement
-        || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
+      if (!held[cxxLocal] || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
       match (in statement.type) {
         some(type) => {
           if (yieldFrameHoldsCxx(program, type)) {
@@ -15867,8 +15910,11 @@ function appendYieldFrameHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#undef ${guard}\n`);
     }
+    let undefStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[undefStatement];
+      undefStatement = undefStatement + 1;
+      if (!frameLocal) continue;
       output.append("#undef _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append("\n");
