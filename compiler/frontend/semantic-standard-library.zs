@@ -274,6 +274,30 @@ function processCall(in memberName: String): Option<NativeStandardCallShape> {
   return Option<NativeStandardCallShape>.none;
 }
 
+// A std/io stream's method, named `stream.method` (`stdin.read`): the streams
+// are not values, so each call names its stream.
+function ioCall(in memberName: String): Option<NativeStandardCallShape> {
+  if (memberName == "stdin.read") {
+    return Option.some(NativeStandardCallShape({
+      name: "io.stdin.read",
+      signature: standardSignature(Array<String>("inout"), Array<String>("Array<u8>"), "usize", "String"),
+    }));
+  }
+  if (memberName == "stdout.write") {
+    return Option.some(NativeStandardCallShape({
+      name: "io.stdout.write",
+      signature: standardSignature(Array<String>("in"), Array<String>("Array<u8>"), "void", "String"),
+    }));
+  }
+  if (memberName == "stdout.flush") {
+    return Option.some(NativeStandardCallShape({
+      name: "io.stdout.flush",
+      signature: standardSignature(Array<String>(), Array<String>(), "void", "String"),
+    }));
+  }
+  return Option<NativeStandardCallShape>.none;
+}
+
 // Each argument is borrowed for the call and keeps its own type, which the
 // resolver then checks is a number, a boolean, or a String.
 function consoleCall(
@@ -406,6 +430,7 @@ export function nativeStandardCall(
     return mathCall(memberName, argumentType, argumentCount);
   }
   if (header == "std/console") return consoleCall(memberName, argumentCount);
+  if (header == "std/io") return ioCall(memberName);
   if (threadBinding(program, namespaceName)) return threadCall(memberName, argumentCount);
   return Option<NativeStandardCallShape>.none;
 }

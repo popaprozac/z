@@ -5965,12 +5965,46 @@ function requireNamespaceMember(
   if (symbol.importedName == "std/embed") standardModule = "embed";
   if (symbol.importedName == "std/math") standardModule = "math";
   if (symbol.importedName == "std/console") standardModule = "console";
+  if (symbol.importedName == "std/io") standardModule = "io";
   if (standardModule.byteLength == 0) return;
   // One f64 argument fits every name these modules have.
   match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
     some(_) => {}
     none => throw genericCallError(module, tree, calleeIndex, `${standardModule} has no method "${memberName}"`);
   }
+}
+
+// `io.stdin.read(...)`, `io.stdout.write(...)`, `io.stdout.flush()`: a call
+// on one of std/io's streams, through a namespace no binding shadows.
+function standardStreamCall(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>
+): Option<NativeStandardCallShape> throws ModuleResolveError {
+  const callee = view tree.nodes[calleeIndex];
+  if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) {
+    return Option<NativeStandardCallShape>.none;
+  }
+  const stream = view tree.nodes[callee.children[0]];
+  if (stream.kind != ExpressionKind.memberExpression || stream.children.length != 1) {
+    return Option<NativeStandardCallShape>.none;
+  }
+  const namespace = view tree.nodes[stream.children[0]];
+  if (namespace.kind != ExpressionKind.identifierExpression) return Option<NativeStandardCallShape>.none;
+  const namespaceName = identifierLookupName(namespace.value);
+  if (!importedStandardNamespace(module, namespaceName, "std/io")) return Option<NativeStandardCallShape>.none;
+  const shadowingType = valueBindingType(bindings, namespaceName);
+  if (shadowingType.byteLength > 0) return Option<NativeStandardCallShape>.none;
+  if (stream.value != "stdin" && stream.value != "stdout") {
+    throw genericCallError(module, tree, callee.children[0], `io has no stream "${stream.value}"`);
+  }
+  const shape = nativeStandardCall(module.program, namespaceName, `${stream.value}.${callee.value}`, 0, "");
+  match (in shape) {
+    some(_) => {}
+    none => throw genericCallError(module, tree, calleeIndex, `io.${stream.value} has no method "${callee.value}"`);
+  }
+  return shape;
 }
 
 // The checked shape of a standard-library call. math.trunc and math.floor
@@ -14099,6 +14133,18 @@ function inferExpressionNodeKind(
     ) {
       const receiverIndex = tree.nodes[calleeIndex].children[0];
       const optionalMethodCall = tree.nodes[calleeIndex].optionalAccess;
+      match (try standardStreamCall(module, tree, calleeIndex, bindings)) {
+        some(stream) => {
+          const streamNamespace = identifierLookupName(tree.nodes[tree.nodes[receiverIndex].children[0]].value);
+          const streamArguments = callArgumentNodes(children);
+          const noSubstitutions = Array<NativeValueBinding>();
+          return try inferStandardCallType(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+            streamArguments, inout bindings, "", "", stream.name, stream.signature,
+            noSubstitutions, moduleIndex, moduleSymbolIndex(modules[moduleIndex], streamNamespace),
+            "standard", inout evidence);
+        }
+        none => {}
+      }
       if (
         tree.nodes[receiverIndex].kind
           == ExpressionKind.identifierExpression

@@ -21044,6 +21044,9 @@ function lowerExpressionNode(
           || target == "console.write"
           || target == "console.error"
           || target == "console.debug"
+          || target == "io.stdin.read"
+          || target == "io.stdout.write"
+          || target == "io.stdout.flush"
         ) standardTarget = move target;
       }
       none => {}
