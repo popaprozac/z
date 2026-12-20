@@ -1268,6 +1268,25 @@ export function copyBindingFlowStates(
   }
 }
 
+// The types, narrowed or not, that `source` gives each of the program's own
+// bindings; their flow states stay as `target` has them. Compiler bindings
+// (`__z_native...`) keep their merged values, which a loop still needs from
+// a branch that left for it.
+export function copyBindingNarrowing(
+  inout target: Array<NativeValueBinding>,
+  in source: Array<NativeValueBinding>
+): void {
+  let index: usize = 0;
+  while (index < target.length && index < source.length) {
+    if (!bindingNameHasPrefix(target[index].name, "__z_native")) {
+      target[index].typeName = copy source[index].typeName;
+      target[index].instanceNarrowed = source[index].instanceNarrowed;
+      target[index].narrowedFrom = copy source[index].narrowedFrom;
+    }
+    index = index + 1;
+  }
+}
+
 export function mergeBindingFlowStates(
   inout target: Array<NativeValueBinding>,
   in left: Array<NativeValueBinding>,
