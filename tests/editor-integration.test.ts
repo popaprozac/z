@@ -741,6 +741,58 @@ test("provides compiler-backed AppKit completion, labels, hover, diagnostics, an
   assert.match(centerDefinition?.uri ?? "", /AppKit\.framework\/Headers\/NSWindow\.h$/);
 });
 
+test("the TextMate grammar scopes literal keys and signature parameters by context", () => {
+  const grammar = JSON.parse(readFileSync(resolve(projectRoot, "editors/vscode/syntaxes/z.tmLanguage.json"), "utf8"));
+  type Rule = { begin?: string; match?: string; captures?: Record<string, { name?: string }>; patterns?: Rule[] };
+  const captured = (rules: Rule[], scope: string) => rules
+    .filter((rule) => rule.captures?.["1"]?.name === scope)
+    .map((rule) => new RegExp(rule.match!));
+
+  // Parameter lists open after a function or constructor name, and before a
+  // closure's `=>`; a match arm's bindings and a call's arguments are not one.
+  const [functionList, constructorList, closureList] = (grammar.repository.parameterLists.patterns as Rule[])
+    .map((rule) => new RegExp(rule.begin!));
+  assert.equal(functionList.exec("static function open<T: Named>(window: WindowRef)")?.[2], "open");
+  assert.match("constructor(value: i32)", constructorList);
+  for (const closure of ["(item, index) => item", "move (): void => {", "(value: i32): i32 throws Failure => value", "type Handler = (value: i32) => void;"]) {
+    assert.match(closure, closureList, closure);
+  }
+  for (const other of ["number(value) => value", "match (value) {", "content.listen(resized);"]) {
+    assert.doesNotMatch(other, closureList, other);
+  }
+  const parameters = grammar.repository.parameters.patterns as Rule[];
+  const [qualifiedParameter, parameter] = captured(parameters, "variable.parameter.z");
+  assert.deepEqual([...qualifiedParameter.exec("view: WebKit.NSView")!].slice(5), ["WebKit.", "NSView"]);
+  assert.equal(parameter.exec("in title: String")?.[1], "title");
+  const untyped = new RegExp(parameters.find((rule) => rule.match && !rule.captures)!.match!, "g");
+  assert.deepEqual("(item, index) =>".match(untyped), ["item", "index"]);
+  assert.deepEqual("(i32, String) => void".match(untyped), ["i32"]);
+
+  // Struct literals open after `(`, `[`, `,` or `=`; blocks do not.
+  const literal = grammar.repository.literals.patterns[0] as Rule;
+  const opensLiteral = new RegExp(literal.begin!);
+  for (const opened of ['WebView({ entry: "web/index.html" })', "const options: Options = { label: name };", "function center(options: Options = { animate: true })", "list.push(a, { b: 1 })"]) {
+    assert.match(opened, opensLiteral, opened);
+  }
+  for (const block of ["if (ready) {", "run: (): void => {", "match (value) {", "function show(): void {", "struct Inset {", "} else {"]) {
+    assert.doesNotMatch(block, opensLiteral, block);
+  }
+  const [key] = captured(literal.patterns!, "variable.other.property.z");
+  const keys = new RegExp(key.source, "g");
+  assert.deepEqual(
+    [...'{ entry: "web/index.html", inset: Inset.all(12), bridge: bridge }'.matchAll(keys)].map((found) => found[1]),
+    ["entry", "inset", "bridge"],
+  );
+
+  // A call taking a closure is not a match arm, and a closure's return type stays a type.
+  const arm = new RegExp(grammar.repository.matchPatterns.patterns
+    .find((rule: Rule & { name?: string }) => rule.name === "constant.language.enum-member.z").match);
+  for (const variant of ["some(value) =>", "tag({ name, x }) =>", "empty =>"]) assert.match(variant, arm, variant);
+  for (const other of ['Text({ value: () => "A" })', "items.map((item) => item)", "(): void => {}"]) {
+    assert.doesNotMatch(other, arm, other);
+  }
+});
+
 test("speaks the LSP initialize and shutdown protocol over stdio", () => {
   const lsp = resolve(projectRoot, "compiler/src/lsp.ts");
   const messages = [
