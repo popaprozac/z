@@ -2412,6 +2412,58 @@ test("makes oneshot channels natively", () => {
   }
 }, 600_000);
 
+test("waits in Apple's main run loop when a program imports foreign code", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // With no AppKit loop, a main-queue block and a main-run-loop timer send
+  // the values main awaits; a delay and a worker's hop and send still wake
+  // it.
+  const program = resolve(directory, "main-run-loop-wait");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-main-run-loop-wait.zs"), program], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const sanitized = resolve(directory, "main-run-loop-wait-sanitized");
+  const compiled = spawnSync("clang", [
+    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", `${program}.m`, "-o", sanitized,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  for (const executable of [program, sanitized]) {
+    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "main queue sent 42\nrun-loop timer sent 7\nworker sent 9\n");
+  }
+  // When a delay is main's only wait, a queued main-queue block runs before
+  // the delay ends; one queued after main's last wait never runs.
+  const delayRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-main-run-loop-delay.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(delayRun.status, 0, delayRun.stderr);
+  assert.equal(delayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "main-queue block ran\ndelay done\n");
+  // A scope dropped on main joins in the run loop, where the main-queue
+  // drain a worker's hop queued runs main's executor inside the join's own
+  // wait. It ends as the same program without a foreign import does.
+  const hopDrop = resolve(directory, "main-run-loop-hop-drop.zs");
+  writeFileSync(hopDrop, 'import AppKit from "AppKit/AppKit.h";\n'
+    + readFileSync(resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs"), "utf8"));
+  const hopDropRun = spawnSync(driver, ["run", hopDrop], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(hopDropRun.status, 0, hopDropRun.stderr);
+  assert.equal(hopDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "dropping with a hop queued", "worker hopped to main", "dropped",
+    "dropping the waiter", "worker hopped to main", "short job got 7", "late job ran", "",
+  ].join("\n"));
+  // A program without foreign imports cannot put work on the main queue, and
+  // its executor waits as before.
+  const pure = resolve(directory, "main-run-loop-pure.zs");
+  writeFileSync(pure, 'import { delay } from "std/time";\nasync function main(): i32 {\n  await delay(1);\n  return 0;\n}\n');
+  const pureEmit = spawnSync(driver, ["emit", pure], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(pureEmit.status, 0, pureEmit.stderr);
+  assert.doesNotMatch(pureEmit.stdout, /CoreFoundation|CFRunLoop/);
+}, 600_000);
+
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   // `copy` of a class reference, an Option of one, a Weak, a function value,

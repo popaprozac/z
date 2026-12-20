@@ -495,13 +495,14 @@ function loadProject(
   }
   // Threads that place work on main may run under the Darwin main run loop:
   // Stage 0 links CoreFoundation for such a program, so its headers may use
-  // the run loop without a manifest entry.
+  // the run loop without a manifest entry. A program that imports foreign
+  // code waits for Z work in that loop.
   const frameworkPlatform = match (in config.platform) {
     some(value) => copy value;
     none => compilerHostPlatform();
   };
   if (frameworkPlatform == "macos") {
-    let runLoopProgram = false;
+    let runLoopProgram = foreignModules.length > 0;
     for (const module of modules) {
       if (programPlacesWorkFromThreads(module.program)) runLoopProgram = true;
     }
