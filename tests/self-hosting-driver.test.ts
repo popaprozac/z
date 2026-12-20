@@ -1721,6 +1721,41 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   });
   assert.equal(annotatedClosureRun.status, 0, annotatedClosureRun.stderr);
   assert.equal(annotatedClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "kept\n");
+  // A generic body moves a value whose type is built from its type parameter
+  // for every type argument: an owning instance type moves, a copyable one
+  // copies (each copyable specialization once refused the move). Stage 0
+  // refuses the copyable ones.
+  const genericMoveRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-move-copyable.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericMoveRun.status, 0, genericMoveRun.stderr);
+  assert.equal(genericMoveRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "text 3 named 7 boxed 9 slotted\n4 maybe 5 reboxed 6 respread 8 listed\n");
+  // The moved binding stays moved for every type argument, and concrete code
+  // still cannot move a copyable value.
+  const genericMoveRejection = resolve(directory, "generic-move-rejection.zs");
+  for (const [lines, message] of [
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error: use of moved value "value"'],
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error: use of moved value "value"'],
+    [["struct Box<T> {", "  item: T;", "}", "function reboxed<T>(value: Box<T>): Box<T> {", "  const moved = move value;", "  const again = value;",
+      "  return moved;", "}", "function main(): i32 { const count = reboxed<usize>(Box<usize>({ item: 3 })); return 0; }"],
+      '6:17: error: use of moved value "value"'],
+    [["function main(): i32 {", "  const count: usize = 3;", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type usize has no unique ownership to move"],
+    [["function main(): i32 {", "  const count = Option<usize>.some(3);", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type Option<usize> has no unique ownership to move"],
+  ] as const) {
+    writeFileSync(genericMoveRejection, `${lines.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["check", genericMoveRejection], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${message}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${genericMoveRejection}:${message}`), rejection.stderr);
+  }
   // A field default is checked where it is declared, with no locals in
   // scope, as Stage 0 checks it.
   const fieldDefaultSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-field-default-calls.zs"), "utf8");

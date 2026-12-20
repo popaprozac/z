@@ -3305,8 +3305,13 @@ function inferContextualObjectExpressionNode(
       }
     }
     if (spreadMode == "move") {
-      // A type naming a type parameter waits for each instance.
-      if (!typeMentionsActiveTypeParameter(bindings, sourceType) && !typeMovesOnOwnedUse(modules, moduleIndex, sourceType)) {
+      // A type naming a type parameter moves in every instance, as a plain
+      // copy where it is copyable; the instance finds the move by offset.
+      const typeParameterSource = typeMentionsActiveTypeParameter(bindings, sourceType);
+      if (typeParameterSource) evidence.typeParameterMoves.add(tree.nodes[spreadIndex].offset);
+      if (!typeParameterSource
+        && !modules[moduleIndex].semanticEvidence.typeParameterMoves.has(tree.nodes[spreadIndex].offset)
+        && !typeMovesOnOwnedUse(modules, moduleIndex, sourceType)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
@@ -11269,6 +11274,12 @@ function inferExpressionNodeKind(
       operand,
       inout evidence
     );
+    // A specialization is checked with its type arguments in place of the
+    // parameters, so it finds the moves its generic body checked by offset.
+    const typeParameterOperand = typeMentionsActiveTypeParameter(bindings, operand);
+    if (value == "move" && typeParameterOperand) {
+      evidence.typeParameterMoves.add(tree.nodes[index].offset);
+    }
     const result = try unaryOperatorType(
       module,
       modules,
@@ -11277,7 +11288,8 @@ function inferExpressionNodeKind(
       index,
       value,
       operand,
-      typeMentionsActiveTypeParameter(bindings, operand)
+      typeParameterOperand
+        || (value == "move" && modules[moduleIndex].semanticEvidence.typeParameterMoves.has(tree.nodes[index].offset))
     );
     if (value == "view" && result.byteLength > 0) {
       const operandIndex = children[0];
