@@ -125,6 +125,7 @@ import {
   borrowValueBindingInPlace,
   copyBindingFlowStates,
   copyBindingNarrowing,
+  copyBindingOwnership,
   copyValueBindings,
   closeArenaViewBindings,
   expressionViewOrigin,
@@ -145,6 +146,9 @@ import {
   ownerlessViewOwner,
   setExpressionViewOrigin,
   mergeBindingFlowStates,
+  joinBindingFlowStates,
+  joinBindingOwnership,
+  NativeLoopExit,
   setValueBindingInitialization,
   setValueBindingClassAlias,
   setValueBindingClassAliasContained,
@@ -11942,6 +11946,7 @@ function inferExpressionNodeKind(
     );
   }
   if (kind == ExpressionKind.whileExpression && children.length == 3) {
+    const loopEntry = copyValueBindings(bindings);
     const condition = try inferExpressionNodeType(
       module,
       modules,
@@ -11988,6 +11993,8 @@ function inferExpressionNodeKind(
     try validateLoopValueBody(module, arena, bodyStatements, false);
     try validateSelectEndsBlock(module, arena, bodyStatements, true);
     const expectedReturn = returnBindingType(bindings);
+    const bodyEntry = copyValueBindings(bodyBindings);
+    const firstExit = evidence.loopExits.length;
     const bodyContinues = try inferStatementSequence(
       module,
       modules,
@@ -11998,10 +12005,18 @@ function inferExpressionNodeKind(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (bodyContinues) {
       mergeBindingFlowStates(inout bindings, bodyBindings, elseBindings);
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
+    }
+    joinLoopExits(inout bindings, exits);
+    let iteration = copyValueBindings(loopEntry);
+    let again = joinLoopRestart(inout iteration, exits, bodyContinues, bodyBindings);
+    while (again) {
+      again = try checkLaterLoopValueIteration(module, modules, moduleIndex, arena, tree, children[0], children[2],
+        expectedType, bodyStatements, bodyEntry, expectedReturn, inout iteration, inout bindings);
     }
     return try loopValueType(module, modules, moduleIndex, arena, tree, index, elseType, expectedType,
       bodyStatements, evidence);
@@ -12038,6 +12053,7 @@ function inferExpressionNodeKind(
     );
     try requireSettledExpressionType(module, tree, children[3], elseType);
 
+    const loopEntry = copyValueBindings(bindings);
     let bodyBindings = copyValueBindings(bindings);
     markRegionControlFlow(inout bodyBindings, "loop");
     if (collectionHasLength(iterableType)) {
@@ -12078,6 +12094,8 @@ function inferExpressionNodeKind(
     try validateLoopValueBody(module, arena, bodyStatements, false);
     try validateSelectEndsBlock(module, arena, bodyStatements, true);
     const expectedReturn = returnBindingType(bindings);
+    const bodyEntry = copyValueBindings(bodyBindings);
+    const firstExit = evidence.loopExits.length;
     const bodyContinues = try inferStatementSequence(
       module,
       modules,
@@ -12088,10 +12106,18 @@ function inferExpressionNodeKind(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (bodyContinues) {
       mergeBindingFlowStates(inout bindings, bodyBindings, elseBindings);
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
+    }
+    joinLoopExits(inout bindings, exits);
+    let iteration = copyValueBindings(loopEntry);
+    let again = joinLoopRestart(inout iteration, exits, bodyContinues, bodyBindings);
+    while (again) {
+      again = try checkLaterLoopValueIteration(module, modules, moduleIndex, arena, tree, tree.nodes.length,
+        children[3], expectedType, bodyStatements, bodyEntry, expectedReturn, inout iteration, inout bindings);
     }
     return try loopValueType(module, modules, moduleIndex, arena, tree, index, elseType, expectedType,
       bodyStatements, evidence);
@@ -18389,23 +18415,8 @@ function inferStatement(
     }
     return false;
   }
-  if (kind == StatementKind.ifStatement || kind == StatementKind.whileStatement) {
-    match (in arena.nodes[index].expression) {
-      some(condition) => {
-        const actual = try inferExpressionType(module, modules, moduleIndex, arena, condition, inout bindings, inout evidence);
-        if (actual.byteLength > 0) {
-          try requireExpressionSyntaxType(
-            module,
-            modules,
-            moduleIndex,
-            condition,
-            "boolean",
-            actual
-          );
-        }
-      }
-      none => {}
-    }
+  if (kind == StatementKind.ifStatement) {
+    try inferStatementCondition(module, modules, moduleIndex, arena, index, inout bindings, inout evidence);
   }
   if (kind == StatementKind.ifStatement && arena.nodes[index].compileTime) {
     match (in arena.nodes[index].expression) {
@@ -18498,10 +18509,14 @@ function inferStatement(
     return thenContinues || elseContinues;
   }
   if (kind == StatementKind.whileStatement) {
+    const loopEntry = copyValueBindings(bindings);
+    try inferStatementCondition(module, modules, moduleIndex, arena, index, inout bindings, inout evidence);
     const beforeLoop = copyValueBindings(bindings);
     let loopBindings = copyValueBindings(bindings);
     preserveLoopViewBindings(inout loopBindings);
     markRegionControlFlow(inout loopBindings, "loop");
+    const bodyEntry = copyValueBindings(loopBindings);
+    const firstExit = evidence.loopExits.length;
     const loopContinues = try inferStatementSequence(
       module,
       modules,
@@ -18512,6 +18527,7 @@ function inferStatement(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (loopContinues) {
       mergeBindingFlowStates(
         inout bindings,
@@ -18520,6 +18536,19 @@ function inferStatement(
       );
     } else {
       copyBindingFlowStates(inout bindings, beforeLoop);
+    }
+    joinLoopExits(inout bindings, exits);
+    // A later iteration tests the condition again, from where the one before
+    // it went around.
+    let iteration = copyValueBindings(loopEntry);
+    let again = joinLoopRestart(inout iteration, exits, loopContinues, loopBindings);
+    while (again) {
+      let tested = copyValueBindings(iteration);
+      let testEvidence = emptySemanticEvidence();
+      try inferStatementCondition(module, modules, moduleIndex, arena, index, inout tested, inout testEvidence);
+      joinBindingFlowStates(inout bindings, tested);
+      again = try checkLaterLoopIteration(module, modules, moduleIndex, arena, statementChildren, bodyEntry,
+        tested, expectedReturn, inout iteration, inout bindings);
     }
     return true;
   }
@@ -18651,6 +18680,8 @@ function inferStatement(
         );
       }
     }
+    const bodyEntry = copyValueBindings(loopBindings);
+    const firstExit = evidence.loopExits.length;
     const loopContinues = try inferStatementSequence(
       module,
       modules,
@@ -18661,6 +18692,7 @@ function inferStatement(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (loopContinues) {
       mergeBindingFlowStates(
         inout bindings,
@@ -18669,6 +18701,14 @@ function inferStatement(
       );
     } else {
       copyBindingFlowStates(inout bindings, beforeLoop);
+    }
+    joinLoopExits(inout bindings, exits);
+    let iteration = copyValueBindings(beforeLoop);
+    let again = joinLoopRestart(inout iteration, exits, loopContinues, loopBindings);
+    while (again) {
+      const tested = copyValueBindings(iteration);
+      again = try checkLaterLoopIteration(module, modules, moduleIndex, arena, statementChildren, bodyEntry,
+        tested, expectedReturn, inout iteration, inout bindings);
     }
     return true;
   }
@@ -18703,6 +18743,15 @@ function inferStatement(
     );
     if (scopeContinues) copyBindingFlowStates(inout bindings, scopeBindings);
     return scopeContinues;
+  }
+  if (kind == StatementKind.breakStatement || kind == StatementKind.continueStatement) {
+    // These bindings reach the loop's exit or its next iteration, and not the
+    // statement after this one.
+    evidence.loopExits.push(NativeLoopExit({
+      continuing: kind == StatementKind.continueStatement,
+      bindings: copyValueBindings(bindings),
+    }));
+    return false;
   }
   let nestedBindings = copyValueBindings(bindings);
   if (kind == StatementKind.unsafeStatement) {
@@ -19298,6 +19347,142 @@ function holdViewsUsedAfter(
     bindingIndex = bindingIndex + 1;
   }
   return held;
+}
+
+// The `break` and `continue` states recorded since `first`, taken off the
+// stack: they belong to the loop whose body was checked from there.
+function takeLoopExits(
+  inout evidence: ModuleSemanticEvidence,
+  first: usize
+): Array<NativeLoopExit> {
+  let exits = Array<NativeLoopExit>();
+  while (evidence.loopExits.length > first) {
+    match (evidence.loopExits.pop()) {
+      some(exit) => exits.push(exit);
+      none => {}
+    }
+  }
+  return exits;
+}
+
+// A loop's `break` and `continue` states reach the state after it: a
+// continue's through a later test of the condition.
+function joinLoopExits(
+  inout bindings: Array<NativeValueBinding>,
+  in exits: Array<NativeLoopExit>
+): void {
+  for (const exit of exits) {
+    joinBindingFlowStates(inout bindings, exit.bindings);
+  }
+}
+
+// Joins what goes around a loop again, the end of its body and each
+// `continue`, into where the next iteration starts, and answers whether that
+// moved or initialized anything differently.
+function joinLoopRestart(
+  inout iteration: Array<NativeValueBinding>,
+  in exits: Array<NativeLoopExit>,
+  bodyContinues: boolean,
+  in bodyEnd: Array<NativeValueBinding>
+): boolean {
+  let changed = false;
+  for (const exit of exits) {
+    if (exit.continuing && joinBindingOwnership(inout iteration, exit.bindings)) changed = true;
+  }
+  if (bodyContinues && joinBindingOwnership(inout iteration, bodyEnd)) changed = true;
+  return changed;
+}
+
+// A loop's first iteration is checked from the bindings before the loop, but
+// a later one starts where an iteration went around again: a value the body
+// moved and did not assign again is moved there. This checks the body again
+// from `bodyEntry`, the first iteration's start, with the bindings from before
+// the loop owned as `tested` has them. Its evidence is thrown away: the first
+// iteration recorded what lowering reads, and a later one only finds the
+// errors it meets. Each state that leaves the loop joins `exit`, and each that
+// goes around joins `iteration`; it answers whether that changed `iteration`.
+function checkLaterLoopIteration(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in body: Array<usize>,
+  in bodyEntry: Array<NativeValueBinding>,
+  in tested: Array<NativeValueBinding>,
+  in expectedReturn: String,
+  inout iteration: Array<NativeValueBinding>,
+  inout exit: Array<NativeValueBinding>
+): boolean throws ModuleResolveError {
+  let passBindings = copyValueBindings(bodyEntry);
+  copyBindingOwnership(inout passBindings, tested, iteration.length);
+  let passEvidence = emptySemanticEvidence();
+  const continues = try inferStatementSequence(module, modules, moduleIndex, arena, body,
+    inout passBindings, inout passEvidence, expectedReturn);
+  joinLoopExits(inout exit, passEvidence.loopExits);
+  if (continues) joinBindingFlowStates(inout exit, passBindings);
+  return joinLoopRestart(inout iteration, passEvidence.loopExits, continues, passBindings);
+}
+
+// A later iteration of a loop value: its condition, when it has one (a
+// `while`'s, at `condition`; a `for` passes the tree's length), is tested
+// again, and the `else` branch runs from there when the loop is exhausted.
+// Like the body, they are checked into throwaway evidence.
+function checkLaterLoopValueIteration(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  condition: usize,
+  elseIndex: usize,
+  in expectedType: String,
+  in body: Array<usize>,
+  in bodyEntry: Array<NativeValueBinding>,
+  in expectedReturn: String,
+  inout iteration: Array<NativeValueBinding>,
+  inout exit: Array<NativeValueBinding>
+): boolean throws ModuleResolveError {
+  let tested = copyValueBindings(iteration);
+  let testEvidence = emptySemanticEvidence();
+  if (condition < tree.nodes.length) {
+    const conditionType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, condition,
+      inout tested, inout testEvidence);
+  }
+  let exhausted = copyValueBindings(tested);
+  markRegionControlFlow(inout exhausted, "loop");
+  const elseType = try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree, elseIndex,
+    expectedType, inout exhausted, inout testEvidence);
+  joinBindingFlowStates(inout exit, exhausted);
+  return try checkLaterLoopIteration(module, modules, moduleIndex, arena, body, bodyEntry, tested,
+    expectedReturn, inout iteration, inout exit);
+}
+
+// Checks the boolean condition of an `if` or `while` statement.
+function inferStatementCondition(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  match (in arena.nodes[index].expression) {
+    some(condition) => {
+      const actual = try inferExpressionType(module, modules, moduleIndex, arena, condition, inout bindings, inout evidence);
+      if (actual.byteLength > 0) {
+        try requireExpressionSyntaxType(
+          module,
+          modules,
+          moduleIndex,
+          condition,
+          "boolean",
+          actual
+        );
+      }
+    }
+    none => {}
+  }
 }
 
 function preserveLoopViewBindings(
