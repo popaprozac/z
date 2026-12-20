@@ -1664,6 +1664,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // and receives on main that a worker's synchronous sends and close wake.
     "tests/fixtures/native-async-channel-receive.zs",
     "tests/fixtures/native-async-channel-thread-wake.zs",
+    // A conditional whose condition is a module constant, here or imported,
+    // in a template part, an argument, a return, and a field: a template
+    // part emitted the constant where it wanted the selected arm.
+    "tests/fixtures/native-module-const-conditionals/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
