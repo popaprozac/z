@@ -41,6 +41,9 @@ const nativeChecks = new Map<string, ChildProcess>();
 const nativeCheckTimeout = 120_000;
 let input = Buffer.alloc(0);
 let shuttingDown = false;
+// A client with a native `z lsp` asks for completion and tokens only
+// (`initializationOptions.diagnostics: false`): no checks run here.
+let reportsDiagnostics = true;
 
 process.stdin.on("data", (chunk: Buffer) => {
   input = Buffer.concat([input, chunk]);
@@ -72,6 +75,7 @@ async function dispatch(message: JsonRpcMessage): Promise<void> {
     if (!message.method) return;
     switch (message.method) {
       case "initialize":
+        reportsDiagnostics = message.params?.initializationOptions?.diagnostics !== false;
         respond(message.id!, {
           capabilities: {
             textDocumentSync: { openClose: true, change: 1, save: { includeText: true } },
@@ -165,7 +169,7 @@ async function dispatch(message: JsonRpcMessage): Promise<void> {
 
 function publishDiagnostics(uri: string): void {
   const document = documents.get(uri);
-  if (!document) return;
+  if (!document || !reportsDiagnostics) return;
   if (checksNatively(uri)) {
     checkNatively(uri);
     return;
