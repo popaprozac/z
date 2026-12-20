@@ -1,4 +1,5 @@
 import { Map, Set } from "std/collections";
+import { NativeLoopExit } from "./semantic-flow-state.zs";
 
 export struct ModuleSource {
   path: String;
@@ -185,6 +186,10 @@ export struct ModuleSemanticEvidence {
   // Names read as a module function's value, by offset: a binding in scope,
   // a closure's parameter included, is never one.
   functionValueReads: Set<usize> = Set<usize>();
+  // Each `move` or `...move` spread in a generic body of a value whose type
+  // names one of its type parameters, by offset: every specialization allows
+  // it, as a plain copy where the instance's type is copyable.
+  typeParameterMoves: Set<usize> = Set<usize>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.
@@ -205,6 +210,10 @@ export struct ModuleSemanticEvidence {
   objectiveCSelectors: Array<ModuleObjCSelectorResolution> = Array<ModuleObjCSelectorResolution>();
   objectiveCSubclasses: Array<ModuleObjCSubclassPlan> =
     Array<ModuleObjCSubclassPlan>();
+  // Checking state, not evidence: the `break` and `continue` states of the
+  // loops being checked, innermost last. Each loop takes its own when its
+  // body is checked.
+  loopExits: Array<NativeLoopExit> = Array<NativeLoopExit>();
 }
 
 // Source-owned native classes are not Z ARC aggregates or protocol adapters.

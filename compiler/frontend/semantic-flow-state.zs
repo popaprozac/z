@@ -1268,6 +1268,25 @@ export function copyBindingFlowStates(
   }
 }
 
+// The types, narrowed or not, that `source` gives each of the program's own
+// bindings; their flow states stay as `target` has them. Compiler bindings
+// (`__z_native...`) keep their merged values, which a loop still needs from
+// a branch that left for it.
+export function copyBindingNarrowing(
+  inout target: Array<NativeValueBinding>,
+  in source: Array<NativeValueBinding>
+): void {
+  let index: usize = 0;
+  while (index < target.length && index < source.length) {
+    if (!bindingNameHasPrefix(target[index].name, "__z_native")) {
+      target[index].typeName = copy source[index].typeName;
+      target[index].instanceNarrowed = source[index].instanceNarrowed;
+      target[index].narrowedFrom = copy source[index].narrowedFrom;
+    }
+    index = index + 1;
+  }
+}
+
 export function mergeBindingFlowStates(
   inout target: Array<NativeValueBinding>,
   in left: Array<NativeValueBinding>,
@@ -1348,6 +1367,65 @@ export function mergeBindingFlowStates(
     );
     index = index + 1;
   }
+}
+
+// Joins `incoming`, another state that reaches the same point, into `target`.
+export function joinBindingFlowStates(
+  inout target: Array<NativeValueBinding>,
+  in incoming: Array<NativeValueBinding>
+): void {
+  const current = copyValueBindings(target);
+  mergeBindingFlowStates(inout target, current, incoming);
+}
+
+// Joins the ownership and initialization of `incoming`, another state that
+// reaches the same point, into each binding of `target`, and answers whether
+// that changed any.
+export function joinBindingOwnership(
+  inout target: Array<NativeValueBinding>,
+  in incoming: Array<NativeValueBinding>
+): boolean {
+  let changed = false;
+  let index: usize = 0;
+  while (index < target.length && index < incoming.length) {
+    const ownership = mergedOwnership(target[index].ownership, incoming[index].ownership);
+    if (ownership != target[index].ownership) {
+      replaceBindingOwnership(inout target, index, ownership);
+      changed = true;
+    }
+    const initialization = mergedInitialization(
+      target[index].initialization,
+      incoming[index].initialization
+    );
+    if (initialization != target[index].initialization) {
+      replaceBindingInitialization(inout target, index, initialization);
+      changed = true;
+    }
+    index = index + 1;
+  }
+  return changed;
+}
+
+// Gives the first `count` bindings of `target` their ownership and
+// initialization in `source`.
+export function copyBindingOwnership(
+  inout target: Array<NativeValueBinding>,
+  in source: Array<NativeValueBinding>,
+  count: usize
+): void {
+  let index: usize = 0;
+  while (index < count && index < target.length && index < source.length) {
+    replaceBindingOwnership(inout target, index, source[index].ownership);
+    replaceBindingInitialization(inout target, index, source[index].initialization);
+    index = index + 1;
+  }
+}
+
+// The bindings where a `break` or `continue` leaves its block. A break's
+// state reaches the loop's exit; a continue's also starts the next iteration.
+export struct NativeLoopExit {
+  continuing: boolean;
+  bindings: Array<NativeValueBinding>;
 }
 
 // Child-task loans. Each explicit `async scope` opens one task-loan binding
