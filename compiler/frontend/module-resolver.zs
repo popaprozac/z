@@ -17133,34 +17133,31 @@ function inferStatement(
           stored = type.name.copyBytes(0, type.name.byteLength);
         }
       }
-      none => {
-        match (in arena.nodes[index].expression) {
-          some(expression) => {
-            if (expression.offset >= arena.nodes[index].offset && stored.byteLength > 0) {
-              const bindingOffset = arena.nodes[index].nameOffset;
-              const bindingLine = arena.nodes[index].nameLine;
-              const bindingColumn = arena.nodes[index].nameColumn;
-              const bindingName = arena.nodes[index].name.copyBytes(
-                0,
-                arena.nodes[index].name.byteLength
-              );
-              const mutableBinding = arena.nodes[index].mutableBinding;
-              recordBindingResolution(
-                modules,
-                moduleIndex,
-                bindingOffset,
-                bindingLine,
-                bindingColumn,
-                bindingName,
-                mutableBinding,
-                stored,
-                inout evidence
-              );
-            }
-          }
-          none => {}
-        }
-      }
+      none => {}
+    }
+    // Annotated or inferred, with or without an initializer: the editor finds
+    // a local's declaration and type here. An initializer that starts before
+    // its declaration belongs to a statement the compiler built.
+    const authored = match (in arena.nodes[index].expression) {
+      some(expression) => expression.offset >= arena.nodes[index].offset;
+      none => true;
+    };
+    if (authored && stored.byteLength > 0) {
+      const bindingName = arena.nodes[index].name.copyBytes(
+        0,
+        arena.nodes[index].name.byteLength
+      );
+      recordBindingResolution(
+        modules,
+        moduleIndex,
+        arena.nodes[index].nameOffset,
+        arena.nodes[index].nameLine,
+        arena.nodes[index].nameColumn,
+        bindingName,
+        arena.nodes[index].mutableBinding,
+        stored,
+        inout evidence
+      );
     }
     match (in arena.nodes[index].expression) {
       some(expression) => {
