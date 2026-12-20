@@ -6070,6 +6070,50 @@ test("reports struct literal sites in native program metadata", () => {
   ]);
 }, 300_000);
 
+test("reports struct literals in default arguments in native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-default-arguments");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(project, "z.json"), JSON.stringify({
+    package: { name: "lib", version: "0.0.0" },
+    library: { entry: "lib.zs" },
+  }));
+  const library = resolve(project, "lib.zs");
+  const source = [
+    "export struct Options {",
+    "  flag: boolean = true;",
+    "}",
+    "",
+    "export function make(options: Options = Options({})): boolean {",
+    "  return options.flag;",
+    "}",
+    "",
+    "export class App {",
+    "  flag: boolean;",
+    "  constructor(options: Options) {",
+    "    this.flag = options.flag;",
+    "  }",
+    "  static function create(options: Options = Options({ flag: false })): App {",
+    "    return new App(options);",
+    "  }",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(library, source);
+  const checking = spawnSync(driver, ["check", library], { encoding: "utf8" });
+  assert.equal(checking.status, 0, checking.stderr);
+  const metadata = spawnSync(driver, ["metadata", project], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  const document = JSON.parse(metadata.stdout) as {
+    modules: Array<{ path: string; structLiterals: Array<{ offset: number; end: number; target: { symbol: string } }> }>;
+  };
+  const literals = document.modules.find((module) => module.path === realpathSync(library))!.structLiterals;
+  assert.deepEqual(
+    literals.map((literal) => [literal.target.symbol, source.slice(literal.offset, literal.end)]),
+    [["Options", "({})"], ["Options", "({ flag: false })"]],
+  );
+}, 300_000);
+
 test("builds C export libraries through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const cExportProject = resolve(
