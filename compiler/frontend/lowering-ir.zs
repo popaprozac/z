@@ -35946,6 +35946,18 @@ export function asyncFrameLocalRoots(
   return locals;
 }
 
+// `roots` and every statement under them. A closure's or a block helper's
+// statements are not among a statement's children: that callable owns their
+// locals and plans their cleanups itself.
+function collectStatementTree(
+  in statements: Array<LoweredStatement>, in roots: Array<usize>, inout found: Array<usize>
+): void {
+  for (const root of roots) {
+    found.push(root);
+    collectStatementTree(statements, statements[root].children, inout found);
+  }
+}
+
 function ensureMainFrameLocalLiveFlags(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -36647,11 +36659,7 @@ function lowerFunction(
   const rootLoopCleanups = Array<LoweredCleanup>();
   if (frameOwners) {
     let frameLocals = Array<usize>();
-    let index: usize = 0;
-    while (index < statements.length) {
-      frameLocals.push(index);
-      index = index + 1;
-    }
+    collectStatementTree(statements, planningRoots, inout frameLocals);
     ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals,
       inout statements, inout liveFlags);
   }
