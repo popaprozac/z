@@ -1366,9 +1366,13 @@ function recordClosureScope(
   inout evidence: ModuleSemanticEvidence
 ): void {
   let parameterNames = Array<String>();
+  let parameterLines = Array<usize>();
+  let parameterColumns = Array<usize>();
   for (const child of tree.nodes[index].children) {
     if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) {
       parameterNames.push(copy tree.nodes[child].value);
+      parameterLines.push(tree.nodes[child].line);
+      parameterColumns.push(tree.nodes[child].column);
     }
   }
   const entry = ModuleClosureScope({
@@ -1376,6 +1380,8 @@ function recordClosureScope(
     endOffset: tree.nodes[index].endOffset,
     parameterNames,
     parameterTypes: copy parameterTypes,
+    parameterLines,
+    parameterColumns,
   });
   let existing: usize = 0;
   while (existing < evidence.closureScopes.length) {

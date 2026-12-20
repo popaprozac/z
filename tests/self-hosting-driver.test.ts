@@ -10943,7 +10943,7 @@ test("checks a z.json package with native platforms through z lsp", async () => 
   }
 }, 300_000);
 
-test("hovers and goes to annotated locals through z lsp", async () => {
+test("hovers and goes to annotated locals and parameters through z lsp", async () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   rmSync(resolve(directory, "language-server-locals"), { recursive: true, force: true });
   mkdirSync(resolve(directory, "language-server-locals"), { recursive: true });
@@ -10957,6 +10957,19 @@ test("hovers and goes to annotated locals through z lsp", async () => {
     "    i = i + 1;",
     "  }",
     "  return i32(i) - 3;",
+    "}",
+    "",
+    "class Tally {",
+    "  total: usize;",
+    "",
+    "  constructor(start: usize) {",
+    "    this.total = start;",
+    "  }",
+    "}",
+    "",
+    "function shifted(): usize {",
+    "  const shift = (by: usize): usize => by + 1;",
+    "  return shift(2);",
     "}",
     "",
   ].join("\n");
@@ -10979,6 +10992,15 @@ test("hovers and goes to annotated locals through z lsp", async () => {
     });
     assert.equal(target.result?.uri, uri);
     assert.deepEqual(target.result?.range.start, lspPosition(main, "i:", 1));
+    // A constructor's and a closure's parameters resolve like a function's.
+    assert.equal(await hoverAt("start", 1), "```z\nstart: usize\n```");
+    assert.equal(await hoverAt("start", 2), "```z\nstart: usize\n```");
+    assert.equal(await hoverAt("by +", 1), "```z\nby: usize\n```");
+    const definitionAt = async (needle: string) => (await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(main, needle, 1),
+    })).result?.range.start;
+    assert.deepEqual(await definitionAt("start;"), lspPosition(main, "start", 1));
+    assert.deepEqual(await definitionAt("by +"), lspPosition(main, "by:", 1));
     await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
@@ -11058,6 +11080,26 @@ test("colors names from the native check through z lsp", async () => {
     "  return pick(Mode.idle) + local - 42;",
     "}",
     "",
+    "function steps(): i32 {",
+    "  let taken: i32 = 0;",
+    "  const stride: i32 = 2;",
+    "  taken = taken + stride;",
+    "  return taken;",
+    "}",
+    "",
+    "class Tally {",
+    "  total: i32;",
+    "",
+    "  constructor(start: i32) {",
+    "    this.total = start;",
+    "  }",
+    "}",
+    "",
+    "function scaled(): i32 {",
+    "  const scale = (factor: i32): i32 => factor * 2;",
+    "  return scale(21) - 42;",
+    "}",
+    "",
   ].join("\n");
   writeFileSync(mainPath, main);
   const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
@@ -11101,6 +11143,16 @@ test("colors names from the native check through z lsp", async () => {
     assert.equal(classOf(colored, "count", 2), "property/0");
     assert.equal(classOf(colored, "idle", 2), "enumMember/0");
     assert.equal(classOf(colored, "local", 3), "variable/2");
+    // Annotated locals color from their bindings, as inferred ones do.
+    assert.equal(classOf(colored, "taken"), "variable/1");
+    assert.equal(classOf(colored, "stride"), "variable/3");
+    assert.equal(classOf(colored, "taken", 3), "variable/0");
+    assert.equal(classOf(colored, "stride", 2), "variable/2");
+    // So do a constructor's and a closure's parameters.
+    assert.equal(classOf(colored, "start"), "parameter/1");
+    assert.equal(classOf(colored, "start", 2), "parameter/0");
+    assert.equal(classOf(colored, "factor"), "parameter/1");
+    assert.equal(classOf(colored, "factor", 2), "parameter/0");
     assert.equal(classOf(colored, "return"), "keyword/0");
     // Declaration keywords keep their grammar scopes.
     assert.equal(classOf(colored, "function"), "none");
