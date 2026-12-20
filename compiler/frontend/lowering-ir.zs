@@ -11733,6 +11733,10 @@ function resolvedExpressionResolutionIndex(
   in tree: ExpressionTree,
   index: usize
 ): usize {
+  // A conditional starts where its condition does, so the record at that
+  // offset is the condition's: its type, or the module constant or foreign
+  // value it names. resolvedExpressionTypeName reads a conditional's arms.
+  if (tree.nodes[index].kind == ExpressionKind.conditionalExpression) return evidence.expressionResolutions.length;
   // A value-producing scope keeps its type under its own key, apart from
   // any expression that begins with it.
   const offset = tree.nodes[index].kind == ExpressionKind.asyncScopeExpression
