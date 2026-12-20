@@ -622,7 +622,8 @@
           "endCaptures": {
             "0": { "name": "punctuation.definition.template-expression.end.z" }
           },
-          "patterns": [{ "include": "$self" }]
+          "contentName": "meta.embedded.line.z",
+          "patterns": [{ "include": "$self" }, { "include": "#blocks" }]
         }, {
           "name": "constant.character.escape.z",
           "match": "\\\\[nrt\\\\`$]"
