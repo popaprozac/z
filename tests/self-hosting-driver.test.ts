@@ -2193,6 +2193,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
 }, 600_000);
 
+// Counts channel storages made and freed in an emitted program; at exit it
+// prints the live count and aborts unless every one was freed.
+function countLiveChannels(source: string): string {
+  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
+  assert.ok([...source.matchAll(releases)].length > 0);
+  return "static long z_test_live_channels;\n" + source
+    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
+    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
+    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { const long live = __atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED); if (live != 0) { fprintf(stderr, \"%ld channels live at exit\\n\", live); abort(); } }\n";
+}
+
 test("awaits channel receives natively", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
@@ -2280,30 +2291,31 @@ test("awaits channel receives natively", () => {
   if (process.platform !== "darwin") return;
   // Under AppKit's run loop, an Objective-C block on the main queue answers
   // a `@thread(main)` function's receive, and a receive nobody answers is
-  // cancelled while it waits. Every channel is released.
-  const program = resolve(directory, "channel-appkit");
-  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-channel-appkit.zs"), program], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
-  });
-  assert.equal(built.status, 0, built.stderr);
-  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
-  const emitted = readFileSync(`${program}.m`, "utf8");
-  assert.ok([...emitted.matchAll(releases)].length > 0);
-  const counted = resolve(directory, "channel-appkit-counted.m");
-  writeFileSync(counted, "static long z_test_live_channels;\n" + emitted
-    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
-    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
-    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { if (__atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED) != 0) abort(); }\n");
-  const countedProgram = resolve(directory, "channel-appkit-counted");
-  const compiled = spawnSync("clang", [
-    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
-  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
-  assert.equal(compiled.status, 0, compiled.stderr);
-  for (const executable of [program, countedProgram]) {
-    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(run.stdout, "answer 42\nrun returned\n");
+  // cancelled while it waits. Every channel is released, also when the
+  // delay has elapsed before the schedule call returns, so the block is made
+  // inside `main` rather than from the run loop.
+  const fixture = resolve(projectRoot, "tests/fixtures/native-async-channel-appkit.zs");
+  const elapsed = resolve(directory, "channel-appkit-elapsed.zs");
+  writeFileSync(elapsed, readFileSync(fixture, "utf8").replace("await delay(1);", "await delay(0);"));
+  for (const [name, input] of [["channel-appkit", fixture], ["channel-appkit-elapsed", elapsed]]) {
+    const program = resolve(directory, name);
+    const built = spawnSync(driver, ["build", input, program], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(built.status, 0, built.stderr);
+    const counted = resolve(directory, `${name}-counted.m`);
+    writeFileSync(counted, countLiveChannels(readFileSync(`${program}.m`, "utf8")));
+    const countedProgram = resolve(directory, `${name}-counted`);
+    const compiled = spawnSync("clang", [
+      "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    for (const executable of [program, countedProgram]) {
+      const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 0, `${executable}: ${run.stderr || run.signal}`);
+      assert.equal(run.stdout, "answer 42\nrun returned\n");
+    }
   }
 }, 600_000);
 
@@ -2389,30 +2401,30 @@ test("makes oneshot channels natively", () => {
   if (process.platform !== "darwin") return;
   // An Objective-C completion block the main queue runs sends the value a
   // `@thread(main)` function awaits; both run on main. Every channel is
-  // released.
-  const program = resolve(directory, "oneshot-appkit");
-  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-oneshot-channel-appkit.zs"), program], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
-  });
-  assert.equal(built.status, 0, built.stderr);
-  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
-  const source = readFileSync(`${program}.m`, "utf8");
-  assert.ok([...source.matchAll(releases)].length > 0);
-  const counted = resolve(directory, "oneshot-appkit-counted.m");
-  writeFileSync(counted, "static long z_test_live_channels;\n" + source
-    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
-    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
-    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { if (__atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED) != 0) abort(); }\n");
-  const countedProgram = resolve(directory, "oneshot-appkit-counted");
-  const compiled = spawnSync("clang", [
-    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
-  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
-  assert.equal(compiled.status, 0, compiled.stderr);
-  for (const executable of [program, countedProgram]) {
-    const appRun = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
-    assert.equal(appRun.status, 0, appRun.stderr);
-    assert.equal(appRun.stdout, "the completion block sent 42\nanswer 42\nrun returned\n");
+  // released, also when the delay has elapsed before the schedule call
+  // returns, so the block is made inside `main` rather than from the run loop.
+  const fixture = resolve(projectRoot, "tests/fixtures/native-oneshot-channel-appkit.zs");
+  const elapsed = resolve(directory, "oneshot-appkit-elapsed.zs");
+  writeFileSync(elapsed, readFileSync(fixture, "utf8").replace("await delay(1);", "await delay(0);"));
+  for (const [name, input] of [["oneshot-appkit", fixture], ["oneshot-appkit-elapsed", elapsed]]) {
+    const program = resolve(directory, name);
+    const built = spawnSync(driver, ["build", input, program], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(built.status, 0, built.stderr);
+    const counted = resolve(directory, `${name}-counted.m`);
+    writeFileSync(counted, countLiveChannels(readFileSync(`${program}.m`, "utf8")));
+    const countedProgram = resolve(directory, `${name}-counted`);
+    const compiled = spawnSync("clang", [
+      "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    for (const executable of [program, countedProgram]) {
+      const appRun = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(appRun.status, 0, `${executable}: ${appRun.stderr || appRun.signal}`);
+      assert.equal(appRun.stdout, "the completion block sent 42\nanswer 42\nrun returned\n");
+    }
   }
 }, 600_000);
 
