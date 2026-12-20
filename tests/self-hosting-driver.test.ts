@@ -2725,6 +2725,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(borrowedSyncCheck.status, 1, borrowedSyncCheck.stderr);
   assert.ok(borrowedSyncCheck.stderr.includes(`${borrowedSync}:9:69: error: cannot move borrowed parameter "receiver"`),
     borrowedSyncCheck.stderr);
+  // An owned local holding Arena views moves into that Arena (the arena
+  // fixtures run it), not elsewhere; a match payload or a collection being
+  // iterated does not move at all.
+  for (const [name, statements, expected] of [
+    ["arena-view-bearing-move", ['const links = Array<Link>(Link({ item, name: "n" }));', "const moved = move links;"],
+      '14:22: error: view-bearing value "links" can only move into the Arena that owns its views'],
+    ["arena-create-match-payload", ['const pending = Stored.link(Link({ item, name: "n" }));', "const stored = arena.create(pending);",
+      "match (in stored) { link(inner) => { const again = arena.create(inner); } empty => {} }"],
+      '15:67: error: cannot move borrowed match binding "inner"'],
+    ["arena-create-iterated", ['const links = Array<Link>(Link({ item, name: "n" }));',
+      "for (const link of links) { const again = arena.create(links); }"], "14:58: error: cannot move borrowed"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [...consumers, "enum Stored { link Link, empty }", "function main(): i32 {", "  let arena = Arena();",
+      "  const item = arena.create(Item({ value: 1 }));", ...statements.map((line) => `  ${line}`), "  return 0;", "}", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // A named endpoint and a `move this` receiver's only owned field still move.
   const ownedConsumers = resolve(directory, "owned-consumers.zs");
   writeFileSync(ownedConsumers, [...consumers,

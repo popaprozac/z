@@ -99,6 +99,9 @@ export struct NativeValueBinding {
   initialization: NativeInitializationState;
   ownership: NativeOwnershipState;
   outputParameter: boolean;
+  // An owned local holding Arena views. It is a view binding only for its
+  // provenance, so it can still move into its Arena; a borrow in place clears it.
+  ownedViewBearing: boolean = false;
 }
 
 export function copyValueBindings(
@@ -127,6 +130,7 @@ export function copyValueBindings(
       initialization: binding.initialization,
       ownership: binding.ownership,
       outputParameter: binding.outputParameter,
+      ownedViewBearing: binding.ownedViewBearing,
     }));
   }
   return copied;
@@ -350,6 +354,27 @@ export function arenaBundleMoveIsAllowed(
   ) == "allowed";
 }
 
+function arenaStoreMoveBindingName(offset: usize): String {
+  return `__z_native_arena_store_move_${offset}`;
+}
+
+// Arena.create stores this value in the Arena that owns every view in it.
+export function allowArenaStoreMove(
+  inout bindings: Array<NativeValueBinding>,
+  offset: usize
+): void {
+  const name = arenaStoreMoveBindingName(offset);
+  addValueBinding(inout bindings, name, "allowed");
+}
+
+export function arenaStoreMoveIsAllowed(
+  in bindings: Array<NativeValueBinding>,
+  offset: usize
+): boolean {
+  const name = arenaStoreMoveBindingName(offset);
+  return valueBindingType(bindings, name) == "allowed";
+}
+
 export function closeArenaViewBindings(
   inout bindings: Array<NativeValueBinding>,
   in owner: String
@@ -559,6 +584,7 @@ export function setValueBindingClassAlias(
       initialization: bindings[index].initialization,
       ownership: bindings[index].ownership,
       outputParameter: bindings[index].outputParameter,
+      ownedViewBearing: bindings[index].ownedViewBearing,
     });
     return;
   }
@@ -590,6 +616,7 @@ function replaceBindingClassAliasContained(
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -699,6 +726,18 @@ export function valueBindingViewPath(
   return "";
 }
 
+export function valueBindingIsOwnedViewBearing(
+  in bindings: Array<NativeValueBinding>,
+  in name: String
+): boolean {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) return bindings[index].ownedViewBearing;
+  }
+  return false;
+}
+
 export function valueBindingIsMatchBorrowed(
   in bindings: Array<NativeValueBinding>,
   in name: String
@@ -771,6 +810,7 @@ function replaceBindingInitialization(
     initialization,
     ownership: bindings[index].ownership,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -815,6 +855,7 @@ function replaceBindingType(
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -847,6 +888,7 @@ function replaceBindingViewOwner(
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -879,6 +921,7 @@ function replaceBindingViewPath(
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -914,6 +957,7 @@ function replaceBindingViewLive(
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -1064,6 +1108,7 @@ function replaceBindingOwnership(
     initialization: bindings[index].initialization,
     ownership,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -1263,6 +1308,7 @@ export function copyBindingFlowStates(
       initialization: source[index].initialization,
       ownership: source[index].ownership,
       outputParameter: target[index].outputParameter,
+      ownedViewBearing: target[index].ownedViewBearing,
     });
     index = index + 1;
   }

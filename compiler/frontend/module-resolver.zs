@@ -114,6 +114,7 @@ import {
   activeSuspensionBorrowRoot,
   appendIndependentViewOwner,
   allowArenaBundleMove,
+  allowArenaStoreMove,
   addBorrowedValueBinding,
   addMatchBorrowedValueBinding,
   addMutableValueBinding,
@@ -15305,6 +15306,7 @@ function inferExpressionNodeKind(
                 tree.nodes[argument].column
               );
             }
+            allowArenaStoreMove(inout bindings, tree.nodes[argument].offset);
             try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, argument, actual, false,
               inout bindings);
             const argumentRoot = expressionStorageRootName(tree, argument);
@@ -17257,6 +17259,10 @@ function inferStatement(
         viewOwner,
         viewPath
       );
+      // A composite built from Arena views is owned; only a `view` is borrowed.
+      if (!stringStartsWith(stored, "view ") && !borrowedForeignResource) {
+        bindings[bindings.length - 1].ownedViewBearing = true;
+      }
     } else if (borrowedForeignResource) {
       addBorrowedValueBinding(
         inout bindings,
