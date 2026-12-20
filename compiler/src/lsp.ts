@@ -59,6 +59,9 @@ let nextServerRequestId = 0;
 let clientShowsProgress = false;
 let input = Buffer.alloc(0);
 let shuttingDown = false;
+// A client with a native `z lsp` asks for completion and tokens only
+// (`initializationOptions.diagnostics: false`): no checks run here.
+let reportsDiagnostics = true;
 
 process.stdin.on("data", (chunk: Buffer) => {
   input = Buffer.concat([input, chunk]);
@@ -97,6 +100,7 @@ async function dispatch(message: JsonRpcMessage): Promise<void> {
     }
     switch (message.method) {
       case "initialize":
+        reportsDiagnostics = message.params?.initializationOptions?.diagnostics !== false;
         clientShowsProgress = message.params?.capabilities?.window?.workDoneProgress === true;
         respond(message.id!, {
           capabilities: {
@@ -198,7 +202,7 @@ async function dispatch(message: JsonRpcMessage): Promise<void> {
 
 function publishDiagnostics(uri: string): void {
   const document = documents.get(uri);
-  if (!document) return;
+  if (!document || !reportsDiagnostics) return;
   if (checksNatively(uri)) {
     checkNatively(uri);
     return;

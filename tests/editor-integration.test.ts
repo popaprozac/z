@@ -926,6 +926,41 @@ test("reports the native compiler's check on open and save over LSP", async () =
   }
 });
 
+test("leaves diagnostics to z lsp when the client asks", async () => {
+  const directory = mkdtempSync("/tmp/z-lsp-no-diagnostics-");
+  try {
+    const file = resolve(directory, "main.zs");
+    writeFileSync(file, 'function main(): i32 {\n  return "no";\n}\n');
+    // Records that a check ran.
+    const compiler = resolve(directory, "z");
+    const ran = resolve(directory, "ran");
+    writeFileSync(compiler, `#!/bin/sh\ntouch "${ran}"\nexit 1\n`, { mode: 0o755 });
+    const uri = `file://${file}`;
+    const messages = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { capabilities: {}, initializationOptions: { diagnostics: false } } },
+      { jsonrpc: "2.0", method: "textDocument/didOpen", params: {
+        textDocument: { uri, languageId: "z", version: 1, text: readFileSync(file, "utf8") },
+      } },
+      { jsonrpc: "2.0", method: "textDocument/didSave", params: { textDocument: { uri } } },
+      { jsonrpc: "2.0", id: 2, method: "shutdown", params: null },
+      { jsonrpc: "2.0", method: "exit", params: null },
+    ];
+    const input = messages.map((message) => {
+      const body = JSON.stringify(message);
+      return `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+    }).join("");
+    const result = spawnSync(process.execPath, [resolve(projectRoot, "compiler/src/lsp.ts")], {
+      input, encoding: "utf8", env: { ...process.env, Z_COMPILER_PATH: compiler },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /publishDiagnostics/);
+    await new Promise((done) => setTimeout(done, 300));
+    assert.equal(existsSync(ran), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("lets a running native check finish and queues one more for later saves", async () => {
   const directory = mkdtempSync("/tmp/z-lsp-native-queue-");
   try {

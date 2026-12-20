@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, cpSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   assert,
@@ -10403,4 +10403,290 @@ function main(): i32 { return 0; }
   const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(check.status, 1, check.stderr);
   assert.ok(check.stderr.includes(`${input}:2:1: error[Z0814]: a native subclass must be marked \`@thread(main)\``), check.stderr);
+}, 300_000);
+
+// `z lsp` over stdio: requests resolve by id, notifications queue in order.
+function startLanguageServer(driver: string, environment: NodeJS.ProcessEnv) {
+  const server = spawn(driver, ["lsp"], { env: environment, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  server.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+  const responses = new Map<number, (message: any) => void>();
+  const diagnostics: any[] = [];
+  let diagnosticWaiter: (() => void) | undefined;
+  let buffer = Buffer.alloc(0);
+  server.stdout!.on("data", (chunk: Buffer) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (true) {
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd < 0) return;
+      const length = Number(/Content-Length: (\d+)/.exec(buffer.subarray(0, headerEnd).toString())![1]);
+      if (buffer.length < headerEnd + 4 + length) return;
+      const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString("utf8"));
+      buffer = buffer.subarray(headerEnd + 4 + length);
+      if (message.id !== undefined) {
+        responses.get(message.id)?.(message);
+        responses.delete(message.id);
+      } else if (message.method === "textDocument/publishDiagnostics") {
+        diagnostics.push(message.params);
+        diagnosticWaiter?.();
+      }
+    }
+  });
+  const exited = new Promise<number | null>((done) => server.on("exit", (code) => done(code)));
+  let nextId = 1;
+  const write = (message: unknown) => {
+    const body = JSON.stringify(message);
+    server.stdin!.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  };
+  return {
+    stderr: () => stderr,
+    exited,
+    notify: (method: string, params: unknown) => write({ jsonrpc: "2.0", method, params }),
+    request: (method: string, params: unknown): Promise<any> => {
+      const id = nextId++;
+      const answered = new Promise<any>((done) => responses.set(id, done));
+      write({ jsonrpc: "2.0", id, method, params });
+      return answered;
+    },
+    // The next diagnostics published for `uri`, skipping others.
+    diagnosticsFor: async (uri: string): Promise<any[]> => {
+      while (true) {
+        const index = diagnostics.findIndex((params) => params.uri === uri);
+        if (index >= 0) return diagnostics.splice(index, 1)[0].diagnostics;
+        await new Promise<void>((done) => { diagnosticWaiter = done; });
+      }
+    },
+    // Forgets diagnostics published so far.
+    drain: () => { diagnostics.length = 0; },
+    kill: () => server.kill("SIGKILL"),
+  };
+}
+
+// The LSP position of the `occurrence`th `needle` in `text`, `offset` bytes in.
+function lspPosition(text: string, needle: string, occurrence = 1, offset = 0) {
+  let index = -1;
+  for (let found = 0; found < occurrence; found += 1) {
+    index = text.indexOf(needle, index + 1);
+    assert.ok(index >= 0, `"${needle}" #${occurrence} not found`);
+  }
+  const before = text.slice(0, index + offset).split("\n");
+  return { line: before.length - 1, character: before.at(-1)!.length };
+}
+
+test("answers z lsp hover, definition, and diagnostics from the native check", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server"), { recursive: true });
+  // Canonical, as the server reports paths it was not given.
+  const project = realpathSync(resolve(directory, "language-server"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "// Something that draws on the main thread.",
+    "@thread(main) export trait View {",
+    "  function draw(): i32;",
+    "}",
+    "",
+    "// Doubles a value.",
+    "export function twice(value: i32): i32 {",
+    "  return value * 2;",
+    "}",
+    "",
+    "export struct Counter {",
+    "  count: i32;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  writeFileSync(resolve(project, "index.zs"), 'export { twice, Counter, View } from "./shapes.zs";\n');
+  writeFileSync(resolve(project, "ticks.h"), "int z_lsp_ticks(int base);\n");
+  const contractPath = resolve(project, "ticks.h.zd");
+  const contract = [
+    'declare module "ticks.h" {',
+    "  // Ticks since base.",
+    "  export function z_lsp_ticks(base: _): _;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(contractPath, contract);
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import console from "std/console";',
+    'import native from "./ticks.h";',
+    'import { twice, Counter } from "./index.zs";',
+    "",
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  const counter = Counter({ count: local });",
+    "  console.log(`${counter.count}`);",
+    "  let seen = Array<i32>();",
+    "  seen.push(counter.count);",
+    "  const ticks = native.z_lsp_ticks(local);",
+    "  return ticks - ticks;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  // Stage 0 rejects the attribute on the trait; the native checker accepts it.
+  const stage0 = spawnSync(process.execPath, [cli, "check", shapesPath], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(stage0.status, 0, stage0.stdout);
+  const native = spawnSync(driver, ["check", mainPath], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(native.status, 0, native.stderr);
+
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    assert.equal(initialized.result.capabilities.hoverProvider, true);
+    assert.equal(initialized.result.capabilities.definitionProvider, true);
+    assert.deepEqual(initialized.result.capabilities.textDocumentSync, { openClose: true, change: 1, save: { includeText: true } });
+    server.notify("initialized", {});
+    const mainUri = `file://${mainPath}`;
+    const shapesUri = `file://${shapesPath}`;
+    const contractUri = `file://${contractPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: mainUri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+
+    const hover = async (uri: string, text: string, needle: string, occurrence = 1, offset = 0) => {
+      const answer = await server.request("textDocument/hover", {
+        textDocument: { uri }, position: lspPosition(text, needle, occurrence, offset),
+      });
+      assert.equal(answer.error, undefined, JSON.stringify(answer.error));
+      return answer.result?.contents.value;
+    };
+    const definition = async (uri: string, text: string, needle: string, occurrence = 1) => {
+      const answer = await server.request("textDocument/definition", {
+        textDocument: { uri }, position: lspPosition(text, needle, occurrence),
+      });
+      assert.equal(answer.error, undefined, JSON.stringify(answer.error));
+      return answer.result;
+    };
+
+    // A local, a call through a re-export, an imported type, a std member,
+    // and a header import's function.
+    assert.equal(await hover(mainUri, main, "local", 2), "```z\nconst local: i32\n```");
+    assert.equal(await hover(mainUri, main, "twice", 2), "```z\nexport function twice(value: i32): i32\n```\n\nDoubles a value.");
+    assert.equal(await hover(mainUri, main, "Counter", 2), "```z\nexport struct Counter\n```");
+    assert.equal(await hover(mainUri, main, ".count", 1, 1), "```z\ncount: i32\n```");
+    assert.match(await hover(mainUri, main, "log"), /^```z\nfunction console\.log\(/);
+    assert.match(await hover(mainUri, main, "push"), /^```z\nfunction Array<i32>\.push\(/);
+    assert.equal(await hover(mainUri, main, "seen", 2), "```z\nlet seen: Array<i32>\n```");
+    assert.equal(await hover(mainUri, main, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+    const hovered = await server.request("textDocument/hover", {
+      textDocument: { uri: mainUri }, position: lspPosition(main, "twice", 2, 2),
+    });
+    assert.deepEqual(hovered.result.range, { start: lspPosition(main, "twice", 2), end: lspPosition(main, "twice", 2, 5) });
+    assert.equal(await hover(mainUri, main, "return"), undefined);
+
+    // Definitions across modules, past the re-export, and into the `.zd`.
+    assert.deepEqual(await definition(mainUri, main, "twice", 2), {
+      uri: shapesUri, range: { start: lspPosition(shapes, "twice"), end: lspPosition(shapes, "twice", 1, 5) },
+    });
+    assert.deepEqual(await definition(mainUri, main, "local", 2), {
+      uri: mainUri, range: { start: lspPosition(main, "local"), end: lspPosition(main, "local", 1, 5) },
+    });
+    assert.deepEqual(await definition(mainUri, main, "z_lsp_ticks"), {
+      uri: contractUri, range: { start: lspPosition(contract, "z_lsp_ticks"), end: lspPosition(contract, "z_lsp_ticks", 1, 11) },
+    });
+
+    // A module Stage 0 rejects hovers in its source spellings.
+    server.notify("textDocument/didOpen", { textDocument: { uri: shapesUri, languageId: "z", version: 1, text: shapes } });
+    assert.deepEqual(await server.diagnosticsFor(shapesUri), []);
+    assert.equal(await hover(shapesUri, shapes, "View"), "```z\n@thread(main) export trait View\n```\n\nSomething that draws on the main thread.");
+    assert.equal(await hover(shapesUri, shapes, "draw()"), "```z\nfunction draw(): i32\n```");
+
+    // A `.zd` hovers with the signature the header gave its declaration.
+    server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
+    assert.equal(await hover(contractUri, contract, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+
+    // Unsaved text is what is checked, in the open file and in its imports.
+    const edited = main.replace("const local", "let local");
+    server.notify("textDocument/didChange", { textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: edited }] });
+    assert.equal(await hover(mainUri, edited, "local", 2), "```z\nlet local: i32\n```");
+    const retitled = shapes.replace("Doubles a value.", "Twice the value.");
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 2 }, contentChanges: [{ text: retitled }] });
+    assert.equal(await hover(mainUri, edited, "twice", 2), "```z\nexport function twice(value: i32): i32\n```\n\nTwice the value.");
+
+    // An error in an imported module is reported on that module. A request
+    // answers after the checks it waited on have published.
+    server.drain();
+    const broken = retitled.replace("return value * 2;", 'return "two";');
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 3 }, contentChanges: [{ text: broken }] });
+    const errors = await server.diagnosticsFor(shapesUri);
+    assert.equal(errors.length, 1, JSON.stringify(errors));
+    assert.equal(errors[0].range.start.line, 7);
+    assert.equal(errors[0].source, "z");
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 4 }, contentChanges: [{ text: retitled }] });
+    // Each check that read the module publishes; the last clears it.
+    while ((await server.diagnosticsFor(shapesUri)).length > 0) {}
+    server.notify("textDocument/didClose", { textDocument: { uri: shapesUri } });
+
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("checks a z.json package with native platforms through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-package"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-package/src"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-package"));
+  writeFileSync(resolve(project, "z.json"), JSON.stringify({
+    package: { name: "panel", version: "0.0.0" },
+    library: {
+      entry: "src/panel.zs",
+      native: { platforms: { macos: { link: { frameworks: ["Foundation"] } } } },
+    },
+  }));
+  const panelPath = resolve(project, "src/panel.zs");
+  const panel = 'export { Width } from "./width.zs";\n';
+  writeFileSync(panelPath, panel);
+  const widthPath = resolve(project, "src/width.zs");
+  const width = [
+    'import clock from "./clock.h";',
+    "",
+    "// A panel's width in points.",
+    "export const Width: i32 = 320;",
+    "",
+    "export function ticks(): i32 {",
+    "  return clock.z_lsp_clock();",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(widthPath, width);
+  writeFileSync(resolve(project, "src/clock.h"), "int z_lsp_clock(void);\n");
+  const contractPath = resolve(project, "src/clock.h.zd");
+  const contract = 'declare module "clock.h" {\n  export function z_lsp_clock(): _;\n}\n';
+  writeFileSync(contractPath, contract);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    // A `.zd` open alone, with no same-named module, is read by the package's check.
+    const contractUri = `file://${contractPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
+    const declared = await server.request("textDocument/hover", {
+      textDocument: { uri: contractUri }, position: lspPosition(contract, "z_lsp_clock"),
+    });
+    assert.equal(declared.result?.contents.value, "```z\nfunction z_lsp_clock(): i32\n```");
+    const panelUri = `file://${panelPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: panelUri, languageId: "z", version: 1, text: panel } });
+    assert.deepEqual(await server.diagnosticsFor(panelUri), []);
+    const answer = await server.request("textDocument/hover", {
+      textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
+    });
+    assert.equal(answer.result?.contents.value, "```z\nconst Width: i32\n```");
+    const target = await server.request("textDocument/definition", {
+      textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
+    });
+    assert.equal(target.result?.uri, `file://${widthPath}`);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
 }, 300_000);

@@ -515,26 +515,32 @@ descriptions, required-field diagnostics, and primitive shape validation.
 Definitions include Z modules plus imported project, SDK, and generated native
 headers when the toolchain reports a concrete declaration location.
 
-Diagnostics for `.zs` files come from the native compiler's `z check`, which
-reads saved files, so they update when a file opens or saves. A check can take
-several seconds: the status bar shows it while it runs, and a save during a
-check lets it finish, then checks the latest saved text once more. Saving
-unchanged text reuses the last result unless another file was saved since.
-The server uses
-the `z.compilerPath` setting, then `z` on `PATH`, then the repository's
-`.z-cache/bootstrap/z`. With none of these, and for `.zd` files and untitled
-buffers, the Stage 0 checker reports diagnostics as you type. Highlighting,
-hover, completion, and definitions come from Stage 0, so code that only the
-native compiler accepts can lose them.
+Hover, definitions, and diagnostics come from `z lsp`, the native compiler's
+language server, which the extension starts from the `z.compilerPath` setting,
+then `z` on `PATH`, then the repository's `.z-cache/bootstrap/z`. `z lsp`
+checks the editor's unsaved text: once edits pause for 200 ms, it re-checks
+the open modules the edit reaches and reports the first error on the file that
+has it, which may be an imported module. Hover shows a binding's checked type,
+or a declaration's signature with its attributes and the comment above it;
+definitions go to Z declarations in any module or package, and to `.zd`
+declarations of header imports. Both need the module's last check to succeed:
+while it has an error they answer nothing. Completion and semantic
+highlighting still come from Stage 0, so code that only the native compiler
+accepts can lose them. When `z lsp` cannot start, the extension says so once
+and Stage 0 answers everything: diagnostics then come from `z check` when a
+file opens or saves, or, without a native `z`, from the Stage 0 checker as you
+type. A `z check` can take several seconds: the status bar shows it while it
+runs, and a save during a check lets it finish, then checks the latest saved
+text once more. Saving unchanged text reuses the last result unless another
+file was saved since.
 
-Editor information is error-tolerant. A semantic diagnostic does not erase the
-rest of the document: Z keeps syntax-derived highlighting and local declaration
-hover available. A name whose kind needs analysis, such as a member, or a
-local name once parsing fails, gets no semantic token, so the TextMate grammar
-colors it. An unchanged document retains its last successful rich
-semantic information when one of its dependencies becomes invalid. The
-diagnostic remains authoritative; fallback editor information is never treated
-as proof that the program compiles.
+Stage 0's editor information is error-tolerant. A semantic diagnostic does not
+erase the rest of the document: Z keeps syntax-derived highlighting and local
+declaration hover available. A name whose kind needs analysis, such as a
+member, or a local name once parsing fails, gets no semantic token, so the
+TextMate grammar colors it. An unchanged document retains its last successful
+rich semantic information when one of its dependencies becomes invalid. The diagnostic remains authoritative; fallback editor information is
+never treated as proof that the program compiles.
 
 The extension watches `compiler/src` and restarts its language server after
 compiler changes. Grammar or extension-host changes still require an editor
@@ -542,10 +548,11 @@ reload. Bun must be discoverable on the editor's `PATH`; the extension also
 checks the standard `~/.bun/bin/bun` installation and supports the `z.bunPath`
 setting.
 
-Another LSP client can start the server directly:
+Another LSP client can start either server directly:
 
 ```sh
-bun run lsp
+z lsp        # hover, definitions, and diagnostics
+bun run lsp  # Stage 0: completion and semantic highlighting, and the rest
 ```
 
 ## Where to continue
