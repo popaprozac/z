@@ -8,6 +8,7 @@ import { Channel } from "std/channel";
 import { TaskScope } from "std/async";
 import { thread } from "std/thread";
 import { delay } from "std/time";
+import objc from "std/objc";
 
 @thread(main)
 function stopApp(): void {
@@ -22,8 +23,8 @@ function stopApp(): void {
   if (wake != null) application.postEvent(wake, atStart: true);
 }
 
-// The delay resumes it from the run loop, whose autorelease pool releases
-// the block (and the sender it holds) once the main queue has run it.
+// The delay usually resumes it from AppKit's run loop. If the delay has
+// already elapsed, it goes on inside the schedule call in `main`.
 @thread(main)
 async function ask(): i64 {
   await delay(1);
@@ -49,10 +50,15 @@ async function ask(): i64 {
 
 function main(): i32 {
   const tasks = new TaskScope();
-  tasks.schedule(thread.main, async move (): void => {
-    const answer = await ask();
-    console.log(`answer ${answer}`);
-    stopApp();
+  // Scheduling on main runs the task here until it waits, outside any pool
+  // AppKit drains. This pool releases what it autoreleases, such as the
+  // operation that holds the sender, so only the main queue keeps it.
+  objc.pool((): void => {
+    tasks.schedule(thread.main, async move (): void => {
+      const answer = await ask();
+      console.log(`answer ${answer}`);
+      stopApp();
+    });
   });
   const application = AppKit.NSApplication.sharedApplication;
   application.setActivationPolicy(AppKit.NSApplicationActivationPolicyProhibited);
