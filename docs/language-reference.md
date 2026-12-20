@@ -2700,7 +2700,9 @@ would leave a hole in its containing owner.
 An owned generic parameter may also be forwarded with `move value`. The
 operator consumes that binding inside the generic body; a concrete
 ownership-bearing specialization transfers its owner, while a cleanup-free
-specialization remains an ordinary by-value pass. This exception is limited to
+specialization remains an ordinary by-value pass. The same holds for a value
+whose type is built from an active type parameter, such as `Option<T>` or
+`Box<T>`, and for a `move ...source` spread of one. This exception is limited to
 active type parameters so `move` on a directly known scalar remains an error.
 
 `view projection` creates a read-only, non-owning local projection without
