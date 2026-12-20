@@ -10987,6 +10987,58 @@ test("hovers and goes to annotated locals through z lsp", async () => {
   }
 }, 300_000);
 
+test("hovers types from modules the file does not import by their declared names through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-hidden-types"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-hidden-types"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-hidden-types"));
+  writeFileSync(resolve(project, "boxes.zs"), "export struct Box<T> {\n  value: T;\n}\n");
+  writeFileSync(resolve(project, "lib.zs"), [
+    'import { Box } from "./boxes.zs";',
+    "",
+    "export function box<T>(value: T): Box<T> {",
+    "  return Box<T>({ value });",
+    "}",
+    "",
+    "export function boxes(): Array<Box<boolean>> {",
+    "  return Array<Box<boolean>>();",
+    "}",
+    "",
+  ].join("\n"));
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import { box, boxes } from "./lib.zs";',
+    "",
+    "function main(): i32 {",
+    "  const made = box(true);",
+    "  let list = boxes();",
+    "  list.push(made);",
+    "  return i32(list.length) - 1;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    const uri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    const hoverAt = async (needle: string) => (await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(main, needle),
+    })).result?.contents.value;
+    assert.equal(await hoverAt("made ="), "```z\nconst made: Box<boolean>\n```");
+    assert.equal(await hoverAt("box(true"), "```z\nexport function box<T>(value: T): Box<T>\n```");
+    assert.equal(await hoverAt("list ="), "```z\nlet list: Array<Box<boolean>>\n```");
+    assert.equal(await hoverAt("push"), "```z\nfunction Array<Box<boolean>>.push(Box<boolean>): void\n```");
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
 // Each token in LSP's relative encoding, with the text it covers.
 function decodedTokens(text: string, data: number[], legend: { tokenTypes: string[] }) {
   const lines = text.split("\n");
