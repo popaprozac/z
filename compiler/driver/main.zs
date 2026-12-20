@@ -33,6 +33,7 @@ import {
 } from "./project-manifest.zs";
 import { nativeCSpelling } from "../frontend/parser.zs";
 import { sha256 } from "./content-hash.zs";
+import { runLanguageServer } from "./language-server.zs";
 import { loadProject, NativeProject, validateExecutableEntry } from "./project-loader.zs";
 
 struct RunCacheMetadata {
@@ -1527,7 +1528,7 @@ function reportOutcome(outcome: Result<i32, String>): i32 {
 function main(): i32 {
   const arguments = process.args();
   if (arguments.length < 1) {
-    console.error("usage: z <version|check|test|emit|metadata|build|run|foreign-inspect|foreign-contract-inspect> [input] [output] [--release] [-- args]");
+    console.error("usage: z <version|check|test|emit|metadata|build|run|lsp|foreign-inspect|foreign-contract-inspect> [input] [output] [--release] [-- args]");
     return 2;
   }
 
@@ -1539,6 +1540,13 @@ function main(): i32 {
     }
     console.log("z 0.1.0-dev revision 2026-08-31.1 compiler-api 2");
     return 0;
+  }
+  if (command == "lsp") {
+    if (arguments.length != 1) {
+      console.error("usage: z lsp");
+      return 2;
+    }
+    return runLanguageServer();
   }
   if (command == "check") {
     const parsed = attempt parseGeneratedInputArguments(arguments, "check");
