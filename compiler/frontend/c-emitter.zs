@@ -35,6 +35,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   viewPayloadLoadsAsValue,
   decodedObjCProtocolIdentity,
   asyncFrameLocalRoots,
+  collectStatementTree,
   userMethodTarget,
 } from "./lowering-ir.zs";
 import { ParsedModule } from "./module-symbols.zs";
@@ -3346,6 +3347,87 @@ function appendAsyncTailConsumeMatchSubject(
   }
 }
 
+// A throwing function's `return await f()` of an f that does not throw
+// returns the awaited value as its Result's success.
+function asyncTailSuccessWrappedAwait(
+  in declaration: LoweredFunction,
+  expression: usize
+): Option<usize> {
+  if (declaration.asyncSuspension != "tail-await" || !declaration.throwsError) {
+    return Option<usize>.none;
+  }
+  const wrapper = view declaration.expressions[expression];
+  if (
+    wrapper.kind != LoweredExpressionKind.enumPayloadValue
+    || wrapper.labels.length != 1
+    || wrapper.labels[0] != "success"
+    || wrapper.children.length != 1
+  ) return Option<usize>.none;
+  const awaited = wrapper.children[0];
+  if (
+    declaration.expressions[awaited].kind != LoweredExpressionKind.asyncFunctionAwait
+    && declaration.expressions[awaited].kind != LoweredExpressionKind.threadAwait
+  ) return Option<usize>.none;
+  return Option.some(awaited);
+}
+
+function asyncTailWrapsSuccess(in declaration: LoweredFunction): boolean {
+  for (const statement of declaration.statements) {
+    if (statement.kind != LoweredStatementKind.returnStatement) continue;
+    match (in statement.expression) {
+      some(expression) => match (asyncTailSuccessWrappedAwait(declaration, expression)) {
+        some(_) => return true;
+        none => {}
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
+// The resume of a tail child: state 1 takes its value as the frame's result,
+// state 2 wraps it as the success of the frame's Result.
+function appendAsyncTailResume(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction
+): void {
+  output.append(asyncTailWrapsSuccess(declaration)
+    ? "  }\n  if ((frame->_z_resume_state != 1 && frame->_z_resume_state != 2)"
+    : "  }\n  if (frame->_z_resume_state != 1");
+  output.append(" || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+}
+
+function appendAsyncTailResultTake(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunction,
+  in functionType: LoweredFunctionType
+): void throws String {
+  if (functionType.returnType.kind == LoweredTypeKind.voidType) {
+    output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+    return;
+  }
+  if (!asyncTailWrapsSuccess(declaration)) {
+    output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
+    return;
+  }
+  const result = copy functionType.returnType.name;
+  output.append("  if (frame->_z_resume_state == 2) {\n");
+  match (loweredResultVariantPayload(program, functionType.returnType, "success")) {
+    some(payload) => {
+      const payloadType = try cType(payload);
+      output.append(`    if (frame->child.take_result == NULL) abort();\n    ${payloadType} _z_tail_success;\n`);
+      output.append("    frame->child.take_result(frame->child.task, &_z_tail_success);\n");
+      output.append(`    frame->result = (Z_${result}){.tag = Z_${result}Tag_success, .payload = { .success = _z_tail_success }};\n`);
+    }
+    none => {
+      output.append("    if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+      output.append(`    frame->result = (Z_${result}){.tag = Z_${result}Tag_success};\n`);
+    }
+  }
+  output.append("  } else {\n    if (frame->child.take_result == NULL) abort();\n    frame->child.take_result(frame->child.task, &frame->result);\n  }\n");
+}
+
 function appendAsyncTailDispatchStatement(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -3358,7 +3440,21 @@ function appendAsyncTailDispatchStatement(
 ): void throws String {
   const statement = view declaration.statements[index];
   if (statement.kind == LoweredStatementKind.returnStatement) {
+    // The success-wrapped await of a throwing function waits in state 2,
+    // so the resume wraps the child's value.
+    let returned = Option<usize>.none;
+    let waitingState: usize = 1;
     match (in statement.expression) {
+      some(expression) => match (asyncTailSuccessWrappedAwait(declaration, expression)) {
+        some(awaited) => {
+          returned = Option.some(awaited);
+          waitingState = 2;
+        }
+        none => returned = Option.some(expression);
+      }
+      none => {}
+    }
+    match (returned) {
       some(expression) => if (
         declaration.expressions[expression].kind
             == LoweredExpressionKind.asyncFunctionAwait
@@ -3387,7 +3483,6 @@ function appendAsyncTailDispatchStatement(
           }
         }
         const noClosureParameterNames = Array<String>();
-        let waitingState: usize = 1;
         if (declaration.asyncSuspension == "linear-await") {
           if (declaration.expressions[expression].kind == LoweredExpressionKind.asyncFunctionAwait) {
             let childType = "";
@@ -3823,17 +3918,26 @@ function programMutexTypeNames(
   return names;
 }
 
-// `await receiver.receive()` of a channel: the frame awaits its receive leaf.
+// A channel operation's leaf task: `await receiver.receive()`,
+// `await sender.send(x)`, or `task sender.send(x)`.
 function yieldFrameAwaitsChannel(in expression: LoweredExpression): boolean {
-  return expression.kind == LoweredExpressionKind.asyncFunctionAwait
-    && expression.labels.length > 0 && expression.labels[0] == "channel-receive";
+  return (expression.kind == LoweredExpressionKind.asyncFunctionAwait
+      || expression.kind == LoweredExpressionKind.asyncFunctionTask)
+    && expression.labels.length > 0
+    && (expression.labels[0] == "channel-receive" || expression.labels[0] == "channel-send");
 }
 
-// Channel payload identities some frame receives from; "" names any.
-function programAwaitsChannel(in program: LoweredProgram, in id: String): boolean {
+function yieldFrameChannelSends(in expression: LoweredExpression): boolean {
+  return yieldFrameAwaitsChannel(expression) && expression.labels[0] == "channel-send";
+}
+
+// Whether some frame runs this channel operation ("" for either) on a
+// channel of this payload identity ("" for any).
+function programAwaitsChannel(in program: LoweredProgram, in id: String, in operation: String): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (yieldFrameAwaitsChannel(expression)
+        && (operation.byteLength == 0 || expression.labels[0] == operation)
         && (id.byteLength == 0 || channelPayloadIdentity(expression.value) == id)) return true;
     }
   }
@@ -3855,18 +3959,20 @@ function appendChannelRuntime(inout output: TextBuffer, in program: LoweredProgr
     const id = channelPayloadIdentity(aggregate.name);
     const valueType = view aggregate.fields[0].type;
     const nativeType = try cType(valueType);
-    const asyncReceive = programAwaitsChannel(program, id);
+    const asyncReceive = programAwaitsChannel(program, id, "channel-receive");
+    const asyncSend = programAwaitsChannel(program, id, "channel-send");
     const oneshot = programUsesOneshotChannel(program, id);
     if (declarations) {
-      output.append(channelRuntimeDeclarations(id, nativeType, asyncReceive, oneshot));
+      output.append(channelRuntimeDeclarations(id, nativeType, asyncReceive, asyncSend, oneshot));
     } else {
       let cleanup = "";
+      let drop = "";
       if (loweredTypeNeedsDeinit(program, valueType)) {
-        cleanup = valueType.kind == LoweredTypeKind.classType
-          ? `Z_${valueType.name}_release(s->items[index]);`
-          : `Z_${valueType.name}_deinit(&s->items[index]);`;
+        const classValue = valueType.kind == LoweredTypeKind.classType;
+        cleanup = classValue ? `Z_${valueType.name}_release(s->items[index]);` : `Z_${valueType.name}_deinit(&s->items[index]);`;
+        drop = classValue ? `Z_${valueType.name}_release(*value);` : `Z_${valueType.name}_deinit(value);`;
       }
-      output.append(channelRuntimeDefinitions(id, nativeType, cleanup, asyncReceive, oneshot));
+      output.append(channelRuntimeDefinitions(id, nativeType, cleanup, drop, asyncReceive, asyncSend, oneshot));
     }
   }
 }
@@ -7787,6 +7893,18 @@ function appendExpression(
       && declaration.expressions[callee].value == "console.debug"
     ) output.append("z_stage1_console_debug");
     else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdin.read"
+    ) output.append("z_stage1_io_stdin_read");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.write"
+    ) output.append("z_stage1_io_stdout_write");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.flush"
+    ) output.append("z_stage1_io_stdout_flush");
+    else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "time.sleep"
@@ -7852,7 +7970,16 @@ function appendExpression(
       throw "native C emission received a malformed async function-value await";
     }
     // Outside a frame (a worker whose body is `return await receiver.receive()`),
-    // the receive blocks its thread, as every await there does.
+    // the operation blocks its thread, as every await there does.
+    if (yieldFrameChannelSends(declaration.expressions[index])) {
+      const id = channelPayloadIdentity(declaration.expressions[index].value);
+      output.append(`Z___z_Channel_SyncSender_${id}_send((Z___z_Channel_SyncSender_${id}){ .storage = (`);
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+      output.append(").storage }, ");
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[1]);
+      output.append(")");
+      return;
+    }
     if (yieldFrameAwaitsChannel(declaration.expressions[index])) {
       const id = channelPayloadIdentity(declaration.expressions[index].value);
       output.append(`Z___z_Channel_SyncReceiver_${id}_receive((Z___z_Channel_SyncReceiver_${id}){ .storage = (`);
@@ -12705,6 +12832,34 @@ function appendYieldFrameArguments(
   }
 }
 
+// Which statements declare a local the frame holds: the locals under its
+// roots. A closure's or a block helper's statements are not under them; that
+// callable is its own C function and keeps its locals there.
+function frameHeldLocals(in declaration: LoweredFunction): Array<boolean> {
+  let held = Array<boolean>();
+  while (held.length < declaration.statements.length) {
+    held.push(false);
+  }
+  let own = Array<usize>();
+  collectStatementTree(declaration.statements, declaration.roots, inout own);
+  for (const index of own) {
+    held[index] = declaration.statements[index].kind == LoweredStatementKind.localStatement;
+  }
+  return held;
+}
+
+// The local the frame holds under `name`, or the statement count. Its name is
+// unique in the frame; a closure's local of that name is not the frame's.
+function frameLocalNamed(in declaration: LoweredFunction, in name: String): usize {
+  const held = frameHeldLocals(declaration);
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    if (held[index] && declaration.statements[index].name == name) return index;
+    index = index + 1;
+  }
+  return declaration.statements.length;
+}
+
 function appendYieldFrameCleanups(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   in cleanups: Array<LoweredCleanup>, depth: usize
@@ -12713,12 +12868,8 @@ function appendYieldFrameCleanups(
   while (remaining > 0) {
     remaining = remaining - 1;
     let cleanup = copy cleanups[remaining];
-    for (const local of declaration.statements) {
-      if (local.kind == LoweredStatementKind.localStatement
-        && local.name == cleanup.name) {
-        cleanup.guard = copy local.liveFlag;
-      }
-    }
+    const local = frameLocalNamed(declaration, cleanup.name);
+    if (local < declaration.statements.length) cleanup.guard = copy declaration.statements[local].liveFlag;
     if (loweredTypeNeedsDeinit(program, cleanup.type)) {
       appendAsyncFrameCleanup(inout output, declaration, cleanup, depth);
     }
@@ -13059,6 +13210,10 @@ function yieldFrameAwaitType(
   if (yieldFrameAwaitsStream(awaited)) {
     return LoweredType({ kind: LoweredTypeKind.enumType, name: generatorStepName(awaited.value) });
   }
+  if (yieldFrameChannelSends(awaited)) {
+    return LoweredType({ kind: LoweredTypeKind.enumType,
+      name: `__z_Result_void___z_Channel_Closed_${channelPayloadIdentity(awaited.value)}` });
+  }
   if (yieldFrameAwaitsChannel(awaited)) {
     return LoweredType({ kind: LoweredTypeKind.enumType, name: `__z_Option_${channelPayloadIdentity(awaited.value)}` });
   }
@@ -13348,11 +13503,10 @@ function appendYieldFrameScopeSelect(
   appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
   // The local owns the value from here on, also if the frame unwinds while
   // the scope is still joining.
-  for (const local of declaration.statements) {
-    if (local.kind != LoweredStatementKind.localStatement || local.name != destination
-      || local.liveFlag.byteLength == 0) continue;
+  const local = frameLocalNamed(declaration, destination);
+  if (local < declaration.statements.length && declaration.statements[local].liveFlag.byteLength > 0) {
     appendIndent(inout output, depth);
-    output.append(`${local.liveFlag} = true;\n`);
+    output.append(`${declaration.statements[local].liveFlag} = true;\n`);
   }
   appendIndent(inout output, depth);
   output.append("}\n");
@@ -13411,6 +13565,22 @@ function appendYieldFrameHoistedAwait(
   output.append("}\n");
 }
 
+// A channel operation's leaf starts on this frame's executor.
+function appendChannelOperationStart(
+  inout output: TextBuffer, in declaration: LoweredFunction, in operation: LoweredExpression
+): void throws String {
+  const sends = yieldFrameChannelSends(operation);
+  if (operation.children.length != (sends ? 2 : 1)) throw "native async frame received a malformed channel operation";
+  const operationName = sends ? "send" : "receive";
+  output.append(`z_channel_${channelPayloadIdentity(operation.value)}_${operationName}_start(task->executor, `);
+  try appendExpression(inout output, declaration, operation.children[0]);
+  if (sends) {
+    output.append(", ");
+    try appendExpression(inout output, declaration, operation.children[1]);
+  }
+  output.append(");\n");
+}
+
 function appendYieldFrameSpawn(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   statementIndex: usize, expression: usize, depth: usize
@@ -13426,7 +13596,10 @@ function appendYieldFrameSpawn(
     try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth, false);
   }
   appendIndent(inout output, depth);
-  if (spawned.labels.length > 0 && spawned.labels[0] == "method") {
+  if (yieldFrameChannelSends(spawned)) {
+    output.append(`${slot} = `);
+    try appendChannelOperationStart(inout output, declaration, spawned);
+  } else if (spawned.labels.length > 0 && spawned.labels[0] == "method") {
     // A method child starts through its spawn-site helper.
     const method = view declaration.expressions[spawned.children[0]];
     if (method.kind != LoweredExpressionKind.methodCall) throw "native async frame spawns Z methods only in this tier";
@@ -13519,13 +13692,10 @@ function appendYieldFrameJoin(
 function appendFrameTaskLiveDisarm(
   inout output: TextBuffer, in declaration: LoweredFunction, in name: String, depth: usize
 ): void {
-  for (const statement of declaration.statements) {
-    if (statement.kind != LoweredStatementKind.localStatement || statement.name != name) continue;
-    if (statement.liveFlag.byteLength == 0) return;
-    appendIndent(inout output, depth);
-    output.append(`${statement.liveFlag} = false;\n`);
-    return;
-  }
+  const local = frameLocalNamed(declaration, name);
+  if (local == declaration.statements.length || declaration.statements[local].liveFlag.byteLength == 0) return;
+  appendIndent(inout output, depth);
+  output.append(`${declaration.statements[local].liveFlag} = false;\n`);
 }
 
 function appendYieldFrameCancel(
@@ -13786,10 +13956,8 @@ function appendYieldFrameAwait(
     try appendAddressOf(inout output, declaration, awaited.children[0]);
     output.append(", task->executor);\n");
   } else if (yieldFrameAwaitsChannel(awaited)) {
-    if (awaited.children.length != 1) throw "native async frame received a malformed channel receive";
-    output.append(`frame->child = z_channel_${channelPayloadIdentity(awaited.value)}_receive_start(task->executor, `);
-    try appendExpression(inout output, declaration, awaited.children[0]);
-    output.append(");\n");
+    output.append("frame->child = ");
+    try appendChannelOperationStart(inout output, declaration, awaited);
   } else if (yieldFrameAwaitsScope(awaited)) {
     if (awaited.children.length != 1) throw "native async frame received a malformed TaskScope join";
     output.append("frame->child = z_stage1_task_scope_join_start(");
@@ -14899,14 +15067,19 @@ function appendGeneratorHelpers(
     const step = generatorStepName(source.returnType.name);
     const shape = try generatorStepShape(program, source.returnType.name);
     let declaration = copy source;
+    // The frame holds its own statements' locals, not a closure's.
+    const held = frameHeldLocals(source);
     for (const parameter of source.parameters) {
       if (parameter.mode != LoweredParameterMode.value) {
         throw "native generators take owned value parameters in this tier";
       }
       declaration.asyncFrameBindings.push(copy parameter.name);
     }
+    let boundStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind == LoweredStatementKind.localStatement) {
+      const frameLocal = held[boundStatement];
+      boundStatement = boundStatement + 1;
+      if (frameLocal) {
         if (asyncFrameBinds(declaration, statement.name)) {
           throw "native generators cannot reuse a local binding name yet";
         }
@@ -14922,8 +15095,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`  bool ${guard};\n`);
     }
+    let fieldStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[fieldStatement];
+      fieldStatement = fieldStatement + 1;
+      if (!frameLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native generator lost local type evidence";
@@ -14940,8 +15116,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#define ${guard} (frame->${guard})\n`);
     }
+    let macroStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[macroStatement];
+      macroStatement = macroStatement + 1;
+      if (!frameLocal) continue;
       output.append("#define _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append(` (frame->${yieldFrameBindingField(statement.name)})\n`);
@@ -14959,8 +15138,9 @@ function appendGeneratorHelpers(
     let cleanupStatement: usize = 0;
     for (const statement of source.statements) {
       appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
+      const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement || statement.liveFlag.byteLength == 0) continue;
+      if (!frameLocal || statement.liveFlag.byteLength == 0) continue;
       match (in statement.type) {
         some(type) => cleanup.push(LoweredCleanup({ name: copy statement.name, type: copy type, guard: copy statement.liveFlag }));
         none => {}
@@ -15016,8 +15196,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#undef ${guard}\n`);
     }
+    let undefStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[undefStatement];
+      undefStatement = undefStatement + 1;
+      if (!frameLocal) continue;
       output.append("#undef _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append("\n");
@@ -15108,11 +15291,16 @@ function appendYieldFrameHelpers(
     const ownsChildren = hasSpawns || scopeHandleNames.length > 0 || ownedScopes.length > 0
       || yieldFrameHasAttemptedScope(source);
     let declaration = copy source;
+    // The frame holds its own statements' locals, not a closure's.
+    const held = frameHeldLocals(source);
     for (const parameter of source.parameters) {
       declaration.asyncFrameBindings.push(copy parameter.name);
     }
+    let boundStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[boundStatement];
+      boundStatement = boundStatement + 1;
+      if (!frameLocal) continue;
       if (asyncFrameBinds(declaration, statement.name)) {
         throw "native yield frames cannot reuse a local binding name yet";
       }
@@ -15347,8 +15535,9 @@ function appendYieldFrameHelpers(
     let localStatement: usize = 0;
     for (const statement of source.statements) {
       const spawnLocal = yieldFrameSpawnExpression(source, localStatement) < source.expressions.length;
+      const frameLocal = held[localStatement];
       localStatement = localStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      if (!frameLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost local type evidence";
@@ -15432,8 +15621,9 @@ function appendYieldFrameHelpers(
     let macroStatement: usize = 0;
     for (const statement of source.statements) {
       const spawnLocal = yieldFrameSpawnExpression(source, macroStatement) < source.expressions.length;
+      const frameLocal = held[macroStatement];
       macroStatement = macroStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      if (!frameLocal) continue;
       output.append("#define _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append(" (frame->_z_binding_");
@@ -15464,8 +15654,9 @@ function appendYieldFrameHelpers(
     for (const statement of source.statements) {
       appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
       const spawnLocal = yieldFrameSpawnExpression(source, cleanupStatement) < source.expressions.length;
+      const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement || spawnLocal) continue;
+      if (!frameLocal || spawnLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost cleanup type evidence";
@@ -15517,8 +15708,7 @@ function appendYieldFrameHelpers(
     while (cxxLocal > 0) {
       cxxLocal = cxxLocal - 1;
       const statement = view source.statements[cxxLocal];
-      if (statement.kind != LoweredStatementKind.localStatement
-        || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
+      if (!held[cxxLocal] || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
       match (in statement.type) {
         some(type) => {
           if (yieldFrameHoldsCxx(program, type)) {
@@ -15720,8 +15910,11 @@ function appendYieldFrameHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#undef ${guard}\n`);
     }
+    let undefStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[undefStatement];
+      undefStatement = undefStatement + 1;
+      if (!frameLocal) continue;
       output.append("#undef _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append("\n");
@@ -18217,7 +18410,7 @@ function appendCallableOwnerHelpers(
               2
             );
           }
-          output.append("  }\n  if (frame->_z_resume_state != 1 || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+          appendAsyncTailResume(inout output, tailDeclaration);
           appendCallableHelperName(inout output, owner, expressionIndex);
           output.append("_release_child(frame);\n");
           try appendAsyncTailMatchBindingCleanup(
@@ -18240,13 +18433,9 @@ function appendCallableOwnerHelpers(
             2
           );
           output.append("    task->cancelled = true;\n    task->completed = true;\n    return;\n  }\n  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
-          if (functionType.returnType.kind == LoweredTypeKind.voidType) {
-            output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
-          } else {
-            output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
-            if (resultNeedsDeinit) {
-              output.append("  frame->live_result = true;\n");
-            }
+          try appendAsyncTailResultTake(inout output, program, tailDeclaration, functionType);
+          if (functionType.returnType.kind != LoweredTypeKind.voidType && resultNeedsDeinit) {
+            output.append("  frame->live_result = true;\n");
           }
           output.append("  ");
           appendCallableHelperName(inout output, owner, expressionIndex);
@@ -20193,7 +20382,7 @@ function appendAsyncCallableAwaitHelpers(
         || (
           expression.labels.length > 0
           && (expression.labels[0] == "method" || expression.labels[0] == "generator-next"
-            || expression.labels[0] == "channel-receive")
+            || expression.labels[0] == "channel-receive" || expression.labels[0] == "channel-send")
         )
       ) {
         expressionIndex = expressionIndex + 1;
@@ -21385,7 +21574,7 @@ function appendAsyncMethodAwaitHelpers(
           tailRoot,
           2
         );
-        output.append("  }\n  if (frame->_z_resume_state != 1 || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+        appendAsyncTailResume(inout output, tailDeclaration);
         appendAsyncCallableAwaitHelperName(
           inout output,
           owner,
@@ -21412,11 +21601,9 @@ function appendAsyncMethodAwaitHelpers(
           2
         );
         output.append("    task->cancelled = true;\n    task->completed = true;\n    return;\n  }\n  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
-        if (functionType.returnType.kind == LoweredTypeKind.voidType) {
-          output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
-        } else {
-          output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
-          if (resultNeedsDeinit) output.append("  frame->live_result = true;\n");
+        try appendAsyncTailResultTake(inout output, program, tailDeclaration, functionType);
+        if (functionType.returnType.kind != LoweredTypeKind.voidType && resultNeedsDeinit) {
+          output.append("  frame->live_result = true;\n");
         }
         output.append("  ");
         appendAsyncCallableAwaitHelperName(
@@ -31338,6 +31525,40 @@ function appendSystemStandardRuntime(
   if (usesConsoleDebug) {
     output.append("static __attribute__((unused)) void z_stage1_console_debug(const Z_String *value) { z_stage1_console_emit(value, stderr, true); }\n\n");
   }
+  // Reads take what one OS read returns, so a pipe never waits for a full
+  // buffer. Windows streams are switched to binary so bytes pass unchanged.
+  if (programUsesStandardCall(program, "io.stdin.read")) {
+    output.append("static __attribute__((unused)) Z___z_Result_usize_String z_stage1_io_stdin_read(Z___z_Array_u8 *buffer) {\n");
+    output.append("  const size_t capacity = buffer != NULL ? buffer->length : 0;\n");
+    output.append("  if (capacity == 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = 0 } };\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)_setmode(_fileno(stdin), _O_BINARY);\n");
+    output.append("  const int count = _read(_fileno(stdin), buffer->data, capacity > 0x7fffffff ? 0x7fffffffu : (unsigned int)capacity);\n");
+    output.append("#else\n");
+    output.append("  ssize_t count;\n");
+    output.append("  do { count = read(STDIN_FILENO, buffer->data, capacity); } while (count < 0 && errno == EINTR);\n");
+    output.append("#endif\n");
+    output.append("  if (count < 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = (size_t)count } };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.write")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_write(const Z___z_Array_u8 *bytes) {\n");
+    output.append("  const size_t length = bytes != NULL ? bytes->length : 0;\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)fflush(stdout);\n");
+    output.append("  (void)_setmode(_fileno(stdout), _O_BINARY);\n");
+    output.append("#endif\n");
+    output.append("  if (length > 0 && fwrite(bytes->data, 1, length, stdout) != length) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.flush")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_flush(void) {\n");
+    output.append("  if (fflush(stdout) != 0) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
+  }
   if (usesSleep) {
     output.append("static __attribute__((unused)) void z_stage1_sleep(size_t milliseconds) {\n#if defined(_WIN32)\n  while (milliseconds > UINT32_MAX) { Sleep(UINT32_MAX); milliseconds -= UINT32_MAX; }\n  Sleep((DWORD)milliseconds);\n#else\n  struct timespec remaining = { .tv_sec = (time_t)(milliseconds / 1000), .tv_nsec = (long)((milliseconds % 1000) * 1000000) };\n  while (nanosleep(&remaining, &remaining) == -1) { if (errno != EINTR) abort(); }\n#endif\n}\n\n");
   }
@@ -32309,7 +32530,7 @@ function programUsesExecutorHop(in program: LoweredProgram): boolean {
 // joins, hopped children, and channel receives.
 function programUsesAsyncExternalCompletion(in program: LoweredProgram): boolean {
   return programUsesObjectiveCAsyncCompletion(program) || programUsesAsyncThreadAwait(program)
-    || programUsesExecutorHop(program) || programAwaitsChannel(program, "");
+    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "");
 }
 
 function programUsesAsyncThreadAwait(
@@ -32503,8 +32724,13 @@ function emitLoweredC(
       ) usesObjectiveCDataBorrow = true;
     }
   }
+  const usesStandardStreams =
+    programUsesStandardCall(program, "io.stdin.read")
+    || programUsesStandardCall(program, "io.stdout.write")
+    || programUsesStandardCall(program, "io.stdout.flush");
   let usesCStringConversion =
-    usesLock
+    usesStandardStreams
+    || usesLock
     || usesReadBytes
     || usesReadText
     || usesWriteText
@@ -32606,7 +32832,7 @@ function emitLoweredC(
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n");
   }
   if (usesTaskScope || usesObjectiveCAsyncCompletion || programUsesAsyncThreadAwait(program)
-    || programUsesExecutorHop(program) || programAwaitsChannel(program, "")) {
+    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "")) {
     output.append("#if defined(__APPLE__)\n#include <dispatch/dispatch.h>\n#endif\n");
   }
   if (usesSleep || usesMainDelay) {
@@ -32623,6 +32849,9 @@ function emitLoweredC(
   }
   if (usesCreateDirectories) {
     output.append("#if defined(_WIN32)\n#include <direct.h>\n#endif\n");
+  }
+  if (usesStandardStreams) {
+    output.append("#include <errno.h>\n#if defined(_WIN32)\n#include <fcntl.h>\n#include <io.h>\n#else\n#include <unistd.h>\n#endif\n");
   }
   output.append("\n");
   if (usesTaskScope) appendAsyncNativeEntrySupport(inout output);

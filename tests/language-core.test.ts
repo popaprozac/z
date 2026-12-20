@@ -5218,6 +5218,12 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.match(stringPatterns, /meta\.interpolation\.z/);
   assert.match(stringPatterns, /punctuation\.definition\.template-expression\.begin\.z/);
   assert.match(stringPatterns, /punctuation\.definition\.template-expression\.end\.z/);
+  // Code inside `${...}` is embedded, so themes stop drawing its punctuation in
+  // string color, and its own braces nest instead of ending it.
+  const interpolation = grammar.repository.strings.patterns[0].patterns
+    .find((rule: { name?: string }) => rule.name === "meta.interpolation.z");
+  assert.equal(interpolation.contentName, "meta.embedded.line.z");
+  assert.deepEqual(interpolation.patterns, [{ include: "$self" }, { include: "#blocks" }]);
   assert.match(commentPatterns, /comment\.block\.z/);
   assert.doesNotMatch(keywordPattern, /success|failure/);
 
