@@ -2486,6 +2486,67 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "enter void", "void body", "leave void", "enter i32", "leave i32", "enter explicit", "block body",
     "leave explicit", "direct", "within", "note", "note", "value 7 8 kept 0", "",
   ].join("\n"));
+  // A value a loop body moves, and does not assign again before the body ends
+  // or continues, is moved where the next iteration starts, its condition
+  // included. A `break` takes its state to the loop's exit instead of the
+  // next statement. Stage 0 reports each of these.
+  for (const [name, body, expected] of [
+    ["loop-moves-receiver", ["const { sender, receiver } = Channel<i32>.bounded(4);", "let count = 0;",
+      "while (count < 2) {", "  drain(receiver);", "  count = count + 1;", "}"], "10:11"],
+    ["loop-moves-string", ['const text = "owned";', "let count = 0;", "while (count < 2) {", "  take(text);",
+      "  count = count + 1;", "}"], "10:10"],
+    ["for-moves-string", ['const text = "owned";', "const values = [1, 2];", "for (const value of values) {",
+      "  take(text);", "}"], "10:10"],
+    ["continue-moves-string", ['let text = "owned";', "let count = 0;", "while (count < 2) {",
+      "  count = count + 1;", "  if (count == 1) {", "    take(text);", "    continue;", "  }",
+      '  text = "again";', "}"], "12:12"],
+    ["loop-syncs-receiver", ["const { sender, receiver } = Channel<i32>.bounded(4);", "let count = 0;",
+      "while (count < 2) {", "  const blocking = receiver.sync();", "  count = count + 1;", "}"], "10:22"],
+    ["condition-moves-string", ['const text = "owned";', "while (consume(text)) {}"], "8:18"],
+    ["loop-value-moves-string", ['const text = "owned";', "let count = 0;", "const found = while (count < 3) {",
+      "  count = count + 1;", "  if (count == 5) {", "    select count;", "  }", "  take(text);", "} else {",
+      "  select 0;", "};"], "14:10"],
+    ["break-moves-string", ['const text = "owned";', "let count = 0;", "while (count < 3) {",
+      "  count = count + 1;", "  if (count == 2) {", "    take(text);", "    break;", "  }", "}", "take(text);"],
+      "16:8"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [
+      'import { Channel, Receiver } from "std/channel";',
+      "function take(text: String): void {}",
+      "function drain(receiver: Receiver<i32>): void {}",
+      "function consume(text: String): boolean { return false; }",
+      "function inspect(in text: String): void {}",
+      "function main(): i32 {",
+      ...body.map((line) => `  ${line}`),
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, `${name}\n${check.stderr}`);
+    const variable = name.includes("receiver") ? "receiver" : "text";
+    assert.ok(check.stderr.includes(
+      `${file}:${expected}: error: value "${variable}" may have moved on another control-flow path`,
+    ), `${name}\n${check.stderr}`);
+  }
+  // A value reassigned before the next iteration, copied, or moved only on a
+  // path that leaves the loop is not moved there, and is dropped once.
+  const loopMovesProgram = resolve(directory, "loop-moves");
+  const loopMovesBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-loop-moves.zs"),
+    loopMovesProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(loopMovesBuild.status, 0, loopMovesBuild.stderr);
+  const sanitizedLoopMoves = resolve(directory, "loop-moves-sanitized");
+  const sanitizedLoopMovesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${loopMovesProgram}.c`, "-o", sanitizedLoopMoves,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedLoopMovesBuild.status, 0, sanitizedLoopMovesBuild.stderr);
+  for (const program of [loopMovesProgram, sanitizedLoopMoves]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "68 relabeled\n");
+  }
   // A parameter or field still cannot hold void, declared or through a type
   // argument, as in Stage 0.
   for (const [name, lines, expected] of [
