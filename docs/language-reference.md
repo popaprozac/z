@@ -2708,7 +2708,9 @@ would leave a hole in its containing owner.
 An owned generic parameter may also be forwarded with `move value`. The
 operator consumes that binding inside the generic body; a concrete
 ownership-bearing specialization transfers its owner, while a cleanup-free
-specialization remains an ordinary by-value pass. This exception is limited to
+specialization remains an ordinary by-value pass. The same holds for a value
+whose type is built from an active type parameter, such as `Option<T>` or
+`Box<T>`, and for a `move ...source` spread of one. This exception is limited to
 active type parameters so `move` on a directly known scalar remains an error.
 
 `view projection` creates a read-only, non-owning local projection without
@@ -2747,7 +2749,9 @@ if (body instanceof Foundation.NSString) {
 }
 ```
 
-Negated early-return guards preserve the same proof on the continuing path:
+Negated guards whose failing branch always leaves the block (`return`,
+`throw`, or, in a loop, `break` or `continue`) preserve the same proof on the
+continuing path, as `null` checks do:
 
 ```zs
 if (!(body instanceof Foundation.NSString)) return;
@@ -4658,6 +4662,40 @@ target, because only Z `main` receives and installs the process argument vector.
 Static and shared libraries receive a source diagnostic; their host should pass
 required arguments through an explicit `@abi(c)` function until an embedding
 argument contract is designed.
+
+`std/io` reads standard input and writes standard output as bytes, for
+programs that speak a byte protocol over pipes (native compiler only):
+
+```z
+import io from "std/io";
+
+function copyInput(): void throws String {
+  let chunk = Array<u8>();
+  chunk.appendRepeated(0, 4096);
+  let received = Array<u8>();
+  while (true) {
+    const count = try io.stdin.read(inout chunk);
+    if (count == 0) break;
+    received.append(chunk.slice(0, count));
+  }
+  try io.stdout.write(received);
+  try io.stdout.flush();
+}
+```
+
+`io.stdin.read(inout buffer)` stores the bytes one operating-system read
+returns at the start of `buffer`, at most `buffer.length` of them, and returns
+how many it stored. It waits until some input is available, not until the
+buffer is full, so a pipe's message arrives as soon as it is written. It returns
+0 at the end of input, and for an empty buffer. The buffer's length is the
+request size: the read neither grows nor shrinks it. `io.stdout.write(in bytes)`
+writes every byte of the Array exactly, with no text encoding or added newline,
+and `io.stdout.flush()` hands buffered output to the operating system. Standard
+output is the stream `console.log` writes too, so the two keep program order;
+console flushes after each call, std/io only when asked. Each operation throws
+a typed `String` OS failure, as std/fs does. On Windows the first use of a
+stream switches it to binary mode, so bytes pass unchanged. The streams are not
+values: `io.stdin` and `io.stdout` appear only as the receivers of these calls.
 
 `z run file.zs -- one two` forwards `one` and `two` to the native program.
 Stage 0 and the fixed-point native compiler lower their supported portions of

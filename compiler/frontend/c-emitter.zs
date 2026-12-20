@@ -7798,6 +7798,18 @@ function appendExpression(
       && declaration.expressions[callee].value == "console.debug"
     ) output.append("z_stage1_console_debug");
     else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdin.read"
+    ) output.append("z_stage1_io_stdin_read");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.write"
+    ) output.append("z_stage1_io_stdout_write");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.flush"
+    ) output.append("z_stage1_io_stdout_flush");
+    else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "time.sleep"
@@ -31379,6 +31391,40 @@ function appendSystemStandardRuntime(
   if (usesConsoleDebug) {
     output.append("static __attribute__((unused)) void z_stage1_console_debug(const Z_String *value) { z_stage1_console_emit(value, stderr, true); }\n\n");
   }
+  // Reads take what one OS read returns, so a pipe never waits for a full
+  // buffer. Windows streams are switched to binary so bytes pass unchanged.
+  if (programUsesStandardCall(program, "io.stdin.read")) {
+    output.append("static __attribute__((unused)) Z___z_Result_usize_String z_stage1_io_stdin_read(Z___z_Array_u8 *buffer) {\n");
+    output.append("  const size_t capacity = buffer != NULL ? buffer->length : 0;\n");
+    output.append("  if (capacity == 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = 0 } };\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)_setmode(_fileno(stdin), _O_BINARY);\n");
+    output.append("  const int count = _read(_fileno(stdin), buffer->data, capacity > 0x7fffffff ? 0x7fffffffu : (unsigned int)capacity);\n");
+    output.append("#else\n");
+    output.append("  ssize_t count;\n");
+    output.append("  do { count = read(STDIN_FILENO, buffer->data, capacity); } while (count < 0 && errno == EINTR);\n");
+    output.append("#endif\n");
+    output.append("  if (count < 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = (size_t)count } };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.write")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_write(const Z___z_Array_u8 *bytes) {\n");
+    output.append("  const size_t length = bytes != NULL ? bytes->length : 0;\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)fflush(stdout);\n");
+    output.append("  (void)_setmode(_fileno(stdout), _O_BINARY);\n");
+    output.append("#endif\n");
+    output.append("  if (length > 0 && fwrite(bytes->data, 1, length, stdout) != length) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.flush")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_flush(void) {\n");
+    output.append("  if (fflush(stdout) != 0) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
+  }
   if (usesSleep) {
     output.append("static __attribute__((unused)) void z_stage1_sleep(size_t milliseconds) {\n#if defined(_WIN32)\n  while (milliseconds > UINT32_MAX) { Sleep(UINT32_MAX); milliseconds -= UINT32_MAX; }\n  Sleep((DWORD)milliseconds);\n#else\n  struct timespec remaining = { .tv_sec = (time_t)(milliseconds / 1000), .tv_nsec = (long)((milliseconds % 1000) * 1000000) };\n  while (nanosleep(&remaining, &remaining) == -1) { if (errno != EINTR) abort(); }\n#endif\n}\n\n");
   }
@@ -32544,8 +32590,13 @@ function emitLoweredC(
       ) usesObjectiveCDataBorrow = true;
     }
   }
+  const usesStandardStreams =
+    programUsesStandardCall(program, "io.stdin.read")
+    || programUsesStandardCall(program, "io.stdout.write")
+    || programUsesStandardCall(program, "io.stdout.flush");
   let usesCStringConversion =
-    usesLock
+    usesStandardStreams
+    || usesLock
     || usesReadBytes
     || usesReadText
     || usesWriteText
@@ -32664,6 +32715,9 @@ function emitLoweredC(
   }
   if (usesCreateDirectories) {
     output.append("#if defined(_WIN32)\n#include <direct.h>\n#endif\n");
+  }
+  if (usesStandardStreams) {
+    output.append("#include <errno.h>\n#if defined(_WIN32)\n#include <fcntl.h>\n#include <io.h>\n#else\n#include <unistd.h>\n#endif\n");
   }
   output.append("\n");
   if (usesTaskScope) appendAsyncNativeEntrySupport(inout output);

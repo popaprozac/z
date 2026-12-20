@@ -124,6 +124,7 @@ import {
   borrowMatchValueBindingInPlace,
   borrowValueBindingInPlace,
   copyBindingFlowStates,
+  copyBindingNarrowing,
   copyValueBindings,
   closeArenaViewBindings,
   expressionViewOrigin,
@@ -3305,8 +3306,13 @@ function inferContextualObjectExpressionNode(
       }
     }
     if (spreadMode == "move") {
-      // A type naming a type parameter waits for each instance.
-      if (!typeMentionsActiveTypeParameter(bindings, sourceType) && !typeMovesOnOwnedUse(modules, moduleIndex, sourceType)) {
+      // A type naming a type parameter moves in every instance, as a plain
+      // copy where it is copyable; the instance finds the move by offset.
+      const typeParameterSource = typeMentionsActiveTypeParameter(bindings, sourceType);
+      if (typeParameterSource) evidence.typeParameterMoves.add(tree.nodes[spreadIndex].offset);
+      if (!typeParameterSource
+        && !modules[moduleIndex].semanticEvidence.typeParameterMoves.has(tree.nodes[spreadIndex].offset)
+        && !typeMovesOnOwnedUse(modules, moduleIndex, sourceType)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
@@ -5965,12 +5971,46 @@ function requireNamespaceMember(
   if (symbol.importedName == "std/embed") standardModule = "embed";
   if (symbol.importedName == "std/math") standardModule = "math";
   if (symbol.importedName == "std/console") standardModule = "console";
+  if (symbol.importedName == "std/io") standardModule = "io";
   if (standardModule.byteLength == 0) return;
   // One f64 argument fits every name these modules have.
   match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
     some(_) => {}
     none => throw genericCallError(module, tree, calleeIndex, `${standardModule} has no method "${memberName}"`);
   }
+}
+
+// `io.stdin.read(...)`, `io.stdout.write(...)`, `io.stdout.flush()`: a call
+// on one of std/io's streams, through a namespace no binding shadows.
+function standardStreamCall(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>
+): Option<NativeStandardCallShape> throws ModuleResolveError {
+  const callee = view tree.nodes[calleeIndex];
+  if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) {
+    return Option<NativeStandardCallShape>.none;
+  }
+  const stream = view tree.nodes[callee.children[0]];
+  if (stream.kind != ExpressionKind.memberExpression || stream.children.length != 1) {
+    return Option<NativeStandardCallShape>.none;
+  }
+  const namespace = view tree.nodes[stream.children[0]];
+  if (namespace.kind != ExpressionKind.identifierExpression) return Option<NativeStandardCallShape>.none;
+  const namespaceName = identifierLookupName(namespace.value);
+  if (!importedStandardNamespace(module, namespaceName, "std/io")) return Option<NativeStandardCallShape>.none;
+  const shadowingType = valueBindingType(bindings, namespaceName);
+  if (shadowingType.byteLength > 0) return Option<NativeStandardCallShape>.none;
+  if (stream.value != "stdin" && stream.value != "stdout") {
+    throw genericCallError(module, tree, callee.children[0], `io has no stream "${stream.value}"`);
+  }
+  const shape = nativeStandardCall(module.program, namespaceName, `${stream.value}.${callee.value}`, 0, "");
+  match (in shape) {
+    some(_) => {}
+    none => throw genericCallError(module, tree, calleeIndex, `io.${stream.value} has no method "${callee.value}"`);
+  }
+  return shape;
 }
 
 // The checked shape of a standard-library call. math.trunc and math.floor
@@ -11269,6 +11309,12 @@ function inferExpressionNodeKind(
       operand,
       inout evidence
     );
+    // A specialization is checked with its type arguments in place of the
+    // parameters, so it finds the moves its generic body checked by offset.
+    const typeParameterOperand = typeMentionsActiveTypeParameter(bindings, operand);
+    if (value == "move" && typeParameterOperand) {
+      evidence.typeParameterMoves.add(tree.nodes[index].offset);
+    }
     const result = try unaryOperatorType(
       module,
       modules,
@@ -11277,7 +11323,8 @@ function inferExpressionNodeKind(
       index,
       value,
       operand,
-      typeMentionsActiveTypeParameter(bindings, operand)
+      typeParameterOperand
+        || (value == "move" && modules[moduleIndex].semanticEvidence.typeParameterMoves.has(tree.nodes[index].offset))
     );
     if (value == "view" && result.byteLength > 0) {
       const operandIndex = children[0];
@@ -14099,6 +14146,18 @@ function inferExpressionNodeKind(
     ) {
       const receiverIndex = tree.nodes[calleeIndex].children[0];
       const optionalMethodCall = tree.nodes[calleeIndex].optionalAccess;
+      match (try standardStreamCall(module, tree, calleeIndex, bindings)) {
+        some(stream) => {
+          const streamNamespace = identifierLookupName(tree.nodes[tree.nodes[receiverIndex].children[0]].value);
+          const streamArguments = callArgumentNodes(children);
+          const noSubstitutions = Array<NativeValueBinding>();
+          return try inferStandardCallType(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+            streamArguments, inout bindings, "", "", stream.name, stream.signature,
+            noSubstitutions, moduleIndex, moduleSymbolIndex(modules[moduleIndex], streamNamespace),
+            "standard", inout evidence);
+        }
+        none => {}
+      }
       if (
         tree.nodes[receiverIndex].kind
           == ExpressionKind.identifierExpression
@@ -18419,6 +18478,13 @@ function inferStatement(
         thenBindings,
         elseBindings
       );
+      // A branch that breaks or continues still hands its flow states to
+      // the loop through this merge, but the statements after the `if` run
+      // only on the other path, so that path's narrowed types hold here.
+      const thenLeaves = statementChildren.length > 0 && statementLeavesBlock(arena, statementChildren[0]);
+      const elseLeaves = statementChildren.length > 1 && statementLeavesBlock(arena, statementChildren[1]);
+      if (thenLeaves && !elseLeaves) copyBindingNarrowing(inout bindings, elseBindings);
+      else if (elseLeaves && !thenLeaves) copyBindingNarrowing(inout bindings, thenBindings);
     } else if (thenContinues) {
       copyBindingFlowStates(inout bindings, thenBindings);
     } else if (elseContinues) {
