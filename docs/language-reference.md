@@ -568,9 +568,9 @@ const next = syncReceiver.receive();
 ```
 
 `SyncSender<T>.send` blocks while full and `SyncReceiver<T>.receive` blocks
-while empty and open. A blocked `SyncSender<T>.send` waits in line with the
-channel's asynchronous sends: whichever started waiting first gets the next
-free slot. The receiver conversion consumes `Receiver<T>` so receive
+while empty and open. Blocked `SyncSender<T>.send` calls get freed slots in the
+order they started waiting, in one line with the channel's waiting
+asynchronous sends. The receiver conversion consumes `Receiver<T>` so receive
 authority stays unique. These operations do not suspend a task and should not
 run on an executor thread that must remain responsive.
 

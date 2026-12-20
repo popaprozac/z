@@ -2311,7 +2311,7 @@ test("awaits channel receives natively", () => {
 
 test("awaits channel sends natively", () => {
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
-  const { driver } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   // Native only: waiting sends, async or blocked synchronous ones, take freed
   // slots in the order they waited, and a send cancelled after a slot was
   // freed for it passes the slot to the next one. A spawned send keeps the
@@ -2340,6 +2340,61 @@ test("awaits channel sends natively", () => {
     "received 3000, total 4501500, failures 0", "after cancelled wakes received 400, cancelled values 0, failures 0",
     "each blocking send waited behind at most the buffered value and one send per producer", "",
   ].join("\n"));
+  // With no async sends at all, blocked synchronous sends still get freed
+  // slots in the order they started waiting: each thread starts only once the
+  // one before it is in the send queue.
+  const syncEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/self-host-channel-sync.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(syncEmit.status, 0, syncEmit.stderr);
+  const harness = resolve(directory, "channel-sync-send-order.c");
+  writeFileSync(harness, syncEmit.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "#include <sched.h>",
+    "static Z___z_Channel_SyncSender_i32 z_test_sender;",
+    "static void *z_test_send(void *value) {",
+    "  Z___z_Result_void___z_Channel_Closed_i32 sent = Z___z_Channel_SyncSender_i32_send(z_test_sender, (int32_t)(intptr_t)value);",
+    "  return sent.tag == Z___z_Result_void___z_Channel_Closed_i32Tag_success ? NULL : value;",
+    "}",
+    "static size_t z_test_waiting(Z_ChannelStorage_i32 *s) {",
+    "  size_t count = 0;",
+    "  z_channel_i32_lock(s);",
+    "  for (z_channel_i32_send_waiter *waiter = s->send_head; waiter != NULL; waiter = waiter->next) count += 1;",
+    "  z_channel_i32_unlock(s);",
+    "  return count;",
+    "}",
+    "int main(void) {",
+    "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(1);",
+    "  z_test_sender = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  Z___z_Channel_SyncSender_i32_send(z_test_sender, 0);",
+    "  pthread_t threads[3];",
+    "  for (intptr_t index = 0; index < 3; index += 1) {",
+    "    if (pthread_create(&threads[index], NULL, z_test_send, (void *)(index + 1)) != 0) abort();",
+    "    while (z_test_waiting(endpoints.sender.storage) < (size_t)(index + 1)) sched_yield();",
+    "  }",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  for (int index = 0; index < 4; index += 1) printf(\"%d\\n\", Z___z_Channel_SyncReceiver_i32_receive(receive).payload.some);",
+    "  for (int index = 0; index < 3; index += 1) {",
+    "    void *failed = NULL;",
+    "    if (pthread_join(threads[index], &failed) != 0 || failed != NULL) abort();",
+    "  }",
+    "  Z___z_Channel_SyncSender_i32_deinit(&z_test_sender);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  for (const sanitizer of ["address,undefined", "thread"]) {
+    const harnessProgram = resolve(directory, `channel-sync-send-order-${sanitizer.replace(",", "-")}`);
+    const harnessBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-pthread", `-fsanitize=${sanitizer}`, "-fno-sanitize-recover=all",
+      "-Wno-unused-function", harness, "-o", harnessProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+    const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(harnessRun.status, 0, harnessRun.stderr);
+    assert.equal(harnessRun.stdout, "0\n1\n2\n3\n");
+  }
 }, 600_000);
 
 test("makes oneshot channels natively", () => {

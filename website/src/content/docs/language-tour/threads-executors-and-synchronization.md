@@ -428,6 +428,9 @@ try syncSender.send(move job);
 const next = syncReceiver.receive();
 ```
 
+Blocked synchronous sends take freed slots in the order they started waiting,
+in the same line as waiting async sends.
+
 A synchronous callback, such as an Objective-C completion block, should not
 block on a `SyncSender<T>`. To hand one value to an awaiting task, it sends
 through a oneshot channel instead:
