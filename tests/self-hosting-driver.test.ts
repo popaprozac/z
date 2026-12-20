@@ -3699,6 +3699,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(frameClosureRun.status, 0, frameClosureRun.stderr);
   assert.equal(frameClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "released generator closure\ngenerated 1\nreleased async closure\nanswers 42 7\n");
+  // Such a closure's locals may share names with the frame's, another
+  // closure's, or a nested closure's. The frame holds none of them.
+  const closureNamesFixture = resolve(projectRoot, "tests/fixtures/native-frame-closure-local-names.zs");
+  const closureNamesRun = spawnSync(driver, ["run", closureNamesFixture], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureNamesRun.status, 0, closureNamesRun.stderr);
+  assert.equal(closureNamesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released spare", "released generator closure", "generated 1", "in generator", "released generator",
+    "in nested closure", "released nested closure", "in outer closure", "released outer closure",
+    "released inner", "released second closure", "in frame", "released frame", "answer 42", "",
+  ].join("\n"));
+  const closureNamesEmitted = spawnSync(driver, ["emit", closureNamesFixture], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(closureNamesEmitted.status, 0, closureNamesEmitted.stderr);
+  assert.match(closureNamesEmitted.stdout, /_z_binding_note;/);
+  assert.doesNotMatch(closureNamesEmitted.stdout, /_z_binding_(inner|spare|sent)\b/);
   // `async scope` as a value: Stage 0 is frozen and does not parse it.
   const scopeValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-values.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
