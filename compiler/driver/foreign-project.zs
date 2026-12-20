@@ -1,5 +1,6 @@
 import fs from "std/fs";
 import process from "std/process";
+import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
 import {
   decodeRawForeignDeclarations,
@@ -16,15 +17,129 @@ import {
   directoryName,
   normalizedModulePath,
 } from "../frontend/module-paths.zs";
+import { ParsedModule } from "../frontend/module-symbols.zs";
 import {
   NativeForeignModuleContract,
 } from "../frontend/semantic-foreign.zs";
+import { ModuleSource } from "../frontend/semantic-model.zs";
 import {
   sourceDiagnostic,
 } from "./diagnostics.zs";
 import {
   NativeProjectConfig,
 } from "./project-manifest.zs";
+
+// Unsaved editor text standing in for the file at `path`.
+export struct OverlayText {
+  path: String;
+  text: String;
+}
+
+// A header import's contract, under the identity of everything it was read from.
+export struct CachedContract {
+  identity: String;
+  contract: NativeForeignModuleContract;
+}
+
+// A module's parse and the input it was parsed from.
+export struct CachedParse {
+  input: ModuleSource;
+  module: ParsedModule;
+}
+
+// What a long-lived checker (`z lsp`) keeps between checks: unsaved editor
+// text, the contract of each header import and, with `keepsParses`, the
+// parse of each module. Contracts and parses are reused while their inputs
+// are unchanged.
+export struct SourceCache {
+  overlay: Array<OverlayText> = Array<OverlayText>();
+  foreignContracts: Array<CachedContract> = Array<CachedContract>();
+  keepsParses: boolean = false;
+  parseIndices: Map<String, usize> = Map<String, usize>();
+  parses: Array<CachedParse> = Array<CachedParse>();
+}
+
+export function setOverlay(inout cache: SourceCache, in path: String, in text: String): void {
+  let index: usize = 0;
+  while (index < cache.overlay.length) {
+    if (cache.overlay[index].path == path) {
+      cache.overlay[index].text = copy text;
+      return;
+    }
+    index = index + 1;
+  }
+  cache.overlay.push(OverlayText({ path: copy path, text: copy text }));
+}
+
+export function removeOverlay(inout cache: SourceCache, in path: String): void {
+  let kept = Array<OverlayText>();
+  for (const entry of cache.overlay) {
+    if (entry.path != path) kept.push(copy entry);
+  }
+  cache.overlay = move kept;
+}
+
+// Where Z sources and `.zd` contracts are read: the overlay, else the disk.
+export function readSourceText(in cache: SourceCache, in path: String): String throws String {
+  for (const entry of cache.overlay) {
+    if (entry.path == path) return copy entry.text;
+  }
+  return try fs.readText(path);
+}
+
+function cachedContract(in cache: SourceCache, in identity: String): Option<NativeForeignModuleContract> {
+  for (const entry of cache.foreignContracts) {
+    if (entry.identity == identity) return Option.some(copy entry.contract);
+  }
+  return Option<NativeForeignModuleContract>.none;
+}
+
+function keepContract(inout cache: SourceCache, in identity: String, in contract: NativeForeignModuleContract): void {
+  cache.foreignContracts.push(CachedContract({ identity: copy identity, contract: copy contract }));
+}
+
+function sameModuleSource(in left: ModuleSource, in right: ModuleSource): boolean {
+  if (
+    left.path != right.path || left.source != right.source
+    || left.packageIdentity != right.packageIdentity
+    || left.targetPlatform != right.targetPlatform
+    || left.targetArchitecture != right.targetArchitecture
+    || left.targetMinimumVersion != right.targetMinimumVersion
+    || left.packageSpecifiers.length != right.packageSpecifiers.length
+  ) return false;
+  let index: usize = 0;
+  while (index < left.packageSpecifiers.length) {
+    if (left.packageSpecifiers[index] != right.packageSpecifiers[index]) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
+// The parse kept for exactly this input, if any.
+export function cachedParse(in cache: SourceCache, in input: ModuleSource): Option<ParsedModule> {
+  match (cache.parseIndices.get(input.path)) {
+    some(found) => {
+      const index: usize = found;
+      if (sameModuleSource(cache.parses[index].input, input)) return Option.some(copy cache.parses[index].module);
+    }
+    none => {}
+  }
+  return Option<ParsedModule>.none;
+}
+
+// Keeps a module's parse in place of any earlier one of its path.
+export function keepParse(inout cache: SourceCache, in input: ModuleSource, in module: ParsedModule): void {
+  match (cache.parseIndices.get(input.path)) {
+    some(found) => {
+      const index: usize = found;
+      cache.parses[index] = CachedParse({ input: copy input, module: copy module });
+      return;
+    }
+    none => {}
+  }
+  cache.parseIndices.set(copy input.path, cache.parses.length);
+  cache.parses.push(CachedParse({ input: copy input, module: copy module }));
+}
 
 function isPathSlash(byte: u8): boolean {
   return byte == 47 || byte == 92;
@@ -74,7 +189,7 @@ function foreignAdapterProgram(): String {
   };
 }
 
-function existingForeignContract(
+export function existingForeignContract(
   in modulePath: String,
   in header: String,
   in config: NativeProjectConfig
@@ -262,7 +377,8 @@ export function loadForeignModuleContract(
   column: usize,
   in config: NativeProjectConfig,
   inout sharedContractKeys: Array<String>,
-  inout sharedContracts: Array<NativeForeignContractSet>
+  inout sharedContracts: Array<NativeForeignContractSet>,
+  inout cache: SourceCache
 ): NativeForeignModuleContract throws String {
   let contractPath = "";
   let contractSource = "";
@@ -274,7 +390,7 @@ export function loadForeignModuleContract(
   )) {
     some(path) => {
       contractPath = move path;
-      contractSource = try fs.readText(contractPath);
+      contractSource = try readSourceText(cache, contractPath);
       contracts = try parseForeignContracts(copy contractSource, contractPath);
     }
     none => {}
@@ -286,6 +402,12 @@ export function loadForeignModuleContract(
     contractSource,
     config
   );
+  // shortcut: a header edited on disk is seen once `z lsp` restarts; compare
+  // the adapter's recorded dependencies (`.deps`) when that matters.
+  match (cachedContract(cache, identity)) {
+    some(cached) => return cached;
+    none => {}
+  }
   const artifactPath = normalizedModulePath(
     `${config.directory}/.z-cache/foreign/${identity}.zfdcl`
   );
@@ -343,12 +465,14 @@ export function loadForeignModuleContract(
   let sharedIndex: usize = 0;
   while (sharedIndex < sharedContractKeys.length) {
     if (sharedContractKeys[sharedIndex] == sharedContractKey) {
-      return NativeForeignModuleContract({
+      const shared = NativeForeignModuleContract({
         modulePath: modulePath.copyBytes(0, modulePath.byteLength),
         cacheKey: producerCacheKey,
         dependencyPath: `${artifactPath}.deps`,
         contracts: sharedContracts[sharedIndex],
       });
+      keepContract(inout cache, identity, shared);
+      return shared;
     }
     sharedIndex = sharedIndex + 1;
   }
@@ -393,10 +517,12 @@ export function loadForeignModuleContract(
   };
   sharedContractKeys.push(move sharedContractKey);
   sharedContracts.push(normalized);
-  return NativeForeignModuleContract({
+  const loaded = NativeForeignModuleContract({
     modulePath: modulePath.copyBytes(0, modulePath.byteLength),
     cacheKey: producerCacheKey,
     dependencyPath: `${artifactPath}.deps`,
     contracts: normalized,
   });
+  keepContract(inout cache, identity, loaded);
+  return loaded;
 }

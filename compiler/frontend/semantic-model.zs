@@ -186,6 +186,10 @@ export struct ModuleSemanticEvidence {
   // Names read as a module function's value, by offset: a binding in scope,
   // a closure's parameter included, is never one.
   functionValueReads: Set<usize> = Set<usize>();
+  // Each `move` or `...move` spread in a generic body of a value whose type
+  // names one of its type parameters, by offset: every specialization allows
+  // it, as a plain copy where the instance's type is copyable.
+  typeParameterMoves: Set<usize> = Set<usize>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.

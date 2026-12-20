@@ -3346,6 +3346,87 @@ function appendAsyncTailConsumeMatchSubject(
   }
 }
 
+// A throwing function's `return await f()` of an f that does not throw
+// returns the awaited value as its Result's success.
+function asyncTailSuccessWrappedAwait(
+  in declaration: LoweredFunction,
+  expression: usize
+): Option<usize> {
+  if (declaration.asyncSuspension != "tail-await" || !declaration.throwsError) {
+    return Option<usize>.none;
+  }
+  const wrapper = view declaration.expressions[expression];
+  if (
+    wrapper.kind != LoweredExpressionKind.enumPayloadValue
+    || wrapper.labels.length != 1
+    || wrapper.labels[0] != "success"
+    || wrapper.children.length != 1
+  ) return Option<usize>.none;
+  const awaited = wrapper.children[0];
+  if (
+    declaration.expressions[awaited].kind != LoweredExpressionKind.asyncFunctionAwait
+    && declaration.expressions[awaited].kind != LoweredExpressionKind.threadAwait
+  ) return Option<usize>.none;
+  return Option.some(awaited);
+}
+
+function asyncTailWrapsSuccess(in declaration: LoweredFunction): boolean {
+  for (const statement of declaration.statements) {
+    if (statement.kind != LoweredStatementKind.returnStatement) continue;
+    match (in statement.expression) {
+      some(expression) => match (asyncTailSuccessWrappedAwait(declaration, expression)) {
+        some(_) => return true;
+        none => {}
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
+// The resume of a tail child: state 1 takes its value as the frame's result,
+// state 2 wraps it as the success of the frame's Result.
+function appendAsyncTailResume(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction
+): void {
+  output.append(asyncTailWrapsSuccess(declaration)
+    ? "  }\n  if ((frame->_z_resume_state != 1 && frame->_z_resume_state != 2)"
+    : "  }\n  if (frame->_z_resume_state != 1");
+  output.append(" || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+}
+
+function appendAsyncTailResultTake(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunction,
+  in functionType: LoweredFunctionType
+): void throws String {
+  if (functionType.returnType.kind == LoweredTypeKind.voidType) {
+    output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+    return;
+  }
+  if (!asyncTailWrapsSuccess(declaration)) {
+    output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
+    return;
+  }
+  const result = copy functionType.returnType.name;
+  output.append("  if (frame->_z_resume_state == 2) {\n");
+  match (loweredResultVariantPayload(program, functionType.returnType, "success")) {
+    some(payload) => {
+      const payloadType = try cType(payload);
+      output.append(`    if (frame->child.take_result == NULL) abort();\n    ${payloadType} _z_tail_success;\n`);
+      output.append("    frame->child.take_result(frame->child.task, &_z_tail_success);\n");
+      output.append(`    frame->result = (Z_${result}){.tag = Z_${result}Tag_success, .payload = { .success = _z_tail_success }};\n`);
+    }
+    none => {
+      output.append("    if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+      output.append(`    frame->result = (Z_${result}){.tag = Z_${result}Tag_success};\n`);
+    }
+  }
+  output.append("  } else {\n    if (frame->child.take_result == NULL) abort();\n    frame->child.take_result(frame->child.task, &frame->result);\n  }\n");
+}
+
 function appendAsyncTailDispatchStatement(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -3358,7 +3439,21 @@ function appendAsyncTailDispatchStatement(
 ): void throws String {
   const statement = view declaration.statements[index];
   if (statement.kind == LoweredStatementKind.returnStatement) {
+    // The success-wrapped await of a throwing function waits in state 2,
+    // so the resume wraps the child's value.
+    let returned = Option<usize>.none;
+    let waitingState: usize = 1;
     match (in statement.expression) {
+      some(expression) => match (asyncTailSuccessWrappedAwait(declaration, expression)) {
+        some(awaited) => {
+          returned = Option.some(awaited);
+          waitingState = 2;
+        }
+        none => returned = Option.some(expression);
+      }
+      none => {}
+    }
+    match (returned) {
       some(expression) => if (
         declaration.expressions[expression].kind
             == LoweredExpressionKind.asyncFunctionAwait
@@ -3387,7 +3482,6 @@ function appendAsyncTailDispatchStatement(
           }
         }
         const noClosureParameterNames = Array<String>();
-        let waitingState: usize = 1;
         if (declaration.asyncSuspension == "linear-await") {
           if (declaration.expressions[expression].kind == LoweredExpressionKind.asyncFunctionAwait) {
             let childType = "";
@@ -7786,6 +7880,18 @@ function appendExpression(
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "console.debug"
     ) output.append("z_stage1_console_debug");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdin.read"
+    ) output.append("z_stage1_io_stdin_read");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.write"
+    ) output.append("z_stage1_io_stdout_write");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.flush"
+    ) output.append("z_stage1_io_stdout_flush");
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
@@ -18217,7 +18323,7 @@ function appendCallableOwnerHelpers(
               2
             );
           }
-          output.append("  }\n  if (frame->_z_resume_state != 1 || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+          appendAsyncTailResume(inout output, tailDeclaration);
           appendCallableHelperName(inout output, owner, expressionIndex);
           output.append("_release_child(frame);\n");
           try appendAsyncTailMatchBindingCleanup(
@@ -18240,13 +18346,9 @@ function appendCallableOwnerHelpers(
             2
           );
           output.append("    task->cancelled = true;\n    task->completed = true;\n    return;\n  }\n  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
-          if (functionType.returnType.kind == LoweredTypeKind.voidType) {
-            output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
-          } else {
-            output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
-            if (resultNeedsDeinit) {
-              output.append("  frame->live_result = true;\n");
-            }
+          try appendAsyncTailResultTake(inout output, program, tailDeclaration, functionType);
+          if (functionType.returnType.kind != LoweredTypeKind.voidType && resultNeedsDeinit) {
+            output.append("  frame->live_result = true;\n");
           }
           output.append("  ");
           appendCallableHelperName(inout output, owner, expressionIndex);
@@ -21385,7 +21487,7 @@ function appendAsyncMethodAwaitHelpers(
           tailRoot,
           2
         );
-        output.append("  }\n  if (frame->_z_resume_state != 1 || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+        appendAsyncTailResume(inout output, tailDeclaration);
         appendAsyncCallableAwaitHelperName(
           inout output,
           owner,
@@ -21412,11 +21514,9 @@ function appendAsyncMethodAwaitHelpers(
           2
         );
         output.append("    task->cancelled = true;\n    task->completed = true;\n    return;\n  }\n  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
-        if (functionType.returnType.kind == LoweredTypeKind.voidType) {
-          output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
-        } else {
-          output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
-          if (resultNeedsDeinit) output.append("  frame->live_result = true;\n");
+        try appendAsyncTailResultTake(inout output, program, tailDeclaration, functionType);
+        if (functionType.returnType.kind != LoweredTypeKind.voidType && resultNeedsDeinit) {
+          output.append("  frame->live_result = true;\n");
         }
         output.append("  ");
         appendAsyncCallableAwaitHelperName(
@@ -31338,6 +31438,40 @@ function appendSystemStandardRuntime(
   if (usesConsoleDebug) {
     output.append("static __attribute__((unused)) void z_stage1_console_debug(const Z_String *value) { z_stage1_console_emit(value, stderr, true); }\n\n");
   }
+  // Reads take what one OS read returns, so a pipe never waits for a full
+  // buffer. Windows streams are switched to binary so bytes pass unchanged.
+  if (programUsesStandardCall(program, "io.stdin.read")) {
+    output.append("static __attribute__((unused)) Z___z_Result_usize_String z_stage1_io_stdin_read(Z___z_Array_u8 *buffer) {\n");
+    output.append("  const size_t capacity = buffer != NULL ? buffer->length : 0;\n");
+    output.append("  if (capacity == 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = 0 } };\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)_setmode(_fileno(stdin), _O_BINARY);\n");
+    output.append("  const int count = _read(_fileno(stdin), buffer->data, capacity > 0x7fffffff ? 0x7fffffffu : (unsigned int)capacity);\n");
+    output.append("#else\n");
+    output.append("  ssize_t count;\n");
+    output.append("  do { count = read(STDIN_FILENO, buffer->data, capacity); } while (count < 0 && errno == EINTR);\n");
+    output.append("#endif\n");
+    output.append("  if (count < 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = (size_t)count } };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.write")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_write(const Z___z_Array_u8 *bytes) {\n");
+    output.append("  const size_t length = bytes != NULL ? bytes->length : 0;\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)fflush(stdout);\n");
+    output.append("  (void)_setmode(_fileno(stdout), _O_BINARY);\n");
+    output.append("#endif\n");
+    output.append("  if (length > 0 && fwrite(bytes->data, 1, length, stdout) != length) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.flush")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_flush(void) {\n");
+    output.append("  if (fflush(stdout) != 0) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
+  }
   if (usesSleep) {
     output.append("static __attribute__((unused)) void z_stage1_sleep(size_t milliseconds) {\n#if defined(_WIN32)\n  while (milliseconds > UINT32_MAX) { Sleep(UINT32_MAX); milliseconds -= UINT32_MAX; }\n  Sleep((DWORD)milliseconds);\n#else\n  struct timespec remaining = { .tv_sec = (time_t)(milliseconds / 1000), .tv_nsec = (long)((milliseconds % 1000) * 1000000) };\n  while (nanosleep(&remaining, &remaining) == -1) { if (errno != EINTR) abort(); }\n#endif\n}\n\n");
   }
@@ -32503,8 +32637,13 @@ function emitLoweredC(
       ) usesObjectiveCDataBorrow = true;
     }
   }
+  const usesStandardStreams =
+    programUsesStandardCall(program, "io.stdin.read")
+    || programUsesStandardCall(program, "io.stdout.write")
+    || programUsesStandardCall(program, "io.stdout.flush");
   let usesCStringConversion =
-    usesLock
+    usesStandardStreams
+    || usesLock
     || usesReadBytes
     || usesReadText
     || usesWriteText
@@ -32623,6 +32762,9 @@ function emitLoweredC(
   }
   if (usesCreateDirectories) {
     output.append("#if defined(_WIN32)\n#include <direct.h>\n#endif\n");
+  }
+  if (usesStandardStreams) {
+    output.append("#include <errno.h>\n#if defined(_WIN32)\n#include <fcntl.h>\n#include <io.h>\n#else\n#include <unistd.h>\n#endif\n");
   }
   output.append("\n");
   if (usesTaskScope) appendAsyncNativeEntrySupport(inout output);

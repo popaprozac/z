@@ -4,7 +4,12 @@ const { existsSync, realpathSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+// Stage 0's server (bun compiler/src/lsp.ts) completes; the native `z lsp`
+// hovers, goes to definitions, reports diagnostics, and colors, when it offers
+// semantic tokens. Without a native server, Stage 0 does all of it.
 let client = null;
+let nativeClient = null;
+let nativeTokens = false;
 let restartTimer = null;
 let semanticTokensRegistration = null;
 let semanticLegendKey = null;
@@ -19,31 +24,41 @@ async function activate(context) {
   const compilerPath = vscode.workspace.getConfiguration("z").get("compilerPath", "");
   const output = vscode.window.createOutputChannel("Z Language Server");
   const diagnostics = vscode.languages.createDiagnosticCollection("z");
-  context.subscriptions.push(output, diagnostics);
+  // A finished native check can change what a name is, so colors are asked again.
+  const tokensChanged = new vscode.EventEmitter();
+  context.subscriptions.push(output, diagnostics, tokensChanged);
+
+  function publishDiagnostics(params) {
+    const uri = vscode.Uri.parse(params.uri);
+    const values = params.diagnostics.map((item) => {
+      const diagnostic = new vscode.Diagnostic(toRange(item.range), item.message, vscode.DiagnosticSeverity.Error);
+      diagnostic.source = item.source || "z";
+      if (item.code) diagnostic.code = item.code;
+      return diagnostic;
+    });
+    diagnostics.set(uri, values);
+  }
 
   async function startLanguageServer() {
     const nextClient = new RpcClient(spawn(process.env.Z_BUN_PATH || bunPath, [serverPath], {
       cwd: projectRoot,
       env: compilerPath ? { ...process.env, Z_COMPILER_PATH: compilerPath } : process.env,
       stdio: ["pipe", "pipe", "pipe"],
-    }), output);
+    }), output, "Z language server");
     nextClient.onNotification("textDocument/publishDiagnostics", (params) => {
-      if (client !== nextClient) return;
-      const uri = vscode.Uri.parse(params.uri);
-      const values = params.diagnostics.map((item) => {
-        const diagnostic = new vscode.Diagnostic(toRange(item.range), item.message, vscode.DiagnosticSeverity.Error);
-        diagnostic.source = item.source || "z";
-        return diagnostic;
-      });
-      diagnostics.set(uri, values);
+      if (client === nextClient && !nativeClient) publishDiagnostics(params);
     });
     nextClient.onNotification("window/logMessage", (params) => output.appendLine(params.message));
+    nextClient.onRequest("window/workDoneProgress/create", () => null);
+    nextClient.onNotification("$/progress", (params) => nextClient.showProgress(params));
 
     try {
       const initializeResult = await nextClient.request("initialize", {
         processId: process.pid,
         rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() || null,
-        capabilities: {},
+        capabilities: { window: { workDoneProgress: true } },
+        // `z lsp` reports diagnostics; Stage 0 then runs no checks of its own.
+        initializationOptions: { diagnostics: !nativeClient },
       });
       const legend = initializeResult?.capabilities?.semanticTokensProvider?.legend;
       if (legend) registerSemanticTokensProvider(legend);
@@ -60,6 +75,78 @@ async function activate(context) {
     previousClient?.dispose();
   }
 
+  // `z.compilerPath`, else `z` on PATH, else this checkout's bootstrapped z.
+  function nativeCompiler() {
+    if (compilerPath) return compilerPath;
+    for (const directory of (process.env.PATH || "").split(path.delimiter)) {
+      const candidate = path.join(directory, process.platform === "win32" ? "z.exe" : "z");
+      if (directory && existsSync(candidate)) return candidate;
+    }
+    const bootstrap = path.join(projectRoot, ".z-cache/bootstrap/z");
+    return existsSync(bootstrap) ? bootstrap : null;
+  }
+
+  // Starts `z lsp`, or reports in one message why Stage 0 keeps every feature.
+  async function startNativeLanguageServer() {
+    const executable = nativeCompiler();
+    if (!executable) {
+      reportNativeFallback("no z executable was found (set z.compilerPath or put z on PATH)");
+      return;
+    }
+    const child = spawn(executable, ["lsp"], {
+      cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || projectRoot,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const nextClient = new RpcClient(child, output, "z lsp");
+    nextClient.onNotification("textDocument/publishDiagnostics", (params) => {
+      if (nativeClient !== nextClient) return;
+      publishDiagnostics(params);
+      if (nativeTokens) tokensChanged.fire();
+    });
+    let initializeResult;
+    try {
+      initializeResult = await Promise.race([
+        nextClient.request("initialize", {
+          processId: process.pid,
+          rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() || null,
+          capabilities: {},
+        }),
+        nextClient.exited.then((code) => { throw new Error(`it exited with code ${code}`); }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("it did not answer initialize within 10 seconds")), 10_000)),
+      ]);
+    } catch (error) {
+      nextClient.dispose();
+      reportNativeFallback(`\`${executable} lsp\` did not start: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    nativeClient = nextClient;
+    const legend = initializeResult?.capabilities?.semanticTokensProvider?.legend;
+    nativeTokens = Boolean(legend);
+    if (legend) registerSemanticTokensProvider(legend);
+    nextClient.notify("initialized", {});
+    for (const document of vscode.workspace.textDocuments) {
+      if (document.languageId === "z") didOpen(document, nextClient);
+    }
+    void nextClient.exited.then((code) => {
+      if (nativeClient !== nextClient) return;
+      nativeClient = null;
+      nativeTokens = false;
+      tokensChanged.fire();
+      // Rejects requests still waiting on it.
+      nextClient.dispose();
+      diagnostics.clear();
+      reportNativeFallback(`\`${executable} lsp\` exited with code ${code}`);
+      // Stage 0 takes diagnostics back.
+      void startLanguageServer().catch((error) => output.appendLine(`Failed to restart the Z language server: ${error.message}`));
+    });
+  }
+
+  function reportNativeFallback(reason) {
+    const message = `Z: ${reason}. Hover, definitions, diagnostics, and colors use the Stage 0 language server, which rejects some current Z syntax.`;
+    output.appendLine(message);
+    void vscode.window.showWarningMessage(message);
+  }
+
   async function restartLanguageServer() {
     output.appendLine("Compiler sources changed; restarting the Z language server.");
     try {
@@ -69,6 +156,7 @@ async function activate(context) {
     }
   }
 
+  await startNativeLanguageServer();
   await startLanguageServer();
   context.subscriptions.push({
     dispose: () => {
@@ -79,6 +167,8 @@ async function activate(context) {
       semanticLegendKey = null;
       client?.dispose();
       client = null;
+      nativeClient?.dispose();
+      nativeClient = null;
     },
   });
 
@@ -103,25 +193,33 @@ async function activate(context) {
 
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((document) => {
-      if (document.languageId === "z") didOpen(document);
+      if (document.languageId !== "z") return;
+      didOpen(document);
+      if (nativeClient) didOpen(document, nativeClient);
     }),
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.document.languageId !== "z") return;
-      client?.notify("textDocument/didChange", {
-        textDocument: { uri: event.document.uri.toString(), version: event.document.version },
-        contentChanges: [{ text: event.document.getText() }],
-      });
+      for (const target of [client, nativeClient]) {
+        target?.notify("textDocument/didChange", {
+          textDocument: { uri: event.document.uri.toString(), version: event.document.version },
+          contentChanges: [{ text: event.document.getText() }],
+        });
+      }
     }),
     vscode.workspace.onDidSaveTextDocument((document) => {
       if (document.languageId !== "z") return;
-      client?.notify("textDocument/didSave", {
-        textDocument: { uri: document.uri.toString() },
-        text: document.getText(),
-      });
+      for (const target of [client, nativeClient]) {
+        target?.notify("textDocument/didSave", {
+          textDocument: { uri: document.uri.toString() },
+          text: document.getText(),
+        });
+      }
     }),
     vscode.workspace.onDidCloseTextDocument((document) => {
       if (document.languageId !== "z") return;
-      client?.notify("textDocument/didClose", { textDocument: { uri: document.uri.toString() } });
+      for (const target of [client, nativeClient]) {
+        target?.notify("textDocument/didClose", { textDocument: { uri: document.uri.toString() } });
+      }
       diagnostics.delete(document.uri);
     }),
   );
@@ -145,7 +243,7 @@ async function activate(context) {
 
   context.subscriptions.push(vscode.languages.registerHoverProvider("z", {
     async provideHover(document, position) {
-      const result = await client.request("textDocument/hover", textDocumentPosition(document, position));
+      const result = await (nativeClient || client).request("textDocument/hover", textDocumentPosition(document, position));
       if (!result) return null;
       const contents = new vscode.MarkdownString(result.contents.value);
       return new vscode.Hover(contents, result.range ? toRange(result.range) : undefined);
@@ -154,7 +252,7 @@ async function activate(context) {
 
   context.subscriptions.push(vscode.languages.registerDefinitionProvider("z", {
     async provideDefinition(document, position) {
-      const result = await client.request("textDocument/definition", textDocumentPosition(document, position));
+      const result = await (nativeClient || client).request("textDocument/definition", textDocumentPosition(document, position));
       return result ? new vscode.Location(vscode.Uri.parse(result.uri), toRange(result.range)) : null;
     },
   }));
@@ -176,8 +274,11 @@ async function activate(context) {
     semanticTokensRegistration?.dispose();
     semanticLegendKey = key;
     semanticTokensRegistration = vscode.languages.registerDocumentSemanticTokensProvider("z", {
+      onDidChangeSemanticTokens: tokensChanged.event,
       async provideDocumentSemanticTokens(document) {
-        const result = await client.request("textDocument/semanticTokens/full", {
+        // Stage 0 is asked only while no `z lsp` colors.
+        const target = nativeClient && nativeTokens ? nativeClient : client;
+        const result = await target.request("textDocument/semanticTokens/full", {
           textDocument: { uri: document.uri.toString() },
         });
         return new vscode.SemanticTokens(new Uint32Array(result?.data || []));
@@ -187,32 +288,46 @@ async function activate(context) {
 }
 
 async function deactivate() {
-  if (!client) return;
-  try {
-    await client.request("shutdown", null);
-    client.notify("exit", null);
-  } finally {
-    client.dispose();
-    client = null;
-  }
+  const running = [client, nativeClient].filter(Boolean);
+  client = null;
+  nativeClient = null;
+  await Promise.all(running.map(async (target) => {
+    try {
+      await target.request("shutdown", null);
+      target.notify("exit", null);
+    } finally {
+      target.dispose();
+    }
+  }));
 }
 
 class RpcClient {
-  constructor(process, output) {
+  constructor(process, output, name) {
     this.process = process;
     this.output = output;
     this.buffer = Buffer.alloc(0);
     this.nextId = 1;
     this.pending = new Map();
     this.notifications = new Map();
+    this.requests = new Map();
+    this.progress = new Map();
     process.stdout.on("data", (chunk) => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
       this.readMessages();
     });
     process.stderr.on("data", (chunk) => output.append(chunk.toString()));
-    process.on("error", (error) => vscode.window.showErrorMessage(`Z language server failed: ${error.message}`));
-    process.on("exit", (code) => {
-      if (code && code !== 0) output.appendLine(`Z language server exited with code ${code}`);
+    // A server that could not start or has exited reports that through `exited`.
+    process.stdin.on("error", () => {});
+    // Settles when the process ends, or with -1 when it cannot start.
+    this.exited = new Promise((resolve) => {
+      process.on("error", (error) => {
+        output.appendLine(`${name} failed: ${error.message}`);
+        resolve(-1);
+      });
+      process.on("exit", (code) => {
+        if (code && code !== 0) output.appendLine(`${name} exited with code ${code}`);
+        resolve(code);
+      });
     });
   }
 
@@ -230,6 +345,23 @@ class RpcClient {
     this.notifications.set(method, callback);
   }
 
+  onRequest(method, callback) {
+    this.requests.set(method, callback);
+  }
+
+  // Server-created work done progress shows in the status bar until it ends.
+  showProgress({ token, value }) {
+    if (value.kind === "begin") {
+      let end;
+      const ended = new Promise((resolve) => { end = resolve; });
+      this.progress.set(token, end);
+      void vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: value.title }, () => ended);
+    } else if (value.kind === "end") {
+      this.progress.get(token)?.();
+      this.progress.delete(token);
+    }
+  }
+
   readMessages() {
     while (true) {
       const headerEnd = this.buffer.indexOf("\r\n\r\n");
@@ -245,7 +377,12 @@ class RpcClient {
       if (this.buffer.length < bodyStart + bodyLength) return;
       const message = JSON.parse(this.buffer.subarray(bodyStart, bodyStart + bodyLength).toString("utf8"));
       this.buffer = this.buffer.subarray(bodyStart + bodyLength);
-      if (message.id !== undefined) {
+      if (message.id !== undefined && message.method) {
+        const handler = this.requests.get(message.method);
+        this.write(handler
+          ? { jsonrpc: "2.0", id: message.id, result: handler(message.params) }
+          : { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Unhandled request ${message.method}` } });
+      } else if (message.id !== undefined) {
         const pending = this.pending.get(message.id);
         this.pending.delete(message.id);
         if (message.error) pending?.reject(new Error(message.error.message));
@@ -265,6 +402,8 @@ class RpcClient {
     if (!this.process.killed) this.process.kill();
     for (const pending of this.pending.values()) pending.reject(new Error("Z language server stopped"));
     this.pending.clear();
+    for (const end of this.progress.values()) end();
+    this.progress.clear();
   }
 }
 

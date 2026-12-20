@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, cpSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   assert,
@@ -19,6 +19,8 @@ import {
   resolve,
   resolveForeignFunctionDeclarationStreams,
   rmSync,
+  semanticTokenModifiers,
+  semanticTokenTypes,
   spawn,
   spawnSync,
   statSync,
@@ -1654,6 +1656,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // function type: the instance's layout used that type undeclared.
     "tests/fixtures/native-generic-function-fields/main.zs",
     "tests/fixtures/native-generic-function-fields/local.zs",
+    // A trait requirement or constructor parameter whose function type no
+    // code builds: its layout or signature named that type undeclared.
+    "tests/fixtures/native-signature-function-types/main.zs",
     // An imported struct's optional field of a generic instance the caller
     // never names, left out: its none was resolved again in the caller.
     "tests/fixtures/native-imported-optional-generic-fields/main.zs",    // A generic async function that suspends in the general frame with its
@@ -1664,6 +1669,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // and receives on main that a worker's synchronous sends and close wake.
     "tests/fixtures/native-async-channel-receive.zs",
     "tests/fixtures/native-async-channel-thread-wake.zs",
+    // A nullable is non-null after an `if` whose null branch returns, or
+    // breaks or continues: alone, ending a block, or in both branches.
+    "tests/fixtures/native-narrow-after-loop-exit.zs",
+    // A conditional whose condition is a module constant, here or imported,
+    // in a template part, an argument, a return, and a field: a template
+    // part emitted the constant where it wanted the selected arm.
+    "tests/fixtures/native-module-const-conditionals/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -1675,6 +1687,21 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
   }
+  // A null branch that only sometimes breaks leaves the binding nullable.
+  const sometimesLeaves = resolve(directory, "narrow-sometimes-leaves.zs");
+  const loopExitSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-narrow-after-loop-exit.zs"), "utf8");
+  assert.ok(loopExitSource.includes("    if (item == null) break;\n    total = total + item.length;"));
+  writeFileSync(sometimesLeaves, loopExitSource.replace("if (item == null) break;", "if (item == null) { if (index > 2) break; }"));
+  const stage0Sometimes = spawnSync(process.execPath, [cli, "check", sometimesLeaves], { encoding: "utf8", timeout: 60_000 });
+  const nativeSometimes = spawnSync(driver, ["check", sometimesLeaves], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  for (const [tier, result] of [["stage0", stage0Sometimes], ["native", nativeSometimes]] as const) {
+    assert.equal(result.status, 1, `${tier}: ${result.stderr}`);
+    assert.ok(result.stderr.includes(`${sometimesLeaves}:32:21: error`), `${tier}: ${result.stderr}`);
+  }
+  assert.ok(nativeSometimes.stderr.includes('cannot access a member through nullable receiver "Foundation.NSString | null"'),
+    nativeSometimes.stderr);
   // An expression-bodied async closure in generic code awaits a generic async
   // function at each instance's types (once an internal compiler error).
   // Stage 0 has no synchronous TaskScope owner, so this runs natively only.
@@ -1684,6 +1711,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
   assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "number\nstring\nclass\nmethod number\nmethod class\n");
+  // A throwing async function's `return await f()`, where f does not throw,
+  // suspends on f and returns its value as the success: awaited directly, as
+  // a stored callable, beside a branch that propagates, and as a method (once
+  // C that clang rejected). Stage 0 has no synchronous TaskScope owner.
+  const tailSuccessRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-tail-success.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(tailSuccessRun.status, 0, tailSuccessRun.stderr);
+  assert.equal(tailSuccessRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "found 1\nnone\nmissing 0\nfound 2\nlabel 3\n");
   // An async frame awaits a function value held in a parameter or local,
   // generic or not. Stage 0 refuses named async function values here.
   const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {
@@ -1691,6 +1728,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   });
   assert.equal(functionValueRun.status, 0, functionValueRun.stderr);
   assert.equal(functionValueRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "last 4\n12\nhi!!\n11\nok failed no input\n");
+  // A generic trait instance's requirement takes a closure no code builds:
+  // its layout named that function type undeclared. Stage 0 has no generic
+  // trait values.
+  const genericSignatureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-signature-function-types/generic.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericSignatureRun.status, 0, genericSignatureRun.stderr);
+  assert.equal(genericSignatureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "count 4\n");
   // What a native async frame cannot do yet is a located error, in generic
   // code too: an async block closure in a generic function (once stopped with
   // an internal compiler error).
@@ -1713,6 +1758,27 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
+  // A stored async closure whose body is `try await f()` passes on f's typed
+  // error across the suspension, as a named async function does: directly,
+  // with a capture, and wrapping a generic function value (once an internal
+  // compiler error). Stage 0 refuses the escaping closures.
+  // Each owned error payload is released once, under the sanitizers.
+  const closureTryProgram = resolve(directory, "closure-try-await");
+  const closureTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-closure-try-await.zs"), closureTryProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureTryBuild.status, 0, closureTryBuild.stderr);
+  const sanitizedClosureTry = resolve(directory, "closure-try-await-sanitized");
+  const sanitizedClosureTryBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${closureTryProgram}.c`, "-o", sanitizedClosureTry,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedClosureTryBuild.status, 0, sanitizedClosureTryBuild.stderr);
+  for (const program of [closureTryProgram, sanitizedClosureTry]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "work failed\nran 1\nlabel refused\nlabel done\nnegative -3\ndoubled 8\n");
+  }
   // A block-bodied async closure in a local with a written type: uses of the
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.
@@ -1721,6 +1787,41 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   });
   assert.equal(annotatedClosureRun.status, 0, annotatedClosureRun.stderr);
   assert.equal(annotatedClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "kept\n");
+  // A generic body moves a value whose type is built from its type parameter
+  // for every type argument: an owning instance type moves, a copyable one
+  // copies (each copyable specialization once refused the move). Stage 0
+  // refuses the copyable ones.
+  const genericMoveRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-move-copyable.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericMoveRun.status, 0, genericMoveRun.stderr);
+  assert.equal(genericMoveRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "text 3 named 7 boxed 9 slotted\n4 maybe 5 reboxed 6 respread 8 listed\n");
+  // The moved binding stays moved for every type argument, and concrete code
+  // still cannot move a copyable value.
+  const genericMoveRejection = resolve(directory, "generic-move-rejection.zs");
+  for (const [lines, message] of [
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error: use of moved value "value"'],
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error: use of moved value "value"'],
+    [["struct Box<T> {", "  item: T;", "}", "function reboxed<T>(value: Box<T>): Box<T> {", "  const moved = move value;", "  const again = value;",
+      "  return moved;", "}", "function main(): i32 { const count = reboxed<usize>(Box<usize>({ item: 3 })); return 0; }"],
+      '6:17: error: use of moved value "value"'],
+    [["function main(): i32 {", "  const count: usize = 3;", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type usize has no unique ownership to move"],
+    [["function main(): i32 {", "  const count = Option<usize>.some(3);", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type Option<usize> has no unique ownership to move"],
+  ] as const) {
+    writeFileSync(genericMoveRejection, `${lines.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["check", genericMoveRejection], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${message}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${genericMoveRejection}:${message}`), rejection.stderr);
+  }
   // A field default is checked where it is declared, with no locals in
   // scope, as Stage 0 checks it.
   const fieldDefaultSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-field-default-calls.zs"), "utf8");
@@ -2189,6 +2290,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
 }, 600_000);
 
+// Counts channel storages made and freed in an emitted program; at exit it
+// prints the live count and aborts unless every one was freed.
+function countLiveChannels(source: string): string {
+  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
+  assert.ok([...source.matchAll(releases)].length > 0);
+  return "static long z_test_live_channels;\n" + source
+    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
+    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
+    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { const long live = __atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED); if (live != 0) { fprintf(stderr, \"%ld channels live at exit\\n\", live); abort(); } }\n";
+}
+
 test("awaits channel receives natively", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
@@ -2276,30 +2388,31 @@ test("awaits channel receives natively", () => {
   if (process.platform !== "darwin") return;
   // Under AppKit's run loop, an Objective-C block on the main queue answers
   // a `@thread(main)` function's receive, and a receive nobody answers is
-  // cancelled while it waits. Every channel is released.
-  const program = resolve(directory, "channel-appkit");
-  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-channel-appkit.zs"), program], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
-  });
-  assert.equal(built.status, 0, built.stderr);
-  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
-  const emitted = readFileSync(`${program}.m`, "utf8");
-  assert.ok([...emitted.matchAll(releases)].length > 0);
-  const counted = resolve(directory, "channel-appkit-counted.m");
-  writeFileSync(counted, "static long z_test_live_channels;\n" + emitted
-    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
-    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
-    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { if (__atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED) != 0) abort(); }\n");
-  const countedProgram = resolve(directory, "channel-appkit-counted");
-  const compiled = spawnSync("clang", [
-    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
-  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
-  assert.equal(compiled.status, 0, compiled.stderr);
-  for (const executable of [program, countedProgram]) {
-    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(run.stdout, "answer 42\nrun returned\n");
+  // cancelled while it waits. Every channel is released, also when the
+  // delay has elapsed before the schedule call returns, so the block is made
+  // inside `main` rather than from the run loop.
+  const fixture = resolve(projectRoot, "tests/fixtures/native-async-channel-appkit.zs");
+  const elapsed = resolve(directory, "channel-appkit-elapsed.zs");
+  writeFileSync(elapsed, readFileSync(fixture, "utf8").replace("await delay(1);", "await delay(0);"));
+  for (const [name, input] of [["channel-appkit", fixture], ["channel-appkit-elapsed", elapsed]]) {
+    const program = resolve(directory, name);
+    const built = spawnSync(driver, ["build", input, program], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(built.status, 0, built.stderr);
+    const counted = resolve(directory, `${name}-counted.m`);
+    writeFileSync(counted, countLiveChannels(readFileSync(`${program}.m`, "utf8")));
+    const countedProgram = resolve(directory, `${name}-counted`);
+    const compiled = spawnSync("clang", [
+      "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    for (const executable of [program, countedProgram]) {
+      const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 0, `${executable}: ${run.stderr || run.signal}`);
+      assert.equal(run.stdout, "answer 42\nrun returned\n");
+    }
   }
 }, 600_000);
 
@@ -2385,30 +2498,30 @@ test("makes oneshot channels natively", () => {
   if (process.platform !== "darwin") return;
   // An Objective-C completion block the main queue runs sends the value a
   // `@thread(main)` function awaits; both run on main. Every channel is
-  // released.
-  const program = resolve(directory, "oneshot-appkit");
-  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-oneshot-channel-appkit.zs"), program], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
-  });
-  assert.equal(built.status, 0, built.stderr);
-  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
-  const source = readFileSync(`${program}.m`, "utf8");
-  assert.ok([...source.matchAll(releases)].length > 0);
-  const counted = resolve(directory, "oneshot-appkit-counted.m");
-  writeFileSync(counted, "static long z_test_live_channels;\n" + source
-    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
-    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
-    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { if (__atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED) != 0) abort(); }\n");
-  const countedProgram = resolve(directory, "oneshot-appkit-counted");
-  const compiled = spawnSync("clang", [
-    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
-  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
-  assert.equal(compiled.status, 0, compiled.stderr);
-  for (const executable of [program, countedProgram]) {
-    const appRun = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
-    assert.equal(appRun.status, 0, appRun.stderr);
-    assert.equal(appRun.stdout, "the completion block sent 42\nanswer 42\nrun returned\n");
+  // released, also when the delay has elapsed before the schedule call
+  // returns, so the block is made inside `main` rather than from the run loop.
+  const fixture = resolve(projectRoot, "tests/fixtures/native-oneshot-channel-appkit.zs");
+  const elapsed = resolve(directory, "oneshot-appkit-elapsed.zs");
+  writeFileSync(elapsed, readFileSync(fixture, "utf8").replace("await delay(1);", "await delay(0);"));
+  for (const [name, input] of [["oneshot-appkit", fixture], ["oneshot-appkit-elapsed", elapsed]]) {
+    const program = resolve(directory, name);
+    const built = spawnSync(driver, ["build", input, program], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(built.status, 0, built.stderr);
+    const counted = resolve(directory, `${name}-counted.m`);
+    writeFileSync(counted, countLiveChannels(readFileSync(`${program}.m`, "utf8")));
+    const countedProgram = resolve(directory, `${name}-counted`);
+    const compiled = spawnSync("clang", [
+      "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    for (const executable of [program, countedProgram]) {
+      const appRun = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(appRun.status, 0, `${executable}: ${appRun.stderr || appRun.signal}`);
+      assert.equal(appRun.stdout, "the completion block sent 42\nanswer 42\nrun returned\n");
+    }
   }
 }, 600_000);
 
@@ -3159,12 +3272,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // `instanceof` on a trait value: one vtable compare, constant false for an
   // implementor never converted. The narrowed local reads and mutates the
   // implementor in place; moving it out frees the box; a class is shared;
-  // generic implementors, borrowed parameters, and async frames too.
+  // generic implementors, borrowed parameters, and async frames too, and the
+  // rest of a loop body after a negated check that continues or breaks.
   const traitInstanceProgram = resolve(directory, "trait-instanceof");
   const traitInstanceBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-instanceof/main.zs"),
     traitInstanceProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(traitInstanceBuild.status, 0, traitInstanceBuild.stderr);
-  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\n13\n";
+  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\nloops 12\n13\n";
   const sanitizedTraitInstance = resolve(directory, "trait-instanceof-sanitized");
   const sanitizedTraitInstanceBuild = spawnSync("clang", [
     "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
@@ -3750,6 +3864,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(closureOwnersRun.status, 0, closureOwnersRun.stderr);
   assert.equal(closureOwnersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "handled first 21\nhandled first 21\nhandler 42 42\nnamed ab 2\nnamed abc1 4\nnamer 2 4\ncollector 1 2\ntally 2\nshown 1 2\nshown 1 2\nloaded alpha\nfailed: loaded needs a name\n");
+  // A closure in an async function or a generator owns its locals, not the
+  // frame around it: an unused oneshot send or fallible call result that
+  // owns its payload builds without a live flag and is released once. Stage
+  // 0 has no oneshot channel.
+  const frameClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-frame-closure-unused-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(frameClosureRun.status, 0, frameClosureRun.stderr);
+  assert.equal(frameClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "released generator closure\ngenerated 1\nreleased async closure\nanswers 42 7\n");
   // `async scope` as a value: Stage 0 is frozen and does not parse it.
   const scopeValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-values.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -4331,9 +4455,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
       ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
       ["tests/fixtures/objc-block-runtime-entry.zs", ""],
-      // `instanceof` narrows a local stored as a typed superclass. Stage 0
-      // emits the read uncast, which clang rejects.
-      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // `instanceof` narrows a local stored as a typed superclass, also for
+      // the rest of a loop body after a negated check that continues or
+      // breaks. Stage 0 emits the read uncast, which clang rejects.
+      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n110 15\n"],
       // `instanceof` naming a Z class that extends an Objective-C class, which
       // the resolver refused: false for a plain NSView or a sibling class,
       // true for the class, and the narrowed binding calls its Z methods.
@@ -10418,4 +10543,452 @@ function main(): i32 { return 0; }
   const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(check.status, 1, check.stderr);
   assert.ok(check.stderr.includes(`${input}:2:1: error[Z0814]: a native subclass must be marked \`@thread(main)\``), check.stderr);
+}, 300_000);
+
+// `z lsp` over stdio: requests resolve by id, notifications queue in order.
+function startLanguageServer(driver: string, environment: NodeJS.ProcessEnv) {
+  const server = spawn(driver, ["lsp"], { env: environment, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  server.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+  const responses = new Map<number, (message: any) => void>();
+  const diagnostics: any[] = [];
+  let diagnosticWaiter: (() => void) | undefined;
+  let buffer = Buffer.alloc(0);
+  server.stdout!.on("data", (chunk: Buffer) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (true) {
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd < 0) return;
+      const length = Number(/Content-Length: (\d+)/.exec(buffer.subarray(0, headerEnd).toString())![1]);
+      if (buffer.length < headerEnd + 4 + length) return;
+      const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString("utf8"));
+      buffer = buffer.subarray(headerEnd + 4 + length);
+      if (message.id !== undefined) {
+        responses.get(message.id)?.(message);
+        responses.delete(message.id);
+      } else if (message.method === "textDocument/publishDiagnostics") {
+        diagnostics.push(message.params);
+        diagnosticWaiter?.();
+      }
+    }
+  });
+  const exited = new Promise<number | null>((done) => server.on("exit", (code) => done(code)));
+  let nextId = 1;
+  const write = (message: unknown) => {
+    const body = JSON.stringify(message);
+    server.stdin!.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  };
+  return {
+    stderr: () => stderr,
+    exited,
+    notify: (method: string, params: unknown) => write({ jsonrpc: "2.0", method, params }),
+    request: (method: string, params: unknown): Promise<any> => {
+      const id = nextId++;
+      const answered = new Promise<any>((done) => responses.set(id, done));
+      write({ jsonrpc: "2.0", id, method, params });
+      return answered;
+    },
+    // The next diagnostics published for `uri`, skipping others.
+    diagnosticsFor: async (uri: string): Promise<any[]> => {
+      while (true) {
+        const index = diagnostics.findIndex((params) => params.uri === uri);
+        if (index >= 0) return diagnostics.splice(index, 1)[0].diagnostics;
+        await new Promise<void>((done) => { diagnosticWaiter = done; });
+      }
+    },
+    // Forgets diagnostics published so far.
+    drain: () => { diagnostics.length = 0; },
+    kill: () => server.kill("SIGKILL"),
+  };
+}
+
+// The LSP position of the `occurrence`th `needle` in `text`, `offset` bytes in.
+function lspPosition(text: string, needle: string, occurrence = 1, offset = 0) {
+  let index = -1;
+  for (let found = 0; found < occurrence; found += 1) {
+    index = text.indexOf(needle, index + 1);
+    assert.ok(index >= 0, `"${needle}" #${occurrence} not found`);
+  }
+  const before = text.slice(0, index + offset).split("\n");
+  return { line: before.length - 1, character: before.at(-1)!.length };
+}
+
+test("answers z lsp hover, definition, and diagnostics from the native check", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server"), { recursive: true });
+  // Canonical, as the server reports paths it was not given.
+  const project = realpathSync(resolve(directory, "language-server"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "// Something that draws on the main thread.",
+    "@thread(main) export trait View {",
+    "  function draw(): i32;",
+    "}",
+    "",
+    "// Doubles a value.",
+    "export function twice(value: i32): i32 {",
+    "  return value * 2;",
+    "}",
+    "",
+    "export struct Counter {",
+    "  count: i32;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  writeFileSync(resolve(project, "index.zs"), 'export { twice, Counter, View } from "./shapes.zs";\n');
+  writeFileSync(resolve(project, "ticks.h"), "int z_lsp_ticks(int base);\n");
+  const contractPath = resolve(project, "ticks.h.zd");
+  const contract = [
+    'declare module "ticks.h" {',
+    "  // Ticks since base.",
+    "  export function z_lsp_ticks(base: _): _;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(contractPath, contract);
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import console from "std/console";',
+    'import native from "./ticks.h";',
+    'import { twice, Counter } from "./index.zs";',
+    "",
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  const counter = Counter({ count: local });",
+    "  console.log(`${counter.count}`);",
+    "  let seen = Array<i32>();",
+    "  seen.push(counter.count);",
+    "  const ticks = native.z_lsp_ticks(local);",
+    "  return ticks - ticks;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  // Stage 0 rejects the attribute on the trait; the native checker accepts it.
+  const stage0 = spawnSync(process.execPath, [cli, "check", shapesPath], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(stage0.status, 0, stage0.stdout);
+  const native = spawnSync(driver, ["check", mainPath], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(native.status, 0, native.stderr);
+
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    assert.equal(initialized.result.capabilities.hoverProvider, true);
+    assert.equal(initialized.result.capabilities.definitionProvider, true);
+    assert.deepEqual(initialized.result.capabilities.textDocumentSync, { openClose: true, change: 1, save: { includeText: true } });
+    server.notify("initialized", {});
+    const mainUri = `file://${mainPath}`;
+    const shapesUri = `file://${shapesPath}`;
+    const contractUri = `file://${contractPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: mainUri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+
+    const hover = async (uri: string, text: string, needle: string, occurrence = 1, offset = 0) => {
+      const answer = await server.request("textDocument/hover", {
+        textDocument: { uri }, position: lspPosition(text, needle, occurrence, offset),
+      });
+      assert.equal(answer.error, undefined, JSON.stringify(answer.error));
+      return answer.result?.contents.value;
+    };
+    const definition = async (uri: string, text: string, needle: string, occurrence = 1) => {
+      const answer = await server.request("textDocument/definition", {
+        textDocument: { uri }, position: lspPosition(text, needle, occurrence),
+      });
+      assert.equal(answer.error, undefined, JSON.stringify(answer.error));
+      return answer.result;
+    };
+
+    // A local, a call through a re-export, an imported type, a std member,
+    // and a header import's function.
+    assert.equal(await hover(mainUri, main, "local", 2), "```z\nconst local: i32\n```");
+    assert.equal(await hover(mainUri, main, "twice", 2), "```z\nexport function twice(value: i32): i32\n```\n\nDoubles a value.");
+    assert.equal(await hover(mainUri, main, "Counter", 2), "```z\nexport struct Counter\n```");
+    assert.equal(await hover(mainUri, main, ".count", 1, 1), "```z\ncount: i32\n```");
+    assert.match(await hover(mainUri, main, "log"), /^```z\nfunction console\.log\(/);
+    assert.match(await hover(mainUri, main, "push"), /^```z\nfunction Array<i32>\.push\(/);
+    assert.equal(await hover(mainUri, main, "seen", 2), "```z\nlet seen: Array<i32>\n```");
+    assert.equal(await hover(mainUri, main, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+    const hovered = await server.request("textDocument/hover", {
+      textDocument: { uri: mainUri }, position: lspPosition(main, "twice", 2, 2),
+    });
+    assert.deepEqual(hovered.result.range, { start: lspPosition(main, "twice", 2), end: lspPosition(main, "twice", 2, 5) });
+    assert.equal(await hover(mainUri, main, "return"), undefined);
+
+    // Definitions across modules, past the re-export, and into the `.zd`.
+    assert.deepEqual(await definition(mainUri, main, "twice", 2), {
+      uri: shapesUri, range: { start: lspPosition(shapes, "twice"), end: lspPosition(shapes, "twice", 1, 5) },
+    });
+    assert.deepEqual(await definition(mainUri, main, "local", 2), {
+      uri: mainUri, range: { start: lspPosition(main, "local"), end: lspPosition(main, "local", 1, 5) },
+    });
+    assert.deepEqual(await definition(mainUri, main, "z_lsp_ticks"), {
+      uri: contractUri, range: { start: lspPosition(contract, "z_lsp_ticks"), end: lspPosition(contract, "z_lsp_ticks", 1, 11) },
+    });
+
+    // A module Stage 0 rejects hovers in its source spellings.
+    server.notify("textDocument/didOpen", { textDocument: { uri: shapesUri, languageId: "z", version: 1, text: shapes } });
+    assert.deepEqual(await server.diagnosticsFor(shapesUri), []);
+    assert.equal(await hover(shapesUri, shapes, "View"), "```z\n@thread(main) export trait View\n```\n\nSomething that draws on the main thread.");
+    assert.equal(await hover(shapesUri, shapes, "draw()"), "```z\nfunction draw(): i32\n```");
+
+    // A `.zd` hovers with the signature the header gave its declaration.
+    server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
+    assert.equal(await hover(contractUri, contract, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+
+    // Unsaved text is what is checked, in the open file and in its imports.
+    const edited = main.replace("const local", "let local");
+    server.notify("textDocument/didChange", { textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: edited }] });
+    assert.equal(await hover(mainUri, edited, "local", 2), "```z\nlet local: i32\n```");
+    const retitled = shapes.replace("Doubles a value.", "Twice the value.");
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 2 }, contentChanges: [{ text: retitled }] });
+    assert.equal(await hover(mainUri, edited, "twice", 2), "```z\nexport function twice(value: i32): i32\n```\n\nTwice the value.");
+
+    // An error in an imported module is reported on that module. A request
+    // answers after the checks it waited on have published.
+    server.drain();
+    const broken = retitled.replace("return value * 2;", 'return "two";');
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 3 }, contentChanges: [{ text: broken }] });
+    const errors = await server.diagnosticsFor(shapesUri);
+    assert.equal(errors.length, 1, JSON.stringify(errors));
+    assert.equal(errors[0].range.start.line, 7);
+    assert.equal(errors[0].source, "z");
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 4 }, contentChanges: [{ text: retitled }] });
+    // Each check that read the module publishes; the last clears it.
+    while ((await server.diagnosticsFor(shapesUri)).length > 0) {}
+    server.notify("textDocument/didClose", { textDocument: { uri: shapesUri } });
+
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("checks a z.json package with native platforms through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-package"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-package/src"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-package"));
+  writeFileSync(resolve(project, "z.json"), JSON.stringify({
+    package: { name: "panel", version: "0.0.0" },
+    library: {
+      entry: "src/panel.zs",
+      native: { platforms: { macos: { link: { frameworks: ["Foundation"] } } } },
+    },
+  }));
+  const panelPath = resolve(project, "src/panel.zs");
+  const panel = 'export { Width } from "./width.zs";\n';
+  writeFileSync(panelPath, panel);
+  const widthPath = resolve(project, "src/width.zs");
+  const width = [
+    'import clock from "./clock.h";',
+    "",
+    "// A panel's width in points.",
+    "export const Width: i32 = 320;",
+    "",
+    "export function ticks(): i32 {",
+    "  return clock.z_lsp_clock();",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(widthPath, width);
+  writeFileSync(resolve(project, "src/clock.h"), "int z_lsp_clock(void);\n");
+  const contractPath = resolve(project, "src/clock.h.zd");
+  const contract = 'declare module "clock.h" {\n  export function z_lsp_clock(): _;\n}\n';
+  writeFileSync(contractPath, contract);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    // A `.zd` open alone, with no same-named module, is read by the package's check.
+    const contractUri = `file://${contractPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
+    const declared = await server.request("textDocument/hover", {
+      textDocument: { uri: contractUri }, position: lspPosition(contract, "z_lsp_clock"),
+    });
+    assert.equal(declared.result?.contents.value, "```z\nfunction z_lsp_clock(): i32\n```");
+    const panelUri = `file://${panelPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: panelUri, languageId: "z", version: 1, text: panel } });
+    assert.deepEqual(await server.diagnosticsFor(panelUri), []);
+    const answer = await server.request("textDocument/hover", {
+      textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
+    });
+    assert.equal(answer.result?.contents.value, "```z\nconst Width: i32\n```");
+    const target = await server.request("textDocument/definition", {
+      textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
+    });
+    assert.equal(target.result?.uri, `file://${widthPath}`);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+// Each token in LSP's relative encoding, with the text it covers.
+function decodedTokens(text: string, data: number[], legend: { tokenTypes: string[] }) {
+  const lines = text.split("\n");
+  const tokens: { text: string; type: string; modifiers: number }[] = [];
+  let line = 0;
+  let character = 0;
+  for (let index = 0; index < data.length; index += 5) {
+    character = data[index] === 0 ? character + data[index + 1] : data[index + 1];
+    line += data[index];
+    tokens.push({
+      text: lines[line]!.slice(character, character + data[index + 2]),
+      type: legend.tokenTypes[data[index + 3]]!,
+      modifiers: data[index + 4],
+    });
+  }
+  return tokens;
+}
+
+test("colors names from the native check through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-tokens"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-tokens"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-tokens"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "@thread(main) export trait View {",
+    "  function draw(): i32;",
+    "}",
+    "",
+    "export enum Mode {",
+    "  idle,",
+    "  busy,",
+    "}",
+    "",
+    "export struct Counter {",
+    "  count: i32;",
+    "",
+    "  function doubled(): i32 {",
+    "    return this.count * 2;",
+    "  }",
+    "}",
+    "",
+    "export function twice(value: i32): i32 {",
+    "  return value * 2;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  // Stage 0 rejects both the trait's attribute and this re-export.
+  writeFileSync(resolve(project, "index.zs"), 'export { twice, Counter, Mode, View } from "./shapes.zs";\n');
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import console from "std/console";',
+    'import { twice, Counter, Mode } from "./index.zs";',
+    "",
+    "function pick(mode: Mode): i32 {",
+    "  return match (mode) {",
+    "    idle => 0;",
+    "    busy => 1;",
+    "  };",
+    "}",
+    "",
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  let counter = Counter({ count: local });",
+    "  let seen = Array<i32>();",
+    "  seen.push(counter.doubled());",
+    "  console.log(`${counter.count}`);",
+    "  return pick(Mode.idle) + local - 42;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(stage0.status, 0, stage0.stdout);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    const legend = initialized.result.capabilities.semanticTokensProvider.legend;
+    // The editor registers one legend for either server.
+    assert.deepEqual(legend.tokenTypes, [...semanticTokenTypes]);
+    assert.deepEqual(legend.tokenModifiers, [...semanticTokenModifiers]);
+    const tokensOf = async (uri: string, text: string) => {
+      const response = await server.request("textDocument/semanticTokens/full", { textDocument: { uri } });
+      return decodedTokens(text, response.result.data, legend);
+    };
+    // `type/modifiers` of the `occurrence`th token covering `name`.
+    const classOf = (tokens: { text: string; type: string; modifiers: number }[], name: string, occurrence = 1) => {
+      const found = tokens.filter((token) => token.text === name)[occurrence - 1];
+      return found ? `${found.type}/${found.modifiers}` : "none";
+    };
+    const mainUri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: mainUri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    const colored = await tokensOf(mainUri, main);
+    assert.equal(classOf(colored, "console"), "namespace/4");
+    assert.equal(classOf(colored, "twice"), "function/0");
+    assert.equal(classOf(colored, "Counter"), "type/0");
+    assert.equal(classOf(colored, "Mode"), "enum/0");
+    assert.equal(classOf(colored, "pick"), "function/1");
+    assert.equal(classOf(colored, "mode"), "parameter/1");
+    assert.equal(classOf(colored, "mode", 2), "parameter/0");
+    assert.equal(classOf(colored, "i32"), "type/4");
+    assert.equal(classOf(colored, "idle"), "enumMember/0");
+    assert.equal(classOf(colored, "local"), "variable/3");
+    assert.equal(classOf(colored, "twice", 2), "function/0");
+    assert.equal(classOf(colored, "counter"), "variable/1");
+    assert.equal(classOf(colored, "count"), "property/0");
+    assert.equal(classOf(colored, "Array"), "type/4");
+    assert.equal(classOf(colored, "push"), "method/4");
+    assert.equal(classOf(colored, "doubled"), "method/0");
+    assert.equal(classOf(colored, "count", 2), "property/0");
+    assert.equal(classOf(colored, "idle", 2), "enumMember/0");
+    assert.equal(classOf(colored, "local", 3), "variable/2");
+    assert.equal(classOf(colored, "return"), "keyword/0");
+    // Declaration keywords keep their grammar scopes.
+    assert.equal(classOf(colored, "function"), "none");
+
+    const shapesUri = `file://${shapesPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: shapesUri, languageId: "z", version: 1, text: shapes } });
+    // Colors come from a finished check: the editor asks again once it publishes.
+    assert.deepEqual(await server.diagnosticsFor(shapesUri), []);
+    const declared = await tokensOf(shapesUri, shapes);
+    assert.equal(classOf(declared, "@"), "modifier/0");
+    assert.equal(classOf(declared, "thread"), "modifier/0");
+    assert.equal(classOf(declared, "main"), "property/6");
+    assert.equal(classOf(declared, "View"), "interface/1");
+    assert.equal(classOf(declared, "draw"), "method/1");
+    assert.equal(classOf(declared, "Mode"), "enum/1");
+    assert.equal(classOf(declared, "busy"), "enumMember/1");
+    assert.equal(classOf(declared, "Counter"), "type/1");
+    assert.equal(classOf(declared, "count"), "property/1");
+    assert.equal(classOf(declared, "doubled"), "method/1");
+    assert.equal(classOf(declared, "this"), "keyword/0");
+    assert.equal(classOf(declared, "count", 2), "property/0");
+    assert.equal(classOf(declared, "value"), "parameter/1");
+    assert.equal(classOf(declared, "value", 2), "parameter/0");
+
+    // While an edit fails to parse, names outside it keep their last colors,
+    // keywords come from the text, and the new names get none.
+    server.drain();
+    const broken = main.replace("  return pick(", "  const fresh = oops\n  return pick(");
+    server.notify("textDocument/didChange", {
+      textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: broken }],
+    });
+    assert.equal((await server.diagnosticsFor(mainUri)).length, 1);
+    const kept = await tokensOf(mainUri, broken);
+    assert.equal(classOf(kept, "fresh"), "none");
+    assert.equal(classOf(kept, "oops"), "none");
+    assert.equal(classOf(kept, "pick"), "function/1");
+    assert.equal(classOf(kept, "pick", 2), "function/0");
+    assert.equal(classOf(kept, "local", 3), "variable/2");
+    assert.equal(classOf(kept, "const", 2), "keyword/0");
+    assert.equal(kept.length, colored.length + 1);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
 }, 300_000);

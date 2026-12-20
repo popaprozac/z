@@ -9,6 +9,8 @@
     { "include": "#foreignDeclarations" },
     { "include": "#strings" },
     { "include": "#imports" },
+    { "include": "#parameterLists" },
+    { "include": "#literals" },
     { "include": "#declarations" },
     { "include": "#typeAnnotations" },
     { "include": "#matchPatterns" },
@@ -702,6 +704,108 @@
         }
       ]
     },
+    "parameterLists": {
+      "comment": "A function, constructor or closure signature's parameters, up to the matching `)`. Closures are recognized by `=>` after their `)` on the same line.",
+      "patterns": [
+        {
+          "begin": "\\b(function)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(<[^()]*>)?\\s*(\\()",
+          "beginCaptures": {
+            "1": { "name": "storage.type.function.z" },
+            "2": { "name": "entity.name.function.z" },
+            "3": { "patterns": [{ "include": "$self" }] },
+            "4": { "name": "punctuation.definition.parameters.begin.z" }
+          },
+          "end": "\\)",
+          "endCaptures": { "0": { "name": "punctuation.definition.parameters.end.z" } },
+          "patterns": [{ "include": "#parameters" }]
+        },
+        {
+          "begin": "\\b(constructor)\\s*(\\()",
+          "beginCaptures": {
+            "1": { "name": "entity.name.function.constructor.z" },
+            "2": { "name": "punctuation.definition.parameters.begin.z" }
+          },
+          "end": "\\)",
+          "endCaptures": { "0": { "name": "punctuation.definition.parameters.end.z" } },
+          "patterns": [{ "include": "#parameters" }]
+        },
+        {
+          "begin": "(?<![A-Za-z0-9_])\\((?=[^()]*\\)\\s*(?:(?::|throws\\b)[^=]*)?=>)",
+          "beginCaptures": { "0": { "name": "punctuation.definition.parameters.begin.z" } },
+          "end": "\\)",
+          "endCaptures": { "0": { "name": "punctuation.definition.parameters.end.z" } },
+          "patterns": [{ "include": "#parameters" }]
+        }
+      ]
+    },
+    "parameters": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#attributes" },
+        { "include": "#strings" },
+        { "include": "#parameterLists" },
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "patterns": [{ "include": "#parameters" }]
+        },
+        { "include": "#literals" },
+        { "include": "#foreignDeclarations" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\s*)(:)(\\s*)((?:[A-Za-z_][A-Za-z0-9_]*\\.)*)([A-Z][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "variable.parameter.z" },
+            "3": { "name": "punctuation.separator.type-annotation.z" },
+            "5": { "name": "entity.name.namespace.z" },
+            "6": { "name": "entity.name.type.z" }
+          }
+        },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?!:)",
+          "captures": {
+            "1": { "name": "variable.parameter.z" },
+            "2": { "name": "punctuation.separator.type-annotation.z" }
+          }
+        },
+        { "include": "#types" },
+        {
+          "comment": "An untyped closure parameter.",
+          "name": "variable.parameter.z",
+          "match": "(?<=[(,]|[(,]\\s)(?!this\\b)[a-z_][A-Za-z0-9_]*(?=\\s*[,)])"
+        },
+        { "include": "$self" }
+      ]
+    },
+    "literals": {
+      "comment": "A struct or object literal: a `{` after `(`, `[`, `,` or `=`. Each `name:` after its `{` or a `,` is a key; values are expressions.",
+      "patterns": [{
+        "name": "meta.literal.struct.z",
+        "begin": "(?:(?<=[(\\[,])|(?<=[^=!<>]=))\\s*(\\{)",
+        "beginCaptures": { "1": { "name": "punctuation.definition.block.begin.z" } },
+        "end": "\\}",
+        "endCaptures": { "0": { "name": "punctuation.definition.block.end.z" } },
+        "patterns": [
+          { "include": "#comments" },
+          {
+            "match": "(?:(?<=[{,])|^)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?!:)",
+            "captures": {
+              "1": { "name": "variable.other.property.z" },
+              "2": { "name": "punctuation.separator.key-value.z" }
+            }
+          },
+          { "include": "$self" },
+          { "include": "#blocks" }
+        ]
+      }]
+    },
+    "blocks": {
+      "comment": "Balances braces inside a literal, such as a closure body in a value.",
+      "patterns": [{
+        "begin": "\\{",
+        "end": "\\}",
+        "patterns": [{ "include": "$self" }, { "include": "#blocks" }]
+      }]
+    },
     "typeAnnotations": {
       "patterns": [{
         "name": "meta.type.annotation.qualified.z",
@@ -720,7 +824,7 @@
         "match": "(?<![A-Za-z0-9_])_(?=\\s*=>)"
       }, {
         "name": "constant.language.enum-member.z",
-        "match": "\\b(?!move\\b)[A-Za-z_][A-Za-z0-9_]*(?=\\s*(?:\\([^)]*\\))?\\s*=>)"
+        "match": "(?<!:)(?<!:\\s)\\b(?!move\\b)[A-Za-z_][A-Za-z0-9_]*(?=\\s*(?:\\([^()]*\\))?\\s*=>)"
       }]
     },
     "executorPaths": {
