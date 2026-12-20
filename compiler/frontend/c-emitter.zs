@@ -32629,7 +32629,9 @@ function emitLoweredC(
     output.append("#include <time.h>\n");
   }
   if (programWaitsInMainRunLoop(program)) {
-    output.append("#if defined(__APPLE__)\n#include <CoreFoundation/CoreFoundation.h>\n#include <pthread.h>\n#endif\n");
+    // The object file asks the linker for CoreFoundation, so a hand-linked
+    // program or a static library's consumer needs no framework flag.
+    output.append("#if defined(__APPLE__)\n#include <CoreFoundation/CoreFoundation.h>\n#include <pthread.h>\n__asm__(\".linker_option \\\"-framework\\\", \\\"CoreFoundation\\\"\");\n#endif\n");
   }
   if (usesReplace) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#endif\n");

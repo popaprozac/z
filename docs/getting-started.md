@@ -286,10 +286,7 @@ z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 ```
 
 `emit` prints readable C without invoking Clang or writing a project artifact;
-the two-path bootstrap compatibility form writes the requested file. On macOS,
-the native compiler's C for a program that imports foreign code and waits for
-async work calls CoreFoundation's run loop, so building it by hand needs
-`-framework CoreFoundation`; `build` and `run` link it themselves. `build`
+the two-path bootstrap compatibility form writes the requested file. `build`
 retains generated C in its cache while publishing the requested native output.
 Native `run` uses the project-local
 `.z-cache/run` and skips Clang when emitted C, target/toolchain settings,

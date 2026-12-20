@@ -41,8 +41,6 @@ function runChannelProgram(
     const compiled = spawnSync("clang", [
       "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
       "-fsanitize=undefined", "-fno-sanitize-recover=all", "-", "-o", executable,
-      // A program that imports a C header waits for Z work in the main run loop.
-      ...(process.platform === "darwin" ? ["-framework", "CoreFoundation"] : []),
     ], { encoding: "utf8", input: instrument ? instrument(generated) : generated, timeout: 30_000 });
     assert.equal(compiled.status, 0, compiled.stderr);
     const repetitions = source.includes("thread.spawn") ? 8 : 1;

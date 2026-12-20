@@ -2474,6 +2474,38 @@ test("waits in Apple's main run loop when a program imports foreign code", () =>
   const pureEmit = spawnSync(driver, ["emit", pure], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(pureEmit.status, 0, pureEmit.stderr);
   assert.doesNotMatch(pureEmit.stdout, /CoreFoundation|CFRunLoop/);
+  // The object file links CoreFoundation itself: a C consumer of a static
+  // library whose scope waits on main for a worker needs no framework flag.
+  const library = resolve(directory, "main-run-loop-library");
+  mkdirSync(library, { recursive: true });
+  writeFileSync(resolve(library, "answer.h"), "static inline int answer_value(void) { return 42; }\n");
+  writeFileSync(resolve(library, "library.zs"), [
+    'import native from "./answer.h";', 'import { TaskScope } from "std/async";', 'import { thread } from "std/thread";',
+    "@abi(c)", "export function z_lib_answer(): i32 {", "  const tasks = new TaskScope();",
+    "  tasks.schedule(thread.main, async move (): void => {",
+    "    const worker = thread.spawn((): i32 => native.answer_value());",
+    "    const answer = await worker;", "    if (answer != 42) return;", "  });",
+    "  return native.answer_value();", "}", "",
+  ].join("\n"));
+  writeFileSync(resolve(library, "z.json"), JSON.stringify({ target: { kind: "static-library", name: "answers", entry: "library.zs" } }));
+  const libraryBuild = spawnSync(driver, ["build", library], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(libraryBuild.status, 0, libraryBuild.stderr);
+  const consumer = resolve(library, "consumer.c");
+  writeFileSync(consumer, [
+    '#include "answers.h"', "#include <stddef.h>", "int main(void) {",
+    "  if (answers_runtime_initialize(NULL) != ANSWERS_RUNTIME_OK) return 1;",
+    "  const int answer = z_lib_answer();",
+    "  if (answers_runtime_shutdown() != ANSWERS_RUNTIME_OK) return 2;",
+    "  return answer == 42 ? 0 : 3;", "}", "",
+  ].join("\n"));
+  const consumerProgram = resolve(library, "consumer");
+  const consumerBuild = spawnSync("clang", ["-Wall", "-Wextra", "-Werror", "-I", resolve(library, "build"), consumer,
+    resolve(library, "build/libanswers.a"), "-o", consumerProgram], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(consumerBuild.status, 0, consumerBuild.stderr);
+  const consumerRun = spawnSync(consumerProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(consumerRun.status, 0, consumerRun.stderr || String(consumerRun.signal));
 }, 600_000);
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {

@@ -132,9 +132,7 @@ hostToolchainTest("preserves checked thread-any cleanup through native modules a
       for (const optimization of ["-O0", "-O2"]) {
         const binary = resolve(directory, "probe");
         const compiled = spawnSync("clang", ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
-          "-I", resolve(projectRoot, "tests/fixtures"), optimization, "-fsanitize=undefined", "-fno-sanitize-recover=all", "-", "-o", binary,
-          // Its C import makes main wait for the worker in the main run loop.
-          ...(process.platform === "darwin" ? ["-framework", "CoreFoundation"] : [])],
+          "-I", resolve(projectRoot, "tests/fixtures"), optimization, "-fsanitize=undefined", "-fno-sanitize-recover=all", "-", "-o", binary],
         { input: emitted.stdout, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
         assert.equal(compiled.status, 0, compiled.stderr);
         for (let run = 0; run < 8; run++) {
