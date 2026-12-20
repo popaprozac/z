@@ -59,6 +59,30 @@ function reassigned(in first: Foundation.NSObject, in second: Foundation.NSStrin
   return -1;
 }
 
+// A negated check that continues or breaks keeps its proof for the rest of
+// the loop body.
+function loopLengths(in first: Foundation.NSObject, in second: Foundation.NSObject): i32 {
+  let total: i32 = 0;
+  let round = 0;
+  while (round < 4) {
+    round = round + 1;
+    let value: Foundation.NSObject = first;
+    if (round % 2 == 0) value = second;
+    if (!(value instanceof Foundation.NSString)) continue;
+    total = total + i32(value.length);
+  }
+  while (true) {
+    const value: Foundation.NSObject = second;
+    if (!(value instanceof Foundation.NSString)) {
+      total = total + 100;
+      break;
+    }
+    total = total + i32(value.length);
+    break;
+  }
+  return total;
+}
+
 async function main(): i32 {
   const text: Foundation.NSString = "hello";
   const longer: Foundation.NSString = "goodbye";
@@ -68,5 +92,6 @@ async function main(): i32 {
   console.log(`${message(other)} ${guarded(other)} ${chained(other)} ${passed(other)} ${copied(other)}`);
   const viaAwait = await awaited(value);
   console.log(`${viaAwait} ${reassigned(value, longer)} ${reassigned(other, longer)}`);
+  console.log(`${loopLengths(value, other)} ${loopLengths(other, value)}`);
   return 0;
 }
