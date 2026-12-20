@@ -39348,8 +39348,91 @@ function appendDeferredGenericAliasType(
   return false;
 }
 
+// Every struct, class, enum, trait and type alias of the graph, in graph order.
+// Each module's imported-type table asks which of these its evidence requires
+// and which it can see; walking and naming every graph symbol for each of those
+// questions dominated lowering of programs that import large SDK headers.
+// Callers keep graph order because the table resolves names by position.
+struct GraphTypeSymbols {
+  moduleIndices: Array<usize>;
+  symbolIndices: Array<usize>;
+  // `__z_module_<module>_<name>` to the first entry with that identity.
+  identityEntries: Map<String, usize>;
+  // The next entry with the same identity; an entry's own index ends the chain.
+  sameIdentityNext: Array<usize>;
+}
+
+function graphTypeSymbols(in graph: ModuleGraph): GraphTypeSymbols {
+  let moduleIndices = Array<usize>();
+  let symbolIndices = Array<usize>();
+  let identityEntries = Map<String, usize>();
+  let lastEntries = Map<String, usize>();
+  let sameIdentityNext = Array<usize>();
+  let moduleIndex: usize = 0;
+  while (moduleIndex < graph.modules.length) {
+    let symbolIndex: usize = 0;
+    while (symbolIndex < graph.modules[moduleIndex].symbols.length) {
+      const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+      if (
+        symbol.kind == ModuleSymbolKind.structSymbol
+        || symbol.kind == ModuleSymbolKind.classSymbol
+        || symbol.kind == ModuleSymbolKind.enumSymbol
+        || symbol.kind == ModuleSymbolKind.traitSymbol
+        || symbol.kind == ModuleSymbolKind.typeAliasSymbol
+      ) {
+        const entry = moduleIndices.length;
+        const identity = `__z_module_${moduleIndex}_${symbol.name}`;
+        const previous = lastEntries.get(identity);
+        match (in previous) {
+          some(index) => {
+            const previousEntry: usize = index;
+            sameIdentityNext[previousEntry] = entry;
+          }
+          none => identityEntries.set(copy identity, entry);
+        }
+        lastEntries.set(move identity, entry);
+        moduleIndices.push(moduleIndex);
+        symbolIndices.push(symbolIndex);
+        sameIdentityNext.push(entry);
+      }
+      symbolIndex = symbolIndex + 1;
+    }
+    moduleIndex = moduleIndex + 1;
+  }
+  return GraphTypeSymbols({
+    moduleIndices,
+    symbolIndices,
+    identityEntries,
+    sameIdentityNext,
+  });
+}
+
+// Marks, by entry, the type symbols whose identity `required` names.
+function requiredTypeSymbols(
+  in typeSymbols: GraphTypeSymbols,
+  in required: Set<String>
+): Array<boolean> {
+  let marked = Array<boolean>();
+  marked.appendRepeated(false, typeSymbols.moduleIndices.length);
+  for (const identity of required) {
+    let entry = indexedImportedType(
+      typeSymbols.identityEntries,
+      identity,
+      marked.length
+    );
+    while (entry < marked.length) {
+      marked[entry] = true;
+      const next = typeSymbols.sameIdentityNext[entry];
+      if (next == entry) break;
+      entry = next;
+    }
+  }
+  return marked;
+}
+
 function appendHiddenConcreteTypeIdentities(
   in graph: ModuleGraph,
+  in typeSymbols: GraphTypeSymbols,
   in requiredNames: Set<String>,
   inout types: Array<LoweredImportedType>
 ): void {
@@ -39370,63 +39453,66 @@ function appendHiddenConcreteTypeIdentities(
     );
     typeIndex = typeIndex + 1;
   }
-  let moduleIndex: usize = 0;
-  while (moduleIndex < graph.modules.length) {
-    for (const symbol of graph.modules[moduleIndex].symbols) {
-      if (
-        symbol.kind != ModuleSymbolKind.structSymbol
-        && symbol.kind != ModuleSymbolKind.classSymbol
-        && symbol.kind != ModuleSymbolKind.enumSymbol
-      ) continue;
-      const identityName = `__z_module_${moduleIndex}_${symbol.name}`;
-      if (!requiredNames.has(identityName)) continue;
-      if (localIndices.has(identityName)) continue;
-      const privateName = emittedPrivateTypeName(moduleIndex, symbol.name);
-      let source = Option<LoweredImportedType>.none;
-      let sourceIndex = indexedImportedType(
-        targetIndices,
-        privateName,
-        types.length
-      );
-      match (in symbol.typeSignature) {
-        some(signature) => {
-          if (signature.foreignKind == "objcSubclass") sourceIndex = indexedImportedType(
-            targetIndices, signature.foreignNativeName, types.length
-          );
-        }
-        none => {}
-      }
-      if (sourceIndex >= types.length) {
-        sourceIndex = indexedImportedType(
-          targetIndices,
-          symbol.name,
-          types.length
+  const required = requiredTypeSymbols(typeSymbols, requiredNames);
+  let entry: usize = 0;
+  while (entry < required.length) {
+    const moduleIndex = typeSymbols.moduleIndices[entry];
+    const symbolIndex = typeSymbols.symbolIndices[entry];
+    const marked = required[entry];
+    entry = entry + 1;
+    if (!marked) continue;
+    const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+    if (
+      symbol.kind != ModuleSymbolKind.structSymbol
+      && symbol.kind != ModuleSymbolKind.classSymbol
+      && symbol.kind != ModuleSymbolKind.enumSymbol
+    ) continue;
+    const identityName = `__z_module_${moduleIndex}_${symbol.name}`;
+    if (localIndices.has(identityName)) continue;
+    const privateName = emittedPrivateTypeName(moduleIndex, symbol.name);
+    let source = Option<LoweredImportedType>.none;
+    let sourceIndex = indexedImportedType(
+      targetIndices,
+      privateName,
+      types.length
+    );
+    match (in symbol.typeSignature) {
+      some(signature) => {
+        if (signature.foreignKind == "objcSubclass") sourceIndex = indexedImportedType(
+          targetIndices, signature.foreignNativeName, types.length
         );
       }
-      if (sourceIndex < types.length) {
-        source = Option.some(copyImportedTypeAlias(
-          types[sourceIndex],
-          identityName
-        ));
-      }
-      match (source) {
-        some(type) => {
-          const addedIndex = types.length;
-          const targetName = type.targetName.copyBytes(
-            0,
-            type.targetName.byteLength
-          );
-          types.push(move type);
-          localIndices.set(
-            identityName.copyBytes(0, identityName.byteLength),
-            addedIndex
-          );
-          targetIndices.set(move targetName, addedIndex);
-        }
-        none => {}
-      }
+      none => {}
     }
-    moduleIndex = moduleIndex + 1;
+    if (sourceIndex >= types.length) {
+      sourceIndex = indexedImportedType(
+        targetIndices,
+        symbol.name,
+        types.length
+      );
+    }
+    if (sourceIndex < types.length) {
+      source = Option.some(copyImportedTypeAlias(
+        types[sourceIndex],
+        identityName
+      ));
+    }
+    match (source) {
+      some(type) => {
+        const addedIndex = types.length;
+        const targetName = type.targetName.copyBytes(
+          0,
+          type.targetName.byteLength
+        );
+        types.push(move type);
+        localIndices.set(
+          identityName.copyBytes(0, identityName.byteLength),
+          addedIndex
+        );
+        targetIndices.set(move targetName, addedIndex);
+      }
+      none => {}
+    }
   }
 }
 
@@ -39436,6 +39522,7 @@ function appendHiddenConcreteTypeIdentities(
 // aliases only; no source symbol or visibility fact is added to the module.
 function appendReachableTypeDefinitions(
   in graph: ModuleGraph,
+  in typeSymbols: GraphTypeSymbols,
   in structs: Array<LoweredStruct>,
   in enums: Array<LoweredEnum>,
   in privateTypeCollisionNames: Array<String>,
@@ -39459,23 +39546,21 @@ function appendReachableTypeDefinitions(
     index = index + 1;
   }
   let pending = Array<ModuleTypeIdentity>();
-  let moduleIndex: usize = 0;
-  while (moduleIndex < graph.modules.length) {
-    let symbolIndex: usize = 0;
-    for (const symbol of graph.modules[moduleIndex].symbols) {
-      const currentSymbol = symbolIndex;
-      symbolIndex = symbolIndex + 1;
-      if (symbol.foreignHeader.byteLength > 0
-        || (symbol.kind != ModuleSymbolKind.structSymbol
-          && symbol.kind != ModuleSymbolKind.classSymbol
-          && symbol.kind != ModuleSymbolKind.enumSymbol)) continue;
-      const identity = `__z_module_${moduleIndex}_${symbol.name}`;
-      if (requiredNames.has(identity)) {
-        pending.push(ModuleTypeIdentity({ path: "", targetModuleIndex: moduleIndex,
-          targetSymbolIndex: currentSymbol }));
-      }
-    }
-    moduleIndex = moduleIndex + 1;
+  const required = requiredTypeSymbols(typeSymbols, requiredNames);
+  let entry: usize = 0;
+  while (entry < required.length) {
+    const moduleIndex = typeSymbols.moduleIndices[entry];
+    const currentSymbol = typeSymbols.symbolIndices[entry];
+    const marked = required[entry];
+    entry = entry + 1;
+    if (!marked) continue;
+    const symbol = view graph.modules[moduleIndex].symbols[currentSymbol];
+    if (symbol.foreignHeader.byteLength > 0
+      || (symbol.kind != ModuleSymbolKind.structSymbol
+        && symbol.kind != ModuleSymbolKind.classSymbol
+        && symbol.kind != ModuleSymbolKind.enumSymbol)) continue;
+    pending.push(ModuleTypeIdentity({ path: "", targetModuleIndex: moduleIndex,
+      targetSymbolIndex: currentSymbol }));
   }
   let visited = Set<String>();
   index = 0;
@@ -39719,6 +39804,7 @@ function importedTypesForModule(
   in program: Program,
   in graph: ModuleGraph,
   in graphObjectiveCTypes: Array<LoweredImportedType>,
+  in typeSymbols: GraphTypeSymbols,
   in structs: Array<LoweredStruct>,
   in enums: Array<LoweredEnum>,
   in genericStructUses: Array<LoweredGenericStructUse>,
@@ -40281,104 +40367,106 @@ function importedTypesForModule(
       type.targetName.byteLength
     ));
   }
-  let visibleModuleIndex: usize = 0;
-  for (const candidateModule of graph.modules) {
-    const visibleOwner = visibleModuleIndex;
-    visibleModuleIndex = visibleModuleIndex + 1;
-    for (const symbol of candidateModule.symbols) {
-      if (
-        !symbol.exported
-        && !(
-          symbol.packageVisible
-          && candidateModule.packageIdentity.byteLength > 0
-          && candidateModule.packageIdentity
-            == graph.modules[moduleIndex].packageIdentity
-        )
-      ) continue;
-      const visibleName = privateTypeNeedsMangle(privateTypeCollisionNames, symbol.name)
-        ? emittedPrivateTypeName(visibleOwner, symbol.name) : copy symbol.name;
-      if (availableTypeNames.has(visibleName)) continue;
-      if (
-        symbol.kind == ModuleSymbolKind.structSymbol
-        || symbol.kind == ModuleSymbolKind.classSymbol
-      ) {
-        match (loweredStructCleanup(structs, visibleName)) {
-          some(needsDeinit) => {
-            const fields = loweredStructFields(structs, visibleName);
-            types.push(LoweredImportedType({
-              localName: copy visibleName,
-              targetName: copy visibleName,
-              nativeTypeName: "",
-              kind: loweredStructIsReference(structs, visibleName)
-                ? LoweredTypeKind.classType
-                : LoweredTypeKind.structType,
-              executorBound: loweredStructExecutorBound(
-                structs,
-                visibleName
-              ),
-              threadShareable: loweredStructThreadShareable(
-                structs,
-                visibleName
-              ),
-              workerDestructible: loweredStructWorkerDestructible(
-                structs,
-                visibleName
-              ),
-              needsDeinit,
-              resourceRelease: "",
-              fields,
-              variants: Array<LoweredVariant>(),
-              payloadBearing: false,
-              underlyingType: "",
-            }));
-            availableTypeNames.add(copy visibleName);
-          }
-          none => {}
+  let visibleEntry: usize = 0;
+  while (visibleEntry < typeSymbols.moduleIndices.length) {
+    const visibleOwner = typeSymbols.moduleIndices[visibleEntry];
+    const visibleSymbol = typeSymbols.symbolIndices[visibleEntry];
+    visibleEntry = visibleEntry + 1;
+    const candidateModule = view graph.modules[visibleOwner];
+    const symbol = view graph.modules[visibleOwner].symbols[visibleSymbol];
+    if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) continue;
+    if (
+      !symbol.exported
+      && !(
+        symbol.packageVisible
+        && candidateModule.packageIdentity.byteLength > 0
+        && candidateModule.packageIdentity
+          == graph.modules[moduleIndex].packageIdentity
+      )
+    ) continue;
+    const visibleName = privateTypeNeedsMangle(privateTypeCollisionNames, symbol.name)
+      ? emittedPrivateTypeName(visibleOwner, symbol.name) : copy symbol.name;
+    if (availableTypeNames.has(visibleName)) continue;
+    if (
+      symbol.kind == ModuleSymbolKind.structSymbol
+      || symbol.kind == ModuleSymbolKind.classSymbol
+    ) {
+      match (loweredStructCleanup(structs, visibleName)) {
+        some(needsDeinit) => {
+          const fields = loweredStructFields(structs, visibleName);
+          types.push(LoweredImportedType({
+            localName: copy visibleName,
+            targetName: copy visibleName,
+            nativeTypeName: "",
+            kind: loweredStructIsReference(structs, visibleName)
+              ? LoweredTypeKind.classType
+              : LoweredTypeKind.structType,
+            executorBound: loweredStructExecutorBound(
+              structs,
+              visibleName
+            ),
+            threadShareable: loweredStructThreadShareable(
+              structs,
+              visibleName
+            ),
+            workerDestructible: loweredStructWorkerDestructible(
+              structs,
+              visibleName
+            ),
+            needsDeinit,
+            resourceRelease: "",
+            fields,
+            variants: Array<LoweredVariant>(),
+            payloadBearing: false,
+            underlyingType: "",
+          }));
+          availableTypeNames.add(copy visibleName);
         }
-      } else if (symbol.kind == ModuleSymbolKind.enumSymbol) {
-        match (loweredEnumCopy(enums, visibleName)) {
-          some(declaration) => {
-            let variants = Array<LoweredVariant>();
-            for (const variant of declaration.variants) {
-              variants.push(copyLoweredVariant(variant));
-            }
-            types.push(LoweredImportedType({
-              localName: copy visibleName,
-              targetName: copy visibleName,
-              nativeTypeName: "",
-              kind: LoweredTypeKind.enumType,
-              executorBound: false,
-              threadShareable: false,
-              workerDestructible: !declaration.needsDeinit,
-              needsDeinit: declaration.needsDeinit,
-              resourceRelease: "",
-              fields: Array<LoweredField>(),
-              variants,
-              payloadBearing: declaration.payloadBearing,
-              underlyingType: "",
-            }));
-            availableTypeNames.add(copy visibleName);
-          }
-          none => {}
-        }
-      } else if (symbolIsZTrait(symbol)) {
-        types.push(LoweredImportedType({
-          localName: copy visibleName,
-          targetName: copy visibleName,
-          nativeTypeName: "",
-          kind: LoweredTypeKind.traitType,
-          executorBound: false,
-          threadShareable: false,
-          workerDestructible: false,
-          needsDeinit: true,
-          resourceRelease: "",
-          fields: Array<LoweredField>(),
-          variants: Array<LoweredVariant>(),
-          payloadBearing: false,
-          underlyingType: "",
-        }));
-        availableTypeNames.add(copy visibleName);
+        none => {}
       }
+    } else if (symbol.kind == ModuleSymbolKind.enumSymbol) {
+      match (loweredEnumCopy(enums, visibleName)) {
+        some(declaration) => {
+          let variants = Array<LoweredVariant>();
+          for (const variant of declaration.variants) {
+            variants.push(copyLoweredVariant(variant));
+          }
+          types.push(LoweredImportedType({
+            localName: copy visibleName,
+            targetName: copy visibleName,
+            nativeTypeName: "",
+            kind: LoweredTypeKind.enumType,
+            executorBound: false,
+            threadShareable: false,
+            workerDestructible: !declaration.needsDeinit,
+            needsDeinit: declaration.needsDeinit,
+            resourceRelease: "",
+            fields: Array<LoweredField>(),
+            variants,
+            payloadBearing: declaration.payloadBearing,
+            underlyingType: "",
+          }));
+          availableTypeNames.add(copy visibleName);
+        }
+        none => {}
+      }
+    } else if (symbolIsZTrait(symbol)) {
+      types.push(LoweredImportedType({
+        localName: copy visibleName,
+        targetName: copy visibleName,
+        nativeTypeName: "",
+        kind: LoweredTypeKind.traitType,
+        executorBound: false,
+        threadShareable: false,
+        workerDestructible: false,
+        needsDeinit: true,
+        resourceRelease: "",
+        fields: Array<LoweredField>(),
+        variants: Array<LoweredVariant>(),
+        payloadBearing: false,
+        underlyingType: "",
+      }));
+      availableTypeNames.add(copy visibleName);
     }
   }
   // An accessible aggregate field may intentionally expose the behavior of a
@@ -40478,13 +40566,14 @@ function importedTypesForModule(
     }
     reachableTypeIndex = reachableTypeIndex + 1;
   }
-  appendReachableTypeDefinitions(graph, structs, enums, privateTypeCollisionNames,
+  appendReachableTypeDefinitions(graph, typeSymbols, structs, enums, privateTypeCollisionNames,
     inout requiredHiddenTypeNames, inout types);
   // Callable aliases can contain compiler-only nominal spellings for types
   // that are not directly nameable by this module. Make those concrete
   // identities available before resolving transparent aliases.
   appendHiddenConcreteTypeIdentities(
     graph,
+    typeSymbols,
     requiredHiddenTypeNames,
     inout types
   );
@@ -40505,101 +40594,102 @@ function importedTypesForModule(
   let addedPublicAlias = true;
   while (addedPublicAlias) {
     addedPublicAlias = false;
-    let candidateModuleIndex: usize = 0;
-    for (const candidateModule of graph.modules) {
-      const aliasModuleIndex = candidateModuleIndex;
-      candidateModuleIndex = candidateModuleIndex + 1;
-      for (const symbol of candidateModule.symbols) {
-        if (
-          !symbol.exported
-          && !(
-            symbol.packageVisible
-            && candidateModule.packageIdentity.byteLength > 0
-            && candidateModule.packageIdentity
-              == graph.modules[moduleIndex].packageIdentity
-          )
-        ) continue;
-        if (symbol.kind != ModuleSymbolKind.typeAliasSymbol) continue;
-        if (resolvedAliasNames.has(symbol.name)) continue;
-        const aliasTarget = rebaseTypeName(
-          graph.modules,
-          aliasModuleIndex,
-          moduleIndex,
-          symbol.importedName
-        );
-        const loweredAttempt = attempt lowerModuleTypeName(
-          program,
-          types,
-          aliasTarget
-        );
-        match (loweredAttempt) {
-          success(lowered) => {
-            const visiting = Array<String>();
-            // An enum alias shares its target's variants; an empty variant list
-            // would hide `Target.variant` from imported enum lookup.
-            let aliasVariants = Array<LoweredVariant>();
-            let aliasPayloadBearing = false;
-            if (lowered.kind == LoweredTypeKind.enumType) {
-              match (loweredEnumCopy(enums, lowered.name)) {
-                some(declaration) => {
-                  for (const variant of declaration.variants) {
-                    aliasVariants.push(copyLoweredVariant(variant));
-                  }
-                  aliasPayloadBearing = declaration.payloadBearing;
+    let aliasEntry: usize = 0;
+    while (aliasEntry < typeSymbols.moduleIndices.length) {
+      const aliasModuleIndex = typeSymbols.moduleIndices[aliasEntry];
+      const aliasSymbol = typeSymbols.symbolIndices[aliasEntry];
+      aliasEntry = aliasEntry + 1;
+      const candidateModule = view graph.modules[aliasModuleIndex];
+      const symbol = view graph.modules[aliasModuleIndex].symbols[aliasSymbol];
+      if (
+        !symbol.exported
+        && !(
+          symbol.packageVisible
+          && candidateModule.packageIdentity.byteLength > 0
+          && candidateModule.packageIdentity
+            == graph.modules[moduleIndex].packageIdentity
+        )
+      ) continue;
+      if (symbol.kind != ModuleSymbolKind.typeAliasSymbol) continue;
+      if (resolvedAliasNames.has(symbol.name)) continue;
+      const aliasTarget = rebaseTypeName(
+        graph.modules,
+        aliasModuleIndex,
+        moduleIndex,
+        symbol.importedName
+      );
+      const loweredAttempt = attempt lowerModuleTypeName(
+        program,
+        types,
+        aliasTarget
+      );
+      match (loweredAttempt) {
+        success(lowered) => {
+          const visiting = Array<String>();
+          // An enum alias shares its target's variants; an empty variant list
+          // would hide `Target.variant` from imported enum lookup.
+          let aliasVariants = Array<LoweredVariant>();
+          let aliasPayloadBearing = false;
+          if (lowered.kind == LoweredTypeKind.enumType) {
+            match (loweredEnumCopy(enums, lowered.name)) {
+              some(declaration) => {
+                for (const variant of declaration.variants) {
+                  aliasVariants.push(copyLoweredVariant(variant));
                 }
-                none => {}
+                aliasPayloadBearing = declaration.payloadBearing;
               }
+              none => {}
             }
-            types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(
-                0,
-                symbol.name.byteLength
-              ),
-              targetName: lowered.name.copyBytes(
-                0,
-                lowered.name.byteLength
-              ),
-              nativeTypeName: "",
-              kind: lowered.kind,
-              executorBound: moduleTypeHasExecutorAffinity(
-                program,
-                types,
-                lowered.name,
-                visiting
-              ),
-              threadShareable: moduleTypeIsThreadShareable(
-                program,
-                types,
-                aliasTarget,
-                visiting
-              ),
-              workerDestructible: moduleTypeIsWorkerDestructible(
-                program,
-                types,
-                lowered.name,
-                visiting
-              ),
-              needsDeinit: moduleTypeNeedsCleanup(
-                program,
-                types,
-                lowered
-              ),
-              resourceRelease: "",
-              fields: Array<LoweredField>(),
-              variants: move aliasVariants,
-              payloadBearing: aliasPayloadBearing,
-              underlyingType: lowered.kind == LoweredTypeKind.functionType
-                ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
-                : "",
-            }));
-            resolvedAliasNames.add(symbol.name.copyBytes(
+          }
+          types.push(LoweredImportedType({
+            localName: symbol.name.copyBytes(
               0,
               symbol.name.byteLength
-            ));
-            addedPublicAlias = true;
-          }
-          failure(_) => {}
+            ),
+            targetName: lowered.name.copyBytes(
+              0,
+              lowered.name.byteLength
+            ),
+            nativeTypeName: "",
+            kind: lowered.kind,
+            executorBound: moduleTypeHasExecutorAffinity(
+              program,
+              types,
+              lowered.name,
+              visiting
+            ),
+            threadShareable: moduleTypeIsThreadShareable(
+              program,
+              types,
+              aliasTarget,
+              visiting
+            ),
+            workerDestructible: moduleTypeIsWorkerDestructible(
+              program,
+              types,
+              lowered.name,
+              visiting
+            ),
+            needsDeinit: moduleTypeNeedsCleanup(
+              program,
+              types,
+              lowered
+            ),
+            resourceRelease: "",
+            fields: Array<LoweredField>(),
+            variants: move aliasVariants,
+            payloadBearing: aliasPayloadBearing,
+            underlyingType: lowered.kind == LoweredTypeKind.functionType
+              ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
+              : "",
+          }));
+          resolvedAliasNames.add(symbol.name.copyBytes(
+            0,
+            symbol.name.byteLength
+          ));
+          addedPublicAlias = true;
         }
+        failure(_) => {}
       }
     }
   }
@@ -40639,7 +40729,7 @@ function importedTypesForModule(
     // (an imported Objective-C class of the same name). Add it first.
     if (stringStartsWith(aliasTarget, "__z_module_") && !requiredHiddenTypeNames.has(aliasTarget)) {
       requiredHiddenTypeNames.add(copy aliasTarget);
-      appendReachableTypeDefinitions(graph, structs, enums, privateTypeCollisionNames,
+      appendReachableTypeDefinitions(graph, typeSymbols, structs, enums, privateTypeCollisionNames,
         inout requiredHiddenTypeNames, inout types);
     }
     const loweredOutcome = attempt lowerModuleTypeName(
@@ -40772,187 +40862,193 @@ function importedTypesForModule(
     }
     importedTypeIndex = importedTypeIndex + 1;
   }
-  let identityModuleIndex: usize = 0;
-  while (identityModuleIndex < graph.modules.length) {
-    for (const symbol of graph.modules[identityModuleIndex].symbols) {
-      if (
-        symbol.kind != ModuleSymbolKind.structSymbol
-        && symbol.kind != ModuleSymbolKind.classSymbol
-        && symbol.kind != ModuleSymbolKind.enumSymbol
-        && symbol.kind != ModuleSymbolKind.typeAliasSymbol
-      ) continue;
-      const identityName = `__z_module_${identityModuleIndex}_${symbol.name}`;
-      if (!requiredHiddenTypeNames.has(identityName)) continue;
-      if (importedLocalIndices.has(identityName)) continue;
-      if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) {
-        const aliasTarget = rebaseTypeName(
-          graph.modules,
-          identityModuleIndex,
-          moduleIndex,
-          symbol.importedName
-        );
-        const loweredAlias = attempt lowerModuleTypeName(
-          program,
-          types,
-          aliasTarget
-        );
-        match (loweredAlias) {
-          success(lowered) => {
-            let fields = Array<LoweredField>();
-            let variants = Array<LoweredVariant>();
-            let payloadBearing = false;
-            let executorBound = false;
-            let threadShareable = threadShareablePrimitive(lowered.name);
-            let workerDestructible = false;
-            let needsDeinit = moduleTypeNeedsCleanup(
+  const requiredIdentities = requiredTypeSymbols(
+    typeSymbols,
+    requiredHiddenTypeNames
+  );
+  let identityEntry: usize = 0;
+  while (identityEntry < requiredIdentities.length) {
+    const identityModuleIndex = typeSymbols.moduleIndices[identityEntry];
+    const identitySymbol = typeSymbols.symbolIndices[identityEntry];
+    const marked = requiredIdentities[identityEntry];
+    identityEntry = identityEntry + 1;
+    if (!marked) continue;
+    const symbol = view graph.modules[identityModuleIndex].symbols[identitySymbol];
+    if (
+      symbol.kind != ModuleSymbolKind.structSymbol
+      && symbol.kind != ModuleSymbolKind.classSymbol
+      && symbol.kind != ModuleSymbolKind.enumSymbol
+      && symbol.kind != ModuleSymbolKind.typeAliasSymbol
+    ) continue;
+    const identityName = `__z_module_${identityModuleIndex}_${symbol.name}`;
+    if (importedLocalIndices.has(identityName)) continue;
+    if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) {
+      const aliasTarget = rebaseTypeName(
+        graph.modules,
+        identityModuleIndex,
+        moduleIndex,
+        symbol.importedName
+      );
+      const loweredAlias = attempt lowerModuleTypeName(
+        program,
+        types,
+        aliasTarget
+      );
+      match (loweredAlias) {
+        success(lowered) => {
+          let fields = Array<LoweredField>();
+          let variants = Array<LoweredVariant>();
+          let payloadBearing = false;
+          let executorBound = false;
+          let threadShareable = threadShareablePrimitive(lowered.name);
+          let workerDestructible = false;
+          let needsDeinit = moduleTypeNeedsCleanup(
+            program,
+            types,
+            lowered
+          );
+          if (
+            lowered.kind == LoweredTypeKind.structType
+            || lowered.kind == LoweredTypeKind.classType
+          ) {
+            fields = loweredStructFields(structs, lowered.name);
+            executorBound = loweredStructExecutorBound(
+              structs,
+              lowered.name
+            );
+            threadShareable = loweredStructThreadShareable(
+              structs,
+              lowered.name
+            );
+            workerDestructible = loweredStructWorkerDestructible(
+              structs,
+              lowered.name
+            );
+          } else if (lowered.kind == LoweredTypeKind.enumType) {
+            match (loweredEnumCopy(enums, lowered.name)) {
+              some(declaration) => {
+                for (const variant of declaration.variants) {
+                  variants.push(copyLoweredVariant(variant));
+                }
+                payloadBearing = declaration.payloadBearing;
+                needsDeinit = declaration.needsDeinit;
+                workerDestructible = !declaration.needsDeinit;
+              }
+              none => {}
+            }
+          } else {
+            const visiting = Array<String>();
+            executorBound = moduleTypeHasExecutorAffinity(
               program,
               types,
-              lowered
+              lowered.name,
+              visiting
             );
-            if (
-              lowered.kind == LoweredTypeKind.structType
-              || lowered.kind == LoweredTypeKind.classType
-            ) {
-              fields = loweredStructFields(structs, lowered.name);
-              executorBound = loweredStructExecutorBound(
-                structs,
-                lowered.name
-              );
-              threadShareable = loweredStructThreadShareable(
-                structs,
-                lowered.name
-              );
-              workerDestructible = loweredStructWorkerDestructible(
-                structs,
-                lowered.name
-              );
-            } else if (lowered.kind == LoweredTypeKind.enumType) {
-              match (loweredEnumCopy(enums, lowered.name)) {
-                some(declaration) => {
-                  for (const variant of declaration.variants) {
-                    variants.push(copyLoweredVariant(variant));
-                  }
-                  payloadBearing = declaration.payloadBearing;
-                  needsDeinit = declaration.needsDeinit;
-                  workerDestructible = !declaration.needsDeinit;
-                }
-                none => {}
-              }
-            } else {
-              const visiting = Array<String>();
-              executorBound = moduleTypeHasExecutorAffinity(
-                program,
-                types,
-                lowered.name,
-                visiting
-              );
-              threadShareable = moduleTypeIsThreadShareable(
-                program,
-                types,
-                aliasTarget,
-                visiting
-              );
-              workerDestructible = moduleTypeIsWorkerDestructible(
-                program,
-                types,
-                lowered.name,
-                visiting
-              );
-            }
-            const addedIndex = types.length;
-            types.push(LoweredImportedType({
-              localName: identityName.copyBytes(
-                0,
-                identityName.byteLength
-              ),
-              targetName: lowered.name.copyBytes(
-                0,
-                lowered.name.byteLength
-              ),
-              nativeTypeName: "",
-              kind: lowered.kind,
-              executorBound,
-              threadShareable,
-              workerDestructible,
-              needsDeinit,
-              resourceRelease: "",
-              fields,
-              variants,
-              payloadBearing,
-              underlyingType: lowered.kind == LoweredTypeKind.functionType
-                ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
-                : "",
-            }));
-            importedLocalIndices.set(
-              identityName.copyBytes(0, identityName.byteLength),
+            threadShareable = moduleTypeIsThreadShareable(
+              program,
+              types,
+              aliasTarget,
+              visiting
+            );
+            workerDestructible = moduleTypeIsWorkerDestructible(
+              program,
+              types,
+              lowered.name,
+              visiting
+            );
+          }
+          const addedIndex = types.length;
+          types.push(LoweredImportedType({
+            localName: identityName.copyBytes(
+              0,
+              identityName.byteLength
+            ),
+            targetName: lowered.name.copyBytes(
+              0,
+              lowered.name.byteLength
+            ),
+            nativeTypeName: "",
+            kind: lowered.kind,
+            executorBound,
+            threadShareable,
+            workerDestructible,
+            needsDeinit,
+            resourceRelease: "",
+            fields,
+            variants,
+            payloadBearing,
+            underlyingType: lowered.kind == LoweredTypeKind.functionType
+              ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
+              : "",
+          }));
+          importedLocalIndices.set(
+            identityName.copyBytes(0, identityName.byteLength),
+            addedIndex
+          );
+          if (!importedTargetIndices.has(lowered.name)) {
+            importedTargetIndices.set(
+              lowered.name.copyBytes(0, lowered.name.byteLength),
               addedIndex
             );
-            if (!importedTargetIndices.has(lowered.name)) {
-              importedTargetIndices.set(
-                lowered.name.copyBytes(0, lowered.name.byteLength),
-                addedIndex
-              );
-            }
           }
-          failure(_) => {}
         }
-        continue;
+        failure(_) => {}
       }
-      const collisionName = emittedPrivateTypeName(
-        identityModuleIndex,
-        symbol.name
-      );
-      let collisionSource = Option<LoweredImportedType>.none;
-      const collisionIndex = indexedImportedType(
-        importedTargetIndices,
-        collisionName,
-        types.length
-      );
-      if (collisionIndex < types.length) {
-        collisionSource = Option.some(copyImportedTypeAlias(
-          types[collisionIndex],
-          identityName
-        ));
-      }
-      let addedCollision = false;
-      match (collisionSource) {
-        some(type) => {
-          const addedIndex = types.length;
-          types.push(move type);
-          importedLocalIndices.set(
-            identityName.copyBytes(0, identityName.byteLength),
-            addedIndex
-          );
-          addedCollision = true;
-        }
-        none => {}
-      }
-      if (addedCollision) continue;
-      let sourceType = Option<LoweredImportedType>.none;
-      const sourceIndex = indexedImportedType(
-        importedTargetIndices,
-        symbol.name,
-        types.length
-      );
-      if (sourceIndex < types.length) {
-        sourceType = Option.some(copyImportedTypeAlias(
-          types[sourceIndex],
-          identityName
-        ));
-      }
-      match (sourceType) {
-        some(type) => {
-          const addedIndex = types.length;
-          types.push(move type);
-          importedLocalIndices.set(
-            identityName.copyBytes(0, identityName.byteLength),
-            addedIndex
-          );
-        }
-        none => {}
-      }
+      continue;
     }
-    identityModuleIndex = identityModuleIndex + 1;
+    const collisionName = emittedPrivateTypeName(
+      identityModuleIndex,
+      symbol.name
+    );
+    let collisionSource = Option<LoweredImportedType>.none;
+    const collisionIndex = indexedImportedType(
+      importedTargetIndices,
+      collisionName,
+      types.length
+    );
+    if (collisionIndex < types.length) {
+      collisionSource = Option.some(copyImportedTypeAlias(
+        types[collisionIndex],
+        identityName
+      ));
+    }
+    let addedCollision = false;
+    match (collisionSource) {
+      some(type) => {
+        const addedIndex = types.length;
+        types.push(move type);
+        importedLocalIndices.set(
+          identityName.copyBytes(0, identityName.byteLength),
+          addedIndex
+        );
+        addedCollision = true;
+      }
+      none => {}
+    }
+    if (addedCollision) continue;
+    let sourceType = Option<LoweredImportedType>.none;
+    const sourceIndex = indexedImportedType(
+      importedTargetIndices,
+      symbol.name,
+      types.length
+    );
+    if (sourceIndex < types.length) {
+      sourceType = Option.some(copyImportedTypeAlias(
+        types[sourceIndex],
+        identityName
+      ));
+    }
+    match (sourceType) {
+      some(type) => {
+        const addedIndex = types.length;
+        types.push(move type);
+        importedLocalIndices.set(
+          identityName.copyBytes(0, identityName.byteLength),
+          addedIndex
+        );
+      }
+      none => {}
+    }
   }
   // Preserve namespace-qualified source names before local collision aliases
   // are appended. Looking up only the final component of `errors.Failure`
@@ -45000,12 +45096,14 @@ function lowerModulesIncludingTests(
   // once, preserving first-declaration order; local imports still take
   // precedence when each module extends its own lowering table.
   const graphObjectiveCTypes = try graphObjectiveCTypesForLowering(graph);
+  const typeSymbols = graphTypeSymbols(graph);
   let traits = Array<LoweredTrait>();
   for (const moduleIndex of graph.dependencyOrder) {
     const importedTypesOutcome = attempt importedTypesForModule(
       parsed[moduleIndex].program,
       graph,
       graphObjectiveCTypes,
+      typeSymbols,
       structs,
       enums,
       genericStructUses,
@@ -45165,6 +45263,7 @@ function lowerModulesIncludingTests(
       parsed[genericOwnerModuleIndex].program,
       graph,
       graphObjectiveCTypes,
+      typeSymbols,
       structs,
       enums,
       genericStructUses,
@@ -45258,6 +45357,7 @@ function lowerModulesIncludingTests(
       parsed[genericOwnerModuleIndex].program,
       graph,
       graphObjectiveCTypes,
+      typeSymbols,
       structs,
       enums,
       genericStructUses,
