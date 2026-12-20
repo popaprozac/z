@@ -529,13 +529,17 @@ highlighting still come from Stage 0, so code that only the native compiler
 accepts can lose them. When `z lsp` cannot start, the extension says so once
 and Stage 0 answers everything: diagnostics then come from `z check` when a
 file opens or saves, or, without a native `z`, from the Stage 0 checker as you
-type.
+type. A `z check` can take several seconds: the status bar shows it while it
+runs, and a save during a check lets it finish, then checks the latest saved
+text once more. Saving unchanged text reuses the last result unless another
+file was saved since.
 
 Stage 0's editor information is error-tolerant. A semantic diagnostic does not
 erase the rest of the document: Z keeps syntax-derived highlighting and local
-declaration hover available, and an unchanged document retains its last
-successful rich semantic information when one of its dependencies becomes
-invalid. The diagnostic remains authoritative; fallback editor information is
+declaration hover available. A name whose kind needs analysis, such as a
+member, or a local name once parsing fails, gets no semantic token, so the
+TextMate grammar colors it. An unchanged document retains its last successful
+rich semantic information when one of its dependencies becomes invalid. The diagnostic remains authoritative; fallback editor information is
 never treated as proof that the program compiles.
 
 The extension watches `compiler/src` and restarts its language server after

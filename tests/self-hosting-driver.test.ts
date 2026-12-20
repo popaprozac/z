@@ -3689,6 +3689,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(closureOwnersRun.status, 0, closureOwnersRun.stderr);
   assert.equal(closureOwnersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "handled first 21\nhandled first 21\nhandler 42 42\nnamed ab 2\nnamed abc1 4\nnamer 2 4\ncollector 1 2\ntally 2\nshown 1 2\nshown 1 2\nloaded alpha\nfailed: loaded needs a name\n");
+  // A closure in an async function or a generator owns its locals, not the
+  // frame around it: an unused oneshot send or fallible call result that
+  // owns its payload builds without a live flag and is released once. Stage
+  // 0 has no oneshot channel.
+  const frameClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-frame-closure-unused-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(frameClosureRun.status, 0, frameClosureRun.stderr);
+  assert.equal(frameClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "released generator closure\ngenerated 1\nreleased async closure\nanswers 42 7\n");
   // `async scope` as a value: Stage 0 is frozen and does not parse it.
   const scopeValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-values.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
