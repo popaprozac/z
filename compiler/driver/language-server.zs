@@ -19,6 +19,7 @@ import { collectionHasCapacity, collectionHasLength, collectionMethodSignature }
 import {
   ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleSymbol, ModuleSymbolKind,
 } from "../frontend/semantic-model.zs";
+import { sourceTypeDisplayName } from "../frontend/semantic-type-identities.zs";
 import { isIntrinsicTypeName, threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
 import {
   SourceCache, existingForeignContract, readSourceText, removeOverlay, setOverlay,
@@ -852,7 +853,7 @@ function symbolAnswer(in cache: SourceCache, in graph: ModuleGraph, in target: S
   if (symbol.kind == ModuleSymbolKind.constantSymbol && symbol.valueType.byteLength > 0) {
     const text = sourceOf(cache, path);
     return Answer({
-      markdown: codeMarkdown(`const ${symbol.name}: ${threadAttributedTypeSpelling(symbol.valueType)}`),
+      markdown: codeMarkdown(`const ${symbol.name}: ${sourceTypeDisplayName(graph.modules, target.moduleIndex, symbol.valueType)}`),
       definition: Option.some(nameSite(text, path, symbol.line, symbol.column, symbol.name)),
     });
   }
@@ -947,7 +948,13 @@ function isParameterMode(in mode: String): boolean {
   return mode == "in" || mode == "inout" || mode == "move" || mode == "out";
 }
 
-function parameterList(in modes: Array<String>, in names: Array<String>, in types: Array<String>): String {
+function parameterList(
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in modes: Array<String>,
+  in names: Array<String>,
+  in types: Array<String>
+): String {
   let output = TextBuffer();
   let index: usize = 0;
   while (index < types.length) {
@@ -960,42 +967,53 @@ function parameterList(in modes: Array<String>, in names: Array<String>, in type
       output.append(names[index]);
       output.append(": ");
     }
-    output.append(threadAttributedTypeSpelling(types[index]));
+    output.append(sourceTypeDisplayName(graph.modules, moduleIndex, types[index]));
     index = index + 1;
   }
   return output.finish();
 }
 
-function signatureMarkdown(in signature: ModuleFunctionSignature, in displayName: String): String {
+function signatureMarkdown(
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in signature: ModuleFunctionSignature,
+  in displayName: String
+): String {
   let output = TextBuffer();
   if (signature.asynchronous) output.append("async ");
   output.append("function ");
   output.append(displayName);
   output.append("(");
-  output.append(parameterList(signature.parameterModes, Array<String>(), signature.parameterTypes));
+  output.append(parameterList(graph, moduleIndex, signature.parameterModes, Array<String>(), signature.parameterTypes));
   output.append("): ");
-  output.append(threadAttributedTypeSpelling(signature.returnType));
+  output.append(sourceTypeDisplayName(graph.modules, moduleIndex, signature.returnType));
   if (signature.errorType.byteLength > 0) {
     output.append(" throws ");
-    output.append(threadAttributedTypeSpelling(signature.errorType));
+    output.append(sourceTypeDisplayName(graph.modules, moduleIndex, signature.errorType));
   }
   const code = output.finish();
   return codeMarkdown(code);
 }
 
 // A call the compiler provides or a header declares, from its checked shape.
-function resolutionMarkdown(in resolution: ModuleCallResolution, in names: Array<String>, in displayName: String): String {
+function resolutionMarkdown(
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in resolution: ModuleCallResolution,
+  in names: Array<String>,
+  in displayName: String
+): String {
   let output = TextBuffer();
   if (resolution.asynchronous) output.append("async ");
   output.append("function ");
   output.append(displayName);
   output.append("(");
-  output.append(parameterList(resolution.parameterModes, names, resolution.parameterTypes));
+  output.append(parameterList(graph, moduleIndex, resolution.parameterModes, names, resolution.parameterTypes));
   output.append("): ");
-  output.append(threadAttributedTypeSpelling(resolution.returnType));
+  output.append(sourceTypeDisplayName(graph.modules, moduleIndex, resolution.returnType));
   if (resolution.errorType.byteLength > 0) {
     output.append(" throws ");
-    output.append(threadAttributedTypeSpelling(resolution.errorType));
+    output.append(sourceTypeDisplayName(graph.modules, moduleIndex, resolution.errorType));
   }
   const code = output.finish();
   return codeMarkdown(code);
@@ -1071,14 +1089,14 @@ function callAnswer(
   if (header.byteLength > 0) {
     const parameterNames = foreignParameterNames(project, header, word.text);
     return Answer({
-      markdown: resolutionMarkdown(resolution, parameterNames, word.text),
+      markdown: resolutionMarkdown(graph, moduleIndex, resolution, parameterNames, word.text),
       definition: contractFunctionSite(cache, project, moduleIndex, header, word.text),
     });
   }
   let displayName = copy resolution.targetName;
   if (displayName.byteLength == 0) displayName = copy word.text;
   return Answer({
-    markdown: resolutionMarkdown(resolution, Array<String>(), displayName),
+    markdown: resolutionMarkdown(graph, moduleIndex, resolution, Array<String>(), displayName),
     definition: Option<SourceSite>.none,
   });
 }
@@ -1192,8 +1210,15 @@ function parameterAnswer(in project: NativeProject, moduleIndex: usize, in word:
   return Option<ParameterAnswer>.none;
 }
 
-function typedAnswer(in word: Word, in typeName: String, keyword: String, definition: Option<SourceSite>): Answer {
-  let code = `${word.text}: ${threadAttributedTypeSpelling(typeName)}`;
+function typedAnswer(
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in word: Word,
+  in typeName: String,
+  keyword: String,
+  definition: Option<SourceSite>
+): Answer {
+  let code = `${word.text}: ${sourceTypeDisplayName(graph.modules, moduleIndex, typeName)}`;
   if (keyword.byteLength > 0) code = `${keyword} ${code}`;
   return Answer({ markdown: codeMarkdown(code), definition });
 }
@@ -1243,9 +1268,9 @@ function memberAccessAnswer(
     // A method the compiler provides on Array, String, Map, a number, ...
     match (collectionMethodSignature(ownerType, word.text)) {
       some(signature) => {
-        const displayName = `${threadAttributedTypeSpelling(ownerType)}.${word.text}`;
+        const displayName = `${sourceTypeDisplayName(graph.modules, moduleIndex, ownerType)}.${word.text}`;
         return Option.some(Answer({
-          markdown: signatureMarkdown(signature, displayName),
+          markdown: signatureMarkdown(graph, moduleIndex, signature, displayName),
           definition: Option<SourceSite>.none,
         }));
       }
@@ -1321,7 +1346,7 @@ function localAnswer(in project: NativeProject, moduleIndex: usize, in word: Wor
       let typeName = copy expressionType;
       if (typeName.byteLength == 0) typeName = copy local.typeName;
       const site = copy local.site;
-      return Option.some(typedAnswer(word, typeName, copy local.keyword, Option.some(site)));
+      return Option.some(typedAnswer(project.graph, moduleIndex, word, typeName, copy local.keyword, Option.some(site)));
     }
     none => return Option<Answer>.none;
   }
@@ -1362,7 +1387,7 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
         none => {}
       }
       if (expressionType.byteLength == 0) return Option<Answer>.none;
-      return Option.some(typedAnswer(word, expressionType, "", Option<SourceSite>.none));
+      return Option.some(typedAnswer(graph, moduleIndex, word, expressionType, "", Option<SourceSite>.none));
     }
     none => {}
   }
@@ -1371,7 +1396,7 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
       const site = SourceSite({
         path: copy path, line: binding.line, column: binding.column, length: word.endByte - word.startByte,
       });
-      return Option.some(typedAnswer(word, binding.typeName, binding.mutableBinding ? "let" : "const", Option.some(site)));
+      return Option.some(typedAnswer(graph, moduleIndex, word, binding.typeName, binding.mutableBinding ? "let" : "const", Option.some(site)));
     }
   }
   match (localAnswer(project, moduleIndex, word, expressionType)) {
@@ -1383,7 +1408,7 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
     none => {}
   }
   if (expressionType.byteLength == 0) return Option<Answer>.none;
-  return Option.some(typedAnswer(word, expressionType, "", Option<SourceSite>.none));
+  return Option.some(typedAnswer(graph, moduleIndex, word, expressionType, "", Option<SourceSite>.none));
 }
 
 // The signature a check resolved for a name a `.zd` declares.
@@ -1405,9 +1430,11 @@ function contractSignature(in project: NativeProject, in contractModulePath: Str
         names.push(copy parameter.name);
         types.push(copy parameter.typeName);
       }
-      let signature = `function ${declared.name}(${parameterList(modes, names, types)}): ${threadAttributedTypeSpelling(declared.returnType)}`;
+      // A contract spells its types itself, so any module of the graph displays them.
+      const graph = view project.graph;
+      let signature = `function ${declared.name}(${parameterList(graph, graph.entry, modes, names, types)}): ${sourceTypeDisplayName(graph.modules, graph.entry, declared.returnType)}`;
       match (in declared.errorType) {
-        some(error) => signature = `${signature} throws ${threadAttributedTypeSpelling(error)}`;
+        some(error) => signature = `${signature} throws ${sourceTypeDisplayName(graph.modules, graph.entry, error)}`;
         none => {}
       }
       return codeMarkdown(signature);
