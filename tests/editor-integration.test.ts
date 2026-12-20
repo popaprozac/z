@@ -152,6 +152,46 @@ test("keeps syntax classifications and local hover available after a semantic er
   assert.match(hover(source, fileName, serviceTypeOffset)?.contents.value ?? "", /T: Named/);
 });
 
+test("leaves identifiers that a failed analysis did not resolve to the grammar", () => {
+  const valid = `
+    class Events {
+      count: i32;
+    }
+    function track(events: Events): i32 {
+      const tracked = new Events({ count: events.count });
+      return tracked.count;
+    }
+  `;
+  const fileName = resolve(projectRoot, "failed-analysis-tokens.zs");
+  const kindAt = (source: string, text: string, skip = 0) => {
+    const position = positionForOffset(source, source.indexOf(text) + skip);
+    const token = decodeSemanticTokens(semanticTokens(source, fileName).data)
+      .find((item) => item.line === position.line && item.character === position.character);
+    return token ? semanticTokenTypes[token.type] : undefined;
+  };
+  assert.deepEqual(diagnostics(valid, fileName), []);
+  assert.equal(kindAt(valid, "Events({"), "class");
+  assert.equal(kindAt(valid, "events.count", "events.".length), "property");
+  assert.equal(kindAt(valid, "track("), "function");
+
+  // A parse error leaves only what the tokens themselves establish.
+  const unparsed = valid.replace(
+    "return tracked.count;",
+    "const delegate = objc.adapt<WebKit.NSWindowDelegate>(tracked);\n      return tracked.count +;",
+  );
+  assert.ok(diagnostics(unparsed, fileName).length > 0);
+  for (const text of ["Events({", "adapt", "WebKit", "NSWindowDelegate"]) assert.equal(kindAt(unparsed, text), undefined, text);
+  assert.equal(kindAt(unparsed, "events.count", "events.".length), undefined);
+  assert.equal(kindAt(unparsed, "track("), "function");
+  assert.equal(kindAt(unparsed, "Events {"), "class");
+
+  // A semantic error keeps declarations, but a member needs its receiver's type.
+  const unchecked = valid.replace("return tracked.count;", 'return "wrong";');
+  assert.match(diagnostics(unchecked, fileName)[0]?.message ?? "", /expected i32, found String/);
+  assert.equal(kindAt(unchecked, "Events({"), "class");
+  assert.equal(kindAt(unchecked, "events.count", "events.".length), undefined);
+});
+
 test("highlights and explains wildcard match arms", () => {
   const source = `
     enum Value { number i32, empty, }
