@@ -23200,6 +23200,10 @@ function lowerExpressionExpected(
         }
         let asyncSuspension = "";
         let materializesAttemptAwait = false;
+        // `try await f()` passes on f's typed error, which is the closure's
+        // own: the closure's Result is f's, as a named async function's
+        // `return try await f()` returns it.
+        let propagatedAwait = tree.nodes.length;
         if (liftedAwait) asyncSuspension = "method-await";
         else if (closureAsynchronous) {
           if (expressionTreeContainsAwait(tree, bodyInput)) {
@@ -23214,8 +23218,12 @@ function lowerExpressionExpected(
             } else if (
               tree.nodes[suspensionBody].kind
                 == ExpressionKind.tryExpression
+              && tree.nodes[suspensionBody].children.length == 1
+              && signature.errorType.byteLength > 0
             ) {
-              throw "native stored async closures do not propagate typed errors across suspension yet; use `attempt await` to materialize a Result";
+              materializesAttemptAwait = true;
+              suspensionBody = tree.nodes[suspensionBody].children[0];
+              propagatedAwait = suspensionBody;
             }
             if (
               signature.returnType == "void"
@@ -23246,6 +23254,16 @@ function lowerExpressionExpected(
             Array<usize>(),
             Array<String>()
           );
+        } else if (propagatedAwait < tree.nodes.length) {
+          const awaitedSuccess = match (resolvedExpressionTypeName(evidence, tree, bodyInput)) {
+            some(name) => try lowerModuleTypeName(program, importedTypes, name);
+            none => throw "native stored async closure lost its `try await` type";
+          };
+          const closureReturn = try lowerModuleTypeName(program, importedTypes, signature.returnType);
+          if (awaitedSuccess.name != closureReturn.name) {
+            throw "native stored async closure `try await` requires the awaited success type exactly";
+          }
+          body = try lowerExpression(program, importedTypes, evidence, tree, propagatedAwait, inout output);
         } else {
           const expectedBodyType = signature.errorType.byteLength > 0
             ? `Result<${signature.returnType}, ${signature.errorType}>`

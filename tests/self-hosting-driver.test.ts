@@ -1713,6 +1713,27 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
+  // A stored async closure whose body is `try await f()` passes on f's typed
+  // error across the suspension, as a named async function does: directly,
+  // with a capture, and wrapping a generic function value (once an internal
+  // compiler error). Stage 0 refuses the escaping closures.
+  // Each owned error payload is released once, under the sanitizers.
+  const closureTryProgram = resolve(directory, "closure-try-await");
+  const closureTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-closure-try-await.zs"), closureTryProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureTryBuild.status, 0, closureTryBuild.stderr);
+  const sanitizedClosureTry = resolve(directory, "closure-try-await-sanitized");
+  const sanitizedClosureTryBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${closureTryProgram}.c`, "-o", sanitizedClosureTry,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedClosureTryBuild.status, 0, sanitizedClosureTryBuild.stderr);
+  for (const program of [closureTryProgram, sanitizedClosureTry]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "work failed\nran 1\nlabel refused\nlabel done\nnegative -3\ndoubled 8\n");
+  }
   // A block-bodied async closure in a local with a written type: uses of the
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.
