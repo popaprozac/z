@@ -961,6 +961,154 @@ test("leaves diagnostics to z lsp when the client asks", async () => {
   }
 });
 
+// Loads the VS Code extension against just enough of the `vscode` API to
+// start its servers and reach the providers it registers.
+function loadExtension(settings: Record<string, string>, workspace: string) {
+  const disposable = { dispose() {} };
+  const listeners = new Map<string, ((value: any) => void)[]>();
+  const on = (name: string) => (listener: (value: any) => void) => {
+    listeners.set(name, [...(listeners.get(name) || []), listener]);
+    return disposable;
+  };
+  const warnings: string[] = [];
+  const textDocuments: unknown[] = [];
+  let tokens: { provider: any; legend: any } | undefined;
+  class EventEmitter {
+    listeners: ((value: unknown) => void)[] = [];
+    event = (listener: (value: unknown) => void) => { this.listeners.push(listener); return disposable; };
+    fire(value?: unknown) { for (const listener of this.listeners) listener(value); }
+    dispose() {}
+  }
+  const vscode = {
+    EventEmitter,
+    SemanticTokensLegend: class { constructor(public tokenTypes: string[], public tokenModifiers: string[]) {} },
+    SemanticTokens: class { constructor(public data: Uint32Array) {} },
+    RelativePattern: class {},
+    Uri: { parse: (value: string) => ({ toString: () => value }) },
+    CompletionItemKind: {},
+    DiagnosticSeverity: { Error: 0 },
+    ProgressLocation: { Window: 10 },
+    window: {
+      createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+      showWarningMessage: async (message: string) => { warnings.push(message); },
+      withProgress: async () => {},
+    },
+    languages: {
+      createDiagnosticCollection: () => ({ set() {}, clear() {}, delete() {}, dispose() {} }),
+      registerDocumentSemanticTokensProvider: (_language: string, provider: any, legend: any) => {
+        tokens = { provider, legend };
+        return disposable;
+      },
+      registerCompletionItemProvider: () => disposable,
+      registerHoverProvider: () => disposable,
+      registerDefinitionProvider: () => disposable,
+    },
+    workspace: {
+      getConfiguration: () => ({ get: (key: string, fallback: string) => settings[key] ?? fallback }),
+      workspaceFolders: [{ uri: { fsPath: workspace, toString: () => `file://${workspace}` } }],
+      textDocuments,
+      createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
+      onDidOpenTextDocument: on("open"),
+      onDidChangeTextDocument: on("change"),
+      onDidSaveTextDocument: on("save"),
+      onDidCloseTextDocument: on("close"),
+    },
+  };
+  const extensionPath = resolve(projectRoot, "editors/vscode/extension.js");
+  const module = { exports: {} as any };
+  const load = new Function("require", "module", "exports", readFileSync(extensionPath, "utf8"));
+  load((name: string) => name === "vscode" ? vscode : require(name), module, module.exports);
+  const context = { extensionPath: resolve(projectRoot, "editors/vscode"), subscriptions: [] as { dispose(): void }[] };
+  return {
+    extension: module.exports as { activate(context: unknown): Promise<void>; deactivate(): Promise<void> },
+    context,
+    warnings,
+    tokens: () => tokens!,
+    // Opens a document, as the editor does, for running and restarted servers.
+    open: (document: unknown) => {
+      textDocuments.push(document);
+      for (const listener of listeners.get("open") || []) listener(document);
+    },
+  };
+}
+
+test("colors from z lsp while it runs and from Stage 0 after it exits", async () => {
+  const directory = realpathSync(mkdtempSync("/tmp/z-lsp-tokens-"));
+  const previousBun = process.env.Z_BUN_PATH;
+  process.env.Z_BUN_PATH = process.execPath;
+  try {
+    // A `z lsp` that colors every document with one token, so its answers are
+    // told apart from Stage 0's.
+    const pidPath = resolve(directory, "pid");
+    const fake = resolve(directory, "fake-lsp.ts");
+    writeFileSync(fake, `
+      import { writeFileSync } from "node:fs";
+      writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+      const legend = ${JSON.stringify({ tokenTypes: [...semanticTokenTypes], tokenModifiers: ["declaration", "readonly", "defaultLibrary"] })};
+      let buffer = Buffer.alloc(0);
+      const send = (message) => {
+        const body = JSON.stringify({ jsonrpc: "2.0", ...message });
+        process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
+      };
+      process.stdin.on("data", (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        while (true) {
+          const headerEnd = buffer.indexOf("\\r\\n\\r\\n");
+          if (headerEnd < 0) return;
+          const length = Number(/Content-Length: (\\d+)/.exec(buffer.subarray(0, headerEnd).toString())[1]);
+          if (buffer.length < headerEnd + 4 + length) return;
+          const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString());
+          buffer = buffer.subarray(headerEnd + 4 + length);
+          if (message.method === "exit") process.exit(0);
+          if (message.id === undefined) continue;
+          const result = message.method === "initialize"
+            ? { capabilities: { semanticTokensProvider: { legend, full: true } } }
+            : message.method === "textDocument/semanticTokens/full" ? { data: [0, 0, 8, 11, 0] } : null;
+          send({ id: message.id, result });
+        }
+      });
+    `);
+    const compiler = resolve(directory, "z");
+    writeFileSync(compiler, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+    const file = resolve(directory, "main.zs");
+    const text = "function main(): i32 {\n  return 0;\n}\n";
+    writeFileSync(file, text);
+    const document = { uri: { toString: () => `file://${file}` }, languageId: "z", version: 1, getText: () => text };
+
+    const editor = loadExtension({ compilerPath: compiler }, directory);
+    await editor.extension.activate(editor.context);
+    const { provider, legend } = editor.tokens();
+    assert.deepEqual(legend.tokenTypes, [...semanticTokenTypes]);
+    let refreshes = 0;
+    provider.onDidChangeSemanticTokens(() => { refreshes += 1; });
+    editor.open(document);
+    const native = await provider.provideDocumentSemanticTokens(document);
+    assert.deepEqual([...native.data], [0, 0, 8, 11, 0]);
+
+    process.kill(Number(readFileSync(pidPath, "utf8")), "SIGKILL");
+    for (let wait = 0; editor.warnings.length === 0 && wait < 100; wait += 1) {
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    assert.match(editor.warnings[0] ?? "", /lsp` exited/);
+    assert.ok(refreshes > 0, "the editor is told to ask for colors again");
+    // Stage 0 restarts and colors: `main` is a function declaration.
+    let stage0: number[] = [];
+    for (let wait = 0; wait < 100; wait += 1) {
+      try {
+        stage0 = [...(await provider.provideDocumentSemanticTokens(document)).data];
+        if (stage0.length > 0) break;
+      } catch {}
+      await new Promise((done) => setTimeout(done, 100));
+    }
+    assert.deepEqual(stage0.slice(0, 5), [0, 9, 4, semanticTokenTypes.indexOf("function"), 1]);
+    await editor.extension.deactivate();
+  } finally {
+    if (previousBun === undefined) delete process.env.Z_BUN_PATH;
+    else process.env.Z_BUN_PATH = previousBun;
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
 test("lets a running native check finish and queues one more for later saves", async () => {
   const directory = mkdtempSync("/tmp/z-lsp-native-queue-");
   try {

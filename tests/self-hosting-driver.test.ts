@@ -19,6 +19,8 @@ import {
   resolve,
   resolveForeignFunctionDeclarationStreams,
   rmSync,
+  semanticTokenModifiers,
+  semanticTokenTypes,
   spawn,
   spawnSync,
   statSync,
@@ -10750,6 +10752,168 @@ test("checks a z.json package with native platforms through z lsp", async () => 
       textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
     });
     assert.equal(target.result?.uri, `file://${widthPath}`);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+// Each token in LSP's relative encoding, with the text it covers.
+function decodedTokens(text: string, data: number[], legend: { tokenTypes: string[] }) {
+  const lines = text.split("\n");
+  const tokens: { text: string; type: string; modifiers: number }[] = [];
+  let line = 0;
+  let character = 0;
+  for (let index = 0; index < data.length; index += 5) {
+    character = data[index] === 0 ? character + data[index + 1] : data[index + 1];
+    line += data[index];
+    tokens.push({
+      text: lines[line]!.slice(character, character + data[index + 2]),
+      type: legend.tokenTypes[data[index + 3]]!,
+      modifiers: data[index + 4],
+    });
+  }
+  return tokens;
+}
+
+test("colors names from the native check through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-tokens"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-tokens"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-tokens"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "@thread(main) export trait View {",
+    "  function draw(): i32;",
+    "}",
+    "",
+    "export enum Mode {",
+    "  idle,",
+    "  busy,",
+    "}",
+    "",
+    "export struct Counter {",
+    "  count: i32;",
+    "",
+    "  function doubled(): i32 {",
+    "    return this.count * 2;",
+    "  }",
+    "}",
+    "",
+    "export function twice(value: i32): i32 {",
+    "  return value * 2;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  // Stage 0 rejects both the trait's attribute and this re-export.
+  writeFileSync(resolve(project, "index.zs"), 'export { twice, Counter, Mode, View } from "./shapes.zs";\n');
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import console from "std/console";',
+    'import { twice, Counter, Mode } from "./index.zs";',
+    "",
+    "function pick(mode: Mode): i32 {",
+    "  return match (mode) {",
+    "    idle => 0;",
+    "    busy => 1;",
+    "  };",
+    "}",
+    "",
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  let counter = Counter({ count: local });",
+    "  let seen = Array<i32>();",
+    "  seen.push(counter.doubled());",
+    "  console.log(`${counter.count}`);",
+    "  return pick(Mode.idle) + local - 42;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(stage0.status, 0, stage0.stdout);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    const legend = initialized.result.capabilities.semanticTokensProvider.legend;
+    // The editor registers one legend for either server.
+    assert.deepEqual(legend.tokenTypes, [...semanticTokenTypes]);
+    assert.deepEqual(legend.tokenModifiers, [...semanticTokenModifiers]);
+    const tokensOf = async (uri: string, text: string) => {
+      const response = await server.request("textDocument/semanticTokens/full", { textDocument: { uri } });
+      return decodedTokens(text, response.result.data, legend);
+    };
+    // `type/modifiers` of the `occurrence`th token covering `name`.
+    const classOf = (tokens: { text: string; type: string; modifiers: number }[], name: string, occurrence = 1) => {
+      const found = tokens.filter((token) => token.text === name)[occurrence - 1];
+      return found ? `${found.type}/${found.modifiers}` : "none";
+    };
+    const mainUri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: mainUri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    const colored = await tokensOf(mainUri, main);
+    assert.equal(classOf(colored, "console"), "namespace/4");
+    assert.equal(classOf(colored, "twice"), "function/0");
+    assert.equal(classOf(colored, "Counter"), "type/0");
+    assert.equal(classOf(colored, "Mode"), "enum/0");
+    assert.equal(classOf(colored, "pick"), "function/1");
+    assert.equal(classOf(colored, "mode"), "parameter/1");
+    assert.equal(classOf(colored, "mode", 2), "parameter/0");
+    assert.equal(classOf(colored, "i32"), "type/4");
+    assert.equal(classOf(colored, "idle"), "enumMember/0");
+    assert.equal(classOf(colored, "local"), "variable/3");
+    assert.equal(classOf(colored, "twice", 2), "function/0");
+    assert.equal(classOf(colored, "counter"), "variable/1");
+    assert.equal(classOf(colored, "count"), "property/0");
+    assert.equal(classOf(colored, "Array"), "type/4");
+    assert.equal(classOf(colored, "push"), "method/4");
+    assert.equal(classOf(colored, "doubled"), "method/0");
+    assert.equal(classOf(colored, "count", 2), "property/0");
+    assert.equal(classOf(colored, "idle", 2), "enumMember/0");
+    assert.equal(classOf(colored, "local", 3), "variable/2");
+    assert.equal(classOf(colored, "return"), "keyword/0");
+    // Declaration keywords keep their grammar scopes.
+    assert.equal(classOf(colored, "function"), "none");
+
+    const shapesUri = `file://${shapesPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: shapesUri, languageId: "z", version: 1, text: shapes } });
+    // Colors come from a finished check: the editor asks again once it publishes.
+    assert.deepEqual(await server.diagnosticsFor(shapesUri), []);
+    const declared = await tokensOf(shapesUri, shapes);
+    assert.equal(classOf(declared, "@"), "modifier/0");
+    assert.equal(classOf(declared, "thread"), "modifier/0");
+    assert.equal(classOf(declared, "main"), "property/6");
+    assert.equal(classOf(declared, "View"), "interface/1");
+    assert.equal(classOf(declared, "draw"), "method/1");
+    assert.equal(classOf(declared, "Mode"), "enum/1");
+    assert.equal(classOf(declared, "busy"), "enumMember/1");
+    assert.equal(classOf(declared, "Counter"), "type/1");
+    assert.equal(classOf(declared, "count"), "property/1");
+    assert.equal(classOf(declared, "doubled"), "method/1");
+    assert.equal(classOf(declared, "this"), "keyword/0");
+    assert.equal(classOf(declared, "count", 2), "property/0");
+    assert.equal(classOf(declared, "value"), "parameter/1");
+    assert.equal(classOf(declared, "value", 2), "parameter/0");
+
+    // While an edit fails to parse, names outside it keep their last colors,
+    // keywords come from the text, and the new names get none.
+    server.drain();
+    const broken = main.replace("  return pick(", "  const fresh = oops\n  return pick(");
+    server.notify("textDocument/didChange", {
+      textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: broken }],
+    });
+    assert.equal((await server.diagnosticsFor(mainUri)).length, 1);
+    const kept = await tokensOf(mainUri, broken);
+    assert.equal(classOf(kept, "fresh"), "none");
+    assert.equal(classOf(kept, "oops"), "none");
+    assert.equal(classOf(kept, "pick"), "function/1");
+    assert.equal(classOf(kept, "pick", 2), "function/0");
+    assert.equal(classOf(kept, "local", 3), "variable/2");
+    assert.equal(classOf(kept, "const", 2), "keyword/0");
+    assert.equal(kept.length, colored.length + 1);
     await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
