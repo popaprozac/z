@@ -2739,7 +2739,9 @@ if (body instanceof Foundation.NSString) {
 }
 ```
 
-Negated early-return guards preserve the same proof on the continuing path:
+Negated guards whose failing branch always leaves the block (`return`,
+`throw`, or, in a loop, `break` or `continue`) preserve the same proof on the
+continuing path, as `null` checks do:
 
 ```zs
 if (!(body instanceof Foundation.NSString)) return;

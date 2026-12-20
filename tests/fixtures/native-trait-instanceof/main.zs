@@ -138,6 +138,27 @@ function generic(): void {
   console.log(`${first} ${second} ${counterFixed}`);
 }
 
+// A negated check that continues or breaks keeps its proof for the rest of
+// the loop body.
+function loops(): void {
+  let total: i32 = 0;
+  let round = 0;
+  while (round < 4) {
+    round = round + 1;
+    let view: View = Line({ width: round });
+    if (round % 2 == 0) view = Note({ text: "even", count: round });
+    if (!(view instanceof Note)) continue;
+    total = total + view.count;
+  }
+  while (true) {
+    const view: View = Line({ width: 6 });
+    if (!(view instanceof Line)) break;
+    total = total + view.width;
+    break;
+  }
+  console.log(`loops ${total}`);
+}
+
 async function tick(): i32 { return 1; }
 
 async function suspended(): i32 {
@@ -157,6 +178,7 @@ async function main(): i32 {
   copies();
   shared();
   generic();
+  loops();
   const total = await suspended();
   console.log(`${total}`);
   return 0;

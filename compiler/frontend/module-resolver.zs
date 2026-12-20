@@ -124,6 +124,7 @@ import {
   borrowMatchValueBindingInPlace,
   borrowValueBindingInPlace,
   copyBindingFlowStates,
+  copyBindingNarrowing,
   copyValueBindings,
   closeArenaViewBindings,
   expressionViewOrigin,
@@ -18465,6 +18466,13 @@ function inferStatement(
         thenBindings,
         elseBindings
       );
+      // A branch that breaks or continues still hands its flow states to
+      // the loop through this merge, but the statements after the `if` run
+      // only on the other path, so that path's narrowed types hold here.
+      const thenLeaves = statementChildren.length > 0 && statementLeavesBlock(arena, statementChildren[0]);
+      const elseLeaves = statementChildren.length > 1 && statementLeavesBlock(arena, statementChildren[1]);
+      if (thenLeaves && !elseLeaves) copyBindingNarrowing(inout bindings, elseBindings);
+      else if (elseLeaves && !thenLeaves) copyBindingNarrowing(inout bindings, thenBindings);
     } else if (thenContinues) {
       copyBindingFlowStates(inout bindings, thenBindings);
     } else if (elseContinues) {

@@ -1664,6 +1664,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // and receives on main that a worker's synchronous sends and close wake.
     "tests/fixtures/native-async-channel-receive.zs",
     "tests/fixtures/native-async-channel-thread-wake.zs",
+    // A nullable is non-null after an `if` whose null branch returns, or
+    // breaks or continues: alone, ending a block, or in both branches.
+    "tests/fixtures/native-narrow-after-loop-exit.zs",
     // A conditional whose condition is a module constant, here or imported,
     // in a template part, an argument, a return, and a field: a template
     // part emitted the constant where it wanted the selected arm.
@@ -1679,6 +1682,21 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
   }
+  // A null branch that only sometimes breaks leaves the binding nullable.
+  const sometimesLeaves = resolve(directory, "narrow-sometimes-leaves.zs");
+  const loopExitSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-narrow-after-loop-exit.zs"), "utf8");
+  assert.ok(loopExitSource.includes("    if (item == null) break;\n    total = total + item.length;"));
+  writeFileSync(sometimesLeaves, loopExitSource.replace("if (item == null) break;", "if (item == null) { if (index > 2) break; }"));
+  const stage0Sometimes = spawnSync(process.execPath, [cli, "check", sometimesLeaves], { encoding: "utf8", timeout: 60_000 });
+  const nativeSometimes = spawnSync(driver, ["check", sometimesLeaves], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  for (const [tier, result] of [["stage0", stage0Sometimes], ["native", nativeSometimes]] as const) {
+    assert.equal(result.status, 1, `${tier}: ${result.stderr}`);
+    assert.ok(result.stderr.includes(`${sometimesLeaves}:32:21: error`), `${tier}: ${result.stderr}`);
+  }
+  assert.ok(nativeSometimes.stderr.includes('cannot access a member through nullable receiver "Foundation.NSString | null"'),
+    nativeSometimes.stderr);
   // An expression-bodied async closure in generic code awaits a generic async
   // function at each instance's types (once an internal compiler error).
   // Stage 0 has no synchronous TaskScope owner, so this runs natively only.
@@ -3114,12 +3132,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // `instanceof` on a trait value: one vtable compare, constant false for an
   // implementor never converted. The narrowed local reads and mutates the
   // implementor in place; moving it out frees the box; a class is shared;
-  // generic implementors, borrowed parameters, and async frames too.
+  // generic implementors, borrowed parameters, and async frames too, and the
+  // rest of a loop body after a negated check that continues or breaks.
   const traitInstanceProgram = resolve(directory, "trait-instanceof");
   const traitInstanceBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-instanceof/main.zs"),
     traitInstanceProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(traitInstanceBuild.status, 0, traitInstanceBuild.stderr);
-  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\n13\n";
+  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\nloops 12\n13\n";
   const sanitizedTraitInstance = resolve(directory, "trait-instanceof-sanitized");
   const sanitizedTraitInstanceBuild = spawnSync("clang", [
     "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
@@ -4296,9 +4315,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
       ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
       ["tests/fixtures/objc-block-runtime-entry.zs", ""],
-      // `instanceof` narrows a local stored as a typed superclass. Stage 0
-      // emits the read uncast, which clang rejects.
-      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // `instanceof` narrows a local stored as a typed superclass, also for
+      // the rest of a loop body after a negated check that continues or
+      // breaks. Stage 0 emits the read uncast, which clang rejects.
+      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n110 15\n"],
       // `instanceof` naming a Z class that extends an Objective-C class, which
       // the resolver refused: false for a plain NSView or a sibling class,
       // true for the class, and the narrowed binding calls its Z methods.
