@@ -41840,6 +41840,18 @@ function collectProgramFunctionTypes(
         inout functionTypes
       );
     }
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => for (const parameter of initializer.parameters) {
+        try collectProgramFunctionTypeName(
+          program,
+          importedTypes,
+          callableAliasTargets,
+          parameter.type.name,
+          inout functionTypes
+        );
+      }
+      none => {}
+    }
     for (const method of aggregate.methods) {
       if (method.typeParameters.length > 0) continue;
       try collectFunctionDeclarationTypes(
@@ -41849,6 +41861,52 @@ function collectProgramFunctionTypes(
         method,
         inout functionTypes
       );
+    }
+  }
+  // A trait's requirements are emitted in its layout whether or not anything
+  // calls them.
+  for (const declaration of program.traits) {
+    if (declaration.typeParameters.length > 0) continue;
+    for (const method of declaration.methods) {
+      if (method.typeParameters.length > 0) continue;
+      try collectFunctionDeclarationTypes(
+        program,
+        importedTypes,
+        callableAliasTargets,
+        method,
+        inout functionTypes
+      );
+    }
+  }
+}
+
+// The requirements a generic trait instance's layout holds, as
+// appendLoweredTraitLayout lowers them.
+function collectTraitInstanceFunctionTypes(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in callableAliasTargets: ModuleCallableAliasTargets,
+  in use: LoweredGenericStructUse,
+  inout functionTypes: Array<LoweredFunctionType>
+): void throws String {
+  let substitutions = Array<NativeValueBinding>();
+  let index: usize = 0;
+  while (index < use.typeParameters.length && index < use.typeArguments.length) {
+    addValueBinding(inout substitutions, use.typeParameters[index], use.typeArguments[index]);
+    index = index + 1;
+  }
+  for (const declaration of program.traits) {
+    if (declaration.name != use.ownerName) continue;
+    for (const method of declaration.methods) {
+      if (method.staticMethod || method.typeParameters.length > 0) continue;
+      for (const parameter of method.parameters) {
+        const parameterType = substituteGenericType(parameter.type.name, substitutions);
+        try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, parameterType,
+          inout functionTypes);
+      }
+      const returnType = substituteGenericType(method.returnType.name, substitutions);
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, returnType,
+        inout functionTypes);
     }
   }
 }
@@ -42737,6 +42795,12 @@ function appendLoweredProgramBody(
         field.typeName,
         inout functionTypes
       );
+    }
+    // A trait instance's layout, lowered in the trait's own module, names its
+    // requirements' types the same way.
+    if (use.traitInstance && use.ownerModuleIndex == moduleIndex) {
+      try collectTraitInstanceFunctionTypes(program, importedTypes, instanceAliasTargets, use,
+        inout functionTypes);
     }
   }
 

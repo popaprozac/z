@@ -1654,6 +1654,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // function type: the instance's layout used that type undeclared.
     "tests/fixtures/native-generic-function-fields/main.zs",
     "tests/fixtures/native-generic-function-fields/local.zs",
+    // A trait requirement or constructor parameter whose function type no
+    // code builds: its layout or signature named that type undeclared.
+    "tests/fixtures/native-signature-function-types/main.zs",
     // An imported struct's optional field of a generic instance the caller
     // never names, left out: its none was resolved again in the caller.
     "tests/fixtures/native-imported-optional-generic-fields/main.zs",    // A generic async function that suspends in the general frame with its
@@ -1713,6 +1716,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   });
   assert.equal(functionValueRun.status, 0, functionValueRun.stderr);
   assert.equal(functionValueRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "last 4\n12\nhi!!\n11\nok failed no input\n");
+  // A generic trait instance's requirement takes a closure no code builds:
+  // its layout named that function type undeclared. Stage 0 has no generic
+  // trait values.
+  const genericSignatureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-signature-function-types/generic.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericSignatureRun.status, 0, genericSignatureRun.stderr);
+  assert.equal(genericSignatureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "count 4\n");
   // What a native async frame cannot do yet is a located error, in generic
   // code too: an async block closure in a generic function (once stopped with
   // an internal compiler error).
