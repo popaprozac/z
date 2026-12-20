@@ -926,6 +926,126 @@ test("reports the native compiler's check on open and save over LSP", async () =
   }
 });
 
+test("lets a running native check finish and queues one more for later saves", async () => {
+  const directory = mkdtempSync("/tmp/z-lsp-native-queue-");
+  try {
+    const file = resolve(directory, "main.zs");
+    const source = (value: string) => `function main(): i32 {\n  return ${value};\n}\n`;
+    writeFileSync(file, source('"no"'));
+    // A slow `z check` that logs each run's start, with the return it read,
+    // and its end.
+    const compiler = resolve(directory, "z");
+    writeFileSync(compiler, [
+      "#!/bin/sh",
+      'source=$(cat "$2")',
+      'echo "start $(printf %s "$source" | grep -o "return [^;]*")" >> "$0.log"',
+      "sleep 1",
+      'echo end >> "$0.log"',
+      "if printf %s \"$source\" | grep -q '\"no\"'; then",
+      "  printf '%s:2:10: error[Z0300]: expected i32, found String\\n' \"$2\" >&2",
+      "  exit 1",
+      "fi",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const runs = () => existsSync(`${compiler}.log`) ? readFileSync(`${compiler}.log`, "utf8").trim().split("\n") : [];
+    const until = async (condition: () => boolean) => {
+      while (!condition()) await new Promise((done) => setTimeout(done, 20));
+    };
+    const server = spawn(process.execPath, [resolve(projectRoot, "compiler/src/lsp.ts")], {
+      env: { ...process.env, Z_COMPILER_PATH: compiler },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const received: any[] = [];
+    const taken = new Set<any>();
+    let wake: (() => void) | undefined;
+    let buffer = Buffer.alloc(0);
+    const send = (message: unknown) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", ...(message as object) });
+      server.stdin!.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    };
+    server.stdout!.on("data", (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (true) {
+        const headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0) return;
+        const length = Number(/Content-Length: (\d+)/.exec(buffer.subarray(0, headerEnd).toString())![1]);
+        if (buffer.length < headerEnd + 4 + length) return;
+        const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString());
+        buffer = buffer.subarray(headerEnd + 4 + length);
+        if (message.method === "window/workDoneProgress/create") send({ id: message.id, result: null });
+        received.push(message);
+        wake?.();
+      }
+    });
+    const progress = () => received.filter((message) => message.method === "$/progress").map((message) => message.params);
+    // The fake compiler read the file for its `count`th run, and the client shows it.
+    const running = (count: number) => until(() => (
+      runs().filter((line) => line.startsWith("start")).length === count
+      && progress().filter((item) => item.value.kind === "begin").length === count
+    ));
+    const next = async (method: string) => {
+      while (true) {
+        const message = received.find((candidate) => candidate.method === method && !taken.has(candidate));
+        if (message) {
+          taken.add(message);
+          return message.params;
+        }
+        await new Promise<void>((done) => { wake = done; });
+      }
+    };
+    const uri = `file://${file}`;
+    const save = (version: number, value: string) => {
+      writeFileSync(file, source(value));
+      send({ method: "textDocument/didChange", params: {
+        textDocument: { uri, version },
+        contentChanges: [{ text: source(value) }],
+      } });
+      send({ method: "textDocument/didSave", params: { textDocument: { uri }, text: source(value) } });
+    };
+
+    send({ id: 1, method: "initialize", params: { capabilities: { window: { workDoneProgress: true } } } });
+    send({ method: "textDocument/didOpen", params: {
+      textDocument: { uri, languageId: "z", version: 1, text: source('"no"') },
+    } });
+    await running(1);
+    assert.deepEqual(progress()[0].value, { kind: "begin", title: "Checking main.zs" });
+    // Two saves while the first check runs queue a single check of the last.
+    save(2, "1");
+    save(3, "2");
+    const first = await next("textDocument/publishDiagnostics");
+    assert.equal(first.version, 1);
+    assert.equal(first.diagnostics[0]?.message, "expected i32, found String");
+    const second = await next("textDocument/publishDiagnostics");
+    assert.equal(second.version, 3);
+    assert.deepEqual(second.diagnostics, []);
+    assert.deepEqual(runs(), ['start return "no"', "end", "start return 2", "end"]);
+
+    // Saving unchanged text reuses the last result.
+    send({ method: "textDocument/didSave", params: { textDocument: { uri }, text: source("2") } });
+    assert.deepEqual((await next("textDocument/publishDiagnostics")).diagnostics, []);
+    assert.equal(runs().length, 4);
+
+    // Closing the document stops its running check.
+    save(4, "3");
+    await running(3);
+    send({ method: "textDocument/didClose", params: { textDocument: { uri } } });
+    assert.deepEqual((await next("textDocument/publishDiagnostics")).diagnostics, []);
+    await new Promise((done) => setTimeout(done, 1_500));
+    assert.deepEqual(runs().slice(4), ["start return 3"]);
+    assert.equal(received.filter((message) => message.method === "textDocument/publishDiagnostics").length, 4);
+
+    assert.deepEqual(progress().map((item) => item.value.kind), ["begin", "end", "begin", "end", "begin", "end"]);
+    const created = received.filter((message) => message.method === "window/workDoneProgress/create");
+    assert.deepEqual(progress().map((item) => item.token), created.flatMap((message) => [message.params.token, message.params.token]));
+
+    send({ id: 2, method: "shutdown", params: null });
+    send({ method: "exit", params: null });
+    assert.equal(await new Promise((done) => server.on("exit", done)), 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("hovers thread and raw facts in their attribute spellings", () => {
   const source = `import { thread } from "std/thread";
 class Resource {

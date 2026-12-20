@@ -516,7 +516,11 @@ Definitions include Z modules plus imported project, SDK, and generated native
 headers when the toolchain reports a concrete declaration location.
 
 Diagnostics for `.zs` files come from the native compiler's `z check`, which
-reads saved files, so they update when a file opens or saves. The server uses
+reads saved files, so they update when a file opens or saves. A check can take
+several seconds: the status bar shows it while it runs, and a save during a
+check lets it finish, then checks the latest saved text once more. Saving
+unchanged text reuses the last result unless another file was saved since.
+The server uses
 the `z.compilerPath` setting, then `z` on `PATH`, then the repository's
 `.z-cache/bootstrap/z`. With none of these, and for `.zd` files and untitled
 buffers, the Stage 0 checker reports diagnostics as you type. Highlighting,
