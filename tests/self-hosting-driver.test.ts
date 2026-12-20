@@ -3802,7 +3802,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(closureOwnersRun.status, 0, closureOwnersRun.stderr);
   assert.equal(closureOwnersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
-    "handled first 21\nhandled first 21\nhandler 42 42\nnamed ab 2\nnamed abc1 4\nnamer 2 4\ncollector 1 2\ntally 2\nshown 1 2\nshown 1 2\nloaded alpha\nfailed: loaded needs a name\n");
+    "handled first 21\nhandled first 21\nhandler 42 42\nnamed ab 2\nnamed abc1 6\nnamer 2 6\ncollector 1 2\ntally 2\nshown 1 2\nshown 1 2\nloaded alpha\nfailed: loaded needs a name\n");
   // A closure in an async function or a generator owns its locals, not the
   // frame around it: an unused oneshot send or fallible call result that
   // owns its payload builds without a live flag and is released once. Stage
@@ -10762,6 +10762,50 @@ test("checks a z.json package with native platforms through z lsp", async () => 
       textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
     });
     assert.equal(target.result?.uri, `file://${widthPath}`);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("hovers and goes to annotated locals through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-locals"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-locals"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-locals"));
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    "function main(): i32 {",
+    "  let i: usize = 0;",
+    "  const limit: usize = 3;",
+    "  while (i < limit) {",
+    "    i = i + 1;",
+    "  }",
+    "  return i32(i) - 3;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    const uri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    const hoverAt = async (needle: string, occurrence: number) => (await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(main, needle, occurrence),
+    })).result?.contents.value;
+    assert.equal(await hoverAt("i:", 1), "```z\nlet i: usize\n```");
+    assert.equal(await hoverAt("limit", 1), "```z\nconst limit: usize\n```");
+    assert.equal(await hoverAt("i <", 1), "```z\nlet i: usize\n```");
+    assert.equal(await hoverAt("limit", 2), "```z\nconst limit: usize\n```");
+    const target = await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(main, "i + 1", 1),
+    });
+    assert.equal(target.result?.uri, uri);
+    assert.deepEqual(target.result?.range.start, lspPosition(main, "i:", 1));
     await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
