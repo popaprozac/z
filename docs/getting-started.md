@@ -525,7 +525,9 @@ native compiler accepts can lose them.
 
 Editor information is error-tolerant. A semantic diagnostic does not erase the
 rest of the document: Z keeps syntax-derived highlighting and local declaration
-hover available, and an unchanged document retains its last successful rich
+hover available. A name whose kind needs analysis, such as a member, or a
+local name once parsing fails, gets no semantic token, so the TextMate grammar
+colors it. An unchanged document retains its last successful rich
 semantic information when one of its dependencies becomes invalid. The
 diagnostic remains authoritative; fallback editor information is never treated
 as proof that the program compiles.
