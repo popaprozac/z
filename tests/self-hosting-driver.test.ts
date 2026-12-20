@@ -2619,6 +2619,90 @@ test("makes oneshot channels natively", () => {
   }
 }, 600_000);
 
+test("waits in Apple's main run loop when a program imports foreign code", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // With no AppKit loop, a main-queue block and a main-run-loop timer send
+  // the values main awaits; a delay and a worker's hop and send still wake
+  // it.
+  const program = resolve(directory, "main-run-loop-wait");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-main-run-loop-wait.zs"), program], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const sanitized = resolve(directory, "main-run-loop-wait-sanitized");
+  const compiled = spawnSync("clang", [
+    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", `${program}.m`, "-o", sanitized,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  for (const executable of [program, sanitized]) {
+    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "main queue sent 42\nrun-loop timer sent 7\nworker sent 9\n");
+  }
+  // When a delay is main's only wait, a queued main-queue block runs before
+  // the delay ends; one queued after main's last wait never runs.
+  const delayRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-main-run-loop-delay.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(delayRun.status, 0, delayRun.stderr);
+  assert.equal(delayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "main-queue block ran\ndelay done\n");
+  // A scope dropped on main joins in the run loop, where the main-queue
+  // drain a worker's hop queued runs main's executor inside the join's own
+  // wait. It ends as the same program without a foreign import does.
+  const hopDrop = resolve(directory, "main-run-loop-hop-drop.zs");
+  writeFileSync(hopDrop, 'import AppKit from "AppKit/AppKit.h";\n'
+    + readFileSync(resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs"), "utf8"));
+  const hopDropRun = spawnSync(driver, ["run", hopDrop], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(hopDropRun.status, 0, hopDropRun.stderr);
+  assert.equal(hopDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "dropping with a hop queued", "worker hopped to main", "dropped",
+    "dropping the waiter", "worker hopped to main", "short job got 7", "late job ran", "",
+  ].join("\n"));
+  // A program without foreign imports cannot put work on the main queue, and
+  // its executor waits as before.
+  const pure = resolve(directory, "main-run-loop-pure.zs");
+  writeFileSync(pure, 'import { delay } from "std/time";\nasync function main(): i32 {\n  await delay(1);\n  return 0;\n}\n');
+  const pureEmit = spawnSync(driver, ["emit", pure], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(pureEmit.status, 0, pureEmit.stderr);
+  assert.doesNotMatch(pureEmit.stdout, /CoreFoundation|CFRunLoop/);
+  // The object file links CoreFoundation itself: a C consumer of a static
+  // library whose scope waits on main for a worker needs no framework flag.
+  const library = resolve(directory, "main-run-loop-library");
+  mkdirSync(library, { recursive: true });
+  writeFileSync(resolve(library, "answer.h"), "static inline int answer_value(void) { return 42; }\n");
+  writeFileSync(resolve(library, "library.zs"), [
+    'import native from "./answer.h";', 'import { TaskScope } from "std/async";', 'import { thread } from "std/thread";',
+    "@abi(c)", "export function z_lib_answer(): i32 {", "  const tasks = new TaskScope();",
+    "  tasks.schedule(thread.main, async move (): void => {",
+    "    const worker = thread.spawn((): i32 => native.answer_value());",
+    "    const answer = await worker;", "    if (answer != 42) return;", "  });",
+    "  return native.answer_value();", "}", "",
+  ].join("\n"));
+  writeFileSync(resolve(library, "z.json"), JSON.stringify({ target: { kind: "static-library", name: "answers", entry: "library.zs" } }));
+  const libraryBuild = spawnSync(driver, ["build", library], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(libraryBuild.status, 0, libraryBuild.stderr);
+  const consumer = resolve(library, "consumer.c");
+  writeFileSync(consumer, [
+    '#include "answers.h"', "#include <stddef.h>", "int main(void) {",
+    "  if (answers_runtime_initialize(NULL) != ANSWERS_RUNTIME_OK) return 1;",
+    "  const int answer = z_lib_answer();",
+    "  if (answers_runtime_shutdown() != ANSWERS_RUNTIME_OK) return 2;",
+    "  return answer == 42 ? 0 : 3;", "}", "",
+  ].join("\n"));
+  const consumerProgram = resolve(library, "consumer");
+  const consumerBuild = spawnSync("clang", ["-Wall", "-Wextra", "-Werror", "-I", resolve(library, "build"), consumer,
+    resolve(library, "build/libanswers.a"), "-o", consumerProgram], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(consumerBuild.status, 0, consumerBuild.stderr);
+  const consumerRun = spawnSync(consumerProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(consumerRun.status, 0, consumerRun.stderr || String(consumerRun.signal));
+}, 600_000);
+
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   // `copy` of a class reference, an Option of one, a Weak, a function value,

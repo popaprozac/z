@@ -701,6 +701,21 @@ whose `main` is async: that `main` drives main's executor itself, and a loop it
 runs is inside one of its polls, so native `z` wakes no host loop for it. Using
 either function gives the program a main executor.
 
+When no host loop owns the main thread, Z waits for its own work there. On
+macOS, in a program that imports foreign code (C, Objective-C, or Swift),
+native `z` waits in the main run loop (`CFRunLoopRunInMode` in the default
+mode) rather than on a condition variable or a sleep, so main-queue blocks,
+main-run-loop timers, and delegates scheduled on main's run loop run while
+main waits: a completion handler the main queue runs can send the value a
+plain `async function main` awaits. Each wake of an executor made on main also
+signals a run-loop source, which ends the wait, and a pending delay bounds it.
+The loop runs only when no task is mid-poll on main, so nothing it runs nests
+inside a Z task; a wait inside one waits as before. The program still exits
+when `main` returns, whatever main-queue work is left. A program with no
+foreign imports cannot queue main-queue work, and it waits as before. Windows
+(a plain async `main` does not pump the thread's message queue) and Linux are
+unchanged.
+
 These are runtime adapters behind the same `thread.main` semantics, not
 source-language forks.
 

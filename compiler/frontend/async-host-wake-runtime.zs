@@ -16,8 +16,11 @@ export function hostWakePlatforms(): String {
 // Windows through a message-only window that every message loop dispatches
 // to, Linux through one descriptor a loop watches before calling
 // thread.drainMain().
-export function asyncHostWakeRuntime(timers: boolean, hops: boolean): String {
+export function asyncHostWakeRuntime(timers: boolean, hops: boolean, runLoop: boolean): String {
   let output = TextBuffer();
+  // Only an executor made on main has a wake on Apple, and main may be
+  // waiting for it in its run loop.
+  const runLoopSignal = runLoop ? "  if (wake != NULL) z_stage1_main_run_loop_signal();\n" : "";
   output.append(`
 #if ${hostWakePlatforms()}
 #if defined(__linux__)
@@ -136,7 +139,7 @@ static void z_stage1_async_host_destroy(Z_AsyncExecutor *executor) {
 // signal, and a running one drains everything queued before it.
 static void z_stage1_async_host_signal(Z_AsyncExecutor *executor) {
   Z_AsyncHostWake *wake = executor->host_wake;
-  if (wake == NULL || !wake->enabled || wake->scheduled) return;
+${runLoopSignal}  if (wake == NULL || !wake->enabled || wake->scheduled) return;
   wake->scheduled = true;
   dispatch_async_f(dispatch_get_main_queue(), z_stage1_async_host_retain(wake), z_stage1_async_host_perform);
 }

@@ -52,7 +52,7 @@ import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from 
 import { channelHandleDefinitions, channelRuntimeDeclarations, channelRuntimeDefinitions } from "./channel-runtime.zs";
 import { taskScopeJoinRuntime } from "./task-scope-join-runtime.zs";
 import { asyncHostWakeRuntime, hostWakePlatforms } from "./async-host-wake-runtime.zs";
-import { asyncExecutorWaitRuntime } from "./async-executor-wait-runtime.zs";
+import { asyncExecutorWaitRuntime, mainRunLoopWaitRuntime } from "./async-executor-wait-runtime.zs";
 
 function labelsContain(in labels: Array<String>, in candidate: String): boolean {
   for (const label of labels) {
@@ -19871,6 +19871,13 @@ function appendTaskScopeScheduleHelpers(
   }
 }
 
+// Foreign code can put work on Apple's main queue or main run loop, so in a
+// program that imports any, main's executor waits for work in that loop.
+function programWaitsInMainRunLoop(in program: LoweredProgram): boolean {
+  return program.foreignHeaders.length > 0
+    && (programUsesMainDelay(program) || programUsesAsyncExternalCompletion(program));
+}
+
 function appendAsyncCallableRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -19891,16 +19898,18 @@ function appendAsyncCallableRuntime(
   if (usesHop) required = true;
   if (programUsesAsyncThreadAwait(program)) required = true;
   if (!required) return;
+  const runLoop = programWaitsInMainRunLoop(program);
+  if (runLoop) output.append(mainRunLoopWaitRuntime());
   if (usesDelay) {
     output.append("static __attribute__((unused)) uint64_t z_stage1_async_now_ms(void) {\n#if defined(_WIN32)\n  return (uint64_t)GetTickCount64();\n#else\n  struct timespec now;\n  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) abort();\n  return (uint64_t)now.tv_sec * UINT64_C(1000) + (uint64_t)now.tv_nsec / UINT64_C(1000000);\n#endif\n}\n\n");
     output.append("static __attribute__((unused)) void z_stage1_async_os_sleep_ms(uint64_t milliseconds) {\n#if defined(_WIN32)\n  while (milliseconds > UINT32_MAX) { Sleep(UINT32_MAX); milliseconds -= UINT32_MAX; }\n  Sleep((DWORD)milliseconds);\n#else\n  while (milliseconds > 0) {\n    const uint64_t chunk = milliseconds > UINT64_C(86400000) ? UINT64_C(86400000) : milliseconds;\n    struct timespec remaining = { .tv_sec = (time_t)(chunk / UINT64_C(1000)), .tv_nsec = (long)((chunk % UINT64_C(1000)) * UINT64_C(1000000)) };\n    while (nanosleep(&remaining, &remaining) == -1) { if (errno != EINTR) abort(); }\n    milliseconds -= chunk;\n  }\n#endif\n}\n\n");
     output.append("static __attribute__((unused)) void z_stage1_async_remove_timer(Z_AsyncTask *task) {\n  if (task == NULL || !task->timer_scheduled) return;\n  if (task->executor == NULL) abort();\n  Z_AsyncTask **link = &task->executor->timers;\n  while (*link != NULL && *link != task) link = &(*link)->timer_next;\n  if (*link == NULL) abort();\n  *link = task->timer_next;\n  task->timer_scheduled = false;\n  task->timer_next = NULL;\n}\n\n");
   }
   if (usesExternalCompletion) {
-    output.append(asyncHostWakeRuntime(usesDelay, usesHop));
+    output.append(asyncHostWakeRuntime(usesDelay, usesHop, runLoop));
     output.append("static void z_stage1_async_external_lock(Z_AsyncExecutor *executor) {\n#if defined(_WIN32)\n  EnterCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_lock(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n");
     output.append("static void z_stage1_async_external_unlock(Z_AsyncExecutor *executor) {\n#if defined(_WIN32)\n  LeaveCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_unlock(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n");
-    output.append(asyncExecutorWaitRuntime(usesDelay, usesHop));
+    output.append(asyncExecutorWaitRuntime(usesDelay, usesHop, runLoop));
     output.append(`static __attribute__((unused)) void z_stage1_async_executor_init_external(Z_AsyncExecutor *executor) {\n  if (executor == NULL) abort();\n  executor->external_completions = NULL;\n  executor->active_external_callbacks = 0;\n${usesHop ? "  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  executor->cancellations = NULL;\n" : ""}#if defined(_WIN32)\n  InitializeCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_init(&executor->external_mutex, NULL) != 0) abort();\n#endif\n  z_stage1_async_init_condition(executor);\n  z_stage1_async_host_init(executor);\n}\n\n`);
     output.append(`static __attribute__((unused)) void z_stage1_async_executor_destroy_external(Z_AsyncExecutor *executor) {\n  if (executor == NULL || executor->external_completions != NULL || executor->active_external_callbacks != 0) abort();\n${usesHop ? "  if (executor->posted_head != NULL || executor->cancellations != NULL) abort();\n" : ""}  z_stage1_async_host_destroy(executor);\n#if defined(_WIN32)\n  DeleteCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_cond_destroy(&executor->external_condition) != 0) abort();\n  if (pthread_mutex_destroy(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n`);
     output.append("static void z_stage1_async_begin_external_completion(Z_AsyncTask *task) {\n  if (task == NULL || task->executor == NULL || task->external_completion) abort();\n  task->external_completion = true;\n  z_stage1_async_external_lock(task->executor);\n  task->executor->active_external_callbacks += 1;\n  z_stage1_async_external_unlock(task->executor);\n}\n\n");
@@ -20042,7 +20051,12 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   if (usesDelay) {
     output.append("static __attribute__((unused)) void z_stage1_async_schedule_delay(Z_AsyncTask *task, uint64_t milliseconds) {\n  if (task == NULL || task->executor == NULL || task->queued || task->completed) abort();\n  z_stage1_async_remove_timer(task);\n  const uint64_t now = z_stage1_async_now_ms();\n  task->wake_at_ms = milliseconds > UINT64_MAX - now ? UINT64_MAX : now + milliseconds;\n  task->timer_scheduled = true;\n  Z_AsyncTask **link = &task->executor->timers;\n  while (*link != NULL && (*link)->wake_at_ms <= task->wake_at_ms) link = &(*link)->timer_next;\n  task->timer_next = *link;\n  *link = task;\n}\n\n");
     output.append("static __attribute__((unused)) void z_stage1_async_release_timers(Z_AsyncExecutor *executor) {\n  if (executor == NULL) abort();\n  const uint64_t now = z_stage1_async_now_ms();\n  while (executor->timers != NULL && executor->timers->wake_at_ms <= now) {\n    Z_AsyncTask *task = executor->timers;\n    executor->timers = task->timer_next;\n    task->timer_scheduled = false;\n    task->timer_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n}\n\n");
-    output.append("static __attribute__((unused)) void z_stage1_async_wait_for_timer(Z_AsyncExecutor *executor) {\n  if (executor == NULL || executor->timers == NULL) abort();\n  const uint64_t now = z_stage1_async_now_ms();\n  if (executor->timers->wake_at_ms > now) z_stage1_async_os_sleep_ms(executor->timers->wake_at_ms - now);\n  z_stage1_async_release_timers(executor);\n}\n\n");
+    output.append("static __attribute__((unused)) void z_stage1_async_wait_for_timer(Z_AsyncExecutor *executor) {\n  if (executor == NULL || executor->timers == NULL) abort();\n");
+    if (runLoop) {
+      // Until the timer is due, or a callback the loop ran queued work.
+      output.append("#if defined(__APPLE__)\n  if (z_stage1_main_run_loop_waits_here()) {\n    uint64_t now = z_stage1_async_now_ms();\n    while (executor->head == NULL && executor->timers != NULL && executor->timers->wake_at_ms > now) {\n      z_stage1_main_run_loop_enter();\n      z_stage1_main_run_loop_wait((double)(executor->timers->wake_at_ms - now) / 1000.0);\n      now = z_stage1_async_now_ms();\n    }\n    z_stage1_async_release_timers(executor);\n    return;\n  }\n#endif\n");
+    }
+    output.append("  const uint64_t now = z_stage1_async_now_ms();\n  if (executor->timers->wake_at_ms > now) z_stage1_async_os_sleep_ms(executor->timers->wake_at_ms - now);\n  z_stage1_async_release_timers(executor);\n}\n\n");
   }
   output.append("static __attribute__((unused)) void z_stage1_async_remove_queued(Z_AsyncTask *task) {\n");
   output.append("  if (task == NULL || !task->queued) return;\n");
@@ -20087,7 +20101,9 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
     output.append("    z_stage1_current_executor = executor;\n");
   }
   if (usesHop) output.append("    const bool main_poll = executor == z_stage1_main_executor;\n    if (main_poll) z_stage1_main_executor_polls += 1;\n");
+  if (runLoop) output.append("#if defined(__APPLE__)\n    z_stage1_async_poll_depth += 1;\n#endif\n");
   output.append("    task->poll(task);\n");
+  if (runLoop) output.append("#if defined(__APPLE__)\n    z_stage1_async_poll_depth -= 1;\n#endif\n");
   if (usesHop) output.append("    if (main_poll) z_stage1_main_executor_polls -= 1;\n");
   if (usesHop && usesExternalCompletion) {
     output.append(`#if ${hostWakePlatforms()}\n    if (main_poll && z_stage1_main_executor_polls == 0) z_stage1_async_host_resume(executor);\n#endif\n`);
@@ -32837,6 +32853,11 @@ function emitLoweredC(
   }
   if (usesSleep || usesMainDelay) {
     output.append("#include <time.h>\n");
+  }
+  if (programWaitsInMainRunLoop(program)) {
+    // The object file asks the linker for CoreFoundation, so a hand-linked
+    // program or a static library's consumer needs no framework flag.
+    output.append("#if defined(__APPLE__)\n#include <CoreFoundation/CoreFoundation.h>\n#include <pthread.h>\n__asm__(\".linker_option \\\"-framework\\\", \\\"CoreFoundation\\\"\");\n#endif\n");
   }
   if (usesReplace) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#endif\n");
