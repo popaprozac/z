@@ -38,12 +38,14 @@ async function activate(context) {
       diagnostics.set(uri, values);
     });
     nextClient.onNotification("window/logMessage", (params) => output.appendLine(params.message));
+    nextClient.onRequest("window/workDoneProgress/create", () => null);
+    nextClient.onNotification("$/progress", (params) => nextClient.showProgress(params));
 
     try {
       const initializeResult = await nextClient.request("initialize", {
         processId: process.pid,
         rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() || null,
-        capabilities: {},
+        capabilities: { window: { workDoneProgress: true } },
       });
       const legend = initializeResult?.capabilities?.semanticTokensProvider?.legend;
       if (legend) registerSemanticTokensProvider(legend);
@@ -205,6 +207,8 @@ class RpcClient {
     this.nextId = 1;
     this.pending = new Map();
     this.notifications = new Map();
+    this.requests = new Map();
+    this.progress = new Map();
     process.stdout.on("data", (chunk) => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
       this.readMessages();
@@ -230,6 +234,23 @@ class RpcClient {
     this.notifications.set(method, callback);
   }
 
+  onRequest(method, callback) {
+    this.requests.set(method, callback);
+  }
+
+  // Server-created work done progress shows in the status bar until it ends.
+  showProgress({ token, value }) {
+    if (value.kind === "begin") {
+      let end;
+      const ended = new Promise((resolve) => { end = resolve; });
+      this.progress.set(token, end);
+      void vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: value.title }, () => ended);
+    } else if (value.kind === "end") {
+      this.progress.get(token)?.();
+      this.progress.delete(token);
+    }
+  }
+
   readMessages() {
     while (true) {
       const headerEnd = this.buffer.indexOf("\r\n\r\n");
@@ -245,7 +266,12 @@ class RpcClient {
       if (this.buffer.length < bodyStart + bodyLength) return;
       const message = JSON.parse(this.buffer.subarray(bodyStart, bodyStart + bodyLength).toString("utf8"));
       this.buffer = this.buffer.subarray(bodyStart + bodyLength);
-      if (message.id !== undefined) {
+      if (message.id !== undefined && message.method) {
+        const handler = this.requests.get(message.method);
+        this.write(handler
+          ? { jsonrpc: "2.0", id: message.id, result: handler(message.params) }
+          : { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Unhandled request ${message.method}` } });
+      } else if (message.id !== undefined) {
         const pending = this.pending.get(message.id);
         this.pending.delete(message.id);
         if (message.error) pending?.reject(new Error(message.error.message));
@@ -265,6 +291,8 @@ class RpcClient {
     if (!this.process.killed) this.process.kill();
     for (const pending of this.pending.values()) pending.reject(new Error("Z language server stopped"));
     this.pending.clear();
+    for (const end of this.progress.values()) end();
+    this.progress.clear();
   }
 }
 

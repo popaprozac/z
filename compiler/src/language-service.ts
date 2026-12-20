@@ -7122,6 +7122,9 @@ function syntacticSemanticTokens(source: string, fileName: string): { readonly d
       classify(token.location.offset, "property", 6);
       continue;
     }
+    // A member's kind depends on its receiver's type, which only a successful
+    // analysis knows.
+    if (previous?.kind === "dot") continue;
     if (fieldOffsets.has(token.location.offset)) {
       classify(token.location.offset, "property", 1 | (readonlyFields.has(token.location.offset) ? 2 : 0));
       continue;
@@ -7190,15 +7193,8 @@ function syntacticSemanticTokens(source: string, fileName: string): { readonly d
       classify(token.location.offset, previous.kind === "class" ? "class" : previous.kind === "trait" ? "interface" : previous.kind === "enum" ? "enum" : "type", 1);
       continue;
     }
-    if (previous?.kind === "dot") {
-      classify(token.location.offset, next?.kind === "leftParen" ? "method" : "property");
-      continue;
-    }
-    if (next?.kind === "leftParen") {
-      classify(token.location.offset, "function");
-      continue;
-    }
-    if (/^[A-Z]/.test(token.text)) classify(token.location.offset, "type");
+    // Anything else is unresolved: no token leaves the grammar's color, where
+    // a kind guessed from the token's shape would override it wrongly.
   }
 
   if (fileName.endsWith(".zd")) {

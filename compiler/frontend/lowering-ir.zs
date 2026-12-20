@@ -11733,6 +11733,10 @@ function resolvedExpressionResolutionIndex(
   in tree: ExpressionTree,
   index: usize
 ): usize {
+  // A conditional starts where its condition does, so the record at that
+  // offset is the condition's: its type, or the module constant or foreign
+  // value it names. resolvedExpressionTypeName reads a conditional's arms.
+  if (tree.nodes[index].kind == ExpressionKind.conditionalExpression) return evidence.expressionResolutions.length;
   // A value-producing scope keeps its type under its own key, apart from
   // any expression that begins with it.
   const offset = tree.nodes[index].kind == ExpressionKind.asyncScopeExpression
@@ -21044,6 +21048,9 @@ function lowerExpressionNode(
           || target == "console.write"
           || target == "console.error"
           || target == "console.debug"
+          || target == "io.stdin.read"
+          || target == "io.stdout.write"
+          || target == "io.stdout.flush"
         ) standardTarget = move target;
       }
       none => {}
@@ -35946,6 +35953,18 @@ export function asyncFrameLocalRoots(
   return locals;
 }
 
+// `roots` and every statement under them. A closure's or a block helper's
+// statements are not among a statement's children: that callable owns their
+// locals and plans their cleanups itself.
+function collectStatementTree(
+  in statements: Array<LoweredStatement>, in roots: Array<usize>, inout found: Array<usize>
+): void {
+  for (const root of roots) {
+    found.push(root);
+    collectStatementTree(statements, statements[root].children, inout found);
+  }
+}
+
 function ensureMainFrameLocalLiveFlags(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -36647,11 +36666,7 @@ function lowerFunction(
   const rootLoopCleanups = Array<LoweredCleanup>();
   if (frameOwners) {
     let frameLocals = Array<usize>();
-    let index: usize = 0;
-    while (index < statements.length) {
-      frameLocals.push(index);
-      index = index + 1;
-    }
+    collectStatementTree(statements, planningRoots, inout frameLocals);
     ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals,
       inout statements, inout liveFlags);
   }
