@@ -74,8 +74,11 @@ async function ownedBackpressure(): i32 throws ChannelClosed<Job> {
 }
 
 // A close wakes the suspended send, which fails with the message it held.
+// The channel starts full, so the result does not depend on whether the
+// producer reached its send before the close.
 async function closeWakesSender(): i32 {
   const { sender, receiver } = Channel<i32>.bounded(1);
+  const filled = attempt await sender.send(18);
   const publishing = task publish(sender);
   await delay(1);
   sender.close();
@@ -84,7 +87,7 @@ async function closeWakesSender(): i32 {
     success => 1;
     failure(error) => {
       console.log(`closed send returned ${error.value}`);
-      select error.value - 22;
+      select error.value - 20;
     }
   };
 }
@@ -92,6 +95,7 @@ async function closeWakesSender(): i32 {
 // Cancelling the producer removes its suspended send from the channel.
 async function cancelRemovesSender(): i32 {
   const { sender, receiver } = Channel<i32>.bounded(1);
+  const filled = attempt await sender.send(20);
   const publishing = task publish(sender);
   await delay(1);
   await publishing.cancel();
