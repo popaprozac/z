@@ -159,7 +159,7 @@ function intrinsicStandardExports(in header: String): Array<String> {
 }
 
 function importsWholeStandardModule(in header: String): boolean {
-  return header == "std/console" || header == "std/fs" || header == "std/process"
+  return header == "std/console" || header == "std/fs" || header == "std/io" || header == "std/process"
     || header == "std/objc" || header == "std/embed" || header == "std/math";
 }
 

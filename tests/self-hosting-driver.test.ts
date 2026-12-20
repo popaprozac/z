@@ -3606,6 +3606,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     'import { Map, Set } from "std/collections";',
     'import { scheduler, TaskScope } from "std/async";',
     'import fs from "std/fs";',
+    'import io from "std/io";',
     'import json from "std/json";',
     "function main(): i32 { return 0; }",
     "",
