@@ -19,6 +19,8 @@ import {
   resolve,
   resolveForeignFunctionDeclarationStreams,
   rmSync,
+  semanticTokenModifiers,
+  semanticTokenTypes,
   spawn,
   spawnSync,
   statSync,
@@ -1746,6 +1748,27 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
+  // A stored async closure whose body is `try await f()` passes on f's typed
+  // error across the suspension, as a named async function does: directly,
+  // with a capture, and wrapping a generic function value (once an internal
+  // compiler error). Stage 0 refuses the escaping closures.
+  // Each owned error payload is released once, under the sanitizers.
+  const closureTryProgram = resolve(directory, "closure-try-await");
+  const closureTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-closure-try-await.zs"), closureTryProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureTryBuild.status, 0, closureTryBuild.stderr);
+  const sanitizedClosureTry = resolve(directory, "closure-try-await-sanitized");
+  const sanitizedClosureTryBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${closureTryProgram}.c`, "-o", sanitizedClosureTry,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedClosureTryBuild.status, 0, sanitizedClosureTryBuild.stderr);
+  for (const program of [closureTryProgram, sanitizedClosureTry]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "work failed\nran 1\nlabel refused\nlabel done\nnegative -3\ndoubled 8\n");
+  }
   // A block-bodied async closure in a local with a written type: uses of the
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.
@@ -1754,6 +1777,41 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   });
   assert.equal(annotatedClosureRun.status, 0, annotatedClosureRun.stderr);
   assert.equal(annotatedClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "kept\n");
+  // A generic body moves a value whose type is built from its type parameter
+  // for every type argument: an owning instance type moves, a copyable one
+  // copies (each copyable specialization once refused the move). Stage 0
+  // refuses the copyable ones.
+  const genericMoveRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-move-copyable.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericMoveRun.status, 0, genericMoveRun.stderr);
+  assert.equal(genericMoveRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "text 3 named 7 boxed 9 slotted\n4 maybe 5 reboxed 6 respread 8 listed\n");
+  // The moved binding stays moved for every type argument, and concrete code
+  // still cannot move a copyable value.
+  const genericMoveRejection = resolve(directory, "generic-move-rejection.zs");
+  for (const [lines, message] of [
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error: use of moved value "value"'],
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error: use of moved value "value"'],
+    [["struct Box<T> {", "  item: T;", "}", "function reboxed<T>(value: Box<T>): Box<T> {", "  const moved = move value;", "  const again = value;",
+      "  return moved;", "}", "function main(): i32 { const count = reboxed<usize>(Box<usize>({ item: 3 })); return 0; }"],
+      '6:17: error: use of moved value "value"'],
+    [["function main(): i32 {", "  const count: usize = 3;", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type usize has no unique ownership to move"],
+    [["function main(): i32 {", "  const count = Option<usize>.some(3);", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type Option<usize> has no unique ownership to move"],
+  ] as const) {
+    writeFileSync(genericMoveRejection, `${lines.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["check", genericMoveRejection], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${message}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${genericMoveRejection}:${message}`), rejection.stderr);
+  }
   // A field default is checked where it is declared, with no locals in
   // scope, as Stage 0 checks it.
   const fieldDefaultSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-field-default-calls.zs"), "utf8");
@@ -10738,6 +10796,168 @@ test("hovers and goes to annotated locals through z lsp", async () => {
     });
     assert.equal(target.result?.uri, uri);
     assert.deepEqual(target.result?.range.start, lspPosition(main, "i:", 1));
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+// Each token in LSP's relative encoding, with the text it covers.
+function decodedTokens(text: string, data: number[], legend: { tokenTypes: string[] }) {
+  const lines = text.split("\n");
+  const tokens: { text: string; type: string; modifiers: number }[] = [];
+  let line = 0;
+  let character = 0;
+  for (let index = 0; index < data.length; index += 5) {
+    character = data[index] === 0 ? character + data[index + 1] : data[index + 1];
+    line += data[index];
+    tokens.push({
+      text: lines[line]!.slice(character, character + data[index + 2]),
+      type: legend.tokenTypes[data[index + 3]]!,
+      modifiers: data[index + 4],
+    });
+  }
+  return tokens;
+}
+
+test("colors names from the native check through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-tokens"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-tokens"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-tokens"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "@thread(main) export trait View {",
+    "  function draw(): i32;",
+    "}",
+    "",
+    "export enum Mode {",
+    "  idle,",
+    "  busy,",
+    "}",
+    "",
+    "export struct Counter {",
+    "  count: i32;",
+    "",
+    "  function doubled(): i32 {",
+    "    return this.count * 2;",
+    "  }",
+    "}",
+    "",
+    "export function twice(value: i32): i32 {",
+    "  return value * 2;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  // Stage 0 rejects both the trait's attribute and this re-export.
+  writeFileSync(resolve(project, "index.zs"), 'export { twice, Counter, Mode, View } from "./shapes.zs";\n');
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import console from "std/console";',
+    'import { twice, Counter, Mode } from "./index.zs";',
+    "",
+    "function pick(mode: Mode): i32 {",
+    "  return match (mode) {",
+    "    idle => 0;",
+    "    busy => 1;",
+    "  };",
+    "}",
+    "",
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  let counter = Counter({ count: local });",
+    "  let seen = Array<i32>();",
+    "  seen.push(counter.doubled());",
+    "  console.log(`${counter.count}`);",
+    "  return pick(Mode.idle) + local - 42;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(stage0.status, 0, stage0.stdout);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    const legend = initialized.result.capabilities.semanticTokensProvider.legend;
+    // The editor registers one legend for either server.
+    assert.deepEqual(legend.tokenTypes, [...semanticTokenTypes]);
+    assert.deepEqual(legend.tokenModifiers, [...semanticTokenModifiers]);
+    const tokensOf = async (uri: string, text: string) => {
+      const response = await server.request("textDocument/semanticTokens/full", { textDocument: { uri } });
+      return decodedTokens(text, response.result.data, legend);
+    };
+    // `type/modifiers` of the `occurrence`th token covering `name`.
+    const classOf = (tokens: { text: string; type: string; modifiers: number }[], name: string, occurrence = 1) => {
+      const found = tokens.filter((token) => token.text === name)[occurrence - 1];
+      return found ? `${found.type}/${found.modifiers}` : "none";
+    };
+    const mainUri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: mainUri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    const colored = await tokensOf(mainUri, main);
+    assert.equal(classOf(colored, "console"), "namespace/4");
+    assert.equal(classOf(colored, "twice"), "function/0");
+    assert.equal(classOf(colored, "Counter"), "type/0");
+    assert.equal(classOf(colored, "Mode"), "enum/0");
+    assert.equal(classOf(colored, "pick"), "function/1");
+    assert.equal(classOf(colored, "mode"), "parameter/1");
+    assert.equal(classOf(colored, "mode", 2), "parameter/0");
+    assert.equal(classOf(colored, "i32"), "type/4");
+    assert.equal(classOf(colored, "idle"), "enumMember/0");
+    assert.equal(classOf(colored, "local"), "variable/3");
+    assert.equal(classOf(colored, "twice", 2), "function/0");
+    assert.equal(classOf(colored, "counter"), "variable/1");
+    assert.equal(classOf(colored, "count"), "property/0");
+    assert.equal(classOf(colored, "Array"), "type/4");
+    assert.equal(classOf(colored, "push"), "method/4");
+    assert.equal(classOf(colored, "doubled"), "method/0");
+    assert.equal(classOf(colored, "count", 2), "property/0");
+    assert.equal(classOf(colored, "idle", 2), "enumMember/0");
+    assert.equal(classOf(colored, "local", 3), "variable/2");
+    assert.equal(classOf(colored, "return"), "keyword/0");
+    // Declaration keywords keep their grammar scopes.
+    assert.equal(classOf(colored, "function"), "none");
+
+    const shapesUri = `file://${shapesPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: shapesUri, languageId: "z", version: 1, text: shapes } });
+    // Colors come from a finished check: the editor asks again once it publishes.
+    assert.deepEqual(await server.diagnosticsFor(shapesUri), []);
+    const declared = await tokensOf(shapesUri, shapes);
+    assert.equal(classOf(declared, "@"), "modifier/0");
+    assert.equal(classOf(declared, "thread"), "modifier/0");
+    assert.equal(classOf(declared, "main"), "property/6");
+    assert.equal(classOf(declared, "View"), "interface/1");
+    assert.equal(classOf(declared, "draw"), "method/1");
+    assert.equal(classOf(declared, "Mode"), "enum/1");
+    assert.equal(classOf(declared, "busy"), "enumMember/1");
+    assert.equal(classOf(declared, "Counter"), "type/1");
+    assert.equal(classOf(declared, "count"), "property/1");
+    assert.equal(classOf(declared, "doubled"), "method/1");
+    assert.equal(classOf(declared, "this"), "keyword/0");
+    assert.equal(classOf(declared, "count", 2), "property/0");
+    assert.equal(classOf(declared, "value"), "parameter/1");
+    assert.equal(classOf(declared, "value", 2), "parameter/0");
+
+    // While an edit fails to parse, names outside it keep their last colors,
+    // keywords come from the text, and the new names get none.
+    server.drain();
+    const broken = main.replace("  return pick(", "  const fresh = oops\n  return pick(");
+    server.notify("textDocument/didChange", {
+      textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: broken }],
+    });
+    assert.equal((await server.diagnosticsFor(mainUri)).length, 1);
+    const kept = await tokensOf(mainUri, broken);
+    assert.equal(classOf(kept, "fresh"), "none");
+    assert.equal(classOf(kept, "oops"), "none");
+    assert.equal(classOf(kept, "pick"), "function/1");
+    assert.equal(classOf(kept, "pick", 2), "function/0");
+    assert.equal(classOf(kept, "local", 3), "variable/2");
+    assert.equal(classOf(kept, "const", 2), "keyword/0");
+    assert.equal(kept.length, colored.length + 1);
     await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());

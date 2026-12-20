@@ -4,11 +4,12 @@ const { existsSync, realpathSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-// Stage 0's server (bun compiler/src/lsp.ts) completes and colors; the native
-// `z lsp` hovers, goes to definitions, and reports diagnostics. Without a
-// native server, Stage 0 does all of it.
+// Stage 0's server (bun compiler/src/lsp.ts) completes; the native `z lsp`
+// hovers, goes to definitions, reports diagnostics, and colors, when it offers
+// semantic tokens. Without a native server, Stage 0 does all of it.
 let client = null;
 let nativeClient = null;
+let nativeTokens = false;
 let restartTimer = null;
 let semanticTokensRegistration = null;
 let semanticLegendKey = null;
@@ -23,7 +24,9 @@ async function activate(context) {
   const compilerPath = vscode.workspace.getConfiguration("z").get("compilerPath", "");
   const output = vscode.window.createOutputChannel("Z Language Server");
   const diagnostics = vscode.languages.createDiagnosticCollection("z");
-  context.subscriptions.push(output, diagnostics);
+  // A finished native check can change what a name is, so colors are asked again.
+  const tokensChanged = new vscode.EventEmitter();
+  context.subscriptions.push(output, diagnostics, tokensChanged);
 
   function publishDiagnostics(params) {
     const uri = vscode.Uri.parse(params.uri);
@@ -96,10 +99,13 @@ async function activate(context) {
     });
     const nextClient = new RpcClient(child, output, "z lsp");
     nextClient.onNotification("textDocument/publishDiagnostics", (params) => {
-      if (nativeClient === nextClient) publishDiagnostics(params);
+      if (nativeClient !== nextClient) return;
+      publishDiagnostics(params);
+      if (nativeTokens) tokensChanged.fire();
     });
+    let initializeResult;
     try {
-      await Promise.race([
+      initializeResult = await Promise.race([
         nextClient.request("initialize", {
           processId: process.pid,
           rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() || null,
@@ -114,6 +120,9 @@ async function activate(context) {
       return;
     }
     nativeClient = nextClient;
+    const legend = initializeResult?.capabilities?.semanticTokensProvider?.legend;
+    nativeTokens = Boolean(legend);
+    if (legend) registerSemanticTokensProvider(legend);
     nextClient.notify("initialized", {});
     for (const document of vscode.workspace.textDocuments) {
       if (document.languageId === "z") didOpen(document, nextClient);
@@ -121,6 +130,8 @@ async function activate(context) {
     void nextClient.exited.then((code) => {
       if (nativeClient !== nextClient) return;
       nativeClient = null;
+      nativeTokens = false;
+      tokensChanged.fire();
       // Rejects requests still waiting on it.
       nextClient.dispose();
       diagnostics.clear();
@@ -131,7 +142,7 @@ async function activate(context) {
   }
 
   function reportNativeFallback(reason) {
-    const message = `Z: ${reason}. Hover, definitions, and diagnostics use the Stage 0 language server, which rejects some current Z syntax.`;
+    const message = `Z: ${reason}. Hover, definitions, diagnostics, and colors use the Stage 0 language server, which rejects some current Z syntax.`;
     output.appendLine(message);
     void vscode.window.showWarningMessage(message);
   }
@@ -263,8 +274,11 @@ async function activate(context) {
     semanticTokensRegistration?.dispose();
     semanticLegendKey = key;
     semanticTokensRegistration = vscode.languages.registerDocumentSemanticTokensProvider("z", {
+      onDidChangeSemanticTokens: tokensChanged.event,
       async provideDocumentSemanticTokens(document) {
-        const result = await client.request("textDocument/semanticTokens/full", {
+        // Stage 0 is asked only while no `z lsp` colors.
+        const target = nativeClient && nativeTokens ? nativeClient : client;
+        const result = await target.request("textDocument/semanticTokens/full", {
           textDocument: { uri: document.uri.toString() },
         });
         return new vscode.SemanticTokens(new Uint32Array(result?.data || []));

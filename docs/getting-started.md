@@ -515,7 +515,7 @@ descriptions, required-field diagnostics, and primitive shape validation.
 Definitions include Z modules plus imported project, SDK, and generated native
 headers when the toolchain reports a concrete declaration location.
 
-Hover, definitions, and diagnostics come from `z lsp`, the native compiler's
+Hover, definitions, diagnostics, and semantic highlighting come from `z lsp`, the native compiler's
 language server, which the extension starts from the `z.compilerPath` setting,
 then `z` on `PATH`, then the repository's `.z-cache/bootstrap/z`. `z lsp`
 checks the editor's unsaved text: once edits pause for 200 ms, it re-checks
@@ -524,9 +524,16 @@ has it, which may be an imported module. Hover shows a binding's checked type,
 or a declaration's signature with its attributes and the comment above it;
 definitions go to Z declarations in any module or package, and to `.zd`
 declarations of header imports. Both need the module's last check to succeed:
-while it has an error they answer nothing. Completion and semantic
-highlighting still come from Stage 0, so code that only the native compiler
-accepts can lose them. When `z lsp` cannot start, the extension says so once
+while it has an error they answer nothing. Highlighting colors each name by
+what the check resolved it to, with Stage 0's token legend: types, classes,
+traits, enums and their members, functions, methods, fields, parameters,
+locals, type parameters, namespaces, and compiler attributes. A name the check
+did not resolve gets no token, so the TextMate grammar colors it. While a file
+has an error, or before an edit's check finishes, keywords and attributes are
+colored from the text and names keep the last successful check's colors
+outside the text edited since; each finished check refreshes them. Completion
+still comes from Stage 0, so code that only the native compiler accepts can
+lose it. When `z lsp` cannot start, the extension says so once
 and Stage 0 answers everything: diagnostics then come from `z check` when a
 file opens or saves, or, without a native `z`, from the Stage 0 checker as you
 type. A `z check` can take several seconds: the status bar shows it while it
@@ -551,8 +558,8 @@ setting.
 Another LSP client can start either server directly:
 
 ```sh
-z lsp        # hover, definitions, and diagnostics
-bun run lsp  # Stage 0: completion and semantic highlighting, and the rest
+z lsp        # hover, definitions, diagnostics, and semantic highlighting
+bun run lsp  # Stage 0: completion, and the rest
 ```
 
 ## Where to continue

@@ -52,6 +52,7 @@ import {
   definition,
   diagnostics,
   hover,
+  semanticTokenModifiers,
   semanticTokens,
   semanticTokenTypes,
 } from "../../compiler/src/language-service.ts";
@@ -109,6 +110,7 @@ export {
   resolveForeignFunctionDeclarationStreams,
   rmSync,
   runWithBufferedStdoutOrSpill,
+  semanticTokenModifiers,
   semanticTokens,
   semanticTokenTypes,
   spawn,

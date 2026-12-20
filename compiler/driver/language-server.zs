@@ -7,17 +7,19 @@ import console from "std/console";
 import fs from "std/fs";
 import io from "std/io";
 import json from "std/json";
+import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
 import { parseForeignContracts } from "../frontend/foreign-contracts.zs";
+import { Token, TokenKind, keywordKind, tokenize } from "../frontend/lexer.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
 import { normalizedModulePath } from "../frontend/module-paths.zs";
-import { Parameter } from "../frontend/parser.zs";
+import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
 import { moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
-import { collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
+import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
 import {
   ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleSymbol, ModuleSymbolKind,
 } from "../frontend/semantic-model.zs";
-import { threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
+import { isIntrinsicTypeName, threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
 import {
   SourceCache, existingForeignContract, readSourceText, removeOverlay, setOverlay,
 } from "./foreign-project.zs";
@@ -94,6 +96,10 @@ struct OpenDocument {
   text: String;
   // A `.zd` contract: checked through the Z modules that import its header.
   contract: boolean;
+  // The tokens the last clean check classified, and the text they describe;
+  // while a check fails, those outside the edited span still apply.
+  tokenText: String = "";
+  tokens: Array<SemanticToken> = Array<SemanticToken>();
 }
 
 // The first error a check reports, on the file it names.
@@ -1862,8 +1868,1093 @@ function markDependentsStale(inout state: ServerState, in modulePath: String): v
 
 // --- requests ----------------------------------------------------------
 
+// --- semantic tokens ---------------------------------------------------
+
+// Stage 0's legend (compiler/src/language-service.ts), so the editor colors
+// either server's tokens alike.
+const TOKEN_NAMESPACE: usize = 0;
+const TOKEN_TYPE: usize = 1;
+const TOKEN_CLASS: usize = 2;
+const TOKEN_ENUM: usize = 3;
+const TOKEN_FUNCTION: usize = 4;
+const TOKEN_METHOD: usize = 5;
+const TOKEN_PROPERTY: usize = 6;
+const TOKEN_VARIABLE: usize = 7;
+const TOKEN_PARAMETER: usize = 8;
+const TOKEN_INTERFACE: usize = 9;
+const TOKEN_ENUM_MEMBER: usize = 10;
+const TOKEN_KEYWORD: usize = 11;
+const TOKEN_MODIFIER: usize = 12;
+const TOKEN_TYPE_PARAMETER: usize = 13;
+const NO_TOKEN: usize = 255;
+const NO_MODIFIERS: usize = 0;
+const DECLARATION: usize = 1;
+const READONLY: usize = 2;
+const DEFAULT_LIBRARY: usize = 4;
+
+struct TokenClass {
+  kind: usize;
+  modifiers: usize;
+}
+
+// A classified name: its first byte in the document, its length in bytes,
+// and its legend type and modifier bits.
+struct SemanticToken {
+  start: usize;
+  length: usize;
+  kind: usize;
+  modifiers: usize;
+}
+
+// One document's tokens and what is known of each so far.
+struct TokenTable {
+  tokens: Array<Token>;
+  starts: Array<usize>;
+  // The first token on or after each one-based line.
+  lineStarts: Array<usize>;
+  // The innermost bracket open around each token, or the token count.
+  enclosing: Array<usize>;
+  kinds: Array<usize>;
+  modifiers: Array<usize>;
+}
+
+function tokenClass(kind: usize, modifiers: usize): Option<TokenClass> {
+  return Option.some(TokenClass({ kind, modifiers }));
+}
+
+function tokenTable(in text: String, in tokens: Array<Token>): TokenTable {
+  let starts = Array<usize>();
+  let lineStarts = Array<usize>();
+  let enclosing = Array<usize>();
+  let open = Array<usize>();
+  let kinds = Array<usize>();
+  let modifiers = Array<usize>();
+  // The lexer counts offsets in UTF-16 units.
+  let byte: usize = 0;
+  let units: usize = 0;
+  let index: usize = 0;
+  while (index < tokens.length) {
+    while (units < tokens[index].offset && byte < text.byteLength) {
+      const lead = text.byteAt(byte);
+      units = units + utf16Units(lead);
+      byte = byte + utf8Length(lead);
+    }
+    starts.push(byte);
+    while (lineStarts.length <= tokens[index].line) {
+      lineStarts.push(index);
+    }
+    enclosing.push(open.length > 0 ? open[open.length - 1] : tokens.length);
+    const kind = tokens[index].kind;
+    if (kind == TokenKind.leftParen || kind == TokenKind.leftBrace || kind == TokenKind.leftBracket) {
+      open.push(index);
+    } else if (
+      (kind == TokenKind.rightParen || kind == TokenKind.rightBrace || kind == TokenKind.rightBracket)
+      && open.length > 0
+    ) {
+      open.pop();
+    }
+    kinds.push(NO_TOKEN);
+    modifiers.push(0);
+    index = index + 1;
+  }
+  return TokenTable({ tokens: copy tokens, starts, lineStarts, enclosing, kinds, modifiers });
+}
+
+function classify(inout table: TokenTable, index: usize, kind: usize, modifiers: usize): void {
+  if (table.kinds[index] != NO_TOKEN) return;
+  table.kinds[index] = kind;
+  table.modifiers[index] = modifiers;
+}
+
+// `@thread(main)`, `@abi(c, name: "f")`, `@raw(c)` and `@if(target.macos)`,
+// read as Stage 0 reads them: the attribute as a modifier, a thread as the
+// `thread.main` property it names, a language as a keyword, `name:` as a
+// label, and an `@if` fact as a property of `target`.
+function classifyAttributes(inout table: TokenTable): void {
+  let index: usize = 0;
+  while (index + 2 < table.tokens.length) {
+    const name = copy table.tokens[index + 1].text;
+    const attribute = name == "thread" || name == "abi" || name == "raw" || name == "if";
+    if (table.tokens[index].kind != TokenKind.at || table.tokens[index + 2].kind != TokenKind.leftParen || !attribute) {
+      index = index + 1;
+      continue;
+    }
+    classify(inout table, index, TOKEN_MODIFIER, 0);
+    classify(inout table, index + 1, TOKEN_MODIFIER, 0);
+    const line = table.tokens[index].line;
+    let depth: usize = 0;
+    let cursor = index + 2;
+    while (cursor < table.tokens.length && table.tokens[cursor].line == line) {
+      const kind = table.tokens[cursor].kind;
+      const text = copy table.tokens[cursor].text;
+      const next = cursor + 1 < table.tokens.length ? table.tokens[cursor + 1].kind : TokenKind.eof;
+      if (kind == TokenKind.leftParen) {
+        depth = depth + 1;
+      } else if (kind == TokenKind.rightParen) {
+        depth = depth - 1;
+        if (depth == 0) break;
+      } else if (name == "thread" && (text == "main" || text == "any")) {
+        classify(inout table, cursor, TOKEN_PROPERTY, READONLY + DEFAULT_LIBRARY);
+      } else if (name == "if" && text == "target" && next == TokenKind.dot) {
+        classify(inout table, cursor, TOKEN_NAMESPACE, DEFAULT_LIBRARY);
+      } else if (name == "if" && cursor >= 2 && table.tokens[cursor - 1].kind == TokenKind.dot
+        && table.tokens[cursor - 2].text == "target") {
+        classify(inout table, cursor, TOKEN_PROPERTY, READONLY + DEFAULT_LIBRARY);
+      } else if ((name == "raw" && (text == "c" || text == "cpp" || text == "objc")) || (name == "abi" && text == "c")) {
+        classify(inout table, cursor, TOKEN_KEYWORD, 0);
+      } else if (name == "abi" && text == "name" && next == TokenKind.colon) {
+        classify(inout table, cursor, TOKEN_PARAMETER, 0);
+      }
+      cursor = cursor + 1;
+    }
+    index = cursor;
+  }
+}
+
+function isDeclarationKeyword(in text: String): boolean {
+  return text == "function" || text == "struct" || text == "class" || text == "enum" || text == "trait"
+    || text == "constructor";
+}
+
+function isModifierKeyword(in text: String): boolean {
+  return text == "public" || text == "internal" || text == "private" || text == "readonly" || text == "static";
+}
+
+// `move (...)` before a closure's `=>`, return type or `throws`.
+function isCaptureList(in tokens: Array<Token>, index: usize): boolean {
+  let cursor = index + 2;
+  let depth: usize = 1;
+  while (cursor < tokens.length && depth > 0) {
+    if (tokens[cursor].kind == TokenKind.leftParen) depth = depth + 1;
+    if (tokens[cursor].kind == TokenKind.rightParen) depth = depth - 1;
+    cursor = cursor + 1;
+  }
+  if (cursor >= tokens.length) return false;
+  const after = tokens[cursor].kind;
+  return after == TokenKind.fatArrow || after == TokenKind.colon || after == TokenKind.throwsKeyword;
+}
+
+// Keywords as Stage 0 colors them: reserved words but the declaration ones,
+// which keep their grammar scopes; visibility and storage words as
+// modifiers; and identifiers their context makes keywords.
+function classifyKeywords(inout table: TokenTable): void {
+  let index: usize = 0;
+  while (index < table.tokens.length) {
+    const previous = index > 0 ? table.tokens[index - 1].kind : TokenKind.eof;
+    if (previous == TokenKind.dot) {
+      index = index + 1;
+      continue;
+    }
+    const text = copy table.tokens[index].text;
+    const next = index + 1 < table.tokens.length ? table.tokens[index + 1].kind : TokenKind.eof;
+    let nextText = "";
+    if (index + 1 < table.tokens.length) nextText = copy table.tokens[index + 1].text;
+    let previousText = "";
+    if (index > 0) previousText = copy table.tokens[index - 1].text;
+    if (table.tokens[index].kind != TokenKind.identifier) {
+      match (keywordKind(text)) {
+        some(_) => {
+          if (isModifierKeyword(text)) {
+            classify(inout table, index, TOKEN_MODIFIER, 0);
+          } else if (!isDeclarationKeyword(text) && text != "true" && text != "false" && text != "null") {
+            classify(inout table, index, TOKEN_KEYWORD, 0);
+          }
+        }
+        none => {}
+      }
+    } else if (text == "move" && next == TokenKind.leftParen && isCaptureList(table.tokens, index)) {
+      classify(inout table, index, TOKEN_MODIFIER, 0);
+    } else if (
+      text == "this"
+      || (text == "super" && next == TokenKind.dot)
+      || ((text == "copy" || text == "move" || text == "view") && (next == TokenKind.identifier || next == TokenKind.ellipsis))
+      || (text == "type" && next == TokenKind.identifier)
+      || (text == "test" && next == TokenKind.string)
+      || (text == "task" && next == TokenKind.identifier)
+      || (text == "on" && previousText == "task")
+      || (text == "raw" && (nextText == "c" || nextText == "cpp" || nextText == "objc"))
+      || ((text == "c" || text == "cpp" || text == "objc") && previousText == "raw")
+      || (text == "extends" && previous == TokenKind.identifier && next == TokenKind.identifier)
+      || (text == "override" && (next == TokenKind.functionKeyword || next == TokenKind.asyncKeyword || next == TokenKind.staticKeyword))
+      || (text == "declare" && nextText == "module")
+      || (text == "module" && previousText == "declare")
+      // A match's wildcard arm, or a discarded element of an array pattern.
+      || (text == "_" && next == TokenKind.fatArrow)
+      || (
+        text == "_"
+        && (next == TokenKind.comma || next == TokenKind.rightBracket)
+        && table.enclosing[index] < table.tokens.length
+        && table.tokens[table.enclosing[index]].kind == TokenKind.leftBracket
+      )
+    ) {
+      classify(inout table, index, TOKEN_KEYWORD, 0);
+    }
+    index = index + 1;
+  }
+}
+
+// The first unclassified identifier named `name` at or after a declaration's
+// line and column: the parser records where a declaration starts, which can
+// be its `export` or keyword.
+function classifyDeclared(inout table: TokenTable, line: usize, column: usize, in name: String, kind: usize, modifiers: usize): void {
+  if (line >= table.lineStarts.length) return;
+  let index = table.lineStarts[line];
+  while (index < table.tokens.length && table.tokens[index].line == line) {
+    if (
+      table.kinds[index] == NO_TOKEN
+      && table.tokens[index].kind == TokenKind.identifier
+      && table.tokens[index].column >= column
+      && table.tokens[index].text == name
+    ) {
+      table.kinds[index] = kind;
+      table.modifiers[index] = modifiers;
+      return;
+    }
+    index = index + 1;
+  }
+}
+
+function classifyParts(inout table: TokenTable, in parameters: Array<Parameter>, in typeParameters: Array<TypeParameter>): void {
+  for (const parameter of typeParameters) {
+    classifyDeclared(inout table, parameter.line, parameter.column, parameter.name, TOKEN_TYPE_PARAMETER, DECLARATION);
+  }
+  for (const parameter of parameters) {
+    // A method's receiver is the keyword `this`.
+    if (parameter.name == "this") continue;
+    classifyDeclared(inout table, parameter.line, parameter.column, parameter.name, TOKEN_PARAMETER, DECLARATION);
+  }
+}
+
+function symbolClass(in symbol: ModuleSymbol): Option<TokenClass> {
+  if (symbol.kind == ModuleSymbolKind.constantSymbol) return tokenClass(TOKEN_VARIABLE, READONLY);
+  if (symbol.kind == ModuleSymbolKind.functionSymbol) return tokenClass(TOKEN_FUNCTION, 0);
+  if (symbol.kind == ModuleSymbolKind.classSymbol) return tokenClass(TOKEN_CLASS, 0);
+  if (symbol.kind == ModuleSymbolKind.traitSymbol) return tokenClass(TOKEN_INTERFACE, 0);
+  if (symbol.kind == ModuleSymbolKind.enumSymbol) return tokenClass(TOKEN_ENUM, 0);
+  if (symbol.kind == ModuleSymbolKind.namespaceSymbol) return tokenClass(TOKEN_NAMESPACE, 0);
+  if (symbol.kind == ModuleSymbolKind.structSymbol || symbol.kind == ModuleSymbolKind.typeAliasSymbol) {
+    return tokenClass(TOKEN_TYPE, 0);
+  }
+  return Option<TokenClass>.none;
+}
+
+function isUppercase(in name: String): boolean {
+  return name.byteLength > 0 && name.byteAt(0) >= 65 && name.byteAt(0) <= 90;
+}
+
+// A std module or value imported by name: no Z module, header or signature
+// stands behind it.
+function isStandardValueImport(in symbol: ModuleSymbol): boolean {
+  const forwarded = match (in symbol.targetModule) {
+    some(_) => true;
+    none => false;
+  };
+  if (forwarded || symbol.kind != ModuleSymbolKind.importedSymbol || symbol.foreignHeader.byteLength > 0) return false;
+  const callable = match (in symbol.functionSignature) {
+    some(_) => true;
+    none => false;
+  };
+  const typed = match (in symbol.typeSignature) {
+    some(_) => true;
+    none => false;
+  };
+  return !callable && !typed && symbol.valueType.byteLength == 0 && !isUppercase(symbol.name);
+}
+
+// A name a module declares or imports, through imports and re-exports, or a
+// type the compiler provides.
+function moduleNameClass(in graph: ModuleGraph, moduleIndex: usize, in name: String): Option<TokenClass> {
+  const own = moduleSymbolIndex(graph.modules[moduleIndex], name);
+  if (own < graph.modules[moduleIndex].symbols.length) {
+    const symbol = view graph.modules[moduleIndex].symbols[own];
+    if (symbol.kind == ModuleSymbolKind.namespaceSymbol) {
+      return tokenClass(TOKEN_NAMESPACE, symbol.importedName.startsWith("std/") ? DEFAULT_LIBRARY : NO_MODIFIERS);
+    }
+    if (symbol.standardTypeName.byteLength > 0) return tokenClass(TOKEN_TYPE, DEFAULT_LIBRARY);
+    // A std or header import ends outside the program's Z modules.
+    const external = match (in symbol.targetModule) {
+      some(_) => false;
+      none => symbol.kind == ModuleSymbolKind.importedSymbol;
+    };
+    if (external) {
+      const bits = symbol.foreignHeader.byteLength == 0 ? DEFAULT_LIBRARY : NO_MODIFIERS;
+      match (in symbol.functionSignature) {
+        some(_) => return tokenClass(TOKEN_FUNCTION, bits);
+        none => {}
+      }
+      match (in symbol.typeSignature) {
+        some(_) => return tokenClass(TOKEN_TYPE, bits);
+        none => {}
+      }
+      if (symbol.valueType.byteLength > 0) return tokenClass(TOKEN_VARIABLE, READONLY + bits);
+      if (bits == DEFAULT_LIBRARY) {
+        // A std type, such as `TaskScope`, or module value, such as `thread`.
+        return tokenClass(isUppercase(name) ? TOKEN_TYPE : TOKEN_NAMESPACE, DEFAULT_LIBRARY);
+      }
+    }
+  }
+  match (declaredSymbol(graph, moduleIndex, name)) {
+    some(target) => {
+      const symbol = symbolAt(graph, target);
+      return symbolClass(symbol);
+    }
+    none => {}
+  }
+  if (
+    isIntrinsicTypeName(name) || name == "Array" || name == "Option" || name == "Result" || name == "Slice"
+    || name == "Task" || name == "Weak"
+  ) {
+    return tokenClass(TOKEN_TYPE, DEFAULT_LIBRARY);
+  }
+  return Option<TokenClass>.none;
+}
+
+// A field, method or variant a module's source declares on a type.
+function declaredMemberClass(in program: Program, in typeName: String, in memberName: String): Option<TokenClass> {
+  for (const aggregate of program.aggregates) {
+    if (aggregate.name != typeName) continue;
+    for (const field of aggregate.fields) {
+      if (field.name == memberName) return tokenClass(TOKEN_PROPERTY, field.readonlyField ? READONLY : NO_MODIFIERS);
+    }
+    for (const method of aggregate.methods) {
+      if (method.name == memberName) return tokenClass(TOKEN_METHOD, 0);
+    }
+  }
+  for (const declaredTrait of program.traits) {
+    if (declaredTrait.name != typeName) continue;
+    for (const method of declaredTrait.methods) {
+      if (method.name == memberName) return tokenClass(TOKEN_METHOD, 0);
+    }
+  }
+  for (const declaration of program.enums) {
+    if (declaration.name != typeName) continue;
+    for (const variant of declaration.variants) {
+      if (variant.name == memberName) return tokenClass(TOKEN_ENUM_MEMBER, 0);
+    }
+  }
+  return Option<TokenClass>.none;
+}
+
+// A member of the type a name refers to in a module: in its source, or in the
+// signature its header gives it.
+function typeMemberClass(in project: NativeProject, moduleIndex: usize, in typeName: String, in memberName: String): Option<TokenClass> {
+  match (declaredSymbol(project.graph, moduleIndex, typeName)) {
+    some(target) => {
+      const declared = symbolAt(project.graph, target);
+      match (declaredMemberClass(project.modules[target.moduleIndex].program, declared.name, memberName)) {
+        some(found) => return Option.some(found);
+        none => {}
+      }
+      match (in declared.typeSignature) {
+        some(signature) => {
+          for (const field of signature.fields) {
+            if (field.name == memberName) return tokenClass(TOKEN_PROPERTY, 0);
+          }
+          for (const method of signature.methods) {
+            if (method.name == memberName) return tokenClass(TOKEN_METHOD, 0);
+          }
+          for (const variant of signature.variants) {
+            if (variant.name == memberName) return tokenClass(TOKEN_ENUM_MEMBER, 0);
+          }
+        }
+        none => {}
+      }
+    }
+    none => {}
+  }
+  return Option<TokenClass>.none;
+}
+
+// The type whose method holds `offset`, for `this`.
+function enclosingTypeName(in project: NativeProject, moduleIndex: usize, offset: usize): String {
+  const start = enclosingFunctionStart(project, moduleIndex, offset);
+  for (const aggregate of project.modules[moduleIndex].program.aggregates) {
+    for (const method of aggregate.methods) {
+      if (method.offset == start) return copy aggregate.name;
+    }
+  }
+  return "";
+}
+
+function namesTypeParameter(in parameters: Array<TypeParameter>, in name: String): boolean {
+  for (const parameter of parameters) {
+    if (parameter.name == name) return true;
+  }
+  return false;
+}
+
+// Whether `name` is a type parameter of the function, method or type that
+// holds `offset`.
+function isTypeParameterAt(in project: NativeProject, moduleIndex: usize, offset: usize, in name: String): boolean {
+  const program = view project.modules[moduleIndex].program;
+  const start = enclosingFunctionStart(project, moduleIndex, offset);
+  for (const declared of program.functions) {
+    if (declared.offset == start && namesTypeParameter(declared.typeParameters, name)) return true;
+  }
+  // The top-level declaration that starts latest before `offset` holds it.
+  let latest = program.declarations.length;
+  let index: usize = 0;
+  while (index < program.declarations.length) {
+    const declaration = view program.declarations[index];
+    if (
+      declaration.offset <= offset
+      && (latest == program.declarations.length || declaration.offset > program.declarations[latest].offset)
+    ) {
+      latest = index;
+    }
+    index = index + 1;
+  }
+  if (latest == program.declarations.length) return false;
+  const holder = copy program.declarations[latest].name;
+  for (const aggregate of program.aggregates) {
+    if (aggregate.name != holder) continue;
+    if (namesTypeParameter(aggregate.typeParameters, name)) return true;
+    for (const method of aggregate.methods) {
+      if (method.offset == start && namesTypeParameter(method.typeParameters, name)) return true;
+    }
+  }
+  for (const declaredTrait of program.traits) {
+    if (declaredTrait.name != holder) continue;
+    if (namesTypeParameter(declaredTrait.typeParameters, name)) return true;
+    for (const method of declaredTrait.methods) {
+      if (method.offset == start && namesTypeParameter(method.typeParameters, name)) return true;
+    }
+  }
+  return false;
+}
+
+function isStandardVariant(in name: String): boolean {
+  return name == "some" || name == "none" || name == "success" || name == "failure";
+}
+
+// Whether a Z enum anywhere in the program declares a variant of this name.
+function declaresVariant(in project: NativeProject, in name: String): boolean {
+  for (const module of project.modules) {
+    for (const declaration of module.program.enums) {
+      for (const variant of declaration.variants) {
+        if (variant.name == name) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// A match pattern's variant: `name =>` or `name(...) =>`.
+function isArmVariant(in tokens: Array<Token>, index: usize): boolean {
+  if (index + 1 >= tokens.length) return false;
+  if (tokens[index + 1].kind == TokenKind.fatArrow) return true;
+  if (tokens[index + 1].kind != TokenKind.leftParen) return false;
+  let cursor = index + 2;
+  let depth: usize = 1;
+  while (cursor < tokens.length && depth > 0) {
+    if (tokens[cursor].kind == TokenKind.leftParen) depth = depth + 1;
+    if (tokens[cursor].kind == TokenKind.rightParen) depth = depth - 1;
+    cursor = cursor + 1;
+  }
+  return cursor < tokens.length && tokens[cursor].kind == TokenKind.fatArrow;
+}
+
+// `name:` opening a field of a struct literal, as in `Point({ x: 1 })`.
+function isFieldKey(in table: TokenTable, index: usize): boolean {
+  if (index == 0 || index + 1 >= table.tokens.length || table.tokens[index + 1].kind != TokenKind.colon) return false;
+  const previous = table.tokens[index - 1].kind;
+  if (previous != TokenKind.leftBrace && previous != TokenKind.comma) return false;
+  const open = table.enclosing[index];
+  if (open == 0 || open >= table.tokens.length || table.tokens[open].kind != TokenKind.leftBrace) return false;
+  const before = table.tokens[open - 1].kind;
+  return before == TokenKind.leftParen || before == TokenKind.comma || before == TokenKind.leftBracket
+    || before == TokenKind.equal || before == TokenKind.colon || before == TokenKind.returnKeyword
+    || before == TokenKind.question || before == TokenKind.questionQuestion;
+}
+
+// A member of a std module: a function it calls, a type, or a value it
+// provides, such as `thread.main` or `io.stdout`.
+function standardMemberClass(in name: String, in callKind: String, objectiveC: boolean): Option<TokenClass> {
+  if (callKind.byteLength > 0) return tokenClass(TOKEN_FUNCTION, DEFAULT_LIBRARY);
+  if (isUppercase(name)) return tokenClass(objectiveC ? TOKEN_CLASS : TOKEN_TYPE, DEFAULT_LIBRARY);
+  return tokenClass(TOKEN_PROPERTY, READONLY + DEFAULT_LIBRARY);
+}
+
+// A member after `.`: of a namespace's module, of a type the receiver names,
+// or of the receiver's checked type.
+function memberClass(
+  in project: NativeProject,
+  moduleIndex: usize,
+  in tokens: Array<Token>,
+  index: usize,
+  in word: Word,
+  in callKind: String
+): Option<TokenClass> {
+  // `Option<T>.none` names its member on `Option`.
+  let receiverIndex: usize = 0;
+  if (index >= 2) receiverIndex = index - 2;
+  if (index >= 2 && tokens[receiverIndex].kind == TokenKind.greater) {
+    let depth: usize = 0;
+    let cursor = receiverIndex + 1;
+    while (cursor > 0) {
+      cursor = cursor - 1;
+      if (tokens[cursor].kind == TokenKind.greater) depth = depth + 1;
+      if (tokens[cursor].kind == TokenKind.less) {
+        depth = depth - 1;
+        if (depth == 0) break;
+      }
+    }
+    if (cursor > 0 && depth == 0) receiverIndex = cursor - 1;
+  }
+  if (index < 2 || tokens[receiverIndex].kind != TokenKind.identifier) {
+    if (callKind == "method" || callKind == "staticMethod") return tokenClass(TOKEN_METHOD, 0);
+    if (callKind == "standard") return tokenClass(TOKEN_FUNCTION, DEFAULT_LIBRARY);
+    if (callKind == "intrinsic") return tokenClass(TOKEN_METHOD, DEFAULT_LIBRARY);
+    return Option<TokenClass>.none;
+  }
+  const graph = view project.graph;
+  const receiver = Word({
+    text: copy tokens[receiverIndex].text,
+    startByte: 0,
+    endByte: tokens[receiverIndex].text.byteLength,
+    offset: tokens[receiverIndex].offset,
+    line: tokens[receiverIndex].line,
+    column: tokens[receiverIndex].column,
+  });
+  const own = moduleSymbolIndex(graph.modules[moduleIndex], receiver.text);
+  if (own < graph.modules[moduleIndex].symbols.length && isStandardValueImport(graph.modules[moduleIndex].symbols[own])) {
+    return standardMemberClass(word.text, callKind, false);
+  }
+  if (
+    own < graph.modules[moduleIndex].symbols.length
+    && graph.modules[moduleIndex].symbols[own].kind == ModuleSymbolKind.namespaceSymbol
+  ) {
+    match (in graph.modules[moduleIndex].symbols[own].targetModule) {
+      some(target) => {
+        match (declaredSymbol(graph, target, word.text)) {
+          some(declared) => {
+            const symbol = symbolAt(graph, declared);
+            return symbolClass(symbol);
+          }
+          none => return Option<TokenClass>.none;
+        }
+      }
+      none => {
+        const namespace = view graph.modules[moduleIndex].symbols[own];
+        if (!namespace.importedName.startsWith("std/")) {
+          // A header's function; its other members are not recorded by name.
+          if (callKind == "foreign" || callKind == "function") return tokenClass(TOKEN_FUNCTION, 0);
+          return Option<TokenClass>.none;
+        }
+        return standardMemberClass(word.text, callKind, namespace.importedName == "std/objc");
+      }
+    }
+  }
+  if ((receiver.text == "Option" || receiver.text == "Result") && isStandardVariant(word.text)) {
+    return tokenClass(TOKEN_ENUM_MEMBER, DEFAULT_LIBRARY);
+  }
+  if (callKind == "standard") return tokenClass(TOKEN_FUNCTION, DEFAULT_LIBRARY);
+  if (callKind == "intrinsic") return tokenClass(TOKEN_METHOD, DEFAULT_LIBRARY);
+  if (callKind == "function" || callKind == "foreign") return tokenClass(TOKEN_FUNCTION, 0);
+  match (typeMemberClass(project, moduleIndex, receiver.text, word.text)) {
+    some(found) => return Option.some(found);
+    none => {}
+  }
+  const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  let ownerType = "";
+  match (evidence.expressionResolutionIndices.get(receiver.offset)) {
+    some(found) => {
+      const at: usize = found;
+      const resolution = view evidence.expressionResolutions[at];
+      for (const identity of resolution.typeIdentities) {
+        if (identity.targetModuleIndex >= graph.modules.length) continue;
+        if (identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length) continue;
+        const typeSymbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
+        match (declaredMemberClass(project.modules[identity.targetModuleIndex].program, typeSymbol.name, word.text)) {
+          some(member) => return Option.some(member);
+          none => {}
+        }
+      }
+      ownerType = copy resolution.typeName;
+    }
+    none => {}
+  }
+  if (ownerType.byteLength == 0 && receiver.text == "this") {
+    ownerType = enclosingTypeName(project, moduleIndex, receiver.offset);
+  }
+  if (ownerType.byteLength == 0) {
+    match (localName(project, moduleIndex, receiver)) {
+      some(local) => ownerType = copy local.typeName;
+      none => {}
+    }
+  }
+  if (ownerType.byteLength == 0) {
+    if (callKind == "method" || callKind == "staticMethod") return tokenClass(TOKEN_METHOD, 0);
+    return Option<TokenClass>.none;
+  }
+  const owner = namedType(ownerType);
+  match (typeMemberClass(project, moduleIndex, owner, word.text)) {
+    some(found) => return Option.some(found);
+    none => {}
+  }
+  if (
+    (word.text == "length" && collectionHasLength(ownerType))
+    || (word.text == "capacity" && collectionHasCapacity(ownerType))
+    || (word.text == "byteLength" && owner == "String")
+  ) {
+    return tokenClass(TOKEN_PROPERTY, READONLY + DEFAULT_LIBRARY);
+  }
+  // A method the compiler provides on Array, String, Map, a number, ...
+  match (collectionMethodSignature(ownerType, word.text)) {
+    some(_) => return tokenClass(TOKEN_METHOD, DEFAULT_LIBRARY);
+    none => {}
+  }
+  if (callKind == "method" || callKind == "staticMethod") return tokenClass(TOKEN_METHOD, 0);
+  return Option<TokenClass>.none;
+}
+
+// What a name the check resolved is, as hover resolves it; none when the
+// check recorded nothing for it.
+function nameClass(
+  in project: NativeProject,
+  moduleIndex: usize,
+  in table: TokenTable,
+  in bindingIndices: Map<usize, usize>,
+  index: usize,
+  in word: Word
+): Option<TokenClass> {
+  const graph = view project.graph;
+  const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  let callKind = "";
+  if (index + 1 < table.tokens.length && table.tokens[index + 1].kind == TokenKind.leftParen) {
+    match (evidence.callResolutionIndices.get(table.tokens[index + 1].offset)) {
+      some(found) => {
+        const at: usize = found;
+        callKind = copy evidence.callResolutions[at].kind;
+      }
+      none => {}
+    }
+  }
+  if (index > 0 && table.tokens[index - 1].kind == TokenKind.dot) {
+    return memberClass(project, moduleIndex, table.tokens, index, word, callKind);
+  }
+  if (isFieldKey(table, index)) return tokenClass(TOKEN_PROPERTY, 0);
+  match (bindingIndices.get(word.offset)) {
+    some(found) => {
+      const at: usize = found;
+      if (evidence.bindingResolutions[at].name == word.text) {
+        return tokenClass(TOKEN_VARIABLE, evidence.bindingResolutions[at].mutableBinding ? DECLARATION : DECLARATION + READONLY);
+      }
+    }
+    none => {}
+  }
+  if (index > 0 && table.tokens[index - 1].kind == TokenKind.letKeyword) return tokenClass(TOKEN_VARIABLE, DECLARATION);
+  if (index > 0 && table.tokens[index - 1].kind == TokenKind.constKeyword) {
+    return tokenClass(TOKEN_VARIABLE, DECLARATION + READONLY);
+  }
+  match (localName(project, moduleIndex, word)) {
+    some(local) => {
+      if (local.keyword.byteLength == 0) return tokenClass(TOKEN_PARAMETER, 0);
+      return tokenClass(TOKEN_VARIABLE, local.keyword == "const" ? READONLY : NO_MODIFIERS);
+    }
+    none => {}
+  }
+  // The check passed, so a name used in an expression resolved; one followed
+  // by `:` is a label or key instead.
+  if (index + 1 >= table.tokens.length || table.tokens[index + 1].kind != TokenKind.colon) {
+    match (declaredLocalClass(table, index, enclosingFunctionStart(project, moduleIndex, word.offset))) {
+      some(found) => return Option.some(found);
+      none => {}
+    }
+  }
+  if (isTypeParameterAt(project, moduleIndex, word.offset, word.text)) return tokenClass(TOKEN_TYPE_PARAMETER, 0);
+  if (isArmVariant(table.tokens, index)) {
+    if (isStandardVariant(word.text)) return tokenClass(TOKEN_ENUM_MEMBER, DEFAULT_LIBRARY);
+    if (declaresVariant(project, word.text)) return tokenClass(TOKEN_ENUM_MEMBER, 0);
+  }
+  match (moduleNameClass(graph, moduleIndex, word.text)) {
+    some(found) => return Option.some(found);
+    none => {}
+  }
+  if (callKind == "function" || callKind == "foreign") return tokenClass(TOKEN_FUNCTION, 0);
+  return Option<TokenClass>.none;
+}
+
+// Whether the parenthesized list opening at `open` is a closure's or a
+// function type's parameters: `(...) =>`, or `(...): Type =>`.
+function isCallableParameterList(in tokens: Array<Token>, open: usize): boolean {
+  let cursor = open + 1;
+  let depth: usize = 1;
+  while (cursor < tokens.length && depth > 0) {
+    if (tokens[cursor].kind == TokenKind.leftParen) depth = depth + 1;
+    if (tokens[cursor].kind == TokenKind.rightParen) depth = depth - 1;
+    cursor = cursor + 1;
+  }
+  if (cursor >= tokens.length) return false;
+  if (tokens[cursor].kind == TokenKind.fatArrow) return true;
+  if (tokens[cursor].kind != TokenKind.colon) return false;
+  // A return type, then the arrow before any body, statement end or list end.
+  depth = 0;
+  while (cursor < tokens.length) {
+    const kind = tokens[cursor].kind;
+    if (kind == TokenKind.fatArrow && depth == 0) return true;
+    if (kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.less) depth = depth + 1;
+    if ((kind == TokenKind.rightParen || kind == TokenKind.rightBracket || kind == TokenKind.greater) && depth > 0) {
+      depth = depth - 1;
+    } else if (kind == TokenKind.rightParen || kind == TokenKind.rightBracket) {
+      return false;
+    }
+    if (kind == TokenKind.leftBrace || kind == TokenKind.semicolon || (kind == TokenKind.comma && depth == 0)) return false;
+    cursor = cursor + 1;
+  }
+  return false;
+}
+
+// The parameters of closures and function types, `(in value: T) => ...`,
+// which the parse tree keeps inside expressions and types.
+function classifyCallableParameters(inout table: TokenTable): void {
+  let index: usize = 1;
+  while (index + 1 < table.tokens.length) {
+    const open = table.enclosing[index];
+    if (
+      table.kinds[index] == NO_TOKEN
+      && table.tokens[index].kind == TokenKind.identifier
+      && table.tokens[index + 1].kind == TokenKind.colon
+      && open < table.tokens.length
+      && table.tokens[open].kind == TokenKind.leftParen
+      && isCallableParameterList(table.tokens, open)
+    ) {
+      classify(inout table, index, TOKEN_PARAMETER, DECLARATION);
+    }
+    index = index + 1;
+  }
+}
+
+// A name no evidence records: the nearest earlier local or parameter
+// declared with its name in the same function, from the tokens.
+// shortcut: annotated `let`/`const` locals record no binding evidence, so this
+// reads declarations from the tokens and, like localName, misses shadowing
+// across sibling blocks; record those bindings in the resolver to drop it.
+function declaredLocalClass(in table: TokenTable, index: usize, functionStart: usize): Option<TokenClass> {
+  let cursor = index;
+  while (cursor > 0 && table.tokens[cursor - 1].offset >= functionStart) {
+    cursor = cursor - 1;
+    if (table.tokens[cursor].text != table.tokens[index].text) continue;
+    if ((table.modifiers[cursor] & DECLARATION) == 0) continue;
+    if (table.kinds[cursor] == TOKEN_VARIABLE) return tokenClass(TOKEN_VARIABLE, table.modifiers[cursor] & READONLY);
+    if (table.kinds[cursor] == TOKEN_PARAMETER) return tokenClass(TOKEN_PARAMETER, NO_MODIFIERS);
+  }
+  return Option<TokenClass>.none;
+}
+
+// Declarations by their parse-tree positions; their kinds need no analysis.
+function classifyDeclarations(inout table: TokenTable, in project: NativeProject, moduleIndex: usize): void {
+  const program = view project.modules[moduleIndex].program;
+  for (const declared of program.functions) {
+    classifyDeclared(inout table, declared.line, declared.column, declared.name, TOKEN_FUNCTION, DECLARATION);
+    classifyParts(inout table, declared.parameters, declared.typeParameters);
+  }
+  for (const aggregate of program.aggregates) {
+    const kind = aggregate.kind == DeclarationKind.classDeclaration ? TOKEN_CLASS : TOKEN_TYPE;
+    classifyDeclared(inout table, aggregate.line, aggregate.column, aggregate.name, kind, DECLARATION);
+    for (const parameter of aggregate.typeParameters) {
+      classifyDeclared(inout table, parameter.line, parameter.column, parameter.name, TOKEN_TYPE_PARAMETER, DECLARATION);
+    }
+    for (const field of aggregate.fields) {
+      classifyDeclared(inout table, field.line, field.column, field.name, TOKEN_PROPERTY, field.readonlyField ? DECLARATION + READONLY : DECLARATION);
+    }
+    for (const method of aggregate.methods) {
+      classifyDeclared(inout table, method.line, method.column, method.name, TOKEN_METHOD, DECLARATION);
+      classifyParts(inout table, method.parameters, method.typeParameters);
+    }
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        const noTypeParameters = Array<TypeParameter>();
+        classifyParts(inout table, initializer.parameters, noTypeParameters);
+      }
+      none => {}
+    }
+  }
+  for (const declaredTrait of program.traits) {
+    classifyDeclared(inout table, declaredTrait.line, declaredTrait.column, declaredTrait.name, TOKEN_INTERFACE, DECLARATION);
+    for (const parameter of declaredTrait.typeParameters) {
+      classifyDeclared(inout table, parameter.line, parameter.column, parameter.name, TOKEN_TYPE_PARAMETER, DECLARATION);
+    }
+    for (const method of declaredTrait.methods) {
+      classifyDeclared(inout table, method.line, method.column, method.name, TOKEN_METHOD, DECLARATION);
+      classifyParts(inout table, method.parameters, method.typeParameters);
+    }
+  }
+  for (const declaration of program.enums) {
+    classifyDeclared(inout table, declaration.line, declaration.column, declaration.name, TOKEN_ENUM, DECLARATION);
+    for (const variant of declaration.variants) {
+      classifyDeclared(inout table, variant.line, variant.column, variant.name, TOKEN_ENUM_MEMBER, DECLARATION);
+    }
+  }
+  for (const alias of program.typeAliases) {
+    classifyDeclared(inout table, alias.line, alias.column, alias.name, TOKEN_TYPE, DECLARATION);
+  }
+  for (const constant of program.constants) {
+    classifyDeclared(inout table, constant.line, constant.column, constant.name, TOKEN_VARIABLE, DECLARATION + READONLY);
+  }
+  // The `?` of an optional field, `name?: Type`.
+  let marker: usize = 1;
+  while (marker + 1 < table.tokens.length) {
+    if (
+      table.tokens[marker].kind == TokenKind.question
+      && table.tokens[marker + 1].kind == TokenKind.colon
+      && table.kinds[marker - 1] == TOKEN_PROPERTY
+      && (table.modifiers[marker - 1] & DECLARATION) != 0
+    ) {
+      classify(inout table, marker, TOKEN_KEYWORD, 0);
+    }
+    marker = marker + 1;
+  }
+  // An imported name is what it ends at.
+  for (const declaration of program.imports) {
+    for (const binding of declaration.bindings) {
+      match (moduleNameClass(project.graph, moduleIndex, binding.localName)) {
+        some(found) => {
+          classifyDeclared(inout table, binding.line, binding.column, binding.importedName, found.kind, found.modifiers);
+          if (binding.localName != binding.importedName) {
+            classifyDeclared(inout table, binding.line, binding.column, binding.localName, found.kind, found.modifiers);
+          }
+        }
+        none => {}
+      }
+    }
+  }
+  for (const declaration of program.reexports) {
+    for (const binding of declaration.bindings) {
+      match (moduleNameClass(project.graph, moduleIndex, binding.localName)) {
+        some(found) => {
+          classifyDeclared(inout table, binding.line, binding.column, binding.importedName, found.kind, found.modifiers);
+          if (binding.localName != binding.importedName) {
+            classifyDeclared(inout table, binding.line, binding.column, binding.localName, found.kind, found.modifiers);
+          }
+        }
+        none => {}
+      }
+    }
+  }
+}
+
+// A `.zd` declares what its header gives: color its top-level names.
+function classifyContractDeclarations(inout table: TokenTable): void {
+  let index: usize = 1;
+  while (index < table.tokens.length) {
+    if (table.tokens[index].kind == TokenKind.identifier && table.enclosing[index] == table.tokens.length) {
+      const before = table.tokens[index - 1].kind;
+      if (before == TokenKind.functionKeyword) classify(inout table, index, TOKEN_FUNCTION, DECLARATION);
+      if (before == TokenKind.structKeyword) classify(inout table, index, TOKEN_TYPE, DECLARATION);
+      if (before == TokenKind.classKeyword) classify(inout table, index, TOKEN_CLASS, DECLARATION);
+      if (before == TokenKind.enumKeyword) classify(inout table, index, TOKEN_ENUM, DECLARATION);
+      if (before == TokenKind.traitKeyword) classify(inout table, index, TOKEN_INTERFACE, DECLARATION);
+    }
+    index = index + 1;
+  }
+}
+
+function classifiedOf(in table: TokenTable): Array<SemanticToken> {
+  let classified = Array<SemanticToken>();
+  let index: usize = 0;
+  while (index < table.tokens.length) {
+    if (table.kinds[index] != NO_TOKEN) {
+      classified.push(SemanticToken({
+        start: table.starts[index],
+        length: table.tokens[index].text.byteLength,
+        kind: table.kinds[index],
+        modifiers: table.modifiers[index],
+      }));
+    }
+    index = index + 1;
+  }
+  return classified;
+}
+
+// Classifies a document's names from a clean check that read it: its own
+// module's check, else any; false when none holds it.
+function classifyChecked(in state: ServerState, at: usize, inout table: TokenTable): boolean {
+  const document = view state.documents[at];
+  let order = Array<usize>();
+  const own = entryIndex(state, document.path);
+  if (own < state.entries.length) order.push(own);
+  let index: usize = 0;
+  while (index < state.entries.length) {
+    if (index != own) order.push(index);
+    index = index + 1;
+  }
+  for (const entry of order) {
+    match (in state.entries[entry].project) {
+      some(project) => {
+        match (moduleIndexForPath(project.graph, document.modulePath)) {
+          some(moduleIndex) => {
+            classifyDeclarations(inout table, project, moduleIndex);
+            classifyCallableParameters(inout table);
+            const evidence = view project.graph.modules[moduleIndex].semanticEvidence;
+            let bindingIndices = Map<usize, usize>();
+            let binding: usize = 0;
+            while (binding < evidence.bindingResolutions.length) {
+              const offset = evidence.bindingResolutions[binding].offset;
+              if (!bindingIndices.has(offset)) bindingIndices.set(offset, binding);
+              binding = binding + 1;
+            }
+            let token: usize = 0;
+            while (token < table.tokens.length) {
+              const named = table.tokens[token].kind == TokenKind.identifier
+                || (token > 0 && table.tokens[token - 1].kind == TokenKind.dot);
+              if (table.kinds[token] == NO_TOKEN && named) {
+                const word = Word({
+                  text: copy table.tokens[token].text,
+                  startByte: table.starts[token],
+                  endByte: table.starts[token] + table.tokens[token].text.byteLength,
+                  offset: table.tokens[token].offset,
+                  line: table.tokens[token].line,
+                  column: table.tokens[token].column,
+                });
+                match (nameClass(project, moduleIndex, table, bindingIndices, token, word)) {
+                  some(found) => {
+                    table.kinds[token] = found.kind;
+                    table.modifiers[token] = found.modifiers;
+                  }
+                  none => {}
+                }
+              }
+              token = token + 1;
+            }
+            return true;
+          }
+          none => {}
+        }
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
+// Two token lists in document order as one; at a shared start, the first's.
+function mergedTokens(in first: Array<SemanticToken>, in second: Array<SemanticToken>): Array<SemanticToken> {
+  let merged = Array<SemanticToken>();
+  let left: usize = 0;
+  let right: usize = 0;
+  while (left < first.length || right < second.length) {
+    if (right >= second.length || (left < first.length && first[left].start <= second[right].start)) {
+      if (right < second.length && second[right].start == first[left].start) right = right + 1;
+      merged.push(copy first[left]);
+      left = left + 1;
+    } else {
+      merged.push(copy second[right]);
+      right = right + 1;
+    }
+  }
+  return merged;
+}
+
+// The tokens of an earlier text that lie outside the span an edit changed,
+// moved to where they now are. A token touching the span is dropped: the
+// edit may have changed the name itself.
+function keptTokens(in earlier: String, in text: String, in tokens: Array<SemanticToken>): Array<SemanticToken> {
+  const shorter = earlier.byteLength < text.byteLength ? earlier.byteLength : text.byteLength;
+  let prefix: usize = 0;
+  while (prefix < shorter && earlier.byteAt(prefix) == text.byteAt(prefix)) {
+    prefix = prefix + 1;
+  }
+  let suffix: usize = 0;
+  while (
+    suffix < shorter - prefix
+    && earlier.byteAt(earlier.byteLength - 1 - suffix) == text.byteAt(text.byteLength - 1 - suffix)
+  ) {
+    suffix = suffix + 1;
+  }
+  const changedEnd = earlier.byteLength - suffix;
+  let kept = Array<SemanticToken>();
+  for (const token of tokens) {
+    if (token.start + token.length < prefix) {
+      kept.push(copy token);
+    } else if (token.start > changedEnd) {
+      kept.push(SemanticToken({
+        start: token.start + text.byteLength - earlier.byteLength,
+        length: token.length,
+        kind: token.kind,
+        modifiers: token.modifiers,
+      }));
+    }
+  }
+  return kept;
+}
+
+// LSP's relative encoding: line and UTF-16 start deltas, length, type, bits.
+function encodedTokens(in text: String, in tokens: Array<SemanticToken>): String {
+  let output = TextBuffer();
+  output.append("{\"data\":[");
+  let byte: usize = 0;
+  let line: usize = 0;
+  let column: usize = 0;
+  let previousLine: usize = 0;
+  let previousColumn: usize = 0;
+  let first = true;
+  for (const token of tokens) {
+    while (byte < token.start && byte < text.byteLength) {
+      const lead = text.byteAt(byte);
+      if (lead == 10) {
+        line = line + 1;
+        column = 0;
+        byte = byte + 1;
+      } else {
+        column = column + utf16Units(lead);
+        byte = byte + utf8Length(lead);
+      }
+    }
+    if (!first) output.append(",");
+    first = false;
+    const deltaColumn = line == previousLine ? column - previousColumn : column;
+    output.append(`${line - previousLine},${deltaColumn},${token.length},${token.kind},${token.modifiers}`);
+    previousLine = line;
+    previousColumn = column;
+  }
+  output.append("]}");
+  return output.finish();
+}
+
+// A document's tokens, without waiting for a check: from the last clean check
+// when it is current, else the keywords and attributes of the text with the
+// last clean tokens outside what was edited since. Each finished check
+// publishes diagnostics, after which the editor asks again.
+function semanticTokensResult(inout state: ServerState, in body: String): String throws String {
+  const message = match (attempt json.decode<LspCloseMessage>(body)) {
+    success(decoded) => decoded;
+    failure(error) => throw `semantic tokens request: ${error.message}`;
+  };
+  const at = documentIndex(state, message.params.textDocument.uri);
+  if (at >= state.documents.length) return "{\"data\":[]}";
+  const text = copy state.documents[at].text;
+  let fresh = Array<SemanticToken>();
+  const lexed = attempt tokenize(text);
+  match (lexed) {
+    success(tokens) => {
+      let table = tokenTable(text, tokens);
+      classifyAttributes(inout table);
+      classifyKeywords(inout table);
+      let checked = false;
+      if (state.documents[at].contract) {
+        classifyContractDeclarations(inout table);
+        checked = true;
+      } else if (!hasStaleEntries(state)) {
+        checked = classifyChecked(state, at, inout table);
+      }
+      fresh = classifiedOf(table);
+      if (checked) {
+        const result = encodedTokens(text, fresh);
+        state.documents[at].tokenText = copy text;
+        state.documents[at].tokens = fresh;
+        return result;
+      }
+    }
+    failure(_) => {}
+  }
+  const kept = keptTokens(state.documents[at].tokenText, text, state.documents[at].tokens);
+  const merged = mergedTokens(fresh, kept);
+  return encodedTokens(text, merged);
+}
+
 function initializeResult(): String {
-  return "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true},\"serverInfo\":{\"name\":\"z lsp\"}}";
+  return "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"interface\",\"enumMember\",\"keyword\",\"modifier\",\"typeParameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\"]},\"full\":true}},\"serverInfo\":{\"name\":\"z lsp\"}}";
 }
 
 function hoverResult(in answer: Answer, in word: Word): String {
@@ -2106,6 +3197,12 @@ function handleMessage(inout state: ServerState, in body: String): void throws S
     try closeDocument(inout state, body);
   } else if (method == "textDocument/hover" || method == "textDocument/definition") {
     const outcome = attempt positionResult(inout state, body, method == "textDocument/hover");
+    match (outcome) {
+      success(result) => try respond(id, result);
+      failure(error) => try respondError(id, -32603, error);
+    }
+  } else if (method == "textDocument/semanticTokens/full") {
+    const outcome = attempt semanticTokensResult(inout state, body);
     match (outcome) {
       success(result) => try respond(id, result);
       failure(error) => try respondError(id, -32603, error);
