@@ -13498,8 +13498,8 @@ function awaitedChannelPayload(
   };
 }
 
-// An async function that awaits a channel receive itself (outside closures)
-// runs in the general frame, which awaits the receive's leaf task.
+// An async function that awaits a channel operation itself (outside
+// closures) runs in the general frame, which awaits the operation's leaf task.
 function functionAwaitsChannel(
   in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
   in declaration: FunctionDeclaration
@@ -13536,13 +13536,33 @@ function treeAwaitsChannel(
   const node = view tree.nodes[index];
   if (node.kind == ExpressionKind.closureExpression) return false;
   if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1) {
-    const payload = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Receiver", "receive");
-    if (payload.byteLength > 0) return true;
+    const received = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Receiver", "receive");
+    const sent = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Sender", "send");
+    if (received.byteLength > 0 || sent.byteLength > 0) return true;
   }
   for (const child of node.children) {
     if (treeAwaitsChannel(program, importedTypes, evidence, tree, child)) return true;
   }
   return false;
+}
+
+// `sender.send(x)` as a channel send leaf: the endpoint, then the message the
+// leaf takes ownership of.
+function lowerChannelSend(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, call: usize, in payloadName: String, kind: LoweredExpressionKind,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (tree.nodes[call].children.length != 2) throw "native channel send lowering expects one message";
+  const payload = try lowerModuleTypeName(program, importedTypes, payloadName);
+  const endpoint = try lowerExpression(program, importedTypes, evidence, tree,
+    tree.nodes[tree.nodes[call].children[0]].children[0], inout output);
+  const input = tree.nodes[call].children[1];
+  let message = try lowerExpressionExpected(program, importedTypes, evidence, tree, input, payloadName, inout output);
+  message = wrapOwnedStorageType(program, importedTypes, tree, input, payload, message, inout output);
+  const senderType = intrinsicChannelType("Sender", payload);
+  return pushExpression(inout output, kind, senderType.name, Array<usize>(endpoint, message),
+    Array<String>("channel-send"));
 }
 
 function evidenceResolvedExpressionTypeName(
@@ -16295,6 +16315,12 @@ function lowerExpressionNode(
       || tree.nodes[taskInput].children.length == 0
     ) throw "native callable task lowering requires a direct call";
     const callableInput = tree.nodes[taskInput].children[0];
+    // `task sender.send(x)` starts the send leaf an await would.
+    const spawnedSendPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Sender", "send");
+    if (spawnedSendPayload.byteLength > 0) {
+      return try lowerChannelSend(program, importedTypes, evidence, tree, taskInput, spawnedSendPayload,
+        LoweredExpressionKind.asyncFunctionTask, inout output);
+    }
     // `task f(args)` of a named async function starts the same child an
     // `await f(args)` would, without joining it.
     const taskResolution = resolvedCallResolutionIndex(evidence, tree, taskInput);
@@ -16505,6 +16531,12 @@ function lowerExpressionNode(
             Array<usize>(stream), Array<String>("generator-next"));
         }
       }
+    }
+    // `await sender.send(x)` starts the channel's send leaf, which owns x.
+    const sentPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Sender", "send");
+    if (sentPayload.byteLength > 0) {
+      return try lowerChannelSend(program, importedTypes, evidence, tree, taskInput, sentPayload,
+        LoweredExpressionKind.asyncFunctionAwait, inout output);
     }
     // `await receiver.receive()` starts the channel's receive leaf.
     const receivedPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Receiver", "receive");
@@ -24207,7 +24239,8 @@ function directThrowingCallResult(
       const receiver = tree.nodes[callee].children[0];
       match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiver)) {
         some(name) => match (genericTypeShape(name)) {
-          some(shape) => if ((channelTypeKind(program, shape.base) == "SyncSender"
+          some(shape) => if ((channelTypeKind(program, shape.base) == "Sender"
+            || channelTypeKind(program, shape.base) == "SyncSender"
             || channelTypeKind(program, shape.base) == "OneshotSender") && shape.arguments.length == 1) {
             return try intrinsicResultDeclaration(program, importedTypes, `Result<void, ChannelClosed<${shape.arguments[0]}>>`);
           }

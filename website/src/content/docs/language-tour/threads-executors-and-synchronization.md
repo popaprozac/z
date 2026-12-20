@@ -409,13 +409,14 @@ async function main(): i32 throws ChannelClosed<Job> {
 
 The returned endpoints intentionally have different authority. `Sender<T>` is
 shareable between producers; `Receiver<T>` is unique. A full bounded channel
-suspends `send` without blocking the executor. An empty open channel suspends
+suspends `send` without blocking the executor, and waiting sends take freed
+slots in the order they started waiting. An empty open channel suspends
 `receive`. Closing wakes waiters, drains buffered messages normally, and then
 produces `Option.none`.
 
 If closure wins a send race, `ChannelClosed<T>` preserves the unsent owner in
 `error.value`. Cancellation unregisters a suspended waiter before destroying
-its task frame.
+its task frame; a cancelled waiting send destroys its message.
 
 Native threads can opt into blocking access explicitly:
 
@@ -426,6 +427,9 @@ const syncReceiver = receiver.sync(); // consumes the unique async receiver
 try syncSender.send(move job);
 const next = syncReceiver.receive();
 ```
+
+Blocked synchronous sends take freed slots in the order they started waiting,
+in the same line as waiting async sends.
 
 A synchronous callback, such as an Objective-C completion block, should not
 block on a `SyncSender<T>`. To hand one value to an awaiting task, it sends

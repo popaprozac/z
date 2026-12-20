@@ -1669,6 +1669,12 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // and receives on main that a worker's synchronous sends and close wake.
     "tests/fixtures/native-async-channel-receive.zs",
     "tests/fixtures/native-async-channel-thread-wake.zs",
+    // `await sender.send(x)` and `task sender.send(x)`: backpressure, owned
+    // messages, close and receiver drop returning the waiting messages,
+    // cancellation, and sends a worker's blocking receives wake.
+    "tests/fixtures/native-async-channel-send.zs",
+    "tests/fixtures/native-async-channel-send-thread.zs",
+    "examples/async/channels.zs",
     // A nullable is non-null after an `if` whose null branch returns, or
     // breaks or continues: alone, ending a block, or in both branches.
     "tests/fixtures/native-narrow-after-loop-exit.zs",
@@ -2367,15 +2373,15 @@ test("awaits channel receives natively", () => {
   const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
   assert.equal(harnessRun.status, 0, harnessRun.stderr);
   assert.equal(harnessRun.stdout, "1 then 2\n");
-  const header = 'import { Channel, Receiver, Sender } from "std/channel";\n';
+  const header = 'import { Channel, ChannelClosed, Receiver, Sender } from "std/channel";\n';
   const cases: [string, string][] = [
     // Stage 0's check: one receive at a time on the unique endpoint.
     ["async function read(receiver: Receiver<i32>): void {\n  const pending = task receiver.receive();\n  await pending;\n}\n",
       ":3:40: error[Z0710]: a unique Receiver.receive operation must be awaited directly in the first channel tier"],
-    ["async function write(sender: Sender<i32>): void {\n  const sent = attempt await sender.send(1);\n}\n",
-      ":3:41: error[Z0700]: native asynchronous Sender.send is not available yet"],
     ["async function read(receiver: Receiver<i32>): void {\n  const reading = async move (): Option<i32> => await receiver.receive();\n}\n",
       ":3:71: error[Z0700]: native `await receiver.receive()` cannot run in an expression-bodied closure yet"],
+    ["async function write(sender: Sender<i32>): void {\n  const writing = async move (): Result<void, ChannelClosed<i32>> => attempt await sender.send(1);\n}\n",
+      ":3:95: error[Z0700]: native `await sender.send(value)` cannot run in an expression-bodied closure yet"],
   ];
   cases.forEach(([source, expected], position) => {
     const input = resolve(directory, `channel-receive-boundary-${position}.zs`);
@@ -2413,6 +2419,94 @@ test("awaits channel receives natively", () => {
       assert.equal(run.status, 0, `${executable}: ${run.stderr || run.signal}`);
       assert.equal(run.stdout, "answer 42\nrun returned\n");
     }
+  }
+}, 600_000);
+
+test("awaits channel sends natively", () => {
+  const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  const { directory, driver } = standaloneDriver();
+  // Native only: waiting sends, async or blocked synchronous ones, take freed
+  // slots in the order they waited, and a send cancelled after a slot was
+  // freed for it passes the slot to the next one. A spawned send keeps the
+  // channel open until it completes.
+  const orderRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-order.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(orderRun.status, 0, orderRun.stderr);
+  assert.equal(strip(orderRun.stdout), [
+    "received zero", "received one", "received two", "received three", "received four",
+    "received zero", "received two", "received none",
+    "received zero", "received blocked",
+    "received zero", "received sync", "received async",
+    "received zero", "received async", "received sync",
+    "received zero", "received one", "received none",
+    "received zero", "received none", "",
+  ].join("\n"));
+  // Producers and cancelled sends race a worker's blocking receives, the
+  // worker frees slots for sends main then cancels, and a worker's blocking
+  // sends wait in line with producers that keep the channel full.
+  const raceRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(raceRun.status, 0, raceRun.stderr);
+  assert.equal(strip(raceRun.stdout), [
+    "received 3000, total 4501500, failures 0", "after cancelled wakes received 400, cancelled values 0, failures 0",
+    "each blocking send waited behind at most the buffered value and one send per producer", "",
+  ].join("\n"));
+  // With no async sends at all, blocked synchronous sends still get freed
+  // slots in the order they started waiting: each thread starts only once the
+  // one before it is in the send queue.
+  const syncEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/self-host-channel-sync.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(syncEmit.status, 0, syncEmit.stderr);
+  const harness = resolve(directory, "channel-sync-send-order.c");
+  writeFileSync(harness, syncEmit.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "#include <sched.h>",
+    "static Z___z_Channel_SyncSender_i32 z_test_sender;",
+    "static void *z_test_send(void *value) {",
+    "  Z___z_Result_void___z_Channel_Closed_i32 sent = Z___z_Channel_SyncSender_i32_send(z_test_sender, (int32_t)(intptr_t)value);",
+    "  return sent.tag == Z___z_Result_void___z_Channel_Closed_i32Tag_success ? NULL : value;",
+    "}",
+    "static size_t z_test_waiting(Z_ChannelStorage_i32 *s) {",
+    "  size_t count = 0;",
+    "  z_channel_i32_lock(s);",
+    "  for (z_channel_i32_send_waiter *waiter = s->send_head; waiter != NULL; waiter = waiter->next) count += 1;",
+    "  z_channel_i32_unlock(s);",
+    "  return count;",
+    "}",
+    "int main(void) {",
+    "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(1);",
+    "  z_test_sender = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  Z___z_Channel_SyncSender_i32_send(z_test_sender, 0);",
+    "  pthread_t threads[3];",
+    "  for (intptr_t index = 0; index < 3; index += 1) {",
+    "    if (pthread_create(&threads[index], NULL, z_test_send, (void *)(index + 1)) != 0) abort();",
+    "    while (z_test_waiting(endpoints.sender.storage) < (size_t)(index + 1)) sched_yield();",
+    "  }",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  for (int index = 0; index < 4; index += 1) printf(\"%d\\n\", Z___z_Channel_SyncReceiver_i32_receive(receive).payload.some);",
+    "  for (int index = 0; index < 3; index += 1) {",
+    "    void *failed = NULL;",
+    "    if (pthread_join(threads[index], &failed) != 0 || failed != NULL) abort();",
+    "  }",
+    "  Z___z_Channel_SyncSender_i32_deinit(&z_test_sender);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  for (const sanitizer of ["address,undefined", "thread"]) {
+    const harnessProgram = resolve(directory, `channel-sync-send-order-${sanitizer.replace(",", "-")}`);
+    const harnessBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-pthread", `-fsanitize=${sanitizer}`, "-fno-sanitize-recover=all",
+      "-Wno-unused-function", harness, "-o", harnessProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+    const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(harnessRun.status, 0, harnessRun.stderr);
+    assert.equal(harnessRun.stdout, "0\n1\n2\n3\n");
   }
 }, 600_000);
 
