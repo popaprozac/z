@@ -1684,6 +1684,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
   assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "number\nstring\nclass\nmethod number\nmethod class\n");
+  // A throwing async function's `return await f()`, where f does not throw,
+  // suspends on f and returns its value as the success: awaited directly, as
+  // a stored callable, beside a branch that propagates, and as a method (once
+  // C that clang rejected). Stage 0 has no synchronous TaskScope owner.
+  const tailSuccessRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-tail-success.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(tailSuccessRun.status, 0, tailSuccessRun.stderr);
+  assert.equal(tailSuccessRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "found 1\nnone\nmissing 0\nfound 2\nlabel 3\n");
   // An async frame awaits a function value held in a parameter or local,
   // generic or not. Stage 0 refuses named async function values here.
   const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {
