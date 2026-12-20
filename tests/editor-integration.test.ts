@@ -983,6 +983,9 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
     EventEmitter,
     SemanticTokensLegend: class { constructor(public tokenTypes: string[], public tokenModifiers: string[]) {} },
     SemanticTokens: class { constructor(public data: Uint32Array) {} },
+    // The extension builds these for every diagnostic a server publishes.
+    Range: class { constructor(public startLine: number, public startCharacter: number, public endLine: number, public endCharacter: number) {} },
+    Diagnostic: class { constructor(public range: unknown, public message: string, public severity: number) {} },
     RelativePattern: class {},
     Uri: { parse: (value: string) => ({ toString: () => value }) },
     CompletionItemKind: {},
