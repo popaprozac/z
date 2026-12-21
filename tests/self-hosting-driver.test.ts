@@ -2296,6 +2296,68 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
 }, 600_000);
 
+test("refuses unknown static members of built-in and std types natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const native = (command: string, file: string) => spawnSync(driver, [command, file], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  // A built-in or std type has only the statics the compiler provides; any
+  // other call or read on one passed the check and failed in lowering.
+  const source = resolve(directory, "builtin-static-variant.zs");
+  for (const [statement, expected] of [
+    ["const x = i32.foo(5);", "4:17: error: type i32 has no static method foo"],
+    ["const x = i32.foo;", "4:17: error: type i32 has no static member foo"],
+    ["i32.foo(5);", "4:7: error: type i32 has no static method foo"],
+    ["const bits: u64 = 5; const x = u64.addressOf(in bits);", "4:38: error: type u64 has no static method addressOf"],
+    ["const x = String.addressOf(5);", "4:20: error: type String has no static method addressOf"],
+    ["const x = f64.nope();", "4:17: error: type f64 has no static method nope"],
+    ["const x = Array<i32>.nope();", '4:24: error: Array has no static method "nope"; use Array<T>.withCapacity(minimumCapacity)'],
+    ["const x = Array<i32>.nope;", "4:24: error: type Array<i32> has no static member nope"],
+    ["const x = Utf8Error.nope;", "4:23: error: type Utf8Error has no static member nope"],
+    ["const x = Channel.bounded(2);", "4:13: error: Channel expects 1 type argument(s), received 0"],
+  ] as const) {
+    writeFileSync(source, [
+      'import { Channel } from "std/channel";',
+      'import { Utf8Error } from "std/text";',
+      "function probe(): i32 {",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const check = native("check", source);
+    assert.equal(check.status, 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(`${source}:${expected}`), `${statement}: ${check.stderr}`);
+  }
+  // The statics it does provide still check and run.
+  const valid = resolve(directory, "builtin-static-valid.zs");
+  writeFileSync(valid, [
+    'import console from "std/console";',
+    'import { Channel } from "std/channel";',
+    'import { Utf8Error } from "std/text";',
+    "function decode(): String throws Utf8Error {",
+    "  const bytes = Array<u8>(104, 105);",
+    "  return try String.fromBytes(bytes);",
+    "}",
+    "function main(): i32 {",
+    "  const bits: u32 = 4294967295;",
+    "  let reserved = Array<i32>.withCapacity(4);",
+    "  reserved.push(i32.fromBits(bits));",
+    "  const { sender, receiver } = Channel<i32>.bounded(1);",
+    "  const missing: Option<i32> = Option.none;",
+    '  const text = match (attempt decode()) { success(value) => value; failure(_) => "bad"; };',
+    "  const found = match (missing) { some(value) => value; none => 7; };",
+    "  console.log(`${reserved[0]} ${text} ${found}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const run = native("run", valid);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "-1 hi 7\n");
+}, 300_000);
+
 // Counts channel storages made and freed in an emitted program; at exit it
 // prints the live count and aborts unless every one was freed.
 function countLiveChannels(source: string): string {

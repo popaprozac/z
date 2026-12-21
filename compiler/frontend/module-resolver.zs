@@ -14,9 +14,11 @@ import {
 import {
   buildResolvedModules,
   findEntryModule,
+  isStandardValueExport,
   parseModuleSources,
   resolveModuleOrder,
 } from "./module-graph.zs";
+import { isStandardModuleHeader } from "./module-paths.zs";
 import {
   ParsedModule,
   ParsedModuleBatch,
@@ -2494,6 +2496,22 @@ function importedStandardNamespace(
       && declaration.moduleName == localName
       && declaration.header == header
     ) return true;
+  }
+  return false;
+}
+
+// Whether `localName` is bound by an import from a std module, as a namespace
+// or as one selected name.
+function importsNameFromStandardModule(in module: ParsedModule, in localName: String): boolean {
+  for (const declaration of module.program.imports) {
+    if (declaration.reexport || !isStandardModuleHeader(declaration.header)) continue;
+    if (!declaration.selective) {
+      if (declaration.moduleName == localName) return true;
+      continue;
+    }
+    for (const binding of declaration.bindings) {
+      if (binding.localName == localName) return true;
+    }
   }
   return false;
 }
@@ -5990,6 +6008,52 @@ function requireNamespaceMember(
     some(_) => {}
     none => throw genericCallError(module, tree, calleeIndex, `${standardModule} has no method "${memberName}"`);
   }
+}
+
+// A static access on a type the compiler provides names one of the members
+// checked before this, or nothing: `i32.foo`, `String.addressOf(5)`, and
+// `Utf8Error.nope` are refused here. A user or foreign type answers for its own.
+function requireBuiltinStaticMember(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  memberIndex: usize,
+  in memberKind: String
+): void throws ModuleResolveError {
+  const receiverIndex = tree.nodes[memberIndex].children[0];
+  const authoredType = typeExpressionName(tree, receiverIndex);
+  const ownerType = transparentTypeName(modules, moduleIndex, authoredType);
+  const base = identifierLookupName(ownerType);
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], base);
+  if (symbolIndex < modules[moduleIndex].symbols.length) {
+    const symbol = view modules[moduleIndex].symbols[symbolIndex];
+    // Only std imports are checked here; a header import such as a C++
+    // namespace answers for its own members.
+    if (symbol.kind != ModuleSymbolKind.importedSymbol || !importsNameFromStandardModule(module, base)) return;
+    match (in symbol.targetModule) {
+      some(_) => return;
+      none => {}
+    }
+    // A std value such as `scheduler` or `thread` answers for its own members.
+    if (symbol.importedName.byteLength == 0 || isStandardValueExport(symbol.importedName)) return;
+  } else if (!isIntrinsicTypeName(base)) {
+    return;
+  }
+  // A variant may take its type from context, as `take(Option.none)` does.
+  const memberName = identifierLookupName(tree.nodes[memberIndex].value);
+  if (isKnownMatchVariant(modules, moduleIndex, ownerType, memberName)
+    || (base == "Option" && (memberName == "some" || memberName == "none"))
+    || (base == "Result" && (memberName == "success" || memberName == "failure"))) return;
+  // Array's and Channel's statics belong to an element type: Array<T>.withCapacity.
+  if (ownerType == base && (base == "Array" || base == "Channel")) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${base} expects 1 type argument(s), received 0`,
+      tree.nodes[receiverIndex].line, tree.nodes[receiverIndex].column);
+  }
+  throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `type ${authoredType} has no static ${memberKind} ${memberName}`,
+    tree.nodes[memberIndex].line, tree.nodes[memberIndex].column);
 }
 
 // `io.stdin.read(...)`, `io.stdout.write(...)`, `io.stdout.flush()`: a call
@@ -11059,6 +11123,7 @@ function inferExpressionNodeKind(
           );
         }
       }
+      try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
       return "";
     }
     let receiverValueType = receiverType.copyBytes(0, receiverType.byteLength);
@@ -16929,6 +16994,7 @@ function inferExpressionNodeKind(
           }
         }
       }
+      if (ownerType.byteLength == 0) try requireBuiltinStaticMember(module, modules, moduleIndex, tree, calleeIndex, "method");
     }
     try inferUnclassifiedCallArguments(
       module,

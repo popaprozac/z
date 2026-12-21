@@ -158,6 +158,14 @@ function intrinsicStandardExports(in header: String): Array<String> {
   return Array<String>();
 }
 
+// The intrinsic std exports above that are values, not types: `scheduler`
+// and `thread` take members, `console` and `sleep` are not type names.
+export function isStandardValueExport(in name: String): boolean {
+  return name == "console" || name == "sleep" || name == "delay" || name == "expect"
+    || name == "fail" || name == "replace" || name == "thread" || name == "scheduler"
+    || name == "build" || name == "target";
+}
+
 function importsWholeStandardModule(in header: String): boolean {
   return header == "std/console" || header == "std/fs" || header == "std/io" || header == "std/process"
     || header == "std/objc" || header == "std/embed" || header == "std/math";
