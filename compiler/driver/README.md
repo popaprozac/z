@@ -32,7 +32,14 @@ public symbols, resolved public call sites (`calls`), and struct literal sites
 wherever it is written, whether named (`Type({ ... })`) or taking its type from
 its context (`send({ ... })`, `return { ... };`, `const o: Type = { ... };`, a
 payload). Its `fields` are the fields it writes that are public, in source
-order, and a leading `...source` spread appears as a `spread` entry. Fields
+order, and a leading `...source` spread appears as a `spread` entry. That
+entry's `mode` is `plain`, `copy`, or `move`, and its `source` is the `name`,
+`line`, `column`, and `offset` of the declaration of the local it reads: a
+`const` or `let`, a parameter, or a name a closure, loop, match arm, or
+destructuring binds. When that local is a `const` initialized directly by a
+literal of the same struct, `literal.offset` is the `offset` of that literal's
+entry, so a consumer can follow a chain of spreads back to the fields each one
+writes; otherwise the entry has no `literal`. Fields
 left to their defaults are absent, so `{}` has no fields. Literal call
 arguments and field values remain literal evidence, while non-literals retain
 only their checked Z type. An argument's type is its parameter's type and a
