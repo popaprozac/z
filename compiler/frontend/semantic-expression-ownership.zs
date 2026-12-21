@@ -5,6 +5,7 @@ import {
   activeTaskLoanConflict,
   addValueBinding,
   arenaBundleMoveIsAllowed,
+  arenaStoreMoveIsAllowed,
   expressionCopiesObjectiveCString,
   liveViewBindingForOwner,
   setValueBindingOwnership,
@@ -13,6 +14,7 @@ import {
   valueBindingInitialization,
   valueBindingIsBorrowed,
   valueBindingIsMatchBorrowed,
+  valueBindingIsOwnedViewBearing,
   valueBindingOwnership,
 } from "./semantic-flow-state.zs";
 import {
@@ -266,12 +268,14 @@ export function consumeOwnedExpressionNode(
     (kind == ExpressionKind.memberExpression && !consumesWholeReceiver)
     || kind == ExpressionKind.indexExpression
   ) {
-    throw moduleResolutionError(
+    throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
+      "Z0204",
       module.path,
       "cannot move an ownership-bearing field or element out of its owner",
       tree.nodes[index].line,
-      tree.nodes[index].column
+      tree.nodes[index].column,
+      1
     );
   }
   const root = expressionStorageRootName(tree, index);
@@ -307,10 +311,17 @@ export function consumeOwnedExpressionNode(
   if (
     valueBindingIsBorrowed(bindings, root)
     && !arenaBundleMoveIsAllowed(bindings, tree.nodes[index].offset)
+    && !(
+      valueBindingIsOwnedViewBearing(bindings, root)
+      && arenaStoreMoveIsAllowed(bindings, tree.nodes[index].offset)
+    )
   ) {
-    const message = valueBindingIsMatchBorrowed(bindings, root)
-      ? `cannot move borrowed match binding "${root}"`
-      : `cannot move borrowed parameter "${root}"`;
+    let message = `cannot move borrowed parameter "${root}"`;
+    if (valueBindingIsMatchBorrowed(bindings, root)) {
+      message = `cannot move borrowed match binding "${root}"`;
+    } else if (valueBindingIsOwnedViewBearing(bindings, root)) {
+      message = `view-bearing value "${root}" can only move into the Arena that owns its views`;
+    }
     throw moduleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,

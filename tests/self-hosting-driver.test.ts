@@ -2747,7 +2747,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // An owned field leaves a class only as a copy, a class's fields are never
   // moved out, and a temporary is not a place to assign into.
   for (const [name, statement, expected] of [
-    ["class-field-owned", "const title = make().title;", "5:24: error: cannot move an ownership-bearing field or element out of its owner"],
+    ["class-field-owned", "const title = make().title;", "5:24: error[Z0204]: cannot move an ownership-bearing field or element out of its owner"],
     ["class-destructure-owned", "const { title } = make();", '5:11: error[Z0220]: destructuring owned field "title" of class Holder requires explicit copy'],
     ["class-destructure-move", "const { box } = move make();", "5:19: error[Z0220]: cannot move fields out of class Holder, which is shared; destructure it without move, or with copy"],
     ["class-temporary-assign", "make().box.n = 5;", "5:7: error: a cleanup-bearing temporary must be bound before borrowing one of its members"],
@@ -2767,6 +2767,83 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
   }
+  // A consuming receiver (`move this`, `Receiver.sync`, `freeze`) and the
+  // value Arena.create stores are owned uses, as in Stage 0: neither comes
+  // out of a field, an element, or a borrowed binding.
+  const fieldMove = "error[Z0204]: cannot move an ownership-bearing field or element out of its owner";
+  const consumers = [
+    'import { Arena } from "std/memory";',
+    'import { Channel, Receiver } from "std/channel";',
+    "struct Token { name: String; function consume(move this): String { return this.name; } }",
+    "struct Holder { token: Token; label: String; }",
+    "struct Bag { items: Array<String>; }",
+    "struct Item { value: i32; }",
+    "struct Link { item: view Item; name: String; }",
+    "struct Linked { link: Link; label: String; }",
+  ];
+  for (const [name, statements, expected] of [
+    ["endpoints-field-sync", ["const gates = Channel<i32>.bounded(4);", "const blocking = gates.receiver.sync();"],
+      `11:26: ${fieldMove}`],
+    ["struct-field-move-this", ['const holder = Holder({ token: Token({ name: "a" }), label: "b" });',
+      "const name = holder.token.consume();"], `11:23: ${fieldMove}`],
+    ["element-move-this", ['const tokens = [Token({ name: "a" })];', "const name = tokens[0].consume();"],
+      `11:22: ${fieldMove}`],
+    ["field-freeze", ["let bag = Bag({ items: Array<String>() });", "const frozen = bag.items.freeze();"],
+      `11:22: ${fieldMove}`],
+    ["arena-create-field", ["let arena = Arena();", "const item = arena.create(Item({ value: 1 }));",
+      'const linked = Linked({ link: Link({ item, name: "n" }), label: "l" });', "const stored = arena.create(linked.link);"],
+      `13:38: ${fieldMove}`],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [...consumers, "function main(): i32 {", ...statements.map((line) => `  ${line}`),
+      "  return 0;", "}", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
+  const borrowedSync = resolve(directory, "borrowed-receiver-sync.zs");
+  writeFileSync(borrowedSync, [...consumers,
+    "function drain(in receiver: Receiver<i32>): void { const blocking = receiver.sync(); }",
+    "function main(): i32 { return 0; }", ""].join("\n"));
+  const borrowedSyncCheck = spawnSync(driver, ["check", borrowedSync], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(borrowedSyncCheck.status, 1, borrowedSyncCheck.stderr);
+  assert.ok(borrowedSyncCheck.stderr.includes(`${borrowedSync}:9:69: error: cannot move borrowed parameter "receiver"`),
+    borrowedSyncCheck.stderr);
+  // An owned local holding Arena views moves into that Arena (the arena
+  // fixtures run it), not elsewhere; a match payload or a collection being
+  // iterated does not move at all.
+  for (const [name, statements, expected] of [
+    ["arena-view-bearing-move", ['const links = Array<Link>(Link({ item, name: "n" }));', "const moved = move links;"],
+      '14:22: error: view-bearing value "links" can only move into the Arena that owns its views'],
+    ["arena-create-match-payload", ['const pending = Stored.link(Link({ item, name: "n" }));', "const stored = arena.create(pending);",
+      "match (in stored) { link(inner) => { const again = arena.create(inner); } empty => {} }"],
+      '15:67: error: cannot move borrowed match binding "inner"'],
+    ["arena-create-iterated", ['const links = Array<Link>(Link({ item, name: "n" }));',
+      "for (const link of links) { const again = arena.create(links); }"], "14:58: error: cannot move borrowed"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [...consumers, "enum Stored { link Link, empty }", "function main(): i32 {", "  let arena = Arena();",
+      "  const item = arena.create(Item({ value: 1 }));", ...statements.map((line) => `  ${line}`), "  return 0;", "}", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
+  // A named endpoint and a `move this` receiver's only owned field still move.
+  const ownedConsumers = resolve(directory, "owned-consumers.zs");
+  writeFileSync(ownedConsumers, [...consumers,
+    "struct Wrapper { token: Token; function unwrap(move this): String { return this.token.consume(); } }",
+    "function main(): i32 {",
+    "  const { sender, receiver } = Channel<i32>.bounded(4);",
+    "  const blocking = receiver.sync();",
+    "  const sending = sender.sync();",
+    "  attempt sending.send(7);",
+    '  const wrapper = Wrapper({ token: Token({ name: "inner" }) });',
+    "  const name = wrapper.unwrap();",
+    '  if (name != "inner") return 2;',
+    "  return match (blocking.receive()) { some(value) => value - 7; none => 1; };",
+    "}", ""].join("\n"));
+  const ownedConsumersRun = spawnSync(driver, ["run", ownedConsumers], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(ownedConsumersRun.status, 0, ownedConsumersRun.stderr);
   // A generic result instantiated as void has no storage, and returning it
   // runs it. Stage 0 cannot infer R = void.
   const voidResultsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-void-results.zs")], {
@@ -9148,7 +9225,7 @@ test("reads crossed main-isolated members from another thread natively", () => {
     /error\[Z0711\]: field "Application\.window" requires thread\.main executor context/);
   // An ownership-bearing field is copied, as anywhere.
   rejects([["    const title = await copy window.title;", "    const title = await window.title;"]],
-    /error: cannot move an ownership-bearing field or element out of its owner/);
+    /error\[Z0204\]: cannot move an ownership-bearing field or element out of its owner/);
   // A main-isolated value cannot come back to the worker.
   rejects([[innerCount, "    const inner = await app.window;\n    const innerCount: i32 = 5;"]], returned("Window"));
   rejects([
@@ -11151,7 +11228,7 @@ test("checks a z.json package with native platforms through z lsp", async () => 
   }
 }, 300_000);
 
-test("hovers and goes to annotated locals through z lsp", async () => {
+test("hovers and goes to annotated locals and parameters through z lsp", async () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   rmSync(resolve(directory, "language-server-locals"), { recursive: true, force: true });
   mkdirSync(resolve(directory, "language-server-locals"), { recursive: true });
@@ -11165,6 +11242,19 @@ test("hovers and goes to annotated locals through z lsp", async () => {
     "    i = i + 1;",
     "  }",
     "  return i32(i) - 3;",
+    "}",
+    "",
+    "class Tally {",
+    "  total: usize;",
+    "",
+    "  constructor(start: usize) {",
+    "    this.total = start;",
+    "  }",
+    "}",
+    "",
+    "function shifted(): usize {",
+    "  const shift = (by: usize): usize => by + 1;",
+    "  return shift(2);",
     "}",
     "",
   ].join("\n");
@@ -11187,6 +11277,15 @@ test("hovers and goes to annotated locals through z lsp", async () => {
     });
     assert.equal(target.result?.uri, uri);
     assert.deepEqual(target.result?.range.start, lspPosition(main, "i:", 1));
+    // A constructor's and a closure's parameters resolve like a function's.
+    assert.equal(await hoverAt("start", 1), "```z\nstart: usize\n```");
+    assert.equal(await hoverAt("start", 2), "```z\nstart: usize\n```");
+    assert.equal(await hoverAt("by +", 1), "```z\nby: usize\n```");
+    const definitionAt = async (needle: string) => (await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(main, needle, 1),
+    })).result?.range.start;
+    assert.deepEqual(await definitionAt("start;"), lspPosition(main, "start", 1));
+    assert.deepEqual(await definitionAt("by +"), lspPosition(main, "by:", 1));
     await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
@@ -11318,6 +11417,26 @@ test("colors names from the native check through z lsp", async () => {
     "  return pick(Mode.idle) + local - 42;",
     "}",
     "",
+    "function steps(): i32 {",
+    "  let taken: i32 = 0;",
+    "  const stride: i32 = 2;",
+    "  taken = taken + stride;",
+    "  return taken;",
+    "}",
+    "",
+    "class Tally {",
+    "  total: i32;",
+    "",
+    "  constructor(start: i32) {",
+    "    this.total = start;",
+    "  }",
+    "}",
+    "",
+    "function scaled(): i32 {",
+    "  const scale = (factor: i32): i32 => factor * 2;",
+    "  return scale(21) - 42;",
+    "}",
+    "",
   ].join("\n");
   writeFileSync(mainPath, main);
   const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
@@ -11361,6 +11480,16 @@ test("colors names from the native check through z lsp", async () => {
     assert.equal(classOf(colored, "count", 2), "property/0");
     assert.equal(classOf(colored, "idle", 2), "enumMember/0");
     assert.equal(classOf(colored, "local", 3), "variable/2");
+    // Annotated locals color from their bindings, as inferred ones do.
+    assert.equal(classOf(colored, "taken"), "variable/1");
+    assert.equal(classOf(colored, "stride"), "variable/3");
+    assert.equal(classOf(colored, "taken", 3), "variable/0");
+    assert.equal(classOf(colored, "stride", 2), "variable/2");
+    // So do a constructor's and a closure's parameters.
+    assert.equal(classOf(colored, "start"), "parameter/1");
+    assert.equal(classOf(colored, "start", 2), "parameter/0");
+    assert.equal(classOf(colored, "factor"), "parameter/1");
+    assert.equal(classOf(colored, "factor", 2), "parameter/0");
     assert.equal(classOf(colored, "return"), "keyword/0");
     // Declaration keywords keep their grammar scopes.
     assert.equal(classOf(colored, "function"), "none");

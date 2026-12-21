@@ -1162,8 +1162,8 @@ function declaredHereAnswer(in cache: SourceCache, in project: NativeProject, mo
   return Option<Answer>.none;
 }
 
-// The start of the function or method whose body holds `offset`: the
-// latest one declared before it.
+// The start of the function, method or constructor whose body holds
+// `offset`: the latest one declared before it.
 function enclosingFunctionStart(in project: NativeProject, moduleIndex: usize, offset: usize): usize {
   const program = view project.modules[moduleIndex].program;
   let start: usize = 0;
@@ -1173,6 +1173,12 @@ function enclosingFunctionStart(in project: NativeProject, moduleIndex: usize, o
   for (const aggregate of program.aggregates) {
     for (const method of aggregate.methods) {
       if (method.offset <= offset && method.offset > start) start = method.offset;
+    }
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        if (initializer.offset <= offset && initializer.offset > start) start = initializer.offset;
+      }
+      none => {}
     }
   }
   return start;
@@ -1195,6 +1201,12 @@ function parameterAnswer(in project: NativeProject, moduleIndex: usize, in word:
   for (const aggregate of program.aggregates) {
     for (const method of aggregate.methods) {
       if (method.offset == start) parameters = copy method.parameters;
+    }
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        if (initializer.offset == start) parameters = copy initializer.parameters;
+      }
+      none => {}
     }
   }
   for (const parameter of parameters) {
@@ -1321,6 +1333,45 @@ function localName(in project: NativeProject, moduleIndex: usize, in word: Word)
       }
     }
     index = index + 1;
+  }
+  // A parameter of the innermost closure around the word that names it hides
+  // what is bound outside that closure.
+  let closure = evidence.closureScopes.length;
+  let parameter: usize = 0;
+  let candidate: usize = 0;
+  while (candidate < evidence.closureScopes.length) {
+    const extent = view evidence.closureScopes[candidate];
+    if (
+      extent.offset < word.offset && word.offset < extent.endOffset
+      && (closure == evidence.closureScopes.length || extent.offset > evidence.closureScopes[closure].offset)
+    ) {
+      let named: usize = 0;
+      while (named < extent.parameterNames.length && named < extent.parameterTypes.length) {
+        if (extent.parameterNames[named] == word.text) {
+          closure = candidate;
+          parameter = named;
+        }
+        named = named + 1;
+      }
+    }
+    candidate = candidate + 1;
+  }
+  if (
+    closure < evidence.closureScopes.length
+    && (nearest == evidence.bindingResolutions.length
+      || evidence.bindingResolutions[nearest].offset < evidence.closureScopes[closure].offset)
+  ) {
+    const extent = view evidence.closureScopes[closure];
+    return Option.some(LocalName({
+      typeName: copy extent.parameterTypes[parameter],
+      keyword: "",
+      site: SourceSite({
+        path: copy path,
+        line: extent.parameterLines[parameter],
+        column: extent.parameterColumns[parameter],
+        length: word.endByte - word.startByte,
+      }),
+    }));
   }
   if (nearest < evidence.bindingResolutions.length) {
     const binding = view evidence.bindingResolutions[nearest];
@@ -2292,12 +2343,18 @@ function typeMemberClass(in project: NativeProject, moduleIndex: usize, in typeN
   return Option<TokenClass>.none;
 }
 
-// The type whose method holds `offset`, for `this`.
+// The type whose method or constructor holds `offset`, for `this`.
 function enclosingTypeName(in project: NativeProject, moduleIndex: usize, offset: usize): String {
   const start = enclosingFunctionStart(project, moduleIndex, offset);
   for (const aggregate of project.modules[moduleIndex].program.aggregates) {
     for (const method of aggregate.methods) {
       if (method.offset == start) return copy aggregate.name;
+    }
+    match (in aggregate.constructorDeclaration) {
+      some(initializer) => {
+        if (initializer.offset == start) return copy aggregate.name;
+      }
+      none => {}
     }
   }
   return "";
@@ -2581,14 +2638,6 @@ function nameClass(
     }
     none => {}
   }
-  // The check passed, so a name used in an expression resolved; one followed
-  // by `:` is a label or key instead.
-  if (index + 1 >= table.tokens.length || table.tokens[index + 1].kind != TokenKind.colon) {
-    match (declaredLocalClass(table, index, enclosingFunctionStart(project, moduleIndex, word.offset))) {
-      some(found) => return Option.some(found);
-      none => {}
-    }
-  }
   if (isTypeParameterAt(project, moduleIndex, word.offset, word.text)) return tokenClass(TOKEN_TYPE_PARAMETER, 0);
   if (isArmVariant(table.tokens, index)) {
     if (isStandardVariant(word.text)) return tokenClass(TOKEN_ENUM_MEMBER, DEFAULT_LIBRARY);
@@ -2650,23 +2699,6 @@ function classifyCallableParameters(inout table: TokenTable): void {
     }
     index = index + 1;
   }
-}
-
-// A name no evidence records: the nearest earlier local or parameter
-// declared with its name in the same function, from the tokens.
-// shortcut: annotated `let`/`const` locals record no binding evidence, so this
-// reads declarations from the tokens and, like localName, misses shadowing
-// across sibling blocks; record those bindings in the resolver to drop it.
-function declaredLocalClass(in table: TokenTable, index: usize, functionStart: usize): Option<TokenClass> {
-  let cursor = index;
-  while (cursor > 0 && table.tokens[cursor - 1].offset >= functionStart) {
-    cursor = cursor - 1;
-    if (table.tokens[cursor].text != table.tokens[index].text) continue;
-    if ((table.modifiers[cursor] & DECLARATION) == 0) continue;
-    if (table.kinds[cursor] == TOKEN_VARIABLE) return tokenClass(TOKEN_VARIABLE, table.modifiers[cursor] & READONLY);
-    if (table.kinds[cursor] == TOKEN_PARAMETER) return tokenClass(TOKEN_PARAMETER, NO_MODIFIERS);
-  }
-  return Option<TokenClass>.none;
 }
 
 // Declarations by their parse-tree positions; their kinds need no analysis.
