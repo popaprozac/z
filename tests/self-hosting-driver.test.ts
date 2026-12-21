@@ -7399,6 +7399,53 @@ test("builds and caches a foreign-header project through the standalone native d
   assert.equal(foreignExecution.status, 42, foreignExecution.stderr);
 }, 300_000);
 
+// Members of C enums with no typedef, such as Carbon's key codes, are typed
+// constants: each has the type Clang gives it.
+test("imports members of enums without a typedef through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const project = resolve(directory, "foreign-anonymous-enum-project");
+  mkdirSync(project);
+  writeFileSync(resolve(project, "anon.h"), [
+    "#include <stdint.h>",
+    "enum { Z_ANSWER = 42, Z_NEXT = Z_ANSWER + 1 };",
+    "enum : uint16_t { Z_SMALL = 7 };",
+    "enum { Z_HIGH_BIT = 0x80000000 };",
+    "enum ZTag { Z_TAGGED = 3 };",
+    // The enum member wins over the macro, which would be u64.
+    "enum { Z_PICK = 1 };",
+    "#define Z_PICK 1ULL",
+    "static inline int z_local(void) { enum { Z_LOCAL = 5 }; return Z_LOCAL; }",
+    "",
+  ].join("\n"));
+  const source = resolve(project, "main.zs");
+  writeFileSync(source, [
+    'import native from "anon.h";',
+    'import console from "std/console";',
+    "function main(): i32 {",
+    "  const answer: i32 = native.Z_ANSWER;",
+    "  const next: i32 = native.Z_NEXT;",
+    "  const small: u16 = native.Z_SMALL;",
+    "  const high: u32 = native.Z_HIGH_BIT;",
+    "  const tagged: i32 = native.Z_TAGGED;",
+    "  const pick: i32 = native.Z_PICK;",
+    "  const keyCode: u16 = 42;",
+    "  console.log(`${answer} ${next} ${small} ${high} ${tagged} ${pick} ${u16(native.Z_ANSWER) == keyCode}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const run = spawnSync(driver, ["run", source], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "42 43 7 2147483648 3 1 true\n");
+  const local = resolve(project, "local.zs");
+  writeFileSync(local, 'import native from "anon.h";\nfunction main(): i32 { return native.Z_LOCAL; }\n');
+  const localCheck = spawnSync(driver, ["check", local], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(localCheck.status, 1, localCheck.stderr);
+  assert.ok(localCheck.stderr.includes(
+    `${local}:2:38: error: native contract for "anon.h" has no checked value "Z_LOCAL"`,
+  ), localCheck.stderr);
+}, 300_000);
+
 test("checks header-only, scalar-pointer, and union headers through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const headerOnlyProject = resolve(directory, "header-only-project");
