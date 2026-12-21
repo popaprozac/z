@@ -6221,6 +6221,7 @@ test("reports struct literal sites in native program metadata", () => {
       fields: literal.fields,
     }));
   };
+  const mainSource = readFileSync(main, "utf8");
   assert.deepEqual(sites(main), [
     {
       text: `({
@@ -6251,7 +6252,13 @@ test("reports struct literal sites in native program metadata", () => {
       symbol: "Bridge",
       typeArguments: [],
       fields: [
-        { kind: "spread", type: "Bridge" },
+        {
+          kind: "spread",
+          type: "Bridge",
+          mode: "move",
+          source: { name: "hybrid", line: 5, column: 9, offset: mainSource.indexOf("hybrid = Bridge") },
+          literal: { offset: mainSource.indexOf('({\n    name: "hybrid"') },
+        },
         { name: "name", kind: "string", type: "String", value: "plain" },
         { name: "retries", kind: "number", type: "i32", value: "5" },
       ],
@@ -6301,7 +6308,6 @@ test("reports struct literal sites in native program metadata", () => {
     })),
   ]);
   // A contextual literal sits inside the call or literal that holds it.
-  const mainSource = readFileSync(main, "utf8");
   const mainMetadata = document.modules.find((module) => module.path === main)!;
   const literalAt = (text: string) => mainMetadata.structLiterals.find((literal) => (
     mainSource.slice(literal.offset, literal.end) === text
@@ -6346,6 +6352,112 @@ test("reports struct literal sites in native program metadata", () => {
       ],
     },
   ]);
+}, 300_000);
+
+test("reports what a struct spread reads in native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-spread-sources");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(project, "config.zs"), [
+    "export struct Config {",
+    "  retries: i32 = 3;",
+    "  verbose: boolean = false;",
+    "  level: i32 = 0;",
+    "}",
+    "",
+    "export struct Named {",
+    "  name: String;",
+    "  count: i32 = 0;",
+    "}",
+    "",
+    "export function makeConfig(): Config {",
+    "  return Config({ retries: 9 });",
+    "}",
+    "",
+  ].join("\n"));
+  const main = resolve(project, "main.zs");
+  const source = [
+    'import { Config, Named, makeConfig } from "./config.zs";',
+    "",
+    "function fromParameter(base: Config): Config {",
+    "  return Config({ ...base, level: 1 });",
+    "}",
+    "",
+    "function main(): i32 {",
+    "  const first = Config({ retries: 1 });",
+    "  const second = Config({ copy ...first, verbose: true });",
+    "  const third = Config({ ...second, level: 2 });",
+    '  const owned = Named({ name: "owned" });',
+    "  const moved = Named({ move ...owned, count: 1 });",
+    "  let changing = Config({ retries: 4 });",
+    "  changing.level = 5;",
+    "  const fromLet = Config({ copy ...changing, level: 3 });",
+    "  const called = makeConfig();",
+    "  const fromCall = Config({ ...called, level: 4 });",
+    "  if (third.level == 2) {",
+    "    const local = Config({ retries: 6 });",
+    "    const inner = Config({ ...local });",
+    "    if (inner.retries != 6) return 1;",
+    "  }",
+    "  const local = Config({ retries: 5 });",
+    "  const outer = Config({ ...local });",
+    "  const viaClosure = (first: Config): Config => {",
+    "    return Config({ ...first, level: 8 });",
+    "  };",
+    "  const contextual: Config = { ...first, level: 7 };",
+    "  return fromParameter(outer).level + fromLet.level + fromCall.level + contextual.level",
+    "    + viaClosure(first).level + moved.count - 24;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(main, source);
+  const metadata = spawnSync(driver, ["metadata", main], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  type Spread = {
+    kind: string;
+    mode: string;
+    source?: { name: string; line: number; column: number; offset: number };
+    literal?: { offset: number };
+  };
+  type Literal = { offset: number; end: number; fields: Spread[] };
+  const document = JSON.parse(metadata.stdout) as { modules: Array<{ path: string; structLiterals: Literal[] }> };
+  const literals = document.modules.find((module) => module.path === realpathSync(main))!.structLiterals;
+  const entryAt = (offset: number) => literals.find((literal) => literal.offset === offset)!;
+  const textAt = (offset: number) => source.slice(offset, entryAt(offset).end);
+  // Each spread as its literal, its mode, the name it reads and the line
+  // declaring that name, and the literal that initialized it.
+  const spreads = literals.filter((literal) => literal.fields[0]?.kind === "spread").map((literal) => {
+    const spread = literal.fields[0];
+    const declared = spread.source!;
+    const before = source.slice(0, declared.offset).split("\n");
+    assert.deepEqual([declared.line, declared.column], [before.length, before.at(-1)!.length + 1]);
+    assert.ok(source.startsWith(declared.name, declared.offset));
+    return [textAt(literal.offset), spread.mode, declared.name, declared.line, spread.literal && textAt(spread.literal.offset)];
+  });
+  assert.deepEqual(spreads, [
+    // A parameter, a `let`, a call result, and a closure parameter link no
+    // literal.
+    ["({ ...base, level: 1 })", "plain", "base", 3, undefined],
+    ["({ copy ...first, verbose: true })", "copy", "first", 8, "({ retries: 1 })"],
+    ["({ ...second, level: 2 })", "plain", "second", 9, "({ copy ...first, verbose: true })"],
+    ["({ move ...owned, count: 1 })", "move", "owned", 11, '({ name: "owned" })'],
+    ["({ copy ...changing, level: 3 })", "copy", "changing", 13, undefined],
+    ["({ ...called, level: 4 })", "plain", "called", 16, undefined],
+    // A name is the declaration in scope where the spread is: a block's own
+    // local, the later one after the block, and a closure's parameter only
+    // inside the closure.
+    ["({ ...local })", "plain", "local", 19, "({ retries: 6 })"],
+    ["({ ...local })", "plain", "local", 23, "({ retries: 5 })"],
+    ["({ ...first, level: 8 })", "plain", "first", 25, undefined],
+    ["{ ...first, level: 7 }", "plain", "first", 8, "({ retries: 1 })"],
+  ]);
+  // A chain is followed through each `literal.offset` to the literal that
+  // starts it.
+  const third = literals.find((literal) => textAt(literal.offset) === "({ ...second, level: 2 })")!;
+  const second = entryAt(third.fields[0].literal!.offset);
+  const first = entryAt(second.fields[0].literal!.offset);
+  assert.equal(textAt(first.offset), "({ retries: 1 })");
+  assert.notEqual(first.fields[0].kind, "spread");
 }, 300_000);
 
 test("reports struct literals in default arguments in native program metadata", () => {

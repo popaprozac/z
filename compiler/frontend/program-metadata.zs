@@ -6,6 +6,7 @@ import {
   Parameter,
   Program,
   StatementArena,
+  StatementKind,
 } from "./parser.zs";
 import {
   ModuleCallResolution,
@@ -378,6 +379,8 @@ struct MetadataSite {
   types: Array<String>;
   structLiteral: boolean = false;
   publicFields: Array<String> = Array<String>();
+  // A literal's leading spread of a local: its `source` and `literal` keys.
+  spreadSource: String = "";
 }
 
 function structLiteralFields(
@@ -401,6 +404,12 @@ function structLiteralFields(
       if (emitted > 0) output.append(",");
       output.append("{\"kind\":\"spread\",\"type\":");
       appendTypeName(inout output, typeName);
+      // The parser wraps a `copy ...` or `move ...` source in that operator.
+      const spread = view tree.nodes[object.children[entry]];
+      output.append(",\"mode\":");
+      if (spread.kind == ExpressionKind.unaryExpression) appendQuoted(inout output, spread.value);
+      else appendQuoted(inout output, "plain");
+      output.append(site.spreadSource);
       output.append("}");
       emitted = emitted + 1;
     } else if (listed) {
@@ -665,12 +674,322 @@ function appendCall(
   output.append("}");
 }
 
+// A name a spread can read, bound where name checking binds it
+// (semantic-names.zs): a parameter, a `const` or `let`, or a name a loop,
+// match arm, closure, destructuring, or scope binds. A `const` keeps where
+// its initializer is anchored; that is a struct literal when the evidence
+// lists one there.
+struct LocalBinder {
+  name: String;
+  offset: usize;
+  line: usize;
+  column: usize;
+  initializer: Option<usize> = Option<usize>.none;
+}
+
+// The `source` and `literal` keys of a spread entry, by the offset of the
+// literal that spreads.
+struct SpreadSource {
+  offset: usize;
+  keys: String;
+}
+
+function structLiteralIndexAt(
+  in literals: Array<ModuleStructLiteralResolution>,
+  offset: usize
+): usize {
+  let index: usize = 0;
+  while (index < literals.length && literals[index].offset != offset) {
+    index = index + 1;
+  }
+  return index;
+}
+
+// A struct literal anchored at `anchor` whose leading spread reads a local
+// name: that name's declaration, and the literal a `const` was initialized
+// by when it is a literal of the same struct.
+function recordSpreadSource(
+  in tree: ExpressionTree,
+  objectIndex: usize,
+  anchor: usize,
+  in bound: Array<LocalBinder>,
+  in literals: Array<ModuleStructLiteralResolution>,
+  inout found: Array<SpreadSource>
+): void {
+  const object = view tree.nodes[objectIndex];
+  if (
+    object.kind != ExpressionKind.objectExpression
+    || object.children.length == 0
+    || object.labels.length == 0
+    || object.labels[0] != "..."
+  ) return;
+  let source = object.children[0];
+  if (tree.nodes[source].kind == ExpressionKind.unaryExpression && tree.nodes[source].children.length == 1) {
+    source = tree.nodes[source].children[0];
+  }
+  if (tree.nodes[source].kind != ExpressionKind.identifierExpression) return;
+  const site = structLiteralIndexAt(literals, anchor);
+  if (site >= literals.length) return;
+  let position = bound.length;
+  while (position > 0 && bound[position - 1].name != tree.nodes[source].value) {
+    position = position - 1;
+  }
+  if (position == 0) return;
+  const binder = view bound[position - 1];
+  let keys = TextBuffer();
+  keys.append(",\"source\":{\"name\":");
+  appendQuoted(inout keys, binder.name);
+  keys.append(`,"line":${binder.line},"column":${binder.column},"offset":${binder.offset}}`);
+  match (in binder.initializer) {
+    some(offset) => {
+      const initializer = structLiteralIndexAt(literals, offset);
+      if (
+        initializer < literals.length
+        && literals[initializer].targetModuleIndex == literals[site].targetModuleIndex
+        && literals[initializer].targetSymbolIndex == literals[site].targetSymbolIndex
+      ) {
+        keys.append(`,"literal":{"offset":${offset}}`);
+      }
+    }
+    none => {}
+  }
+  found.push(SpreadSource({ offset: anchor, keys: keys.finish() }));
+}
+
+function pushPatternBinders(
+  in tree: ExpressionTree,
+  index: usize,
+  inout bound: Array<LocalBinder>
+): void {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.matchBindingExpression) {
+    bound.push(LocalBinder({ name: copy node.value, offset: node.offset, line: node.line, column: node.column }));
+    return;
+  }
+  for (const child of node.children) {
+    pushPatternBinders(tree, child, inout bound);
+  }
+}
+
+function spreadSourcesInNode(
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in bound: Array<LocalBinder>,
+  in literals: Array<ModuleStructLiteralResolution>,
+  inout found: Array<SpreadSource>
+): void {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.objectExpression) {
+    recordSpreadSource(tree, index, node.offset, bound, literals, inout found);
+  } else if (node.kind == ExpressionKind.callExpression && node.children.length == 2) {
+    recordSpreadSource(tree, node.children[1], node.offset, bound, literals, inout found);
+  }
+  if (node.kind == ExpressionKind.closureExpression) {
+    let inner = copy bound;
+    for (const child of node.children) {
+      const parameter = view tree.nodes[child];
+      if (parameter.kind == ExpressionKind.closureParameterExpression) {
+        inner.push(LocalBinder({
+          name: copy parameter.value, offset: parameter.offset, line: parameter.line, column: parameter.column,
+        }));
+      }
+    }
+    for (const child of node.children) {
+      if (tree.nodes[child].kind != ExpressionKind.closureParameterExpression) {
+        spreadSourcesInNode(arena, tree, child, inner, literals, inout found);
+      }
+    }
+    spreadSourcesInSequence(arena, node.statements, inner, literals, inout found);
+    return;
+  }
+  if (node.kind == ExpressionKind.asyncScopeExpression) {
+    let inner = copy bound;
+    if (node.value.byteLength > 0) {
+      inner.push(LocalBinder({ name: copy node.value, offset: node.offset, line: node.line, column: node.column }));
+    }
+    spreadSourcesInSequence(arena, node.statements, inner, literals, inout found);
+    return;
+  }
+  if (node.kind == ExpressionKind.matchExpression) {
+    if (node.children.length > 0) {
+      spreadSourcesInNode(arena, tree, node.children[0], bound, literals, inout found);
+    }
+    let arm: usize = 1;
+    while (arm < node.children.length) {
+      let inner = copy bound;
+      for (const pattern of tree.nodes[node.children[arm]].children) {
+        pushPatternBinders(tree, pattern, inout inner);
+      }
+      spreadSourcesInSequence(arena, tree.nodes[node.children[arm]].statements, inner, literals, inout found);
+      arm = arm + 1;
+    }
+    return;
+  }
+  if (node.kind == ExpressionKind.forExpression && node.children.length == 4) {
+    spreadSourcesInNode(arena, tree, node.children[1], bound, literals, inout found);
+    let inner = copy bound;
+    pushPatternBinders(tree, node.children[0], inout inner);
+    spreadSourcesInSequence(arena, tree.nodes[node.children[2]].statements, inner, literals, inout found);
+    spreadSourcesInSequence(arena, tree.nodes[node.children[3]].statements, bound, literals, inout found);
+    return;
+  }
+  for (const child of node.children) {
+    spreadSourcesInNode(arena, tree, child, bound, literals, inout found);
+  }
+  spreadSourcesInSequence(arena, node.statements, bound, literals, inout found);
+}
+
+function spreadSourcesInSyntax(
+  in arena: StatementArena,
+  in expression: Option<ExpressionSyntax>,
+  in bound: Array<LocalBinder>,
+  in literals: Array<ModuleStructLiteralResolution>,
+  inout found: Array<SpreadSource>
+): void {
+  match (in expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => spreadSourcesInNode(arena, tree, tree.root, bound, literals, inout found);
+      none => {}
+    }
+    none => {}
+  }
+}
+
+function spreadSourcesInStatement(
+  in arena: StatementArena,
+  index: usize,
+  inout bound: Array<LocalBinder>,
+  in literals: Array<ModuleStructLiteralResolution>,
+  inout found: Array<SpreadSource>
+): void {
+  const statement = view arena.nodes[index];
+  spreadSourcesInSyntax(arena, statement.expression, bound, literals, inout found);
+  spreadSourcesInSyntax(arena, statement.secondExpression, bound, literals, inout found);
+  if (statement.kind == StatementKind.variableStatement) {
+    let initializer = Option<usize>.none;
+    if (!statement.mutableBinding) {
+      match (in statement.expression) {
+        some(syntax) => match (in syntax.tree) {
+          some(tree) => initializer = Option.some(tree.nodes[tree.root].offset);
+          none => {}
+        }
+        none => {}
+      }
+    }
+    bound.push(LocalBinder({
+      name: copy statement.name,
+      offset: statement.nameOffset,
+      line: statement.nameLine,
+      column: statement.nameColumn,
+      initializer,
+    }));
+    return;
+  }
+  if (statement.kind == StatementKind.destructureStatement) {
+    for (const binding of statement.objectBindings) {
+      bound.push(LocalBinder({
+        name: copy binding.bindingName, offset: binding.bindingOffset, line: binding.bindingLine, column: binding.bindingColumn,
+      }));
+    }
+    for (const binding of statement.arrayBindings) {
+      if (binding.bindingName.byteLength == 0) continue;
+      bound.push(LocalBinder({
+        name: copy binding.bindingName, offset: binding.bindingOffset, line: binding.bindingLine, column: binding.bindingColumn,
+      }));
+    }
+    return;
+  }
+  if (statement.children.length == 0) return;
+  let inner = copy bound;
+  if (
+    statement.kind == StatementKind.forStatement
+    || statement.kind == StatementKind.forAwaitStatement
+    || statement.kind == StatementKind.forTryAwaitStatement
+    || statement.kind == StatementKind.asyncScopeStatement
+  ) {
+    if (statement.name.byteLength > 0) {
+      inner.push(LocalBinder({
+        name: copy statement.name, offset: statement.nameOffset, line: statement.nameLine, column: statement.nameColumn,
+      }));
+    }
+    for (const binding of statement.objectBindings) {
+      inner.push(LocalBinder({
+        name: copy binding.bindingName, offset: binding.bindingOffset, line: binding.bindingLine, column: binding.bindingColumn,
+      }));
+    }
+  }
+  spreadSourcesInSequence(arena, statement.children, inner, literals, inout found);
+}
+
+function spreadSourcesInSequence(
+  in arena: StatementArena,
+  in indices: Array<usize>,
+  in inherited: Array<LocalBinder>,
+  in literals: Array<ModuleStructLiteralResolution>,
+  inout found: Array<SpreadSource>
+): void {
+  let bound = copy inherited;
+  for (const index of indices) {
+    spreadSourcesInStatement(arena, index, inout bound, literals, inout found);
+  }
+}
+
+function spreadSourcesInBody(
+  in parameters: Array<Parameter>,
+  in body: StatementArena,
+  in literals: Array<ModuleStructLiteralResolution>,
+  inout found: Array<SpreadSource>
+): void {
+  let bound = Array<LocalBinder>();
+  for (const parameter of parameters) {
+    bound.push(LocalBinder({
+      name: copy parameter.name, offset: parameter.offset, line: parameter.line, column: parameter.column,
+    }));
+  }
+  spreadSourcesInSequence(body, body.roots, bound, literals, inout found);
+}
+
+// Each spread of a local name in a function, method, constructor, or
+// deinit body. A spread elsewhere (a module constant or a default) has no
+// local to name outside a closure, and is not looked at.
+function localSpreadSources(
+  in program: Program,
+  in literals: Array<ModuleStructLiteralResolution>
+): Array<SpreadSource> {
+  let found = Array<SpreadSource>();
+  if (literals.length == 0) return found;
+  for (const declaration of program.functions) {
+    spreadSourcesInBody(declaration.parameters, declaration.body, literals, inout found);
+  }
+  for (const aggregate of program.aggregates) {
+    match (in aggregate.constructorDeclaration) {
+      some(constructorDeclaration) => spreadSourcesInBody(
+        constructorDeclaration.parameters,
+        constructorDeclaration.body,
+        literals,
+        inout found
+      );
+      none => {}
+    }
+    for (const method of aggregate.methods) {
+      spreadSourcesInBody(method.parameters, method.body, literals, inout found);
+    }
+    match (in aggregate.deinitializer) {
+      some(deinitializer) => spreadSourcesInBody(Array<Parameter>(), deinitializer.body, literals, inout found);
+      none => {}
+    }
+  }
+  return found;
+}
+
 function appendStructLiteral(
   inout output: TextBuffer,
   in module: ParsedModule,
   in targetPath: String,
   in targetSymbol: ModuleSymbol,
-  in literal: ModuleStructLiteralResolution
+  in literal: ModuleStructLiteralResolution,
+  in spreadSources: Array<SpreadSource>
 ): void throws String {
   let publicFields = Array<String>();
   match (in targetSymbol.typeSignature) {
@@ -681,6 +1000,10 @@ function appendStructLiteral(
     }
     none => {}
   }
+  let spreadSource = "";
+  for (const source of spreadSources) {
+    if (source.offset == literal.offset) spreadSource = copy source.keys;
+  }
   const found = match (
     callArgumentsInProgram(
       module.program,
@@ -689,6 +1012,7 @@ function appendStructLiteral(
         types: copy literal.entryTypes,
         structLiteral: true,
         publicFields,
+        spreadSource,
       })
     )
   ) {
@@ -783,6 +1107,7 @@ export function emitProgramMetadata(
       }
       literalIndex = literalIndex + 1;
     }
+    const spreadSources = localSpreadSources(parsed.program, literals);
     let emittedLiterals: usize = 0;
     for (const index of order) {
       const literal = view literals[index];
@@ -797,7 +1122,8 @@ export function emitProgramMetadata(
         parsed,
         targetModule.path,
         targetSymbol,
-        literal
+        literal,
+        spreadSources
       );
       emittedLiterals = emittedLiterals + 1;
     }
