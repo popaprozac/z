@@ -7743,6 +7743,46 @@ test("shares a foreign-header contract between projects through the machine-wide
   runCheck(b, 7);
 }, 300_000);
 
+test("shares a declared foreign-header contract between projects whose .zd text matches", () => {
+  const f = machineCacheFixture("machine-cache-declared");
+  const { machine, project, settle, runCheck, entries, entryFiles } = f;
+  const declared = (projectName: string, contract: string) => {
+    const projectDirectory = project(projectName);
+    const contractPath = resolve(projectDirectory, "machine.h.zd");
+    writeFileSync(contractPath, contract);
+    settle(contractPath);
+    return projectDirectory;
+  };
+  const contract = 'declare module "machine.h" {\n  export function machine_value(): _;\n}\n';
+  const projectDependencies = (projectDirectory: string) => {
+    const foreign = resolve(projectDirectory, ".z-cache/foreign");
+    const deps = readdirSync(foreign).filter((name) => name.endsWith(".zfdcl.deps"));
+    assert.equal(deps.length, 1, deps.join(" "));
+    return readFileSync(resolve(foreign, deps[0]!), "utf8").split("\0");
+  };
+
+  // The entry leaves out the publisher's `.zd`; a project elsewhere with the
+  // same text starts no adapter and records its own.
+  const a = declared("declared-a", contract);
+  runCheck(a, 1);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  const entryDependencies = readFileSync(resolve(machine, "foreign", entries()[0]!, "contract.zfdcl.deps"), "utf8");
+  assert.ok(!entryDependencies.includes(".zd"), entryDependencies);
+  const b = declared("declared-b", contract);
+  runCheck(b, 1);
+  assert.ok(projectDependencies(b).includes(realpathSync(resolve(b, "machine.h.zd"))));
+  runCheck(b, 1);
+
+  // Other text is another entry, and editing a project's `.zd` leaves its
+  // copy.
+  writeFileSync(resolve(b, "machine.h.zd"), `${contract}\n`);
+  settle(resolve(b, "machine.h.zd"));
+  runCheck(b, 2);
+  assert.equal(entries().length, 2);
+  runCheck(declared("declared-c", `${contract}\n`), 2);
+  runCheck(declared("declared-d", contract), 2);
+}, 300_000);
+
 test("publishes one machine-wide entry when cold checks race", async () => {
   const f = machineCacheFixture("machine-cache-race");
   const { localDriver, environment, project, runCheck, entryFiles } = f;
