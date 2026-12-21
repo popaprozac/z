@@ -1068,6 +1068,9 @@ or retaining ARC identity. Primitive views use their ordinary value load.
 The methods work in synchronous code and async frames, through transparent
 type aliases, and in matching. They do not reinterpret enums, objects, or
 pointers, perform endian conversion, or define a serialized byte format.
+To compare a native handle with an integer a native API gives back, read the
+handle's address with
+[`usize.addressOf(in handle)`](#native-handle-addresses).
 The [tagged-status example](../examples/language/basics/integer-bits.zs) packs
 and restores a signed code in an unsigned value.
 
@@ -5391,6 +5394,52 @@ such current boundary: checked and unsafe Z both reject them. The field
 projection vocabulary exposes only non-escaping views into existing native
 storage; it does not change the record's ABI representation or make the record
 constructible.
+
+### Native handle addresses
+
+Some native APIs give back a pointer passed to them earlier, typed as an
+integer. A Carbon hotkey event names its `EventHotKeyRef` only by address, in
+the system-defined `NSEvent`'s `data1`; Win32 messages carry handles in
+`WPARAM` and `LPARAM`. `usize.addressOf(in handle)` reads a native handle's
+address, so code can tell which of its handles the integer names:
+
+```zs
+function isHotKey(in hotKey: Carbon.EventHotKeyRef, data1: i64): boolean {
+  return data1.toBits() == u64(usize.addressOf(in hotKey));
+}
+```
+
+The operand is a stored, non-null value of an imported native pointer type:
+
+- a C opaque or pointer typedef handle from header import or a `.zd`
+  contract, including an owned `.zd` resource with `deinit` (such as a Core
+  Foundation object released through `CFRelease`) and a reference-counted
+  `share` handle;
+- an Objective-C object reference, including an instance of a Z class that
+  extends an Objective-C class.
+
+The handle is borrowed for the read. It is not retained, released, consumed,
+or moved, and stays usable afterward. As for any `in` parameter, the `in` may
+be left off; `inout` and `out` are rejected. The operand is a binding or a
+field path that holds the handle, including a class field such as
+`in this.hotKey`, so bind a call's result before reading its address. These
+are rejected, each at the operand:
+
+- `T | null` and `Option<T>`: narrow the handle first, for example with a
+  `!= null` check;
+- Z values (structs, classes, enums, `Array`, `String`, closures, and
+  numbers): Z does not expose the address of its own storage;
+- imported values that are not pointers, such as C records, enums, and
+  scalars.
+
+The result is a `usize`. It lowers to `(uintptr_t)handle`, with no call or
+allocation, in synchronous code, async frames, and `@thread(main)` code. There
+is no conversion from an integer back to a handle.
+
+The number is only a number. It does not keep the handle alive, and once the
+handle is released the system may give the same address to another object, so
+compare it only while the handle is alive. `usize.addressOf` is native-only:
+Stage 0 rejects the call.
 
 ### Raw native source
 

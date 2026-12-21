@@ -9725,6 +9725,67 @@ test("owns typedef handles with untyped releases and keyword-named native parame
   }
 }, 300_000);
 
+test("reads native handle addresses with usize.addressOf natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const native = (command: string, file: string) => spawnSync(driver, [command, file], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  const printed = (stdout: string) => stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  // A borrowed C handle, owned `.zd` hotkey handles (directly, through an `in`
+  // parameter, and in a class field), and a CF-style shared handle whose
+  // reference count stays 1: each address is the one C sees, and only the
+  // matching hotkey's event data names it. The same holds in an async frame
+  // and on thread.main. Every hotkey is still released exactly once. An
+  // Objective-C object's address is its NSObject hash, also across an await.
+  const handles = native("run", resolve(projectRoot, "tests/fixtures/native-handle-address.zs"));
+  assert.equal(handles.status, 0, handles.stderr);
+  assert.equal(printed(handles.stdout), [
+    "target true", "hotkeys true true true true false", "field true false", "unregistered inside 0",
+    "unregistered 2", "shared true 1", "async true", "main true", "unregistered 2", "",
+  ].join("\n"));
+  if (process.platform === "darwin") {
+    const objects = native("run", resolve(projectRoot, "tests/fixtures/native-handle-address-objc.zs"));
+    assert.equal(objects.status, 0, objects.stderr);
+    assert.equal(printed(objects.stdout), "objc true false\nasync true\nmain true\n");
+  }
+  // Z values, nullable handles, unbound temporaries, and writable capabilities
+  // are rejected at the operand.
+  const project = resolve(directory, "handle-address-project");
+  mkdirSync(project, { recursive: true });
+  for (const fixtureName of ["native-handle-address.h", "native-handle-address.h.zd"]) {
+    writeFileSync(resolve(project, fixtureName), readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"));
+  }
+  const source = resolve(project, "main.zs");
+  for (const [statement, expected] of [
+    ["const counter = new Counter({ n: 1 }); const address = usize.addressOf(in counter);",
+      "4:77: error: usize.addressOf requires an imported native handle or Objective-C object; Counter is a Z value, and Z does not expose the address of its storage"],
+    ["const count: usize = 5; const address = usize.addressOf(in count);",
+      "4:62: error: usize.addressOf requires an imported native handle or Objective-C object; usize is a Z value, and Z does not expose the address of its storage"],
+    ["let hotKey; try native.z_address_register(1, out hotKey); const address = usize.addressOf(in hotKey);",
+      "4:96: error: usize.addressOf requires a non-null handle, found native.ZAddressHotKeyRef | null; narrow it first"],
+    ["let hotKey; try native.z_address_register(1, out hotKey); const maybe = Option.fromNullable(hotKey); const address = usize.addressOf(in maybe);",
+      "4:139: error: usize.addressOf requires a non-null handle, found Option<native.ZAddressHotKeyRef>; narrow it first"],
+    ["const address = usize.addressOf(in native.z_address_application_target());",
+      "4:73: error: usize.addressOf borrows a stored handle; pass a binding or field that holds it, as `in handle`"],
+    ["let hotKey; try native.z_address_register(1, out hotKey); if (hotKey == null) throw -1; const address = usize.addressOf(inout hotKey);",
+      "4:123: error: inout is not valid for an immutable borrow"],
+  ] as const) {
+    writeFileSync(source, [
+      'import native from "native-handle-address.h";',
+      "class Counter { n: i32; }",
+      "function probe(): i32 throws i32 {",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const check = native("check", source);
+    assert.equal(check.status, 1, statement);
+    assert.ok(check.stderr.includes(`${source}:${expected}`), check.stderr);
+  }
+}, 300_000);
+
 test("compiles a multi-module Z application through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const applicationSource = resolve(
