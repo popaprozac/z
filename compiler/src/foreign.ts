@@ -1485,6 +1485,38 @@ function collectNamedTypes(
       });
     }
   }
+  // A typedef spelling keeps its scalar or enum alias; otherwise Clang's builtin type maps.
+  const constantTypeName = (qualType: string, desugaredQualType = qualType): string | null => {
+    const named = resolvePotentialNamedType(qualType, [], namedTypes);
+    const typeName = named?.kind === "scalar" || named?.kind === "enum"
+      ? named.typeName
+      : mapBuiltinType(desugaredQualType);
+    return typeName === "void" || typeName === "boolean" ? null : typeName;
+  };
+  // Members of enums with no typedef, such as Carbon's `enum { kVK_ANSI_J = 0x26 }`,
+  // take the type Clang gives each one. Only file-scope enums and, in C, enums
+  // nested in records belong to the header's API; function-local ones do not.
+  // C++ gives each member its enum's type, which has no Z name, so none map there.
+  const addFileScopeEnumMembers = (scope: ClangNode): void => {
+    for (const child of scope.inner ?? []) {
+      if (child.kind === "RecordDecl") addFileScopeEnumMembers(child);
+      if (child.kind !== "EnumDecl") continue;
+      for (const constant of child.inner ?? []) {
+        if (constant.kind !== "EnumConstantDecl" || !constant.name || !constant.type?.qualType) continue;
+        if (constants.has(constant.name)) continue;
+        const typeName = constantTypeName(constant.type.qualType, constant.type.desugaredQualType);
+        if (!typeName) continue;
+        constants.set(constant.name, {
+          name: constant.name,
+          cName: constant.name,
+          typeName,
+          sourceKind: "enum",
+          metadata: foreignDeclarationMetadata(constant),
+        });
+      }
+    }
+  };
+  addFileScopeEnumMembers(root);
   // Header-defined scalar constants such as AppKit's
   // `static const NSModalResponse NSModalResponseOK` are values, not enum
   // cases or preprocessor macros. They are nevertheless safe, typed native
@@ -1500,13 +1532,8 @@ function collectNamedTypes(
       || !node.type?.qualType
       || !/^const\b/.test(node.type.qualType.trim())
     ) return;
-    const named = resolvePotentialNamedType(node.type.qualType, [], namedTypes);
-    const typeName = named?.kind === "scalar"
-      ? named.typeName
-      : named?.kind === "enum"
-        ? named.typeName
-        : mapBuiltinType(node.type.desugaredQualType ?? node.type.qualType);
-    if (!typeName || typeName === "void" || typeName === "boolean") return;
+    const typeName = constantTypeName(node.type.qualType, node.type.desugaredQualType);
+    if (!typeName) return;
     constants.set(node.name, {
       name: node.name,
       cName: node.name,

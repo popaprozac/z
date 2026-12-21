@@ -2027,6 +2027,42 @@ test("preserves scalar typedef identity for typed native constants", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+test("types members of enums without a typedef as Clang types them", () => {
+  const directory = mkdtempSync("/tmp/z-foreign-anonymous-enums-");
+  writeFileSync(resolve(directory, "anon.h"), [
+    "#include <stdint.h>",
+    "enum { Z_ANSWER = 42, Z_NEXT = Z_ANSWER + 1 };",
+    "enum : uint16_t { Z_SMALL = 7 };",
+    "enum { Z_HIGH_BIT = 0x80000000 };",
+    "enum { Z_HUGE = 0x100000000 };",
+    "enum ZTag { Z_TAGGED = 3 };",
+    "struct ZHolder { enum { Z_IN_RECORD = 9 } mode; };",
+    "enum { Z_PICK = 1 };",
+    "#define Z_PICK 1ULL",
+    "static inline int z_local(void) { enum { Z_LOCAL = 5 }; return Z_LOCAL; }",
+    "",
+  ].join("\n"));
+  const main = resolve(directory, "main.zs");
+  const source = 'import native from "./anon.h";\nfunction main(): i32 { return 0; }\n';
+  writeFileSync(main, source);
+  const constants = analyzeSource(source, main).foreignModules.get("native")?.constants;
+  const names = ["Z_ANSWER", "Z_NEXT", "Z_SMALL", "Z_HIGH_BIT", "Z_HUGE", "Z_TAGGED", "Z_IN_RECORD", "Z_PICK", "Z_LOCAL"];
+  assert.deepEqual(
+    names.map((name) => [name, constants?.get(name)?.typeName, constants?.get(name)?.sourceKind]),
+    [
+      ["Z_ANSWER", "i32", "enum"],
+      ["Z_NEXT", "i32", "enum"],
+      ["Z_SMALL", "native.uint16_t", "enum"],
+      ["Z_HIGH_BIT", "u32", "enum"],
+      ["Z_HUGE", "u64", "enum"],
+      ["Z_TAGGED", "i32", "enum"],
+      ["Z_IN_RECORD", "i32", "enum"],
+      ["Z_PICK", "i32", "enum"],
+      ["Z_LOCAL", undefined, undefined],
+    ],
+  );
+});
+
 test("imports typed object-like integer macros without textual substitution", () => {
   const example = resolve(projectRoot, "tests/fixtures/macro-constants.zs");
   const source = readFileSync(example, "utf8");
