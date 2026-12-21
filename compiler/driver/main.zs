@@ -12,6 +12,7 @@ import {
 } from "../frontend/c-emitter.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
 import { emitProgramMetadata } from "../frontend/program-metadata.zs";
+import { ModuleResolveError } from "../frontend/semantic-model.zs";
 import {
   decodeRawForeignDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
@@ -34,7 +35,12 @@ import {
 import { nativeCSpelling } from "../frontend/parser.zs";
 import { sha256 } from "./content-hash.zs";
 import { runLanguageServer } from "./language-server.zs";
-import { loadProject, NativeProject, validateExecutableEntry } from "./project-loader.zs";
+import {
+  loadProject,
+  loadProjectDeclarations,
+  NativeProject,
+  validateExecutableEntry,
+} from "./project-loader.zs";
 
 struct RunCacheMetadata {
   value: String;
@@ -158,15 +164,25 @@ function checkProject(
   return 0;
 }
 
+// With `declarations`, bodies are not checked: calls and struct literals are
+// empty, and declaration errors are listed in the JSON instead of failing.
 function metadataProject(
   in entryPath: String,
-  in generatedPath: Option<String>
+  in generatedPath: Option<String>,
+  declarations: boolean
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
+  if (declarations) {
+    const project = try loadProjectDeclarations(input.entryPath, generatedPath);
+    const metadata = try emitProgramMetadata(project.modules, project.graph, project.errors);
+    console.write(metadata);
+    return 0;
+  }
   const project = try loadProject(input.entryPath, generatedPath, false);
   try validateExecutableEntry(project, false);
-  const metadata = try emitProgramMetadata(project.modules, project.graph);
+  const noErrors = Array<ModuleResolveError>();
+  const metadata = try emitProgramMetadata(project.modules, project.graph, noErrors);
   console.write(metadata);
   return 0;
 }
@@ -1477,6 +1493,7 @@ function runProject(
 struct GeneratedInputArguments {
   inputPath: String;
   generatedPath: Option<String>;
+  declarations: boolean;
 }
 
 function parseGeneratedInputArguments(
@@ -1487,9 +1504,16 @@ function parseGeneratedInputArguments(
   let inputSeen = false;
   let generatedPath = Option<String>.none;
   let generatedSeen = false;
+  let declarations = false;
   let index: usize = 1;
   while (index < arguments.length) {
     const argument = copy arguments[index];
+    if (argument == "--declarations" && command == "metadata") {
+      if (declarations) throw "--declarations may be supplied only once";
+      declarations = true;
+      index = index + 1;
+      continue;
+    }
     if (argument == "--generated") {
       if (generatedSeen) throw "--generated may be supplied only once";
       if (index + 1 >= arguments.length) {
@@ -1512,7 +1536,7 @@ function parseGeneratedInputArguments(
     inputSeen = true;
     index = index + 1;
   }
-  return GeneratedInputArguments({ inputPath, generatedPath });
+  return GeneratedInputArguments({ inputPath, generatedPath, declarations });
 }
 
 function reportOutcome(outcome: Result<i32, String>): i32 {
@@ -1589,7 +1613,8 @@ function main(): i32 {
     };
     const outcome = attempt metadataProject(
       options.inputPath,
-      options.generatedPath
+      options.generatedPath,
+      options.declarations
     );
     return reportOutcome(outcome);
   }

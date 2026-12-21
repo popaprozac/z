@@ -21057,7 +21057,9 @@ export function resolveParsedModulesWithForeignContracts(
   in foreignContracts: Array<NativeForeignModuleContract>
 ): ModuleGraph throws ModuleResolveError {
   const entry = try findEntryModule(parsed, entryPath);
-  let modules = try buildResolvedModules(parsed);
+  let importErrors = Array<ModuleResolveError>();
+  let modules = buildResolvedModules(parsed, inout importErrors);
+  if (importErrors.length > 0) throw copy importErrors[0];
   markCompileTimeConstants(parsed, inout modules);
   // Foreign types participate in ordinary type validation, including
   // Objective-C protocol conformance. Attach their checked semantic contracts
@@ -21086,5 +21088,57 @@ export function resolveParsedModulesWithForeignContracts(
 
   try validateNativeObjCSubclassRawAccess(parsed, modules);
   const dependencyOrder = try resolveModuleOrder(parsed, modules, entry);
+  return ModuleGraph({ modules, dependencyOrder, entry });
+}
+
+// The graph's declarations without its bodies: imports and declaration
+// signatures resolve as above, and each error is recorded in `errors` instead
+// of stopping at the first. Only a missing entry throws.
+export function resolveModuleDeclarations(
+  in parsed: Array<ParsedModule>,
+  in entryPath: String,
+  in foreignContracts: Array<NativeForeignModuleContract>,
+  inout errors: Array<ModuleResolveError>
+): ModuleGraph throws ModuleResolveError {
+  const entry = try findEntryModule(parsed, entryPath);
+  let modules = buildResolvedModules(parsed, inout errors);
+  markCompileTimeConstants(parsed, inout modules);
+  // Each step needs the one before it.
+  match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+    success => match (attempt validateNativeObjCSubclassDeclarations(parsed, modules)) {
+      success => match (attempt prepareNativeObjCSubclassTypes(parsed, inout modules)) {
+        success => match (attempt validateNativeObjCSubclassStorage(parsed, modules)) {
+          success => {}
+          failure(error) => errors.push(error);
+        }
+        failure(error) => errors.push(error);
+      }
+      failure(error) => errors.push(error);
+    }
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateNativeCLayouts(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateNativeCExports(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  let index: usize = 0;
+  while (index < parsed.length) {
+    match (attempt validateModuleTypes(parsed[index], modules, index)) {
+      success => {}
+      failure(error) => errors.push(error);
+    }
+    index = index + 1;
+  }
+  const dependencyOrder = match (attempt resolveModuleOrder(parsed, modules, entry)) {
+    success(order) => order;
+    failure(error) => {
+      errors.push(error);
+      select Array<usize>();
+    }
+  };
   return ModuleGraph({ modules, dependencyOrder, entry });
 }

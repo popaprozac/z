@@ -278,7 +278,7 @@ The bootstrapped native command accepts the same project-directory forms for
 z check [entry.zs | project-directory | z.json]
 z test [entry.zs | project-directory | z.json]
 z emit [entry.zs | project-directory | z.json]
-z metadata [entry.zs | project-directory | z.json]
+z metadata [entry.zs | project-directory | z.json] [--declarations]
 z emit <entry.zs> <output.c>                 # bootstrap compatibility
 z build [project-directory | z.json] [--release]
 z build <entry.zs> <output> [--release]      # bootstrap compatibility
@@ -286,7 +286,11 @@ z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 ```
 
 `emit` prints readable C without invoking Clang or writing a project artifact;
-the two-path bootstrap compatibility form writes the requested file. `build`
+the two-path bootstrap compatibility form writes the requested file.
+`metadata --declarations` lists the program's declarations without checking
+bodies, for generators that run before the generated bodies check: declaration
+errors are listed in its JSON `diagnostics`, and it exits 0 whenever it writes
+JSON. See [the native driver](../compiler/driver/README.md) for the schema. `build`
 retains generated C in its cache while publishing the requested native output.
 Native `run` uses the project-local
 `.z-cache/run` and skips Clang when emitted C, target/toolchain settings,

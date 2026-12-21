@@ -6392,6 +6392,136 @@ test("reports struct literals in default arguments in native program metadata", 
   );
 }, 300_000);
 
+test("reports parameter names in native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-parameter-names");
+  mkdirSync(project, { recursive: true });
+  const library = resolve(project, "lib.zs");
+  writeFileSync(library, [
+    "export function render(title: String, inout depth: i32): usize {",
+    "  depth = depth + 1;",
+    "  return title.byteLength;",
+    "}",
+    "",
+    "export class Counter {",
+    "  value: i32;",
+    "  constructor(start: i32, step: i32) {",
+    "    this.value = start + step;",
+    "  }",
+    "  function add(amount: i32, in label: String): usize {",
+    "    return label.byteLength + usize(this.value + amount);",
+    "  }",
+    "}",
+    "",
+  ].join("\n"));
+  type Signature = { parameterNames: string[] };
+  type Symbol = {
+    name: string;
+    functionSignature: Signature | null;
+    typeSignature: {
+      methods: Array<{ name: string; signature: Signature }>;
+      constructorSignature: Signature | null;
+    } | null;
+  };
+  // Names come from declarations, so both modes report them.
+  for (const mode of [[], ["--declarations"]]) {
+    const metadata = spawnSync(driver, ["metadata", library, ...mode], { encoding: "utf8" });
+    assert.equal(metadata.status, 0, metadata.stderr);
+    const document = JSON.parse(metadata.stdout) as {
+      modules: Array<{ symbols: Symbol[] }>;
+      diagnostics: unknown[];
+    };
+    assert.deepEqual(document.diagnostics, []);
+    const symbol = (name: string) => document.modules[0].symbols.find((candidate) => candidate.name === name)!;
+    assert.deepEqual(symbol("render").functionSignature!.parameterNames, ["title", "depth"]);
+    const counter = symbol("Counter").typeSignature!;
+    assert.deepEqual(
+      counter.methods.map((method) => [method.name, method.signature.parameterNames]),
+      [["add", ["amount", "label"]]],
+    );
+    assert.deepEqual(counter.constructorSignature!.parameterNames, ["start", "step"]);
+  }
+}, 300_000);
+
+test("lists declarations without checking bodies under native metadata --declarations", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-declarations");
+  mkdirSync(project, { recursive: true });
+  const props = resolve(project, "props.zs");
+  writeFileSync(props, "export struct Props {\n  title: String;\n  count: i32 = 0;\n}\n");
+  const main = resolve(project, "main.zs");
+  const canonicalProject = realpathSync(project);
+  type Document = {
+    modules: Array<{
+      path: string;
+      symbols: Array<{ name: string; functionSignature: { parameterTypes: string[] } | null }>;
+      calls: unknown[];
+      structLiterals: unknown[];
+    }>;
+    diagnostics: Array<{ path: string; line: number; column: number; code: string | null; message: string }>;
+  };
+  const metadata = (lines: string[], ...flags: string[]) => {
+    writeFileSync(main, [...lines, ""].join("\n"));
+    return spawnSync(driver, ["metadata", main, ...flags], { encoding: "utf8" });
+  };
+
+  // A body error fails full metadata; declarations are still listed.
+  const bodyError = [
+    'import { Props } from "./props.zs";',
+    "export function view(props: Props): i32 {",
+    "  return missing(props);",
+    "}",
+  ];
+  assert.equal(metadata(bodyError).status, 1);
+  const declared = metadata(bodyError, "--declarations");
+  assert.equal(declared.status, 0, declared.stderr);
+  const document = JSON.parse(declared.stdout) as Document;
+  assert.deepEqual(document.diagnostics, []);
+  assert.deepEqual(
+    document.modules.map((module) => [
+      module.path,
+      module.symbols.map((symbol) => [symbol.name, symbol.functionSignature?.parameterTypes ?? null]),
+      module.calls.length + module.structLiterals.length,
+    ]),
+    [
+      [`${canonicalProject}/main.zs`, [["view", ["Props"]]], 0],
+      [`${canonicalProject}/props.zs`, [["Props", null]], 0],
+    ],
+  );
+
+  // Declaration errors are listed in order found: a duplicate export, an
+  // import of a name that is not exported, and an unknown type in a
+  // signature. The body error beside them is not checked.
+  const declarationErrors = [
+    'import { Props, Absent } from "./props.zs";',
+    "export function view(props: Props, extra: Missing): i32 {",
+    "  return missing(props);",
+    "}",
+    "export function view(): i32 {",
+    "  return 0;",
+    "}",
+  ];
+  const listed = metadata(declarationErrors, "--declarations");
+  assert.equal(listed.status, 0, listed.stderr);
+  const at = (line: number, text: string) => ({
+    path: `${canonicalProject}/main.zs`,
+    line,
+    column: declarationErrors[line - 1].indexOf(text) + 1,
+    code: null,
+  });
+  assert.deepEqual((JSON.parse(listed.stdout) as Document).diagnostics, [
+    { ...at(5, "function"), message: "duplicate module binding view" },
+    { ...at(1, "Absent"), message: "module ./props.zs has no export Absent" },
+    { ...at(2, "Missing"), message: "unknown type Missing" },
+  ]);
+
+  // The parser has no recovery, so a parse error still writes nothing.
+  const parseError = metadata(["export function view(: i32 {", "}"], "--declarations");
+  assert.equal(parseError.status, 1);
+  assert.equal(parseError.stdout, "");
+  assert.match(parseError.stderr, /main\.zs:1:22: error: expected a parameter name/);
+}, 300_000);
+
 test("builds C export libraries through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const cExportProject = resolve(

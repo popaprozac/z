@@ -668,6 +668,8 @@ export struct ModuleFunctionSignature {
   typeParameterConstraints: Array<ModuleTypeParameterConstraint>;
   parameterModes: Array<String>;
   parameterTypes: Array<String>;
+  // As declared in Z source; empty for signatures that have no source names.
+  parameterNames: Array<String> = Array<String>();
   // How many trailing parameters declare a default a call may omit.
   defaultedParameters: usize = 0;
   // A C variadic function accepts promoted scalar or text arguments after these.

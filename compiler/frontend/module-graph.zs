@@ -43,6 +43,16 @@ import {
 export function parseModule(
   in source: ModuleSource
 ): ParsedModule throws ModuleResolveError {
+  const module = try parseModuleSyntax(source);
+  try validateParsedModule(module);
+  return module;
+}
+
+// A module as parsed, before its declarations are checked against each other:
+// a lexer or parser error has no module to continue with.
+export function parseModuleSyntax(
+  in source: ModuleSource
+): ParsedModule throws ModuleResolveError {
   const tokenOutcome = attempt tokenize(source.source);
   const tokens = match (tokenOutcome) {
     success(tokens) => tokens;
@@ -75,7 +85,7 @@ export function parseModule(
   };
   try pruneModuleConditionals(inout program, source.path, source.targetPlatform, source.targetArchitecture);
   try pruneTargetBranches(inout program, source.path, source.targetPlatform, source.targetArchitecture);
-  const module = ParsedModule({
+  return ParsedModule({
     // Entries and imports are found by normalized path; Windows paths arrive with backslashes.
     path: normalizedModulePath(source.path),
     packageIdentity: source.packageIdentity.copyBytes(0, source.packageIdentity.byteLength),
@@ -85,6 +95,13 @@ export function parseModule(
     packageSpecifiers: copy source.packageSpecifiers,
     program,
   });
+}
+
+// Its declarations' names are distinct, and package-internal ones have a
+// package to be internal to.
+export function validateParsedModule(
+  in module: ParsedModule
+): void throws ModuleResolveError {
   if (module.packageIdentity.byteLength == 0) {
     for (const declaration of module.program.declarations) {
       if (!declaration.packageVisible) continue;
@@ -98,7 +115,6 @@ export function parseModule(
     }
   }
   try validateModuleBindings(module);
-  return module;
 }
 
 export function parseModuleSources(
@@ -264,6 +280,9 @@ function resolveDependency(
       );
     }
   };
+  // The module exists, so it stays a dependency even when a name it is asked
+  // for is not exported.
+  dependencies.push(dependency);
   if (declaration.selective) {
     for (const binding of declaration.bindings) {
       // A re-export publishes the name, so only a public export qualifies.
@@ -296,30 +315,41 @@ function resolveDependency(
       }
     }
   }
-  dependencies.push(dependency);
 }
 
+// An import or re-export that does not resolve is recorded in `errors`; the
+// module keeps the dependencies that do.
 function resolveDependencies(
   in modules: Array<ParsedModule>,
-  in module: ParsedModule
-): Array<usize> throws ModuleResolveError {
+  in module: ParsedModule,
+  inout errors: Array<ModuleResolveError>
+): Array<usize> {
   let dependencies = Array<usize>();
   for (const declaration of module.program.imports) {
-    try resolveDependency(modules, module, declaration, inout dependencies);
+    match (attempt resolveDependency(modules, module, declaration, inout dependencies)) {
+      success => {}
+      failure(error) => errors.push(error);
+    }
   }
   for (const declaration of module.program.reexports) {
-    try resolveDependency(modules, module, declaration, inout dependencies);
+    match (attempt resolveDependency(modules, module, declaration, inout dependencies)) {
+      success => {}
+      failure(error) => errors.push(error);
+    }
   }
   return dependencies;
 }
 
+// Every module, with each import or re-export that does not resolve recorded
+// in `importErrors`, in module and source order.
 export function buildResolvedModules(
-  in parsed: Array<ParsedModule>
-): Array<ResolvedModule> throws ModuleResolveError {
+  in parsed: Array<ParsedModule>,
+  inout importErrors: Array<ModuleResolveError>
+): Array<ResolvedModule> {
   let modules = Array<ResolvedModule>();
   let index: usize = 0;
   while (index < parsed.length) {
-    const dependencies = try resolveDependencies(parsed, parsed[index]);
+    const dependencies = resolveDependencies(parsed, parsed[index], inout importErrors);
     const symbols = buildModuleSymbols(parsed, parsed[index]);
     const symbolIndices = buildModuleSymbolIndices(symbols);
     const reexports = buildModuleReexports(parsed, parsed[index]);
