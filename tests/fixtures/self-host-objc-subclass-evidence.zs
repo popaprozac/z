@@ -5,7 +5,7 @@ import { decodeRawForeignDeclarations } from "../../compiler/frontend/foreign-de
 import { normalizeForeignContracts, parseForeignContracts } from "../../compiler/frontend/foreign-contracts.zs";
 import { buildResolvedModules, parseModule } from "../../compiler/frontend/module-graph.zs";
 import { ParsedModule } from "../../compiler/frontend/module-symbols.zs";
-import { ModuleSource, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
+import { ModuleResolveError, ModuleSource, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
 import { attachForeignContracts, NativeForeignModuleContract } from "../../compiler/frontend/semantic-foreign.zs";
 import {
   prepareNativeObjCSubclassTypes, validateNativeObjCSubclassDeclarations,
@@ -108,10 +108,9 @@ function inspect(in path: String, in sourcePath: String, in mode: String, in pla
   };
   let parsedModules = Array<ParsedModule>();
   parsedModules.push(parsed);
-  let resolved = match (attempt buildResolvedModules(parsedModules)) {
-    success(value) => value;
-    failure(error) => throw copy error.message;
-  };
+  let importErrors = Array<ModuleResolveError>();
+  let resolved = buildResolvedModules(parsedModules, inout importErrors);
+  if (importErrors.length > 0) throw copy importErrors[0].message;
   let foreignModules = Array<NativeForeignModuleContract>();
   foreignModules.push(NativeForeignModuleContract({
     modulePath: "probe.zs", cacheKey: "subclass-wire", dependencyPath: "", contracts: normalized,
