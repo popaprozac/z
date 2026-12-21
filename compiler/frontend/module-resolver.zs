@@ -5992,6 +5992,50 @@ function requireNamespaceMember(
   }
 }
 
+// A static access on a type the compiler provides names one of the members
+// checked before this, or nothing: `i32.foo`, `String.addressOf(5)`, and
+// `Utf8Error.nope` are refused here. A user or foreign type answers for its own.
+function requireBuiltinStaticMember(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  memberIndex: usize,
+  in memberKind: String
+): void throws ModuleResolveError {
+  const receiverIndex = tree.nodes[memberIndex].children[0];
+  const authoredType = typeExpressionName(tree, receiverIndex);
+  const ownerType = transparentTypeName(modules, moduleIndex, authoredType);
+  const base = identifierLookupName(ownerType);
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], base);
+  if (symbolIndex < modules[moduleIndex].symbols.length) {
+    const symbol = view modules[moduleIndex].symbols[symbolIndex];
+    if (symbol.kind != ModuleSymbolKind.importedSymbol || symbol.foreignHeader.byteLength > 0) return;
+    match (in symbol.targetModule) {
+      some(_) => return;
+      none => {}
+    }
+    // A std module's types are PascalCase; its values (scheduler, thread) are not.
+    if (symbol.importedName.byteLength == 0 || symbol.importedName.byteAt(0) < 65 || symbol.importedName.byteAt(0) > 90) return;
+  } else if (!isIntrinsicTypeName(base)) {
+    return;
+  }
+  // A variant may take its type from context, as `take(Option.none)` does.
+  const memberName = identifierLookupName(tree.nodes[memberIndex].value);
+  if (isKnownMatchVariant(modules, moduleIndex, ownerType, memberName)
+    || (base == "Option" && (memberName == "some" || memberName == "none"))
+    || (base == "Result" && (memberName == "success" || memberName == "failure"))) return;
+  // Array's and Channel's statics belong to an element type: Array<T>.withCapacity.
+  if (ownerType == base && (base == "Array" || base == "Channel")) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${base} expects 1 type argument(s), received 0`,
+      tree.nodes[receiverIndex].line, tree.nodes[receiverIndex].column);
+  }
+  throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `type ${authoredType} has no static ${memberKind} ${memberName}`,
+    tree.nodes[memberIndex].line, tree.nodes[memberIndex].column);
+}
+
 // `io.stdin.read(...)`, `io.stdout.write(...)`, `io.stdout.flush()`: a call
 // on one of std/io's streams, through a namespace no binding shadows.
 function standardStreamCall(
@@ -11059,6 +11103,7 @@ function inferExpressionNodeKind(
           );
         }
       }
+      try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
       return "";
     }
     let receiverValueType = receiverType.copyBytes(0, receiverType.byteLength);
@@ -16929,6 +16974,7 @@ function inferExpressionNodeKind(
           }
         }
       }
+      if (ownerType.byteLength == 0) try requireBuiltinStaticMember(module, modules, moduleIndex, tree, calleeIndex, "method");
     }
     try inferUnclassifiedCallArguments(
       module,
