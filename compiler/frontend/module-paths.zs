@@ -129,7 +129,8 @@ export function normalizedModulePath(in path: String): String {
           && segments[0].byteLength == 2
           && segments[0].byteAt(1) == 58
         ) floor = 1;
-        if (count > floor) count = count - 1;
+        // A relative path keeps leading ".." segments: "../.." stays two levels up.
+        if (count > floor && segments[count - 1] != "..") count = count - 1;
         else if (!absolute) {
           storeSegment(inout segments, count, segment);
           count = count + 1;
