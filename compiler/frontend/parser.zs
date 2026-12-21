@@ -609,6 +609,16 @@ function takeOverloadMark(in tokens: Array<Token>, inout current: usize): Token 
   return mark;
 }
 
+// `overload` before a type, trait, or constant declaration.
+function misplacedOverloadMarkAt(in tokens: Array<Token>, index: usize): boolean {
+  if (index + 1 >= tokens.length || tokens[index].kind != TokenKind.identifier) return false;
+  if (tokens[index].text != "overload") return false;
+  const next = tokens[index + 1].kind;
+  return next == TokenKind.structKeyword || next == TokenKind.classKeyword
+    || next == TokenKind.traitKeyword || next == TokenKind.enumKeyword
+    || next == TokenKind.constKeyword;
+}
+
 function rejectMemberOverloadMark(in tokens: Array<Token>, current: usize): void throws ParserError {
   if (overloadMarkAt(tokens, current)) throw fail(tokens[current],
     "`overload` applies to module functions; methods, static methods, and constructors cannot be overloaded");
@@ -4238,6 +4248,9 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     }
 
     const overloadMark = takeOverloadMark(tokens, inout current);
+    if (overloadMark.text.byteLength == 0 && misplacedOverloadMarkAt(tokens, current)) {
+      throw fail(tokens[current], "`overload` applies to a function declaration");
+    }
     const optimization = try takeOptimizationMark(tokens, inout current);
     let asynchronous = false;
     if (tokens[current].kind == TokenKind.asyncKeyword) {

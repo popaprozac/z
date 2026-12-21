@@ -2908,7 +2908,7 @@ function appendGenericFunctionUse(
         consumerModuleIndex,
         ownerModuleIndex: resolution.targetModuleIndex,
         ownerSymbolIndex: resolution.targetSymbolIndex,
-        name: symbol.name.copyBytes(0, symbol.name.byteLength),
+        name: overloadMemberName(symbol),
         typeParameters: copyStrings(signature.typeParameters),
         typeArguments: move arguments,
         typeArgumentIdentities: move identities,
