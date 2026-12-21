@@ -88,6 +88,7 @@ import {
 import {
   collectionMethodMutates,
   collectionMethodSignature,
+  nativeHandleAddressSignature,
   numericBitsSignature,
   numericBitsType,
   iterationElementType,
@@ -285,6 +286,7 @@ import {
 } from "./semantic-type-validation.zs";
 import {
   arenaOwnerBundleFieldName,
+  nativeHandleAddressProblem,
   substituteGenericType,
   typeContainsForeignValueStorage,
   typeContainsNativeObjCStorage,
@@ -6111,6 +6113,52 @@ function inferStringFromCall(
     inout bindings, inout evidence);
   try requireSettledExpressionType(module, tree, arguments[0], argumentType);
   return "String";
+}
+
+// `usize.addressOf(in handle)` borrows a stored, non-null native pointer for
+// the read and gives its address; it never retains, consumes, or moves it.
+function inferNativeHandleAddressCall(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in children: Array<usize>,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const arguments = callArgumentNodes(children);
+  if (arguments.length != 1) {
+    throw genericCallError(module, tree, calleeIndex, `usize.addressOf expects 1 argument, received ${arguments.length}`);
+  }
+  let operand = arguments[0];
+  // The read is one cast and no callee runs while the handle is lent, so an
+  // explicit `in` asks no more of the operand than a bare one, even through a class.
+  if (tree.nodes[operand].kind == ExpressionKind.argumentReferenceExpression && tree.nodes[operand].value == "in"
+    && tree.nodes[operand].children.length == 1) {
+    operand = tree.nodes[operand].children[0];
+  }
+  let handleType = storagePathTypeName(modules, moduleIndex, tree, operand, bindings);
+  const stored = handleType.byteLength > 0;
+  // Anything else is rejected below; its type only makes the message precise.
+  if (!stored) handleType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, operand,
+    inout bindings, inout evidence);
+  let problem = handleType.byteLength > 0 ? nativeHandleAddressProblem(modules, moduleIndex, handleType) : "";
+  if (problem.byteLength == 0 && !stored) {
+    problem = "usize.addressOf borrows a stored handle; pass a binding or field that holds it, as `in handle`";
+  }
+  if (problem.byteLength > 0) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, problem,
+      tree.nodes[operand].line, tree.nodes[operand].column);
+  }
+  if (stringStartsWith(handleType, "view ")) handleType = handleType.copyBytes(5, handleType.byteLength);
+  const signature = nativeHandleAddressSignature(handleType);
+  const checkedArguments = Array<usize>(operand);
+  return try inferSignatureCallType(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+    checkedArguments, inout bindings, "", "", "usize.addressOf", signature, Array<NativeValueBinding>(), 0, 0,
+    "value", inout evidence);
 }
 
 // The values the native compiler formats for console: numbers, booleans,
@@ -14211,6 +14259,10 @@ function inferExpressionNodeKind(
               signature, substitutions, 0, 0, "value", inout evidence
             );
           }
+        }
+        if (memberName == "addressOf" && transparentTypeName(modules, moduleIndex, namespaceName) == "usize") {
+          return try inferNativeHandleAddressCall(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+            children, inout bindings, inout evidence);
         }
         if (
           memberName == "spawn"

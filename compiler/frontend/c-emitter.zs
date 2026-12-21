@@ -6805,6 +6805,15 @@ function appendExpression(
     output.append(")");
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.nativeHandleAddress) {
+    if (declaration.expressions[index].children.length != 1) {
+      throw "native C emission received a malformed native handle address";
+    }
+    output.append("((size_t)(uintptr_t)(");
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append("))");
+    return;
+  }
   if (declaration.expressions[index].kind == LoweredExpressionKind.numericBitReinterpretation) {
     if (declaration.expressions[index].children.length != 1 || declaration.expressions[index].labels.length != 1) {
       throw "native C emission received malformed numeric bit reinterpretation";
