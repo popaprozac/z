@@ -18,6 +18,7 @@ import {
   parseModuleSources,
   resolveModuleOrder,
 } from "./module-graph.zs";
+import { isStandardModuleHeader } from "./module-paths.zs";
 import {
   ParsedModule,
   ParsedModuleBatch,
@@ -2495,6 +2496,22 @@ function importedStandardNamespace(
       && declaration.moduleName == localName
       && declaration.header == header
     ) return true;
+  }
+  return false;
+}
+
+// Whether `localName` is bound by an import from a std module, as a namespace
+// or as one selected name.
+function importsNameFromStandardModule(in module: ParsedModule, in localName: String): boolean {
+  for (const declaration of module.program.imports) {
+    if (declaration.reexport || !isStandardModuleHeader(declaration.header)) continue;
+    if (!declaration.selective) {
+      if (declaration.moduleName == localName) return true;
+      continue;
+    }
+    for (const binding of declaration.bindings) {
+      if (binding.localName == localName) return true;
+    }
   }
   return false;
 }
@@ -6011,7 +6028,9 @@ function requireBuiltinStaticMember(
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], base);
   if (symbolIndex < modules[moduleIndex].symbols.length) {
     const symbol = view modules[moduleIndex].symbols[symbolIndex];
-    if (symbol.kind != ModuleSymbolKind.importedSymbol || symbol.foreignHeader.byteLength > 0) return;
+    // Only std imports are checked here; a header import such as a C++
+    // namespace answers for its own members.
+    if (symbol.kind != ModuleSymbolKind.importedSymbol || !importsNameFromStandardModule(module, base)) return;
     match (in symbol.targetModule) {
       some(_) => return;
       none => {}
