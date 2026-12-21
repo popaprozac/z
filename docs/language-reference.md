@@ -2465,6 +2465,95 @@ center(CenterOptions({ animate: true }));   // margin's default only
 - A default is not part of the function's type. A call through a function
   value (`const f = center;`) or a trait value passes every argument.
 
+### Overloading
+
+Module functions may share a name when each is marked `overload` (native
+compiler only). The functions with one name form its overload set, and a call
+runs the member that best matches its arguments:
+
+```z
+export overload function describe(value: i32): String { ... }
+export overload function describe(value: String): String { ... }
+export overload function describe(value: i32, width: i32): String { ... }
+
+describe(3);        // describe(value: i32)
+describe("hi");     // describe(value: String)
+describe(3, 8);     // describe(value: i32, width: i32)
+```
+
+`overload` is a keyword only directly before `function`, `async`, `inline`, or
+`cold`, after `export` or `internal`, so it remains an ordinary name
+everywhere else. Every member needs it: a second `function describe` without
+it is the duplicate binding error `Z0603`, as is a function sharing its name
+with a constant, type, or import.
+
+Members must differ in parameter count or in at least one parameter type.
+These do not count, so members that differ only in them are `Z0603`:
+
+- passing modes (`x: i32` and `in x: i32`);
+- return types and effects (`async`, `throws`, `@thread(main)`);
+- the names of parameters or type parameters (`f<T>(x: T)` and `f<U>(y: U)`);
+- trailing parameters with defaults: `f(a: i32)` and `f(a: i32, b: i32 = 0)`
+  both take `(i32)`.
+
+A call chooses its member in steps:
+
+1. The members that accept the call as written are viable: argument count
+   with defaults, `inout`/`out` markers, each argument's type, explicit type
+   arguments, and the type the call's result must have, when it has one. That
+   expected type only removes members; it never decides between them.
+2. Each argument's match is ranked:
+
+   | Rank | Match |
+   | --- | --- |
+   | 1 | The same type, after aliases, or a literal at its default type (`i32`, `f64`) |
+   | 2 | An integer literal as another integer type, or a float literal as `f32` |
+   | 3 | An integer literal as a float type |
+   | 4 | Any other conversion, such as a struct passed as a trait value |
+
+3. A member beats another when it matches every argument at least as well and
+   one argument better. A member that wins one argument and loses another does
+   not beat the other.
+4. Among members still tied, a non-generic member beats a generic one; a more
+   specialized generic beats a less specialized one (`Array<T>` beats `T`,
+   `Pair<T, T>` beats `Pair<A, B>`); and a generic whose type parameters carry
+   more trait bounds beats one with fewer (`T: Shape` beats `T`).
+
+The call runs the one member left. When none is viable, or more than one is
+left, the call is error `Z0803`, with a note at each candidate:
+
+```text
+main.zs:9:10: error[Z0803]: call to "tiny" is ambiguous
+main.zs:1:10: note: tiny(x: u8)
+main.zs:2:10: note: tiny(x: u16)
+help: give the argument a type, for example tiny(u8(3))
+```
+
+A closure argument ranks by its shape: an unannotated closure matches any
+function-typed parameter with the same parameter count, and annotated
+parameter types count as the argument's types. Its body is checked only
+against the chosen member.
+
+Importing or re-exporting a name brings its whole set, and each member keeps
+its own visibility, so an importer sees the exported members. A module cannot
+add members to an imported set: declaring a function with an imported
+overloaded name is `Z0603`.
+
+In emitted C, each member's name carries a suffix derived from its parameter
+types. Functions without `overload` keep their names. Members exported with
+`@abi(c)` each need their own C name, as in `@abi(c, name: "describe_text")`;
+a single exported member may keep the Z name.
+
+Not supported:
+
+- `overload` on methods, static methods, constructors, and trait
+  requirements;
+- calling an overloaded function inside a generic function or a generic
+  type's methods (`Z0803`);
+- an overloaded function used as a value, without a call (`Z0803`);
+- an overloaded `main`, `z.json` `target.runtime.initialize`, or `.zbuild.json`
+  adapter `export`.
+
 ### Inline and cold functions
 
 `inline` and `cold` mark where a function's code goes. They are keywords

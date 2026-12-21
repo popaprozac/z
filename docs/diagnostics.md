@@ -76,7 +76,7 @@ Currently structured codes include:
 | `Z0501` | invalid standard-module path, import shape, or export |
 | `Z0601` | circular Z source-module import |
 | `Z0602` | missing Z module or exported declaration |
-| `Z0603` | duplicate source-module export or binding |
+| `Z0603` | duplicate source-module export or binding, or overloads that can't be told apart |
 | `Z0604` | invalid module-level constant declaration, type, or initializer |
 | `Z0610` | public C ABI name collides with the generated target runtime contract |
 | `Z0611` | configured C-ABI library runtime initializer has an invalid ownership or effect shape |
@@ -88,7 +88,7 @@ Currently structured codes include:
 | `Z0704` | borrowed storage could remain live in a task or across suspension |
 | `Z0801` | malformed, unmatched, or conflicting foreign API contract metadata |
 | `Z0802` | native declaration is unavailable for the explicit project deployment target |
-| `Z0803` | no unique viable native overload exists for a foreign call |
+| `Z0803` | no unique best overload exists for a call, or an overloaded function is used where one member can't be chosen |
 | `Z0804` | native declaration is deprecated for the explicit project deployment target |
 | `Z0805` | a typed native status result is called without `try` or `attempt` |
 | `Z0810` | Objective-C protocol adaptation or protocol-property binding is invalid |

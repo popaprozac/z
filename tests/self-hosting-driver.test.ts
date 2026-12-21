@@ -6622,7 +6622,7 @@ test("lists declarations without checking bodies under native metadata --declara
     code: null,
   });
   assert.deepEqual((JSON.parse(listed.stdout) as Document).diagnostics, [
-    { ...at(5, "function"), message: "duplicate module binding view" },
+    { ...at(5, "function"), code: "Z0603", message: "duplicate module binding view" },
     { ...at(1, "Absent"), message: "module ./props.zs has no export Absent" },
     { ...at(2, "Missing"), message: "unknown type Missing" },
   ]);
@@ -10055,7 +10055,7 @@ test("keeps `@if` declarations and members only where their condition holds nati
     [`${header}type F = @if(target.macos) () => void;\n${main}`,
       ":2:10: error: `@if` cannot modify a type"],
     [`${header}@if(target.windows || !target.windows)\nfunction f(): void {}\n@if(true)\nfunction f(): void {}\n${main}`,
-      ":5:1: error: duplicate module binding f"],
+      ":5:1: error[Z0603]: duplicate module binding f"],
     [`${header}struct P {\n  @if(true)\n  x: i32;\n  @if(!target.windows || target.windows)\n  x: i32;\n}\n${main}`,
       ':6:3: error: duplicate member "x" in struct "P"'],
     ["@thraed(main)\nfunction f(): void {}\n" + main,
