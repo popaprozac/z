@@ -113,6 +113,7 @@ import {
   activeSuspensionBorrowRoot,
   appendIndependentViewOwner,
   allowArenaBundleMove,
+  allowArenaStoreMove,
   addBorrowedValueBinding,
   addMatchBorrowedValueBinding,
   addMutableValueBinding,
@@ -7294,8 +7295,9 @@ function inferCxxOverloadedMethodCall(
     method.ownerModuleIndex, method.ownerSymbolIndex, "method", inout evidence
   );
   recordCxxMethodCall(tree, callIndex, method.cppNativeName, inout evidence);
-  if (receiverAccess == "move" && receiverRoot.byteLength > 0) {
-    setValueBindingOwnership(inout bindings, receiverRoot, NativeOwnershipState.moved);
+  if (receiverAccess == "move") {
+    try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType, true,
+      inout bindings);
   }
   return callType;
 }
@@ -15303,6 +15305,9 @@ function inferExpressionNodeKind(
                 tree.nodes[argument].column
               );
             }
+            allowArenaStoreMove(inout bindings, tree.nodes[argument].offset);
+            try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, argument, actual, false,
+              inout bindings);
             const argumentRoot = expressionStorageRootName(tree, argument);
             if (argumentRoot.byteLength > 0) {
               setValueBindingOwnership(
@@ -15484,6 +15489,8 @@ function inferExpressionNodeKind(
                 }
               }
               if (receiverMode == "move") {
+                try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
+                  false, inout bindings);
                 setValueBindingOwnership(
                   inout bindings,
                   receiverRoot,
@@ -15808,6 +15815,8 @@ function inferExpressionNodeKind(
               inout evidence
             );
             if (receiverAccess == "move") {
+              try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
+                false, inout bindings);
               setValueBindingOwnership(
                 inout bindings,
                 receiverRoot,
@@ -16752,6 +16761,12 @@ function inferExpressionNodeKind(
                 resultOwner
               );
             }
+            // A consuming receiver is an owned use like any other: it cannot
+            // come out of a field, an element, or a borrowed binding.
+            if (receiverAccess == "move") {
+              try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
+                false, inout bindings);
+            }
             if (receiverAccess == "move" && receiverRoot.byteLength > 0) {
               setValueBindingOwnership(
                 inout bindings,
@@ -17243,6 +17258,10 @@ function inferStatement(
         viewOwner,
         viewPath
       );
+      // A composite built from Arena views is owned; only a `view` is borrowed.
+      if (!stringStartsWith(stored, "view ") && !borrowedForeignResource) {
+        bindings[bindings.length - 1].ownedViewBearing = true;
+      }
     } else if (borrowedForeignResource) {
       addBorrowedValueBinding(
         inout bindings,
