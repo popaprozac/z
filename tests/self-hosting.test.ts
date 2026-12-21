@@ -9271,11 +9271,13 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     { encoding: "utf8" },
   );
   assert.equal(stage0Metadata.status, 0, stage0Metadata.stderr);
-  // A call entry's `end` (just past its closing parenthesis) and the
-  // `structLiterals` list are native only: Stage 0 is frozen. Everything else
+  // A call entry's `end` (just past its closing parenthesis), the
+  // `structLiterals` list, signatures' `parameterNames`, and the top-level
+  // `diagnostics` list are native only: Stage 0 is frozen. Everything else
   // matches.
+  const nativeOnly = new Set(["end", "structLiterals", "parameterNames", "diagnostics"]);
   const withoutEnds = (document: unknown) =>
-    JSON.parse(JSON.stringify(document, (key, value) => key === "end" || key === "structLiterals" ? undefined : value));
+    JSON.parse(JSON.stringify(document, (key, value) => nativeOnly.has(key) ? undefined : value));
   assert.deepEqual(withoutEnds(decodedMetadata), JSON.parse(stage0Metadata.stdout));
   const registerMetadata = decodedMetadata.modules[0].calls.find(
     (call: { target: { name: string } }) => call.target.name === "register",

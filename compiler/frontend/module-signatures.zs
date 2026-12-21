@@ -108,10 +108,12 @@ function functionDeclarationSignature(
   }
   let parameterTypes = Array<String>();
   let parameterModes = Array<String>();
+  let parameterNames = Array<String>();
   let defaultedParameters: usize = 0;
   for (const parameter of declaration.parameters) {
     parameterModes.push(parameterModeName(parameter.mode));
     parameterTypes.push(parameter.type.name.copyBytes(0, parameter.type.name.byteLength));
+    parameterNames.push(copy parameter.name);
     match (in parameter.defaultValue) {
       some(_) => defaultedParameters = defaultedParameters + 1;
       none => defaultedParameters = 0;
@@ -138,6 +140,7 @@ function functionDeclarationSignature(
     typeParameterConstraints,
     parameterModes,
     parameterTypes,
+    parameterNames,
     defaultedParameters,
     viewParameter: Option<usize>.none,
     viewParameters: functionDeclarationViewParameters(program, declaration),
@@ -881,9 +884,11 @@ function constructorDeclarationSignature(
 ): ModuleFunctionSignature {
   let parameterTypes = Array<String>();
   let parameterModes = Array<String>();
+  let parameterNames = Array<String>();
   for (const parameter of declaration.parameters) {
     parameterModes.push(parameterModeName(parameter.mode));
     parameterTypes.push(parameter.type.name.copyBytes(0, parameter.type.name.byteLength));
+    parameterNames.push(copy parameter.name);
   }
   let errorType = "";
   match (in declaration.errorType) {
@@ -898,6 +903,7 @@ function constructorDeclarationSignature(
     typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
     parameterModes,
     parameterTypes,
+    parameterNames,
     viewParameter: Option<usize>.none,
     invalidatesParameters: Array<usize>(),
     invalidatesLifetimes: Array<String>(),

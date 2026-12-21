@@ -5,7 +5,7 @@ import { compilerHostArchitecture, compilerHostPlatform } from "./host-platform.
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
 import { prepareCheckedModules } from "../frontend/lowering-ir.zs";
-import { parseModule } from "../frontend/module-graph.zs";
+import { parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
 import {
   importedModulePath,
   directoryName,
@@ -14,9 +14,18 @@ import {
   normalizedModulePath,
   sourceStandardModuleRelativePath,
 } from "../frontend/module-paths.zs";
-import { resolveParsedModulesWithForeignContracts } from "../frontend/module-resolver.zs";
+import {
+  resolveModuleDeclarations,
+  resolveParsedModulesWithForeignContracts,
+} from "../frontend/module-resolver.zs";
 import { ParsedModule } from "../frontend/module-symbols.zs";
-import { ModuleGraph, ModuleSource } from "../frontend/semantic-model.zs";
+import {
+  ModuleGraph,
+  ModuleResolveError,
+  ModuleResolveErrorKind,
+  ModuleSource,
+  moduleResolutionError,
+} from "../frontend/semantic-model.zs";
 import { NativeForeignModuleContract } from "../frontend/semantic-foreign.zs";
 import { diagnosticMessage } from "./diagnostics.zs";
 import {
@@ -39,6 +48,14 @@ export struct NativeProject {
   modules: Array<ParsedModule>;
   foreignModules: Array<NativeForeignModuleContract>;
   graph: ModuleGraph;
+}
+
+// A project's declarations, its bodies unchecked, with each declaration error
+// found in place of stopping at the first.
+export struct NativeProjectDeclarations {
+  modules: Array<ParsedModule>;
+  graph: ModuleGraph;
+  errors: Array<ModuleResolveError>;
 }
 
 function sourceStandardModulePath(in header: String): Option<String> {
@@ -128,7 +145,9 @@ function loadModule(
   inout foreignModules: Array<NativeForeignModuleContract>,
   inout sharedForeignContractKeys: Array<String>,
   inout sharedForeignContracts: Array<NativeForeignContractSet>,
-  inout cache: SourceCache
+  inout cache: SourceCache,
+  collectErrors: boolean,
+  inout declarationErrors: Array<ModuleResolveError>
 ): void throws String {
   const normalized = normalizedModulePath(path);
   const canonical = try fs.realPath(normalized);
@@ -167,14 +186,26 @@ function loadModule(
       select kept;
     }
     none => {
-      const parsedOutcome = attempt parseModule(moduleSource);
+      const parsedOutcome = attempt parseModuleSyntax(moduleSource);
       select match (parsedOutcome) {
         success(fresh) => fresh;
         failure(error) => throw diagnosticMessage(error, moduleSource.source);
       };
     }
   };
-  if (cache.keepsParses && !reused) keepParse(inout cache, moduleSource, parsed);
+  // With `collectErrors`, a parsed module whose declarations clash is kept
+  // and its error recorded.
+  if (!reused) {
+    match (attempt validateParsedModule(parsed)) {
+      success => {
+        if (cache.keepsParses) keepParse(inout cache, moduleSource, parsed);
+      }
+      failure(error) => {
+        if (!collectErrors) throw diagnosticMessage(error, moduleSource.source);
+        declarationErrors.push(error);
+      }
+    }
+  }
 
   let dependencies = Array<String>();
   // A re-export names a Z source module; the module graph reports one that
@@ -273,7 +304,9 @@ function loadModule(
       inout foreignModules,
       inout sharedForeignContractKeys,
       inout sharedForeignContracts,
-      inout cache
+      inout cache,
+      collectErrors,
+      inout declarationErrors
     );
   }
 }
@@ -313,6 +346,7 @@ export function loadCachedProject(
   let foreignModules = Array<NativeForeignModuleContract>();
   let sharedForeignContractKeys = Array<String>();
   let sharedForeignContracts = Array<NativeForeignContractSet>();
+  let declarationErrors = Array<ModuleResolveError>();
   try loadModule(
     canonicalEntry,
     config,
@@ -322,7 +356,9 @@ export function loadCachedProject(
     inout foreignModules,
     inout sharedForeignContractKeys,
     inout sharedForeignContracts,
-    inout cache
+    inout cache,
+    false,
+    inout declarationErrors
   );
 
   const baseGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
@@ -364,7 +400,9 @@ export function loadCachedProject(
         inout foreignModules,
         inout sharedForeignContractKeys,
         inout sharedForeignContracts,
-        inout cache
+        inout cache,
+        false,
+        inout declarationErrors
       );
     }
     const adaptedGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
@@ -456,32 +494,115 @@ export function loadCachedProject(
   });
 }
 
+// As loadProject, resolving declarations only: no body is checked or prepared
+// for lowering, and generated call adapters, which need checked bodies, are
+// not applied. A lexer or parser error, or a module or foreign import that
+// cannot be loaded, still throws.
+export function loadProjectDeclarations(
+  in entryPath: String,
+  in generatedPath: Option<String>
+): NativeProjectDeclarations throws String {
+  let cache = SourceCache({});
+  const normalizedEntry = normalizedModulePath(entryPath);
+  const canonicalEntry = try fs.realPath(normalizedEntry);
+  let config = try loadProjectConfig(canonicalEntry);
+  match (in generatedPath) {
+    some(path) => try applyGeneratedBuildOverlay(inout config, path);
+    none => {}
+  }
+  let loaded = Set<String>();
+  let loadedForeign = Set<String>();
+  let modules = Array<ParsedModule>();
+  let foreignModules = Array<NativeForeignModuleContract>();
+  let sharedForeignContractKeys = Array<String>();
+  let sharedForeignContracts = Array<NativeForeignContractSet>();
+  let errors = Array<ModuleResolveError>();
+  try loadModule(
+    canonicalEntry,
+    config,
+    inout loaded,
+    inout loadedForeign,
+    inout modules,
+    inout foreignModules,
+    inout sharedForeignContractKeys,
+    inout sharedForeignContracts,
+    inout cache,
+    true,
+    inout errors
+  );
+  const graphOutcome = attempt resolveModuleDeclarations(
+    modules,
+    canonicalEntry,
+    foreignModules,
+    inout errors
+  );
+  const graph = match (graphOutcome) {
+    success(graph) => graph;
+    failure(error) => throw `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
+  };
+  match (executableEntryError(modules, graph.entry, false)) {
+    some(error) => errors.push(error);
+    none => {}
+  }
+  return NativeProjectDeclarations({ modules, graph, errors });
+}
+
 // `main`, where an entry declares one, has the signature a program needs; with
 // `required`, the entry must declare it.
 export function validateExecutableEntry(
   in project: NativeProject,
   required: boolean
 ): void throws String {
-  const entry = project.graph.entry;
-  for (const declaration of project.modules[entry].program.functions) {
+  match (executableEntryError(project.modules, project.graph.entry, required)) {
+    some(error) => throw `${error.path}:${error.line}:${error.column}: ${error.message}`;
+    none => {}
+  }
+}
+
+function executableEntryError(
+  in modules: Array<ParsedModule>,
+  entry: usize,
+  required: boolean
+): Option<ModuleResolveError> {
+  const path = view modules[entry].path;
+  for (const declaration of modules[entry].program.functions) {
     if (declaration.name != "main") continue;
     if (
       declaration.parameters.length != 0
       || declaration.returnType.name != "i32"
     ) {
-      throw `${project.modules[entry].path}:${declaration.line}:${declaration.column}: \`main\` must have signature \`function main(): i32\``;
+      return Option.some(moduleResolutionError(
+        ModuleResolveErrorKind.typeMismatch,
+        path,
+        "`main` must have signature `function main(): i32`",
+        declaration.line,
+        declaration.column
+      ));
     }
     match (in declaration.errorType) {
       some(_) => {
         if (!declaration.asynchronous) {
-          throw `${project.modules[entry].path}:${declaration.line}:${declaration.column}: \`main\` cannot throw in the bootstrap runtime`;
+          return Option.some(moduleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            path,
+            "`main` cannot throw in the bootstrap runtime",
+            declaration.line,
+            declaration.column
+          ));
         }
       }
       none => {}
     }
-    return;
+    return Option<ModuleResolveError>.none;
   }
   if (required) {
-    throw `${project.modules[entry].path}:1:1: program must declare \`function main(): i32\``;
+    return Option.some(moduleResolutionError(
+      ModuleResolveErrorKind.missingExport,
+      path,
+      "program must declare `function main(): i32`",
+      1,
+      1
+    ));
   }
+  return Option<ModuleResolveError>.none;
 }

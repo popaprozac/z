@@ -11,6 +11,7 @@ import {
   ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleGraph,
+  ModuleResolveError,
   ModuleStructLiteralResolution,
   ModuleSymbol,
   ModuleTypeSignature,
@@ -140,6 +141,8 @@ function appendFunctionSignature(
   appendStringArray(inout output, signature.typeParameters);
   output.append(",\"typeParameterConstraints\":");
   appendConstraints(inout output, signature);
+  output.append(",\"parameterNames\":");
+  appendStringArray(inout output, signature.parameterNames);
   output.append(",\"parameterModes\":");
   appendStringArray(inout output, signature.parameterModes);
   output.append(",\"parameterTypes\":");
@@ -703,9 +706,12 @@ function appendStructLiteral(
   output.append("}");
 }
 
+// `diagnostics` are the declaration errors `z metadata --declarations` found;
+// a fully checked program has none.
 export function emitProgramMetadata(
   in modules: Array<ParsedModule>,
-  in graph: ModuleGraph
+  in graph: ModuleGraph,
+  in diagnostics: Array<ModuleResolveError>
 ): String throws String {
   let output = TextBuffer();
   output.append(`{"schemaVersion":1,"entry":${graph.entry},"modules":[`);
@@ -797,6 +803,20 @@ export function emitProgramMetadata(
     }
     output.append("]}");
     moduleIndex = moduleIndex + 1;
+  }
+  output.append("],\"diagnostics\":[");
+  let diagnosticIndex: usize = 0;
+  while (diagnosticIndex < diagnostics.length) {
+    if (diagnosticIndex > 0) output.append(",");
+    const diagnostic = view diagnostics[diagnosticIndex];
+    output.append("{\"path\":");
+    appendQuoted(inout output, diagnostic.path);
+    output.append(`,"line":${diagnostic.line},"column":${diagnostic.column},"code":`);
+    appendNullableString(inout output, diagnostic.code);
+    output.append(",\"message\":");
+    appendQuoted(inout output, diagnostic.message);
+    output.append("}");
+    diagnosticIndex = diagnosticIndex + 1;
   }
   output.append("]}\n");
   return output.finish();
