@@ -19,9 +19,10 @@ function sleepMs(ms: i32): void {
 #endif
 }
 
-// Test pacing: each worker marks its slot when its thread starts. Cancelling
-// a worker before its thread starts skips it, so a drop that must wait for a
-// worker first waits for the mark instead of guessing with a sleep.
+// Test pacing: each worker marks its slot once its thread runs; a hopping
+// worker marks it just before its hop. Cancelling a worker before its thread
+// starts skips it, so a drop that must wait for a worker, or find its hop
+// queued, first waits for the mark instead of guessing with a sleep.
 @raw(c)
 function workerStarted(slot: i32, mark: i32): i32 {
   static int started[3];
@@ -43,8 +44,8 @@ function hello(): void {
 }
 
 async function hopToMain(slot: i32): i32 {
-  workerStarted(slot, 1);
   sleepMs(30);
+  workerStarted(slot, 1);
   await hello();
   return 7;
 }
