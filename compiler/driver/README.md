@@ -161,7 +161,9 @@ Foreign-cache locking and cache eviction remain toolchain hardening.
 `function main(): i32`; a present but incompatible `main` is rejected by every
 command before native emission. Lexer, parser, and semantic failures render
 their canonical Z path, line and column, source line, and caret without
-round-tripping through Stage 0.
+round-tripping through Stage 0, then each note in the same shape and an
+optional `help:` line. `z lsp` reads that output back: notes become the
+diagnostic's related information and the help follows its message.
 
 The bootstrap regression first emits this driver through the trusted Stage-0
 seed, then asks that native executable to build `main.zs` again. The

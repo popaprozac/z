@@ -4,7 +4,7 @@ import {
   NativeValueBinding,
   addSuspensionBoundBorrow,
   borrowMatchValueBindingInPlace,
-  setValueBindingOwnership,
+  markValueBindingMoved,
   valueBindingInitialization,
   valueBindingIsMutable,
   valueBindingOwnership,
@@ -22,6 +22,7 @@ import {
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
 import { ParsedModule } from "./module-symbols.zs";
+import { movedValueError } from "./semantic-expression-ownership.zs";
 import {
   ExpressionKind,
   ExpressionTree,
@@ -77,12 +78,9 @@ export function prepareExecutorCaptureBindings(
       valueBindingOwnership(bindings, name)
       != NativeOwnershipState.available
     ) {
-      throw moduleResolutionError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        `cannot capture unavailable value "${name}"`,
-        tree.nodes[capture].line,
-        tree.nodes[capture].column
+      throw movedValueError(
+        module, modules, moduleIndex, bindings, name, "capture",
+        tree.nodes[capture].line, tree.nodes[capture].column, 1
       );
     }
     const capability = tree.nodes[capture].value.copyBytes(
@@ -129,15 +127,14 @@ export function prepareExecutorCaptureBindings(
   return true;
 }
 
+// The block at `line`:`column` moved each of `movedNames`.
 export function applyExecutorCaptureMoves(
   in movedNames: Array<String>,
-  inout bindings: Array<NativeValueBinding>
+  inout bindings: Array<NativeValueBinding>,
+  line: usize,
+  column: usize
 ): void {
   for (const name of movedNames) {
-    setValueBindingOwnership(
-      inout bindings,
-      name,
-      NativeOwnershipState.moved
-    );
+    markValueBindingMoved(inout bindings, name, line, column, 1);
   }
 }

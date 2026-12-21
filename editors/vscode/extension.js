@@ -34,6 +34,12 @@ async function activate(context) {
       const diagnostic = new vscode.Diagnostic(toRange(item.range), item.message, vscode.DiagnosticSeverity.Error);
       diagnostic.source = item.source || "z";
       if (item.code) diagnostic.code = item.code;
+      if (item.relatedInformation) {
+        diagnostic.relatedInformation = item.relatedInformation.map((related) => new vscode.DiagnosticRelatedInformation(
+          new vscode.Location(vscode.Uri.parse(related.location.uri), toRange(related.location.range)),
+          related.message,
+        ));
+      }
       return diagnostic;
     });
     diagnostics.set(uri, values);

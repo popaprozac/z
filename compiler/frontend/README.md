@@ -78,9 +78,11 @@ recursive path.
   `inout this` requires mutable addressable storage; a class reference keeps
   identity mutation through an owned `const` binding while an immutable `in`
   borrow cannot invoke the mutating method. The binding record also carries
-  available, moved, or maybe-moved ownership state. Owned value arguments move
-  deterministic-cleanup structs, enums, arrays, and standard storage while ARC
-  classes, weak references, and closures copy their managed handle. Continuing
+  available, moved, or maybe-moved ownership state, and where the value moved:
+  a later use (`Z0201`, or `Z0202` after a join) notes that place. Owned value
+  arguments move deterministic-cleanup structs, enums, arrays, and standard
+  storage while ARC classes, weak references, and closures copy their managed
+  handle. Continuing
   branches and loops merge move state conservatively while exiting branches do
   not poison later flow; borrowed bindings cannot be consumed,
   assignment and successful `out` restore ownership, and `move this` invalidates
