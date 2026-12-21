@@ -228,6 +228,12 @@ jobs:
           bun --version
           clang --version
 
+      # The native z run below would otherwise share header contracts through
+      # the runner's own home directory.
+      - name: Keep z's machine-wide cache in the runner's temporary directory
+        shell: bash
+        run: echo "Z_CACHE_DIR=${RUNNER_TEMP}/z-cache" >> "${GITHUB_ENV}"
+
       - name: Bootstrap native z
         run: bun run bootstrap
 

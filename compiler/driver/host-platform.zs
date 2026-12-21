@@ -57,8 +57,10 @@ export function compilerHostArchitecture(): String {
 
 // Operation 0 clears the path and 1 appends `byte` to it. Operation 2
 // answers its stamp: "<modification time in ns> <size> <inode>", or "" when
-// it cannot be read. Operation 3 removes the file. The prelude already
-// includes <sys/stat.h> for fs.isDirectory.
+// it cannot be read. Operation 3 removes the file, or an empty directory.
+// Operation 4 creates a directory from the path as a mkdtemp template and
+// answers its name, or "". The prelude already includes <sys/stat.h> for
+// fs.isDirectory and <unistd.h> for process.run.
 // shortcut: raw C cannot take a String, so the path arrives one byte at a
 // time, as in pkg-config.zs; pass it whole once the driver no longer builds
 // with Stage 0.
@@ -91,6 +93,7 @@ function compilerFileStep(operation: i32, byte: u8): cstring {
 #if defined(_WIN32)
   return "";
 #else
+  if (operation == 4) return mkdtemp(path) == NULL ? "" : path;
   static char stamp[96];
   struct stat info;
   if (stat(path, &info) != 0) return "";
@@ -122,23 +125,32 @@ export function compilerFileStamp(in path: String): String {
   return String.from(compilerFileStep(2, 0));
 }
 
-// Removes a file, if it can.
+// Removes a file, or an empty directory, if it can.
 export function compilerRemoveFile(in path: String): void {
   compilerFilePath(path);
   compilerFileStep(3, 0);
 }
 
-// Variable 0 is PATH, 1 DEVELOPER_DIR, 2 SDKROOT and 3 TOOLCHAINS. An unset
-// one answers "".
+// Creates a directory no other process has, named `prefix` and six more
+// characters, and answers its path, or "" when it cannot, as on Windows.
+export function compilerTemporaryDirectory(in prefix: String): String {
+  compilerFilePath(`${prefix}XXXXXX`);
+  return String.from(compilerFileStep(4, 0));
+}
+
+// Variable 0 is PATH, 1 DEVELOPER_DIR, 2 SDKROOT, 3 TOOLCHAINS, 4 HOME,
+// 5 XDG_CACHE_HOME and 6 Z_CACHE_DIR. An unset one answers "".
 @raw(c)
 function compilerEnvironmentText(variable: i32): cstring {
-  static const char *const names[] = { "PATH", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS" };
-  if (variable < 0 || variable > 3) return "";
+  static const char *const names[] = {
+    "PATH", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "HOME", "XDG_CACHE_HOME", "Z_CACHE_DIR"
+  };
+  if (variable < 0 || variable > 6) return "";
   const char *value = getenv(names[variable]);
   return value == NULL ? "" : value;
 }
 
-// An environment variable that selects the toolchain, numbered as
+// An environment variable that selects the toolchain or a cache, numbered as
 // compilerEnvironmentText numbers them.
 export function compilerEnvironment(variable: i32): String {
   return String.from(compilerEnvironmentText(variable));

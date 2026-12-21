@@ -14,7 +14,9 @@ Bare `bun test` uses the same 60-second default budget through the Bun test
 preload configured in `bunfig.toml`. Focused tests may declare tighter budgets,
 while the tier runner supplies its explicit 60- or 120-second default through
 the environment. This keeps toolchain-heavy tests deterministic under
-full-suite contention without changing the tier boundaries.
+full-suite contention without changing the tier boundaries. The preload also
+sets `Z_CACHE_DIR` to a temporary directory for the run, so drivers the tests
+start never read or write the user's machine-wide header cache.
 
 `bun run test` records each file's duration in `.z-cache/test-timings.json`.
 With `--parallel=N`, the next run starts the slowest files first, so the
