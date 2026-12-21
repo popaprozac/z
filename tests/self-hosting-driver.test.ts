@@ -7699,6 +7699,193 @@ test("reuses a foreign-header contract across runs until a recorded input change
   runCheck(11, 0, edited);
 }, 300_000);
 
+// A driver of its own whose adjacent adapter records each launch, a stand-in
+// SDK outside every project, and projects that import from it.
+function machineCacheFixture(name: string) {
+  const { directory, driver } = standaloneDriver();
+  const root = resolve(directory, name);
+  const bin = resolve(root, "bin");
+  const sdk = resolve(root, "sdk");
+  const machine = resolve(root, "machine");
+  for (const path of [bin, sdk]) mkdirSync(path, { recursive: true });
+  const localDriver = resolve(bin, "z");
+  copyFileSync(driver, localDriver);
+  chmodSync(localDriver, 0o755);
+  cpSync(resolve(directory, "stdlib"), resolve(bin, "stdlib"), { recursive: true });
+  const launchLog = resolve(root, "launches.log");
+  // While `barrier` exists, each launch waits there until two have started.
+  const barrier = resolve(root, "barrier");
+  const adapter = resolve(bin, "z-foreign-adapter");
+  writeFileSync(
+    adapter,
+    `#!/bin/sh\nprintf 'launch\\n' >> ${JSON.stringify(launchLog)}\n`
+      + `if [ -d ${JSON.stringify(barrier)} ]; then : > ${JSON.stringify(barrier)}/$$; n=0; `
+      + `while [ "$(ls ${JSON.stringify(barrier)} | wc -l)" -lt 2 ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; fi\n`
+      + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
+  );
+  chmodSync(adapter, 0o755);
+  // The angle-bracket include is searched in the importing module's
+  // directory before the SDK.
+  writeFileSync(resolve(sdk, "machine.h"), "#include <machine-types.h>\nMACHINE_INT machine_value(void);\n");
+  writeFileSync(resolve(sdk, "machine-types.h"), "#define MACHINE_INT int\n");
+  writeFileSync(resolve(sdk, "other.h"), "int other_value(void);\n");
+  // See the stamp test: inputs written just before a check would withhold its stamp.
+  const past = new Date("2001-01-01T00:00:00Z");
+  const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
+  settle(adapter, ...["machine.h", "machine-types.h", "other.h"].map((file) => resolve(sdk, file)));
+  const project = (projectName: string, body = "native.machine_value()", header = "machine.h") => {
+    const projectDirectory = resolve(root, projectName);
+    mkdirSync(projectDirectory, { recursive: true });
+    writeFileSync(
+      resolve(projectDirectory, "main.zs"),
+      `import native from "${header}";\nfunction main(): i32 { return ${body}; }\n`,
+    );
+    writeFileSync(
+      resolve(projectDirectory, "z.json"),
+      `${JSON.stringify({ target: { name: projectName, entry: "main.zs", includeDirectories: [sdk] } })}\n`,
+    );
+    return projectDirectory;
+  };
+  const environment: Record<string, string | undefined> = { ...process.env, Z_CACHE_DIR: machine };
+  const launches = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n").length : 0;
+  const runCheck = (projectDirectory: string, expectedLaunches: number, env = environment) => {
+    const result = spawnSync(localDriver, ["check", resolve(projectDirectory, "main.zs")], { encoding: "utf8", env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(launches(), expectedLaunches);
+  };
+  // Every name in a cache directory, so leftover staging directories show.
+  const entries = (cache = machine) => {
+    const foreign = resolve(cache, "foreign");
+    return existsSync(foreign) ? readdirSync(foreign).sort() : [];
+  };
+  const entryFiles = (cache = machine) => {
+    const names = entries(cache);
+    assert.equal(names.length, 1, names.join(" "));
+    return readdirSync(resolve(cache, "foreign", names[0]!)).sort();
+  };
+  return { root, sdk, machine, barrier, localDriver, environment, project, settle, launches, runCheck, entries, entryFiles };
+}
+
+const machineEntryFiles = ["contract.zfdcl", "contract.zfdcl.deps", "contract.zfdcl.meta", "contract.zfdcl.stamp"];
+
+test("shares a foreign-header contract between projects through the machine-wide cache", () => {
+  const f = machineCacheFixture("machine-cache");
+  const { sdk, machine, environment, project, settle, runCheck, entries, entryFiles } = f;
+
+  // A cold check publishes an entry; a project elsewhere then starts no
+  // adapter and keeps its own copy.
+  runCheck(project("a"), 1);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  const b = project("b");
+  runCheck(b, 1);
+  const bNames = readdirSync(resolve(b, ".z-cache/foreign"));
+  assert.equal(bNames.filter((name) => name.endsWith(".zfdcl")).length, 1);
+  assert.deepEqual(bNames.filter((name) => name.startsWith(".")), []);
+
+  // A header in the importing module's directory that the SDK's include
+  // would find first is seen, and that import, having read the project,
+  // publishes nothing.
+  const shadowed = project("shadowed", "native.machine_shadow()");
+  writeFileSync(resolve(shadowed, "machine-types.h"), "#define MACHINE_INT int\nint machine_shadow(void);\n");
+  settle(resolve(shadowed, "machine-types.h"));
+  runCheck(shadowed, 2);
+  const local = project("local", "native.local_value()", "./local.h");
+  writeFileSync(resolve(local, "local.h"), "int local_value(void);\n");
+  settle(resolve(local, "local.h"));
+  runCheck(local, 3);
+  assert.equal(entries().length, 1);
+
+  // A recorded input that changes makes the entry stale: the next cold
+  // check replaces it, and projects that copied it take the new one.
+  writeFileSync(resolve(sdk, "machine-types.h"), "#define MACHINE_INT int\nint machine_extra(void);\n");
+  settle(resolve(sdk, "machine-types.h"));
+  runCheck(project("edited", "native.machine_extra()"), 4);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  runCheck(project("after-edit", "native.machine_extra()"), 4);
+  runCheck(b, 4);
+
+  // `off` neither reads nor publishes.
+  const off = { ...environment, Z_CACHE_DIR: "off" };
+  runCheck(project("off-hit"), 5, off);
+  runCheck(project("off-publish", "native.other_value()", "other.h"), 6, off);
+  assert.equal(entries().length, 1);
+
+  // Without Z_CACHE_DIR the cache lives under the home directory.
+  const home = resolve(f.root, "home");
+  const homeCache = process.platform === "darwin"
+    ? resolve(home, "Library/Caches/z")
+    : resolve(home, ".cache/z");
+  const homeEnvironment: Record<string, string | undefined> = { ...environment, HOME: home };
+  delete homeEnvironment.Z_CACHE_DIR;
+  delete homeEnvironment.XDG_CACHE_HOME;
+  runCheck(project("home-one"), 7, homeEnvironment);
+  assert.deepEqual(entryFiles(homeCache), machineEntryFiles);
+  runCheck(project("home-two"), 7, homeEnvironment);
+
+  // The cache can be deleted at any time; a project's copy still serves it.
+  rmSync(machine, { recursive: true });
+  runCheck(b, 7);
+}, 300_000);
+
+test("shares a declared foreign-header contract between projects whose .zd text matches", () => {
+  const f = machineCacheFixture("machine-cache-declared");
+  const { machine, project, settle, runCheck, entries, entryFiles } = f;
+  const declared = (projectName: string, contract: string) => {
+    const projectDirectory = project(projectName);
+    const contractPath = resolve(projectDirectory, "machine.h.zd");
+    writeFileSync(contractPath, contract);
+    settle(contractPath);
+    return projectDirectory;
+  };
+  const contract = 'declare module "machine.h" {\n  export function machine_value(): _;\n}\n';
+  const projectDependencies = (projectDirectory: string) => {
+    const foreign = resolve(projectDirectory, ".z-cache/foreign");
+    const deps = readdirSync(foreign).filter((name) => name.endsWith(".zfdcl.deps"));
+    assert.equal(deps.length, 1, deps.join(" "));
+    return readFileSync(resolve(foreign, deps[0]!), "utf8").split("\0");
+  };
+
+  // The entry leaves out the publisher's `.zd`; a project elsewhere with the
+  // same text starts no adapter and records its own.
+  const a = declared("declared-a", contract);
+  runCheck(a, 1);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  const entryDependencies = readFileSync(resolve(machine, "foreign", entries()[0]!, "contract.zfdcl.deps"), "utf8");
+  assert.ok(!entryDependencies.includes(".zd"), entryDependencies);
+  const b = declared("declared-b", contract);
+  runCheck(b, 1);
+  assert.ok(projectDependencies(b).includes(realpathSync(resolve(b, "machine.h.zd"))));
+  runCheck(b, 1);
+
+  // Other text is another entry, and editing a project's `.zd` leaves its
+  // copy.
+  writeFileSync(resolve(b, "machine.h.zd"), `${contract}\n`);
+  settle(resolve(b, "machine.h.zd"));
+  runCheck(b, 2);
+  assert.equal(entries().length, 2);
+  runCheck(declared("declared-c", `${contract}\n`), 2);
+  runCheck(declared("declared-d", contract), 2);
+}, 300_000);
+
+test("publishes one machine-wide entry when cold checks race", async () => {
+  const f = machineCacheFixture("machine-cache-race");
+  const { localDriver, environment, project, runCheck, entryFiles } = f;
+  const checkAsync = (projectDirectory: string) => new Promise<{ status: number | null; stderr: string }>((done) => {
+    const child = spawn(localDriver, ["check", resolve(projectDirectory, "main.zs")], { env: environment });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (status) => done({ status, stderr }));
+  });
+  // Both adapters run at once, so both checks publish.
+  mkdirSync(f.barrier);
+  const results = await Promise.all([checkAsync(project("first")), checkAsync(project("second"))]);
+  for (const result of results) assert.equal(result.status, 0, result.stderr);
+  assert.equal(f.launches(), 2);
+  rmSync(f.barrier, { recursive: true });
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  runCheck(project("third"), 2);
+}, 300_000);
+
 // Members of C enums with no typedef, such as Carbon's key codes, are typed
 // constants: each has the type Clang gives it.
 test("imports members of enums without a typedef through the standalone native driver", () => {

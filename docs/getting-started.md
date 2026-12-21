@@ -290,7 +290,12 @@ the two-path bootstrap compatibility form writes the requested file. `build`
 retains generated C in its cache while publishing the requested native output.
 Native `run` uses the project-local
 `.z-cache/run` and skips Clang when emitted C, target/toolchain settings,
-foreign evidence, and resolved library bytes are unchanged.
+foreign evidence, and resolved library bytes are unchanged. Header contracts
+live in the project's `.z-cache/foreign`, and those that read nothing in the
+project but their `.zd` are shared through a machine-wide cache, `~/Library/Caches/z` on
+macOS and `$XDG_CACHE_HOME/z` or `~/.cache/z` elsewhere. Set `Z_CACHE_DIR` to
+move it, or to `off` to turn it off; see
+[the Foreign Interface IR](foreign-interface-ir.md).
 
 The native-frontend flag enables a deliberately narrow hybrid mode. Stage 0
 still produces the user-facing diagnostics first; after it succeeds, the native frontend

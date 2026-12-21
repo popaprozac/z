@@ -23,7 +23,7 @@ import {
   NativeGeneratedCallAdapter,
   NativeProjectConfig,
 } from "./project-manifest.zs";
-import { sha256 } from "./content-hash.zs";
+import { sha256, stringBytes } from "./content-hash.zs";
 
 function sourceError(
   in path: String,
@@ -32,16 +32,6 @@ function sourceError(
   in message: String
 ): String {
   return `${path}:${line}:${column}: error[Z0840]: ${message}`;
-}
-
-function stringBytes(in value: String): Array<u8> {
-  let bytes = Array<u8>();
-  let index: usize = 0;
-  while (index < value.byteLength) {
-    bytes.push(value.byteAt(index));
-    index = index + 1;
-  }
-  return bytes;
 }
 
 function qualifiedOwner(in symbol: String): String {

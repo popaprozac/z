@@ -226,8 +226,30 @@ still match, later runs, `z lsp` checks included, reuse the artifact without
 starting the adapter. A run during which a recorded input was modified writes
 no usable stamp, so the next run starts the adapter again. A new header that
 would shadow a recorded one earlier on the include path is not detected, as
-with make-style depfiles; on Windows the adapter always runs. Decoding
-untrusted declarations is still not equivalent to validated FIIR. The
+with make-style depfiles; on Windows the adapter always runs.
+
+An import whose recorded inputs, other than its `.zd`, all lie outside the
+project and outside the importing module's directory is also shared between
+projects through a machine-wide cache: `$Z_CACHE_DIR/foreign`, else
+`~/Library/Caches/z/foreign` on macOS and `$XDG_CACHE_HOME/z/foreign` or
+`~/.cache/z/foreign` elsewhere. `Z_CACHE_DIR=off` turns it off, and Windows
+has none. Each entry is a directory named by the SHA-256 of the header, the
+file it names in an include directory, if any, the `.zd`'s text, if any, the
+include directories, definitions, target, and architecture, and the stamp's
+module, toolchain, and adapter lines. It holds `contract.zfdcl` and its
+`.deps`, `.meta`, and `.stamp`; the entry's `.deps` leaves out the `.zd`.
+When a project's artifact is not current, a current entry is copied into the
+project, with the project's own `.zd` added to its `.deps`, so later runs need
+only the project. The
+adapter searches the importing module's directory first, and an entry does
+not name it, so an entry is not used while that directory holds a file an
+include of a recorded input would find instead, such as `sys/types.h` or
+`Foundation/NSString.h`. Otherwise the adapter runs and its artifact is
+published: written to a new directory and renamed into place. An entry another
+run published first stays while it is current, and a stale one is replaced.
+Entries are never evicted; the directory can be deleted at any time.
+
+Decoding untrusted declarations is still not equivalent to validated FIIR. The
 versioned stream projects only declaration categories this native tier can
 represent, so unrelated declarations do not poison a supported import.
 Function records retain their exact native type spellings; a missing

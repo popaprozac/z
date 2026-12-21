@@ -22,6 +22,17 @@ function appendHexU32(inout output: TextBuffer, value: u32): void {
   }
 }
 
+// A string's UTF-8 bytes, as sha256 takes them.
+export function stringBytes(in value: String): Array<u8> {
+  let bytes = Array<u8>();
+  let index: usize = 0;
+  while (index < value.byteLength) {
+    bytes.push(value.byteAt(index));
+    index = index + 1;
+  }
+  return bytes;
+}
+
 export function sha256(in bytes: Array<u8>): String {
   let roundConstants = Array<u32>();
   roundConstants.push(1116352408);
