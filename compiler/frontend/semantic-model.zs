@@ -103,13 +103,15 @@ export struct ModuleClosureCaptures {
 }
 
 // A checked closure: where it starts and its body ends, and its parameters'
-// names and checked types. Each name bound inside it, a parameter or a local,
-// is scoped to it: lowering resolves names as the check did.
+// names, checked types and positions. Each name bound inside it, a parameter
+// or a local, is scoped to it: lowering resolves names as the check did.
 export struct ModuleClosureScope {
   offset: usize;
   endOffset: usize;
   parameterNames: Array<String>;
   parameterTypes: Array<String>;
+  parameterLines: Array<usize>;
+  parameterColumns: Array<usize>;
 }
 
 // A call that omits trailing parameters with defaults, keyed by the offset
