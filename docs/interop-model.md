@@ -338,6 +338,18 @@ symbolic spelling in generated source and uses Clang's typedef/underlying type
 evidence rather than substituting an integer literal. Namespace-qualified C++
 constant variables remain a future extension of nested foreign lookup.
 
+Members of an enum with no typedef, such as Carbon's
+`enum { kVK_ANSI_J = 0x26 };`, a fixed `enum : uint16_t { ... }`, or a tagged
+`enum Tag { ... }`, are typed native constants too. Each has the type Clang
+gives it: `i32` for an ordinary member, the fixed type for a fixed enum
+(`uint16_t`, which reads as `u16`), and `u32`, `i64`, or `u64` for a value too
+large for `int`. Carbon's key codes are therefore `i32`, and a `u16` key code
+compares as `u16(Carbon.kVK_ANSI_J) == keyCode`. Enums at file scope and, in
+C, enums nested in records import; an enum declared inside a function body
+does not. A member takes precedence over a same-named macro. In C++, Clang
+types each member with its own enum, which has no Z name, so those members do
+not import.
+
 The expression form uses Z's ordinary value-block rule: `select` supplies the
 unsafe expression's value, while `return` still exits the enclosing function.
 Only a safe result may be selected. Representable scalars and independently
