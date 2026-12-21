@@ -27,6 +27,16 @@ export enum ModuleResolveErrorKind {
   unsupportedLowering,
 }
 
+// Another place an error involves, such as where a used value moved. It is
+// printed after the error, in the error's shape.
+export struct ModuleResolveNote {
+  path: String;
+  line: usize;
+  column: usize;
+  length: usize;
+  message: String;
+}
+
 export struct ModuleResolveError {
   kind: ModuleResolveErrorKind;
   code: String = "";
@@ -35,6 +45,9 @@ export struct ModuleResolveError {
   line: usize;
   column: usize;
   length: usize = 1;
+  notes: Array<ModuleResolveNote> = Array<ModuleResolveNote>();
+  // A fix to suggest, printed last with no location; empty for none.
+  help: String = "";
 }
 
 export function moduleResolutionError(

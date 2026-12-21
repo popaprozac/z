@@ -1808,16 +1808,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   const genericMoveRejection = resolve(directory, "generic-move-rejection.zs");
   for (const [lines, message] of [
     [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error: use of moved value "value"'],
+      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error[Z0201]: use of moved value "value"'],
     [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error: use of moved value "value"'],
+      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error[Z0201]: use of moved value "value"'],
     [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error: use of moved value "value"'],
+      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error[Z0201]: use of moved value "value"'],
     [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error: use of moved value "value"'],
+      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error[Z0201]: use of moved value "value"'],
     [["struct Box<T> {", "  item: T;", "}", "function reboxed<T>(value: Box<T>): Box<T> {", "  const moved = move value;", "  const again = value;",
       "  return moved;", "}", "function main(): i32 { const count = reboxed<usize>(Box<usize>({ item: 3 })); return 0; }"],
-      '6:17: error: use of moved value "value"'],
+      '6:17: error[Z0201]: use of moved value "value"'],
     [["function main(): i32 {", "  const count: usize = 3;", "  const moved = move count;", "  return 0;", "}"],
       "3:17: error: type usize has no unique ownership to move"],
     [["function main(): i32 {", "  const count = Option<usize>.some(3);", "  const moved = move count;", "  return 0;", "}"],
@@ -2136,17 +2136,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "function main(): i32 {",
   ].join("\n");
   for (const [statement, column, message] of [
-    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "use of moved value \"a\""],
-    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "value \"a\" may have moved on another control-flow path"],
+    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "error[Z0201]: use of moved value \"a\""],
+    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "error[Z0202]: value \"a\" may have been moved on another control-flow path"],
     ["const a = make(\"hello\"); const b = copy a; const got = a.run(2) + b.run(2);", 0, ""],
-    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "use of moved value \"a\""],
+    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "error[Z0201]: use of moved value \"a\""],
     ["const a = make(\"hello\"); const b = a; const got = b.run(2);", 0, ""],
   ] as const) {
     writeFileSync(functionOwnerVariant, `${functionOwnerTypes}\n  ${statement}\n  return 0;\n}\n`);
     const check = spawnSync(driver, ["check", functionOwnerVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
     assert.ok(check.stderr.includes(column === 0 ? "" :
-      `${functionOwnerVariant}:12:${column}: error: ${message}`,
+      `${functionOwnerVariant}:12:${column}: ${message}`,
     ), `${statement}: ${check.stderr}`);
   }
   // Weak, Option, Result, and String have no call form. The call is
@@ -2979,7 +2979,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, `${name}\n${check.stderr}`);
     const variable = name.includes("receiver") ? "receiver" : "text";
     assert.ok(check.stderr.includes(
-      `${file}:${expected}: error: value "${variable}" may have moved on another control-flow path`,
+      `${file}:${expected}: error[Z0202]: value "${variable}" may have been moved on another control-flow path`,
     ), `${name}\n${check.stderr}`);
   }
   // A value reassigned before the next iteration, copied, or moved only on a
@@ -3440,7 +3440,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(sharedOptionReuseCheck.status, 1, sharedOptionReuseCheck.stderr);
   assert.ok(sharedOptionReuseCheck.stderr.includes(
-    `${sharedOptionReuse}:5:17: error: use of moved value "value"`,
+    `${sharedOptionReuse}:5:17: error[Z0201]: use of moved value "value"`,
   ), sharedOptionReuseCheck.stderr);
   // A Weak type naming a non-class is Stage 0's diagnostic, not a lowering
   // internal compiler error.
@@ -3571,7 +3571,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction f(in s: Shape): i32 {\n  if (s instanceof Named) return take(s);\n  return 0;\n}\nfunction main(): i32 { return 0; }",
       'cannot move borrowed parameter "s"'],
     ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction main(): i32 {\n  const s: Shape = Named({ name: \"n\" });\n  if (s instanceof Named) {\n    const n = take(s);\n  }\n  return s.area();\n}",
-      'value "s" may have moved on another control-flow path'],
+      'value "s" may have been moved on another control-flow path'],
     ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  if (s instanceof Square) {\n    const f = () => s.side;\n  }\n  return 0;\n}",
       'a closure cannot capture "s" while instanceof narrows it to Square; capture a copy instead'],
   ]) {
@@ -5594,7 +5594,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   // Move-only native storage follows Stage 0's ownership rules (Z0240).
   const moveOnlyProbe = resolve(directory, "move-only-probe.zs");
   for (const [body, message] of [
-    ["function main(): i32 {\n  const first = native.zcpp.UniqueValue(42);\n  const second = first;\n  return first.value();\n}\n", '5:10: error: use of moved value "first"'],
+    ["function main(): i32 {\n  const first = native.zcpp.UniqueValue(42);\n  const second = first;\n  return first.value();\n}\n", '5:10: error[Z0201]: use of moved value "first"'],
     ["class Session {\n  value: native.zcpp.UniqueValue;\n}\nfunction main(): i32 { return 0; }\n", "3:10: error[Z0240]: ARC class fields cannot store move-only native values in the first C++ ownership tier"],
     ["function main(): i32 {\n  let value: native.zcpp.UniqueValue;\n  return 0;\n}\n", "3:14: error[Z0240]: move-only native values must be initialized when their storage is declared"],
     ["function fill(out value: native.zcpp.UniqueValue): void {\n}\nfunction main(): i32 { return 0; }\n", '2:19: error[Z0240]: out parameter "value" cannot use move-only native storage in the first C++ ownership tier'],
@@ -11760,6 +11760,99 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
     while ((await server.diagnosticsFor(shapesUri)).length > 0) {}
     server.notify("textDocument/didClose", { textDocument: { uri: shapesUri } });
 
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("notes where a used value moved through z check and z lsp", async () => {
+  const { directory, driver } = standaloneDriver();
+  rmSync(resolve(directory, "moved-note"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "moved-note"), { recursive: true });
+  const project = realpathSync(resolve(directory, "moved-note"));
+  const straight = resolve(project, "straight.zs");
+  const straightText = [
+    "struct Config {",
+    "  name: String;",
+    "}",
+    "function start(config: Config): i32 { return 1; }",
+    "function stop(config: Config): i32 { return 0; }",
+    "function main(): i32 {",
+    '  const config = Config({ name: "app" });',
+    "  const started = start(config);",
+    "  return started + stop(config);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(straight, straightText);
+  const help = "copy it at the earlier use, or copy it into a const before both";
+  const used = spawnSync(driver, ["check", straight], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(used.status, 1, used.stderr);
+  assert.equal(used.stderr, [
+    `${straight}:9:25: error[Z0201]: use of moved value "config"`,
+    "9 |   return started + stop(config);",
+    '  |                         ^^^^^^ use of moved value "config"',
+    `${straight}:8:25: note: "config" was moved here`,
+    "8 |   const started = start(config);",
+    "  |                         ^^^^^^",
+    `help: ${help}`,
+    "",
+  ].join("\n"));
+
+  // A move on one branch is noted too. A value with a deinit has no `copy`,
+  // so no help suggests one.
+  const branch = resolve(project, "branch.zs");
+  writeFileSync(branch, [
+    "struct Resource {",
+    "  id: i32;",
+    "  deinit {}",
+    "}",
+    "function consume(resource: Resource): void {}",
+    "function run(flag: boolean): i32 {",
+    "  const resource = Resource({ id: 1 });",
+    "  if (flag) {",
+    "    consume(resource);",
+    "  }",
+    "  return resource.id;",
+    "}",
+    "function main(): i32 { return run(true); }",
+    "",
+  ].join("\n"));
+  const maybe = spawnSync(driver, ["check", branch], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(maybe.status, 1, maybe.stderr);
+  assert.equal(maybe.stderr, [
+    `${branch}:11:10: error[Z0202]: value "resource" may have been moved on another control-flow path`,
+    "11 |   return resource.id;",
+    '  |          ^^^^^^^^ value "resource" may have been moved on another control-flow path',
+    `${branch}:9:13: note: "resource" was moved here`,
+    "9 |     consume(resource);",
+    "  |             ^^^^^^^^",
+    "",
+  ].join("\n"));
+
+  // z lsp publishes the note as related information and the help after the
+  // message, as Stage 0's server does.
+  const server = startLanguageServer(driver, process.env);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("initialized", {});
+    const uri = `file://${straight}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: straightText } });
+    assert.deepEqual(await server.diagnosticsFor(uri), [{
+      range: { start: { line: 8, character: 24 }, end: { line: 8, character: 30 } },
+      severity: 1,
+      source: "z",
+      code: "Z0201",
+      message: `use of moved value "config"\nhelp: ${help}`,
+      data: { helps: [help] },
+      relatedInformation: [{
+        location: { uri, range: { start: { line: 7, character: 24 }, end: { line: 7, character: 30 } } },
+        message: '"config" was moved here',
+      }],
+    }]);
     assert.equal((await server.request("shutdown", null)).result, null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());

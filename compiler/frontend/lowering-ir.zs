@@ -44683,8 +44683,14 @@ function genericDemandError(
 
 // A source diagnostic as the lowering phase reports one.
 function genericDemandMessage(in error: ModuleResolveError): String {
-  if (error.code.byteLength > 0) return `${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`;
-  return `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
+  let message = TextBuffer();
+  if (error.code.byteLength > 0) message.append(`${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`);
+  else message.append(`${error.path}:${error.line}:${error.column}: error: ${error.message}`);
+  for (const note of error.notes) {
+    message.append(`\n${note.path}:${note.line}:${note.column}: note: ${note.message}`);
+  }
+  if (error.help.byteLength > 0) message.append(`\nhelp: ${error.help}`);
+  return message.finish();
 }
 
 // A demand's type arguments, spelled where the generic is declared: a type
