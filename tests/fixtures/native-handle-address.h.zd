@@ -1,0 +1,27 @@
+declare module "native-handle-address.h" {
+  export type ZAddressShared {
+    share z_address_retain;
+    deinit z_address_release;
+  }
+  export function z_address_application_target(): _ {
+    borrowed;
+  }
+  export function z_address_register(
+    id: _,
+    out output: _ | null {
+      deinit z_address_unregister;
+    }
+  ): void throws _ {
+    success 0;
+  }
+  export function z_address_unregister(move hotKey: _): _;
+  export function z_address_event_data(in hotKey: _): _;
+  export function z_address_shared_create(): _ {
+    owned;
+  }
+  export function z_address_shared_references(in shared: _): _;
+  export function z_address_of_target(in target: _): _;
+  export function z_address_of_hotkey(in hotKey: _): _;
+  export function z_address_of_shared(in shared: _): _;
+  export function z_address_unregistered_count(): _;
+}

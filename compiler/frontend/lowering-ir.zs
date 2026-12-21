@@ -316,6 +316,8 @@ export enum LoweredExpressionKind {
   checkedNegateInteger,
   integerConversion,
   numericBitReinterpretation,
+  // `usize.addressOf(in handle)`: the one child is the borrowed native pointer.
+  nativeHandleAddress,
   wrappingAddInteger,
   wrappingSubtractInteger,
   wrappingMultiplyInteger,
@@ -18502,6 +18504,24 @@ function lowerExpressionNode(
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
       const bitMethod = view tree.nodes[calleeInput].value;
+      if (bitMethod == "addressOf" && tree.nodes[index].children.length == 2
+        && tree.nodes[receiverInput].kind == ExpressionKind.identifierExpression) {
+        const namedType = attempt lowerModuleTypeName(program, importedTypes, tree.nodes[receiverInput].value);
+        match (namedType) {
+          success(type) => {
+            if (loweredTypeIdentity(type) == "usize") {
+              let handleInput = tree.nodes[index].children[1];
+              if (tree.nodes[handleInput].kind == ExpressionKind.argumentReferenceExpression) {
+                handleInput = tree.nodes[handleInput].children[0];
+              }
+              const handle = try lowerExpression(program, importedTypes, evidence, tree, handleInput, inout output);
+              return pushExpression(inout output, LoweredExpressionKind.nativeHandleAddress, "usize",
+                Array<usize>(handle), Array<String>());
+            }
+          }
+          failure(_) => {}
+        }
+      }
       let bitSource = "";
       let bitTarget = "";
       let bitOperand = receiverInput;

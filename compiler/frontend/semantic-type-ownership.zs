@@ -10,6 +10,7 @@ import {
   inferredTypeSymbolLocation,
   rebaseTypeName,
   semanticTypeIdentity,
+  sourceTypeDisplayName,
   symbolIsZTrait,
   transparentTypeName,
   typeSymbolLocation,
@@ -1255,6 +1256,57 @@ export function typeIsNativeObjCReference(
       none => false;
     }
     none => actual == nativeObjCObjectTypeName;
+  };
+}
+
+// Why `usize.addressOf` cannot read a value of this type, or "" when it can:
+// a non-null C handle (an opaque or pointer typedef, a CF type, or an owned
+// `.zd` resource) or an Objective-C object. Z storage addresses stay hidden.
+export function nativeHandleAddressProblem(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): String {
+  let actual = transparentTypeName(modules, moduleIndex, typeName);
+  if (stringStartsWith(actual, "view ")) {
+    const target = actual.copyBytes(5, actual.byteLength);
+    actual = transparentTypeName(modules, moduleIndex, target);
+  }
+  const displayed = sourceTypeDisplayName(modules, moduleIndex, typeName);
+  let nullableTarget = nullableTargetType(actual);
+  match (genericTypeShape(actual)) {
+    some(generic) => {
+      if (generic.base == "Option" && generic.arguments.length == 1) nullableTarget = copy generic.arguments[0];
+    }
+    none => {}
+  }
+  if (nullableTarget.byteLength > 0 && typeIsNativePointer(modules, moduleIndex, nullableTarget)) {
+    return `usize.addressOf requires a non-null handle, found ${displayed}; narrow it first`;
+  }
+  if (nullableTarget.byteLength == 0 && typeIsNativePointer(modules, moduleIndex, actual)) return "";
+  const expected = "usize.addressOf requires an imported native handle or Objective-C object";
+  match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => {
+      match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+        some(signature) => {
+          if (signature.foreignKind.byteLength > 0) return `${expected}; ${displayed} is not a native pointer`;
+        }
+        none => {}
+      }
+    }
+    none => {}
+  }
+  return `${expected}; ${displayed} is a Z value, and Z does not expose the address of its storage`;
+}
+
+function typeIsNativePointer(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  if (typeIsNativeObjCReference(modules, moduleIndex, typeName)) return true;
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignKind == "handle";
+      none => false;
+    }
+    none => false;
   };
 }
 
