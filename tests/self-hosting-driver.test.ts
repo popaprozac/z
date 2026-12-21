@@ -2703,6 +2703,28 @@ test("waits in Apple's main run loop when a program imports foreign code", () =>
   assert.equal(consumerRun.status, 0, consumerRun.stderr || String(consumerRun.signal));
 }, 600_000);
 
+// With no project path, a dependency two levels up resolves from the working
+// directory: "../.." must not collapse to one level.
+test("resolves a dependency two levels up from the working directory through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const shelf = resolve(directory, "packages", "shelf");
+  const project = resolve(directory, "examples", "minimal");
+  mkdirSync(resolve(shelf, "src"), { recursive: true });
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(shelf, "src", "shelf.zs"), "export function count(): i32 { return 3; }\n");
+  writeFileSync(resolve(shelf, "z.json"), `${JSON.stringify({
+    package: { name: "shelf", version: "0.1.0" },
+    library: { entry: "src/shelf.zs" },
+  }, null, 2)}\n`);
+  writeFileSync(resolve(project, "main.zs"), 'import { count } from "shelf";\nfunction main(): i32 { return count(); }\n');
+  writeFileSync(resolve(project, "z.json"), `${JSON.stringify({
+    dependencies: { shelf: { path: "../../packages/shelf" } },
+    target: { name: "minimal", entry: "main.zs" },
+  }, null, 2)}\n`);
+  const check = spawnSync(driver, ["check"], { cwd: project, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(check.status, 0, check.stderr);
+}, 120_000);
+
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   // `copy` of a class reference, an Option of one, a Weak, a function value,
