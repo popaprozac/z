@@ -14,6 +14,7 @@ import {
 import {
   buildResolvedModules,
   findEntryModule,
+  isStandardValueExport,
   parseModuleSources,
   resolveModuleOrder,
 } from "./module-graph.zs";
@@ -6015,8 +6016,8 @@ function requireBuiltinStaticMember(
       some(_) => return;
       none => {}
     }
-    // A std module's types are PascalCase; its values (scheduler, thread) are not.
-    if (symbol.importedName.byteLength == 0 || symbol.importedName.byteAt(0) < 65 || symbol.importedName.byteAt(0) > 90) return;
+    // A std value such as `scheduler` or `thread` answers for its own members.
+    if (symbol.importedName.byteLength == 0 || isStandardValueExport(symbol.importedName)) return;
   } else if (!isIntrinsicTypeName(base)) {
     return;
   }
