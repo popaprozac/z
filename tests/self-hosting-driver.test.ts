@@ -11608,6 +11608,213 @@ test("reads `@thread(main)` in declaration files in both compilers", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 300_000);
 
+// Overloaded module functions (native only; Stage 0 rejects the duplicate
+// names): the fixture runs every ranking rule and tie-break, defaults,
+// closures, effects, `@if`, and a set imported directly and through a
+// re-export, including a generic member instantiated from another module.
+test("checks and runs overloaded functions through the standalone native driver", async () => {
+  const { directory, driver } = standaloneDriver();
+  const program = resolve(directory, "overloading");
+  const build = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-overloading/main.zs"), program], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, [
+    "i64 f64 i32 u8 i32,i64",
+    "plain generic Box<T> Array<T> T Pair<T, T> Pair<A, B>",
+    "T: Shape T Shape & Named generic",
+    "hi! yo!yo! code 7 one two String",
+    "46 bad input id 7 name z 3 2 int host text host",
+    "int 3 text x float/2 float/4 array of 1 private",
+    "",
+  ].join("\n"));
+
+  // Members carry a suffix in emitted C; `@abi(c)` members keep their own C
+  // names, and a lone exported member keeps the Z name.
+  const abiSource = resolve(directory, "overloading-abi.zs");
+  writeFileSync(abiSource, [
+    '@abi(c, name: "area_int")',
+    "export overload function area(side: i32): i32 { return side * side; }",
+    '@abi(c, name: "area_rect")',
+    "export overload function area(width: i32, height: i32): i32 { return width * height; }",
+    "overload function area(side: f64): f64 { return side * side; }",
+    "@abi(c)",
+    "export overload function volume(side: i32): i32 { return side * side * side; }",
+    "overload function volume(side: f64): f64 { return side * side * side; }",
+    "function plain(): i32 { return area(3) + area(2, 5) + volume(2); }",
+    "function main(): i32 { return plain() - 27; }",
+    "",
+  ].join("\n"));
+  const abiEmit = spawnSync(driver, ["emit", abiSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(abiEmit.status, 0, abiEmit.stderr);
+  assert.match(abiEmit.stdout, /Z_API int32_t area_int\(int32_t side\)/);
+  assert.match(abiEmit.stdout, /Z_API int32_t area_rect\(int32_t width, int32_t height\)/);
+  assert.match(abiEmit.stdout, /Z_API int32_t volume\(int32_t side\)/);
+  assert.match(abiEmit.stdout, /_z_function_\d+_area__O_[0-9a-f]+\(double side\)/);
+  assert.doesNotMatch(abiEmit.stdout, /plain__O_/);
+  const abiRun = spawnSync(driver, ["run", abiSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(abiRun.status, 0, abiRun.stderr);
+
+  // Declaration errors, choice errors with a note per candidate, and the
+  // uses this compiler does not support.
+  writeFileSync(resolve(directory, "overloading-set.zs"), [
+    "export overload function show(value: i32): String { return `int ${value}`; }",
+    "export overload function show(value: String): String { return value; }",
+    'overload function hidden(value: i32): String { return "hidden"; }',
+    "",
+  ].join("\n"));
+  const errors: [string, string[]][] = [
+    ["function f(x: i32): i32 { return x; }\nfunction f(x: String): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:1: error[Z0603]: duplicate module binding f", ":1:1: note: f is also declared here",
+        "help: mark each declaration of f with `overload`"]],
+    ["overload function f(x: i32): i32 { return x; }\nfunction f(x: String): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:1: error[Z0603]: duplicate module binding f", ":1:10: note: f is also declared here"]],
+    ["overload function f(x: i32): i32 { return x; }\noverload function f(in y: i32): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (i32)",
+        ":1:10: note: the other overload, f(x: i32)",
+        "help: overloads must differ in parameter count or in a parameter type; passing modes, return types, and effects do not count"]],
+    ["overload function f(x: i32): i32 { return x; }\noverload function f(x: i32): String { return \"\"; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (i32)"]],
+    ["overload function f(x: i32, y: i32 = 2): i32 { return x; }\noverload function f(z: i32): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (i32)",
+        ":1:10: note: the other overload, f(x: i32, y: i32)"]],
+    ["overload function f<T>(x: T): i32 { return 0; }\noverload function f<U>(y: U): i32 { return 1; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (U)"]],
+    ["struct S { n: i32; }\noverload function f(x: i32): i32 { return x; }\nstruct f { n: i32; }\nfunction main(): i32 { return 0; }",
+      [":3:1: error[Z0603]: duplicate module binding f"]],
+    ["struct S {\n  n: i32;\n  overload function m(x: i32): i32 { return x; }\n}\nfunction main(): i32 { return 0; }",
+      [":3:3: error: `overload` applies to module functions; methods, static methods, and constructors cannot be overloaded"]],
+    ["struct S {\n  n: i32;\n  static overload function m(x: i32): i32 { return x; }\n}\nfunction main(): i32 { return 0; }",
+      [":3:10: error: `overload` applies to module functions; methods, static methods, and constructors cannot be overloaded"]],
+    ["class C {\n  n: i32;\n  overload constructor(n: i32) { this.n = n; }\n}\nfunction main(): i32 { return 0; }",
+      [":3:3: error: `overload` applies to module functions; methods, static methods, and constructors cannot be overloaded"]],
+    ["overload struct S { n: i32; }\nfunction main(): i32 { return 0; }",
+      [":1:1: error: `overload` applies to a function declaration"]],
+    ["@abi(c)\nexport overload function area(side: i32): i32 { return side; }\n@abi(c)\n"
+      + "export overload function area(width: i32, height: i32): i32 { return width; }\nfunction main(): i32 { return 0; }",
+      [":2:17: error[Z0603]: overloads of area published with @abi(c) each need their own C name",
+        ":4:17: note: another overload of area is published with @abi(c) here",
+        'help: give each one a distinct name, as in @abi(c, name: "area_1")']],
+    ["overload function main(): i32 { return 0; }\noverload function main(x: i32): i32 { return 0; }",
+      [":1:10: error[Z0603]: main names an overloaded function"]],
+    ["overload function pick(a: i32, b: i64): i32 { return 1; }\noverload function pick(a: i64, b: i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return pick(1, 2);\n}",
+      [':4:10: error[Z0803]: call to "pick" is ambiguous', ":1:10: note: pick(a: i32, b: i64)",
+        ":2:10: note: pick(a: i64, b: i32)", "help: give argument 1 a type, for example i32(1)"]],
+    ["overload function tiny(x: u8): i32 { return 1; }\noverload function tiny(x: u16): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return tiny(3);\n}",
+      [':4:10: error[Z0803]: call to "tiny" is ambiguous', ":1:10: note: tiny(x: u8)", ":2:10: note: tiny(x: u16)",
+        "help: give the argument a type, for example tiny(u8(3))"]],
+    ["overload function tiny(x: u8): i32 { return 1; }\noverload function tiny(x: String, y: i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return tiny(true);\n}",
+      [':4:10: error[Z0803]: no overload of "tiny" accepts (boolean)', ":1:10: note: tiny(x: u8): expected u8, found boolean",
+        ":2:10: note: tiny(x: String, y: i32): tiny expects 2 argument(s), received 1"]],
+    // The expected type only removes members.
+    ["overload function make(x: i32): i32 { return x; }\noverload function make(x: String): String { return x; }\n"
+      + "function main(): i32 {\n  const s: String = make(3);\n  return 0;\n}",
+      [':4:21: error[Z0803]: no overload of "make" accepts (integer literal)',
+        ":1:10: note: make(x: i32) returns i32, but String is expected here"]],
+    ["overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return each((x) => 1);\n}",
+      [':4:10: error[Z0803]: call to "each" is ambiguous', "help: annotate the closure's parameter types"]],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function relay<T>(x: T): i32 { return size(3); }\nfunction main(): i32 { return relay(1); }",
+      [':3:39: error[Z0803]: overloaded function "size" cannot be called inside a generic body']],
+    ["overload function wrap(x: i32): i32 { return x + 1; }\noverload function wrap(x: String): i32 { return 100; }\n"
+      + "struct Holder<T> {\n  value: T;\n  function poke(): i32 { return wrap(1); }\n}\nfunction main(): i32 { return 0; }",
+      [':5:33: error[Z0803]: overloaded function "wrap" cannot be called inside a generic body']],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function main(): i32 {\n  const f = size;\n  return 0;\n}",
+      [':4:13: error[Z0803]: "size" is an overloaded function and cannot be used as a function value']],
+    // A module cannot add a member to an imported set or see a private one.
+    ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
+      [":1:10: error[Z0603]: duplicate module binding show"]],
+    ['import { hidden } from "./overloading-set.zs";\nfunction main(): i32 { return 0; }',
+      [":1:10: error: module ./overloading-set.zs has no export hidden"]],
+  ];
+  errors.forEach(([source, expected], position) => {
+    const path = resolve(directory, `overloading-error-${position}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = spawnSync(driver, ["check", path], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    for (const line of expected) {
+      const wanted = line.startsWith(":") ? `${path}${line}` : line;
+      assert.ok(check.stderr.includes(wanted), `${wanted}\n${check.stderr}`);
+    }
+  });
+  // An argument every member rejects the same way reports its own error.
+  const moved = resolve(directory, "overloading-moved.zs");
+  writeFileSync(moved, [
+    "overload function take(x: Array<i32>): i32 { return 1; }",
+    "overload function take(x: String): i32 { return 2; }",
+    "function main(): i32 {",
+    "  let numbers = Array<i32>();",
+    "  const first = take(numbers);",
+    "  return take(numbers);",
+    "}",
+    "",
+  ].join("\n"));
+  const movedCheck = spawnSync(driver, ["check", moved], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(movedCheck.status, 1, movedCheck.stderr);
+  assert.match(movedCheck.stderr, /use of moved value "numbers"/);
+  assert.doesNotMatch(movedCheck.stderr, /no overload/);
+
+  // Metadata lists each member, and a call's target names the member it
+  // reached by its declaration's offset.
+  const metadataSource = resolve(directory, "overloading-metadata.zs");
+  const metadataText = [
+    "export overload function show(value: i32): String { return `int ${value}`; }",
+    "export overload function show(value: String): String { return value; }",
+    "export function plain(value: i32): i32 { return value; }",
+    "export function run(): i32 {",
+    "  const a = show(3);",
+    '  const b = show("x");',
+    "  return plain(1);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(metadataSource, metadataText);
+  const listed = spawnSync(driver, ["metadata", metadataSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(listed.status, 0, listed.stderr);
+  const document = JSON.parse(listed.stdout);
+  const symbols = document.modules[0].symbols;
+  const members = symbols.filter((symbol: any) => symbol.name === "show");
+  assert.deepEqual(members.map((symbol: any) => [symbol.overloaded, symbol.functionSignature.parameterTypes]),
+    [[true, ["i32"]], [true, ["String"]]]);
+  assert.equal(symbols.find((symbol: any) => symbol.name === "plain").overloaded, undefined);
+  const calls = document.modules[0].calls;
+  assert.deepEqual(calls.map((call: any) => [call.target.name, call.target.offset]), [
+    ["show", members[0].location.offset], ["show", members[1].location.offset], ["plain", undefined],
+  ]);
+
+  // Hover and definition follow the member a call reached.
+  const server = startLanguageServer(driver, process.env);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("initialized", {});
+    const uri = `file://${realpathSync(metadataSource)}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: metadataText } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    const hover = async (needle: string, occurrence: number) => (await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(metadataText, needle, occurrence),
+    })).result?.contents.value;
+    assert.equal(await hover("show", 3), "```z\nexport overload function show(value: i32): String\n```");
+    assert.equal(await hover("show", 4), "```z\nexport overload function show(value: String): String\n```");
+    assert.equal(await hover("show", 1), "```z\nexport overload function show(value: i32): String\n```");
+    const definition = await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(metadataText, "show", 4),
+    });
+    assert.deepEqual(definition.result.range.start, lspPosition(metadataText, "show", 2));
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
 test("reads `on` as an ordinary name natively", () => {
   const { directory, driver } = standaloneDriver();
   const input = resolve(directory, "on-identifier.zs");
