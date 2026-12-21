@@ -5337,36 +5337,65 @@ export function normalizeForeignContracts(
   try collectCallbackHandleTypes(contracts, declarations, inout types);
   try collectParameterHandleTypes(contracts, declarations, inout types);
   try attachFieldProjectionContracts(contracts, declarations, inout types);
+  // Carbon alone has some 22,000 constants, so look their types up by name
+  // rather than scanning every type for each one. The first match wins.
+  let constantTypeIndices = Map<String, usize>();
+  let indexedType: usize = 0;
+  while (indexedType < declarations.types.length) {
+    if (
+      (
+        declarations.types[indexedType].kind == "enum"
+        || declarations.types[indexedType].kind == "scalar"
+      )
+      && !constantTypeIndices.has(declarations.types[indexedType].typeName)
+    ) {
+      constantTypeIndices.set(
+        copy declarations.types[indexedType].typeName,
+        indexedType
+      );
+    }
+    indexedType = indexedType + 1;
+  }
+  let constantInterfaceIndices = Map<String, usize>();
+  let indexedInterface: usize = 0;
+  while (indexedInterface < declarations.objectiveCInterfaces.length) {
+    if (
+      !constantInterfaceIndices.has(
+        declarations.objectiveCInterfaces[indexedInterface].typeName
+      )
+    ) {
+      constantInterfaceIndices.set(
+        copy declarations.objectiveCInterfaces[indexedInterface].typeName,
+        indexedInterface
+      );
+    }
+    indexedInterface = indexedInterface + 1;
+  }
   let constants = Array<NativeForeignConstantContract>();
   for (const declaration of declarations.constants) {
     let typeName = "";
-    let typeIndex: usize = 0;
-    while (typeIndex < declarations.types.length) {
-      if (
-        (
-          declarations.types[typeIndex].kind == "enum"
-          || declarations.types[typeIndex].kind == "scalar"
-        )
-        && declaration.typeName == declarations.types[typeIndex].typeName
-      ) {
-        typeName = declarations.types[typeIndex].qualifiedName.copyBytes(
+    const typeIndex = indexedForeignType(
+      constantTypeIndices,
+      declaration.typeName,
+      declarations.types.length
+    );
+    const interfaceIndex = indexedForeignType(
+      constantInterfaceIndices,
+      declaration.typeName,
+      declarations.objectiveCInterfaces.length
+    );
+    if (typeIndex < declarations.types.length) {
+      typeName = declarations.types[typeIndex].qualifiedName.copyBytes(
+        0,
+        declarations.types[typeIndex].qualifiedName.byteLength
+      );
+    } else if (interfaceIndex < declarations.objectiveCInterfaces.length) {
+      typeName = declarations.objectiveCInterfaces[interfaceIndex].exportName
+        .copyBytes(
           0,
-          declarations.types[typeIndex].qualifiedName.byteLength
+          declarations.objectiveCInterfaces[interfaceIndex].exportName
+            .byteLength
         );
-        break;
-      }
-      typeIndex = typeIndex + 1;
-    }
-    if (typeName.byteLength == 0) {
-      for (const interface_ of declarations.objectiveCInterfaces) {
-        if (declaration.typeName == interface_.typeName) {
-          typeName = interface_.exportName.copyBytes(
-            0,
-            interface_.exportName.byteLength
-          );
-          break;
-        }
-      }
     }
     if (typeName.byteLength == 0) {
       const scalar = attempt scalarTypeName(declaration.typeName);
