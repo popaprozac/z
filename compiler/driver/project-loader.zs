@@ -1,6 +1,6 @@
 import fs from "std/fs";
 import process from "std/process";
-import { Set } from "std/collections";
+import { Map, Set } from "std/collections";
 import { compilerHostArchitecture, compilerHostPlatform } from "./host-platform.zs";
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
@@ -296,6 +296,9 @@ export function loadCachedProject(
   release: boolean,
   inout cache: SourceCache
 ): NativeProject throws String {
+  // Files may change between loads; each load stamps them afresh.
+  cache.fileStampIndices = Map<String, usize>();
+  cache.fileStamps = Array<String>();
   const normalizedEntry = normalizedModulePath(entryPath);
   const canonicalEntry = try fs.realPath(normalizedEntry);
   let config = try loadProjectConfig(canonicalEntry);

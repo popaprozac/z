@@ -7476,6 +7476,88 @@ test("builds and caches a foreign-header project through the standalone native d
   assert.equal(foreignExecution.status, 42, foreignExecution.stderr);
 }, 300_000);
 
+test("reuses a foreign-header contract across runs until a recorded input changes", () => {
+  const { directory, driver } = standaloneDriver();
+  // A driver of its own, so the adapter beside it is this test's wrapper,
+  // which records each launch.
+  const root = resolve(directory, "foreign-stamp");
+  const bin = resolve(root, "bin");
+  const pathTools = resolve(root, "path-tools");
+  const project = resolve(root, "project");
+  for (const path of [bin, pathTools, project]) mkdirSync(path, { recursive: true });
+  const localDriver = resolve(bin, "z");
+  copyFileSync(driver, localDriver);
+  chmodSync(localDriver, 0o755);
+  cpSync(resolve(directory, "stdlib"), resolve(bin, "stdlib"), { recursive: true });
+  const launchLog = resolve(root, "launches.log");
+  const writeAdapter = (path: string, label: string) => {
+    writeFileSync(
+      path,
+      `#!/bin/sh\nprintf '${label}\\n' >> ${JSON.stringify(launchLog)}\n`
+        + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
+    );
+    chmodSync(path, 0o755);
+  };
+  const launches = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n") : [];
+  const adjacentAdapter = resolve(bin, "z-foreign-adapter");
+  writeAdapter(adjacentAdapter, "adjacent");
+  writeAdapter(resolve(pathTools, "z-foreign-adapter"), "path");
+  const types = resolve(project, "types.h");
+  writeFileSync(types, "#define STAMP_INT int\n");
+  writeFileSync(resolve(project, "api.h"), '#include "types.h"\nSTAMP_INT stamp_value(void);\n');
+  const source = resolve(project, "main.zs");
+  const writeSource = (body: string) => writeFileSync(
+    source,
+    `import native from "./api.h";\nfunction main(): i32 { return ${body}; }\n`,
+  );
+  writeSource("native.stamp_value()");
+  writeFileSync(
+    resolve(project, "z.json"),
+    `${JSON.stringify({ target: { name: "stamp", entry: "main.zs" } })}\n`,
+  );
+  const environment = { ...process.env, PATH: `${pathTools}${delimiter}${process.env.PATH ?? ""}` };
+  const runCheck = (expected: string[], status = 0) => {
+    const result = spawnSync(localDriver, ["check", source], { encoding: "utf8", env: environment });
+    assert.equal(result.status, status, result.stderr);
+    assert.deepEqual(launches(), expected);
+    return result;
+  };
+
+  runCheck(["adjacent"]);
+  const foreignDirectory = resolve(project, ".z-cache/foreign");
+  const artifacts = readdirSync(foreignDirectory).filter((entry) => entry.endsWith(".zfdcl"));
+  assert.equal(artifacts.length, 1);
+  const stamp = resolve(foreignDirectory, `${artifacts[0]}.stamp`);
+  assert.ok(existsSync(stamp));
+  // An unchanged project reuses the artifact without starting the adapter,
+  // even when the module changes.
+  runCheck(["adjacent"]);
+  writeSource("native.stamp_value() + native.stamp_extra()");
+  assert.match(runCheck(["adjacent"], 1).stderr, /stamp_extra/);
+
+  // Only the included header changes; its new declaration is visible.
+  writeFileSync(types, "#define STAMP_INT int\nint stamp_extra(void);\n");
+  runCheck(["adjacent", "adjacent"]);
+  runCheck(["adjacent", "adjacent"]);
+
+  // So is a touched adapter, and a different one.
+  const later = new Date(Date.now() + 60_000);
+  utimesSync(adjacentAdapter, later, later);
+  runCheck(["adjacent", "adjacent", "adjacent"]);
+  rmSync(adjacentAdapter);
+  runCheck(["adjacent", "adjacent", "adjacent", "path"]);
+  runCheck(["adjacent", "adjacent", "adjacent", "path"]);
+
+  // A corrupt or missing stamp is a miss.
+  writeFileSync(stamp, "corrupt\n");
+  runCheck(["adjacent", "adjacent", "adjacent", "path", "path"]);
+  assert.notEqual(readFileSync(stamp, "utf8"), "corrupt\n");
+  rmSync(stamp);
+  runCheck(["adjacent", "adjacent", "adjacent", "path", "path", "path"]);
+  assert.ok(existsSync(stamp));
+  runCheck(["adjacent", "adjacent", "adjacent", "path", "path", "path"]);
+}, 300_000);
+
 test("checks header-only, scalar-pointer, and union headers through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const headerOnlyProject = resolve(directory, "header-only-project");
