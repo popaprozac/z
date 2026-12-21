@@ -14,7 +14,7 @@ import { Token, TokenKind, keywordKind, tokenize } from "../frontend/lexer.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
 import { normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
-import { moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
+import { functionSymbolIndexAt, moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
 import {
   ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleResolveNote, ModuleSymbol, ModuleSymbolKind,
@@ -1140,6 +1140,12 @@ function declaredHereAnswer(in cache: SourceCache, in project: NativeProject, mo
   }
   for (const declaration of program.declarations) {
     if (declaration.name != word.text || declaration.line != word.line || declaration.column > word.column) continue;
+    if (declaration.overloaded) {
+      const member = functionSymbolIndexAt(graph.modules[moduleIndex], declaration.name, declaration.offset);
+      if (member < graph.modules[moduleIndex].symbols.length) {
+        return Option.some(symbolAnswer(cache, graph, SymbolTarget({ moduleIndex, symbolIndex: member, reexport: false })));
+      }
+    }
     match (declaredSymbol(graph, moduleIndex, declaration.name)) {
       some(target) => return Option.some(symbolAnswer(cache, graph, target));
       none => {}

@@ -7459,6 +7459,10 @@ function selectFunctionOverload(
   const expected = contextualExpectedType(bindings, tree, callIndex);
   let candidates = Array<OverloadCandidate>();
   let notes = Array<ModuleResolveNote>();
+  // When every member fails the same way, as when an argument is a moved
+  // value, the error is the argument's, not the choice's.
+  let failed = Array<ModuleResolveError>();
+  let sameFailure = true;
   for (const member of members) {
     match (in modules[owner].symbols[member].functionSignature) {
       some(declared) => {
@@ -7511,12 +7515,20 @@ function selectFunctionOverload(
               notes.push(overloadNote(modules, owner, member, display));
             }
           }
-          failure(error) => notes.push(overloadNote(modules, owner, member, `${display}: ${error.message}`));
+          failure(error) => {
+            notes.push(overloadNote(modules, owner, member, `${display}: ${error.message}`));
+            if (failed.length > 0 && (failed[0].message != error.message || failed[0].line != error.line
+              || failed[0].column != error.column)) {
+              sameFailure = false;
+            }
+            failed.push(copy error);
+          }
         }
       }
       none => {}
     }
   }
+  if (candidates.length == 0 && sameFailure && failed.length == members.length) throw copy failed[0];
   if (candidates.length == 0) {
     let shown = TextBuffer();
     let argument: usize = 0;
