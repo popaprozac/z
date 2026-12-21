@@ -3,6 +3,7 @@ import {
   ExpressionKind,
   ExpressionSyntax,
   ExpressionTree,
+  Parameter,
   Program,
   StatementArena,
 } from "./parser.zs";
@@ -522,6 +523,28 @@ function callArgumentsInStatements(
   return Option<CallSyntax>.none;
 }
 
+// A default argument is checked where it is declared, so a literal in one
+// is a site of its own.
+function callArgumentsInParameters(
+  in parameters: Array<Parameter>,
+  in site: MetadataSite
+): Option<CallSyntax> {
+  for (const parameter of parameters) {
+    match (in parameter.defaultValue) {
+      some(value) => match (callArgumentsInSyntax(value, site)) {
+        some(arguments) => return Option.some(arguments);
+        none => {}
+      }
+      none => {}
+    }
+    match (callArgumentsInStatements(parameter.defaultStatements, site)) {
+      some(arguments) => return Option.some(arguments);
+      none => {}
+    }
+  }
+  return Option<CallSyntax>.none;
+}
+
 function callArgumentsInProgram(
   in program: Program,
   in site: MetadataSite
@@ -533,6 +556,10 @@ function callArgumentsInProgram(
     }
   }
   for (const declaration of program.functions) {
+    match (callArgumentsInParameters(declaration.parameters, site)) {
+      some(arguments) => return Option.some(arguments);
+      none => {}
+    }
     match (callArgumentsInStatements(declaration.body, site)) {
       some(arguments) => return Option.some(arguments);
       none => {}
@@ -565,6 +592,10 @@ function callArgumentsInProgram(
       none => {}
     }
     for (const method of aggregate.methods) {
+      match (callArgumentsInParameters(method.parameters, site)) {
+        some(arguments) => return Option.some(arguments);
+        none => {}
+      }
       match (callArgumentsInStatements(method.body, site)) {
         some(arguments) => return Option.some(arguments);
         none => {}
