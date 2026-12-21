@@ -1336,7 +1336,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
   assert.equal(maybeMovedOwnedArgument.status, 1);
   assert.match(
     maybeMovedOwnedArgument.stderr,
-    /value "resource" may have moved on another control-flow path/,
+    /value "resource" may have been moved on another control-flow path/,
   );
 
   writeFileSync(
@@ -1570,7 +1570,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
   assert.equal(conditionalArmMove.status, 1);
   assert.match(
     conditionalArmMove.stderr,
-    /value "resource" may have moved on another control-flow path/,
+    /value "resource" may have been moved on another control-flow path/,
   );
 
   writeFileSync(
@@ -1845,7 +1845,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
   assert.equal(conditionalDestinationMove.status, 1);
   assert.match(
     conditionalDestinationMove.stderr,
-    /value "first" may have moved on another control-flow path/,
+    /value "first" may have been moved on another control-flow path/,
   );
 
   writeFileSync(
