@@ -55,16 +55,17 @@ export function compilerHostArchitecture(): String {
   return "";
 }
 
-// Operation 0 clears the path, 1 appends `byte` to it, and 2 answers its
-// stamp: "<modification time in ns> <size> <inode>", or "" when it cannot be
-// read. The prelude already includes <sys/stat.h> for fs.isDirectory.
+// Operation 0 clears the path and 1 appends `byte` to it. Operation 2
+// answers its stamp: "<modification time in ns> <size> <inode>", or "" when
+// it cannot be read. Operation 3 removes the file. The prelude already
+// includes <sys/stat.h> for fs.isDirectory.
 // shortcut: raw C cannot take a String, so the path arrives one byte at a
 // time, as in pkg-config.zs; pass it whole once the driver no longer builds
 // with Stage 0.
-// shortcut: Windows answers "", so every header import there runs the
-// adapter; stamp with GetFileAttributesExW when Windows matters.
+// shortcut: Windows answers "" for a stamp, so every header import there
+// runs the adapter; stamp with GetFileAttributesExW when Windows matters.
 @raw(c)
-function compilerFileStampStep(operation: i32, byte: u8): cstring {
+function compilerFileStep(operation: i32, byte: u8): cstring {
   static char *path = NULL;
   static size_t length = 0;
   static size_t capacity = 0;
@@ -81,12 +82,16 @@ function compilerFileStampStep(operation: i32, byte: u8): cstring {
     path[length++] = (char)byte;
     return "";
   }
+  if (path == NULL) return "";
+  path[length] = 0;
+  if (operation == 3) {
+    remove(path);
+    return "";
+  }
 #if defined(_WIN32)
   return "";
 #else
   static char stamp[96];
-  if (path == NULL) return "";
-  path[length] = 0;
   struct stat info;
   if (stat(path, &info) != 0) return "";
 #if defined(__APPLE__)
@@ -102,24 +107,39 @@ function compilerFileStampStep(operation: i32, byte: u8): cstring {
 #endif
 }
 
-// A file's stamp, as compilerFileStampStep answers it.
-export function compilerFileStamp(in path: String): String {
-  compilerFileStampStep(0, 0);
+function compilerFilePath(in path: String): void {
+  compilerFileStep(0, 0);
   let index: usize = 0;
   while (index < path.byteLength) {
-    compilerFileStampStep(1, path.byteAt(index));
+    compilerFileStep(1, path.byteAt(index));
     index = index + 1;
   }
-  return String.from(compilerFileStampStep(2, 0));
 }
 
+// A file's stamp, as compilerFileStep answers it.
+export function compilerFileStamp(in path: String): String {
+  compilerFilePath(path);
+  return String.from(compilerFileStep(2, 0));
+}
+
+// Removes a file, if it can.
+export function compilerRemoveFile(in path: String): void {
+  compilerFilePath(path);
+  compilerFileStep(3, 0);
+}
+
+// Variable 0 is PATH, 1 DEVELOPER_DIR, 2 SDKROOT and 3 TOOLCHAINS. An unset
+// one answers "".
 @raw(c)
-function compilerSearchPathText(): cstring {
-  const char *value = getenv("PATH");
+function compilerEnvironmentText(variable: i32): cstring {
+  static const char *const names[] = { "PATH", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS" };
+  if (variable < 0 || variable > 3) return "";
+  const char *value = getenv(names[variable]);
   return value == NULL ? "" : value;
 }
 
-// The PATH this compiler finds programs on.
-export function compilerSearchPath(): String {
-  return String.from(compilerSearchPathText());
+// An environment variable that selects the toolchain, numbered as
+// compilerEnvironmentText numbers them.
+export function compilerEnvironment(variable: i32): String {
+  return String.from(compilerEnvironmentText(variable));
 }

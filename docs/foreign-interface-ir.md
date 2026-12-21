@@ -217,13 +217,16 @@ header, contract, include directories, and target settings. Adapter metadata
 hashes Clang's complete preprocessed header view plus the contract; a hit skips
 AST production, while a direct or transitive header change regenerates the
 stream. After each adapter run the driver writes a `.stamp` beside the
-artifact: the import's module name, the adapter it ran (or `PATH` when the
-adapter is found there), and the modification time, size, and inode of every
-path the adapter recorded in `.deps`, which covers every header Clang read, the
-contract, and the adapter itself. While those still match, later runs, `z lsp`
-checks included, reuse the artifact without starting the adapter. A new header
-that would shadow a recorded one earlier on the include path is not detected,
-as with make-style depfiles; on Windows the adapter always runs. Decoding
+artifact: the import's module name; the toolchain selection, which is `PATH`,
+`DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, the first `clang` on `PATH` and, on
+macOS, the `xcode-select` link; the adapter it ran; and the modification time,
+size, and inode of every path the adapter recorded in `.deps`, which covers
+every header Clang read, the contract, and the adapter itself. While those
+still match, later runs, `z lsp` checks included, reuse the artifact without
+starting the adapter. A run during which a recorded input was modified writes
+no usable stamp, so the next run starts the adapter again. A new header that
+would shadow a recorded one earlier on the include path is not detected, as
+with make-style depfiles; on Windows the adapter always runs. Decoding
 untrusted declarations is still not equivalent to validated FIIR. The
 versioned stream projects only declaration categories this native tier can
 represent, so unrelated declarations do not poison a supported import.

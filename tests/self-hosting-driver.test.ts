@@ -7483,79 +7483,136 @@ test("reuses a foreign-header contract across runs until a recorded input change
   const root = resolve(directory, "foreign-stamp");
   const bin = resolve(root, "bin");
   const pathTools = resolve(root, "path-tools");
+  const clangTools = resolve(root, "clang-tools");
   const project = resolve(root, "project");
-  for (const path of [bin, pathTools, project]) mkdirSync(path, { recursive: true });
+  const edited = resolve(root, "edited");
+  for (const path of [bin, pathTools, clangTools, project, edited]) mkdirSync(path, { recursive: true });
   const localDriver = resolve(bin, "z");
   copyFileSync(driver, localDriver);
   chmodSync(localDriver, 0o755);
   cpSync(resolve(directory, "stdlib"), resolve(bin, "stdlib"), { recursive: true });
   const launchLog = resolve(root, "launches.log");
+  // While this file exists, the next launch edits a header it is about to read.
+  const editFlag = resolve(root, "edit-during-run");
   const writeAdapter = (path: string, label: string) => {
     writeFileSync(
       path,
       `#!/bin/sh\nprintf '${label}\\n' >> ${JSON.stringify(launchLog)}\n`
+        + `if [ -f ${JSON.stringify(editFlag)} ]; then rm ${JSON.stringify(editFlag)}; `
+        + `printf 'int stamp_late(void);\\n' >> ${JSON.stringify(resolve(edited, "types.h"))}; fi\n`
         + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
     );
     chmodSync(path, 0o755);
   };
   const launches = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n") : [];
+  // On a filesystem with coarse timestamps, an input written just before a
+  // check could share the time the driver reads before starting the adapter,
+  // which withholds the stamp.
+  const past = new Date("2001-01-01T00:00:00Z");
+  const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
   const adjacentAdapter = resolve(bin, "z-foreign-adapter");
   writeAdapter(adjacentAdapter, "adjacent");
   writeAdapter(resolve(pathTools, "z-foreign-adapter"), "path");
-  const types = resolve(project, "types.h");
-  writeFileSync(types, "#define STAMP_INT int\n");
-  writeFileSync(resolve(project, "api.h"), '#include "types.h"\nSTAMP_INT stamp_value(void);\n');
-  const source = resolve(project, "main.zs");
-  const writeSource = (body: string) => writeFileSync(
-    source,
+  const writeSource = (projectDirectory: string, body: string) => writeFileSync(
+    resolve(projectDirectory, "main.zs"),
     `import native from "./api.h";\nfunction main(): i32 { return ${body}; }\n`,
   );
-  writeSource("native.stamp_value()");
-  writeFileSync(
-    resolve(project, "z.json"),
-    `${JSON.stringify({ target: { name: "stamp", entry: "main.zs" } })}\n`,
-  );
-  const environment = { ...process.env, PATH: `${pathTools}${delimiter}${process.env.PATH ?? ""}` };
-  const runCheck = (expected: string[], status = 0) => {
-    const result = spawnSync(localDriver, ["check", source], { encoding: "utf8", env: environment });
+  for (const projectDirectory of [project, edited]) {
+    writeFileSync(resolve(projectDirectory, "types.h"), "#define STAMP_INT int\n");
+    writeFileSync(resolve(projectDirectory, "api.h"), '#include "types.h"\nSTAMP_INT stamp_value(void);\n');
+    writeSource(projectDirectory, "native.stamp_value()");
+    writeFileSync(
+      resolve(projectDirectory, "z.json"),
+      `${JSON.stringify({ target: { name: "stamp", entry: "main.zs" } })}\n`,
+    );
+    settle(resolve(projectDirectory, "types.h"), resolve(projectDirectory, "api.h"));
+  }
+  settle(adjacentAdapter, resolve(pathTools, "z-foreign-adapter"));
+  const environment: Record<string, string | undefined> = {
+    ...process.env,
+    PATH: `${clangTools}${delimiter}${pathTools}${delimiter}${process.env.PATH ?? ""}`,
+  };
+  delete environment.SDKROOT;
+  delete environment.DEVELOPER_DIR;
+  const runCheck = (expectedLaunches: number, status = 0, projectDirectory = project) => {
+    const result = spawnSync(
+      localDriver,
+      ["check", resolve(projectDirectory, "main.zs")],
+      { encoding: "utf8", env: environment },
+    );
     assert.equal(result.status, status, result.stderr);
-    assert.deepEqual(launches(), expected);
+    assert.equal(launches().length, expectedLaunches, launches().join(" "));
     return result;
   };
+  const stampOf = (projectDirectory: string) => {
+    const foreignDirectory = resolve(projectDirectory, ".z-cache/foreign");
+    const artifacts = readdirSync(foreignDirectory).filter((entry) => entry.endsWith(".zfdcl"));
+    assert.equal(artifacts.length, 1);
+    assert.deepEqual(readdirSync(foreignDirectory).filter((entry) => entry.endsWith(".started")), []);
+    return resolve(foreignDirectory, `${artifacts[0]}.stamp`);
+  };
 
-  runCheck(["adjacent"]);
-  const foreignDirectory = resolve(project, ".z-cache/foreign");
-  const artifacts = readdirSync(foreignDirectory).filter((entry) => entry.endsWith(".zfdcl"));
-  assert.equal(artifacts.length, 1);
-  const stamp = resolve(foreignDirectory, `${artifacts[0]}.stamp`);
+  runCheck(1);
+  const stamp = stampOf(project);
   assert.ok(existsSync(stamp));
   // An unchanged project reuses the artifact without starting the adapter,
   // even when the module changes.
-  runCheck(["adjacent"]);
-  writeSource("native.stamp_value() + native.stamp_extra()");
-  assert.match(runCheck(["adjacent"], 1).stderr, /stamp_extra/);
+  runCheck(1);
+  writeSource(project, "native.stamp_value() + native.stamp_extra()");
+  assert.match(runCheck(1, 1).stderr, /stamp_extra/);
 
   // Only the included header changes; its new declaration is visible.
-  writeFileSync(types, "#define STAMP_INT int\nint stamp_extra(void);\n");
-  runCheck(["adjacent", "adjacent"]);
-  runCheck(["adjacent", "adjacent"]);
+  writeFileSync(resolve(project, "types.h"), "#define STAMP_INT int\nint stamp_extra(void);\n");
+  settle(resolve(project, "types.h"));
+  runCheck(2);
+  runCheck(2);
 
-  // So is a touched adapter, and a different one.
-  const later = new Date(Date.now() + 60_000);
-  utimesSync(adjacentAdapter, later, later);
-  runCheck(["adjacent", "adjacent", "adjacent"]);
+  // So does choosing another SDK, developer directory, or Clang.
+  const darwin = process.platform === "darwin";
+  environment.SDKROOT = darwin
+    ? spawnSync("xcrun", ["--show-sdk-path"], { encoding: "utf8" }).stdout.trim()
+    : "/";
+  runCheck(3);
+  runCheck(3);
+  environment.DEVELOPER_DIR = darwin
+    ? spawnSync("xcode-select", ["-p"], { encoding: "utf8" }).stdout.trim()
+    : "/";
+  runCheck(4);
+  runCheck(4);
+  const realClang = spawnSync("which", ["clang"], { encoding: "utf8" }).stdout.trim();
+  const clangWrapper = resolve(clangTools, "clang");
+  writeFileSync(clangWrapper, `#!/bin/sh\nexec ${JSON.stringify(realClang)} "$@"\n`);
+  chmodSync(clangWrapper, 0o755);
+  runCheck(5);
+  runCheck(5);
+
+  // And a touched adapter, or a different one.
+  const earlier = new Date("2000-01-01T00:00:00Z");
+  utimesSync(adjacentAdapter, earlier, earlier);
+  runCheck(6);
   rmSync(adjacentAdapter);
-  runCheck(["adjacent", "adjacent", "adjacent", "path"]);
-  runCheck(["adjacent", "adjacent", "adjacent", "path"]);
+  runCheck(7);
+  runCheck(7);
+  assert.deepEqual(launches(), [...Array(6).fill("adjacent"), "path"]);
 
   // A corrupt or missing stamp is a miss.
   writeFileSync(stamp, "corrupt\n");
-  runCheck(["adjacent", "adjacent", "adjacent", "path", "path"]);
+  runCheck(8);
   assert.notEqual(readFileSync(stamp, "utf8"), "corrupt\n");
   rmSync(stamp);
-  runCheck(["adjacent", "adjacent", "adjacent", "path", "path", "path"]);
+  runCheck(9);
   assert.ok(existsSync(stamp));
-  runCheck(["adjacent", "adjacent", "adjacent", "path", "path", "path"]);
+  runCheck(9);
+
+  // A header edited while the adapter runs leaves no usable stamp, so the
+  // next run starts the adapter again.
+  writeFileSync(editFlag, "");
+  runCheck(10, 0, edited);
+  assert.equal(existsSync(editFlag), false);
+  assert.equal(readFileSync(stampOf(edited), "utf8"), "");
+  runCheck(11, 0, edited);
+  assert.notEqual(readFileSync(stampOf(edited), "utf8"), "");
+  runCheck(11, 0, edited);
 }, 300_000);
 
 test("checks header-only, scalar-pointer, and union headers through the standalone native driver", () => {

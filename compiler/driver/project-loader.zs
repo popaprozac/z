@@ -299,6 +299,7 @@ export function loadCachedProject(
   // Files may change between loads; each load stamps them afresh.
   cache.fileStampIndices = Map<String, usize>();
   cache.fileStamps = Array<String>();
+  cache.toolchainStamp = "";
   const normalizedEntry = normalizedModulePath(entryPath);
   const canonicalEntry = try fs.realPath(normalizedEntry);
   let config = try loadProjectConfig(canonicalEntry);

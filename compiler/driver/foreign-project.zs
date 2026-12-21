@@ -26,8 +26,10 @@ import {
   sourceDiagnostic,
 } from "./diagnostics.zs";
 import {
+  compilerEnvironment,
   compilerFileStamp,
-  compilerSearchPath,
+  compilerHostPlatform,
+  compilerRemoveFile,
 } from "./host-platform.zs";
 import {
   NativeProjectConfig,
@@ -58,7 +60,7 @@ export struct CachedParse {
 // parse of each module. Contracts and parses are reused while their inputs
 // are unchanged. `fileStamps` holds each foreign dependency's stamp for one
 // load, at its path's index, so header imports that share system headers
-// stat them once.
+// stat them once; `toolchainStamp` is taken once per load as well.
 export struct SourceCache {
   overlay: Array<OverlayText> = Array<OverlayText>();
   foreignContracts: Array<CachedContract> = Array<CachedContract>();
@@ -67,6 +69,7 @@ export struct SourceCache {
   parses: Array<CachedParse> = Array<CachedParse>();
   fileStampIndices: Map<String, usize> = Map<String, usize>();
   fileStamps: Array<String> = Array<String>();
+  toolchainStamp: String = "";
 }
 
 export function setOverlay(inout cache: SourceCache, in path: String, in text: String): void {
@@ -402,14 +405,70 @@ function fileStamp(inout cache: SourceCache, in path: String): String {
   return stamp;
 }
 
-// How the import, the adapter and every input the adapter recorded in
-// `<artifact>.deps` look now, or "" when any of them cannot be stamped.
+// The modification time a file stamp starts with.
+function stampTime(in stamp: String): String {
+  let index: usize = 0;
+  while (index < stamp.byteLength && stamp.byteAt(index) != 32) {
+    index = index + 1;
+  }
+  return stamp.copyBytes(0, index);
+}
+
+// Whether a file stamp's modification time is at or after `since`, both
+// decimal nanoseconds. A time before 1970 starts with "-" and never is.
+function modifiedSince(in stamp: String, in since: String): boolean {
+  const time = stampTime(stamp);
+  if (time.byteLength > 0 && time.byteAt(0) == 45) return false;
+  if (time.byteLength != since.byteLength) return time.byteLength > since.byteLength;
+  let index: usize = 0;
+  while (index < time.byteLength) {
+    if (time.byteAt(index) != since.byteAt(index)) return time.byteAt(index) > since.byteAt(index);
+    index = index + 1;
+  }
+  return true;
+}
+
+// What selects the Clang the adapter runs, and so its predefined macros and
+// SDK, beyond the files it records: the selecting environment, the first
+// `clang` on PATH and, on macOS, the `xcode-select` developer directory.
+function toolchainLine(inout cache: SourceCache): String {
+  if (cache.toolchainStamp.byteLength > 0) return copy cache.toolchainStamp;
+  const searchPath = compilerEnvironment(0);
+  let clang = "none";
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index <= searchPath.byteLength) {
+    if (index == searchPath.byteLength || searchPath.byteAt(index) == 58) {
+      let directory = searchPath.copyBytes(start, index);
+      if (directory.byteLength == 0) directory = ".";
+      const candidate = `${directory}/clang`;
+      const stamp = fileStamp(inout cache, candidate);
+      if (stamp.byteLength > 0) {
+        clang = `${stamp} ${candidate}`;
+        break;
+      }
+      start = index + 1;
+    }
+    index = index + 1;
+  }
+  let developerDirectory = "";
+  if (compilerHostPlatform() == "macos") {
+    developerDirectory = fileStamp(inout cache, "/var/db/xcode_select_link");
+  }
+  cache.toolchainStamp = `toolchain\tPATH=${searchPath}\tDEVELOPER_DIR=${compilerEnvironment(1)}\tSDKROOT=${compilerEnvironment(2)}\tTOOLCHAINS=${compilerEnvironment(3)}\tclang=${clang}\txcode-select=${developerDirectory}\n`;
+  return copy cache.toolchainStamp;
+}
+
+// How the import, the toolchain, the adapter and every input the adapter
+// recorded in `<artifact>.deps` look now, or "" when any of them cannot be
+// stamped or, with `since`, was modified at or after that time.
 // shortcut: a new header that would shadow a recorded one earlier on the include path is not seen, as with make and ninja depfiles; stamp the include directories too when that matters.
 function dependencyStamp(
   inout cache: SourceCache,
   in artifactPath: String,
   in moduleName: String,
-  in adapterProgram: String
+  in adapterProgram: String,
+  in since: String
 ): String {
   const recorded = attempt fs.readText(`${artifactPath}.deps`);
   const dependencies = match (recorded) {
@@ -419,13 +478,15 @@ function dependencyStamp(
   let output = TextBuffer();
   // The declaration stream qualifies names with the import's module name.
   output.append(`zfdcl-stamp-v1 ${moduleName}\n`);
+  output.append(toolchainLine(inout cache));
   if (isAbsolutePath(adapterProgram)) {
     const adapterStamp = fileStamp(inout cache, adapterProgram);
     if (adapterStamp.byteLength == 0) return "";
+    if (since.byteLength > 0 && modifiedSince(adapterStamp, since)) return "";
     output.append(`${adapterStamp} ${adapterProgram}\n`);
   } else {
-    // A bare adapter is whichever one PATH finds.
-    output.append(`${adapterProgram} PATH=${compilerSearchPath()}\n`);
+    // A bare adapter is whichever one PATH, in the toolchain line, finds.
+    output.append(`bare ${adapterProgram}\n`);
   }
   let start: usize = 0;
   let index: usize = 0;
@@ -438,6 +499,7 @@ function dependencyStamp(
       const path = dependencies.copyBytes(start, index);
       const stamp = fileStamp(inout cache, path);
       if (stamp.byteLength == 0) return "";
+      if (since.byteLength > 0 && modifiedSince(stamp, since)) return "";
       output.append(`${stamp} ${path}\n`);
     }
     start = index + 1;
@@ -461,6 +523,25 @@ function artifactIsCurrent(in artifactPath: String, in stamp: String): boolean {
     success(text) => text == stamp;
     failure(_) => false;
   };
+}
+
+function writeMarker(in marker: String): void throws String {
+  const directory = directoryName(marker);
+  try fs.createDirectories(directory);
+  // Writing bytes, not only truncating, is what updates the modification time.
+  try fs.writeText(marker, "started\n");
+}
+
+// The filesystem's time now, as the modification time of a fresh `marker`,
+// or "" when it cannot be written.
+function filesystemTime(in marker: String): String {
+  const written = attempt writeMarker(marker);
+  match (written) {
+    success => {}
+    failure(_) => return "";
+  }
+  const stamp = compilerFileStamp(marker);
+  return stampTime(stamp);
 }
 
 function writeStamp(in artifactPath: String, in stamp: String): void throws String {
@@ -569,13 +650,17 @@ export function loadForeignModuleContract(
   const adapterProgram = foreignAdapterProgram();
   // A contract, kept or on disk, is current while its stamp is: a header
   // edited on disk is seen at the next check, `z lsp` included.
-  let stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram);
+  let stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram, "");
   match (cachedContract(cache, identity, stamp)) {
     some(cached) => return cached;
     none => {}
   }
   if (!artifactIsCurrent(artifactPath, stamp)) {
-    try runForeignAdapter(
+    // An input modified once the adapter may have read it would be stamped
+    // in a state the artifact may not reflect, so such a run records no stamp.
+    const marker = `${artifactPath}.started`;
+    const started = filesystemTime(marker);
+    const ran = attempt runForeignAdapter(
       adapterProgram,
       modulePath,
       moduleSource,
@@ -585,7 +670,15 @@ export function loadForeignModuleContract(
       config,
       artifactPath
     );
-    stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram);
+    compilerRemoveFile(marker);
+    match (ran) {
+      success => {}
+      failure(message) => throw message;
+    }
+    stamp = "";
+    if (started.byteLength > 0) {
+      stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram, started);
+    }
     const written = attempt writeStamp(artifactPath, stamp);
     match (written) {
       success => {}
