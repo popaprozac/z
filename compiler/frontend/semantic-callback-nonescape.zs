@@ -1,5 +1,5 @@
 import { Map } from "std/collections";
-import { ParsedModule, moduleSymbolIndex } from "./module-symbols.zs";
+import { ParsedModule, functionSymbolIndexAt, moduleSymbolIndex } from "./module-symbols.zs";
 import { ResolvedModule, ModuleSymbolKind, ModuleFunctionSignature, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "./semantic-model.zs";
 import { nativeFunctionSignature } from "./semantic-type-shapes.zs";
 import { transparentTypeName } from "./semantic-type-identities.zs";
@@ -32,7 +32,8 @@ function functionTarget(
     some(target) => return functionTarget(parsed, modules, target, symbol.importedName, depth + 1);
     none => {}
   }
-  if (symbol.kind != ModuleSymbolKind.functionSymbol) return Option.none;
+  // The member an overloaded call reaches is not known here: fail closed.
+  if (symbol.kind != ModuleSymbolKind.functionSymbol || symbol.overloaded) return Option.none;
   let functionIndex: usize = 0;
   for (const declaration of parsed[moduleIndex].program.functions) {
     if (declaration.name == plain) return Option.some(CallbackTarget({ moduleIndex, functionIndex }));
@@ -219,7 +220,8 @@ export function inferCallbackNonescape(
     for (const declaration of parsed[moduleIndex].program.functions) {
       const proven = provenParameters(parsed, modules, moduleIndex, declaration, inout memo);
       if (proven.length == 0) continue;
-      const symbolIndex = moduleSymbolIndex(modules[moduleIndex], declaration.name);
+      const symbolIndex = functionSymbolIndexAt(modules[moduleIndex], declaration.name, declaration.offset);
+      if (symbolIndex >= modules[moduleIndex].symbols.length) continue;
       let replacement = Option<ModuleFunctionSignature>.none;
       match (in modules[moduleIndex].symbols[symbolIndex].functionSignature) {
         some(signature) => {

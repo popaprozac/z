@@ -480,6 +480,33 @@ function adapterModulePackageIdentity(
   return "";
 }
 
+// A call adaptation names its replacement function by its export name, so
+// that export must have one declaration.
+export function requireSingleAdapterExports(
+  in modules: Array<ParsedModule>,
+  in config: NativeProjectConfig
+): void throws String {
+  for (const adapter of config.generatedCallAdapters) {
+    const path = match (adapterModulePath(config, adapter.adapterModule)) {
+      some(found) => found;
+      none => "";
+    };
+    for (const module of modules) {
+      if (path.byteLength == 0 || module.path != path) continue;
+      for (const declaration of module.program.functions) {
+        if (declaration.name == adapter.adapterExport && declaration.overloaded) {
+          throw sourceError(
+            module.path,
+            declaration.line,
+            declaration.column,
+            `.zbuild.json adapter export ${adapter.adapterExport} names an overloaded function`
+          );
+        }
+      }
+    }
+  }
+}
+
 export function applyGeneratedCallAdapters(
   inout modules: Array<ParsedModule>,
   in graph: ModuleGraph,

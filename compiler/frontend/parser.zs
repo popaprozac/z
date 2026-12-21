@@ -22,6 +22,8 @@ export struct Declaration {
   offset: usize;
   line: usize;
   column: usize;
+  // `overload function`: a member of its name's overload set.
+  overloaded: boolean = false;
 }
 
 export enum ParameterMode {
@@ -254,6 +256,8 @@ export struct FunctionDeclaration {
   asynchronous: boolean;
   staticMethod: boolean;
   overrideMethod: boolean = false;
+  // `overload function`: one member of the module's set of this name.
+  overloaded: boolean = false;
   // `inline` (inlined into every caller) or `cold` (kept out of line, placed
   // apart, optimized for size), with the mark's position for diagnostics.
   optimization: String = "";
@@ -580,6 +584,34 @@ function takeOptimizationMark(in tokens: Array<Token>, inout current: usize): To
   if (next == TokenKind.asyncKeyword) throw fail(mark, `\`${mark.text}\` cannot modify an async function`);
   if (markFollows) throw fail(mark, "a function cannot be both `inline` and `cold`");
   return mark;
+}
+
+// `overload` is a keyword only before the words that start a callable
+// declaration, so a name `overload` keeps working everywhere else.
+function overloadMarkAt(in tokens: Array<Token>, index: usize): boolean {
+  if (index + 1 >= tokens.length || tokens[index].kind != TokenKind.identifier) return false;
+  if (tokens[index].text != "overload") return false;
+  const next = view tokens[index + 1];
+  if (next.kind == TokenKind.functionKeyword || next.kind == TokenKind.asyncKeyword) return true;
+  if (next.kind == TokenKind.staticKeyword || next.kind == TokenKind.constructorKeyword) return true;
+  return next.kind == TokenKind.identifier
+    && (next.text == "inline" || next.text == "cold" || next.text == "override");
+}
+
+// The `overload` mark taken, or an empty token when the next words are
+// something else.
+function takeOverloadMark(in tokens: Array<Token>, inout current: usize): Token {
+  if (!overloadMarkAt(tokens, current)) {
+    return Token({ kind: TokenKind.identifier, text: "", offset: 0, line: 0, column: 0 });
+  }
+  const mark = copy tokens[current];
+  current = current + 1;
+  return mark;
+}
+
+function rejectMemberOverloadMark(in tokens: Array<Token>, current: usize): void throws ParserError {
+  if (overloadMarkAt(tokens, current)) throw fail(tokens[current],
+    "`overload` applies to module functions; methods, static methods, and constructors cannot be overloaded");
 }
 
 // `@thread(main)` or `@thread(any)` before a declaration or a function type.
@@ -3805,6 +3837,7 @@ function parseAggregateDeclaration(
       visibilitySpecified = true;
       visibilityText = "private";
     }
+    try rejectMemberOverloadMark(tokens, current);
     if (tokens[current].kind == TokenKind.constructorKeyword) {
       try rejectThreadAttribute(memberAttributes.thread, "a constructor; the type's attribute decides where it runs");
       try rejectCondition(memberAttributes, "a constructor; choose platform code inside it with `if comptime`");
@@ -3853,7 +3886,9 @@ function parseAggregateDeclaration(
       current = current + 1;
       isOverride = true;
     }
+    try rejectMemberOverloadMark(tokens, current);
     const isStatic = takeIf(tokens, inout current, TokenKind.staticKeyword);
+    try rejectMemberOverloadMark(tokens, current);
     const optimization = try takeOptimizationMark(tokens, inout current);
     const asynchronous = takeIf(tokens, inout current, TokenKind.asyncKeyword);
     if (tokens[current].kind == TokenKind.functionKeyword) {
@@ -3977,6 +4012,7 @@ function parseTraitDeclaration(
     const methodAttributes = try parseAttributes(tokens, inout current);
     try rejectNonThreadAttributes(methodAttributes, "a class, struct, or trait member");
     try rejectCondition(methodAttributes, "a trait requirement; every implementor must provide it");
+    if (overloadMarkAt(tokens, current)) throw fail(tokens[current], "a trait requirement cannot be overloaded");
     const asynchronous = takeIf(tokens, inout current, TokenKind.asyncKeyword);
     let method = try parseFunctionDeclaration(
       tokens,
@@ -4201,6 +4237,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       current = current + 1;
     }
 
+    const overloadMark = takeOverloadMark(tokens, inout current);
     const optimization = try takeOptimizationMark(tokens, inout current);
     let asynchronous = false;
     if (tokens[current].kind == TokenKind.asyncKeyword) {
@@ -4209,6 +4246,9 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     }
 
     const kind = tokens[current].kind;
+    if (overloadMark.text.byteLength > 0 && kind != TokenKind.functionKeyword) {
+      throw fail(overloadMark, "`overload` applies to a function declaration");
+    }
     const functionKind = kind == TokenKind.functionKeyword || kind == TokenKind.asyncKeyword;
     // `@abi(c)` gives a function a C entry point, and a struct or enum C
     // layout; `export` alone decides Z visibility.
@@ -4338,6 +4378,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         functionDeclaration.rawLanguage = attributes.raw.value.copyBytes(0, attributes.raw.value.byteLength);
       }
       functionDeclaration.nativeCName = copy attributes.abi.cName;
+      functionDeclaration.overloaded = overloadMark.text.byteLength > 0;
       const declaration = Declaration({
         kind: DeclarationKind.functionDeclaration,
         name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
@@ -4347,6 +4388,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         offset: functionDeclaration.offset,
         line: functionDeclaration.line,
         column: functionDeclaration.column,
+        overloaded: functionDeclaration.overloaded,
       });
       declarations.push(declaration);
       functions.push(functionDeclaration);

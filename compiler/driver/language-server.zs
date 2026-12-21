@@ -1076,7 +1076,16 @@ function callAnswer(
     const symbol = view graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
     if (header.byteLength == 0) header = copy symbol.foreignHeader;
     if (header.byteLength == 0 && resolution.kind != "standard" && resolution.kind != "intrinsic") {
-      match (declaredSymbol(graph, resolution.targetModuleIndex, symbol.name)) {
+      // A member of an overload set is the one the call reached, not the
+      // last declaration of its name.
+      const resolved = symbol.overloaded
+        ? Option.some(SymbolTarget({
+          moduleIndex: resolution.targetModuleIndex,
+          symbolIndex: resolution.targetSymbolIndex,
+          reexport: false,
+        }))
+        : declaredSymbol(graph, resolution.targetModuleIndex, symbol.name);
+      match (resolved) {
         some(target) => {
           const declared = symbolAt(graph, target);
           if (declared.name == word.text) return symbolAnswer(cache, graph, target);

@@ -36,6 +36,7 @@ import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
 import { isNativeObjectiveCStringType } from "./semantic-expression-types.zs";
 import {
+  ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleGraph,
   ModuleResolveError,
@@ -938,8 +939,9 @@ function placedAsyncFunctionCallIsTaskifiable(
             .symbols[resolution.targetSymbolIndex].name.byteLength
         );
     }
+    const targetOffset = resolvedTargetOffset(graph, resolution);
     for (const target of modules[targetModule].program.functions) {
-      if (target.name != targetName) continue;
+      if (target.name != targetName || (targetOffset > 0 && target.offset != targetOffset)) continue;
       for (const targetRoot of target.body.roots) {
         if (
           statementContainsSuspension(target.body, targetRoot)
@@ -952,6 +954,17 @@ function placedAsyncFunctionCallIsTaskifiable(
     return false;
   }
   return false;
+}
+
+// The offset of the overload member a call resolved to, or 0 for a name with
+// one declaration: members of a set share their name.
+function resolvedTargetOffset(in graph: ModuleGraph, in resolution: ModuleCallResolution): usize {
+  if (
+    resolution.targetModuleIndex >= graph.modules.length
+    || resolution.targetSymbolIndex >= graph.modules[resolution.targetModuleIndex].symbols.length
+  ) return 0;
+  const symbol = view graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
+  return symbol.overloaded ? symbol.offset : 0;
 }
 
 function placedAsyncCallIsTaskifiable(
@@ -2378,8 +2391,9 @@ function placedCallTargetSuspends(
             .symbols[resolution.targetSymbolIndex].name.byteLength
         );
     }
+    const targetOffset = resolvedTargetOffset(graph, resolution);
     for (const declaration of modules[targetModule].program.functions) {
-      if (declaration.name == targetName) {
+      if (declaration.name == targetName && (targetOffset == 0 || declaration.offset == targetOffset)) {
         if (requireUnforwardedCompletion) {
           return linearTimerNeedsCompletionForwarding(modules[targetModule].program, declaration);
         }

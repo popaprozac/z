@@ -472,6 +472,9 @@ export struct ModuleSymbol {
   foreignOverloadName: String = "";
   // "constructor" or "static" for a C++ value type's callable member.
   foreignMemberRole: String = "";
+  // A Z `overload function`: every function symbol of this module that
+  // shares its name is a member of the same set.
+  overloaded: boolean = false;
 }
 
 export struct ModuleFieldSignature {

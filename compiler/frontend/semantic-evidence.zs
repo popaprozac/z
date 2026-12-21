@@ -36,7 +36,7 @@ export function emptySemanticEvidence(): ModuleSemanticEvidence {
   });
 }
 
-function symbolVisibleToModule(
+export function symbolVisibleToModule(
   in modules: Array<ResolvedModule>,
   ownerModuleIndex: usize,
   requesterModuleIndex: usize,
@@ -58,18 +58,36 @@ function visibleFunctionLocation(
   const symbolIndex = moduleSymbolIndex(modules[ownerModuleIndex], name);
   if (
     symbolIndex < modules[ownerModuleIndex].symbols.length
-    && symbolVisibleToModule(
-      modules,
-      ownerModuleIndex,
-      requesterModuleIndex,
-      modules[ownerModuleIndex].symbols[symbolIndex]
-    )
     && modules[ownerModuleIndex].symbols[symbolIndex].kind
       == ModuleSymbolKind.functionSymbol
-  ) return Option.some(ModuleSymbolLocation({
-    moduleIndex: ownerModuleIndex,
-    symbolIndex,
-  }));
+  ) {
+    // Each member of an overload set keeps its own visibility: the name is
+    // visible when any member is, and the call chooses among those.
+    let candidate = symbolIndex;
+    if (modules[ownerModuleIndex].symbols[symbolIndex].overloaded) {
+      candidate = 0;
+      while (candidate < modules[ownerModuleIndex].symbols.length && !(
+        modules[ownerModuleIndex].symbols[candidate].overloaded
+        && modules[ownerModuleIndex].symbols[candidate].name == name
+        && symbolVisibleToModule(modules, ownerModuleIndex, requesterModuleIndex,
+          modules[ownerModuleIndex].symbols[candidate])
+      )) {
+        candidate = candidate + 1;
+      }
+    }
+    if (
+      candidate < modules[ownerModuleIndex].symbols.length
+      && symbolVisibleToModule(
+        modules,
+        ownerModuleIndex,
+        requesterModuleIndex,
+        modules[ownerModuleIndex].symbols[candidate]
+      )
+    ) return Option.some(ModuleSymbolLocation({
+      moduleIndex: ownerModuleIndex,
+      symbolIndex: candidate,
+    }));
+  }
   // A re-export resolves where its chain ends (reexportSymbol).
   const reexported = reexportSymbolIndex(modules[ownerModuleIndex], name);
   if (reexported < modules[ownerModuleIndex].reexports.length) {
