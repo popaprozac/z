@@ -54,3 +54,92 @@ export function compilerHostArchitecture(): String {
   if (code == 2) return "x64";
   return "";
 }
+
+// Operation 0 clears the path and 1 appends `byte` to it. Operation 2
+// answers its stamp: "<modification time in ns> <size> <inode>", or "" when
+// it cannot be read. Operation 3 removes the file. The prelude already
+// includes <sys/stat.h> for fs.isDirectory.
+// shortcut: raw C cannot take a String, so the path arrives one byte at a
+// time, as in pkg-config.zs; pass it whole once the driver no longer builds
+// with Stage 0.
+// shortcut: Windows answers "" for a stamp, so every header import there
+// runs the adapter; stamp with GetFileAttributesExW when Windows matters.
+@raw(c)
+function compilerFileStep(operation: i32, byte: u8): cstring {
+  static char *path = NULL;
+  static size_t length = 0;
+  static size_t capacity = 0;
+  if (operation == 0) {
+    length = 0;
+    return "";
+  }
+  if (operation == 1) {
+    if (length + 1 >= capacity) {
+      capacity = capacity == 0 ? 256 : capacity * 2;
+      path = (char *)realloc(path, capacity);
+      if (path == NULL) abort();
+    }
+    path[length++] = (char)byte;
+    return "";
+  }
+  if (path == NULL) return "";
+  path[length] = 0;
+  if (operation == 3) {
+    remove(path);
+    return "";
+  }
+#if defined(_WIN32)
+  return "";
+#else
+  static char stamp[96];
+  struct stat info;
+  if (stat(path, &info) != 0) return "";
+#if defined(__APPLE__)
+  const long long modified = (long long)info.st_mtimespec.tv_sec * 1000000000LL
+    + (long long)info.st_mtimespec.tv_nsec;
+#else
+  const long long modified = (long long)info.st_mtim.tv_sec * 1000000000LL
+    + (long long)info.st_mtim.tv_nsec;
+#endif
+  snprintf(stamp, sizeof(stamp), "%lld %lld %llu", modified,
+    (long long)info.st_size, (unsigned long long)info.st_ino);
+  return stamp;
+#endif
+}
+
+function compilerFilePath(in path: String): void {
+  compilerFileStep(0, 0);
+  let index: usize = 0;
+  while (index < path.byteLength) {
+    compilerFileStep(1, path.byteAt(index));
+    index = index + 1;
+  }
+}
+
+// A file's stamp, as compilerFileStep answers it.
+export function compilerFileStamp(in path: String): String {
+  compilerFilePath(path);
+  return String.from(compilerFileStep(2, 0));
+}
+
+// Removes a file, if it can.
+export function compilerRemoveFile(in path: String): void {
+  compilerFilePath(path);
+  compilerFileStep(3, 0);
+}
+
+// Variable 0 is PATH, 1 DEVELOPER_DIR, 2 SDKROOT and 3 TOOLCHAINS. An unset
+// one answers "".
+@raw(c)
+function compilerEnvironmentText(variable: i32): cstring {
+  static const char *const names[] = { "PATH", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS" };
+  if (variable < 0 || variable > 3) return "";
+  const char *value = getenv(names[variable]);
+  return value == NULL ? "" : value;
+}
+
+// An environment variable that selects the toolchain, numbered as
+// compilerEnvironmentText numbers them.
+export function compilerEnvironment(variable: i32): String {
+  return String.from(compilerEnvironmentText(variable));
+}
