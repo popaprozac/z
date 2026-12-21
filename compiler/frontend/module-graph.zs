@@ -9,6 +9,7 @@ import {
 } from "./parser.zs";
 import {
   isLocalModuleHeader,
+  isStandardModuleHeader,
   normalizedModulePath,
 } from "./module-paths.zs";
 import {
@@ -35,6 +36,7 @@ import {
   ModuleSemanticEvidence,
   ModuleSource,
   ResolvedModule,
+  codedModuleResolutionError,
   moduleResolutionError,
 } from "./semantic-model.zs";
 
@@ -133,6 +135,81 @@ export function findEntryModule(
   };
 }
 
+// What an intrinsic std module provides: the names a selective import may
+// take from it, or none for one imported whole (`import fs from "std/fs"`)
+// and for a header that is not one.
+function intrinsicStandardExports(in header: String): Array<String> {
+  if (header == "std") return Array<String>("console");
+  if (header == "std/time") return Array<String>("sleep", "delay");
+  if (header == "std/test") return Array<String>("expect", "fail");
+  if (header == "std/text") return Array<String>("TextBuffer", "Utf8Error");
+  if (header == "std/memory") return Array<String>("Arena", "replace");
+  if (header == "std/collections") return Array<String>("Map", "Set");
+  if (header == "std/hash") return Array<String>("Hashable", "Hasher");
+  if (header == "std/iteration") return Array<String>("Iterator", "Generator", "AsyncGenerator");
+  if (header == "std/sync") return Array<String>("Mutex", "Once", "OnceLifetime", "OnceState");
+  if (header == "std/channel") return Array<String>(
+    "Channel", "Sender", "Receiver", "SyncSender", "SyncReceiver", "OneshotSender", "ChannelClosed"
+  );
+  if (header == "std/thread") return Array<String>("thread");
+  if (header == "std/async") return Array<String>("scheduler", "TaskScope", "TaskControl");
+  if (header == "std/build") return Array<String>("build");
+  if (header == "std/target") return Array<String>("target");
+  return Array<String>();
+}
+
+function importsWholeStandardModule(in header: String): boolean {
+  return header == "std/console" || header == "std/fs" || header == "std/io" || header == "std/process"
+    || header == "std/objc" || header == "std/embed" || header == "std/math";
+}
+
+// `a`, `a` and `b`, or `a`, `b`, and `c`.
+function codeList(in names: Array<String>): String {
+  let text = "";
+  let index: usize = 0;
+  while (index < names.length) {
+    if (index > 0 && names.length > 2) text = `${text},`;
+    if (index > 0 && index + 1 == names.length) text = `${text} and`;
+    if (index > 0) text = `${text} `;
+    text = `${text}\`${names[index]}\``;
+    index = index + 1;
+  }
+  return text;
+}
+
+// A std module with no source module is intrinsic: its import shape and
+// names are checked against what it provides.
+function validateIntrinsicStandardImport(
+  in module: ParsedModule,
+  in declaration: ImportDeclaration
+): void throws ModuleResolveError {
+  const header = view declaration.header;
+  if (importsWholeStandardModule(header)) {
+    if (declaration.selective) throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501",
+      module.path, `${header} is a default module import: \`import ${header.copyBytes(4, header.byteLength)} from "${header}";\``,
+      declaration.line, declaration.column, 1);
+    return;
+  }
+  const exports = intrinsicStandardExports(header);
+  if (exports.length == 0) throw codedModuleResolutionError(ModuleResolveErrorKind.missingModule, "Z0501",
+    module.path, `unknown standard module "${header}"`, declaration.line, declaration.column, 1);
+  if (!declaration.selective) {
+    const subject = header == "std" ? "the std facade" : copy header;
+    throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
+      `${subject} requires a selective import: \`import { ${exports[0]} } from "${header}";\``,
+      declaration.line, declaration.column, 1);
+  }
+  for (const binding of declaration.bindings) {
+    let exported = false;
+    for (const name of exports) {
+      if (name == binding.importedName) exported = true;
+    }
+    if (!exported) throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
+      `${header} has no export "${binding.importedName}"; it exports ${codeList(exports)}`,
+      binding.line, binding.column, binding.importedName.byteLength);
+  }
+}
+
 // The module an import or re-export names, checked: it exists, and exports
 // each selected name to this module (a re-export: publicly).
 function resolveDependency(
@@ -162,6 +239,10 @@ function resolveDependency(
           declaration.line,
           declaration.column
         );
+      }
+      if (isStandardModuleHeader(declaration.header)) {
+        try validateIntrinsicStandardImport(module, declaration);
+        return;
       }
       if (!isLocalModuleHeader(declaration.header)) return;
       const line = declaration.line;

@@ -40,7 +40,6 @@ import {
   namesTargetFacts,
   targetFactKnown,
   targetFactList,
-  validateFactImports,
 } from "./comptime.zs";
 import {
   NativeCallAccess,
@@ -20931,7 +20930,6 @@ export function resolveParsedModulesWithForeignContracts(
   try validateNativeCExports(parsed, modules);
   let index: usize = 0;
   while (index < parsed.length) {
-    try validateFactImports(parsed[index]);
     try validateModuleTypes(parsed[index], modules, index);
     try validateModuleNames(parsed[index], modules[index].symbols);
     index = index + 1;

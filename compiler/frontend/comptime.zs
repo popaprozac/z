@@ -101,34 +101,6 @@ export function targetFactValue(in platform: String, in architecture: String, in
   return false;
 }
 
-// std/build and std/target are imported by name, and each provides one name.
-export function validateFactImports(in module: ParsedModule): void throws ModuleResolveError {
-  try validateFactImport(module, "std/build", "build");
-  try validateFactImport(module, "std/target", "target");
-}
-
-function validateFactImport(
-  in module: ParsedModule,
-  in header: String,
-  in exported: String
-): void throws ModuleResolveError {
-  for (const declaration of module.program.imports) {
-    if (declaration.header != header) continue;
-    if (!declaration.selective) {
-      throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
-        `${header} requires a selective import: \`import { ${exported} } from "${header}";\``,
-        declaration.line, declaration.column, 1);
-    }
-    for (const binding of declaration.bindings) {
-      if (binding.importedName != exported) {
-        throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0501", module.path,
-          `${header} has no export "${binding.importedName}"; it exports \`${exported}\``,
-          binding.line, binding.column, binding.importedName.byteLength);
-      }
-    }
-  }
-}
-
 // Whether `name`, in this module's scope, is a boolean module constant whose
 // value is known at compile time (following imports to the declaring module).
 export function compileTimeSymbol(

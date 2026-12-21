@@ -3664,6 +3664,39 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(comptimeCheck.status, 1, comptimeCheck.stderr);
     assert.ok(comptimeCheck.stderr.includes(`${comptimeSource}${expected}`), comptimeCheck.stderr);
   });
+  // An intrinsic std module is imported in its one shape, by the names it
+  // exports, as in Stage 0; std/channel also exports the native OneshotSender.
+  const standardImports: [string, string][] = [
+    ['import { Bogus } from "std/channel";',
+      ':1:10: error[Z0501]: std/channel has no export "Bogus"; it exports `Channel`, `Sender`, `Receiver`, `SyncSender`, `SyncReceiver`, `OneshotSender`, and `ChannelClosed`'],
+    ['import { sleep, timer } from "std/time";', ':1:17: error[Z0501]: std/time has no export "timer"; it exports `sleep` and `delay`'],
+    ['import { future } from "std";', ':1:10: error[Z0501]: std has no export "future"; it exports `console`'],
+    ['import time from "std/time";', ':1:1: error[Z0501]: std/time requires a selective import: `import { sleep } from "std/time";`'],
+    ['import logging from "std";', ':1:1: error[Z0501]: the std facade requires a selective import: `import { console } from "std";`'],
+    ['import { readText } from "std/fs";', ':1:1: error[Z0501]: std/fs is a default module import: `import fs from "std/fs";`'],
+    ['import future from "std/future";', ':1:1: error[Z0501]: unknown standard module "std/future"'],
+  ];
+  standardImports.forEach(([source, expected], position) => {
+    const importSource = resolve(directory, `standard-import-${position}.zs`);
+    writeFileSync(importSource, `${source}\nfunction main(): i32 { return 0; }\n`);
+    const importCheck = spawnSync(driver, ["check", importSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(importCheck.status, 1, importCheck.stderr);
+    assert.ok(importCheck.stderr.includes(`${importSource}${expected}`), importCheck.stderr);
+  });
+  const goodImports = resolve(directory, "standard-imports.zs");
+  writeFileSync(goodImports, [
+    'import { Channel, OneshotSender, Sender as Producer } from "std/channel";',
+    'import { console as logging } from "std";',
+    'import { Map, Set } from "std/collections";',
+    'import { scheduler, TaskScope } from "std/async";',
+    'import fs from "std/fs";',
+    'import io from "std/io";',
+    'import json from "std/json";',
+    "function main(): i32 { return 0; }",
+    "",
+  ].join("\n"));
+  const goodImportsCheck = spawnSync(driver, ["check", goodImports], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(goodImportsCheck.status, 0, goodImportsCheck.stderr);
   // Re-exports (native only): `export { name as alias } from "module";`
   // passes another module's declaration through as itself, by selective
   // import, namespace, chain, and package entry, and binds nothing where it
