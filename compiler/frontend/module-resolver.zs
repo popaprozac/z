@@ -156,6 +156,7 @@ import {
   setValueBindingClassAlias,
   setValueBindingClassAliasContained,
   setValueBindingOwnership,
+  markValueBindingMoved,
   narrowValueBindingToInstance,
   setValueBindingType,
   setValueBindingViewOwner,
@@ -193,6 +194,8 @@ import {
   expressionStorageRootName,
   expressionIsTemporaryMemberPath,
   identifierLookupName,
+  markExpressionRootMoved,
+  movedValueError,
   requireInitializedBinding,
   requireInitializedOutputParameters,
   requireOwnedClosureEnvironment,
@@ -3052,6 +3055,8 @@ function inferContextualObjectExpressionNode(
     }
     try requireInitializedBinding(
       module,
+      modules,
+      moduleIndex,
       tree,
       arenaOperand,
       bindings,
@@ -3175,6 +3180,8 @@ function inferContextualObjectExpressionNode(
     }
     try requireInitializedBinding(
       module,
+      modules,
+      moduleIndex,
       tree,
       sourceIndex,
       bindings,
@@ -3701,7 +3708,7 @@ function inferContextualObjectExpressionNode(
     tree.nodes[index].column
   );
   if (arenaBundleOwner.byteLength > 0) {
-    closeArenaViewBindings(inout bindings, arenaBundleOwner);
+    closeArenaViewBindings(inout bindings, arenaBundleOwner, tree.nodes[index].line, tree.nodes[index].column);
   } else if (typeContainsStoredView(
     modules,
     moduleIndex,
@@ -4073,11 +4080,7 @@ function inferMatchExpressionNodeType(
       borrowMatchValueBindingInPlace(inout armBindings, subjectRoot);
     }
     if (optionalViewSubject && subjectRoot.byteLength > 0) {
-      setValueBindingOwnership(
-        inout armBindings,
-        subjectRoot,
-        NativeOwnershipState.moved
-      );
+      markExpressionRootMoved(inout armBindings, subjectRoot, tree, subjectIndex);
     }
     if (!wildcard) try addMatchArmValueBindings(
         module,
@@ -5039,6 +5042,8 @@ function inferObjCAdapter(
   const ownerName = identifierLookupName(tree.nodes[ownerNode].value);
   try requireInitializedBinding(
     module,
+    modules,
+    moduleIndex,
     tree,
     ownerNode,
     bindings,
@@ -5200,7 +5205,7 @@ function inferObjCBinding(
     if (tree.nodes[valueNode].kind != ExpressionKind.identifierExpression) throw objcCodedError(module, tree,
       valueNode, "Z0810", "objc.bind protocol owners must be stored Z class bindings");
     const ownerName = identifierLookupName(tree.nodes[valueNode].value);
-    try requireInitializedBinding(module, tree, valueNode, bindings, ownerName);
+    try requireInitializedBinding(module, modules, moduleIndex, tree, valueNode, bindings, ownerName);
     const ownerType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, valueNode,
       inout bindings, inout evidence);
     try requireSettledExpressionType(module, tree, valueNode, ownerType);
@@ -8511,17 +8516,10 @@ function inferSignatureCallType(
             tree.nodes[bindingIndex].column
           );
         }
-        const ownership = valueBindingOwnership(bindings, bindingName);
-        if (ownership != NativeOwnershipState.available) {
-          const message = ownership == NativeOwnershipState.moved
-            ? `use of moved value "${bindingName}"`
-            : `value "${bindingName}" may have moved on another control-flow path`;
-          throw resolutionError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            message,
-            tree.nodes[bindingIndex].line,
-            tree.nodes[bindingIndex].column
+        if (valueBindingOwnership(bindings, bindingName) != NativeOwnershipState.available) {
+          throw movedValueError(
+            module, modules, moduleIndex, bindings, bindingName, "use",
+            tree.nodes[bindingIndex].line, tree.nodes[bindingIndex].column, bindingName.byteLength
           );
         }
       }
@@ -9998,7 +9996,7 @@ function inferExpressionNodeKind(
     const bindingType = valueBindingType(bindings, lookup);
     if (bindingType.byteLength > 0) {
       try requireNoChildTaskMutableLoan(module, tree, index, bindings, lookup);
-      try requireInitializedBinding(module, tree, index, bindings, lookup);
+      try requireInitializedBinding(module, modules, moduleIndex, tree, index, bindings, lookup);
       if (
         kind == ExpressionKind.identifierExpression
         && valueBindingIsInstanceNarrowed(bindings, lookup)
@@ -10073,7 +10071,7 @@ function inferExpressionNodeKind(
         "`target` from std/target is not a value; read one of its facts, such as `target.linux`",
         node.line, node.column, lookup.byteLength);
     }
-    try requireInitializedBinding(module, tree, index, bindings, lookup);
+    try requireInitializedBinding(module, modules, moduleIndex, tree, index, bindings, lookup);
     return "";
   }
   if (
@@ -10319,7 +10317,7 @@ function inferExpressionNodeKind(
     if (node.value == "spawn") {
       try recordPlacedCaptureLoans(module, tree, index, inout bindings);
     }
-    applyExecutorCaptureMoves(movedCaptures, inout bindings);
+    applyExecutorCaptureMoves(movedCaptures, inout bindings, node.line, node.column);
     if (node.value == "spawn") {
       return taskEffectType(declaredReturn, declaredError);
     }
@@ -12621,18 +12619,8 @@ function inferExpressionNodeKind(
           node.column
         );
       }
-      const ownership = valueBindingOwnership(bindings, capture);
-      if (ownership != NativeOwnershipState.available) {
-        const message = ownership == NativeOwnershipState.moved
-          ? `cannot capture moved value "${capture}"`
-          : `cannot capture value "${capture}" because it may have moved`;
-        throw resolutionError(
-          ModuleResolveErrorKind.typeMismatch,
-          module.path,
-          message,
-          node.line,
-          node.column
-        );
+      if (valueBindingOwnership(bindings, capture) != NativeOwnershipState.available) {
+        throw movedValueError(module, modules, moduleIndex, bindings, capture, "capture", node.line, node.column, 1);
       }
       const captureType = valueBindingType(bindings, capture);
       if (valueBindingIsInstanceNarrowed(bindings, capture)
@@ -12718,11 +12706,7 @@ function inferExpressionNodeKind(
               node.column
             );
           }
-          setValueBindingOwnership(
-            inout bindings,
-            capture,
-            NativeOwnershipState.moved
-          );
+          markValueBindingMoved(inout bindings, capture, node.line, node.column, 1);
         }
       } else {
         let visiting = Array<String>();
@@ -14079,11 +14063,7 @@ function inferExpressionNodeKind(
                       tree,
                       argument
                     );
-                    setValueBindingOwnership(
-                      inout bindings,
-                      argumentRoot,
-                      NativeOwnershipState.moved
-                    );
+                    markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                   } else {
                     try consumeOwnedExpressionNode(
                       module,
@@ -15433,11 +15413,7 @@ function inferExpressionNodeKind(
               inout bindings);
             const argumentRoot = expressionStorageRootName(tree, argument);
             if (argumentRoot.byteLength > 0) {
-              setValueBindingOwnership(
-                inout bindings,
-                argumentRoot,
-                NativeOwnershipState.moved
-              );
+              markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
             }
           } else {
             try consumeOwnedExpressionNode(
@@ -15614,11 +15590,7 @@ function inferExpressionNodeKind(
               if (receiverMode == "move") {
                 try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
                   false, inout bindings);
-                setValueBindingOwnership(
-                  inout bindings,
-                  receiverRoot,
-                  NativeOwnershipState.moved
-                );
+                markExpressionRootMoved(inout bindings, receiverRoot, tree, receiverIndex);
               }
               return callType;
             }
@@ -15940,11 +15912,7 @@ function inferExpressionNodeKind(
             if (receiverAccess == "move") {
               try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
                 false, inout bindings);
-              setValueBindingOwnership(
-                inout bindings,
-                receiverRoot,
-                NativeOwnershipState.moved
-              );
+              markExpressionRootMoved(inout bindings, receiverRoot, tree, receiverIndex);
             }
             if (methodName == "pop") {
               match (genericTypeShape(ownerType)) {
@@ -16062,11 +16030,7 @@ function inferExpressionNodeKind(
                           tree,
                           argument
                         );
-                        setValueBindingOwnership(
-                          inout bindings,
-                          argumentRoot,
-                          NativeOwnershipState.moved
-                        );
+                        markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                       } else {
                         try consumeOwnedExpressionNode(
                           module,
@@ -16198,11 +16162,7 @@ function inferExpressionNodeKind(
                       argument
                     );
                     if (argumentRoot.byteLength > 0) {
-                      setValueBindingOwnership(
-                        inout bindings,
-                        argumentRoot,
-                        NativeOwnershipState.moved
-                      );
+                      markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                     } else {
                       try consumeOwnedExpressionNode(
                         module,
@@ -16321,11 +16281,7 @@ function inferExpressionNodeKind(
                       argument
                     );
                     if (argumentRoot.byteLength > 0) {
-                      setValueBindingOwnership(
-                        inout bindings,
-                        argumentRoot,
-                        NativeOwnershipState.moved
-                      );
+                      markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                     } else {
                       try consumeOwnedExpressionNode(
                         module,
@@ -16891,11 +16847,7 @@ function inferExpressionNodeKind(
                 false, inout bindings);
             }
             if (receiverAccess == "move" && receiverRoot.byteLength > 0) {
-              setValueBindingOwnership(
-                inout bindings,
-                receiverRoot,
-                NativeOwnershipState.moved
-              );
+              markExpressionRootMoved(inout bindings, receiverRoot, tree, receiverIndex);
             }
             if (optionalMethodCall) {
               return try optionalCallType(
@@ -21057,7 +21009,9 @@ export function resolveParsedModulesWithForeignContracts(
   in foreignContracts: Array<NativeForeignModuleContract>
 ): ModuleGraph throws ModuleResolveError {
   const entry = try findEntryModule(parsed, entryPath);
-  let modules = try buildResolvedModules(parsed);
+  let importErrors = Array<ModuleResolveError>();
+  let modules = buildResolvedModules(parsed, inout importErrors);
+  if (importErrors.length > 0) throw copy importErrors[0];
   markCompileTimeConstants(parsed, inout modules);
   // Foreign types participate in ordinary type validation, including
   // Objective-C protocol conformance. Attach their checked semantic contracts
@@ -21086,5 +21040,57 @@ export function resolveParsedModulesWithForeignContracts(
 
   try validateNativeObjCSubclassRawAccess(parsed, modules);
   const dependencyOrder = try resolveModuleOrder(parsed, modules, entry);
+  return ModuleGraph({ modules, dependencyOrder, entry });
+}
+
+// The graph's declarations without its bodies: imports and declaration
+// signatures resolve as above, and each error is recorded in `errors` instead
+// of stopping at the first. Only a missing entry throws.
+export function resolveModuleDeclarations(
+  in parsed: Array<ParsedModule>,
+  in entryPath: String,
+  in foreignContracts: Array<NativeForeignModuleContract>,
+  inout errors: Array<ModuleResolveError>
+): ModuleGraph throws ModuleResolveError {
+  const entry = try findEntryModule(parsed, entryPath);
+  let modules = buildResolvedModules(parsed, inout errors);
+  markCompileTimeConstants(parsed, inout modules);
+  // Each step needs the one before it.
+  match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+    success => match (attempt validateNativeObjCSubclassDeclarations(parsed, modules)) {
+      success => match (attempt prepareNativeObjCSubclassTypes(parsed, inout modules)) {
+        success => match (attempt validateNativeObjCSubclassStorage(parsed, modules)) {
+          success => {}
+          failure(error) => errors.push(error);
+        }
+        failure(error) => errors.push(error);
+      }
+      failure(error) => errors.push(error);
+    }
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateNativeCLayouts(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateNativeCExports(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  let index: usize = 0;
+  while (index < parsed.length) {
+    match (attempt validateModuleTypes(parsed[index], modules, index)) {
+      success => {}
+      failure(error) => errors.push(error);
+    }
+    index = index + 1;
+  }
+  const dependencyOrder = match (attempt resolveModuleOrder(parsed, modules, entry)) {
+    success(order) => order;
+    failure(error) => {
+      errors.push(error);
+      select Array<usize>();
+    }
+  };
   return ModuleGraph({ modules, dependencyOrder, entry });
 }

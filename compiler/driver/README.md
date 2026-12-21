@@ -20,7 +20,7 @@ z check [entry.zs | project-directory | z.json]
 z test [entry.zs | project-directory | z.json]
 z emit [entry.zs | project-directory | z.json]
 z emit <entry.zs> <output.c>                 # bootstrap compatibility
-z metadata [entry.zs | project-directory | z.json]
+z metadata [entry.zs | project-directory | z.json] [--declarations]
 z build [project-directory | z.json] [--release]
 z build <entry.zs> <output> [--release]
 z run [entry.zs | project-directory | z.json] [--release] [-- args...]
@@ -53,6 +53,25 @@ listed once; a contextual literal is anchored at its `{` and ends just past its
 consumer attributes it by span containment. The artifact is framework-neutral:
 consumers such as Zapp interpret their own public builder calls and literals
 without teaching the Z compiler about services or scanning source text.
+Function, method, and constructor signatures list their parameters' names in
+`parameterNames`, beside `parameterModes` and `parameterTypes`.
+
+`metadata --declarations` serves tools, such as code generators, that need a
+program's declarations before its bodies check. It parses every module and
+resolves imports and declaration signatures but checks no body and prepares
+nothing for lowering, so `calls` and `structLiterals` are empty and generated
+call adapters, which need checked bodies, are not applied. Declaration errors,
+such as an unknown type in a signature, an imported name that is not exported,
+or a duplicate declaration, are listed in the top-level `diagnostics` list,
+each with `path`, `line`, `column`, `code` (`null` when the error has none),
+and `message`. A module's signatures are checked up to its first error, so a
+module lists at most one such error. Errors inside bodies are not reported.
+The command exits 0 whenever it writes JSON, so a consumer reads `diagnostics`
+rather than the exit status; it exits 1 with nothing on stdout only when
+nothing can be written: a lexer or parser error in any module, since the
+parser does not recover, or an entry, module, or foreign import that cannot be
+loaded. Without the flag, any error fails the command with exit 1, so
+`diagnostics` is always empty.
 
 This is still narrower than the Stage-0 compiler in language and foreign
 coverage even though it already has a more artifact-oriented command surface.
@@ -168,7 +187,9 @@ Foreign-cache locking and cache eviction remain toolchain hardening.
 `function main(): i32`; a present but incompatible `main` is rejected by every
 command before native emission. Lexer, parser, and semantic failures render
 their canonical Z path, line and column, source line, and caret without
-round-tripping through Stage 0.
+round-tripping through Stage 0, then each note in the same shape and an
+optional `help:` line. `z lsp` reads that output back: notes become the
+diagnostic's related information and the help follows its message.
 
 The bootstrap regression first emits this driver through the trusted Stage-0
 seed, then asks that native executable to build `main.zs` again. The

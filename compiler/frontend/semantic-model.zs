@@ -27,6 +27,16 @@ export enum ModuleResolveErrorKind {
   unsupportedLowering,
 }
 
+// Another place an error involves, such as where a used value moved. It is
+// printed after the error, in the error's shape.
+export struct ModuleResolveNote {
+  path: String;
+  line: usize;
+  column: usize;
+  length: usize;
+  message: String;
+}
+
 export struct ModuleResolveError {
   kind: ModuleResolveErrorKind;
   code: String = "";
@@ -35,6 +45,9 @@ export struct ModuleResolveError {
   line: usize;
   column: usize;
   length: usize = 1;
+  notes: Array<ModuleResolveNote> = Array<ModuleResolveNote>();
+  // A fix to suggest, printed last with no location; empty for none.
+  help: String = "";
 }
 
 export function moduleResolutionError(
@@ -668,6 +681,8 @@ export struct ModuleFunctionSignature {
   typeParameterConstraints: Array<ModuleTypeParameterConstraint>;
   parameterModes: Array<String>;
   parameterTypes: Array<String>;
+  // As declared in Z source; empty for signatures that have no source names.
+  parameterNames: Array<String> = Array<String>();
   // How many trailing parameters declare a default a call may omit.
   defaultedParameters: usize = 0;
   // A C variadic function accepts promoted scalar or text arguments after these.

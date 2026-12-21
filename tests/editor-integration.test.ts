@@ -972,6 +972,7 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
   };
   const warnings: string[] = [];
   const textDocuments: unknown[] = [];
+  const published: { uri: unknown; values: any[] }[] = [];
   let tokens: { provider: any; legend: any } | undefined;
   class EventEmitter {
     listeners: ((value: unknown) => void)[] = [];
@@ -986,6 +987,8 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
     // The extension builds these for every diagnostic a server publishes.
     Range: class { constructor(public startLine: number, public startCharacter: number, public endLine: number, public endCharacter: number) {} },
     Diagnostic: class { constructor(public range: unknown, public message: string, public severity: number) {} },
+    DiagnosticRelatedInformation: class { constructor(public location: any, public message: string) {} },
+    Location: class { constructor(public uri: any, public range: unknown) {} },
     RelativePattern: class {},
     Uri: { parse: (value: string) => ({ toString: () => value }) },
     CompletionItemKind: {},
@@ -997,7 +1000,10 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
       withProgress: async () => {},
     },
     languages: {
-      createDiagnosticCollection: () => ({ set() {}, clear() {}, delete() {}, dispose() {} }),
+      createDiagnosticCollection: () => ({
+        set(uri: unknown, values: any[]) { published.push({ uri, values }); },
+        clear() {}, delete() {}, dispose() {},
+      }),
       registerDocumentSemanticTokensProvider: (_language: string, provider: any, legend: any) => {
         tokens = { provider, legend };
         return disposable;
@@ -1026,6 +1032,8 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
     extension: module.exports as { activate(context: unknown): Promise<void>; deactivate(): Promise<void> },
     context,
     warnings,
+    // Each set of diagnostics the extension gave VS Code.
+    published,
     tokens: () => tokens!,
     // Opens a document, as the editor does, for running and restarted servers.
     open: (document: unknown) => {
@@ -1104,6 +1112,70 @@ test("colors from z lsp while it runs and from Stage 0 after it exits", async ()
       await new Promise((done) => setTimeout(done, 100));
     }
     assert.deepEqual(stage0.slice(0, 5), [0, 9, 4, semanticTokenTypes.indexOf("function"), 1]);
+    await editor.extension.deactivate();
+  } finally {
+    if (previousBun === undefined) delete process.env.Z_BUN_PATH;
+    else process.env.Z_BUN_PATH = previousBun;
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("gives VS Code a native diagnostic's related information", async () => {
+  const directory = realpathSync(mkdtempSync("/tmp/z-lsp-related-"));
+  const previousBun = process.env.Z_BUN_PATH;
+  process.env.Z_BUN_PATH = process.execPath;
+  try {
+    const file = resolve(directory, "main.zs");
+    const text = "function main(): i32 {\n  return 0;\n}\n";
+    writeFileSync(file, text);
+    const uri = `file://${file}`;
+    const range = (line: number, start: number, end: number) => ({ start: { line, character: start }, end: { line, character: end } });
+    const diagnostic = {
+      range: range(1, 9, 10), severity: 1, source: "z", code: "Z0201", message: 'use of moved value "x"',
+      relatedInformation: [{ location: { uri, range: range(0, 9, 13) }, message: '"x" was moved here' }],
+    };
+    // A `z lsp` that reports one diagnostic on each file opened.
+    const fake = resolve(directory, "fake-lsp.ts");
+    writeFileSync(fake, `
+      let buffer = Buffer.alloc(0);
+      const send = (message) => {
+        const body = JSON.stringify({ jsonrpc: "2.0", ...message });
+        process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
+      };
+      process.stdin.on("data", (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        while (true) {
+          const headerEnd = buffer.indexOf("\\r\\n\\r\\n");
+          if (headerEnd < 0) return;
+          const length = Number(/Content-Length: (\\d+)/.exec(buffer.subarray(0, headerEnd).toString())[1]);
+          if (buffer.length < headerEnd + 4 + length) return;
+          const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString());
+          buffer = buffer.subarray(headerEnd + 4 + length);
+          if (message.method === "exit") process.exit(0);
+          if (message.method === "textDocument/didOpen") {
+            send({ method: "textDocument/publishDiagnostics", params: {
+              uri: message.params.textDocument.uri, diagnostics: [${JSON.stringify(diagnostic)}],
+            } });
+          }
+          if (message.id !== undefined) send({ id: message.id, result: message.method === "initialize" ? { capabilities: {} } : null });
+        }
+      });
+    `);
+    const compiler = resolve(directory, "z");
+    writeFileSync(compiler, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+    const editor = loadExtension({ compilerPath: compiler }, directory);
+    await editor.extension.activate(editor.context);
+    editor.open({ uri: { toString: () => uri }, languageId: "z", version: 1, getText: () => text });
+    for (let wait = 0; editor.published.length === 0 && wait < 100; wait += 1) {
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    const [shown] = editor.published[0]?.values ?? [];
+    assert.equal(shown?.code, "Z0201");
+    assert.equal(shown.relatedInformation.length, 1);
+    const [related] = shown.relatedInformation;
+    assert.equal(related.message, '"x" was moved here');
+    assert.equal(related.location.uri.toString(), uri);
+    assert.deepEqual({ ...related.location.range }, { startLine: 0, startCharacter: 9, endLine: 0, endCharacter: 13 });
     await editor.extension.deactivate();
   } finally {
     if (previousBun === undefined) delete process.env.Z_BUN_PATH;

@@ -6,16 +6,21 @@ notes, and actionable help when the compiler can recommend a safe correction.
 
 ```text
 example.zs:9:10: error[Z0201]: use of moved value "first"
-  |
 9 |   return first.id + second.id;
   |          ^^^^^ use of moved value "first"
-  ::: example.zs:8:18
-  |
+example.zs:8:18: note: "first" was moved here
 8 |   const second = first;
-  |                  ^^^^^ ownership was transferred here
-  note: ownership-bearing values have a single owner and cannot be used after ownership transfers
-  help: borrow the value with an `in` parameter when ownership transfer is unnecessary, or stop using it after the transfer
+  |                  ^^^^^
+help: copy it at the earlier use, or copy it into a const before both
 ```
+
+Each note after an error names another place the error involves, in the
+error's `path:line:column` shape and with its source line when it is in the
+error's file. At most one `help:` line follows, with no location. A use of a
+moved value (`Z0201`), or of one that may have been moved on another
+control-flow path (`Z0202`), notes where it moved; when a loop reaches its own
+move again, the note says the move was in an earlier iteration. The help
+suggests `copy` only when the value's type can be copied.
 
 The bootstrap reserves these code families:
 
@@ -97,8 +102,8 @@ Currently structured codes include:
 | `Z1000` | valid Z declaration, type, statement, or expression has no representation in the current native compiler tier |
 
 CLI diagnostics render source context. Language-server diagnostics expose the
-same code and message, secondary locations through related information, and
-machine-readable help text for future editor quick fixes.
+same code and message, each note as related information, and the help after the
+message and as machine-readable `data.helps` for future editor quick fixes.
 
 `Z1000` is a compiler-staging boundary, not a language rejection. The same
 source remains valid Z and may compile through Stage 0; the fixed-point native

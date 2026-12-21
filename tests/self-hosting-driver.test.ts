@@ -1808,16 +1808,16 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   const genericMoveRejection = resolve(directory, "generic-move-rejection.zs");
   for (const [lines, message] of [
     [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error: use of moved value "value"'],
+      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error[Z0201]: use of moved value "value"'],
     [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error: use of moved value "value"'],
+      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error[Z0201]: use of moved value "value"'],
     [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error: use of moved value "value"'],
+      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error[Z0201]: use of moved value "value"'],
     [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
-      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error: use of moved value "value"'],
+      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error[Z0201]: use of moved value "value"'],
     [["struct Box<T> {", "  item: T;", "}", "function reboxed<T>(value: Box<T>): Box<T> {", "  const moved = move value;", "  const again = value;",
       "  return moved;", "}", "function main(): i32 { const count = reboxed<usize>(Box<usize>({ item: 3 })); return 0; }"],
-      '6:17: error: use of moved value "value"'],
+      '6:17: error[Z0201]: use of moved value "value"'],
     [["function main(): i32 {", "  const count: usize = 3;", "  const moved = move count;", "  return 0;", "}"],
       "3:17: error: type usize has no unique ownership to move"],
     [["function main(): i32 {", "  const count = Option<usize>.some(3);", "  const moved = move count;", "  return 0;", "}"],
@@ -2136,17 +2136,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "function main(): i32 {",
   ].join("\n");
   for (const [statement, column, message] of [
-    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "use of moved value \"a\""],
-    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "value \"a\" may have moved on another control-flow path"],
+    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "error[Z0201]: use of moved value \"a\""],
+    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "error[Z0202]: value \"a\" may have been moved on another control-flow path"],
     ["const a = make(\"hello\"); const b = copy a; const got = a.run(2) + b.run(2);", 0, ""],
-    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "use of moved value \"a\""],
+    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "error[Z0201]: use of moved value \"a\""],
     ["const a = make(\"hello\"); const b = a; const got = b.run(2);", 0, ""],
   ] as const) {
     writeFileSync(functionOwnerVariant, `${functionOwnerTypes}\n  ${statement}\n  return 0;\n}\n`);
     const check = spawnSync(driver, ["check", functionOwnerVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
     assert.ok(check.stderr.includes(column === 0 ? "" :
-      `${functionOwnerVariant}:12:${column}: error: ${message}`,
+      `${functionOwnerVariant}:12:${column}: ${message}`,
     ), `${statement}: ${check.stderr}`);
   }
   // Weak, Option, Result, and String have no call form. The call is
@@ -2979,7 +2979,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, `${name}\n${check.stderr}`);
     const variable = name.includes("receiver") ? "receiver" : "text";
     assert.ok(check.stderr.includes(
-      `${file}:${expected}: error: value "${variable}" may have moved on another control-flow path`,
+      `${file}:${expected}: error[Z0202]: value "${variable}" may have been moved on another control-flow path`,
     ), `${name}\n${check.stderr}`);
   }
   // A value reassigned before the next iteration, copied, or moved only on a
@@ -3440,7 +3440,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(sharedOptionReuseCheck.status, 1, sharedOptionReuseCheck.stderr);
   assert.ok(sharedOptionReuseCheck.stderr.includes(
-    `${sharedOptionReuse}:5:17: error: use of moved value "value"`,
+    `${sharedOptionReuse}:5:17: error[Z0201]: use of moved value "value"`,
   ), sharedOptionReuseCheck.stderr);
   // A Weak type naming a non-class is Stage 0's diagnostic, not a lowering
   // internal compiler error.
@@ -3571,7 +3571,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction f(in s: Shape): i32 {\n  if (s instanceof Named) return take(s);\n  return 0;\n}\nfunction main(): i32 { return 0; }",
       'cannot move borrowed parameter "s"'],
     ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction main(): i32 {\n  const s: Shape = Named({ name: \"n\" });\n  if (s instanceof Named) {\n    const n = take(s);\n  }\n  return s.area();\n}",
-      'value "s" may have moved on another control-flow path'],
+      'value "s" may have been moved on another control-flow path'],
     ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  if (s instanceof Square) {\n    const f = () => s.side;\n  }\n  return 0;\n}",
       'a closure cannot capture "s" while instanceof narrows it to Square; capture a copy instead'],
   ]) {
@@ -5594,7 +5594,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   // Move-only native storage follows Stage 0's ownership rules (Z0240).
   const moveOnlyProbe = resolve(directory, "move-only-probe.zs");
   for (const [body, message] of [
-    ["function main(): i32 {\n  const first = native.zcpp.UniqueValue(42);\n  const second = first;\n  return first.value();\n}\n", '5:10: error: use of moved value "first"'],
+    ["function main(): i32 {\n  const first = native.zcpp.UniqueValue(42);\n  const second = first;\n  return first.value();\n}\n", '5:10: error[Z0201]: use of moved value "first"'],
     ["class Session {\n  value: native.zcpp.UniqueValue;\n}\nfunction main(): i32 { return 0; }\n", "3:10: error[Z0240]: ARC class fields cannot store move-only native values in the first C++ ownership tier"],
     ["function main(): i32 {\n  let value: native.zcpp.UniqueValue;\n  return 0;\n}\n", "3:14: error[Z0240]: move-only native values must be initialized when their storage is declared"],
     ["function fill(out value: native.zcpp.UniqueValue): void {\n}\nfunction main(): i32 { return 0; }\n", '2:19: error[Z0240]: out parameter "value" cannot use move-only native storage in the first C++ ownership tier'],
@@ -6502,6 +6502,136 @@ test("reports struct literals in default arguments in native program metadata", 
     literals.map((literal) => [literal.target.symbol, source.slice(literal.offset, literal.end)]),
     [["Options", "({})"], ["Options", "({ flag: false })"]],
   );
+}, 300_000);
+
+test("reports parameter names in native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-parameter-names");
+  mkdirSync(project, { recursive: true });
+  const library = resolve(project, "lib.zs");
+  writeFileSync(library, [
+    "export function render(title: String, inout depth: i32): usize {",
+    "  depth = depth + 1;",
+    "  return title.byteLength;",
+    "}",
+    "",
+    "export class Counter {",
+    "  value: i32;",
+    "  constructor(start: i32, step: i32) {",
+    "    this.value = start + step;",
+    "  }",
+    "  function add(amount: i32, in label: String): usize {",
+    "    return label.byteLength + usize(this.value + amount);",
+    "  }",
+    "}",
+    "",
+  ].join("\n"));
+  type Signature = { parameterNames: string[] };
+  type Symbol = {
+    name: string;
+    functionSignature: Signature | null;
+    typeSignature: {
+      methods: Array<{ name: string; signature: Signature }>;
+      constructorSignature: Signature | null;
+    } | null;
+  };
+  // Names come from declarations, so both modes report them.
+  for (const mode of [[], ["--declarations"]]) {
+    const metadata = spawnSync(driver, ["metadata", library, ...mode], { encoding: "utf8" });
+    assert.equal(metadata.status, 0, metadata.stderr);
+    const document = JSON.parse(metadata.stdout) as {
+      modules: Array<{ symbols: Symbol[] }>;
+      diagnostics: unknown[];
+    };
+    assert.deepEqual(document.diagnostics, []);
+    const symbol = (name: string) => document.modules[0].symbols.find((candidate) => candidate.name === name)!;
+    assert.deepEqual(symbol("render").functionSignature!.parameterNames, ["title", "depth"]);
+    const counter = symbol("Counter").typeSignature!;
+    assert.deepEqual(
+      counter.methods.map((method) => [method.name, method.signature.parameterNames]),
+      [["add", ["amount", "label"]]],
+    );
+    assert.deepEqual(counter.constructorSignature!.parameterNames, ["start", "step"]);
+  }
+}, 300_000);
+
+test("lists declarations without checking bodies under native metadata --declarations", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-declarations");
+  mkdirSync(project, { recursive: true });
+  const props = resolve(project, "props.zs");
+  writeFileSync(props, "export struct Props {\n  title: String;\n  count: i32 = 0;\n}\n");
+  const main = resolve(project, "main.zs");
+  const canonicalProject = realpathSync(project);
+  type Document = {
+    modules: Array<{
+      path: string;
+      symbols: Array<{ name: string; functionSignature: { parameterTypes: string[] } | null }>;
+      calls: unknown[];
+      structLiterals: unknown[];
+    }>;
+    diagnostics: Array<{ path: string; line: number; column: number; code: string | null; message: string }>;
+  };
+  const metadata = (lines: string[], ...flags: string[]) => {
+    writeFileSync(main, [...lines, ""].join("\n"));
+    return spawnSync(driver, ["metadata", main, ...flags], { encoding: "utf8" });
+  };
+
+  // A body error fails full metadata; declarations are still listed.
+  const bodyError = [
+    'import { Props } from "./props.zs";',
+    "export function view(props: Props): i32 {",
+    "  return missing(props);",
+    "}",
+  ];
+  assert.equal(metadata(bodyError).status, 1);
+  const declared = metadata(bodyError, "--declarations");
+  assert.equal(declared.status, 0, declared.stderr);
+  const document = JSON.parse(declared.stdout) as Document;
+  assert.deepEqual(document.diagnostics, []);
+  assert.deepEqual(
+    document.modules.map((module) => [
+      module.path,
+      module.symbols.map((symbol) => [symbol.name, symbol.functionSignature?.parameterTypes ?? null]),
+      module.calls.length + module.structLiterals.length,
+    ]),
+    [
+      [`${canonicalProject}/main.zs`, [["view", ["Props"]]], 0],
+      [`${canonicalProject}/props.zs`, [["Props", null]], 0],
+    ],
+  );
+
+  // Declaration errors are listed in order found: a duplicate export, an
+  // import of a name that is not exported, and an unknown type in a
+  // signature. The body error beside them is not checked.
+  const declarationErrors = [
+    'import { Props, Absent } from "./props.zs";',
+    "export function view(props: Props, extra: Missing): i32 {",
+    "  return missing(props);",
+    "}",
+    "export function view(): i32 {",
+    "  return 0;",
+    "}",
+  ];
+  const listed = metadata(declarationErrors, "--declarations");
+  assert.equal(listed.status, 0, listed.stderr);
+  const at = (line: number, text: string) => ({
+    path: `${canonicalProject}/main.zs`,
+    line,
+    column: declarationErrors[line - 1].indexOf(text) + 1,
+    code: null,
+  });
+  assert.deepEqual((JSON.parse(listed.stdout) as Document).diagnostics, [
+    { ...at(5, "function"), message: "duplicate module binding view" },
+    { ...at(1, "Absent"), message: "module ./props.zs has no export Absent" },
+    { ...at(2, "Missing"), message: "unknown type Missing" },
+  ]);
+
+  // The parser has no recovery, so a parse error still writes nothing.
+  const parseError = metadata(["export function view(: i32 {", "}"], "--declarations");
+  assert.equal(parseError.status, 1);
+  assert.equal(parseError.stdout, "");
+  assert.match(parseError.stderr, /main\.zs:1:22: error: expected a parameter name/);
 }, 300_000);
 
 test("builds C export libraries through the standalone native driver", () => {
@@ -11742,6 +11872,99 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
     while ((await server.diagnosticsFor(shapesUri)).length > 0) {}
     server.notify("textDocument/didClose", { textDocument: { uri: shapesUri } });
 
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("notes where a used value moved through z check and z lsp", async () => {
+  const { directory, driver } = standaloneDriver();
+  rmSync(resolve(directory, "moved-note"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "moved-note"), { recursive: true });
+  const project = realpathSync(resolve(directory, "moved-note"));
+  const straight = resolve(project, "straight.zs");
+  const straightText = [
+    "struct Config {",
+    "  name: String;",
+    "}",
+    "function start(config: Config): i32 { return 1; }",
+    "function stop(config: Config): i32 { return 0; }",
+    "function main(): i32 {",
+    '  const config = Config({ name: "app" });',
+    "  const started = start(config);",
+    "  return started + stop(config);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(straight, straightText);
+  const help = "copy it at the earlier use, or copy it into a const before both";
+  const used = spawnSync(driver, ["check", straight], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(used.status, 1, used.stderr);
+  assert.equal(used.stderr, [
+    `${straight}:9:25: error[Z0201]: use of moved value "config"`,
+    "9 |   return started + stop(config);",
+    '  |                         ^^^^^^ use of moved value "config"',
+    `${straight}:8:25: note: "config" was moved here`,
+    "8 |   const started = start(config);",
+    "  |                         ^^^^^^",
+    `help: ${help}`,
+    "",
+  ].join("\n"));
+
+  // A move on one branch is noted too. A value with a deinit has no `copy`,
+  // so no help suggests one.
+  const branch = resolve(project, "branch.zs");
+  writeFileSync(branch, [
+    "struct Resource {",
+    "  id: i32;",
+    "  deinit {}",
+    "}",
+    "function consume(resource: Resource): void {}",
+    "function run(flag: boolean): i32 {",
+    "  const resource = Resource({ id: 1 });",
+    "  if (flag) {",
+    "    consume(resource);",
+    "  }",
+    "  return resource.id;",
+    "}",
+    "function main(): i32 { return run(true); }",
+    "",
+  ].join("\n"));
+  const maybe = spawnSync(driver, ["check", branch], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(maybe.status, 1, maybe.stderr);
+  assert.equal(maybe.stderr, [
+    `${branch}:11:10: error[Z0202]: value "resource" may have been moved on another control-flow path`,
+    "11 |   return resource.id;",
+    '  |          ^^^^^^^^ value "resource" may have been moved on another control-flow path',
+    `${branch}:9:13: note: "resource" was moved here`,
+    "9 |     consume(resource);",
+    "  |             ^^^^^^^^",
+    "",
+  ].join("\n"));
+
+  // z lsp publishes the note as related information and the help after the
+  // message, as Stage 0's server does.
+  const server = startLanguageServer(driver, process.env);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("initialized", {});
+    const uri = `file://${straight}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: straightText } });
+    assert.deepEqual(await server.diagnosticsFor(uri), [{
+      range: { start: { line: 8, character: 24 }, end: { line: 8, character: 30 } },
+      severity: 1,
+      source: "z",
+      code: "Z0201",
+      message: `use of moved value "config"\nhelp: ${help}`,
+      data: { helps: [help] },
+      relatedInformation: [{
+        location: { uri, range: { start: { line: 7, character: 24 }, end: { line: 7, character: 30 } } },
+        message: '"config" was moved here',
+      }],
+    }]);
     assert.equal((await server.request("shutdown", null)).result, null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());

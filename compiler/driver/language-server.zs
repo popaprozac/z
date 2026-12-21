@@ -17,7 +17,7 @@ import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/
 import { moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
 import {
-  ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleSymbol, ModuleSymbolKind,
+  ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleResolveNote, ModuleSymbol, ModuleSymbolKind,
 } from "../frontend/semantic-model.zs";
 import { sourceTypeDisplayName } from "../frontend/semantic-type-identities.zs";
 import { isIntrinsicTypeName, threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
@@ -111,6 +111,9 @@ struct FileDiagnostic {
   length: usize;
   code: String;
   message: String;
+  // Published as the diagnostic's related information.
+  notes: Array<ModuleResolveNote> = Array<ModuleResolveNote>();
+  help: String = "";
 }
 
 // One checked entry module, kept between requests.
@@ -1549,62 +1552,131 @@ function parsedNumber(in text: String, start: usize, end: usize): usize {
   return value;
 }
 
-// The caret count on a message's third line: the span the error underlines.
+// The caret count two lines past the line ending at `start`: the span a
+// located line underlines. 1 when that line is not a caret line.
 function caretLength(in message: String, start: usize): usize {
-  let length: usize = 0;
   let cursor = start;
   let lineNumber: usize = 0;
-  while (cursor < message.byteLength) {
+  while (cursor < message.byteLength && lineNumber < 2) {
     if (message.byteAt(cursor) == 10) lineNumber = lineNumber + 1;
-    if (lineNumber == 2 && message.byteAt(cursor) == 94) length = length + 1;
+    cursor = cursor + 1;
+  }
+  const caretLine = message.copyBytes(cursor, message.byteLength);
+  if (lineNumber < 2 || !caretLine.startsWith("  | ")) return 1;
+  let length: usize = 0;
+  cursor = cursor + 4;
+  while (cursor < message.byteLength && message.byteAt(cursor) != 10) {
+    if (message.byteAt(cursor) == 94) length = length + 1;
     cursor = cursor + 1;
   }
   if (length == 0) return 1;
   return length;
 }
 
-// A failed check's message as `z check` prints it: `path:line:column:
-// error[code]: message`, the source line, then a caret under each column of
-// the span. A message with no position lands at the checked file's start.
-function parsedDiagnostic(in message: String, in entryPath: String): FileDiagnostic {
-  let firstLineEnd: usize = 0;
-  while (firstLineEnd < message.byteLength && message.byteAt(firstLineEnd) != 10) {
-    firstLineEnd = firstLineEnd + 1;
-  }
-  let index: usize = 1;
-  while (index < firstLineEnd) {
+// A `path:line:column: text` line of a check's message.
+struct LocatedLine {
+  path: String;
+  line: usize;
+  column: usize;
+  text: String;
+}
+
+// The line of `message` from `start` to `end`, when it starts at a location.
+function locatedLine(in message: String, start: usize, end: usize): Option<LocatedLine> {
+  let index = start + 1;
+  while (index < end) {
     if (message.byteAt(index) == 58) {
       const lineEnd = digitsEnd(message, index + 1);
       const columnEnd = digitsEnd(message, lineEnd + 1);
       if (
-        lineEnd > index + 1 && lineEnd < firstLineEnd && message.byteAt(lineEnd) == 58
-        && columnEnd > lineEnd + 1 && columnEnd + 1 < firstLineEnd
+        lineEnd > index + 1 && lineEnd < end && message.byteAt(lineEnd) == 58
+        && columnEnd > lineEnd + 1 && columnEnd + 1 < end
         && message.byteAt(columnEnd) == 58 && message.byteAt(columnEnd + 1) == 32
       ) {
-        let rest = message.copyBytes(columnEnd + 2, firstLineEnd);
-        let code = "";
-        if (rest.startsWith("error[")) {
-          let close: usize = 6;
-          while (close < rest.byteLength && rest.byteAt(close) != 93) {
-            close = close + 1;
-          }
-          code = rest.copyBytes(6, close);
-          if (close + 3 <= rest.byteLength) rest = rest.copyBytes(close + 3, rest.byteLength);
-        } else if (rest.startsWith("error: ")) {
-          rest = rest.copyBytes(7, rest.byteLength);
-        }
-        const path = message.copyBytes(0, index);
-        return FileDiagnostic({
-          path: normalizedModulePath(path),
+        return Option.some(LocatedLine({
+          path: message.copyBytes(start, index),
           line: parsedNumber(message, index + 1, lineEnd),
           column: parsedNumber(message, lineEnd + 1, columnEnd),
-          length: caretLength(message, firstLineEnd),
-          code,
-          message: rest,
-        });
+          text: message.copyBytes(columnEnd + 2, end),
+        }));
       }
     }
     index = index + 1;
+  }
+  return Option<LocatedLine>.none;
+}
+
+// A source line (`12 | ...`) or caret line (`  | ^^^`) under a located line.
+function isExcerptLine(in text: String): boolean {
+  if (text.startsWith("  | ")) return true;
+  const digits = digitsEnd(text, 0);
+  return digits > 0 && digits + 3 <= text.byteLength && text.byteAt(digits) == 32
+    && text.byteAt(digits + 1) == 124 && text.byteAt(digits + 2) == 32;
+}
+
+function lineEndAt(in message: String, start: usize): usize {
+  let end = start;
+  while (end < message.byteLength && message.byteAt(end) != 10) {
+    end = end + 1;
+  }
+  return end;
+}
+
+// A failed check's message as `z check` prints it: `path:line:column:
+// error[code]: message`, the source line, then a caret under each column of
+// the span. Each `path:line:column: note: message` after it, in the same
+// shape, and a `help: ` line are kept. A message with no position lands at
+// the checked file's start.
+function parsedDiagnostic(in message: String, in entryPath: String): FileDiagnostic {
+  const firstLineEnd = lineEndAt(message, 0);
+  match (locatedLine(message, 0, firstLineEnd)) {
+    some(located) => {
+      let rest = copy located.text;
+      let code = "";
+      if (rest.startsWith("error[")) {
+        let close: usize = 6;
+        while (close < rest.byteLength && rest.byteAt(close) != 93) {
+          close = close + 1;
+        }
+        code = rest.copyBytes(6, close);
+        if (close + 3 <= rest.byteLength) rest = rest.copyBytes(close + 3, rest.byteLength);
+      } else if (rest.startsWith("error: ")) {
+        rest = rest.copyBytes(7, rest.byteLength);
+      }
+      let diagnostic = FileDiagnostic({
+        path: normalizedModulePath(located.path),
+        line: located.line,
+        column: located.column,
+        length: caretLength(message, firstLineEnd),
+        code,
+        message: rest,
+      });
+      let start = firstLineEnd;
+      while (start < message.byteLength) {
+        start = start + 1;
+        const end = lineEndAt(message, start);
+        const text = message.copyBytes(start, end);
+        if (text.startsWith("help: ")) {
+          diagnostic.help = text.copyBytes(6, text.byteLength);
+        } else if (!isExcerptLine(text)) {
+          match (locatedLine(message, start, end)) {
+            some(note) => {
+              if (note.text.startsWith("note: ")) diagnostic.notes.push(ModuleResolveNote({
+                path: normalizedModulePath(note.path),
+                line: note.line,
+                column: note.column,
+                length: caretLength(message, end),
+                message: note.text.copyBytes(6, note.text.byteLength),
+              }));
+            }
+            none => {}
+          }
+        }
+        start = end;
+      }
+      return diagnostic;
+    }
+    none => {}
   }
   return FileDiagnostic({ path: copy entryPath, line: 1, column: 1, length: 1, code: "", message: copy message });
 }
@@ -1654,7 +1726,26 @@ function diagnosticsJson(in state: ServerState, in path: String): String {
         if (diagnostic.path == path) {
           let item = `{"range":${rangeJson(diagnostic.line, diagnostic.column, diagnostic.length)},"severity":1,"source":"z"`;
           if (diagnostic.code.byteLength > 0) item = `${item},"code":${quoted(diagnostic.code)}`;
-          item = `${item},"message":${quoted(diagnostic.message)}}`;
+          // As Stage 0's server: the help follows the message, and is data too.
+          if (diagnostic.help.byteLength > 0) {
+            const shown = `${diagnostic.message}\nhelp: ${diagnostic.help}`;
+            item = `${item},"message":${quoted(shown)}`;
+            item = `${item},"data":{"helps":[${quoted(diagnostic.help)}]}`;
+          } else {
+            item = `${item},"message":${quoted(diagnostic.message)}`;
+          }
+          if (diagnostic.notes.length > 0) {
+            let related = TextBuffer();
+            let separator = "";
+            for (const note of diagnostic.notes) {
+              related.append(separator);
+              separator = ",";
+              const noteUri = uriForPath(state, note.path);
+              related.append(`{"location":{"uri":${quoted(noteUri)},"range":${rangeJson(note.line, note.column, note.length)}},"message":${quoted(note.message)}}`);
+            }
+            item = `${item},"relatedInformation":[${related.finish()}]`;
+          }
+          item = `${item}}`;
           let repeated = false;
           for (const previous of written) {
             if (previous == item) repeated = true;
