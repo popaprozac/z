@@ -3176,6 +3176,20 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(valueResultsRun.status, 0, valueResultsRun.stderr);
   assert.equal(valueResultsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hello 12.5 primary true 0.5 3 2 b\n21\n");
+  // An async closure given where `async () => T throws E` is expected takes
+  // that error type: a body that cannot fail succeeds with its value (once an
+  // abort at run time, or C that clang rejected), and `try` propagates in a
+  // block or an expression body without a written `throws` (once an internal
+  // compiler error).
+  const asyncExpectedThrowsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-closure-expected-throws.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncExpectedThrowsRun.status, 0, asyncExpectedThrowsRun.stderr);
+  assert.equal(asyncExpectedThrowsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "awaited 6", "unmoved 8", "typed 10", "immediate 9", "hi zapp", "void done", "void now", "void done", "void done",
+    "block 8", "block-thrown failed", "tried 4", "tried-thrown failed", "named 7", "named-thrown failed",
+    "relayed-thrown failed", "stored 12", "direct 12", "field 14", "element 16", "element-thrown failed", "",
+  ].join("\n"));
   // `attempt` and `try` through each kind of throwing function value, including
   // a local given a function that cannot fail. Stage 0 requires the exact type.
   const valueCallsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-value-calls.zs")], {
