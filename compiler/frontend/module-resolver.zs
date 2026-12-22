@@ -1658,6 +1658,37 @@ function buildsOptionNone(in tree: ExpressionTree, index: usize): boolean {
     && identifierLookupName(tree.nodes[index].value) == "none";
 }
 
+// A bare `Option.none`, or a `Result` variant read without its type
+// arguments, takes them from the expected type, so it fits only an expected
+// instance of its enum; anywhere else it is a mismatch, as `Option<i32>.none`
+// is. With no expected type it stays untyped for its context to settle.
+function requireBareVariantContext(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in memberName: String,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const enumName = typeExpressionName(tree, tree.nodes[index].children[0]);
+  if (!(enumName == "Option" && memberName == "none") && enumName != "Result") return;
+  if (moduleSymbolIndex(modules[moduleIndex], enumName) < modules[moduleIndex].symbols.length) return;
+  let expected = contextualExpectedType(bindings, tree, index);
+  if (expected.byteLength == 0 || stringStartsWith(expected, "__z_native_")) return;
+  if (stringStartsWith(expected, "view ")) expected = expected.copyBytes(5, expected.byteLength);
+  const target = transparentTypeName(modules, moduleIndex, expected);
+  match (genericTypeShape(target)) {
+    some(shape) => {
+      if (shape.base == enumName) return;
+    }
+    none => {}
+  }
+  const expectedDisplay = sourceTypeDisplayName(modules, moduleIndex, expected);
+  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    `expected ${expectedDisplay}, found ${enumName}`, tree.nodes[index].line, tree.nodes[index].column);
+}
+
 // Whether every owner a view is tied to is an immutable input of the
 // enclosing function, its borrowed receiver included: storage that outlives
 // the call.
@@ -9443,9 +9474,14 @@ function inferSignatureCallType(
     }
     argumentIndex = argumentIndex + 1;
   }
+  // A bare `Option.none` has no type of its own to give, so a type parameter
+  // only it could bind cannot be inferred.
   let argumentTypesKnown = true;
-  for (const argumentType of argumentTypes) {
-    if (argumentType.byteLength == 0) argumentTypesKnown = false;
+  let typedArgument: usize = 0;
+  while (typedArgument < argumentTypes.length) {
+    if (argumentTypes[typedArgument].byteLength == 0
+      && !buildsOptionNone(tree, argumentNodes[typedArgument])) argumentTypesKnown = false;
+    typedArgument = typedArgument + 1;
   }
   for (const typeParameter of signature.typeParameters) {
     const substituted = valueBindingType(substitutions, typeParameter);
@@ -11770,6 +11806,7 @@ function inferExpressionNodeKind(
         }
       }
       try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
+      try requireBareVariantContext(module, modules, moduleIndex, tree, index, memberName, bindings);
       return "";
     }
     let receiverValueType = receiverType.copyBytes(0, receiverType.byteLength);
@@ -17741,6 +17778,21 @@ function inferStatement(
       none => try requireInitializedNativeStorage(module, modules, moduleIndex, arena, index);
     }
     if (inferred == "__z_never") try rejectNeverBinding(module, arena, index);
+    // A bare `Option.none` takes its type from the annotation; without one
+    // the local would have none.
+    if (contextualExpected.byteLength == 0 && inferred.byteLength == 0) {
+      match (in arena.nodes[index].expression) {
+        some(expression) => match (in expression.tree) {
+          some(tree) => {
+            if (buildsOptionNone(tree, tree.root)) throw resolutionError(ModuleResolveErrorKind.typeMismatch,
+              module.path, "Option.none requires a contextual Option<T> type; give the local a type or write Option<T>.none",
+              tree.nodes[tree.root].line, tree.nodes[tree.root].column);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
     if (
       contextualExpected == "String"
       && qualifiedTypeMember(inferred) == "NSString"

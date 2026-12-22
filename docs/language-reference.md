@@ -2708,6 +2708,12 @@ const id = match (option) {
 };
 ```
 
+`Option.none` written without a type argument takes it from the expected
+type, which must be an `Option<T>`: an annotation, a parameter, a return type,
+a field, or a type parameter bound to an `Option`. Anywhere else it is a type
+error (`expected i32, found Option`). Where nothing supplies `T`, write
+`Option<T>.none`.
+
 A final bare `_` is an exhaustive catch-all when only selected variants matter:
 
 ```z
