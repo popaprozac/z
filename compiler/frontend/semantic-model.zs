@@ -205,6 +205,10 @@ export struct ModuleSemanticEvidence {
   // names one of its type parameters, by offset: every specialization allows
   // it, as a plain copy where the instance's type is copyable.
   typeParameterMoves: Set<usize> = Set<usize>();
+  // Each call to an overload set in a generic body, by call offset: the
+  // symbol index, in the set's module, of the member the body's own check
+  // chose. Every instance of the body calls that member.
+  genericOverloadChoices: Map<usize, usize> = Map<usize, usize>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.

@@ -7415,17 +7415,19 @@ function selectFunctionOverload(
     symbolIndex = symbolIndex + 1;
   }
   if (members.length < 2) return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: found.symbolIndex });
+  // A generic body's own check chose this call's member, with its type
+  // parameters opaque; an instance of the body calls the same one, whatever
+  // its concrete types would choose.
+  const recorded = modules[moduleIndex].semanticEvidence.genericOverloadChoices.get(tree.nodes[callIndex].offset);
+  match (in recorded) {
+    some(member) => return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: member });
+    none => {}
+  }
   const line = tree.nodes[calleeIndex].line;
   const column = tree.nodes[calleeIndex].column;
   const spelled = tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression
     ? copy tree.nodes[calleeIndex].value
     : copy name;
-  if (bindingsInGenericBody(bindings)) {
-    let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-      `overloaded function "${spelled}" cannot be called inside a generic body`, line, column, spelled.byteLength);
-    error.help = "call it from code that is not generic, or call a function that is not overloaded here";
-    throw error;
-  }
   let literals = Array<String>();
   let argumentTypes = Array<String>();
   for (const node of argumentNodes) {
@@ -7649,10 +7651,14 @@ function inferCallableSymbolCall(
         ));
       } else if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
         const overloadArguments = callArgumentNodes(children);
-        location = Option.some(try selectFunctionOverload(
+        const selected = try selectFunctionOverload(
           module, modules, moduleIndex, arena, tree, calleeIndex, index,
           overloadArguments, bindings, found
-        ));
+        );
+        if (bindingsInGenericBody(bindings)) {
+          evidence.genericOverloadChoices.set(tree.nodes[index].offset, selected.symbolIndex);
+        }
+        location = Option.some(selected);
       } else location = Option.some(ModuleSymbolLocation({
         moduleIndex: found.moduleIndex,
         symbolIndex: found.symbolIndex,
