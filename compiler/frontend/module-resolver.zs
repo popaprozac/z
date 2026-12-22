@@ -6056,6 +6056,13 @@ function requireNamespaceMember(
   if (header == "std/console") standardModule = "console";
   if (header == "std/io") standardModule = "io";
   if (standardModule.byteLength == 0) return;
+  // The streams are not values: `io.stdout` is only a call's receiver.
+  if (read && standardModule == "io" && (memberName == "stdin" || memberName == "stdout")) {
+    const example = memberName == "stdin" ? "read(inout buffer)" : "write(bytes)";
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.${memberName} can only be used to call its methods, as in ${namespaceName}.${memberName}.${example}`,
+      tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+  }
   // One f64 argument fits every name these modules have.
   match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
     some(call) => {
