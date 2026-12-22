@@ -4,6 +4,7 @@ import console from "std/console";
 import { target } from "std/target";
 import { show, showFlag } from "./format.zs";
 import { show as again } from "./relay.zs";
+import { Holder, Signal, Square, deep, measured, shallow, show as same, tag, unbounded, viaClosure } from "./generic.zs";
 
 struct Box<T> { value: T; }
 struct Pair<A, B> { first: A; second: B; }
@@ -156,5 +157,13 @@ async function main(): i32 {
   const importedArray = again(extra);
   const flag = showFlag(true);
   console.log(`${imported} ${importedText} ${importedFloat} ${importedDigits} ${importedArray} ${flag}`);
+
+  // Inside generic code a call's member is chosen once, for every instance.
+  const signal = Signal<i32>({ value: 7 });
+  const unchanged = same(signal);
+  const square = Square({ side: 3 });
+  console.log(`${same(5)} ${unchanged.value} ${tag(7)} ${tag(signal)} ${measured(square)} ${unbounded(square)}`);
+  const holder = Holder<Signal<i32>>({ value: signal });
+  console.log(`${holder.describe()} ${holder.against(signal)} ${viaClosure(signal)} ${deep(5)} ${shallow(5)}`);
   return 0;
 }

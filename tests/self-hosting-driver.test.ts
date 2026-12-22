@@ -11610,8 +11610,9 @@ test("reads `@thread(main)` in declaration files in both compilers", () => {
 
 // Overloaded module functions (native only; Stage 0 rejects the duplicate
 // names): the fixture runs every ranking rule and tie-break, defaults,
-// closures, effects, `@if`, and a set imported directly and through a
-// re-export, including a generic member instantiated from another module.
+// closures, effects, `@if`, a set imported directly and through a re-export,
+// including a generic member instantiated from another module, and calls in
+// generic code, whose member is chosen once for every instance.
 test("checks and runs overloaded functions through the standalone native driver", async () => {
   const { directory, driver } = standaloneDriver();
   const program = resolve(directory, "overloading");
@@ -11628,6 +11629,8 @@ test("checks and runs overloaded functions through the standalone native driver"
     "hi! yo!yo! code 7 one two String",
     "46 bad input id 7 name z 3 2 int host text host",
     "int 3 text x float/2 float/4 array of 1 private",
+    "5 7 value i32 value i32 shape 9 any",
+    "value value/value value 3 100",
     "",
   ].join("\n"));
 
@@ -11719,12 +11722,20 @@ test("checks and runs overloaded functions through the standalone native driver"
     ["overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
       + "function main(): i32 {\n  return each((x) => 1);\n}",
       [':4:10: error[Z0803]: call to "each" is ambiguous', "help: annotate the closure's parameter types"]],
+    // In generic code an opaque T matches no concrete parameter type, and the
+    // choice is checked with the body, instantiated or not.
     ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
-      + "function relay<T>(x: T): i32 { return size(3); }\nfunction main(): i32 { return relay(1); }",
-      [':3:39: error[Z0803]: overloaded function "size" cannot be called inside a generic body']],
+      + "function relay<T>(x: T): i32 { return size(x); }\nfunction main(): i32 { return relay(1); }",
+      [':3:39: error[Z0803]: no overload of "size" accepts (T)', ":1:10: note: size(x: i32): expected i32, found T",
+        ":2:10: note: size(x: String): expected String, found T"]],
+    ["trait Red { function red(): i32; }\ntrait Round { function round(): i32; }\n"
+      + "overload function pick<T: Red>(x: T): i32 { return 1; }\noverload function pick<T: Round>(x: T): i32 { return 2; }\n"
+      + "function both<T: Red & Round>(x: T): i32 { return pick(x); }\nfunction main(): i32 { return 0; }",
+      [':5:51: error[Z0803]: call to "pick" is ambiguous', ":3:10: note: pick<T: Red>(x: T)",
+        ":4:10: note: pick<T: Round>(x: T)"]],
     ["overload function wrap(x: i32): i32 { return x + 1; }\noverload function wrap(x: String): i32 { return 100; }\n"
-      + "struct Holder<T> {\n  value: T;\n  function poke(): i32 { return wrap(1); }\n}\nfunction main(): i32 { return 0; }",
-      [':5:33: error[Z0803]: overloaded function "wrap" cannot be called inside a generic body']],
+      + "struct Holder<T> {\n  value: T;\n  function poke(): i32 { return wrap(this.value); }\n}\nfunction main(): i32 { return 0; }",
+      [':5:33: error[Z0803]: no overload of "wrap" accepts (T)']],
     ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
       + "function main(): i32 {\n  const f = size;\n  return 0;\n}",
       [':4:13: error[Z0803]: "size" is an overloaded function and cannot be used as a function value']],
