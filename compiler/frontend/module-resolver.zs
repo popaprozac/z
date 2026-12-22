@@ -635,7 +635,7 @@ function expressionNodeClassAliasIdentity(
             none => {}
           }
         }
-        match (callableSymbolLocation(modules, moduleIndex, tree, callee)) {
+        match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
             some(signature) => {
@@ -771,7 +771,7 @@ function recordAggregateClassAliasFields(
         && tree.nodes[root].children.length > 0
       ) {
         const callee = tree.nodes[root].children[0];
-        match (callableSymbolLocation(modules, moduleIndex, tree, callee)) {
+        match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
             some(signature) => {
@@ -7731,7 +7731,7 @@ function inferCallableSymbolCall(
   inout evidence: ModuleSemanticEvidence
 ): Option<String> throws ModuleResolveError {
   const children = view tree.nodes[index].children;
-  const callable = callableSymbolLocation(modules, moduleIndex, tree, calleeIndex);
+  const callable = callableSymbolLocation(modules, moduleIndex, tree, calleeIndex, bindings);
   let location = Option<ModuleSymbolLocation>.none;
   match (in callable) {
     some(found) => {
@@ -9840,7 +9840,7 @@ function inferFunctionValueType(
   inout evidence: ModuleSemanticEvidence
 ): Option<String> throws ModuleResolveError {
   const offset = tree.nodes[index].offset;
-  match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
+  match (callableSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
     some(found) => {
       let location = ModuleSymbolLocation({ moduleIndex: found.moduleIndex, symbolIndex: found.symbolIndex });
       if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
@@ -11499,14 +11499,13 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
-    // `util.plain` read as a value, unless a local shadows the namespace.
+    // `util.plain` read as a value; the lookup leaves a local that shadows
+    // the namespace to be read as itself.
     let root = children[0];
     while (tree.nodes[root].kind == ExpressionKind.memberExpression && tree.nodes[root].children.length == 1) {
       root = tree.nodes[root].children[0];
     }
-    const rootName = identifierLookupName(tree.nodes[root].value);
-    const rootBinding = valueBindingType(bindings, rootName);
-    if (tree.nodes[root].kind == ExpressionKind.identifierExpression && rootBinding.byteLength == 0) {
+    if (tree.nodes[root].kind == ExpressionKind.identifierExpression) {
       const spelled = typeExpressionName(tree, index);
       const functionValue = try inferFunctionValueType(module, modules, moduleIndex, tree, index, bindings,
         spelled, inout evidence);

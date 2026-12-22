@@ -1,4 +1,4 @@
-import { NativeValueBinding } from "./semantic-flow-state.zs";
+import { NativeValueBinding, valueBindingType } from "./semantic-flow-state.zs";
 import {
   identifierLookupName,
 } from "./semantic-expression-ownership.zs";
@@ -192,11 +192,14 @@ export function callableIdentifierLocation(
   return Option<ModuleSymbolLocation>.none;
 }
 
+// The function `calleeIndex` names, bare or through a namespace import. A
+// local in `bindings` that shadows the namespace keeps meaning the local.
 export function callableSymbolLocation(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  calleeIndex: usize
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>
 ): Option<ModuleSymbolLocation> {
   if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression) {
     return callableIdentifierLocation(modules, moduleIndex, tree.nodes[calleeIndex].value);
@@ -206,6 +209,16 @@ export function callableSymbolLocation(
     && tree.nodes[calleeIndex].children.length == 1
   ) {
     const receiverIndex = tree.nodes[calleeIndex].children[0];
+    let root = receiverIndex;
+    while (tree.nodes[root].kind == ExpressionKind.memberExpression && tree.nodes[root].children.length == 1) {
+      root = tree.nodes[root].children[0];
+    }
+    const rootName = identifierLookupName(tree.nodes[root].value);
+    const rootBinding = valueBindingType(bindings, rootName);
+    if (
+      tree.nodes[root].kind == ExpressionKind.identifierExpression
+      && rootBinding.byteLength > 0
+    ) return Option<ModuleSymbolLocation>.none;
     const member = tree.nodes[calleeIndex].value.copyBytes(
       0,
       tree.nodes[calleeIndex].value.byteLength
