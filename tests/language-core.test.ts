@@ -5081,6 +5081,8 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
     .find((pattern: { name: string }) => pattern.name === "keyword.control.concurrent.capture.z");
   const ownershipPattern = grammar.repository.keywords.patterns
     .find((pattern: { name: string }) => pattern.name === "keyword.operator.ownership.z");
+  const overloadPattern = new RegExp(grammar.repository.keywords.patterns
+    .find((pattern: { name: string }) => pattern.name === "storage.modifier.overload.z")?.match ?? "$^");
   const asyncProjection = foreignDeclarationPatterns
     .find((pattern: { name: string }) => pattern.name === "meta.declaration.async-callback-projection.foreign.z");
   const asyncProjectionPattern = new RegExp(asyncProjection?.begin ?? "$^");
@@ -5092,6 +5094,26 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.match("task fetch()", new RegExp(taskPattern?.match ?? "$^"));
   assert.match("using (in value)", new RegExp(usingPattern?.match ?? "$^"));
   assert.doesNotMatch("const using = operation;", new RegExp(usingPattern?.match ?? "$^"));
+  for (const declaration of ["export overload function describe(value: i32)", "overload async function load()", "internal overload inline function f()", "overload cold function fail()"]) {
+    assert.match(declaration, overloadPattern, declaration);
+  }
+  for (const name of ["const overload = 3;", "overload(value);", "function overload(value: i32)"]) {
+    assert.doesNotMatch(name, overloadPattern, name);
+  }
+  const keywordRule = (scope: string) => new RegExp(grammar.repository.keywords.patterns
+    .find((pattern: { name: string }) => pattern.name === scope)?.match ?? "$^");
+  const placementPattern = keywordRule("storage.modifier.placement.z");
+  for (const declaration of ["inline function numericAdd(a: Value)", "export cold function fail()", "static inline function f()"]) {
+    assert.match(declaration, placementPattern, declaration);
+  }
+  for (const name of ["const inline = true;", "cold(value);", "function cold(): void"]) {
+    assert.doesNotMatch(name, placementPattern, name);
+  }
+  const dispatchPattern = keywordRule("keyword.control.dispatch.z");
+  assert.match("dispatch while (true) {", dispatchPattern);
+  for (const name of ["const dispatch = 1;", "dispatch(event);", "dispatch.while"]) {
+    assert.doesNotMatch(name, dispatchPattern, name);
+  }
   assert.match(".yield()", memberCallPattern);
   assert.match("thread.main", executorPathPattern);
   assert.equal(executorPath.captures[1].name, "entity.name.namespace.z");
