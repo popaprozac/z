@@ -1785,6 +1785,63 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "work failed\nran 1\nlabel refused\nlabel done\nnegative -3\ndoubled 8\n");
   }
+  // A `try await` inside a larger expression runs ahead of its statement and
+  // propagates, in a block-bodied async closure as in a named async function:
+  // a template part (once an internal compiler error in the closure and Z0700
+  // in the function), an argument, an element, a field, an operand, and an
+  // attempted scope's `select`. Stage 0 refuses owned nested await results.
+  const nestedTryProgram = resolve(directory, "nested-try-await");
+  const nestedTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-nested-try-await.zs"), nestedTryProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(nestedTryBuild.status, 0, nestedTryBuild.stderr);
+  const sanitizedNestedTry = resolve(directory, "nested-try-await-sanitized");
+  const sanitizedNestedTryBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${nestedTryProgram}.c`, "-o", sanitizedNestedTry,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedNestedTryBuild.status, 0, sanitizedNestedTryBuild.stderr);
+  for (const program of [nestedTryProgram, sanitizedNestedTry]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "name1!", "failed", "name2?", "name3!", "failed", "name4:4 14 4 name4 9 -1 4 5", "failed",
+      "released note15", "note15/5", "released note5", "failed", "name6?", "scope failed", "",
+    ].join("\n"));
+  }
+  // A `try await` after another await in its expression would run before
+  // it: a located error, in a closure as in a named function.
+  const tryAwaitOrder = resolve(directory, "try-await-order.zs");
+  const tryAwaitHead = [
+    "enum Problem { bad }",
+    'async function name(): String throws Problem { return "Ada"; }',
+    "async function count(): i32 { return 1; }",
+  ];
+  for (const [source, location] of [
+    [[
+      ...tryAwaitHead,
+      "async function greet(): String throws Problem {",
+      "  return `${await count()} ${try await name()}`;",
+      "}",
+      "async function main(): i32 { const greeting = attempt await greet(); return 0; }",
+    ], "5:30"],
+    [[
+      ...tryAwaitHead,
+      "async function run(work: async () => String throws Problem): void { const outcome = attempt await work(); }",
+      "async function main(): i32 {",
+      "  await run(async move (): String throws Problem => {",
+      "    return `${await count()} ${try await name()}`;",
+      "  });",
+      "  return 0;",
+      "}",
+    ], "7:32"],
+  ] as const) {
+    writeFileSync(tryAwaitOrder, `${source.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["run", tryAwaitOrder], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, rejection.stderr);
+    assert.ok(rejection.stderr.includes(`${tryAwaitOrder}:${location}: error[Z0700]: a \`try await\` after another suspension in the same expression is not executable in the native compiler yet; bind the earlier value to a const first`), rejection.stderr);
+    assert.doesNotMatch(rejection.stderr, /internal compiler error/);
+  }
   // A block-bodied async closure in a local with a written type: uses of the
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.

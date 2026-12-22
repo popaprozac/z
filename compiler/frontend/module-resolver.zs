@@ -10612,8 +10612,13 @@ function inferExpressionNodeKind(
     if (outcome.byteLength == 0) return "";
     match (pendingThrowingCallShape(outcome)) {
       some(call) => {
+        // A `try await` or `attempt await` inside a larger expression hands
+        // its value to a frame temporary of this type, as an await does.
+        const hoisted = index != tree.root && tree.nodes[children[0]].kind == ExpressionKind.awaitExpression;
         if (kind == ExpressionKind.attemptExpression) {
-          return `Result<${call.successType}, ${call.errorType}>`;
+          const attempted = `Result<${call.successType}, ${call.errorType}>`;
+          if (hoisted) recordExpressionResolution(modules, moduleIndex, tree, index, attempted, inout evidence);
+          return attempted;
         }
         const failsScope = inferredScopeErrorOffset(enclosingError) != 0;
         enclosingError = propagatedErrorType(modules, moduleIndex, enclosingError, call.errorType,
@@ -10628,6 +10633,7 @@ function inferExpressionNodeKind(
             node.column
           );
         }
+        if (hoisted) recordExpressionResolution(modules, moduleIndex, tree, index, call.successType, inout evidence);
         return call.successType.copyBytes(0, call.successType.byteLength);
       }
       none => {

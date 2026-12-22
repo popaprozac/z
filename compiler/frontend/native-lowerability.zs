@@ -3690,6 +3690,7 @@ function validateNativeBody(
           some(tree) => {
             try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
             try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+            try validateNestedTryAwaitOrder(path, tree);
           }
           none => {}
         }
@@ -3700,6 +3701,7 @@ function validateNativeBody(
           some(tree) => {
             try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
             try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+            try validateNestedTryAwaitOrder(path, tree);
           }
           none => {}
         }
@@ -4316,11 +4318,13 @@ function validateHoistedAwaitResults(
   while (index < tree.nodes.length) {
     const node = view tree.nodes[index];
     if (node.kind == ExpressionKind.awaitExpression && index != handled) {
-      // `attempt await f()` hoists the materialized Result.
+      // `attempt await f()` hoists the materialized Result; `try await f()`
+      // holds the success value.
       let valueNode = index;
       let parent: usize = 0;
       while (parent < tree.nodes.length) {
-        if (tree.nodes[parent].kind == ExpressionKind.attemptExpression
+        if ((tree.nodes[parent].kind == ExpressionKind.attemptExpression
+          || tree.nodes[parent].kind == ExpressionKind.tryExpression)
           && tree.nodes[parent].children.length == 1 && tree.nodes[parent].children[0] == index) valueNode = parent;
         parent = parent + 1;
       }
@@ -4342,6 +4346,64 @@ function validateHoistedAwaitResults(
       }
     }
     index = index + 1;
+  }
+}
+
+// A `try await` inside a larger expression runs ahead of its statement, as a
+// prelude, before the statement's other awaits and tasks and after its
+// value-producing scopes. Suspensions are awaited in source order, so one
+// that would run out of order is refused.
+function validateNestedTryAwaitOrder(in path: String, in tree: ExpressionTree): void throws ModuleResolveError {
+  let tries = Array<usize>();
+  let others = Array<usize>();
+  let scopes = Array<usize>();
+  collectExpressionSuspensions(tree, tree.root, inout tries, inout others, inout scopes);
+  for (const attempted of tries) {
+    const offset = tree.nodes[attempted].offset;
+    let message = "";
+    for (const other of others) {
+      if (tree.nodes[other].offset < offset) {
+        message = "a `try await` after another suspension in the same expression is not executable in the native compiler yet; bind the earlier value to a const first";
+      }
+    }
+    for (const valueScope of scopes) {
+      if (tree.nodes[valueScope].offset > offset) {
+        message = "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first";
+      }
+    }
+    if (message.byteLength > 0) {
+      throw loweringBoundary(path, "Z0700", message, tree.nodes[attempted].line, tree.nodes[attempted].column, 3);
+    }
+  }
+}
+
+// The `try await`s, other awaits and tasks, and value-producing scopes of an
+// expression, outside its closures. An awaited call's arguments do not
+// suspend.
+function collectExpressionSuspensions(
+  in tree: ExpressionTree, index: usize, inout tries: Array<usize>, inout others: Array<usize>,
+  inout scopes: Array<usize>
+): void {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return;
+  if (node.kind == ExpressionKind.tryExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.awaitExpression) {
+    tries.push(index);
+    return;
+  }
+  if (node.kind == ExpressionKind.asyncScopeExpression) {
+    scopes.push(index);
+    return;
+  }
+  // A placed block `main` runs where it is: a synchronous helper call.
+  if (node.kind == ExpressionKind.executorPlacementExpression && node.value == "inline") return;
+  if (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression
+    || node.kind == ExpressionKind.executorPlacementExpression || node.kind == ExpressionKind.executorOnExpression) {
+    others.push(index);
+    return;
+  }
+  for (const child of node.children) {
+    collectExpressionSuspensions(tree, child, inout tries, inout others, inout scopes);
   }
 }
 

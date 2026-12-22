@@ -1390,7 +1390,10 @@ export function frameExpressionHoistsAwaits(in tree: ExpressionTree, index: usiz
     return frameExpressionHoistsAwaits(tree, node.children[0]);
   }
   if (node.kind == ExpressionKind.awaitExpression) return frameAwaitOperandIsSupported(tree, index);
-  if (node.kind == ExpressionKind.attemptExpression && node.children.length == 1
+  // `try await f()` runs ahead as a nested try's prelude, which awaits and
+  // propagates as a root `try await` statement does.
+  if ((node.kind == ExpressionKind.attemptExpression || node.kind == ExpressionKind.tryExpression)
+    && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.awaitExpression) {
     return frameAwaitOperandIsSupported(tree, node.children[0]);
   }

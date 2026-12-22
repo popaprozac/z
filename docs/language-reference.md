@@ -848,6 +848,15 @@ call's temporary in synchronous code. A result holding an Objective-C
 reference, a borrowed view, or other native storage remains outside this tier
 (Z0700).
 
+A nested `try await`, such as `` `${try await load(name)}!` `` or
+`measure(try await textTask)`, runs ahead of its statement in the same way, in
+a block-bodied async closure as in a named async function, and a failure
+releases what the statement had already produced. In the native compiler it
+must come before the expression's other awaits and tasks: a `try await` after
+a plain `await`, `attempt await`, or `task`, or before a value-producing
+`async scope`, in the same expression is Z0700 for now; bind the earlier value
+to a `const` first.
+
 Fixed arrays, `Array<T>`, and `Slice<T>` support positional local patterns:
 
 ```z
