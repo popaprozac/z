@@ -88,7 +88,7 @@ Currently structured codes include:
 | `Z0704` | borrowed storage could remain live in a task or across suspension |
 | `Z0801` | malformed, unmatched, or conflicting foreign API contract metadata |
 | `Z0802` | native declaration is unavailable for the explicit project deployment target |
-| `Z0803` | no unique best overload exists for a call, or an overloaded function is used where one member can't be chosen |
+| `Z0803` | no unique best overload exists for a call, or no member of an overloaded function read as a value has the function type it needs |
 | `Z0804` | native declaration is deprecated for the explicit project deployment target |
 | `Z0805` | a typed native status result is called without `try` or `attempt` |
 | `Z0810` | Objective-C protocol adaptation or protocol-property binding is invalid |

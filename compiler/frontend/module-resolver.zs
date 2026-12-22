@@ -7612,6 +7612,10 @@ function selectFunctionOverload(
   if (differing < argumentNodes.length) {
     if (literals[differing] == "closure") {
       error.help = "annotate the closure's parameter types";
+    } else if (argumentTypes[differing].byteLength == 0
+      && tree.nodes[argumentNodes[differing]].kind == ExpressionKind.identifierExpression) {
+      // A name with no type of its own: an overload set, read as a value.
+      error.help = `give argument ${differing + 1} a function type first, by storing it in a typed constant`;
     } else if (literals[differing].byteLength > 0) {
       const typeName = sourceTypeDisplayName(modules, moduleIndex, candidates[tied[0]].parameterTypes[differing]);
       const text = overloadArgumentText(tree, argumentNodes[differing]);
@@ -7622,6 +7626,93 @@ function selectFunctionOverload(
       error.help = `convert argument ${differing + 1} to the parameter type of the overload you mean`;
     }
   }
+  throw error;
+}
+
+// A bare name of a Z overload set read as a value: the one non-generic member
+// visible here whose function type is the expected type. Nothing converts and
+// nothing is ranked. Without an expected type, or with no such member, it is
+// Z0803, with a note for each member.
+function selectOverloadValue(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in found: ModuleSymbolLocation,
+  in spelled: String
+): ModuleSymbolLocation throws ModuleResolveError {
+  const owner = found.moduleIndex;
+  const name = copy modules[owner].symbols[found.symbolIndex].name;
+  // A generic body's own check chose this value's member; an instance of the
+  // body reads the same one.
+  const recorded = modules[moduleIndex].semanticEvidence.overloadValueChoices.get(tree.nodes[index].offset);
+  match (in recorded) {
+    some(member) => return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: member });
+    none => {}
+  }
+  const expected = contextualExpectedType(bindings, tree, index);
+  const typed = expected.byteLength > 0
+    && (!stringStartsWith(expected, "__z_native_") || stringStartsWith(expected, "__z_native_function:"));
+  let members: usize = 0;
+  let matches = Array<usize>();
+  let notes = Array<ModuleResolveNote>();
+  let symbolIndex: usize = 0;
+  while (symbolIndex < modules[owner].symbols.length) {
+    const symbol = view modules[owner].symbols[symbolIndex];
+    if (
+      symbol.kind == ModuleSymbolKind.functionSymbol
+      && symbol.overloaded
+      && symbol.name == name
+      && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
+    ) {
+      match (in symbol.functionSignature) {
+        some(signature) => {
+          members = members + 1;
+          // The whole function type decides, so the note shows all of it.
+          let display = overloadDisplay(name, signature);
+          const returned = sourceTypeDisplayName(modules, owner, signature.returnType);
+          display = `${display}: ${returned}`;
+          if (signature.errorType.byteLength > 0) {
+            const thrown = sourceTypeDisplayName(modules, owner, signature.errorType);
+            display = `${display} throws ${thrown}`;
+          }
+          if (signature.asynchronous) display = `async ${display}`;
+          if (signature.executorAffinity == "thread.main" || signature.threadContract == "thread.main") {
+            display = `@thread(main) ${display}`;
+          }
+          notes.push(overloadNote(modules, owner, symbolIndex, display));
+          // Z has no generic function values.
+          if (typed && signature.typeParameters.length == 0) {
+            match (callableSymbolTypeName(modules, moduleIndex,
+              ModuleSymbolLocation({ moduleIndex: owner, symbolIndex }))) {
+              some(memberType) => {
+                if (equivalentTypes(modules, moduleIndex, expected, memberType)) matches.push(symbolIndex);
+              }
+              none => {}
+            }
+          }
+        }
+        none => {}
+      }
+    }
+    symbolIndex = symbolIndex + 1;
+  }
+  if (matches.length == 1) return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: matches[0] });
+  const line = tree.nodes[index].line;
+  const column = tree.nodes[index].column;
+  // Members can't share a parameter list, so two never match one type; the
+  // guard reports it as untyped.
+  let message = `"${spelled}" has ${members} overloads; give the value a function type`;
+  if (typed && matches.length == 0) {
+    const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
+    message = `no overload of "${spelled}" has type ${wanted}`;
+  }
+  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+    message, line, column, spelled.byteLength);
+  error.notes = move notes;
+  error.help = `a closure can call the overload you mean, as in (value) => ${spelled}(value)`;
   throw error;
 }
 
@@ -9704,32 +9795,28 @@ function isIntegerConstructionSource(
   return false;
 }
 
-function identifierCallableTypeName(
+// The function type of a module function read as a value, named from
+// `moduleIndex`.
+function callableSymbolTypeName(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
-  in tree: ExpressionTree,
-  index: usize
+  in location: ModuleSymbolLocation
 ): Option<String> {
-  match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
-    some(location) => {
-      match (in modules[location.moduleIndex].symbols[
-        location.symbolIndex
-      ].functionSignature) {
-        some(signature) => {
-          let callableSignature = rebaseModuleFunctionSignature(
-            modules,
-            location.moduleIndex,
-            moduleIndex,
-            signature
-          );
-          if (callableSignature.executorAffinity == "thread.main") {
-            callableSignature.threadContract = "thread.main";
-            callableSignature.executorAffinity = "";
-          }
-          return Option.some(nativeFunctionTypeName(callableSignature));
-        }
-        none => {}
+  match (in modules[location.moduleIndex].symbols[
+    location.symbolIndex
+  ].functionSignature) {
+    some(signature) => {
+      let callableSignature = rebaseModuleFunctionSignature(
+        modules,
+        location.moduleIndex,
+        moduleIndex,
+        signature
+      );
+      if (callableSignature.executorAffinity == "thread.main") {
+        callableSignature.threadContract = "thread.main";
+        callableSignature.executorAffinity = "";
       }
+      return Option.some(nativeFunctionTypeName(callableSignature));
     }
     none => {}
   }
@@ -10417,38 +10504,36 @@ function inferExpressionNodeKind(
       none => {}
     }
     match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
-      some(location) => {
-        if (modules[location.moduleIndex].symbols[location.symbolIndex].overloaded) {
-          let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-            `"${lookup}" is an overloaded function and cannot be used as a function value`,
-            node.line, node.column, lookup.byteLength);
-          error.help = `call it, or wrap the call you mean in a closure, as in (value) => ${lookup}(value)`;
-          throw error;
+      some(found) => {
+        let location = ModuleSymbolLocation({ moduleIndex: found.moduleIndex, symbolIndex: found.symbolIndex });
+        if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
+          location = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, found, lookup);
+          evidence.overloadValueChoices.set(node.offset, location.symbolIndex);
         }
-      }
-      none => {}
-    }
-    match (identifierCallableTypeName(modules, moduleIndex, tree, index)) {
-      some(callableType) => {
-        match (nativeFunctionSignature(callableType)) {
-          some(signature) => {
-            const requiredExecutor = signature.threadContract
-              == "thread.main"
-              ? "thread.main"
-              : "";
-            try requireMainExecutorContext(
-              module,
-              tree,
-              index,
-              bindings,
-              requiredExecutor,
-              `function value "${lookup}"`
-            );
+        match (callableSymbolTypeName(modules, moduleIndex, location)) {
+          some(callableType) => {
+            match (nativeFunctionSignature(callableType)) {
+              some(signature) => {
+                const requiredExecutor = signature.threadContract
+                  == "thread.main"
+                  ? "thread.main"
+                  : "";
+                try requireMainExecutorContext(
+                  module,
+                  tree,
+                  index,
+                  bindings,
+                  requiredExecutor,
+                  `function value "${lookup}"`
+                );
+              }
+              none => {}
+            }
+            evidence.functionValueReads.add(node.offset);
+            return move callableType;
           }
           none => {}
         }
-        evidence.functionValueReads.add(node.offset);
-        return move callableType;
       }
       none => {}
     }

@@ -1473,7 +1473,20 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
     none => {}
   }
   match (declaredSymbol(graph, moduleIndex, word.text)) {
-    some(target) => return Option.some(symbolAnswer(cache, graph, target));
+    some(target) => {
+      // A name of an overload set read as a value is the member its type chose.
+      let answered = SymbolTarget({ moduleIndex: target.moduleIndex, symbolIndex: target.symbolIndex, reexport: target.reexport });
+      const chosen = evidence.overloadValueChoices.get(word.offset);
+      match (in chosen) {
+        some(member) => {
+          if (!target.reexport && graph.modules[target.moduleIndex].symbols[target.symbolIndex].overloaded) {
+            answered.symbolIndex = member;
+          }
+        }
+        none => {}
+      }
+      return Option.some(symbolAnswer(cache, graph, answered));
+    }
     none => {}
   }
   if (expressionType.byteLength == 0) return Option<Answer>.none;

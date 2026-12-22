@@ -11631,11 +11631,15 @@ test("checks and runs overloaded functions through the standalone native driver"
     "int 3 text x float/2 float/4 array of 1 private",
     "5 7 value i32 value i32 shape 9 any",
     "value value/value value 3 100",
+    "8 name value",
+    "int 1 text assigned int 3 text returned int 2 text field text set int 4/8",
+    "float/3 text x text fed int 7 int 7",
     "",
   ].join("\n"));
 
   // Members carry a suffix in emitted C; `@abi(c)` members keep their own C
-  // names, and a lone exported member keeps the Z name.
+  // names, and a lone exported member keeps the Z name. A value of one calls
+  // the same function.
   const abiSource = resolve(directory, "overloading-abi.zs");
   writeFileSync(abiSource, [
     '@abi(c, name: "area_int")',
@@ -11647,7 +11651,8 @@ test("checks and runs overloaded functions through the standalone native driver"
     "export overload function volume(side: i32): i32 { return side * side * side; }",
     "overload function volume(side: f64): f64 { return side * side * side; }",
     "function plain(): i32 { return area(3) + area(2, 5) + volume(2); }",
-    "function main(): i32 { return plain() - 27; }",
+    "function viaValue(): i32 { const f: (width: i32, height: i32) => i32 = area; return f(2, 3); }",
+    "function main(): i32 { return plain() + viaValue() - 33; }",
     "",
   ].join("\n"));
   const abiEmit = spawnSync(driver, ["emit", abiSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -11736,9 +11741,27 @@ test("checks and runs overloaded functions through the standalone native driver"
     ["overload function wrap(x: i32): i32 { return x + 1; }\noverload function wrap(x: String): i32 { return 100; }\n"
       + "struct Holder<T> {\n  value: T;\n  function poke(): i32 { return wrap(this.value); }\n}\nfunction main(): i32 { return 0; }",
       [':5:33: error[Z0803]: no overload of "wrap" accepts (T)']],
+    // Read as a value, a set needs the function type of exactly one
+    // non-generic member; nothing converts to it.
     ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
       + "function main(): i32 {\n  const f = size;\n  return 0;\n}",
-      [':4:13: error[Z0803]: "size" is an overloaded function and cannot be used as a function value']],
+      [':4:13: error[Z0803]: "size" has 2 overloads; give the value a function type', ":1:10: note: size(x: i32): i32",
+        ":2:10: note: size(x: String): i32", "help: a closure can call the overload you mean, as in (value) => size(value)"]],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size<T>(x: Array<T>): i32 { return 0; }\n"
+      + "function main(): i32 {\n  const f: (x: Array<i32>) => i32 = size;\n  return 0;\n}",
+      [':4:37: error[Z0803]: no overload of "size" has type (x: Array<i32>) => i32', ":1:10: note: size(x: i32): i32",
+        ":2:10: note: size<T>(x: Array<T>): i32"]],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function main(): i32 {\n  const f: (x: i32) => i32 throws String = size;\n  return 0;\n}",
+      [':4:44: error[Z0803]: no overload of "size" has type (x: i32) => i32 throws String']],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function relay<T>(x: T): i32 {\n  const f: (x: T) => i32 = size;\n  return 0;\n}\nfunction main(): i32 { return 0; }",
+      [':4:28: error[Z0803]: no overload of "size" has type (x: T) => i32']],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return each(size);\n}",
+      [':6:10: error[Z0803]: call to "each" is ambiguous', ":3:10: note: each(f: (x: i32) => i32)",
+        "help: give argument 1 a function type first, by storing it in a typed constant"]],
     // A module cannot add a member to an imported set or see a private one.
     ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
       [":1:10: error[Z0603]: duplicate module binding show"]],
@@ -11782,6 +11805,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     "export function run(): i32 {",
     "  const a = show(3);",
     '  const b = show("x");',
+    "  const f: (value: String) => String = show;",
     "  return plain(1);",
     "}",
     "",
@@ -11800,7 +11824,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     ["show", members[0].location.offset], ["show", members[1].location.offset], ["plain", undefined],
   ]);
 
-  // Hover and definition follow the member a call reached.
+  // Hover and definition follow the member a call reached, or a value chose.
   const server = startLanguageServer(driver, process.env);
   try {
     await server.request("initialize", { processId: null, capabilities: {} });
@@ -11818,6 +11842,11 @@ test("checks and runs overloaded functions through the standalone native driver"
       textDocument: { uri }, position: lspPosition(metadataText, "show", 4),
     });
     assert.deepEqual(definition.result.range.start, lspPosition(metadataText, "show", 2));
+    assert.equal(await hover("show", 5), "```z\nexport overload function show(value: String): String\n```");
+    const valueDefinition = await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(metadataText, "show", 5),
+    });
+    assert.deepEqual(valueDefinition.result.range.start, lspPosition(metadataText, "show", 2));
     assert.equal((await server.request("shutdown", null)).result, null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());

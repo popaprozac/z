@@ -5,6 +5,7 @@ import { target } from "std/target";
 import { show, showFlag } from "./format.zs";
 import { show as again } from "./relay.zs";
 import { Holder, Signal, Square, deep, measured, shallow, show as same, tag, unbounded, viaClosure } from "./generic.zs";
+import { runValues } from "./values.zs";
 
 struct Box<T> { value: T; }
 struct Pair<A, B> { first: A; second: B; }
@@ -165,5 +166,17 @@ async function main(): i32 {
   console.log(`${same(5)} ${unchanged.value} ${tag(7)} ${tag(signal)} ${measured(square)} ${unbounded(square)}`);
   const holder = Holder<Signal<i32>>({ value: signal });
   console.log(`${holder.describe()} ${holder.against(signal)} ${viaClosure(signal)} ${deep(5)} ${shallow(5)}`);
+
+  // Read as values, members keep their effects, which the function type spells.
+  const parseCode: (code: i32) => i32 throws String = parse;
+  const fetchName: async (name: String) => String = fetch;
+  const parsedCode = attempt parseCode(4);
+  const parsedText = match (parsedCode) {
+    success(value) => `${value}`;
+    failure(error) => error;
+  };
+  const fetchedValue = await fetchName("value");
+  console.log(`${parsedText} ${fetchedValue}`);
+  runValues();
   return 0;
 }

@@ -492,6 +492,8 @@ export struct LoweredExpression {
   // One-based source call offset (zero means no checked call identity).
   // Resolve this against the containing function's source module after all
   // module/specialization names are settled; a bare target name is ambiguous.
+  // On a named function reference, the one-based offset of a name of an
+  // overload set, whose chosen member the module's evidence records.
   callTargetOffset: usize = 0;
   // A contextually typed named callback still needs its module-local alias
   // resolved, even though there is no source call expression at this use.
@@ -23124,6 +23126,10 @@ function lowerExpressionExpected(
       Array<String>(move expectedCallableIdentity)
     );
     output[callable].namedFunctionReference = true;
+    // A name of an overload set reads the member the checker chose by offset.
+    if (evidence.overloadValueChoices.has(tree.nodes[index].offset)) {
+      output[callable].callTargetOffset = tree.nodes[index].offset + 1;
+    }
     return callable;
   }
   const callableTypeName = moduleCallableAliasTarget(
@@ -37806,14 +37812,26 @@ function rewriteCheckedFunctionCallTargets(
         some(value) => value;
         none => throw "native named callable lost its checked declaration";
       };
-      const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+      let symbolIndex = location.symbolIndex;
+      const nameOffset = functions[functionIndex].expressions[expressionIndex].callTargetOffset;
+      if (graph.modules[location.moduleIndex].symbols[symbolIndex].overloaded) {
+        if (nameOffset == 0) throw "native overloaded function value lost its checked member";
+        const chosen = graph.modules[owner].semanticEvidence.overloadValueChoices.get(nameOffset - 1);
+        symbolIndex = match (in chosen) {
+          some(member) => member;
+          none => throw "native overloaded function value lost its checked member";
+        };
+      }
+      const symbol = view graph.modules[location.moduleIndex].symbols[symbolIndex];
+      // A member of an overload set is named by its emitted name throughout.
+      const memberName = overloadMemberName(symbol);
       functions[functionIndex].expressions[expressionIndex].value = symbol.nativeCExport
-        ? emittedNativeCExportImplementationName(location.moduleIndex, symbol.name)
+        ? emittedNativeCExportImplementationName(location.moduleIndex, memberName)
         : symbol.kind == ModuleSymbolKind.functionSymbol
           ? functionNeedsNativeNamespace(parsed[location.moduleIndex].program,
-              collisionNames, location.moduleIndex, graph.entry, symbol.name)
-            ? emittedModuleFunctionName(location.moduleIndex, symbol.name)
-            : copy symbol.name
+              collisionNames, location.moduleIndex, graph.entry, memberName)
+            ? emittedModuleFunctionName(location.moduleIndex, memberName)
+            : copy memberName
           : copy symbol.importedName;
       expressionIndex = expressionIndex + 1;
       continue;
