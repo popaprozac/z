@@ -23188,12 +23188,13 @@ function lowerExpressionExpected(
         if (parameterNames.length != signature.parameterTypes.length) {
           throw "native callable closure lost its parameter shape";
         }
-        // An async block is a lifted frame function the closure awaits
-        // (see collectLiftedOperations); a synchronous one runs in place.
+        // An async block, or an async expression body that propagates with
+        // `try`, is a lifted frame function the closure awaits (see
+        // collectLiftedOperations); a synchronous one runs in place.
         const bodyStart = output.length;
         let liftedAwait = false;
         let liftedBody: usize = 0;
-        if (bodyKind == "block" && closureAsynchronous) {
+        if (asyncClosureBodyRunsAsFrame(tree, index)) {
           liftedBody = try lowerLiftedOperationAwait(program, importedTypes, tree, index, inout output);
           liftedAwait = true;
         }
@@ -26528,17 +26529,41 @@ function liftedClosureDeclaration(
   in forwarded: Array<Parameter>,
   in name: String
 ): FunctionDeclaration {
-  const sourceStatements = copy tree.nodes[closure].statements;
+  const declaredResult = tree.nodes[closure].labels[0].copyBytes(0, tree.nodes[closure].labels[0].byteLength);
+  let resultName = declaredResult.byteLength > 0 ? copy declaredResult : "void";
+  let errorName = copy tree.nodes[closure].labels[1];
+  // The checked closure type supplies what the literal leaves unwritten: an
+  // undeclared result is the inferred worker handle's (Task<T, E>), and an
+  // undeclared error the expected function type's.
+  if (declaredResult.byteLength == 0 || tree.nodes[closure].labels[1].byteLength == 0) {
+    for (const resolution of evidence.expressionResolutions) {
+      if (resolution.offset != tree.nodes[closure].offset) continue;
+      match (nativeFunctionSignature(resolution.typeName)) {
+        some(signature) => {
+          if (declaredResult.byteLength == 0) resultName = copy signature.returnType;
+          if (tree.nodes[closure].labels[1].byteLength == 0) errorName = copy signature.errorType;
+        }
+        none => {}
+      }
+    }
+  }
+  let body = extractStatementArena(arena, tree.nodes[closure].statements);
+  // An expression body runs as `{ return <body>; }` (asyncClosureBodyRunsAsFrame).
+  if (tree.nodes[closure].labels[2] == "expression") {
+    let returned = copy tree;
+    returned.root = closureExpressionBody(tree, closure);
+    const returnArena = closureReturnArena(arena, returned, resultName != "void");
+    body = extractStatementArena(returnArena, Array<usize>(returnArena.nodes.length - 1));
+  }
   // An empty body has no first statement: its frame takes the closure's place.
   let bodyOffset = tree.nodes[closure].offset;
   let bodyLine = tree.nodes[closure].line;
   let bodyColumn = tree.nodes[closure].column;
-  if (sourceStatements.length > 0) {
-    bodyOffset = arena.nodes[sourceStatements[0]].offset;
-    bodyLine = arena.nodes[sourceStatements[0]].line;
-    bodyColumn = arena.nodes[sourceStatements[0]].column;
+  if (body.roots.length > 0) {
+    bodyOffset = body.nodes[body.roots[0]].offset;
+    bodyLine = body.nodes[body.roots[0]].line;
+    bodyColumn = body.nodes[body.roots[0]].column;
   }
-  let body = extractStatementArena(arena, sourceStatements);
   // The body may run off the main executor: its placed blocks hop there.
   const threadNames = mainPlacementThreadNames(program);
   normalizeMainHops(inout body, threadNames);
@@ -26559,22 +26584,6 @@ function liftedClosureDeclaration(
   }
   for (const parameter of forwarded) {
     parameters.push(copy parameter);
-  }
-  const declaredResult = tree.nodes[closure].labels[0].copyBytes(0, tree.nodes[closure].labels[0].byteLength);
-  let resultName = declaredResult.byteLength > 0 ? copy declaredResult : "void";
-  let errorName = copy tree.nodes[closure].labels[1];
-  // An undeclared result is the inferred worker handle's: Task<T, E>.
-  if (declaredResult.byteLength == 0) {
-    for (const resolution of evidence.expressionResolutions) {
-      if (resolution.offset != tree.nodes[closure].offset) continue;
-      match (nativeFunctionSignature(resolution.typeName)) {
-        some(signature) => {
-          resultName = copy signature.returnType;
-          errorName = copy signature.errorType;
-        }
-        none => {}
-      }
-    }
   }
   let errorType = Option<TypeReference>.none;
   if (errorName.byteLength > 0) {
@@ -26675,6 +26684,31 @@ function liftedOperationName(closureOffset: usize): String {
 
 function liftedClosureName(closureOffset: usize): String {
   return `__z_closure_${closureOffset}`;
+}
+
+// An async closure whose body runs as a lifted frame the closure awaits: a
+// block, or an expression body that propagates with `try`, which runs as
+// `{ return <body>; }`. `try await f()` alone passes f's Result on in place.
+function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: usize): boolean {
+  const node = view tree.nodes[closure];
+  if (node.labels.length < 4 || node.labels[3] != "async") return false;
+  if (node.labels[2] == "block") return true;
+  if (node.labels[2] != "expression") return false;
+  const body = closureExpressionBody(tree, closure);
+  if (body >= tree.nodes.length || !expressionTreeContainsTry(tree, body)) return false;
+  const tried = view tree.nodes[body];
+  return !(tried.kind == ExpressionKind.tryExpression && tried.children.length == 1
+    && tree.nodes[tried.children[0]].kind == ExpressionKind.awaitExpression
+    && !expressionTreeContainsTry(tree, tried.children[0]));
+}
+
+// An expression-bodied closure's body: its child after the parameters.
+function closureExpressionBody(in tree: ExpressionTree, closure: usize): usize {
+  let body = tree.nodes.length;
+  for (const child of tree.nodes[closure].children) {
+    if (tree.nodes[child].kind != ExpressionKind.closureParameterExpression) body = child;
+  }
+  return body;
 }
 
 // A lifted operation or closure body: no source call names it.
@@ -26853,8 +26887,9 @@ function liftedOperationCaptures(
   return captures;
 }
 
-// A block-bodied async closure becomes a general frame of its own, as an
-// async worker's body does, and the closure is the await of that frame.
+// A block-bodied async closure, or one whose expression body propagates with
+// `try`, becomes a general frame of its own, as an async worker's body does,
+// and the closure is the await of that frame.
 //
 // `scope.schedule(thread.main, async move (): void => { ... })` runs at most
 // once, so its frame owns the captures. Any other closure value may be called
@@ -26981,8 +27016,7 @@ function collectLiftedTreeClosures(
   while (closure < tree.nodes.length) {
     const node = view tree.nodes[closure];
     closure = closure + 1;
-    if (node.kind != ExpressionKind.closureExpression || node.labels.length < 4 || node.labels[2] != "block"
-      || node.labels[3] != "async") continue;
+    if (node.kind != ExpressionKind.closureExpression || !asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
     const index = closure - 1;
     let once = false;
     for (const candidate of scheduled) { if (candidate == index) once = true; }
