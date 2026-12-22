@@ -9588,6 +9588,30 @@ test("hops from a worker spawned inside a closure scheduled on thread.main nativ
   const run = spawnSync(driver, ["run", program], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "persisted 17\n");
+
+  // The executor is thread.main, through any name the import gives it; any
+  // other argument, or a local that shadows the import, is reported where it
+  // is written, as in Stage 0.
+  const source = readFileSync(program, "utf8");
+  const scheduled = "updates.schedule(thread.main, ";
+  for (const [from, to, column] of [
+    [scheduled, "updates.schedule(5, ", 36],
+    [scheduled, 'updates.schedule("main", ', 36],
+    [scheduled, "updates.schedule(presenter, ", 36],
+    [scheduled, "updates.schedule(presenter.count, ", 46],
+    [scheduled, "updates.schedule(thread.spawn, ", 43],
+    ["  const control = ", "  const thread = 1; const control = ", 61],
+  ] as const) {
+    assert.ok(source.includes(from), from);
+    writeFileSync(program, source.replace(from, to));
+    const check = spawnSync(driver, ["check", program], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${to}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(`${program}:32:${column}: error[Z0710]: TaskScope.schedule currently requires thread.main`),
+      `${to}: ${check.stderr}`);
+  }
+  writeFileSync(program, source.replace("import { thread }", "import { thread as threads }").replaceAll("thread.", "threads."));
+  const aliased = spawnSync(driver, ["check", program], { encoding: "utf8" });
+  assert.equal(aliased.status, 0, aliased.stderr);
 }, 300_000);
 
 test("runs work a worker's scope schedules on thread.main on main natively", () => {
