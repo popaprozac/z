@@ -3176,6 +3176,36 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(valueResultsRun.status, 0, valueResultsRun.stderr);
   assert.equal(valueResultsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hello 12.5 primary true 0.5 3 2 b\n21\n");
+  // `attempt` and `try` through each kind of throwing function value, including
+  // a local given a function that cannot fail. Stage 0 requires the exact type.
+  const valueCallsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-value-calls.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(valueCallsRun.status, 0, valueCallsRun.stderr);
+  assert.equal(valueCallsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "local strict 1", "local failed too big 6", "widened lenient 2", "assigned failed too big 7",
+    "parameter strict 3", "parameter lenient 8", "field strict 4", "field failed too big 9",
+    "this strict 5", "this failed too big 10", "element failed too big 11", "element lenient 12",
+    "closure closure 1", "closure failed closure 13", "captured lenient 14",
+    "try propagated strict 2", "try failed too big 15", "try widened propagated lenient 16",
+    "async fetched 3", "async failed fetch 17", "async try awaited fetched 4", "async try failed fetch 18", "",
+  ].join("\n"));
+  // A function value that cannot fail takes no `attempt` or `try`; one held
+  // as a throwing type takes one of them.
+  for (const [name, body, expected] of [
+    ["attempt-plain-value", "function f(g: (code: i32) => i32): void { const r = attempt g(1); }",
+      "2:53: error: attempt requires a throwing function call"],
+    ["try-plain-value", "function f(g: (code: i32) => i32): i32 throws A { return try g(1); }",
+      "2:58: error: try requires a throwing function call"],
+    ["call-widened-value", "function q(): void {} function f(): void { const h: () => void throws A = q; h(); }",
+      "2:79: error: throwing call requires `attempt` or `try`"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, ["enum A { a }", body, "enum B { b }", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // Only the error effect may be added: no other function type conversion.
   for (const [name, body, expected] of [
     ["widen-other-error", "function f(g: () => void throws A): void { const h: () => void throws B = g; }",
