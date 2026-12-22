@@ -3,12 +3,18 @@ import { scheduler } from "std/async";
 
 // An async closure given where `async () => T throws E` is expected takes
 // that error type, as a synchronous closure does: a body that cannot fail
-// returns its value as success. Stored, in a field, or as an element, and
-// beside named async functions that throw.
+// returns its value as success, and `try` propagates inside the body, a
+// block or an expression. Stored, in a field, or as an element, and beside
+// named async functions that throw.
 enum Problem { bad }
 
 struct Job {
   work: async () => i32 throws Problem;
+}
+
+function check(ok: boolean): i32 throws Problem {
+  if (!ok) throw Problem.bad;
+  return 4;
 }
 
 async function fetch(id: i32): i32 {
@@ -63,6 +69,16 @@ async function main(): i32 {
   await runVoid(async () => await settle());
   await runVoid(async () => console.log("void now"));
   await runVoid(async () => await scheduler.yield());
+  await run("block", async move (): i32 => {
+    const id = try check(true);
+    return await fetch(id);
+  });
+  await run("block-thrown", async move (): i32 => {
+    const id = try check(false);
+    return await fetch(id);
+  });
+  await run("tried", async move () => try check(true));
+  await run("tried-thrown", async move () => try check(false));
   await run("named", seven);
   await run("named-thrown", refuse);
   await run("relayed-thrown", async () => try await refuse());
@@ -75,7 +91,11 @@ async function main(): i32 {
   }
   const job = Job({ work: async () => await fetch(7) });
   await run("field", job.work);
-  const works = Array<async () => i32 throws Problem>(async () => await fetch(8));
+  const works = Array<async () => i32 throws Problem>(async () => await fetch(8), async move (): i32 => {
+    const id = try check(false);
+    return id;
+  });
   await run("element", works[0]);
+  await run("element-thrown", works[1]);
   return 0;
 }
