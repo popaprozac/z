@@ -4932,9 +4932,7 @@ function. A `try` in a closure inside the scope belongs to
 that body, and an attempted scope inside another catches its own failures.
 The enclosing function needs no error type of its own, and a `try` outside
 the scope still propagates to it. Only the native compiler implements the
-attempted form. In it, `for try await` inside an attempted scope is `Z1000`,
-and a `try await` nested in a larger expression (`select try await f()`) has
-the frame's existing limit: bind its value first.
+attempted form. In it, `for try await` inside an attempted scope is `Z1000`.
 
 Code performing long synchronous chunks inside an async task can cooperate
 with its current executor explicitly:

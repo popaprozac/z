@@ -32529,12 +32529,11 @@ function lowerStatementWithResult(
         some(syntax) => {
           try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context,
             index, false, syntax, inout expressions, inout statements, inout selectPreludes);
-          // A loop value's `select try f();` propagates as any `try` does:
-          // the call runs ahead, and a failure leaves the function.
-          if (context.scopeSelectExit.byteLength > 0) {
-            try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
-              true, inout expressions, inout statements, inout selectPreludes);
-          }
+          // `select try f();` propagates as any `try` does: the call runs
+          // ahead, and a failure leaves the function, or fails an attempted
+          // scope.
+          try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
+            true, inout expressions, inout statements, inout selectPreludes);
           try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
             false, syntax, inout expressions, inout statements, inout selectPreludes);
         }
