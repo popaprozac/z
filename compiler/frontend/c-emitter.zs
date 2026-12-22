@@ -18262,7 +18262,48 @@ function appendCallableOwnerHelpers(
             2
           );
           output.append("    task->cancelled = true; task->completed = true; return;\n  }\n");
-          if (closureAttemptAwait) {
+          // A closure typed by an expected `throws E` may fail where the call
+          // it awaits cannot: that call's result is the closure's success.
+          let awaitedResult = LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
+          let awaitedTyped = false;
+          for (const childType of program.functionTypes) {
+            if (childType.name != awaited.value || !childType.asynchronous) continue;
+            awaitedResult = copy childType.returnType;
+            awaitedTyped = true;
+          }
+          if (!awaitedTyped) throw "native async closure lost the result type of the call it awaits";
+          const wrapsSuccess = functionType.returnType.kind != LoweredTypeKind.voidType
+            && (awaitedResult.kind != functionType.returnType.kind
+              || awaitedResult.name != functionType.returnType.name);
+          if (wrapsSuccess) {
+            match (loweredResultVariantPayload(program, functionType.returnType, "failure")) {
+              some(_) => {}
+              none => throw "native async closure result does not match the call it awaits";
+            }
+            const result = copy functionType.returnType.name;
+            output.append("  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
+            match (loweredResultVariantPayload(program, functionType.returnType, "success")) {
+              some(payload) => {
+                if (payload.kind != awaitedResult.kind || payload.name != awaitedResult.name) {
+                  throw "native async closure result does not match the call it awaits";
+                }
+                const successType = try cType(payload);
+                output.append(`  if (frame->child.take_result == NULL) abort();\n  ${successType} _z_closure_success;\n`);
+                output.append("  frame->child.take_result(frame->child.task, &_z_closure_success);\n");
+                output.append(`  frame->result = (Z_${result}){.tag = Z_${result}Tag_success, .payload = { .success = _z_closure_success }};\n`);
+              }
+              none => {
+                if (awaitedResult.kind != LoweredTypeKind.voidType) {
+                  throw "native async closure result does not match the call it awaits";
+                }
+                output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+                output.append(`  frame->result = (Z_${result}){.tag = Z_${result}Tag_success};\n`);
+              }
+            }
+            if (resultNeedsDeinit) {
+              output.append("  frame->live_result = true;\n");
+            }
+          } else if (closureAttemptAwait) {
             output.append("  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
             if (resultNeedsDeinit) {
               output.append("  frame->live_result = true;\n");
@@ -19258,8 +19299,22 @@ function appendCallableOwnerHelpers(
             captureLabelStart,
             "environment"
           );
-          if (functionType.returnType.kind != LoweredTypeKind.voidType) {
+          // A closure typed by an expected `throws E` succeeds with its
+          // body's value, as a synchronous one does.
+          const immediateThrows = expression.kind == LoweredExpressionKind.closureValue
+            && expression.labels.length > 2 && expression.labels[2] == "throwing";
+          let immediateVoid = false;
+          if (immediateThrows) {
+            match (loweredResultVariantPayload(program, functionType.returnType, "success")) {
+              some(_) => {}
+              none => immediateVoid = true;
+            }
+          }
+          if (functionType.returnType.kind != LoweredTypeKind.voidType && !immediateVoid) {
             output.append("  frame->result = ");
+            if (immediateThrows) {
+              output.append(`(${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success, .payload = { .success = `);
+            }
           } else output.append("  ");
           if (expression.kind == LoweredExpressionKind.directFunctionValue) {
             appendCBindingName(inout output, expression.value);
@@ -19277,7 +19332,11 @@ function appendCallableOwnerHelpers(
           } else {
             try appendExpression(inout output, owner, expression.children[0]);
           }
+          if (immediateThrows && !immediateVoid) output.append(" } }");
           output.append(";\n");
+          if (immediateVoid) {
+            output.append(`  frame->result = (${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success };\n`);
+          }
           appendCallableCaptureLiveMacroUndefs(
             inout output,
             program,

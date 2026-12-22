@@ -3176,6 +3176,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(valueResultsRun.status, 0, valueResultsRun.stderr);
   assert.equal(valueResultsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hello 12.5 primary true 0.5 3 2 b\n21\n");
+  // An async closure given where `async () => T throws E` is expected takes
+  // that error type: a body that cannot fail succeeds with its value (once an
+  // abort at run time, or C that clang rejected).
+  const asyncExpectedThrowsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-closure-expected-throws.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncExpectedThrowsRun.status, 0, asyncExpectedThrowsRun.stderr);
+  assert.equal(asyncExpectedThrowsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "awaited 6", "unmoved 8", "typed 10", "immediate 9", "hi zapp", "void done", "void now", "void done", "void done",
+    "named 7", "named-thrown failed", "relayed-thrown failed", "stored 12", "direct 12", "field 14", "element 16", "",
+  ].join("\n"));
   // Only the error effect may be added: no other function type conversion.
   for (const [name, body, expected] of [
     ["widen-other-error", "function f(g: () => void throws A): void { const h: () => void throws B = g; }",
