@@ -6,6 +6,7 @@ import { show, showFlag } from "./format.zs";
 import { show as again } from "./relay.zs";
 import { Holder, Signal, Square, deep, measured, shallow, show as same, tag, unbounded, viaClosure } from "./generic.zs";
 import { runValues } from "./values.zs";
+import { runOnMain, runQualified } from "./qualified.zs";
 
 struct Box<T> { value: T; }
 struct Pair<A, B> { first: A; second: B; }
@@ -178,5 +179,7 @@ async function main(): i32 {
   const fetchedValue = await fetchName("value");
   console.log(`${parsedText} ${fetchedValue}`);
   runValues();
+  runQualified();
+  console.log(`${runOnMain()}`);
   return 0;
 }

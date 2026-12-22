@@ -11634,8 +11634,19 @@ test("checks and runs overloaded functions through the standalone native driver"
     "8 name value",
     "int 1 text assigned int 3 text returned int 2 text field text set int 4/8",
     "float/3 text x text fed int 7 int 7",
+    "plain 1 plain 2 emit int 3 emit int 2 emit text r plain 4 emit int 5 emit text h emit int 6 emit text f",
+    "6 14 private text d plain 6 local 7",
+    "101",
     "",
   ].join("\n"));
+  // A value read through a namespace calls an `@abi(c)` member's
+  // implementation, which keeps its published C name.
+  const mainEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-overloading/main.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mainEmit.status, 0, mainEmit.stderr);
+  assert.match(mainEmit.stdout, /Z_API int32_t kit_scale_by\(int32_t value, int32_t by\)/);
+  assert.match(mainEmit.stdout, /return __z_c_impl_\d+_scale__O_[0-9a-f]+\(argument0, argument1\);/);
 
   // Members carry a suffix in emitted C; `@abi(c)` members keep their own C
   // names, and a lone exported member keeps the Z name. A value of one calls
@@ -11671,6 +11682,8 @@ test("checks and runs overloaded functions through the standalone native driver"
     "export overload function show(value: i32): String { return `int ${value}`; }",
     "export overload function show(value: String): String { return value; }",
     'overload function hidden(value: i32): String { return "hidden"; }',
+    "@thread(main)",
+    "export function onMain(value: i32): i32 { return value; }",
     "",
   ].join("\n"));
   const errors: [string, string[]][] = [
@@ -11762,6 +11775,22 @@ test("checks and runs overloaded functions through the standalone native driver"
       + "function main(): i32 {\n  return each(size);\n}",
       [':6:10: error[Z0803]: call to "each" is ambiguous', ":3:10: note: each(f: (x: i32) => i32)",
         "help: give argument 1 a function type first, by storing it in a typed constant"]],
+    // Through a namespace, a set's value is chosen as it is by name, and a
+    // `@thread(main)` function is a value only on thread.main.
+    ['import formats from "./overloading-set.zs";\nfunction main(): i32 {\n  const f = formats.show;\n  return 0;\n}',
+      [':3:21: error[Z0803]: "formats.show" has 2 overloads; give the value a function type',
+        "overloading-set.zs:1:17: note: show(value: i32): String", "overloading-set.zs:2:17: note: show(value: String): String",
+        "help: a closure can call the overload you mean, as in (value) => formats.show(value)"]],
+    ['import formats from "./overloading-set.zs";\nfunction main(): i32 {\n  const f: (x: f64) => String = formats.show;\n  return 0;\n}',
+      [':3:41: error[Z0803]: no overload of "formats.show" has type (x: f64) => String']],
+    ['import formats from "./overloading-set.zs";\n'
+      + "overload function each(f: (x: i32) => String): i32 { return 1; }\noverload function each(f: (x: String) => String): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return each(formats.show);\n}",
+      [':5:10: error[Z0803]: call to "each" is ambiguous',
+        "help: give argument 1 a function type first, by storing it in a typed constant"]],
+    ['import formats from "./overloading-set.zs";\nfunction helper(): i32 {\n  const f = formats.onMain;\n  return 0;\n}\n'
+      + "function main(): i32 { return helper(); }",
+      [':3:21: error[Z0711]: function value "formats.onMain" requires thread.main executor context']],
     // A module cannot add a member to an imported set or see a private one.
     ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
       [":1:10: error[Z0603]: duplicate module binding show"]],
