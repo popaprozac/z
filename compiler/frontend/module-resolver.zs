@@ -17799,6 +17799,25 @@ function inferStatement(
         const inferredFunctionType = nativeFunctionDisplayType(inferred);
         if (inferredFunctionType.byteLength == 0) {
           stored = type.name.copyBytes(0, type.name.byteLength);
+        } else {
+          // A function value that cannot fail, given a type that adds
+          // `throws E`, is held as that type, so calls through it may fail.
+          match (nativeFunctionSignature(inferred)) {
+            some(held) => {
+              const declaredType = transparentTypeName(modules, moduleIndex, type.name);
+              match (nativeFunctionSignature(declaredType)) {
+                some(declared) => {
+                  if (held.errorType.byteLength == 0 && declared.errorType.byteLength > 0) {
+                    let widened = copy held;
+                    widened.errorType = copy declared.errorType;
+                    stored = nativeFunctionTypeName(widened);
+                  }
+                }
+                none => {}
+              }
+            }
+            none => {}
+          }
         }
       }
       none => {}
