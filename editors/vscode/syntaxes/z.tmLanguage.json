@@ -850,6 +850,15 @@
         "name": "storage.modifier.override.z",
         "match": "\\boverride(?=\\s+(?:function|async|static)\\b)"
       }, {
+        "name": "storage.modifier.overload.z",
+        "match": "\\boverload(?=\\s+(?:function|async|inline|cold)\\b)"
+      }, {
+        "name": "storage.modifier.placement.z",
+        "match": "\\b(?:inline|cold)(?=\\s+function\\b)"
+      }, {
+        "name": "keyword.control.dispatch.z",
+        "match": "\\bdispatch(?=\\s+while\\b)"
+      }, {
         "name": "keyword.control.inheritance.z",
         "match": "\\bextends(?=\\s+[A-Za-z_][A-Za-z0-9_]*(?:\\.|\\s|$))"
       }, {
