@@ -86,6 +86,8 @@ Currently structured codes include:
 | `Z0702` | async call is missing `await` or `task` |
 | `Z0703` | `task` or `async scope` is outside its required structured context |
 | `Z0704` | borrowed storage could remain live in a task or across suspension |
+| `Z0710` | executor, task-scope, or channel operation outside its supported shape, such as a `TaskScope.schedule` executor other than `thread.main` or a unique `Receiver.receive` that is not awaited directly |
+| `Z0711` | main-isolated function, method, field, or type used where code is not known to run on `thread.main`, or a hop to `thread.main` outside an async function |
 | `Z0801` | malformed, unmatched, or conflicting foreign API contract metadata |
 | `Z0802` | native declaration is unavailable for the explicit project deployment target |
 | `Z0803` | no unique best overload exists for a call, or no member of an overloaded function read as a value has the function type it needs |
