@@ -280,19 +280,23 @@ export function validateOverloadSets(
   let moduleIndex: usize = 0;
   while (moduleIndex < modules.length && moduleIndex < parsed.length) {
     const symbols = view modules[moduleIndex].symbols;
-    let later: usize = 0;
-    while (later < symbols.length) {
-      let laterSignature = Option<ModuleFunctionSignature>.none;
-      if (symbols[later].kind == ModuleSymbolKind.functionSymbol && symbols[later].overloaded) {
-        laterSignature = copy symbols[later].functionSignature;
-      }
-      let earlier: usize = 0;
-      while (earlier < later) {
-        if (
-          symbols[earlier].kind == ModuleSymbolKind.functionSymbol
-          && symbols[earlier].overloaded
-          && symbols[earlier].name == symbols[later].name
-        ) {
+    // Only overload members can collide, so compare them with each other
+    // rather than every pair of symbols: a module importing a large C header
+    // holds tens of thousands of symbols and usually no overloads.
+    let members = Array<usize>();
+    let index: usize = 0;
+    while (index < symbols.length) {
+      if (symbols[index].kind == ModuleSymbolKind.functionSymbol && symbols[index].overloaded) members.push(index);
+      index = index + 1;
+    }
+    let laterPosition: usize = 0;
+    while (laterPosition < members.length) {
+      const later = members[laterPosition];
+      const laterSignature = copy symbols[later].functionSignature;
+      let earlierPosition: usize = 0;
+      while (earlierPosition < laterPosition) {
+        const earlier = members[earlierPosition];
+        if (symbols[earlier].name == symbols[later].name) {
           match (in symbols[earlier].functionSignature) {
             some(earlierSignature) => match (in laterSignature) {
               some(laterMember) => match (membersCollision(modules, moduleIndex, earlierSignature, laterMember)) {
@@ -325,9 +329,9 @@ export function validateOverloadSets(
             none => {}
           }
         }
-        earlier = earlier + 1;
+        earlierPosition = earlierPosition + 1;
       }
-      later = later + 1;
+      laterPosition = laterPosition + 1;
     }
     try requireDistinctCExportNames(parsed[moduleIndex]);
     moduleIndex = moduleIndex + 1;
