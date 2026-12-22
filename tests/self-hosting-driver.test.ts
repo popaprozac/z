@@ -1785,6 +1785,36 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "work failed\nran 1\nlabel refused\nlabel done\nnegative -3\ndoubled 8\n");
   }
+  // A generic instance's Result of a stored async closure owns its payload
+  // when the instance's T does: as the last await, the tail-await frame
+  // guards it (once an internal compiler error for each such T), and inside
+  // an `if` the general frame releases it (once leaked). Each payload is
+  // released once, under the sanitizers. Stage 0 refuses the escaping
+  // closures.
+  const genericTailProgram = resolve(directory, "generic-tail-await-cleanup");
+  const genericTailBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-generic-tail-await-cleanup/main.zs"), genericTailProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericTailBuild.status, 0, genericTailBuild.stderr);
+  const sanitizedGenericTail = resolve(directory, "generic-tail-await-cleanup-sanitized");
+  const sanitizedGenericTailBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${genericTailProgram}.c`, "-o", sanitizedGenericTail,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedGenericTailBuild.status, 0, sanitizedGenericTailBuild.stderr);
+  for (const program of [genericTailProgram, sanitizedGenericTail]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "value", "refused text 2", "value", "value", "released box 4", "refused box 5", "value", "value",
+      "settled", "settled", "released box 9", "settled",
+      "settled in if", "released box 11", "settled in if",
+      "plain 13", "refused plain 14",
+      "ran", "ran", "released box 16", "refused box 17",
+      "ran by runner", "ran by runner", "released box 19", "",
+    ].join("\n"));
+  }
   // A block-bodied async closure in a local with a written type: uses of the
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.
