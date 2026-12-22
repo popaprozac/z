@@ -7613,7 +7613,8 @@ function selectFunctionOverload(
     if (literals[differing] == "closure") {
       error.help = "annotate the closure's parameter types";
     } else if (argumentTypes[differing].byteLength == 0
-      && tree.nodes[argumentNodes[differing]].kind == ExpressionKind.identifierExpression) {
+      && (tree.nodes[argumentNodes[differing]].kind == ExpressionKind.identifierExpression
+        || tree.nodes[argumentNodes[differing]].kind == ExpressionKind.memberExpression)) {
       // A name with no type of its own: an overload set, read as a value.
       error.help = `give argument ${differing + 1} a function type first, by storing it in a typed constant`;
     } else if (literals[differing].byteLength > 0) {
@@ -7709,8 +7710,10 @@ function selectOverloadValue(
     const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
     message = `no overload of "${spelled}" has type ${wanted}`;
   }
+  // The node is at the name itself, also in `util.log`.
+  const named = identifierLookupName(tree.nodes[index].value);
   let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-    message, line, column, spelled.byteLength);
+    message, line, column, named.byteLength);
   error.notes = move notes;
   error.help = `a closure can call the overload you mean, as in (value) => ${spelled}(value)`;
   throw error;
@@ -9823,6 +9826,57 @@ function callableSymbolTypeName(
   return Option<String>.none;
 }
 
+// A function named by `index` read as a value, bare or through a namespace
+// (`util.plain`): its function type, with an overload set's member chosen by
+// the expected type. None when the name is not a function.
+function inferFunctionValueType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in spelled: String,
+  inout evidence: ModuleSemanticEvidence
+): Option<String> throws ModuleResolveError {
+  const offset = tree.nodes[index].offset;
+  match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
+    some(found) => {
+      let location = ModuleSymbolLocation({ moduleIndex: found.moduleIndex, symbolIndex: found.symbolIndex });
+      if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
+        location = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, found, spelled);
+        evidence.overloadValueChoices.set(offset, location.symbolIndex);
+      }
+      match (callableSymbolTypeName(modules, moduleIndex, location)) {
+        some(callableType) => {
+          match (nativeFunctionSignature(callableType)) {
+            some(signature) => {
+              const requiredExecutor = signature.threadContract
+                == "thread.main"
+                ? "thread.main"
+                : "";
+              try requireMainExecutorContext(
+                module,
+                tree,
+                index,
+                bindings,
+                requiredExecutor,
+                `function value "${spelled}"`
+              );
+            }
+            none => {}
+          }
+          evidence.functionValueReads.add(offset);
+          return Option.some(move callableType);
+        }
+        none => {}
+      }
+    }
+    none => {}
+  }
+  return Option<String>.none;
+}
+
 function effectiveCollectionMethodSignature(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -10503,38 +10557,10 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
-    match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
-      some(found) => {
-        let location = ModuleSymbolLocation({ moduleIndex: found.moduleIndex, symbolIndex: found.symbolIndex });
-        if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
-          location = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, found, lookup);
-          evidence.overloadValueChoices.set(node.offset, location.symbolIndex);
-        }
-        match (callableSymbolTypeName(modules, moduleIndex, location)) {
-          some(callableType) => {
-            match (nativeFunctionSignature(callableType)) {
-              some(signature) => {
-                const requiredExecutor = signature.threadContract
-                  == "thread.main"
-                  ? "thread.main"
-                  : "";
-                try requireMainExecutorContext(
-                  module,
-                  tree,
-                  index,
-                  bindings,
-                  requiredExecutor,
-                  `function value "${lookup}"`
-                );
-              }
-              none => {}
-            }
-            evidence.functionValueReads.add(node.offset);
-            return move callableType;
-          }
-          none => {}
-        }
-      }
+    const functionValue = try inferFunctionValueType(module, modules, moduleIndex, tree, index, bindings, lookup,
+      inout evidence);
+    match (functionValue) {
+      some(callableType) => return callableType;
       none => {}
     }
     // `const e = expect;`: a std/test import is called where it is named,
@@ -11472,6 +11498,22 @@ function inferExpressionNodeKind(
         );
       }
       none => {}
+    }
+    // `util.plain` read as a value, unless a local shadows the namespace.
+    let root = children[0];
+    while (tree.nodes[root].kind == ExpressionKind.memberExpression && tree.nodes[root].children.length == 1) {
+      root = tree.nodes[root].children[0];
+    }
+    const rootName = identifierLookupName(tree.nodes[root].value);
+    const rootBinding = valueBindingType(bindings, rootName);
+    if (tree.nodes[root].kind == ExpressionKind.identifierExpression && rootBinding.byteLength == 0) {
+      const spelled = typeExpressionName(tree, index);
+      const functionValue = try inferFunctionValueType(module, modules, moduleIndex, tree, index, bindings,
+        spelled, inout evidence);
+      match (functionValue) {
+        some(callableType) => return callableType;
+        none => {}
+      }
     }
     const receiverType = try inferExpressionNodeType(
       module,

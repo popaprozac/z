@@ -223,44 +223,72 @@ export function callableSymbolLocation(
       0,
       tree.nodes[receiverIndex].value.byteLength
     );
-    const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespace);
-    if (
-      symbolIndex < modules[moduleIndex].symbols.length
-      && modules[moduleIndex].symbols[symbolIndex].kind
-        == ModuleSymbolKind.namespaceSymbol
+    return namespaceFunctionLocation(modules, moduleIndex, namespace, memberName);
+  }
+  return Option<ModuleSymbolLocation>.none;
+}
+
+// A function name as lowering spells it: `plain`, or `util.plain` through a
+// namespace import.
+export function callableNameLocation(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in spelled: String
+): Option<ModuleSymbolLocation> {
+  let dot: usize = 0;
+  while (dot < spelled.byteLength && spelled.byteAt(dot) != 46) {
+    dot = dot + 1;
+  }
+  if (dot == spelled.byteLength) return callableIdentifierLocation(modules, moduleIndex, spelled);
+  const namespace = spelled.copyBytes(0, dot);
+  const member = spelled.copyBytes(dot + 1, spelled.byteLength);
+  const memberName = identifierLookupName(member);
+  return namespaceFunctionLocation(modules, moduleIndex, namespace, memberName);
+}
+
+function namespaceFunctionLocation(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in namespace: String,
+  in memberName: String
+): Option<ModuleSymbolLocation> {
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespace);
+  if (
+    symbolIndex < modules[moduleIndex].symbols.length
+    && modules[moduleIndex].symbols[symbolIndex].kind
+      == ModuleSymbolKind.namespaceSymbol
+  ) {
+    return match (
+      in modules[moduleIndex].symbols[symbolIndex].targetModule
     ) {
-      return match (
-        in modules[moduleIndex].symbols[symbolIndex].targetModule
-      ) {
-        some(target) => visibleFunctionLocation(
-          modules,
-          target,
-          moduleIndex,
-          memberName
+      some(target) => visibleFunctionLocation(
+        modules,
+        target,
+        moduleIndex,
+        memberName
+      );
+      none => {
+        const qualified = `${namespace}.${memberName}`;
+        const foreignIndex = moduleSymbolIndex(
+          modules[moduleIndex],
+          qualified
         );
-        none => {
-          const qualified = `${namespace}.${memberName}`;
-          const foreignIndex = moduleSymbolIndex(
-            modules[moduleIndex],
-            qualified
-          );
-          if (
-            foreignIndex < modules[moduleIndex].symbols.length
-            && modules[moduleIndex].symbols[foreignIndex].kind
-              == ModuleSymbolKind.importedSymbol
-          ) return match (
-            in modules[moduleIndex].symbols[foreignIndex].functionSignature
-          ) {
-            some(_) => Option<ModuleSymbolLocation>.some(ModuleSymbolLocation({
-              moduleIndex,
-              symbolIndex: foreignIndex,
-            }));
-            none => Option<ModuleSymbolLocation>.none;
-          };
-          return Option<ModuleSymbolLocation>.none;
-        }
-      };
-    }
+        if (
+          foreignIndex < modules[moduleIndex].symbols.length
+          && modules[moduleIndex].symbols[foreignIndex].kind
+            == ModuleSymbolKind.importedSymbol
+        ) return match (
+          in modules[moduleIndex].symbols[foreignIndex].functionSignature
+        ) {
+          some(_) => Option<ModuleSymbolLocation>.some(ModuleSymbolLocation({
+            moduleIndex,
+            symbolIndex: foreignIndex,
+          }));
+          none => Option<ModuleSymbolLocation>.none;
+        };
+        return Option<ModuleSymbolLocation>.none;
+      }
+    };
   }
   return Option<ModuleSymbolLocation>.none;
 }

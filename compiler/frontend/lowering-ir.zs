@@ -99,7 +99,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -23078,7 +23078,8 @@ function lowerExpressionExpected(
   // named function keeps its own callable helper, which the emitter makes
   // return the function's result as success. The checker says which names
   // are functions: a closure's parameter is a local lowering cannot type.
-  const namedFunction = tree.nodes[index].kind == ExpressionKind.identifierExpression
+  const namedFunction = (tree.nodes[index].kind == ExpressionKind.identifierExpression
+    || tree.nodes[index].kind == ExpressionKind.memberExpression)
     && evidence.functionValueReads.has(tree.nodes[index].offset);
   if (
     expectedCallableIdentity.byteLength > 0
@@ -23104,7 +23105,7 @@ function lowerExpressionExpected(
   // the callable wrapper; parsing an unavailable alias is unnecessary.
   if (
     expectedCallableIdentity.byteLength > 0
-    && tree.nodes[index].kind == ExpressionKind.identifierExpression
+    && (namedFunction || tree.nodes[index].kind == ExpressionKind.identifierExpression)
   ) {
     if (!namedFunction) {
       const local = try lowerExpression(
@@ -23118,10 +23119,12 @@ function lowerExpressionExpected(
         Array<String>()
       );
     }
+    // Named as written, `util.plain` too; the call-target rewrite resolves it.
+    const spelled = typeExpressionName(tree, index);
     const callable = pushExpression(
       inout output,
       LoweredExpressionKind.directFunctionValue,
-      tree.nodes[index].value,
+      spelled,
       Array<usize>(),
       Array<String>(move expectedCallableIdentity)
     );
@@ -37807,7 +37810,7 @@ function rewriteCheckedFunctionCallTargets(
         some(value) => value;
         none => throw "native named callable lost its source module";
       };
-      const location = match (callableIdentifierLocation(graph.modules, owner,
+      const location = match (callableNameLocation(graph.modules, owner,
         functions[functionIndex].expressions[expressionIndex].value)) {
         some(value) => value;
         none => throw "native named callable lost its checked declaration";
