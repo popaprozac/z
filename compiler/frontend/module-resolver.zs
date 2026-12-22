@@ -6017,13 +6017,19 @@ function requireNamespaceMember(
         if (memberIndex < modules[target].symbols.length && modules[target].symbols[memberIndex].overloaded) {
           candidate = 0;
         }
+        let packageOnly = false;
         while (candidate < modules[target].symbols.length) {
           const member = view modules[target].symbols[candidate];
           if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
+          if (member.name == memberName && member.packageVisible) packageOnly = true;
           if (!modules[target].symbols[memberIndex].overloaded) break;
           candidate = candidate + 1;
         }
         if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
+        // Worded as a selective import of it is.
+        if (packageOnly) throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "", module.path,
+          `declaration ${memberName} is internal to its package`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
         throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
           `module "${namespaceName}" has no export "${memberName}"`,
           tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);

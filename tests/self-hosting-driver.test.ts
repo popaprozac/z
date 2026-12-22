@@ -5744,6 +5744,18 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     externalInternalCheck.stderr,
     /packageAnswer.*internal to its package/,
   );
+  // Through a namespace, a call or a read says the same at the member.
+  for (const [line, column, name] of [
+    ["function main(): i32 { return internals.packageAnswer().value; }", 41, "packageAnswer"],
+    ["function main(): i32 { return internals.PACKAGE_BONUS; }", 41, "PACKAGE_BONUS"],
+  ] as const) {
+    writeFileSync(resolve(internalApplication, "main.zs"), `import internals from "framework/internals";\n${line}\n`);
+    const namespacedInternalCheck = spawnSync(driver, ["check", internalApplication], { encoding: "utf8" });
+    assert.equal(namespacedInternalCheck.status, 1, namespacedInternalCheck.stderr);
+    assert.ok(namespacedInternalCheck.stderr.includes(
+      `main.zs:2:${column}: error: declaration ${name} is internal to its package`,
+    ), namespacedInternalCheck.stderr);
+  }
 }, 300_000);
 
 test("validates generated dispatch and foreign declaration streams through the standalone native driver", () => {
