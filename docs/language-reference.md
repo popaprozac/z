@@ -2534,6 +2534,34 @@ function-typed parameter with the same parameter count, and annotated
 parameter types count as the argument's types. Its body is checked only
 against the chosen member.
 
+Inside a generic function, a generic type's methods, or a closure in either,
+a call's member is chosen once, when the generic body is checked. Its type
+parameters are opaque there: a `T` argument matches a generic member's type
+parameter when `T`'s bounds satisfy that parameter's bounds, and no other
+parameter type, such as `i32`. Every instance of the body calls the member
+chosen there, even where its concrete types would choose another:
+
+```z
+struct Signal<T> { value: T; }
+
+overload function read<T>(s: Signal<T>): T { return s.value; }
+overload function read<T>(value: T): T { return value; }
+
+function show<T>(x: T): T {
+  return read(x);  // read<T>(value: T): an opaque T is not a Signal
+}
+
+const flag = Signal<boolean>({ value: true });
+show(true);   // true
+show(flag);   // the Signal itself, unchanged
+read(flag);   // true: outside generic code, read<T>(s: Signal<T>) is chosen
+```
+
+So the body means one thing for every instance, and an ambiguous call, or one
+that no member accepts, is `Z0803` where the generic body is checked, whether
+or not anything instantiates it. Arguments whose types are concrete inside the
+body, as in `describe(3)`, choose as they do anywhere else.
+
 Importing or re-exporting a name brings its whole set, and each member keeps
 its own visibility, so an importer sees the exported members. A module cannot
 add members to an imported set: declaring a function with an imported
@@ -2548,8 +2576,6 @@ Not supported:
 
 - `overload` on methods, static methods, constructors, and trait
   requirements;
-- calling an overloaded function inside a generic function or a generic
-  type's methods (`Z0803`);
 - an overloaded function used as a value, without a call (`Z0803`);
 - an overloaded `main`, `z.json` `target.runtime.initialize`, or `.zbuild.json`
   adapter `export`.
