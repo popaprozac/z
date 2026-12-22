@@ -1,4 +1,4 @@
-import { NativeValueBinding } from "./semantic-flow-state.zs";
+import { NativeValueBinding, valueBindingType } from "./semantic-flow-state.zs";
 import {
   identifierLookupName,
 } from "./semantic-expression-ownership.zs";
@@ -462,9 +462,17 @@ export function recordCallResolution(
   in errorType: String,
   inout evidence: ModuleSemanticEvidence
 ): void {
+  // Lowering reads the type arguments by position: the receiver's first, then
+  // the callee's own as declared. Inference binds them in the order the
+  // expected result and the arguments settle them, which can differ.
   let typeParameters = Array<String>();
   let typeArguments = Array<String>();
   for (const substitution of substitutions) {
+    let own = false;
+    for (const typeParameter of signature.typeParameters) {
+      if (typeParameter == substitution.name) own = true;
+    }
+    if (own) continue;
     typeParameters.push(substitution.name.copyBytes(
       0,
       substitution.name.byteLength
@@ -473,6 +481,12 @@ export function recordCallResolution(
       0,
       substitution.typeName.byteLength
     ));
+  }
+  for (const typeParameter of signature.typeParameters) {
+    const typeArgument = valueBindingType(substitutions, typeParameter);
+    if (typeArgument.byteLength == 0) continue;
+    typeParameters.push(typeParameter.copyBytes(0, typeParameter.byteLength));
+    typeArguments.push(typeArgument);
   }
   let parameterModes = Array<String>();
   let parameterTypes = Array<String>();

@@ -3726,6 +3726,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A closure's signature infers a literal's or a call's type parameters
     // natively; Stage 0 refuses both.
     ["native-closure-generic-inference", "closure! 42 wrapped 40 15\n"],
+    // A call whose expected result settles a type parameter before its
+    // arguments settle the others: functions, methods, generic classes'
+    // methods, and static methods, nested four deep, the caller's type
+    // parameters named like the callee's or not (native specialized the
+    // callee with its type arguments in the order inference found them).
+    ["native-generic-inferred-order", "got 3 20 deep true 8 method 4 static 5 true started 8\n"],
     // A list closed by `)` or `>` takes a trailing comma natively; Stage 0
     // refuses it outside literals, imports, patterns, and enums.
     ["native-trailing-comma", "7 2 7 2 9 3 5 12\n"],
