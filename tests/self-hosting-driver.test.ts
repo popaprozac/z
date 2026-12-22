@@ -3858,6 +3858,20 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ].join("\n"));
   const goodImportsCheck = spawnSync(driver, ["check", goodImports], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(goodImportsCheck.status, 0, goodImportsCheck.stderr);
+  // The facade's console is std/console's, under any local name.
+  const facade = resolve(directory, "standard-facade.zs");
+  writeFileSync(facade, [
+    'import { console as logging } from "std";',
+    "function main(): i32 {",
+    '  logging.log("facade");',
+    "  logging.log(`${4 + 3}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const facadeRun = spawnSync(driver, ["run", facade], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(facadeRun.status, 0, facadeRun.stderr);
+  assert.equal(facadeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "facade\n7\n");
   // Re-exports (native only): `export { name as alias } from "module";`
   // passes another module's declaration through as itself, by selective
   // import, namespace, chain, and package entry, and binds nothing where it
@@ -11814,6 +11828,8 @@ test("checks and runs overloaded functions through the standalone native driver"
       ['import console from "std/console";', "const f: (message: String) => void = console.log;", ":3:48", "console.log",
         "help: call it in a closure, as in (message) => console.log(message)"],
       ['import console from "std/console";', "const f = console.log;", ":3:21", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import { console } from "std";', "const f = console.log;", ":3:21", "console.log",
         "help: call it in a closure, as in (message) => console.log(message)"],
       ['import fs from "std/fs";', "const f = fs.readText;", ":3:16", "fs.readText",
         "help: call it in a closure, as in (value) => try fs.readText(value)"],

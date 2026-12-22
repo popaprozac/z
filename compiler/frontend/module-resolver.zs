@@ -111,7 +111,7 @@ import {
   collectionHasCapacity,
   throwingGeneratorHandleType,
 } from "./semantic-intrinsics.zs";
-import { NativeStandardCallShape, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
+import { NativeStandardCallShape, namespaceHeader, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
 import {
   substituteConstructorDeclaration,
   substituteDeinitDeclaration,
@@ -6007,35 +6007,38 @@ function requireNamespaceMember(
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return;
   const symbol = view modules[moduleIndex].symbols[symbolIndex];
-  if (symbol.kind != ModuleSymbolKind.namespaceSymbol || symbol.foreignHeader.byteLength > 0) return;
-  match (in symbol.targetModule) {
-    some(target) => {
-      const memberIndex = moduleSymbolIndex(modules[target], memberName);
-      // An overload set is visible when any of its members is.
-      let candidate = memberIndex;
-      if (memberIndex < modules[target].symbols.length && modules[target].symbols[memberIndex].overloaded) {
-        candidate = 0;
+  if (symbol.foreignHeader.byteLength > 0) return;
+  if (symbol.kind == ModuleSymbolKind.namespaceSymbol) {
+    match (in symbol.targetModule) {
+      some(target) => {
+        const memberIndex = moduleSymbolIndex(modules[target], memberName);
+        // An overload set is visible when any of its members is.
+        let candidate = memberIndex;
+        if (memberIndex < modules[target].symbols.length && modules[target].symbols[memberIndex].overloaded) {
+          candidate = 0;
+        }
+        while (candidate < modules[target].symbols.length) {
+          const member = view modules[target].symbols[candidate];
+          if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
+          if (!modules[target].symbols[memberIndex].overloaded) break;
+          candidate = candidate + 1;
+        }
+        if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
+        throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
+          `module "${namespaceName}" has no export "${memberName}"`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
       }
-      while (candidate < modules[target].symbols.length) {
-        const member = view modules[target].symbols[candidate];
-        if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
-        if (!modules[target].symbols[memberIndex].overloaded) break;
-        candidate = candidate + 1;
-      }
-      if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
-      throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
-        `module "${namespaceName}" has no export "${memberName}"`,
-        tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+      none => {}
     }
-    none => {}
   }
+  const header = namespaceHeader(module.program, namespaceName);
   let standardModule = "";
-  if (symbol.importedName == "std/fs") standardModule = "fs";
-  if (symbol.importedName == "std/process") standardModule = "process";
-  if (symbol.importedName == "std/embed") standardModule = "embed";
-  if (symbol.importedName == "std/math") standardModule = "math";
-  if (symbol.importedName == "std/console") standardModule = "console";
-  if (symbol.importedName == "std/io") standardModule = "io";
+  if (header == "std/fs") standardModule = "fs";
+  if (header == "std/process") standardModule = "process";
+  if (header == "std/embed") standardModule = "embed";
+  if (header == "std/math") standardModule = "math";
+  if (header == "std/console") standardModule = "console";
+  if (header == "std/io") standardModule = "io";
   if (standardModule.byteLength == 0) return;
   // One f64 argument fits every name these modules have.
   match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
