@@ -86,7 +86,16 @@ import {
   recordForeignCallFacts,
   recordObjCCallFacts,
   recordCallResolution,
+  symbolVisibleToModule,
 } from "./semantic-evidence.zs";
+import {
+  overloadArgumentRank,
+  overloadBoundsSuperset,
+  overloadDisplay,
+  overloadMemberName,
+  overloadMoreSpecialized,
+  validateOverloadSets,
+} from "./semantic-overloads.zs";
 import {
   collectionMethodMutates,
   collectionMethodSignature,
@@ -338,6 +347,7 @@ import {
   ModuleObjCRegistrationResolution,
   ModuleResolveError,
   ModuleResolveErrorKind,
+  ModuleResolveNote,
   ModuleSemanticEvidence,
   ModuleSource,
   ModuleStructLiteralResolution,
@@ -629,7 +639,11 @@ function expressionNodeClassAliasIdentity(
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
             some(signature) => {
-              if (signature.classIdentitySource.byteLength > 0) {
+              // An overloaded name does not say which member the call reached.
+              if (
+                signature.classIdentitySource.byteLength > 0
+                && !modules[location.moduleIndex].symbols[location.symbolIndex].overloaded
+              ) {
                 const sourceIndex = moduleSymbolIndex(
                   modules[location.moduleIndex],
                   signature.classIdentitySource
@@ -763,7 +777,8 @@ function recordAggregateClassAliasFields(
             some(signature) => {
               let sourceIndex: usize = 0;
               while (
-                sourceIndex < signature.classIdentityFieldNames.length
+                !modules[location.moduleIndex].symbols[location.symbolIndex].overloaded
+                && sourceIndex < signature.classIdentityFieldNames.length
                 && sourceIndex < signature.classIdentityParameterIndices.length
               ) {
                 const fieldName = view signature.classIdentityFieldNames[sourceIndex];
@@ -7266,6 +7281,348 @@ function inferCxxConstructorCall(
 
 // A call through a function symbol: local, imported, or foreign (with C++
 // overload selection). None when the callee names no callable symbol.
+// One member of an overload set that accepts a call: how well each argument
+// matches it, and what the tie-breaks read.
+struct OverloadCandidate {
+  symbolIndex: usize;
+  ranks: Array<usize>;
+  parameterTypes: Array<String>;
+  generic: boolean;
+  usesDefaults: boolean;
+}
+
+// Set while a call is checked against each member of an overload set: a
+// closure argument is then matched by its shape, and its body is checked once,
+// against the member chosen.
+const overloadTrialBinding: String = "__z_native_overload_trial";
+
+function bindingsInGenericBody(in bindings: Array<NativeValueBinding>): boolean {
+  for (const binding of bindings) {
+    if (stringStartsWith(binding.name, "__z_native_type_parameter:")) return true;
+  }
+  return false;
+}
+
+// What an argument is before any member gives it a context: "integer" or
+// "float" for a numeric literal, "closure" for a closure literal, or "".
+function overloadArgumentLiteral(in tree: ExpressionTree, index: usize): String {
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return "closure";
+  if (!isContextualNumericLiteral(tree, index)) return "";
+  let literal = index;
+  if (tree.nodes[index].kind == ExpressionKind.unaryExpression) literal = tree.nodes[index].children[0];
+  const text = view tree.nodes[literal].value;
+  // 0x, 0b, and 0o literals are integers whatever digits follow.
+  if (text.byteLength > 1 && text.byteAt(0) == 48
+    && (text.byteAt(1) == 120 || text.byteAt(1) == 98 || text.byteAt(1) == 111)) return "integer";
+  let byte: usize = 0;
+  while (byte < text.byteLength) {
+    const code = text.byteAt(byte);
+    if (code == 46 || code == 101 || code == 69) return "float";
+    byte = byte + 1;
+  }
+  return "integer";
+}
+
+function overloadArgumentText(in tree: ExpressionTree, index: usize): String {
+  if (tree.nodes[index].kind == ExpressionKind.unaryExpression) {
+    const operand = tree.nodes[index].children[0];
+    return `${tree.nodes[index].value}${tree.nodes[operand].value}`;
+  }
+  return copy tree.nodes[index].value;
+}
+
+// Whether candidate `first` beats `second`: at least as good a match at every
+// argument and better at one; or, matched equally everywhere, the first
+// tie-break that tells them apart prefers it.
+function overloadCandidateBeats(
+  in modules: Array<ResolvedModule>,
+  owner: usize,
+  in first: OverloadCandidate,
+  in second: OverloadCandidate,
+  argumentCount: usize
+): boolean {
+  let better = false;
+  let argument: usize = 0;
+  while (argument < first.ranks.length && argument < second.ranks.length) {
+    if (first.ranks[argument] > second.ranks[argument]) return false;
+    if (first.ranks[argument] < second.ranks[argument]) better = true;
+    argument = argument + 1;
+  }
+  if (better) return true;
+  if (!first.generic && second.generic) return true;
+  if (first.generic && !second.generic) return false;
+  if (first.generic && second.generic) {
+    const firstSignature = match (in modules[owner].symbols[first.symbolIndex].functionSignature) {
+      some(signature) => copy signature;
+      none => return false;
+    };
+    const secondSignature = match (in modules[owner].symbols[second.symbolIndex].functionSignature) {
+      some(signature) => copy signature;
+      none => return false;
+    };
+    if (overloadMoreSpecialized(modules, owner, firstSignature, secondSignature, argumentCount)) return true;
+    if (overloadMoreSpecialized(modules, owner, secondSignature, firstSignature, argumentCount)) return false;
+    if (overloadBoundsSuperset(modules, owner, firstSignature, secondSignature)) return true;
+    if (overloadBoundsSuperset(modules, owner, secondSignature, firstSignature)) return false;
+  }
+  return !first.usesDefaults && second.usesDefaults;
+}
+
+function overloadNote(
+  in modules: Array<ResolvedModule>,
+  owner: usize,
+  symbolIndex: usize,
+  in message: String
+): ModuleResolveNote {
+  return ModuleResolveNote({
+    path: copy modules[owner].path,
+    line: modules[owner].symbols[symbolIndex].line,
+    column: modules[owner].symbols[symbolIndex].column,
+    length: 1,
+    message: copy message,
+  });
+}
+
+// A Z overload set (`overload function`): the members visible here whose
+// trial check accepts the call as written, less any whose result does not fit
+// the expected type, ranked argument by argument. The member that beats every
+// other is chosen; otherwise the call is Z0803, with a note for each member
+// considered.
+function selectFunctionOverload(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in argumentNodes: Array<usize>,
+  in bindings: Array<NativeValueBinding>,
+  in found: ModuleSymbolLocation
+): ModuleSymbolLocation throws ModuleResolveError {
+  const owner = found.moduleIndex;
+  const name = copy modules[owner].symbols[found.symbolIndex].name;
+  let members = Array<usize>();
+  let symbolIndex: usize = 0;
+  while (symbolIndex < modules[owner].symbols.length) {
+    const symbol = view modules[owner].symbols[symbolIndex];
+    if (
+      symbol.kind == ModuleSymbolKind.functionSymbol
+      && symbol.overloaded
+      && symbol.name == name
+      && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
+    ) members.push(symbolIndex);
+    symbolIndex = symbolIndex + 1;
+  }
+  if (members.length < 2) return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: found.symbolIndex });
+  const line = tree.nodes[calleeIndex].line;
+  const column = tree.nodes[calleeIndex].column;
+  const spelled = tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression
+    ? copy tree.nodes[calleeIndex].value
+    : copy name;
+  if (bindingsInGenericBody(bindings)) {
+    let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+      `overloaded function "${spelled}" cannot be called inside a generic body`, line, column, spelled.byteLength);
+    error.help = "call it from code that is not generic, or call a function that is not overloaded here";
+    throw error;
+  }
+  let literals = Array<String>();
+  let argumentTypes = Array<String>();
+  for (const node of argumentNodes) {
+    const literal = overloadArgumentLiteral(tree, node);
+    let argumentType = "";
+    if (literal.byteLength == 0) {
+      const access = expressionCapabilityAccess(tree, node);
+      if (access.byteLength > 0) {
+        const bindingNode = expressionCapabilityBindingIndex(tree, node);
+        const bindingName = identifierLookupName(tree.nodes[bindingNode].value);
+        argumentType = valueBindingType(bindings, bindingName);
+      } else {
+        let naturalBindings = copyValueBindings(bindings);
+        addValueBinding(inout naturalBindings, overloadTrialBinding, "true");
+        let naturalEvidence = emptySemanticEvidence();
+        const natural = attempt inferExpressionNodeType(module, modules, moduleIndex, arena, tree, node,
+          inout naturalBindings, inout naturalEvidence);
+        match (natural) {
+          success(inferred) => argumentType = inferred;
+          failure(_) => {}
+        }
+      }
+      // A pending call or other checker marker is not a type to compare.
+      if (stringStartsWith(argumentType, "__z_native_") && !stringStartsWith(argumentType, "__z_native_function:")) {
+        argumentType = "";
+      }
+    }
+    literals.push(literal);
+    argumentTypes.push(argumentType);
+  }
+  const expected = contextualExpectedType(bindings, tree, callIndex);
+  let candidates = Array<OverloadCandidate>();
+  let notes = Array<ModuleResolveNote>();
+  // When every member fails the same way, as when an argument is a moved
+  // value, the error is the argument's, not the choice's.
+  let failed = Array<ModuleResolveError>();
+  let sameFailure = true;
+  for (const member of members) {
+    match (in modules[owner].symbols[member].functionSignature) {
+      some(declared) => {
+        const display = overloadDisplay(name, declared);
+        const callable = rebaseModuleFunctionSignature(modules, owner, moduleIndex, declared);
+        let trialBindings = copyValueBindings(bindings);
+        addValueBinding(inout trialBindings, overloadTrialBinding, "true");
+        let trialEvidence = emptySemanticEvidence();
+        const outcome = attempt inferSignatureCallType(
+          module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+          argumentNodes, inout trialBindings, "", "", name, callable,
+          Array<NativeValueBinding>(), owner, member, "function", inout trialEvidence
+        );
+        match (outcome) {
+          success(_) => {
+            let parameterTypes = Array<String>();
+            let returnType = "";
+            for (const resolution of trialEvidence.callResolutions) {
+              if (resolution.offset != tree.nodes[callIndex].offset || resolution.targetSymbolIndex != member) continue;
+              parameterTypes = copy resolution.parameterTypes;
+              returnType = copy resolution.returnType;
+            }
+            let fits = true;
+            if (expected.byteLength > 0 && returnType.byteLength > 0 && !stringStartsWith(expected, "__z_native_")) {
+              match (attempt requireExpressionType(module, modules, moduleIndex, tree, callIndex, expected, returnType)) {
+                success => {}
+                failure(_) => fits = false;
+              }
+            }
+            if (!fits) {
+              const returned = sourceTypeDisplayName(modules, moduleIndex, returnType);
+              const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
+              notes.push(overloadNote(modules, owner, member, `${display} returns ${returned}, but ${wanted} is expected here`));
+            } else {
+              let ranks = Array<usize>();
+              let argument: usize = 0;
+              while (argument < argumentNodes.length) {
+                const parameterType = argument < parameterTypes.length ? copy parameterTypes[argument] : "";
+                ranks.push(overloadArgumentRank(modules, moduleIndex, literals[argument], argumentTypes[argument],
+                  parameterType));
+                argument = argument + 1;
+              }
+              candidates.push(OverloadCandidate({
+                symbolIndex: member,
+                ranks,
+                parameterTypes,
+                generic: declared.typeParameters.length > 0,
+                usesDefaults: argumentNodes.length < declared.parameterTypes.length,
+              }));
+              notes.push(overloadNote(modules, owner, member, display));
+            }
+          }
+          failure(error) => {
+            notes.push(overloadNote(modules, owner, member, `${display}: ${error.message}`));
+            if (failed.length > 0 && (failed[0].message != error.message || failed[0].line != error.line
+              || failed[0].column != error.column)) {
+              sameFailure = false;
+            }
+            failed.push(copy error);
+          }
+        }
+      }
+      none => {}
+    }
+  }
+  if (candidates.length == 0 && sameFailure && failed.length == members.length) throw copy failed[0];
+  if (candidates.length == 0) {
+    let shown = TextBuffer();
+    let argument: usize = 0;
+    while (argument < argumentNodes.length) {
+      if (argument > 0) shown.append(", ");
+      if (literals[argument] == "integer") shown.append("integer literal");
+      else if (literals[argument] == "float") shown.append("float literal");
+      else if (literals[argument] == "closure") shown.append("closure");
+      else if (argumentTypes[argument].byteLength > 0) {
+        shown.append(sourceTypeDisplayName(modules, moduleIndex, argumentTypes[argument]));
+      } else shown.append("_");
+      argument = argument + 1;
+    }
+    const accepted = shown.finish();
+    let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+      `no overload of "${spelled}" accepts (${accepted})`, line, column, spelled.byteLength);
+    error.notes = move notes;
+    throw error;
+  }
+  let chosen = candidates.length;
+  let first: usize = 0;
+  while (first < candidates.length) {
+    let beatsAll = true;
+    let second: usize = 0;
+    while (second < candidates.length) {
+      if (second != first
+        && !overloadCandidateBeats(modules, owner, candidates[first], candidates[second], argumentNodes.length)) {
+        beatsAll = false;
+      }
+      second = second + 1;
+    }
+    if (beatsAll) chosen = first;
+    first = first + 1;
+  }
+  if (chosen < candidates.length) {
+    return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: candidates[chosen].symbolIndex });
+  }
+  // Ambiguous: the members no other member beats.
+  let tied = Array<usize>();
+  first = 0;
+  while (first < candidates.length) {
+    let beaten = false;
+    let second: usize = 0;
+    while (second < candidates.length) {
+      if (second != first
+        && overloadCandidateBeats(modules, owner, candidates[second], candidates[first], argumentNodes.length)) {
+        beaten = true;
+      }
+      second = second + 1;
+    }
+    if (!beaten) tied.push(first);
+    first = first + 1;
+  }
+  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+    `call to "${spelled}" is ambiguous`, line, column, spelled.byteLength);
+  for (const index of tied) {
+    match (in modules[owner].symbols[candidates[index].symbolIndex].functionSignature) {
+      some(signature) => {
+        const display = overloadDisplay(name, signature);
+        error.notes.push(overloadNote(modules, owner, candidates[index].symbolIndex, display));
+      }
+      none => {}
+    }
+  }
+  // The first argument the tied members take as different types.
+  let differing = argumentNodes.length;
+  let argument: usize = 0;
+  while (argument < argumentNodes.length && differing == argumentNodes.length && tied.length > 1) {
+    for (const index of tied) {
+      if (
+        argument < candidates[tied[0]].parameterTypes.length
+        && argument < candidates[index].parameterTypes.length
+        && !equivalentTypes(modules, moduleIndex, candidates[tied[0]].parameterTypes[argument],
+          candidates[index].parameterTypes[argument])
+      ) differing = argument;
+    }
+    argument = argument + 1;
+  }
+  if (differing < argumentNodes.length) {
+    if (literals[differing] == "closure") {
+      error.help = "annotate the closure's parameter types";
+    } else if (literals[differing].byteLength > 0) {
+      const typeName = sourceTypeDisplayName(modules, moduleIndex, candidates[tied[0]].parameterTypes[differing]);
+      const text = overloadArgumentText(tree, argumentNodes[differing]);
+      error.help = argumentNodes.length == 1
+        ? `give the argument a type, for example ${spelled}(${typeName}(${text}))`
+        : `give argument ${differing + 1} a type, for example ${typeName}(${text})`;
+    } else {
+      error.help = `convert argument ${differing + 1} to the parameter type of the overload you mean`;
+    }
+  }
+  throw error;
+}
+
 function inferCallableSymbolCall(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -7287,6 +7644,12 @@ function inferCallableSymbolCall(
       ) {
         const overloadArguments = callArgumentNodes(children);
         location = Option.some(try selectForeignOverload(
+          module, modules, moduleIndex, arena, tree, calleeIndex, index,
+          overloadArguments, bindings, found
+        ));
+      } else if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
+        const overloadArguments = callArgumentNodes(children);
+        location = Option.some(try selectFunctionOverload(
           module, modules, moduleIndex, arena, tree, calleeIndex, index,
           overloadArguments, bindings, found
         ));
@@ -7364,6 +7727,21 @@ function inferCallableSymbolCall(
               modules[location.moduleIndex].symbols[location.symbolIndex],
               inout evidence
             );
+          }
+          // A call to a member of an overload set names the member by its
+          // emitted name, which lowering and generic instances follow.
+          if (modules[location.moduleIndex].symbols[location.symbolIndex].overloaded) {
+            const memberName = overloadMemberName(modules[location.moduleIndex].symbols[location.symbolIndex]);
+            let resolutionIndex: usize = 0;
+            while (resolutionIndex < evidence.callResolutions.length) {
+              if (
+                evidence.callResolutions[resolutionIndex].offset == tree.nodes[index].offset
+                && evidence.callResolutions[resolutionIndex].kind == "function"
+                && evidence.callResolutions[resolutionIndex].targetModuleIndex == location.moduleIndex
+                && evidence.callResolutions[resolutionIndex].targetSymbolIndex == location.symbolIndex
+              ) evidence.callResolutions[resolutionIndex].targetName = copy memberName;
+              resolutionIndex = resolutionIndex + 1;
+            }
           }
           return Option.some(callType);
         }
@@ -9157,7 +9535,8 @@ function recordDefaultArguments(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `${functionName} lost its declaration`, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
   }
-  const declared = view modules[targetModuleIndex].symbols[targetSymbolIndex].name;
+  // A member of an overload set names its helpers with its emitted name.
+  const declared = overloadMemberName(modules[targetModuleIndex].symbols[targetSymbolIndex]);
   let ownerName = "";
   let name = copy declared;
   if (callKind != "function") {
@@ -10028,6 +10407,18 @@ function inferExpressionNodeKind(
             location.symbolIndex
           ].valueType.byteLength
         );
+      }
+      none => {}
+    }
+    match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
+      some(location) => {
+        if (modules[location.moduleIndex].symbols[location.symbolIndex].overloaded) {
+          let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+            `"${lookup}" is an overloaded function and cannot be used as a function value`,
+            node.line, node.column, lookup.byteLength);
+          error.help = `call it, or wrap the call you mean in a closure, as in (value) => ${lookup}(value)`;
+          throw error;
+        }
       }
       none => {}
     }
@@ -12505,6 +12896,22 @@ function inferExpressionNodeKind(
         "a block-bodied closure requires an explicit or contextual return type",
         node.line,
         node.column
+      );
+    }
+    // Choosing among overloads matches a closure by its shape alone; its body
+    // is checked once, against the member chosen. A closure whose result type
+    // only its body can tell is still checked here.
+    if (returnType.byteLength > 0 && valueBindingType(bindings, overloadTrialBinding) == "true") {
+      return nativeClosureFunctionType(
+        tree,
+        index,
+        closureSignature.parameterModes,
+        closureSignature.parameterTypes,
+        returnType,
+        closureSignature.errorType,
+        closureSignature.threadContract,
+        closureSignature.asynchronous,
+        captures.length > 0 && value != "move"
       );
     }
     let closureBindings = copyValueBindings(bindings);
@@ -21024,6 +21431,7 @@ export function resolveParsedModulesWithForeignContracts(
   // Checked native entries retain their body evidence through ordinary module
   // validation; dedicated lowering must not reinterpret them as Z ARC records.
   try validateNativeCLayouts(parsed, modules);
+  try validateOverloadSets(parsed, modules);
   try validateNativeCExports(parsed, modules);
   let index: usize = 0;
   while (index < parsed.length) {
@@ -21070,6 +21478,10 @@ export function resolveModuleDeclarations(
     failure(error) => errors.push(error);
   }
   match (attempt validateNativeCLayouts(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateOverloadSets(parsed, modules)) {
     success => {}
     failure(error) => errors.push(error);
   }

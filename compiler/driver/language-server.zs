@@ -14,7 +14,7 @@ import { Token, TokenKind, keywordKind, tokenize } from "../frontend/lexer.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
 import { normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
-import { moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
+import { functionSymbolIndexAt, moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
 import {
   ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleResolveNote, ModuleSymbol, ModuleSymbolKind,
@@ -1076,7 +1076,16 @@ function callAnswer(
     const symbol = view graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
     if (header.byteLength == 0) header = copy symbol.foreignHeader;
     if (header.byteLength == 0 && resolution.kind != "standard" && resolution.kind != "intrinsic") {
-      match (declaredSymbol(graph, resolution.targetModuleIndex, symbol.name)) {
+      // A member of an overload set is the one the call reached, not the
+      // last declaration of its name.
+      const resolved = symbol.overloaded
+        ? Option.some(SymbolTarget({
+          moduleIndex: resolution.targetModuleIndex,
+          symbolIndex: resolution.targetSymbolIndex,
+          reexport: false,
+        }))
+        : declaredSymbol(graph, resolution.targetModuleIndex, symbol.name);
+      match (resolved) {
         some(target) => {
           const declared = symbolAt(graph, target);
           if (declared.name == word.text) return symbolAnswer(cache, graph, target);
@@ -1131,6 +1140,12 @@ function declaredHereAnswer(in cache: SourceCache, in project: NativeProject, mo
   }
   for (const declaration of program.declarations) {
     if (declaration.name != word.text || declaration.line != word.line || declaration.column > word.column) continue;
+    if (declaration.overloaded) {
+      const member = functionSymbolIndexAt(graph.modules[moduleIndex], declaration.name, declaration.offset);
+      if (member < graph.modules[moduleIndex].symbols.length) {
+        return Option.some(symbolAnswer(cache, graph, SymbolTarget({ moduleIndex, symbolIndex: member, reexport: false })));
+      }
+    }
     match (declaredSymbol(graph, moduleIndex, declaration.name)) {
       some(target) => return Option.some(symbolAnswer(cache, graph, target));
       none => {}

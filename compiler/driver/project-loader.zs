@@ -24,6 +24,7 @@ import {
   ModuleResolveError,
   ModuleResolveErrorKind,
   ModuleSource,
+  codedModuleResolutionError,
   moduleResolutionError,
 } from "../frontend/semantic-model.zs";
 import { NativeForeignModuleContract } from "../frontend/semantic-foreign.zs";
@@ -35,7 +36,7 @@ import {
   readSourceText,
   SourceCache,
 } from "./foreign-project.zs";
-import { applyGeneratedCallAdapters } from "./generated-call-adaptation.zs";
+import { applyGeneratedCallAdapters, requireSingleAdapterExports } from "./generated-call-adaptation.zs";
 import {
   applyGeneratedBuildOverlay,
   loadProjectConfig,
@@ -405,6 +406,7 @@ export function loadCachedProject(
         inout declarationErrors
       );
     }
+    try requireSingleAdapterExports(modules, config);
     const adaptedGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
       modules,
       canonicalEntry,
@@ -554,7 +556,10 @@ export function validateExecutableEntry(
   required: boolean
 ): void throws String {
   match (executableEntryError(project.modules, project.graph.entry, required)) {
-    some(error) => throw `${error.path}:${error.line}:${error.column}: ${error.message}`;
+    some(error) => {
+      const label = error.code.byteLength > 0 ? `error[${error.code}]: ` : "";
+      throw `${error.path}:${error.line}:${error.column}: ${label}${error.message}`;
+    }
     none => {}
   }
 }
@@ -567,6 +572,18 @@ function executableEntryError(
   const path = view modules[entry].path;
   for (const declaration of modules[entry].program.functions) {
     if (declaration.name != "main") continue;
+    // The entry point is found by name, so it has one declaration.
+    if (declaration.overloaded) {
+      return Option.some(codedModuleResolutionError(
+        ModuleResolveErrorKind.typeMismatch,
+        "Z0603",
+        path,
+        "main names an overloaded function",
+        declaration.line,
+        declaration.column,
+        1
+      ));
+    }
     if (
       declaration.parameters.length != 0
       || declaration.returnType.name != "i32"

@@ -23,10 +23,12 @@ import {
   ModuleFunctionSignature,
   ModuleResolveError,
   ModuleResolveErrorKind,
+  ModuleResolveNote,
   ModuleSymbol,
   ModuleSymbolKind,
   ModuleTypeSignature,
   ResolvedModule,
+  codedModuleResolutionError,
   moduleResolutionError,
 } from "./semantic-model.zs";
 import { genericTypeShape } from "./semantic-type-shapes.zs";
@@ -157,7 +159,7 @@ function ownSymbol(in module: ParsedModule, in declaration: Declaration): Module
   let nativeCExport = false;
   if (declaration.kind == DeclarationKind.functionDeclaration) {
     for (const functionDeclaration of module.program.functions) {
-      if (functionDeclaration.name != declaration.name) continue;
+      if (functionDeclaration.name != declaration.name || functionDeclaration.offset != declaration.offset) continue;
       nativeCExport = functionDeclaration.nativeCExport;
     }
   }
@@ -234,6 +236,7 @@ function ownSymbol(in module: ParsedModule, in declaration: Declaration): Module
     offset: declaration.offset,
     line: declaration.line,
     column: declaration.column,
+    overloaded: declaration.overloaded,
   });
 }
 
@@ -445,31 +448,73 @@ function requireAvailableBinding(
   line: usize,
   column: usize
 ): void throws ModuleResolveError {
-  if (occupied.has(name)) throw moduleResolutionError(
+  if (occupied.has(name)) throw codedModuleResolutionError(
     ModuleResolveErrorKind.duplicateBinding,
+    "Z0603",
     path,
     `duplicate module binding ${name}`,
     line,
-    column
+    column,
+    1
   );
   occupied.add(name.copyBytes(0, name.byteLength));
+}
+
+// Functions that share a name are one overload set when each is marked
+// `overload`; any other repeated name is a duplicate.
+function duplicateDeclarationError(
+  in module: ParsedModule,
+  in earlier: Declaration,
+  in declaration: Declaration
+): Option<ModuleResolveError> {
+  const functions = earlier.kind == DeclarationKind.functionDeclaration
+    && declaration.kind == DeclarationKind.functionDeclaration;
+  if (functions && earlier.overloaded && declaration.overloaded) {
+    return Option<ModuleResolveError>.none;
+  }
+  let error = codedModuleResolutionError(
+    ModuleResolveErrorKind.duplicateBinding,
+    "Z0603",
+    module.path,
+    `duplicate module binding ${declaration.name}`,
+    declaration.line,
+    declaration.column,
+    1
+  );
+  error.notes.push(ModuleResolveNote({
+    path: copy module.path,
+    line: earlier.line,
+    column: earlier.column,
+    length: 1,
+    message: `${declaration.name} is also declared here`,
+  }));
+  if (functions) error.help = `mark each declaration of ${declaration.name} with \`overload\``;
+  return Option.some(error);
 }
 
 export function validateModuleBindings(
   in module: ParsedModule
 ): void throws ModuleResolveError {
   let occupied = Set<String>();
-  for (const declaration of module.program.declarations) {
-    if (declaration.kind == DeclarationKind.importDeclaration) continue;
-    const line = declaration.line;
-    const column = declaration.column;
-    try requireAvailableBinding(
-      inout occupied,
-      module.path,
-      declaration.name,
-      line,
-      column
-    );
+  let declarationIndex: usize = 0;
+  while (declarationIndex < module.program.declarations.length) {
+    const declaration = view module.program.declarations[declarationIndex];
+    if (declaration.kind != DeclarationKind.importDeclaration) {
+      if (occupied.has(declaration.name)) {
+        let earlier: usize = 0;
+        while (module.program.declarations[earlier].name != declaration.name
+          || module.program.declarations[earlier].kind == DeclarationKind.importDeclaration) {
+          earlier = earlier + 1;
+        }
+        match (duplicateDeclarationError(module, module.program.declarations[earlier], declaration)) {
+          some(error) => throw error;
+          none => {}
+        }
+      } else {
+        occupied.add(copy declaration.name);
+      }
+    }
+    declarationIndex = declarationIndex + 1;
   }
   // A re-export's name is an export, not a local binding: it must differ
   // from every declaration and from other re-exports, but may match an
@@ -555,6 +600,21 @@ export function reexportSymbolIndex(in module: ResolvedModule, in name: String):
     index = index + 1;
   }
   return module.reexports.length;
+}
+
+// The symbol of the function declared at `offset`: members of an overload
+// set share a name, so the name alone may find another member.
+export function functionSymbolIndexAt(in module: ResolvedModule, in name: String, offset: usize): usize {
+  const named = moduleSymbolIndex(module, name);
+  if (named >= module.symbols.length || !module.symbols[named].overloaded || module.symbols[named].offset == offset) {
+    return named;
+  }
+  let index: usize = 0;
+  while (index < module.symbols.length) {
+    if (module.symbols[index].offset == offset && module.symbols[index].name == name) return index;
+    index = index + 1;
+  }
+  return module.symbols.length;
 }
 
 export function moduleSymbolIndex(in module: ResolvedModule, in name: String): usize {

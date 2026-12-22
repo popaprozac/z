@@ -524,6 +524,9 @@ function validateRuntimeInitializer(
     if (declaration.name != name) continue;
     const path = copy project.modules[entry].path;
     const prefix = `${path}:${declaration.line}:${declaration.column}: error:`;
+    if (declaration.overloaded) {
+      throw `${prefix} z.json target.runtime.initialize names an overloaded function, ${name}`;
+    }
     if (declaration.parameters.length != 0) {
       throw `${prefix} a runtime initializer cannot accept parameters in the first tier`;
     }

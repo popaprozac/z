@@ -84,8 +84,9 @@ export function programFunctionSignature(
   if (declaration.kind != DeclarationKind.functionDeclaration) {
     return Option<ModuleFunctionSignature>.none;
   }
+  // Members of an overload set share a name; the offset names one of them.
   for (const functionDeclaration of program.functions) {
-    if (functionDeclaration.name != declaration.name) continue;
+    if (functionDeclaration.name != declaration.name || functionDeclaration.offset != declaration.offset) continue;
     return Option.some(functionDeclarationSignature(program, functionDeclaration));
   }
   return Option<ModuleFunctionSignature>.none;

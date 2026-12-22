@@ -5,6 +5,7 @@
 // construction is no longer a call-shaped syntax node. Cleanup plans will join
 // this representation when ownership-bearing aggregates land.
 
+import { nameOverloadDeclarations, overloadMemberName, programsDeclareOverloads } from "./semantic-overloads.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
 import { isContextualNumericLiteral, isContextualNumericOperand } from "./semantic-expression-types.zs";
@@ -2907,7 +2908,7 @@ function appendGenericFunctionUse(
         consumerModuleIndex,
         ownerModuleIndex: resolution.targetModuleIndex,
         ownerSymbolIndex: resolution.targetSymbolIndex,
-        name: symbol.name.copyBytes(0, symbol.name.byteLength),
+        name: overloadMemberName(symbol),
         typeParameters: copyStrings(signature.typeParameters),
         typeArguments: move arguments,
         typeArgumentIdentities: move identities,
@@ -37840,9 +37841,11 @@ function rewriteCheckedFunctionCallTargets(
       || targetSymbol >= graph.modules[targetModule].symbols.length
     ) throw "native checked call lost its target module/symbol identity";
     const symbol = view graph.modules[targetModule].symbols[targetSymbol];
+    // A member of an overload set is named by its emitted name throughout.
+    const memberName = overloadMemberName(symbol);
     if (
       symbol.kind != ModuleSymbolKind.functionSymbol
-      || symbol.name != resolution.targetName
+      || memberName != resolution.targetName
     ) throw `native checked call target identity mismatch for ${resolution.targetName}`;
     const target = view functions[functionIndex].expressions[expressionIndex].value;
     const specializedPrefix = `${resolution.targetName}__Function_`;
@@ -37854,13 +37857,13 @@ function rewriteCheckedFunctionCallTargets(
     // from the checked target declaration, never the caller's imports or
     // another same-named function in the output graph.
     const suffix = target.copyBytes(resolution.targetName.byteLength, target.byteLength);
-    let emittedName = copy symbol.name;
+    let emittedName = copy memberName;
     if (symbol.nativeCExport) {
-      emittedName = emittedNativeCExportImplementationName(targetModule, symbol.name);
+      emittedName = emittedNativeCExportImplementationName(targetModule, memberName);
     } else if (functionNeedsNativeNamespace(
-      parsed[targetModule].program, collisionNames, targetModule, graph.entry, symbol.name
+      parsed[targetModule].program, collisionNames, targetModule, graph.entry, memberName
     )) {
-      emittedName = emittedModuleFunctionName(targetModule, symbol.name);
+      emittedName = emittedModuleFunctionName(targetModule, memberName);
     }
     functions[functionIndex].expressions[expressionIndex].value = `${emittedName}${suffix}`;
     expressionIndex = expressionIndex + 1;
@@ -45031,6 +45034,18 @@ function validateGenericDemandExpressions(
 export function checkGenericDemandInstances(
   in parsed: Array<ParsedModule>, in graph: ModuleGraph
 ): void throws ModuleResolveError {
+  if (programsDeclareOverloads(parsed)) {
+    let named = copy parsed;
+    nameOverloadDeclarations(inout named, graph);
+    try checkNamedGenericDemandInstances(named, graph);
+    return;
+  }
+  try checkNamedGenericDemandInstances(parsed, graph);
+}
+
+function checkNamedGenericDemandInstances(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph
+): void throws ModuleResolveError {
   let instances = LoweredGenericInstanceEvidence({
     functions: Array<ModuleSemanticEvidence>(),
     methods: Array<ModuleSemanticEvidence>(),
@@ -45050,7 +45065,21 @@ export function checkGenericDemandInstances(
   try validateGenericDemandExpressions(parsed, graph, demands, inout instances);
 }
 
+// Lowering finds functions by name, so the members of an overload set take
+// their emitted names first (nameOverloadDeclarations). A program without one
+// is lowered as checked.
 function lowerCheckedModules(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph, includeTests: boolean
+): LoweredProgram throws String {
+  if (programsDeclareOverloads(parsed)) {
+    let named = copy parsed;
+    nameOverloadDeclarations(inout named, graph);
+    return try lowerNamedCheckedModules(named, graph, includeTests);
+  }
+  return try lowerNamedCheckedModules(parsed, graph, includeTests);
+}
+
+function lowerNamedCheckedModules(
   in parsed: Array<ParsedModule>, in graph: ModuleGraph, includeTests: boolean
 ): LoweredProgram throws String {
   const demandsOutcome = attempt collectGenericDemands(parsed, graph);

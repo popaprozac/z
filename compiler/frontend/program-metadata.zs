@@ -286,7 +286,10 @@ function appendSymbol(inout output: TextBuffer, in symbol: ModuleSymbol): void {
     some(signature) => appendTypeSignature(inout output, signature);
     none => output.append("null");
   }
-  output.append(`,"location":{"offset":${symbol.offset},"line":${symbol.line},"column":${symbol.column}}}`);
+  output.append(`,"location":{"offset":${symbol.offset},"line":${symbol.line},"column":${symbol.column}}`);
+  // Members of an overload set share a name; each is its own entry.
+  if (symbol.overloaded) output.append(",\"overloaded\":true");
+  output.append("}");
 }
 
 function resolutionTargetsPublicMember(
@@ -652,7 +655,12 @@ function appendCall(
   output.append(",\"kind\":");
   appendQuoted(inout output, resolution.kind);
   output.append(",\"name\":");
-  appendQuoted(inout output, resolution.targetName);
+  // A call to a member of an overload set is checked under the member's
+  // emitted name; metadata names it as declared, and gives the declaration's
+  // offset to tell the members apart.
+  const calledName = targetSymbol.overloaded ? copy targetSymbol.name : copy resolution.targetName;
+  appendQuoted(inout output, calledName);
+  if (targetSymbol.overloaded) output.append(`,"offset":${targetSymbol.offset}`);
   output.append("},\"asynchronous\":");
   appendBoolean(inout output, resolution.asynchronous);
   output.append(",\"receiverMode\":");
