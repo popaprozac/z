@@ -11715,7 +11715,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     "int 1 text assigned int 3 text returned int 2 text field text set int 4/8",
     "float/3 text x text fed int 7 int 7",
     "plain 1 plain 2 emit int 3 emit int 2 emit text r plain 4 emit int 5 emit text h emit int 6 emit text f",
-    "6 14 private text d plain 6 local 7",
+    "6 14 private text d plain 6 local 7 local 8",
     "101",
     "",
   ].join("\n"));
@@ -11762,6 +11762,8 @@ test("checks and runs overloaded functions through the standalone native driver"
     "export overload function show(value: i32): String { return `int ${value}`; }",
     "export overload function show(value: String): String { return value; }",
     'overload function hidden(value: i32): String { return "hidden"; }',
+    "function secret(value: i32): i32 { return value; }",
+    "const quota: i32 = 3;",
     "@thread(main)",
     "export function onMain(value: i32): i32 { return value; }",
     "",
@@ -11871,6 +11873,40 @@ test("checks and runs overloaded functions through the standalone native driver"
     ['import formats from "./overloading-set.zs";\nfunction helper(): i32 {\n  const f = formats.onMain;\n  return 0;\n}\n'
       + "function main(): i32 { return helper(); }",
       [':3:21: error[Z0711]: function value "formats.onMain" requires thread.main executor context']],
+    // A member read or called through a namespace is one its module
+    // exports; a local that shadows the namespace is used as itself.
+    ...([
+      ["  const f: (x: i32) => String = formats.nothing;", ':3:41: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const f = formats.nothing;", ':3:21: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const s = formats.nothing(1);", ':3:21: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const f: (value: i32) => i32 = formats.secret;", ':3:42: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const f = formats.secret;", ':3:21: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const n = formats.quota;", ':3:21: error[Z0602]: module "formats" has no export "quota"'],
+      ["  const n = formats.secret(1);", ':3:21: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const s = formats.hidden(1);", ':3:21: error[Z0602]: module "formats" has no export "hidden"'],
+    ] as const).map(([line, error]): [string, string[]] =>
+      [`import formats from "./overloading-set.zs";\nfunction main(): i32 {\n${line}\n  return 0;\n}`, [error]]),
+    ['import formats from "./overloading-set.zs";\nstruct Box { n: i32; }\nfunction main(): i32 {\n'
+      + "  const formats = Box({ n: 1 });\n  const s = formats.show(1);\n  return 0;\n}",
+      [":5:21: error: type Box has no method show"]],
+    // A call the compiler provides is not a function value.
+    ...([
+      ['import console from "std/console";', "const f: (message: String) => void = console.log;", ":3:48", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import console from "std/console";', "const f = console.log;", ":3:21", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import fs from "std/fs";', "const f = fs.readText;", ":3:16", "fs.readText",
+        "help: call it in a closure, as in (value) => try fs.readText(value)"],
+      ['import process from "std/process";', "const f = process.args;", ":3:21", "process.args",
+        "help: call it in a closure, as in () => process.args()"],
+      ['import io from "std/io";', "const f = io.stdout.write;", ":3:23", "io.stdout.write",
+        "help: call it in a closure, as in (value) => try io.stdout.write(value)"],
+      ['import embed from "std/embed";', "const f = embed.bytes;", ":3:19", "embed.bytes", ""],
+      ['import { thread } from "std/thread";', "const f = thread.spawn;", ":3:20", "thread.spawn", ""],
+    ] as const).map(([header, line, position, spelled, help]): [string, string[]] =>
+      [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`,
+        [`${position}: error[Z0501]: ${spelled} is provided by the compiler and can't be used as a function value`,
+          ...(help ? [help] : [])]]),
     // A module cannot add a member to an imported set or see a private one.
     ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
       [":1:10: error[Z0603]: duplicate module binding show"]],
