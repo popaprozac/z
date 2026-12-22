@@ -5993,7 +5993,8 @@ function inferStandardCallType(
 // A call or read through a namespace import names something its module
 // exports to this one: a symbol of a Z module, or one of the calls the
 // compiler provides for fs, process, embed, math, console, and io, which a
-// read cannot take as a function value.
+// read cannot take as a function value. `thread` and `scheduler` name only
+// their own members.
 function requireNamespaceMember(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6008,6 +6009,15 @@ function requireNamespaceMember(
   if (symbolIndex >= modules[moduleIndex].symbols.length) return;
   const symbol = view modules[moduleIndex].symbols[symbolIndex];
   if (symbol.foreignHeader.byteLength > 0) return;
+  if (importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    if (memberName == "spawn" || memberName == "drainMain" || memberName == "mainWakeDescriptor"
+      || (read && memberName == "main")) return;
+    throw genericCallError(module, tree, calleeIndex, `thread has no method "${memberName}"`);
+  }
+  if (importedStandardType(module, namespaceName, "std/async", "scheduler")) {
+    if (memberName == "yield") return;
+    throw genericCallError(module, tree, calleeIndex, `scheduler has no method "${memberName}"`);
+  }
   if (symbol.kind == ModuleSymbolKind.namespaceSymbol) {
     match (in symbol.targetModule) {
       some(target) => {
@@ -6128,6 +6138,12 @@ function requireNamespaceValueRead(
   const schedulerCall = memberName == "yield" && importedStandardType(module, namespaceName, "std/async", "scheduler");
   if (objcCall || threadCall || schedulerCall) {
     throw providedCallValueError(module, tree, index, `${namespaceName}.${memberName}`, "");
+  }
+  // No value holds an executor: `thread.main` is named where it places work.
+  if (memberName == "main" && importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.main is an executor and can only be named where it places work, as in scope.schedule(${namespaceName}.main, ...)`,
+      tree.nodes[index].line, tree.nodes[index].column, memberName.byteLength);
   }
 }
 

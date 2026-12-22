@@ -11855,6 +11855,18 @@ test("checks and runs overloaded functions through the standalone native driver"
       [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`,
         [`${position}: error[Z0501]: ${spelled} is provided by the compiler and can't be used as a function value`,
           ...(help ? [help] : [])]]),
+    // `thread` and `scheduler` have only their own members, and no value
+    // holds the executor `thread.main`.
+    ...([
+      ['import { thread } from "std/thread";', "const e = thread.main;",
+        ":3:20: error[Z0501]: thread.main is an executor and can only be named where it places work, as in scope.schedule(thread.main, ...)"],
+      ['import { thread } from "std/thread";', "const f = thread.nothing;", ':3:20: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.nothing();", ':3:10: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.main();", ':3:10: error: thread has no method "main"'],
+      ['import { scheduler } from "std/async";', "const r = scheduler.run;", ':3:23: error: scheduler has no method "run"'],
+      ['import { scheduler } from "std/async";', "scheduler.run();", ':3:13: error: scheduler has no method "run"'],
+    ] as const).map(([header, line, error]): [string, string[]] =>
+      [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`, [error]]),
     // A module cannot add a member to an imported set or see a private one.
     ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
       [":1:10: error[Z0603]: duplicate module binding show"]],
