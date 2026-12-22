@@ -20,11 +20,12 @@ function attempted(f: (code: i32) => String throws String): String {
 
 struct Shadow { plain: (code: i32) => String; }
 
-// A local that shadows the namespace is read as itself.
+// A local that shadows the namespace is read and called as itself.
 function shadowed(): String {
   const kit = Shadow({ plain: (code) => `local ${code}` });
   const read = kit.plain;
-  return read(7);
+  const called = kit.plain(8);
+  return `${read(7)} ${called}`;
 }
 
 export function runQualified(): void {
