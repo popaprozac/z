@@ -2562,6 +2562,39 @@ that no member accepts, is `Z0803` where the generic body is checked, whether
 or not anything instantiates it. Arguments whose types are concrete inside the
 body, as in `describe(3)`, choose as they do anywhere else.
 
+A set's name read as a function value, without a call, takes the non-generic
+member whose function type is exactly the type the value must have: in a
+typed `const` or `let`, an assignment, an argument, a return, an array
+element, or a struct field. Nothing converts to that type, so a member that
+cannot fail does not match `throws E` the way a single function does, and a
+generic member never matches, since Z has no generic function values. Inside
+generic code, the member is chosen once, as a call's is.
+
+```z
+overload function log(message: String): void { ... }
+overload function log(code: i32): void { ... }
+
+function register(handler: (code: i32) => void): void { ... }
+
+const write: (message: String) => void = log;  // log(message: String)
+register(log);                                 // log(code: i32)
+```
+
+Without a type to choose by, or when no member has it, the read is `Z0803`,
+with a note at each member:
+
+```text
+main.zs:9:13: error[Z0803]: "log" has 2 overloads; give the value a function type
+main.zs:1:10: note: log(message: String): void
+main.zs:2:10: note: log(code: i32): void
+help: a closure can call the overload you mean, as in (value) => log(value)
+```
+
+When the value has a type that no member has, the error says so, as in
+`no overload of "log" has type (x: f64) => void`. Passed as an argument to an
+overloaded call, the value is tried against each member's parameter type, and
+the members it fits stay viable.
+
 Importing or re-exporting a name brings its whole set, and each member keeps
 its own visibility, so an importer sees the exported members. A module cannot
 add members to an imported set: declaring a function with an imported
@@ -2576,7 +2609,6 @@ Not supported:
 
 - `overload` on methods, static methods, constructors, and trait
   requirements;
-- an overloaded function used as a value, without a call (`Z0803`);
 - an overloaded `main`, `z.json` `target.runtime.initialize`, or `.zbuild.json`
   adapter `export`.
 
