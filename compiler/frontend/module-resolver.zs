@@ -620,7 +620,8 @@ function expressionNodeClassAliasIdentity(
             modules,
             moduleIndex,
             tree,
-            receiver
+            receiver,
+            bindings
           )) {
             some(location) => match (genericTypeShape(
               modules[location.moduleIndex].symbols[location.symbolIndex].valueType
@@ -10623,7 +10624,7 @@ function inferExpressionNodeKind(
       }
       return bindingType;
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(
@@ -11565,7 +11566,7 @@ function inferExpressionNodeKind(
       evidence.targetFactReads.push(tree.nodes[children[0]].offset);
       return "boolean";
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(

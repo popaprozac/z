@@ -363,14 +363,20 @@ function nestedForeignFunctionLocation(
   };
 }
 
+// The module-level value `index` names, bare or through a namespace import.
+// A local in `bindings` with that name, or the namespace's, keeps meaning the
+// local.
 export function foreignValueSymbolLocation(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  index: usize
+  index: usize,
+  in bindings: Array<NativeValueBinding>
 ): Option<ModuleSymbolLocation> {
   if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
     const name = identifierLookupName(tree.nodes[index].value);
+    const shadowing = valueBindingType(bindings, name);
+    if (shadowing.byteLength > 0) return Option<ModuleSymbolLocation>.none;
     const symbolIndex = moduleSymbolIndex(modules[moduleIndex], name);
     if (symbolIndex >= modules[moduleIndex].symbols.length) {
       return Option<ModuleSymbolLocation>.none;
@@ -409,6 +415,8 @@ export function foreignValueSymbolLocation(
       tree.nodes[receiver].kind != ExpressionKind.identifierExpression
     ) return Option<ModuleSymbolLocation>.none;
     const namespace = identifierLookupName(tree.nodes[receiver].value);
+    const shadowing = valueBindingType(bindings, namespace);
+    if (shadowing.byteLength > 0) return Option<ModuleSymbolLocation>.none;
     const member = identifierLookupName(tree.nodes[index].value);
     const namespaceIndex = moduleSymbolIndex(
       modules[moduleIndex],

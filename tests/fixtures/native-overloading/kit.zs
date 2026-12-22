@@ -1,8 +1,11 @@
-// A module whose functions another reads through a namespace import: plain,
-// overloaded, published with `@abi(c)`, `@thread(main)`, and re-exported.
+// A module another reads through a namespace import: functions that are
+// plain, overloaded, published with `@abi(c)`, `@thread(main)`, and
+// re-exported, and a constant.
 export { showFlag as flagText, show as display } from "./format.zs";
 
 export function plain(code: i32): String { return `plain ${code}`; }
+
+export const limit: i32 = 3;
 
 export overload function emit(code: i32): String { return `emit int ${code}`; }
 export overload function emit(text: String): String { return `emit text ${text}`; }

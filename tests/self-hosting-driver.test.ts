@@ -11635,7 +11635,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     "int 1 text assigned int 3 text returned int 2 text field text set int 4/8",
     "float/3 text x text fed int 7 int 7",
     "plain 1 plain 2 emit int 3 emit int 2 emit text r plain 4 emit int 5 emit text h emit int 6 emit text f",
-    "6 14 private text d plain 6 local 7 local 8",
+    "6 14 private text d plain 6 local 7 local 8 9 3",
     "101",
     "",
   ].join("\n"));
