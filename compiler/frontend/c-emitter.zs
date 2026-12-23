@@ -17631,6 +17631,24 @@ function appendDirectCallbackHelpers(
   }
 }
 
+// What a named function that cannot fail returns, when its value has a type
+// that may fail.
+function widenedNamedFunctionResult(
+  in program: LoweredProgram, in expression: LoweredExpression, in functionType: LoweredFunctionType
+): Option<LoweredType> {
+  if (expression.kind != LoweredExpressionKind.directFunctionValue
+    || !stringStartsWith(functionType.returnType.name, "__z_Result_")) return Option<LoweredType>.none;
+  for (const target of program.functions) {
+    if (
+      target.name != expression.value
+      || target.throwsError
+      || target.returnType.name == functionType.returnType.name
+    ) continue;
+    return Option.some(copy target.returnType);
+  }
+  return Option<LoweredType>.none;
+}
+
 function appendCallableOwnerHelpers(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -17660,7 +17678,20 @@ function appendCallableOwnerHelpers(
       if (functionTypeIndex >= program.functionTypes.length) {
         throw `native callable helper could not resolve its function type ${expression.labels[0]}`;
       }
-      const functionType = view program.functionTypes[functionTypeIndex];
+      let functionType = copy program.functionTypes[functionTypeIndex];
+      // An async function that cannot fail, given a type that may, keeps the
+      // frame of its own type; the value starts it through a success task.
+      const widenedResult = widenedNamedFunctionResult(program, expression, functionType);
+      let successStart = "";
+      match (in widenedResult) {
+        some(result) => if (functionType.asynchronous) {
+          functionType.returnType = copy result;
+          let helper = TextBuffer();
+          appendCallableHelperName(inout helper, owner, expressionIndex);
+          successStart = helper.finish();
+        }
+        none => {}
+      }
       const noClosureParameterNames = Array<String>();
       const returnType = try cType(functionType.returnType);
       const parameterLabelStart: usize = 3;
@@ -17753,7 +17784,12 @@ function appendCallableOwnerHelpers(
           appendCBindingName(inout output, expression.value);
           output.append("_start(executor");
           appendYieldFrameArguments(inout output, program, functionType.parameters);
-          output.append(");\n}\nstatic Z_");
+          output.append(");\n}\n");
+          if (successStart.byteLength > 0) {
+            try appendAsyncSuccessTask(inout output, program, functionType.returnType,
+              program.functionTypes[functionTypeIndex], `${successStart}_success`, `${successStart}_start(context`);
+          }
+          output.append("static Z_");
           output.append(functionType.name);
           output.append(" ");
           appendCallableHelperName(inout output, owner, expressionIndex);
@@ -17761,7 +17797,7 @@ function appendCallableOwnerHelpers(
           output.append(functionType.name);
           output.append("){ .start = ");
           appendCallableHelperName(inout output, owner, expressionIndex);
-          output.append("_start };\n}\n\n");
+          output.append(successStart.byteLength > 0 ? "_success_start };\n}\n\n" : "_start };\n}\n\n");
           expressionIndex = expressionIndex + 1;
           continue;
         }
@@ -19465,6 +19501,10 @@ function appendCallableOwnerHelpers(
         } else if (
           expression.kind == LoweredExpressionKind.directFunctionValue
         ) {
+          if (successStart.byteLength > 0) {
+            try appendAsyncSuccessTask(inout output, program, functionType.returnType,
+              program.functionTypes[functionTypeIndex], `${successStart}_success`, `${successStart}_start(context`);
+          }
           output.append("static Z_");
           output.append(functionType.name);
           output.append(" ");
@@ -19473,6 +19513,7 @@ function appendCallableOwnerHelpers(
           output.append(functionType.name);
           output.append("){ .start = ");
           appendCallableHelperName(inout output, owner, expressionIndex);
+          if (successStart.byteLength > 0) output.append("_success");
           output.append("_start, .context = NULL, .retain = NULL, .release = NULL };\n}\n\n");
         } else {
           output.append("Z_INTERNAL_DEFINE_BEGIN Z_INTERNAL const Z_");
@@ -19729,16 +19770,12 @@ function appendCallableOwnerHelpers(
           // is the success (a void call is sequenced before it).
           let addsSuccess = false;
           let voidSuccess = false;
-          if (stringStartsWith(functionType.returnType.name, "__z_Result_")) {
-            for (const target of program.functions) {
-              if (
-                target.name != expression.value
-                || target.throwsError
-                || target.returnType.name == functionType.returnType.name
-              ) continue;
+          match (in widenedResult) {
+            some(result) => {
               addsSuccess = true;
-              voidSuccess = target.returnType.kind == LoweredTypeKind.voidType;
+              voidSuccess = result.kind == LoweredTypeKind.voidType;
             }
+            none => {}
           }
           const successResult = `(${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success`;
           if (voidSuccess) output.append("(");
@@ -29100,7 +29137,10 @@ function functionValueAdapterName(in expression: LoweredExpression): String {
 // A function that cannot fail, held where one that may is expected: the
 // adapter owns the source callable and returns each result as success. One
 // definition serves every conversion between the same two function types.
-function appendFunctionValueAdapters(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+// Async adapters use the executor's queue, so they follow its runtime.
+function appendFunctionValueAdapters(
+  inout output: TextBuffer, in program: LoweredProgram, asynchronous: boolean
+): void throws String {
   let emitted = Array<String>();
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
@@ -29111,7 +29151,7 @@ function appendFunctionValueAdapters(inout output: TextBuffer, in program: Lower
         if (prior == name) seen = true;
       }
       if (seen) continue;
-      try appendFunctionValueAdapter(inout output, program, expression.labels[0], expression.value, name);
+      try appendFunctionValueAdapter(inout output, program, expression.labels[0], expression.value, name, asynchronous);
       emitted.push(name);
     }
   }
@@ -29122,18 +29162,21 @@ function appendFunctionValueAdapter(
   in program: LoweredProgram,
   in source: String,
   in target: String,
-  in name: String
+  in name: String,
+  asynchronous: boolean
 ): void throws String {
-  let sourceVoid = false;
+  let sourceResult = LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
   let sourceFound = false;
   for (const declaration of program.functionTypes) {
     if (declaration.name != source) continue;
     sourceFound = true;
-    sourceVoid = declaration.returnType.kind == LoweredTypeKind.voidType;
+    sourceResult = copy declaration.returnType;
   }
   if (!sourceFound) throw `native function value adapter lost its source type ${source}`;
+  const sourceVoid = sourceResult.kind == LoweredTypeKind.voidType;
   for (const declaration of program.functionTypes) {
     if (declaration.name != target) continue;
+    if (declaration.asynchronous != asynchronous) return;
     const returnType = try cType(declaration.returnType);
     const success = `(${returnType}){ .tag = Z_${declaration.returnType.name}Tag_success`;
     output.append(`typedef struct ${name}_box {\n  size_t _z_refcount;\n  Z_${source} inner;\n} ${name}_box;\n\n`);
@@ -29141,26 +29184,88 @@ function appendFunctionValueAdapter(
     output.append(`static void ${name}_release(void *context) {\n  ${name}_box *adapter = (${name}_box *)context;\n`);
     output.append("  if (__atomic_sub_fetch(&adapter->_z_refcount, 1, __ATOMIC_ACQ_REL) != 0) return;\n");
     output.append(`  Z_${source}_deinit(&adapter->inner);\n  free(adapter);\n}\n\n`);
-    output.append(`static ${returnType} ${name}_call(void *context`);
-    for (const parameter of declaration.parameters) {
-      output.append(", ");
-      try appendCallableParameterDeclaration(inout output, parameter, parameter.name);
+    if (asynchronous) {
+      const startChild = `Z_${source}_start(((${name}_box *)context)->inner`;
+      try appendAsyncSuccessTask(inout output, program, sourceResult, declaration, name, startChild);
+    } else {
+      output.append(`static ${returnType} ${name}_call(void *context`);
+      for (const parameter of declaration.parameters) {
+        output.append(", ");
+        try appendCallableParameterDeclaration(inout output, parameter, parameter.name);
+      }
+      output.append(`) {\n  ${name}_box *adapter = (${name}_box *)context;\n  `);
+      if (sourceVoid) output.append(`Z_${source}_call(adapter->inner`);
+      else output.append(`return ${success}, .payload = { .success = Z_${source}_call(adapter->inner`);
+      for (const parameter of declaration.parameters) {
+        output.append(", ");
+        appendForwardedArgument(inout output, program, parameter);
+      }
+      if (sourceVoid) output.append(`);\n  return ${success} };\n}\n\n`);
+      else output.append(") } };\n}\n\n");
     }
-    output.append(`) {\n  ${name}_box *adapter = (${name}_box *)context;\n  `);
-    if (sourceVoid) output.append(`Z_${source}_call(adapter->inner`);
-    else output.append(`return ${success}, .payload = { .success = Z_${source}_call(adapter->inner`);
-    for (const parameter of declaration.parameters) {
-      output.append(", ");
-      appendForwardedArgument(inout output, program, parameter);
-    }
-    if (sourceVoid) output.append(`);\n  return ${success} };\n}\n\n`);
-    else output.append(") } };\n}\n\n");
     output.append(`static Z_${target} ${name}(Z_${source} inner) {\n  ${name}_box *adapter = (${name}_box *)malloc(sizeof(*adapter));\n`);
     output.append("  if (adapter == NULL) abort();\n  adapter->_z_refcount = 1;\n  adapter->inner = inner;\n");
-    output.append(`  return (Z_${target}){ .call = ${name}_call, .context = adapter, .retain = ${name}_retain, .release = ${name}_release };\n}\n\n`);
+    const entry = asynchronous ? "start" : "call";
+    output.append(`  return (Z_${target}){ .${entry} = ${name}_${entry}, .context = adapter, .retain = ${name}_retain, .release = ${name}_release };\n}\n\n`);
     return;
   }
   throw `native function value adapter lost its target type ${target}`;
+}
+
+// `<name>_start`: starts an async function that cannot fail for a type that
+// may, as a task around the function's own invocation, which `startChild`
+// opens. Its first poll queues the child and its second reports what the child
+// did. The child keeps its arguments, result, and callable alive, so
+// cancelling or destroying this task only forwards.
+function appendAsyncSuccessTask(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in sourceResult: LoweredType,
+  in declaration: LoweredFunctionType,
+  in name: String,
+  in startChild: String
+): void throws String {
+  const returnType = try cType(declaration.returnType);
+  output.append(`typedef struct ${name}_task {\n  Z_AsyncTask task;\n  Z_AsyncInvocation child;\n} ${name}_task;\n\n`);
+  output.append(`static void ${name}_poll(Z_AsyncTask *task) {\n  Z_AsyncTask *child = ((${name}_task *)task)->child.task;\n`);
+  output.append("  if (!child->completed) {\n    if (child->waiter != NULL) abort();\n    child->waiter = task;\n");
+  // Cancelling a child that waits on a timer queues it.
+  output.append("    if (!child->queued) z_stage1_async_enqueue(task->executor, child);\n    return;\n  }\n");
+  output.append("  task->cancelled = child->cancelled;\n  task->completed = true;\n}\n\n");
+  output.append(`static void ${name}_cancel(Z_AsyncTask *task) {\n  z_stage1_async_request_cancel(((${name}_task *)task)->child.task);\n}\n\n`);
+  output.append(`static void ${name}_take_result(Z_AsyncTask *task, void *destination) {\n  const Z_AsyncInvocation invocation = ((${name}_task *)task)->child;\n`);
+  const sourceVoid = sourceResult.kind == LoweredTypeKind.voidType;
+  if (sourceVoid) output.append("  if (invocation.take_result != NULL) invocation.take_result(invocation.task, NULL);\n");
+  else {
+    const resultType = try cType(sourceResult);
+    appendInvocationResultTake(inout output, program, sourceResult, resultType);
+  }
+  // C++ results are constructed in the raw storage a caller gives.
+  if (yieldFrameHoldsCxx(program, declaration.returnType)) {
+    const moved = sourceVoid ? "" : yieldFrameMovedValue(program, sourceResult, "result");
+    output.append(`  ::new (destination) ${returnType}(${returnType}::make_success(${moved}));\n}\n\n`);
+  } else {
+    const payload = sourceVoid ? "" : ", .payload = { .success = result }";
+    output.append(`  *(${returnType} *)destination = (${returnType}){ .tag = Z_${declaration.returnType.name}Tag_success${payload} };\n}\n\n`);
+  }
+  output.append(`static void ${name}_destroy(Z_AsyncTask *task) {\n  ${name}_task *frame = (${name}_task *)task;\n`);
+  output.append("  z_stage1_async_remove_queued(task);\n  frame->child.task->waiter = NULL;\n  z_stage1_async_remove_queued(frame->child.task);\n");
+  output.append("  if (frame->child.destroy != NULL) frame->child.destroy(frame->child.task);\n");
+  output.append("  if (frame->child.release_context != NULL) frame->child.release_context(frame->child.callable_context);\n  free(frame);\n}\n\n");
+  output.append(`static Z_AsyncInvocation ${name}_start(void *context, Z_AsyncExecutor *executor`);
+  for (const parameter of declaration.parameters) {
+    output.append(", ");
+    try appendCallableParameterDeclaration(inout output, parameter, parameter.name);
+  }
+  output.append(`) {\n  ${name}_task *frame = (${name}_task *)calloc(1, sizeof(*frame));\n  if (frame == NULL) abort();\n`);
+  output.append(`  frame->child = ${startChild}, executor`);
+  for (const parameter of declaration.parameters) {
+    output.append(", ");
+    appendForwardedArgument(inout output, program, parameter);
+  }
+  output.append(`);\n  if (frame->child.task == NULL) abort();\n  frame->task.poll = ${name}_poll;\n  frame->task.request_cancel = ${name}_cancel;\n`);
+  output.append("  frame->task.executor = executor;\n  frame->task.completed = frame->child.task->completed;\n");
+  output.append(`  return (Z_AsyncInvocation){ .task = &frame->task, .take_result = ${name}_take_result, .destroy = ${name}_destroy };\n}\n\n`);
 }
 
 // A parameter forwarded to another call: a by-value C++ argument moves (it
@@ -29927,7 +30032,7 @@ function appendTypeDefinitions(
   for (const declaration of program.functionTypes) {
     try appendFunctionTypeHelpers(inout output, program, declaration);
   }
-  try appendFunctionValueAdapters(inout output, program);
+  try appendFunctionValueAdapters(inout output, program, false);
   for (const declaration of program.maps) {
     const keyType = try cType(declaration.keyType);
     const valueType = try cType(declaration.valueType);
@@ -34652,6 +34757,7 @@ function emitLoweredC(
   try appendFormatRuntime(inout output, program);
   appendAsyncCallableRuntime(inout output, program);
   appendTaskScopeRuntime(inout output, program);
+  try appendFunctionValueAdapters(inout output, program, true);
   // A constructor may retain or make a TaskScope field.
   try appendClassConstructors(inout output, program);
   // Callable bodies can pass another closure to a native Objective-C block

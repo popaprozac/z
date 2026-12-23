@@ -68,6 +68,7 @@ import {
   parameterDefaultHelperName,
 } from "./semantic-model.zs";
 import {
+  arrayElementType,
   fixedArrayShape,
   genericTypeShape,
   isIntegerTypeName,
@@ -19416,7 +19417,14 @@ function lowerExpressionNode(
             }
             // Storage transfer is type-directed: primitive elements must not
             // inherit a same-named owner's move flag from another scope.
-            const elementTypeName = receiverType.name.copyBytes(10, receiverType.name.byteLength);
+            let elementTypeName = receiverType.name.copyBytes(10, receiverType.name.byteLength);
+            // A function value that gains an error needs the signature the
+            // element's own spelling gives.
+            const elementSpelling = arrayElementType(receiverTypeName);
+            match (throwingWideningSource(program, importedTypes, evidence, tree, argumentInput, elementSpelling)) {
+              some(_) => elementTypeName = copy elementSpelling;
+              none => {}
+            }
             let argument: usize = 0;
             let traitElement = false;
             match (expectedTraitType(program, importedTypes, elementTypeName)) {
@@ -22620,9 +22628,10 @@ function namesNamespaceMember(
   }
 }
 
-// An identifier that names a function, not a value, stored where a function
-// value of `expectedTypeName` is expected. Only the expected function type
-// can make its callable wrapper.
+// A name that reads a function, not a value, stored where a function value of
+// `expectedTypeName` is expected; or a function value stored where its type
+// gains `throws E`. Only the expected function type can make the callable
+// wrapper, or the adapter.
 function namesFunctionForFunctionType(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22631,13 +22640,18 @@ function namesFunctionForFunctionType(
   input: usize,
   in expectedTypeName: String
 ): boolean {
-  if (tree.nodes[input].kind != ExpressionKind.identifierExpression) return false;
   const expected = attempt lowerModuleTypeName(program, importedTypes, expectedTypeName);
   const callable = match (expected) {
     success(type) => type.kind == LoweredTypeKind.functionType;
     failure(_) => false;
   };
   if (!callable) return false;
+  if (expressionNamesFunction(evidence, tree, input)) return true;
+  match (throwingWideningSource(program, importedTypes, evidence, tree, input, expectedTypeName)) {
+    some(_) => return true;
+    none => {}
+  }
+  if (tree.nodes[input].kind != ExpressionKind.identifierExpression) return false;
   match (namedValueTypeName(
     program,
     evidence,
@@ -22780,9 +22794,9 @@ function lendTraitView(
   return value;
 }
 
-// The signature of a synchronous function that cannot fail, given where the
-// same function type plus `throws E` is expected: the one widening semantic
-// analysis admits between function types.
+// The signature of a function that cannot fail, given where the same function
+// type plus `throws E` is expected: the one widening semantic analysis admits
+// between function types.
 function throwingWideningSource(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22796,7 +22810,7 @@ function throwingWideningSource(
     some(signature) => signature;
     none => return Option<ModuleFunctionSignature>.none;
   };
-  if (expected.errorType.byteLength == 0 || expected.asynchronous) return Option<ModuleFunctionSignature>.none;
+  if (expected.errorType.byteLength == 0) return Option<ModuleFunctionSignature>.none;
   // A call shares its callee's offset; its own result type is the call's.
   const evidenceName = tree.nodes[index].kind == ExpressionKind.callExpression
     ? resolvedCallReturnTypeName(evidence, tree, index)
@@ -22814,7 +22828,9 @@ function throwingWideningSource(
     some(signature) => signature;
     none => return Option<ModuleFunctionSignature>.none;
   };
-  if (actual.errorType.byteLength > 0 || actual.asynchronous) return Option<ModuleFunctionSignature>.none;
+  if (actual.errorType.byteLength > 0 || actual.asynchronous != expected.asynchronous) {
+    return Option<ModuleFunctionSignature>.none;
+  }
   return Option.some(actual);
 }
 
@@ -23127,11 +23143,11 @@ function lowerExpressionExpected(
       );
     }
   }
-  // A synchronous function value that cannot fail, where one that may fail is
-  // expected, is held by an adapter that returns its result as success. A
-  // named function keeps its own callable helper, which the emitter makes
-  // return the function's result as success. The checker says which names
-  // are functions: a closure's parameter is a local lowering cannot type.
+  // A function value that cannot fail, where one that may fail is expected, is
+  // held by an adapter that returns its result as success. A named function
+  // keeps its own callable helper, which the emitter makes return the
+  // function's result as success. The checker says which names are functions:
+  // a closure's parameter is a local lowering cannot type.
   const namedFunction = expressionNamesFunction(evidence, tree, index);
   if (namedFunction && tree.nodes[index].kind == ExpressionKind.argumentReferenceExpression) {
     return try lowerExpressionExpected(program, importedTypes, evidence, tree,

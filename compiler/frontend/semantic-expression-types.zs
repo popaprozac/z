@@ -178,13 +178,15 @@ function nativeFunctionSignaturesCompatible(
               expectedSignature.errorType.byteLength == 0
               && actualSignature.errorType.byteLength > 0
             )
-            // A synchronous function that cannot fail widens to one that
-            // may; lowering adapts it to the Result-returning ABI. An async
-            // callable keeps its exact Task contract.
+            // Only the error effect may be added: a function that cannot fail
+            // widens to one that may, and lowering adapts it. An async
+            // generator returns its stream, not an awaited result to adapt.
+            || expectedSignature.asynchronous != actualSignature.asynchronous
             || (
-              expectedSignature.errorType.byteLength > 0
+              actualSignature.asynchronous
+              && expectedSignature.errorType.byteLength > 0
               && actualSignature.errorType.byteLength == 0
-              && (expectedSignature.asynchronous || actualSignature.asynchronous)
+              && stringStartsWith(actualSignature.returnType, "AsyncGenerator<")
             )
             || (
               expectedSignature.threadContract
