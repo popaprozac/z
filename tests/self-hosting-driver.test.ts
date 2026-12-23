@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, cpSync, realpathSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, lstatSync, realpathSync, symlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   assert,
@@ -2429,6 +2429,211 @@ function countLiveChannels(source: string): string {
     .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
     + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { const long live = __atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED); if (live != 0) { fprintf(stderr, \"%ld channels live at exit\\n\", live); abort(); } }\n";
 }
+
+test("lists and deletes files and directories natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const strict = ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror"];
+  // Everything below is created and deleted in this directory of the test's own.
+  const root = realpathSync(mkdtempSync(resolve(directory, "fs-")));
+  // Native only. The fixture works in the current directory and cleans up.
+  const program = resolve(root, "fixture");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-fs-list-and-delete.zs"), program], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const sanitized = resolve(root, "fixture-sanitized");
+  const sanitizedBuild = spawnSync("clang", [
+    ...strict, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${program}.c`, "-o", sanitized,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+  const work = resolve(root, "work");
+  mkdirSync(work);
+  for (const executable of [program, sanitized]) {
+    const run = spawnSync(executable, [], { cwd: work, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "empty directory: list 0:",
+      "missing path: list failed, delete nothing there, deleteTree nothing there",
+      "path under a file: delete nothing there, deleteTree nothing there",
+      "names in byte order: list 6: .hidden Z.txt b.txt caff.txt café.txt tree",
+      "file: list failed, delete deleted, delete again nothing there",
+      "file: deleteTree deleted",
+      "accented file: delete deleted",
+      "full directory: delete failed, list 2: one top.txt",
+      "empty directory: delete deleted, delete deleted",
+      "tree: deleteTree deleted, exists false, deleteTree again nothing there",
+      "empty path: path cannot be empty",
+      "dot path: path cannot end in . or ..",
+      "dot-dot path: path cannot end in . or ..",
+      "after refusals: list 1: inner",
+      "odd name: deleteTree deleted",
+      "remaining: list 2: .hidden caff.txt",
+      "cleanup: deleteTree deleted, exists false",
+      "",
+    ].join("\n"));
+    assert.deepEqual(readdirSync(work), []);
+  }
+
+  // Links and permissions, set up from here: `tool <function> <path>...`
+  // prints what each call returns or throws.
+  const toolSource = resolve(root, "tool.zs");
+  writeFileSync(toolSource, `import console from "std/console";
+import fs from "std/fs";
+import process from "std/process";
+
+function call(in name: String, in path: String): String throws String {
+  if (name == "delete") return \`\${try fs.delete(path)}\`;
+  if (name == "deleteTree") return \`\${try fs.deleteTree(path)}\`;
+  let text = "";
+  const names = try fs.list(path);
+  for (const entry of names) { text = \`\${text}[\${entry}]\`; }
+  return text;
+}
+
+// A path with a null byte in it can't be given as an argument.
+function nullByte(): String {
+  const bytes = Array<u8>(97, 0, 98);
+  return match (attempt String.fromBytes(bytes)) {
+    success(text) => text;
+    failure(_) => "";
+  };
+}
+
+function main(): i32 {
+  const arguments = process.args();
+  let index: usize = 1;
+  while (index < arguments.length) {
+    const path = arguments[index] == "<null byte>" ? nullByte() : copy arguments[index];
+    match (attempt call(arguments[0], path)) {
+      success(text) => console.log(text);
+      failure(message) => console.log(\`error: \${message}\`);
+    }
+    index = index + 1;
+  }
+  return 0;
+}
+`);
+  const tool = resolve(root, "tool");
+  const toolBuild = spawnSync(driver, ["build", toolSource, tool], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(toolBuild.status, 0, toolBuild.stderr);
+  const sanitizedTool = resolve(root, "tool-sanitized");
+  const sanitizedToolBuild = spawnSync("clang", [
+    ...strict, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${tool}.c`, "-o", sanitizedTool,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedToolBuild.status, 0, sanitizedToolBuild.stderr);
+  for (const executable of [tool, sanitizedTool]) {
+    const area = mkdtempSync(resolve(root, "links-"));
+    const call = (name: string, ...paths: string[]): string[] => {
+      // Relative to the area, so that a mistake here cannot name a path outside it.
+      assert.ok(paths.every((path) => !path.startsWith("/") && !path.includes("..")), paths.join(" "));
+      const run = spawnSync(executable, [name, ...paths], { cwd: area, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 0, run.stderr);
+      return run.stdout.split("\n").slice(0, -1);
+    };
+    const exists = (path: string) => lstatSync(resolve(area, path), { throwIfNoEntry: false }) !== undefined;
+    // A directory outside every tree deleted below, which links point to.
+    const outside = resolve(area, "outside");
+    mkdirSync(resolve(outside, "kept"), { recursive: true });
+    writeFileSync(resolve(outside, "kept/file.txt"), "kept");
+    writeFileSync(resolve(outside, "file.txt"), "kept");
+    const outsideIsKept = () => {
+      assert.deepEqual(readdirSync(outside).sort(), ["file.txt", "kept"]);
+      assert.equal(readFileSync(resolve(outside, "kept/file.txt"), "utf8"), "kept");
+      assert.equal(readFileSync(resolve(outside, "file.txt"), "utf8"), "kept");
+    };
+
+    // In a tree: links out of it by either kind of path, a loop, a dangling
+    // link, and a link to a file go, and nothing they point to does.
+    mkdirSync(resolve(area, "tree/inner"), { recursive: true });
+    writeFileSync(resolve(area, "tree/inner/file.txt"), "gone");
+    symlinkSync(outside, resolve(area, "tree/inner/absolute"));
+    symlinkSync("../../outside", resolve(area, "tree/inner/relative"));
+    symlinkSync("..", resolve(area, "tree/inner/loop"));
+    symlinkSync("self", resolve(area, "tree/self"));
+    symlinkSync("nowhere", resolve(area, "tree/dangling"));
+    symlinkSync("../outside/file.txt", resolve(area, "tree/file-link"));
+    assert.deepEqual(call("list", "tree", "tree/inner/relative"),
+      ["[dangling][file-link][inner][self]", "[file.txt][kept]"]);
+    assert.deepEqual(call("deleteTree", "tree"), ["true"]);
+    assert.equal(exists("tree"), false);
+    outsideIsKept();
+
+    // The path itself names a link, with and without a trailing separator.
+    for (const name of ["delete", "deleteTree"]) {
+      symlinkSync("outside", resolve(area, "directory-link"));
+      symlinkSync("outside", resolve(area, "slashed-link"));
+      symlinkSync("nowhere", resolve(area, "dangling-link"));
+      symlinkSync("loop-link", resolve(area, "loop-link"));
+      assert.deepEqual(call(name, "directory-link", "slashed-link/", "dangling-link", "loop-link", "directory-link"),
+        ["true", "true", "true", "true", "false"], name);
+      assert.deepEqual(readdirSync(area), ["outside"]);
+      outsideIsKept();
+    }
+
+    mkdirSync(resolve(area, "full"));
+    writeFileSync(resolve(area, "full/file.txt"), "kept");
+    assert.deepEqual(call("delete", "full"), ["error: Directory not empty"]);
+    assert.equal(exists("full/file.txt"), true);
+    for (const name of ["list", "delete", "deleteTree"]) {
+      assert.deepEqual(call(name, "<null byte>"), ["error: path contains an embedded null byte"]);
+    }
+    assert.deepEqual(call("deleteTree", ""), ["error: path cannot be empty"]);
+    assert.deepEqual(call("list", "", "full/file.txt"), ["error: No such file or directory", "error: Not a directory"]);
+
+    // Root may write in a read-only directory.
+    if (process.getuid?.() !== 0) {
+      mkdirSync(resolve(area, "locked/inner"), { recursive: true });
+      writeFileSync(resolve(area, "locked/file.txt"), "kept");
+      chmodSync(resolve(area, "locked"), 0o555);
+      try {
+        assert.deepEqual(call("delete", "locked/file.txt", "locked/inner"), ["error: Permission denied", "error: Permission denied"]);
+        assert.deepEqual(call("deleteTree", "locked/inner", "locked"), ["error: Permission denied", "error: Permission denied"]);
+        assert.deepEqual(readdirSync(resolve(area, "locked")).sort(), ["file.txt", "inner"]);
+      } finally {
+        chmodSync(resolve(area, "locked"), 0o755);
+      }
+    }
+  }
+
+  // The check that refuses a filesystem's root, alone in a program that
+  // deletes nothing: no root is ever passed to a function that deletes.
+  const check = /^static [^\n]*\bint z_stage1_fs_is_root\(int directory\) \{\n[^]*?^\}\n/m.exec(readFileSync(`${tool}.c`, "utf8"))?.[0] ?? "";
+  assert.notEqual(check, "");
+  assert.doesNotMatch(check, /unlink|rmdir|remove|rename/);
+  const checkProgram = resolve(root, "root-check");
+  const checkBuild = spawnSync("clang", [...strict, "-", "-o", checkProgram], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    input: `#if !defined(__APPLE__)
+#define _DEFAULT_SOURCE 1
+#endif
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#endif
+${check}
+int main(int count, char **paths) {
+  for (int index = 1; index < count; index += 1) {
+    const int directory = open(paths[index], O_RDONLY | O_DIRECTORY);
+    printf("%s %d\\n", paths[index], directory < 0 ? -2 : z_stage1_fs_is_root(directory));
+    if (directory >= 0) (void)close(directory);
+  }
+  return 0;
+}
+`,
+  });
+  assert.equal(checkBuild.status, 0, checkBuild.stderr);
+  // On macOS `/tmp/..` is `/private`, where the data volume joins the system one.
+  const roots = ["/", "//", "/.", "/..", "/tmp/..", "/dev"];
+  const ordinary = [root, `${root}/`, `${work}/..`, `${work}/.`];
+  const checked = spawnSync(checkProgram, [...roots, ...ordinary], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(checked.stdout, [...roots.map((path) => `${path} 1`), ...ordinary.map((path) => `${path} 0`), ""].join("\n"));
+}, 300_000);
 
 test("awaits channel receives natively", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
