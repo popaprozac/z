@@ -252,6 +252,30 @@ jobs:
           printf 'worker hopped to main\nnested drain returned\nworker got 7\ndelay fired\nhost loop returned\n' > "$RUNNER_TEMP/host-loop-expected.txt"
           grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/host-loop.txt" | diff "$RUNNER_TEMP/host-loop-expected.txt" -
 
+          # Lists and deletes files through each system's own calls, in a
+          # directory the fixture creates and removes.
+          (cd tests/fixtures && timeout 60 "$z" run native-fs-list-and-delete.zs | tr -d '\r' | tee "$RUNNER_TEMP/fs.txt")
+          cat > "$RUNNER_TEMP/fs-expected.txt" <<'EXPECTED'
+          empty directory: list 0:
+          missing path: list failed, delete nothing there, deleteTree nothing there
+          path under a file: delete nothing there, deleteTree nothing there
+          names in byte order: list 6: .hidden Z.txt b.txt caff.txt café.txt tree
+          file: list failed, delete deleted, delete again nothing there
+          file: deleteTree deleted
+          accented file: delete deleted
+          full directory: delete failed, list 2: one top.txt
+          empty directory: delete deleted, delete deleted
+          tree: deleteTree deleted, exists false, deleteTree again nothing there
+          empty path: path cannot be empty
+          dot path: path cannot end in . or ..
+          dot-dot path: path cannot end in . or ..
+          after refusals: list 1: inner
+          odd name: deleteTree deleted
+          remaining: list 2: .hidden caff.txt
+          cleanup: deleteTree deleted, exists false
+          EXPECTED
+          grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/fs.txt" | diff "$RUNNER_TEMP/fs-expected.txt" -
+
           cd examples/interop/c/z-export
           "$z" build .
           clang -std=c11 -Wall -Wextra -Werror -I build consumer.c -L build -lzmath -o build/consumer
