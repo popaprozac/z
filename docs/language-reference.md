@@ -5088,6 +5088,9 @@ request was already made, or the operation has completed.
 `isCancellationRequested` reports whether this control issued a request; it is
 not a completion flag. Dropping a `TaskControl` does not detach or cancel work.
 The owning `TaskScope` still rejects, cancels, and joins safely at its boundary.
+In the native compiler, an operation's bookkeeping is freed when the operation
+finishes, whether or not its control is still held, so the memory of a
+long-lived scope that is never closed follows its live operations.
 In the native compiler a `schedule` call may therefore be a statement of its
 own, discarding the control (`updates.schedule(thread.main, move () => save());`);
 Stage 0 asks for a binding, as for other ownership-bearing values. A control
