@@ -958,12 +958,13 @@ function symbolTypeIdentity(
         }
         // Every header of a program is compiled into one C file, where a name
         // has one definition: two imports reaching one C type name one type,
-        // as in Stage 0. A type with a release keeps it in its identity, so
-        // two declarations that free it differently stay apart.
+        // as in Stage 0. A type with a release keeps it in its identity, and a
+        // shared handle its other reference functions too, so two declarations
+        // that own it differently stay apart.
         const nativeName = signature.foreignCanonicalNativeName.byteLength > 0
           ? copy signature.foreignCanonicalNativeName : copy signature.foreignNativeName;
         if (signature.foreignResourceRelease.byteLength > 0) {
-          return `@foreign:${signature.foreignKind}:${nativeName}:${signature.foreignResourceRelease}`;
+          return `@foreign:${signature.foreignKind}:${nativeName}:${signature.foreignResourceRelease}:${signature.foreignResourceShare}:${signature.foreignResourceSink}`;
         }
         return `@foreign:${signature.foreignKind}:${nativeName}`;
       }

@@ -790,8 +790,10 @@ C record aliases are matched by canonical Clang identity. A resource contract
 on raylib's `Texture` therefore governs signatures spelled `Texture2D` or
 `TextureCubemap`; conflicting alias contracts are rejected. Two header imports
 that reach one C struct, enum, or handle name one type, so a value made through
-one import passes to the other's functions; a record resource whose two
-contracts name different releases stays two types. Resource types have
+one import passes to the other's functions. A record resource or handle stays
+two types unless both contracts name the same `deinit`, `share`, and `sink`
+functions, so a handle that only one of them releases does not pass to the
+other. Resource types have
 no implicit ownership default, and an unclassified producer or parameter is
 withheld from checked Z. A producer return cannot simultaneously be a status
 projection and an `owned`/`borrowed` resource channel; status plus an owned

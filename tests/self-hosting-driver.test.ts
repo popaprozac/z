@@ -3656,7 +3656,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(sharedHeaderArrayRun.status, 0, sharedHeaderArrayRun.stderr);
-  assert.equal(sharedHeaderArrayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "3\n");
+  assert.equal(sharedHeaderArrayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "3 3 9.5\n");
+  // The same for a shared C handle, whose C name follows its type.
+  const sharedHandleRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/handles/main.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedHandleRun.status, 0, sharedHandleRun.stderr);
+  assert.equal(sharedHandleRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "1 1 6 1 11\nlive 0\n");
   // One C record that two imports release differently stays two types.
   const releaseMismatch = resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/release-mismatch/main.zs");
   const releaseMismatchCheck = spawnSync(driver, ["check", releaseMismatch], {
@@ -3664,6 +3670,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(releaseMismatchCheck.status, 1, releaseMismatchCheck.stderr);
   assert.ok(releaseMismatchCheck.stderr.includes(`${releaseMismatch}:8:25: error: expected b.ZRes, found a.ZRes`), releaseMismatchCheck.stderr);
+  // Two that take a reference differently stay two as well, and two overloads
+  // naming one C type through two imports are one overload written twice.
+  for (const [file, message] of [
+    ["handles/share-mismatch.zs", "expected c.ZObject, found a.ZObject"],
+    ["overload-duplicate.zs", "error[Z0603]: overloads of measure can't be told apart: both take (b.ZPoint)"],
+  ]) {
+    const rejected = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity", file!)], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.ok(rejected.stderr.includes(message!), rejected.stderr);
+  }
   // An element of an Array of function values called where it stands
   // (`items[0]()`), and a closure literal given to the Array constructor:
   // Stage 0 says "this expression is not callable".
@@ -9960,15 +9978,15 @@ test("enforces owned foreign handle contracts through the standalone native driv
   );
   assert.match(
     emittedHandleSource,
-    /typedef ZOwnedHandle \* Z_Handle_native_ZOwnedHandle;/,
+    /typedef ZOwnedHandle \* Z_Handle_ZOwnedHandle___z_owned_handle_close__;/,
   );
   assert.match(
     emittedHandleSource,
-    /Z___z_Option_Z_Handle_native_ZOwnedHandle_from_nullable/,
+    /Z___z_Option_Z_Handle_ZOwnedHandle___z_owned_handle_close___from_nullable/,
   );
   assert.match(
     emittedHandleSource,
-    /Z_Handle_native_ZOwnedHandle handle = NULL;/,
+    /Z_Handle_ZOwnedHandle___z_owned_handle_close__ handle = NULL;/,
   );
   assert.match(
     emittedHandleSource,
@@ -10426,11 +10444,11 @@ function main(): i32 {
   );
   assert.match(
     borrowedOnlySource,
-    /typedef ZOwnedHandle \* Z_Handle_native_ZOwnedHandle;/,
+    /typedef ZOwnedHandle \* Z_Handle_ZOwnedHandle__;/,
   );
   assert.doesNotMatch(
     borrowedOnlySource,
-    /Z_Z_Handle_native_ZOwnedHandle_deinit/,
+    /Z_Z_Handle_ZOwnedHandle\w*_deinit/,
   );
 
   writeFileSync(

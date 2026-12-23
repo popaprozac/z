@@ -1,0 +1,10 @@
+declare module "a.h" {
+  export type ZObject {
+    share z_object_ref;
+    deinit z_object_unref;
+  }
+  export function a_make(value: _): _ {
+    owned;
+  }
+  export function a_value(in object: _): _;
+}
