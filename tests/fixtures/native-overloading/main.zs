@@ -71,6 +71,16 @@ overload function apply(f: (x: i32, y: i32) => i32): String { return "two"; }
 overload function each(f: (x: i32) => i32): String { return "i32"; }
 overload function each(f: (x: String) => i32): String { return "String"; }
 
+// A bare `Option.none` fits only an Option parameter, so with T = Option<String>
+// no closure member can take it.
+overload function make<T>(value: T): String { return "value"; }
+overload function make<T>(compute: () => T): String { return "compute"; }
+overload function seed<T>(value: T): String { return "value"; }
+overload function seed<T>(compute: () => T): String { return "compute"; }
+overload function seed<T>(compute: (in previous: Option<T>) => T): String { return "previous"; }
+overload function pick(value: i32): String { return "i32"; }
+overload function pick(value: Option<i32>): String { return "option"; }
+
 // Effects follow the chosen member.
 overload function parse(text: String): i32 throws String {
   if (text == "bad") throw "bad input";
@@ -129,6 +139,7 @@ async function main(): i32 {
   const u = apply((x, y) => x + y);
   const v = each((x: String) => 1);
   console.log(`${q} ${r} ${s} ${t} ${u} ${v}`);
+  console.log(`${make<Option<String>>(Option.none)} ${seed<Option<String>>(Option.none)} ${pick(Option.none)} ${seed(() => 1)}`);
 
   const both = attempt parsed();
   const w = match (both) {

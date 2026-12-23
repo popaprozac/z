@@ -38878,11 +38878,17 @@ function collectIntrinsicEnums(
   }
 }
 
+// Registers the Result enums collected from `first` on: a table already
+// holding the earlier ones passes where it stopped.
 function appendIntrinsicEnumImportedTypes(
   in enums: Array<LoweredEnum>,
+  first: usize,
   inout importedTypes: Array<LoweredImportedType>
 ): void {
-  for (const declaration of enums) {
+  let index = first;
+  while (index < enums.length) {
+    const declaration = view enums[index];
+    index = index + 1;
     if (!stringStartsWith(declaration.name, "__z_Result_")) continue;
     let variants = Array<LoweredVariant>();
     for (const variant of declaration.variants) {
@@ -42847,7 +42853,8 @@ function appendLoweredProgramBody(
   // Result<T, E> lowers to a collision-safe intrinsic enum name. Preserve its
   // variants in the same lookup table as imported/source enums so a local
   // inferred as that emitted identity can still be matched with payloads.
-  appendIntrinsicEnumImportedTypes(enums, inout importedTypes);
+  appendIntrinsicEnumImportedTypes(enums, 0, inout importedTypes);
+  const registeredResultEnums = enums.length;
   for (const declaration of program.enums) {
     const emittedName = privateTypeNeedsMangle(
       privateTypeCollisionNames,
@@ -43192,7 +43199,7 @@ function appendLoweredProgramBody(
       && !hasDeinitializer
       && !hasInitializer
     ) continue;
-    const methodImportedTypes = try genericMethodImportedTypes(
+    let methodImportedTypes = try genericMethodImportedTypes(
       program,
       importedTypes,
       use
@@ -43205,6 +43212,10 @@ function appendLoweredProgramBody(
       try collectInferredInstanceTypes(program, methodImportedTypes, structInstances[useIndex].inferredTypes,
         inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
     }
+    // A Result only instances infer, such as Result<T, E> of a call at this
+    // instance's T, is collected after the module's table was built; cleanup
+    // planning needs it there to see that the Result owns its payload.
+    appendIntrinsicEnumImportedTypes(enums, registeredResultEnums, inout methodImportedTypes);
     match (in aggregate.constructorDeclaration) {
       some(source) => for (const parameter of source.parameters) {
         try collectProgramFunctionTypeName(
@@ -43217,8 +43228,23 @@ function appendLoweredProgramBody(
       }
       none => {}
     }
+    let typedMethodIndex: usize = 0;
     for (const method of aggregate.methods) {
+      const methodPosition = typedMethodIndex;
+      typedMethodIndex = typedMethodIndex + 1;
       if (method.typeParameters.length > 0) continue;
+      // The instance's own check settles what the method's body calls, such
+      // as `await this.load()`, which starts through that callable's type.
+      if (
+        useIndex < structInstances.length
+        && structInstances[useIndex].checked
+        && methodPosition < structInstances[useIndex].methods.length
+      ) {
+        try collectInstanceFunctionTypes(program, methodImportedTypes, method,
+          structInstances[useIndex].methods[methodPosition], structInstances[useIndex].inferredTypes,
+          inout functionTypes);
+        continue;
+      }
       try collectFunctionDeclarationTypes(
         program,
         methodImportedTypes,
@@ -43996,7 +44022,7 @@ function appendDeferredGenericMethod(
       noTypeArguments
     );
   }
-  const methodImportedTypes = try specializedCallableImportedTypes(
+  let methodImportedTypes = try specializedCallableImportedTypes(
     program,
     ownerImportedTypes,
     use.methodTypeParameters,
@@ -44026,6 +44052,9 @@ function appendDeferredGenericMethod(
     );
     try collectInferredInstanceTypes(program, methodImportedTypes, inferredTypes,
       inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+    // The owner's table holds no Result enums: cleanup planning finds the
+    // instance's, such as Result<T, E> at its T, only once they are added.
+    appendIntrinsicEnumImportedTypes(enums, 0, inout methodImportedTypes);
     try collectInstanceFunctionTypes(program, methodImportedTypes, method, evidence, inferredTypes, inout functionTypes);
     const ownerName = semanticMethodOwnerName(
       aggregate.name,
@@ -44109,7 +44138,7 @@ function appendDeferredGenericFunction(
     throw `native generic-function lowering lost ${use.name}`;
   }
   const declaration = view program.functions[declarationIndex];
-  const specializedTypes = try specializedCallableImportedTypes(
+  let specializedTypes = try specializedCallableImportedTypes(
     program,
     importedTypes,
     use.typeParameters,
@@ -44129,6 +44158,9 @@ function appendDeferredGenericFunction(
   );
   try collectInferredInstanceTypes(program, specializedTypes, inferredTypes,
     inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+  // The owner's table holds no Result enums: cleanup planning finds the
+  // instance's, such as Result<T, E> at its T, only once they are added.
+  appendIntrinsicEnumImportedTypes(enums, 0, inout specializedTypes);
   try collectInstanceFunctionTypes(program, specializedTypes, declaration, evidence, inferredTypes, inout functionTypes);
   const suffix = try genericCallableSpecializationSuffix(
     program,

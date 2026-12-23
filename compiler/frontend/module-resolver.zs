@@ -111,7 +111,7 @@ import {
   collectionHasCapacity,
   throwingGeneratorHandleType,
 } from "./semantic-intrinsics.zs";
-import { NativeStandardCallShape, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
+import { NativeStandardCallShape, namespaceHeader, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
 import {
   substituteConstructorDeclaration,
   substituteDeinitDeclaration,
@@ -620,7 +620,8 @@ function expressionNodeClassAliasIdentity(
             modules,
             moduleIndex,
             tree,
-            receiver
+            receiver,
+            bindings
           )) {
             some(location) => match (genericTypeShape(
               modules[location.moduleIndex].symbols[location.symbolIndex].valueType
@@ -635,7 +636,7 @@ function expressionNodeClassAliasIdentity(
             none => {}
           }
         }
-        match (callableSymbolLocation(modules, moduleIndex, tree, callee)) {
+        match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
             some(signature) => {
@@ -771,7 +772,7 @@ function recordAggregateClassAliasFields(
         && tree.nodes[root].children.length > 0
       ) {
         const callee = tree.nodes[root].children[0];
-        match (callableSymbolLocation(modules, moduleIndex, tree, callee)) {
+        match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
             some(signature) => {
@@ -1655,6 +1656,37 @@ function buildsOptionNone(in tree: ExpressionTree, index: usize): boolean {
   const receiver = tree.nodes[index].children[0];
   return typeExpressionName(tree, receiver) == "Option"
     && identifierLookupName(tree.nodes[index].value) == "none";
+}
+
+// A bare `Option.none`, or a `Result` variant read without its type
+// arguments, takes them from the expected type, so it fits only an expected
+// instance of its enum; anywhere else it is a mismatch, as `Option<i32>.none`
+// is. With no expected type it stays untyped for its context to settle.
+function requireBareVariantContext(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in memberName: String,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const enumName = typeExpressionName(tree, tree.nodes[index].children[0]);
+  if (!(enumName == "Option" && memberName == "none") && enumName != "Result") return;
+  if (moduleSymbolIndex(modules[moduleIndex], enumName) < modules[moduleIndex].symbols.length) return;
+  let expected = contextualExpectedType(bindings, tree, index);
+  if (expected.byteLength == 0 || stringStartsWith(expected, "__z_native_")) return;
+  if (stringStartsWith(expected, "view ")) expected = expected.copyBytes(5, expected.byteLength);
+  const target = transparentTypeName(modules, moduleIndex, expected);
+  match (genericTypeShape(target)) {
+    some(shape) => {
+      if (shape.base == enumName) return;
+    }
+    none => {}
+  }
+  const expectedDisplay = sourceTypeDisplayName(modules, moduleIndex, expected);
+  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    `expected ${expectedDisplay}, found ${enumName}`, tree.nodes[index].line, tree.nodes[index].column);
 }
 
 // Whether every owner a view is tied to is an immutable input of the
@@ -5989,9 +6021,11 @@ function inferStandardCallType(
   return result;
 }
 
-// A call through a namespace import names something its module has: a
-// symbol of a Z module, or one of the calls the compiler provides for fs,
-// process, embed, math, and console.
+// A call or read through a namespace import names something its module
+// exports to this one: a symbol of a Z module, or one of the calls the
+// compiler provides for fs, process, embed, math, console, and io, which a
+// read cannot take as a function value. `thread` and `scheduler` name only
+// their own members.
 function requireNamespaceMember(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -5999,34 +6033,155 @@ function requireNamespaceMember(
   in tree: ExpressionTree,
   calleeIndex: usize,
   in namespaceName: String,
-  in memberName: String
+  in memberName: String,
+  read: boolean
 ): void throws ModuleResolveError {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return;
   const symbol = view modules[moduleIndex].symbols[symbolIndex];
-  if (symbol.kind != ModuleSymbolKind.namespaceSymbol || symbol.foreignHeader.byteLength > 0) return;
-  match (in symbol.targetModule) {
-    some(target) => {
-      if (moduleSymbolIndex(modules[target], memberName) < modules[target].symbols.length) return;
-      if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
-      throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
-        `module "${namespaceName}" has no export "${memberName}"`,
-        tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
-    }
-    none => {}
+  if (symbol.foreignHeader.byteLength > 0) return;
+  if (importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    if (memberName == "spawn" || memberName == "drainMain" || memberName == "mainWakeDescriptor"
+      || (read && memberName == "main")) return;
+    throw genericCallError(module, tree, calleeIndex, `thread has no method "${memberName}"`);
   }
+  if (importedStandardType(module, namespaceName, "std/async", "scheduler")) {
+    if (memberName == "yield") return;
+    throw genericCallError(module, tree, calleeIndex, `scheduler has no method "${memberName}"`);
+  }
+  if (symbol.kind == ModuleSymbolKind.namespaceSymbol) {
+    match (in symbol.targetModule) {
+      some(target) => {
+        const memberIndex = moduleSymbolIndex(modules[target], memberName);
+        // An overload set is visible when any of its members is.
+        let candidate = memberIndex;
+        if (memberIndex < modules[target].symbols.length && modules[target].symbols[memberIndex].overloaded) {
+          candidate = 0;
+        }
+        let packageOnly = false;
+        while (candidate < modules[target].symbols.length) {
+          const member = view modules[target].symbols[candidate];
+          if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
+          if (member.name == memberName && member.packageVisible) packageOnly = true;
+          if (!modules[target].symbols[memberIndex].overloaded) break;
+          candidate = candidate + 1;
+        }
+        if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
+        // Worded as a selective import of it is.
+        if (packageOnly) throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "", module.path,
+          `declaration ${memberName} is internal to its package`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+        throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
+          `module "${namespaceName}" has no export "${memberName}"`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+      }
+      none => {}
+    }
+  }
+  const header = namespaceHeader(module.program, namespaceName);
   let standardModule = "";
-  if (symbol.importedName == "std/fs") standardModule = "fs";
-  if (symbol.importedName == "std/process") standardModule = "process";
-  if (symbol.importedName == "std/embed") standardModule = "embed";
-  if (symbol.importedName == "std/math") standardModule = "math";
-  if (symbol.importedName == "std/console") standardModule = "console";
-  if (symbol.importedName == "std/io") standardModule = "io";
+  if (header == "std/fs") standardModule = "fs";
+  if (header == "std/process") standardModule = "process";
+  if (header == "std/embed") standardModule = "embed";
+  if (header == "std/math") standardModule = "math";
+  if (header == "std/console") standardModule = "console";
+  if (header == "std/io") standardModule = "io";
   if (standardModule.byteLength == 0) return;
+  // The streams are not values: `io.stdout` is only a call's receiver.
+  if (read && standardModule == "io" && (memberName == "stdin" || memberName == "stdout")) {
+    const example = memberName == "stdin" ? "read(inout buffer)" : "write(bytes)";
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.${memberName} can only be used to call its methods, as in ${namespaceName}.${memberName}.${example}`,
+      tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+  }
   // One f64 argument fits every name these modules have.
   match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
-    some(_) => {}
+    some(call) => {
+      if (!read) return;
+      // embed.bytes takes a literal path, so no closure can call it.
+      let help = "";
+      if (standardModule != "embed") {
+        let parameters = "message";
+        if (standardModule != "console") {
+          parameters = "";
+          const count = call.signature.parameterTypes.length;
+          let parameter: usize = 0;
+          while (parameter < count) {
+            if (parameter > 0) parameters = `${parameters}, `;
+            parameters = count == 1 ? "value" : `${parameters}value${parameter + 1}`;
+            parameter = parameter + 1;
+          }
+        }
+        const attempted = call.signature.errorType.byteLength > 0 ? "try " : "";
+        help = `call it in a closure, as in (${parameters}) => ${attempted}${namespaceName}.${memberName}(${parameters})`;
+      }
+      throw providedCallValueError(module, tree, calleeIndex, `${namespaceName}.${memberName}`, help);
+    }
     none => throw genericCallError(module, tree, calleeIndex, `${standardModule} has no method "${memberName}"`);
+  }
+}
+
+// `console.log` read without a call: the compiler provides it only as a call.
+// `help` names a closure that calls it, or is empty when none can.
+function providedCallValueError(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in spelled: String,
+  in help: String
+): ModuleResolveError {
+  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+    `${spelled} is provided by the compiler and can't be used as a function value`,
+    tree.nodes[index].line, tree.nodes[index].column, tree.nodes[index].value.byteLength);
+  error.help = copy help;
+  return error;
+}
+
+// A member read through a namespace import, or through `thread` or
+// `scheduler`, that is not called: a value its module exports to this one,
+// and never a call the compiler provides. `index` is the member; a local
+// that shadows the namespace is read as itself.
+function requireNamespaceValueRead(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  let receiver = tree.nodes[index].children[0];
+  let memberName = identifierLookupName(tree.nodes[index].value);
+  // `io.stdout.write`: a std/io stream's method.
+  if (tree.nodes[receiver].kind == ExpressionKind.memberExpression && tree.nodes[receiver].children.length == 1) {
+    const stream = identifierLookupName(tree.nodes[receiver].value);
+    if (stream != "stdin" && stream != "stdout") return;
+    receiver = tree.nodes[receiver].children[0];
+    if (tree.nodes[receiver].kind != ExpressionKind.identifierExpression) return;
+    const streamNamespace = identifierLookupName(tree.nodes[receiver].value);
+    if (!importedStandardNamespace(module, streamNamespace, "std/io")) return;
+    memberName = `${stream}.${memberName}`;
+  }
+  if (tree.nodes[receiver].kind != ExpressionKind.identifierExpression) return;
+  const namespaceName = identifierLookupName(tree.nodes[receiver].value);
+  const shadowing = valueBindingType(bindings, namespaceName);
+  if (shadowing.byteLength > 0) return;
+  try requireNamespaceMember(module, modules, moduleIndex, tree, index, namespaceName, memberName, true);
+  // These calls are checked where they are made, not by nativeStandardCall.
+  const objcCall = (memberName == "adapt" || memberName == "bind" || memberName == "register"
+      || memberName == "connect" || memberName == "pool" || memberName == "selector" || memberName == "action"
+      || memberName == "optionalCall")
+    && importedStandardNamespace(module, namespaceName, "std/objc");
+  const threadCall = (memberName == "spawn" || memberName == "drainMain" || memberName == "mainWakeDescriptor")
+    && importedStandardType(module, namespaceName, "std/thread", "thread");
+  const schedulerCall = memberName == "yield" && importedStandardType(module, namespaceName, "std/async", "scheduler");
+  if (objcCall || threadCall || schedulerCall) {
+    throw providedCallValueError(module, tree, index, `${namespaceName}.${memberName}`, "");
+  }
+  // No value holds an executor: `thread.main` is named where it places work.
+  if (memberName == "main" && importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.main is an executor and can only be named where it places work, as in scope.schedule(${namespaceName}.main, ...)`,
+      tree.nodes[index].line, tree.nodes[index].column, memberName.byteLength);
   }
 }
 
@@ -7731,7 +7886,7 @@ function inferCallableSymbolCall(
   inout evidence: ModuleSemanticEvidence
 ): Option<String> throws ModuleResolveError {
   const children = view tree.nodes[index].children;
-  const callable = callableSymbolLocation(modules, moduleIndex, tree, calleeIndex);
+  const callable = callableSymbolLocation(modules, moduleIndex, tree, calleeIndex, bindings);
   let location = Option<ModuleSymbolLocation>.none;
   match (in callable) {
     some(found) => {
@@ -9319,9 +9474,14 @@ function inferSignatureCallType(
     }
     argumentIndex = argumentIndex + 1;
   }
+  // A bare `Option.none` has no type of its own to give, so a type parameter
+  // only it could bind cannot be inferred.
   let argumentTypesKnown = true;
-  for (const argumentType of argumentTypes) {
-    if (argumentType.byteLength == 0) argumentTypesKnown = false;
+  let typedArgument: usize = 0;
+  while (typedArgument < argumentTypes.length) {
+    if (argumentTypes[typedArgument].byteLength == 0
+      && !buildsOptionNone(tree, argumentNodes[typedArgument])) argumentTypesKnown = false;
+    typedArgument = typedArgument + 1;
   }
   for (const typeParameter of signature.typeParameters) {
     const substituted = valueBindingType(substitutions, typeParameter);
@@ -9840,7 +10000,7 @@ function inferFunctionValueType(
   inout evidence: ModuleSemanticEvidence
 ): Option<String> throws ModuleResolveError {
   const offset = tree.nodes[index].offset;
-  match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
+  match (callableSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
     some(found) => {
       let location = ModuleSymbolLocation({ moduleIndex: found.moduleIndex, symbolIndex: found.symbolIndex });
       if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
@@ -10533,7 +10693,7 @@ function inferExpressionNodeKind(
       }
       return bindingType;
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(
@@ -11481,7 +11641,7 @@ function inferExpressionNodeKind(
       evidence.targetFactReads.push(tree.nodes[children[0]].offset);
       return "boolean";
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(
@@ -11506,14 +11666,13 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
-    // `util.plain` read as a value, unless a local shadows the namespace.
+    // `util.plain` read as a value; the lookup leaves a local that shadows
+    // the namespace to be read as itself.
     let root = children[0];
     while (tree.nodes[root].kind == ExpressionKind.memberExpression && tree.nodes[root].children.length == 1) {
       root = tree.nodes[root].children[0];
     }
-    const rootName = identifierLookupName(tree.nodes[root].value);
-    const rootBinding = valueBindingType(bindings, rootName);
-    if (tree.nodes[root].kind == ExpressionKind.identifierExpression && rootBinding.byteLength == 0) {
+    if (tree.nodes[root].kind == ExpressionKind.identifierExpression) {
       const spelled = typeExpressionName(tree, index);
       const functionValue = try inferFunctionValueType(module, modules, moduleIndex, tree, index, bindings,
         spelled, inout evidence);
@@ -11522,6 +11681,7 @@ function inferExpressionNodeKind(
         none => {}
       }
     }
+    try requireNamespaceValueRead(module, modules, moduleIndex, tree, index, bindings);
     const receiverType = try inferExpressionNodeType(
       module,
       modules,
@@ -11653,6 +11813,7 @@ function inferExpressionNodeKind(
         }
       }
       try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
+      try requireBareVariantContext(module, modules, moduleIndex, tree, index, memberName, bindings);
       return "";
     }
     let receiverValueType = receiverType.copyBytes(0, receiverType.byteLength);
@@ -15232,7 +15393,8 @@ function inferExpressionNodeKind(
         }
         const shadowingBinding = valueBindingType(bindings, namespaceName);
         if (shadowingBinding.byteLength == 0) {
-          try requireNamespaceMember(module, modules, moduleIndex, tree, calleeIndex, namespaceName, memberName);
+          try requireNamespaceMember(module, modules, moduleIndex, tree, calleeIndex, namespaceName, memberName,
+            false);
         }
         if (namespaceName == "String" && memberName == "from") {
           return try inferStringFromCall(module, modules, moduleIndex, arena, tree, calleeIndex, children,
@@ -15632,6 +15794,25 @@ function inferExpressionNodeKind(
               node.line,
               node.column
             );
+            // The executor is named where it places work, and thread.main
+            // is the only one, as in Stage 0: no value holds an executor.
+            const executorIndex = argumentNodes[0];
+            let mainExecutor = tree.nodes[executorIndex].kind == ExpressionKind.memberExpression
+              && tree.nodes[executorIndex].value == "main" && tree.nodes[executorIndex].children.length == 1
+              && tree.nodes[tree.nodes[executorIndex].children[0]].kind == ExpressionKind.identifierExpression;
+            if (mainExecutor) {
+              const executorNamespace = identifierLookupName(tree.nodes[tree.nodes[executorIndex].children[0]].value);
+              const shadowing = valueBindingType(bindings, executorNamespace);
+              mainExecutor = shadowing.byteLength == 0
+                && importedStandardType(module, executorNamespace, "std/thread", "thread");
+            }
+            if (!mainExecutor) {
+              let length = tree.nodes[executorIndex].value.byteLength;
+              if (length == 0) length = 1;
+              throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0710", module.path,
+                "TaskScope.schedule currently requires thread.main",
+                tree.nodes[executorIndex].line, tree.nodes[executorIndex].column, length);
+            }
             const closureIndex = argumentNodes[1];
             // The scope's executor runs a synchronous operation as one job
             // and an async one as a child frame.
@@ -17623,6 +17804,21 @@ function inferStatement(
       none => try requireInitializedNativeStorage(module, modules, moduleIndex, arena, index);
     }
     if (inferred == "__z_never") try rejectNeverBinding(module, arena, index);
+    // A bare `Option.none` takes its type from the annotation; without one
+    // the local would have none.
+    if (contextualExpected.byteLength == 0 && inferred.byteLength == 0) {
+      match (in arena.nodes[index].expression) {
+        some(expression) => match (in expression.tree) {
+          some(tree) => {
+            if (buildsOptionNone(tree, tree.root)) throw resolutionError(ModuleResolveErrorKind.typeMismatch,
+              module.path, "Option.none requires a contextual Option<T> type; give the local a type or write Option<T>.none",
+              tree.nodes[tree.root].line, tree.nodes[tree.root].column);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
     if (
       contextualExpected == "String"
       && qualifiedTypeMember(inferred) == "NSString"
@@ -17806,6 +18002,25 @@ function inferStatement(
         const inferredFunctionType = nativeFunctionDisplayType(inferred);
         if (inferredFunctionType.byteLength == 0) {
           stored = type.name.copyBytes(0, type.name.byteLength);
+        } else {
+          // A function value that cannot fail, given a type that adds
+          // `throws E`, is held as that type, so calls through it may fail.
+          match (nativeFunctionSignature(inferred)) {
+            some(held) => {
+              const declaredType = transparentTypeName(modules, moduleIndex, type.name);
+              match (nativeFunctionSignature(declaredType)) {
+                some(declared) => {
+                  if (held.errorType.byteLength == 0 && declared.errorType.byteLength > 0) {
+                    let widened = copy held;
+                    widened.errorType = copy declared.errorType;
+                    stored = nativeFunctionTypeName(widened);
+                  }
+                }
+                none => {}
+              }
+            }
+            none => {}
+          }
         }
       }
       none => {}

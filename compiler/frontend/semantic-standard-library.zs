@@ -36,7 +36,10 @@ function standardSignature(
   });
 }
 
-function namespaceHeader(
+// The module a namespace import names. `import { console } from "std"`
+// binds std/console through the std facade, as `import console from
+// "std/console"` does.
+export function namespaceHeader(
   in program: Program,
   in namespaceName: String
 ): String {
@@ -48,6 +51,11 @@ function namespaceHeader(
       0,
       declaration.header.byteLength
     );
+    if (declaration.selective && declaration.header == "std") {
+      for (const binding of declaration.bindings) {
+        if (binding.importedName == "console" && binding.localName == namespaceName) return "std/console";
+      }
+    }
   }
   return "";
 }

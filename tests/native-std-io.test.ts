@@ -118,6 +118,13 @@ test("std/io names its streams and their methods", () => {
     const read = emitIoProgram(directory, program("const count = attempt io.stdin.read(bytes);"));
     assert.notEqual(read.status, 0);
     assert.match(read.stderr, /inout/);
+    // The streams are not values.
+    for (const [stream, call] of [["stdout", "write(bytes)"], ["stdin", "read(inout buffer)"]]) {
+      const value = emitIoProgram(directory, program(`const s = io.${stream};`));
+      assert.notEqual(value.status, 0);
+      assert.ok(value.stderr.includes(
+        `error[Z0501]: io.${stream} can only be used to call its methods, as in io.${stream}.${call}`), value.stderr);
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -1877,6 +1877,67 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(rejection.stderr.includes(`${nestedTryLimit}:${location}: error[Z0700]: ${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
+  // A generic instance's Result of a stored async closure owns its payload
+  // when the instance's T does: as the last await, the tail-await frame
+  // guards it (once an internal compiler error for each such T), and inside
+  // an `if` the general frame releases it (once leaked). Each payload is
+  // released once, under the sanitizers. Stage 0 refuses the escaping
+  // closures.
+  const genericTailProgram = resolve(directory, "generic-tail-await-cleanup");
+  const genericTailBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-generic-tail-await-cleanup/main.zs"), genericTailProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericTailBuild.status, 0, genericTailBuild.stderr);
+  const sanitizedGenericTail = resolve(directory, "generic-tail-await-cleanup-sanitized");
+  const sanitizedGenericTailBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${genericTailProgram}.c`, "-o", sanitizedGenericTail,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedGenericTailBuild.status, 0, sanitizedGenericTailBuild.stderr);
+  for (const program of [genericTailProgram, sanitizedGenericTail]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "value", "refused text 2", "value", "value", "released box 4", "refused box 5", "value", "value",
+      "settled", "settled", "released box 9", "settled",
+      "settled in if", "released box 11", "settled in if",
+      "plain 13", "refused plain 14",
+      "ran", "ran", "released box 16", "refused box 17",
+      "ran by runner", "ran by runner", "released box 19", "",
+    ].join("\n"));
+  }
+  // An async method of a generic class awaits another of the class's own
+  // async methods, or a generic async function, at the instance's types (once
+  // an internal compiler error): by `try`, `attempt`, a plain await, and
+  // `task`, here and in an imported class, beside the non-generic twin.
+  // Stage 0 prints the same; each String instance's values are released once
+  // under the sanitizers.
+  const selfAwaitSource = resolve(projectRoot, "tests/fixtures/native-generic-async-method-self-await/main.zs");
+  const selfAwaitOutput = [
+    "ok 3", "failed 1", "ok 3", "failed 2", "check 0 3", "ok 3", "failed 4", "ok 3", "failed -5", "look 3",
+    "ok text", "failed 1", "ok text", "failed 2", "check 0 3", "ok text", "failed 4", "ok text", "failed -5",
+    "look text", "ok 7", "failed 8", "ok 9", "failed 9", "",
+  ].join("\n");
+  const selfAwaitStage0 = spawnSync(process.execPath, [cli, "run", selfAwaitSource], { encoding: "utf8", timeout: 120_000 });
+  assert.equal(selfAwaitStage0.status, 0, selfAwaitStage0.stderr);
+  assert.equal(selfAwaitStage0.stdout, selfAwaitOutput);
+  const selfAwaitProgram = resolve(directory, "generic-async-method-self-await");
+  const selfAwaitBuild = spawnSync(driver, ["build", selfAwaitSource, selfAwaitProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(selfAwaitBuild.status, 0, selfAwaitBuild.stderr);
+  const sanitizedSelfAwait = resolve(directory, "generic-async-method-self-await-sanitized");
+  const sanitizedSelfAwaitBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${selfAwaitProgram}.c`, "-o", sanitizedSelfAwait,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedSelfAwaitBuild.status, 0, sanitizedSelfAwaitBuild.stderr);
+  for (const program of [selfAwaitProgram, sanitizedSelfAwait]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, selfAwaitOutput);
+  }
   // A block-bodied async closure in a local with a written type: uses of the
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.
@@ -3282,6 +3343,36 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "block 8", "block-thrown failed", "tried 4", "tried-thrown failed", "named 7", "named-thrown failed",
     "relayed-thrown failed", "stored 12", "direct 12", "field 14", "element 16", "element-thrown failed", "",
   ].join("\n"));
+  // `attempt` and `try` through each kind of throwing function value, including
+  // a local given a function that cannot fail. Stage 0 requires the exact type.
+  const valueCallsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-value-calls.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(valueCallsRun.status, 0, valueCallsRun.stderr);
+  assert.equal(valueCallsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "local strict 1", "local failed too big 6", "widened lenient 2", "assigned failed too big 7",
+    "parameter strict 3", "parameter lenient 8", "field strict 4", "field failed too big 9",
+    "this strict 5", "this failed too big 10", "element failed too big 11", "element lenient 12",
+    "closure closure 1", "closure failed closure 13", "captured lenient 14",
+    "try propagated strict 2", "try failed too big 15", "try widened propagated lenient 16",
+    "async fetched 3", "async failed fetch 17", "async try awaited fetched 4", "async try failed fetch 18", "",
+  ].join("\n"));
+  // A function value that cannot fail takes no `attempt` or `try`; one held
+  // as a throwing type takes one of them.
+  for (const [name, body, expected] of [
+    ["attempt-plain-value", "function f(g: (code: i32) => i32): void { const r = attempt g(1); }",
+      "2:53: error: attempt requires a throwing function call"],
+    ["try-plain-value", "function f(g: (code: i32) => i32): i32 throws A { return try g(1); }",
+      "2:58: error: try requires a throwing function call"],
+    ["call-widened-value", "function q(): void {} function f(): void { const h: () => void throws A = q; h(); }",
+      "2:79: error: throwing call requires `attempt` or `try`"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, ["enum A { a }", body, "enum B { b }", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // Only the error effect may be added: no other function type conversion.
   for (const [name, body, expected] of [
     ["widen-other-error", "function f(g: () => void throws A): void { const h: () => void throws B = g; }",
@@ -3788,6 +3879,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A closure's signature infers a literal's or a call's type parameters
     // natively; Stage 0 refuses both.
     ["native-closure-generic-inference", "closure! 42 wrapped 40 15\n"],
+    // A call whose expected result settles a type parameter before its
+    // arguments settle the others: functions, methods, generic classes'
+    // methods, and static methods, nested four deep, the caller's type
+    // parameters named like the callee's or not (native specialized the
+    // callee with its type arguments in the order inference found them).
+    ["native-generic-inferred-order", "got 3 20 deep true 8 method 4 static 5 true started 8\n"],
     // A list closed by `)` or `>` takes a trailing comma natively; Stage 0
     // refuses it outside literals, imports, patterns, and enums.
     ["native-trailing-comma", "7 2 7 2 9 3 5 12\n"],
@@ -3964,6 +4061,20 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ].join("\n"));
   const goodImportsCheck = spawnSync(driver, ["check", goodImports], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(goodImportsCheck.status, 0, goodImportsCheck.stderr);
+  // The facade's console is std/console's, under any local name.
+  const facade = resolve(directory, "standard-facade.zs");
+  writeFileSync(facade, [
+    'import { console as logging } from "std";',
+    "function main(): i32 {",
+    '  logging.log("facade");',
+    "  logging.log(`${4 + 3}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const facadeRun = spawnSync(driver, ["run", facade], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(facadeRun.status, 0, facadeRun.stderr);
+  assert.equal(facadeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "facade\n7\n");
   // Re-exports (native only): `export { name as alias } from "module";`
   // passes another module's declaration through as itself, by selective
   // import, namespace, chain, and package entry, and binds nothing where it
@@ -5836,6 +5947,18 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     externalInternalCheck.stderr,
     /packageAnswer.*internal to its package/,
   );
+  // Through a namespace, a call or a read says the same at the member.
+  for (const [line, column, name] of [
+    ["function main(): i32 { return internals.packageAnswer().value; }", 41, "packageAnswer"],
+    ["function main(): i32 { return internals.PACKAGE_BONUS; }", 41, "PACKAGE_BONUS"],
+  ] as const) {
+    writeFileSync(resolve(internalApplication, "main.zs"), `import internals from "framework/internals";\n${line}\n`);
+    const namespacedInternalCheck = spawnSync(driver, ["check", internalApplication], { encoding: "utf8" });
+    assert.equal(namespacedInternalCheck.status, 1, namespacedInternalCheck.stderr);
+    assert.ok(namespacedInternalCheck.stderr.includes(
+      `main.zs:2:${column}: error: declaration ${name} is internal to its package`,
+    ), namespacedInternalCheck.stderr);
+  }
 }, 300_000);
 
 test("validates generated dispatch and foreign declaration streams through the standalone native driver", () => {
@@ -9668,6 +9791,30 @@ test("hops from a worker spawned inside a closure scheduled on thread.main nativ
   const run = spawnSync(driver, ["run", program], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "persisted 17\n");
+
+  // The executor is thread.main, through any name the import gives it; any
+  // other argument, or a local that shadows the import, is reported where it
+  // is written, as in Stage 0.
+  const source = readFileSync(program, "utf8");
+  const scheduled = "updates.schedule(thread.main, ";
+  for (const [from, to, column] of [
+    [scheduled, "updates.schedule(5, ", 36],
+    [scheduled, 'updates.schedule("main", ', 36],
+    [scheduled, "updates.schedule(presenter, ", 36],
+    [scheduled, "updates.schedule(presenter.count, ", 46],
+    [scheduled, "updates.schedule(thread.spawn, ", 43],
+    ["  const control = ", "  const thread = 1; const control = ", 61],
+  ] as const) {
+    assert.ok(source.includes(from), from);
+    writeFileSync(program, source.replace(from, to));
+    const check = spawnSync(driver, ["check", program], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${to}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(`${program}:32:${column}: error[Z0710]: TaskScope.schedule currently requires thread.main`),
+      `${to}: ${check.stderr}`);
+  }
+  writeFileSync(program, source.replace("import { thread }", "import { thread as threads }").replaceAll("thread.", "threads."));
+  const aliased = spawnSync(driver, ["check", program], { encoding: "utf8" });
+  assert.equal(aliased.status, 0, aliased.stderr);
 }, 300_000);
 
 test("runs work a worker's scope schedules on thread.main on main natively", () => {
@@ -11733,6 +11880,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     "plain generic Box<T> Array<T> T Pair<T, T> Pair<A, B>",
     "T: Shape T Shape & Named generic",
     "hi! yo!yo! code 7 one two String",
+    "value value option compute",
     "46 bad input id 7 name z 3 2 int host text host",
     "int 3 text x float/2 float/4 array of 1 private",
     "5 7 value i32 value i32 shape 9 any",
@@ -11741,7 +11889,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     "int 1 text assigned int 3 text returned int 2 text field text set int 4/8",
     "float/3 text x text fed int 7 int 7",
     "plain 1 plain 2 emit int 3 emit int 2 emit text r plain 4 emit int 5 emit text h emit int 6 emit text f",
-    "6 14 private text d plain 6 local 7",
+    "6 14 private text d plain 6 local 7 local 8 9 3",
     "101",
     "",
   ].join("\n"));
@@ -11788,6 +11936,8 @@ test("checks and runs overloaded functions through the standalone native driver"
     "export overload function show(value: i32): String { return `int ${value}`; }",
     "export overload function show(value: String): String { return value; }",
     'overload function hidden(value: i32): String { return "hidden"; }',
+    "function secret(value: i32): i32 { return value; }",
+    "const quota: i32 = 3;",
     "@thread(main)",
     "export function onMain(value: i32): i32 { return value; }",
     "",
@@ -11843,6 +11993,10 @@ test("checks and runs overloaded functions through the standalone native driver"
       + "function main(): i32 {\n  const s: String = make(3);\n  return 0;\n}",
       [':4:21: error[Z0803]: no overload of "make" accepts (integer literal)',
         ":1:10: note: make(x: i32) returns i32, but String is expected here"]],
+    // A bare Option.none gives no member a T.
+    ["overload function make<T>(value: T): i32 { return 0; }\noverload function make<T>(compute: () => T): i32 { return 1; }\n"
+      + "function main(): i32 {\n  return make(Option.none);\n}",
+      [':4:10: error: cannot infer type parameter "T" for "make"; specify explicit type arguments']],
     ["overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
       + "function main(): i32 {\n  return each((x) => 1);\n}",
       [':4:10: error[Z0803]: call to "each" is ambiguous', "help: annotate the closure's parameter types"]],
@@ -11897,6 +12051,54 @@ test("checks and runs overloaded functions through the standalone native driver"
     ['import formats from "./overloading-set.zs";\nfunction helper(): i32 {\n  const f = formats.onMain;\n  return 0;\n}\n'
       + "function main(): i32 { return helper(); }",
       [':3:21: error[Z0711]: function value "formats.onMain" requires thread.main executor context']],
+    // A member read or called through a namespace is one its module
+    // exports; a local that shadows the namespace is used as itself.
+    ...([
+      ["  const f: (x: i32) => String = formats.nothing;", ':3:41: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const f = formats.nothing;", ':3:21: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const s = formats.nothing(1);", ':3:21: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const f: (value: i32) => i32 = formats.secret;", ':3:42: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const f = formats.secret;", ':3:21: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const n = formats.quota;", ':3:21: error[Z0602]: module "formats" has no export "quota"'],
+      ["  const n = formats.secret(1);", ':3:21: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const s = formats.hidden(1);", ':3:21: error[Z0602]: module "formats" has no export "hidden"'],
+    ] as const).map(([line, error]): [string, string[]] =>
+      [`import formats from "./overloading-set.zs";\nfunction main(): i32 {\n${line}\n  return 0;\n}`, [error]]),
+    ['import formats from "./overloading-set.zs";\nstruct Box { n: i32; }\nfunction main(): i32 {\n'
+      + "  const formats = Box({ n: 1 });\n  const s = formats.show(1);\n  return 0;\n}",
+      [":5:21: error: type Box has no method show"]],
+    // A call the compiler provides is not a function value.
+    ...([
+      ['import console from "std/console";', "const f: (message: String) => void = console.log;", ":3:48", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import console from "std/console";', "const f = console.log;", ":3:21", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import { console } from "std";', "const f = console.log;", ":3:21", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import fs from "std/fs";', "const f = fs.readText;", ":3:16", "fs.readText",
+        "help: call it in a closure, as in (value) => try fs.readText(value)"],
+      ['import process from "std/process";', "const f = process.args;", ":3:21", "process.args",
+        "help: call it in a closure, as in () => process.args()"],
+      ['import io from "std/io";', "const f = io.stdout.write;", ":3:23", "io.stdout.write",
+        "help: call it in a closure, as in (value) => try io.stdout.write(value)"],
+      ['import embed from "std/embed";', "const f = embed.bytes;", ":3:19", "embed.bytes", ""],
+      ['import { thread } from "std/thread";', "const f = thread.spawn;", ":3:20", "thread.spawn", ""],
+    ] as const).map(([header, line, position, spelled, help]): [string, string[]] =>
+      [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`,
+        [`${position}: error[Z0501]: ${spelled} is provided by the compiler and can't be used as a function value`,
+          ...(help ? [help] : [])]]),
+    // `thread` and `scheduler` have only their own members, and no value
+    // holds the executor `thread.main`.
+    ...([
+      ['import { thread } from "std/thread";', "const e = thread.main;",
+        ":3:20: error[Z0501]: thread.main is an executor and can only be named where it places work, as in scope.schedule(thread.main, ...)"],
+      ['import { thread } from "std/thread";', "const f = thread.nothing;", ':3:20: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.nothing();", ':3:10: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.main();", ':3:10: error: thread has no method "main"'],
+      ['import { scheduler } from "std/async";', "const r = scheduler.run;", ':3:23: error: scheduler has no method "run"'],
+      ['import { scheduler } from "std/async";', "scheduler.run();", ':3:13: error: scheduler has no method "run"'],
+    ] as const).map(([header, line, error]): [string, string[]] =>
+      [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`, [error]]),
     // A module cannot add a member to an imported set or see a private one.
     ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
       [":1:10: error[Z0603]: duplicate module binding show"]],
@@ -11988,6 +12190,88 @@ test("checks and runs overloaded functions through the standalone native driver"
   } finally {
     server.kill();
   }
+}, 300_000);
+
+test("types a bare Option.none from its expected Option through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  // Written, through an alias, or a type parameter bound to an Option, by a
+  // type argument, the result, or a later argument.
+  const fits = resolve(directory, "bare-option-none.zs");
+  writeFileSync(fits, [
+    'import console from "std/console";',
+    "type MaybeText = Option<String>;",
+    "struct Holder { value: Option<i32>; label: Option<String> = Option.none; }",
+    "struct Box<T> { value: T; }",
+    "function show(value: Option<i32>): String {",
+    '  return match (value) { some(v) => `${v}`; none => "none"; };',
+    "}",
+    "function label(value: Option<String>): String {",
+    '  return match (value) { some(t) => t; none => "none"; };',
+    "}",
+    "function wrap<T>(value: T): T { return value; }",
+    "function pair<T>(first: T, second: T): T { return second; }",
+    "function absent<T>(): Option<T> { return Option.none; }",
+    "function absentText(): MaybeText { return Option.none; }",
+    "function peek(in value: Option<i32>): i32 {",
+    "  return match (in value) { some(v) => v; none => -1; };",
+    "}",
+    "function main(): i32 {",
+    "  const local: Option<i32> = Option.none;",
+    "  const aliased: MaybeText = Option.none;",
+    "  const explicit = wrap<Option<i32>>(Option.none);",
+    "  const inferred: Option<i32> = wrap(Option.none);",
+    "  const later = pair(Option.none, Option.some(1));",
+    "  const generic: Option<i32> = absent();",
+    "  const nested: Option<Option<i32>> = Option.some(Option.none);",
+    "  const holder = Holder({ value: Option.none });",
+    "  const boxed = Box<Option<i32>>({ value: Option.none });",
+    "  const make: () => Option<i32> = () => Option.none;",
+    '  const inner = match (nested) { some(value) => show(value); none => "missing"; };',
+    "  console.log(`${show(local)} ${label(aliased)} ${show(explicit)} ${show(inferred)} ${show(later)} ${show(generic)} "
+      + "${inner} ${show(holder.value)} ${show(boxed.value)} ${show(make())} ${peek(Option.none)} ${label(absentText())}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const program = resolve(directory, "bare-option-none");
+  const build = spawnSync(driver, ["build", fits, program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "none none none none 1 none none none none none -1 none\n");
+
+  // Anywhere else it is a mismatch at the expression, as `Option<i32>.none`
+  // is; with nothing to give it a type, a check error, not C that fails.
+  const take = "function take(value: i32): i32 { return value; }";
+  const errors: [string, string][] = [
+    [`${take}\nfunction main(): i32 { return take(Option.none); }`, ":2:43: error: expected i32, found Option"],
+    ["function main(): i32 {\n  const count: i32 = Option.none;\n  return count;\n}", ":2:29: error: expected i32, found Option"],
+    ["function main(): i32 {\n  const compute: () => i32 = Option.none;\n  return compute();\n}",
+      ":2:37: error: expected () => i32, found Option"],
+    ["function give(): i32 { return Option.none; }\nfunction main(): i32 { return give(); }",
+      ":1:38: error: expected i32, found Option"],
+    ["struct Holder { compute: () => i32; }\nfunction main(): i32 {\n  const holder = Holder({ compute: Option.none });\n"
+      + "  return holder.compute();\n}", ":3:43: error: expected () => i32, found Option"],
+    ["function main(): i32 {\n  let count: i32 = 0;\n  count = Option.none;\n  return count;\n}",
+      ":3:18: error: expected i32, found Option"],
+    ["function main(): i32 {\n  let values = Array<i32>();\n  values.push(Option.none);\n  return 0;\n}",
+      ":3:22: error: expected i32, found Option"],
+    // In generic code a type parameter is opaque.
+    ["function give<T>(): T { return Option.none; }\nfunction main(): i32 { return give<i32>(); }",
+      ":1:39: error: expected T, found Option"],
+    [`${take}\nfunction main(): i32 { return take(Result.success); }`, ":2:43: error: expected i32, found Result"],
+    ["function main(): i32 {\n  const empty = Option.none;\n  return 0;\n}",
+      ":2:24: error: Option.none requires a contextual Option<T> type; give the local a type or write Option<T>.none"],
+    ["function keep<T>(value: T): i32 { return 0; }\nfunction main(): i32 { return keep(Option.none); }",
+      ':2:31: error: cannot infer type parameter "T" for "keep"; specify explicit type arguments'],
+  ];
+  errors.forEach(([source, expected], position) => {
+    const path = resolve(directory, `bare-option-none-error-${position}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = spawnSync(driver, ["check", path], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${path}${expected}`), `${path}${expected}\n${check.stderr}`);
+  });
 }, 300_000);
 
 test("reads `on` as an ordinary name natively", () => {

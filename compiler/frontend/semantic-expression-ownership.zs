@@ -278,9 +278,12 @@ export function consumeOwnedExpressionNode(
     const receiverIndex = tree.nodes[index].children[0];
     const enumType = typeExpressionName(tree, receiverIndex);
     const variantName = identifierLookupName(tree.nodes[index].value);
+    // The destination may name the enum through an alias, as a bare
+    // `Option.none` returned as `type MaybeText = Option<String>` does.
+    const destinationType = transparentTypeName(modules, moduleIndex, typeName);
     if (
       isKnownMatchVariant(modules, moduleIndex, enumType, variantName)
-      || isKnownMatchVariant(modules, moduleIndex, typeName, variantName)
+      || isKnownMatchVariant(modules, moduleIndex, destinationType, variantName)
     ) return;
   }
   let consumesWholeReceiver = false;

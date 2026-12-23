@@ -1,4 +1,4 @@
-import { NativeValueBinding } from "./semantic-flow-state.zs";
+import { NativeValueBinding, valueBindingType } from "./semantic-flow-state.zs";
 import {
   identifierLookupName,
 } from "./semantic-expression-ownership.zs";
@@ -192,11 +192,14 @@ export function callableIdentifierLocation(
   return Option<ModuleSymbolLocation>.none;
 }
 
+// The function `calleeIndex` names, bare or through a namespace import. A
+// local in `bindings` that shadows the namespace keeps meaning the local.
 export function callableSymbolLocation(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  calleeIndex: usize
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>
 ): Option<ModuleSymbolLocation> {
   if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression) {
     return callableIdentifierLocation(modules, moduleIndex, tree.nodes[calleeIndex].value);
@@ -206,6 +209,16 @@ export function callableSymbolLocation(
     && tree.nodes[calleeIndex].children.length == 1
   ) {
     const receiverIndex = tree.nodes[calleeIndex].children[0];
+    let root = receiverIndex;
+    while (tree.nodes[root].kind == ExpressionKind.memberExpression && tree.nodes[root].children.length == 1) {
+      root = tree.nodes[root].children[0];
+    }
+    const rootName = identifierLookupName(tree.nodes[root].value);
+    const rootBinding = valueBindingType(bindings, rootName);
+    if (
+      tree.nodes[root].kind == ExpressionKind.identifierExpression
+      && rootBinding.byteLength > 0
+    ) return Option<ModuleSymbolLocation>.none;
     const member = tree.nodes[calleeIndex].value.copyBytes(
       0,
       tree.nodes[calleeIndex].value.byteLength
@@ -350,14 +363,20 @@ function nestedForeignFunctionLocation(
   };
 }
 
+// The module-level value `index` names, bare or through a namespace import.
+// A local in `bindings` with that name, or the namespace's, keeps meaning the
+// local.
 export function foreignValueSymbolLocation(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  index: usize
+  index: usize,
+  in bindings: Array<NativeValueBinding>
 ): Option<ModuleSymbolLocation> {
   if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
     const name = identifierLookupName(tree.nodes[index].value);
+    const shadowing = valueBindingType(bindings, name);
+    if (shadowing.byteLength > 0) return Option<ModuleSymbolLocation>.none;
     const symbolIndex = moduleSymbolIndex(modules[moduleIndex], name);
     if (symbolIndex >= modules[moduleIndex].symbols.length) {
       return Option<ModuleSymbolLocation>.none;
@@ -396,6 +415,8 @@ export function foreignValueSymbolLocation(
       tree.nodes[receiver].kind != ExpressionKind.identifierExpression
     ) return Option<ModuleSymbolLocation>.none;
     const namespace = identifierLookupName(tree.nodes[receiver].value);
+    const shadowing = valueBindingType(bindings, namespace);
+    if (shadowing.byteLength > 0) return Option<ModuleSymbolLocation>.none;
     const member = identifierLookupName(tree.nodes[index].value);
     const namespaceIndex = moduleSymbolIndex(
       modules[moduleIndex],
@@ -462,9 +483,17 @@ export function recordCallResolution(
   in errorType: String,
   inout evidence: ModuleSemanticEvidence
 ): void {
+  // Lowering reads the type arguments by position: the receiver's first, then
+  // the callee's own as declared. Inference binds them in the order the
+  // expected result and the arguments settle them, which can differ.
   let typeParameters = Array<String>();
   let typeArguments = Array<String>();
   for (const substitution of substitutions) {
+    let own = false;
+    for (const typeParameter of signature.typeParameters) {
+      if (typeParameter == substitution.name) own = true;
+    }
+    if (own) continue;
     typeParameters.push(substitution.name.copyBytes(
       0,
       substitution.name.byteLength
@@ -473,6 +502,12 @@ export function recordCallResolution(
       0,
       substitution.typeName.byteLength
     ));
+  }
+  for (const typeParameter of signature.typeParameters) {
+    const typeArgument = valueBindingType(substitutions, typeParameter);
+    if (typeArgument.byteLength == 0) continue;
+    typeParameters.push(typeParameter.copyBytes(0, typeParameter.byteLength));
+    typeArguments.push(typeArgument);
   }
   let parameterModes = Array<String>();
   let parameterTypes = Array<String>();
