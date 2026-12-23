@@ -4440,6 +4440,22 @@ borrow by default. `move` creates an owned capture when a closure must escape:
 const deferred: () => i32 = move () => resource.value;
 ```
 
+A `move` closure owns its captures, but lends them to its body, which can run
+again. Passing a captured value on, returning it, or capturing it in another
+`move` closure is an error where that would move it; `copy` gives each run its
+own:
+
+```z
+function announce(name: String): () => void {
+  // move () => keep(name)            // error: cannot move captured value "name"
+  return move (): void => keep(copy name);
+}
+```
+
+A closure passed directly to `thread.spawn`, to `Mutex.withLock`, or, when it is
+async, to `TaskScope.schedule` runs once, so its body may give its captures
+away.
+
 A borrowed capture observes the original binding rather than a creation-time
 snapshot, regardless of whether the closure has an expression or block body:
 
