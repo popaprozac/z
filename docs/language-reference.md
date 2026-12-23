@@ -1996,8 +1996,8 @@ const operation: Operation = async () =>
 The stored callable is infallible at its outer boundary: invoking it produces
 one `Result<Value, OperationError>`. Its child task's existing result storage is
 transferred into the callable frame without an additional allocation or nested
-result. Suspended `try await` propagation from a stored closure remains a later
-native lowering tier.
+result. A closure whose type declares `throws` may instead propagate the
+failure to its caller with `try await`, alone or inside a larger expression.
 
 The fixed-point emitter now reuses that same frame for the first public
 callable-backed task shape inside an unnamed `async scope`. A stored
