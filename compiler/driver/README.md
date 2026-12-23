@@ -145,7 +145,8 @@ constants, records, plain value-ABI functions, and Objective-C declarations
 remain usable without an empty sidecar; when a `.zd` is present the driver
 normalizes its extra facts in Z. The driver supplies only checked callables to
 native semantic analysis. Artifacts live under the owning
-project's `.z-cache/foreign`; their driver identity includes the importing
+project's `.z-cache/foreign`, or in a machine-wide cache that projects read in
+place; their driver identity includes the importing
 module, header, contract contents, include directories, and target settings.
 The adapter metadata additionally hashes Clang's preprocessed header view, so a
 cache hit skips the AST producer while changes in transitive headers invalidate

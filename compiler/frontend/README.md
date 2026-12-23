@@ -532,7 +532,8 @@ results. Selective and namespace calls then lower through the
 ordinary graph: scalar and record calls remain direct, while status calls use a
 generated C11 wrapper that invokes the native function once and constructs
 `Result<void, E>` from the checked success set.
-Producer artifacts live in `.z-cache/foreign` under an identity derived from
+Producer artifacts, or records of the machine-wide ones a project reads in
+place, live in `.z-cache/foreign` under an identity derived from
 the importing module, header, contract, include paths, and target. The adapter
 stores a SHA-256 metadata key over Clang's preprocessed header view and the
 contract, so unchanged checks reuse the declaration stream while transitive
