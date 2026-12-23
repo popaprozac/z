@@ -24,6 +24,12 @@ function bindingIsClosureCaptureMode(in name: String): boolean {
   return bindingNameHasPrefix(name, "__z_native_closure_capture_mode_");
 }
 
+// Marks a value a `move` closure owns and only lends its body, as the body can
+// run again.
+export function lentCaptureBindingName(in capture: String): String {
+  return `__z_native_lent_closure_capture_${capture}`;
+}
+
 export function ownerlessViewOwner(): String {
   return "__z_native_ownerless_view_owner";
 }
