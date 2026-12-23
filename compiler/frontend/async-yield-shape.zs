@@ -1279,13 +1279,18 @@ function frameExpressionIsSynchronous(in tree: ExpressionTree, index: usize): bo
   return true;
 }
 
-// The same, with each match value inside the expression taken as the
-// temporary its prelude fills (lowering's appendNestedMatchPreludes). The
-// statement's check admits the arms (frameMatchValueArmsAreSupported).
+// The same, with each match value or synchronous `try` inside the
+// expression taken as the temporary its prelude fills (lowering's
+// appendNestedMatchPreludes and appendNestedTryPreludeTree). The statement's
+// check admits the arms (frameMatchValueArmsAreSupported).
 function frameExpressionIsSynchronousAroundMatches(in tree: ExpressionTree, index: usize): boolean {
   const kind = tree.nodes[index].kind;
   if (kind == ExpressionKind.matchExpression && index != tree.root) {
     return tree.nodes[index].children.length > 0
+      && frameExpressionIsSynchronousAroundMatches(tree, tree.nodes[index].children[0]);
+  }
+  if (kind == ExpressionKind.tryExpression && index != tree.root) {
+    return tree.nodes[index].children.length == 1
       && frameExpressionIsSynchronousAroundMatches(tree, tree.nodes[index].children[0]);
   }
   if (kind == ExpressionKind.executorPlacementExpression && tree.nodes[index].value == "inline") return true;
@@ -1390,9 +1395,17 @@ export function frameExpressionHoistsAwaits(in tree: ExpressionTree, index: usiz
     return frameExpressionHoistsAwaits(tree, node.children[0]);
   }
   if (node.kind == ExpressionKind.awaitExpression) return frameAwaitOperandIsSupported(tree, index);
-  if (node.kind == ExpressionKind.attemptExpression && node.children.length == 1
+  // `try await f()` runs ahead as a nested try's prelude, which awaits and
+  // propagates as a root `try await` statement does.
+  if ((node.kind == ExpressionKind.attemptExpression || node.kind == ExpressionKind.tryExpression)
+    && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.awaitExpression) {
     return frameAwaitOperandIsSupported(tree, node.children[0]);
+  }
+  // A synchronous `try` runs ahead as a prelude too, after the statement's
+  // awaits, and propagates as a statement's `try` does.
+  if (node.kind == ExpressionKind.tryExpression && node.children.length == 1) {
+    return frameExpressionHoistsAwaits(tree, node.children[0]);
   }
   if (node.kind == ExpressionKind.spawnExpression || node.kind == ExpressionKind.tryExpression
     || node.kind == ExpressionKind.attemptExpression
@@ -1829,6 +1842,62 @@ export function functionUsesGeneralFrame(
     && declaration.liftedFromOffset == 0) return false;
   const rejection = generalFrameRejection(program, declaration);
   return rejection.byteLength == 0;
+}
+
+// Whether an async closure runs as a general frame of its own: a block
+// body, or an expression body that holds a `try` or an await other than a
+// whole `await f()` or `try await f()`, which runs as `{ return <body>; }`.
+export function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: usize): boolean {
+  const node = view tree.nodes[closure];
+  if (node.labels.length < 4 || node.labels[3] != "async") return false;
+  if (node.labels[2] == "block") return true;
+  if (node.labels[2] != "expression") return false;
+  const body = closureExpressionBody(tree, closure);
+  if (body >= tree.nodes.length) return false;
+  let awaited = body;
+  if (tree.nodes[body].kind == ExpressionKind.tryExpression && tree.nodes[body].children.length == 1) {
+    awaited = tree.nodes[body].children[0];
+  }
+  if (tree.nodes[awaited].kind == ExpressionKind.awaitExpression && tree.nodes[awaited].children.length == 1) {
+    return treeSuspendsOrTries(tree, tree.nodes[awaited].children[0]);
+  }
+  return treeSuspendsOrTries(tree, body);
+}
+
+// An expression-bodied closure's body: its child after the parameters.
+export function closureExpressionBody(in tree: ExpressionTree, closure: usize): usize {
+  let body = tree.nodes.length;
+  for (const child of tree.nodes[closure].children) {
+    if (tree.nodes[child].kind != ExpressionKind.closureParameterExpression) body = child;
+  }
+  return body;
+}
+
+// Whether an expression awaits or tries, outside the closures inside it.
+function treeSuspendsOrTries(in tree: ExpressionTree, index: usize): boolean {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.closureExpression) return false;
+  if (kind == ExpressionKind.awaitExpression || kind == ExpressionKind.tryExpression) return true;
+  for (const child of tree.nodes[index].children) {
+    if (treeSuspendsOrTries(tree, child)) return true;
+  }
+  return false;
+}
+
+// Whether the general frame holds the body of an async closure that runs as
+// one (asyncClosureBodyRunsAsFrame), as generalFrameRejection checks a
+// function's: a block's statements, or `return <body>;`.
+export function asyncClosureFrameHoldsBody(
+  in program: Program, in arena: StatementArena, in tree: ExpressionTree, closure: usize
+): boolean {
+  if (tree.nodes[closure].labels[2] == "block") {
+    for (const statement of tree.nodes[closure].statements) {
+      if (!frameStatementIsSupported(program, arena, statement, false, false)) return false;
+    }
+    return true;
+  }
+  const body = closureExpressionBody(tree, closure);
+  return frameExpressionIsSupported(tree, body) || frameExpressionHoistsAwaits(tree, body);
 }
 
 // Why the general frame cannot hold this body, or "" when it can.

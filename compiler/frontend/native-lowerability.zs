@@ -19,7 +19,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -788,6 +788,9 @@ function statementIsFirstTierTailAwait(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // A `try` among the operands can fail before the await; the general
+        // frame runs it and propagates its failure.
+        if (expressionHoldsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         return tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -798,6 +801,16 @@ function statementIsFirstTierTailAwait(
     }
     none => return false;
   }
+}
+
+// Whether a `try` sits in the expression, outside its closures.
+function expressionHoldsTry(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.tryExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (expressionHoldsTry(tree, child)) return true;
+  }
+  return false;
 }
 
 function functionUsesFirstTierTailAwait(
@@ -1395,6 +1408,8 @@ function statementIsFirstTierAwaitLocal(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // As for a tail await, a `try` among the operands needs the frame.
+        if (expressionHoldsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         select tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -3690,6 +3705,7 @@ function validateNativeBody(
           some(tree) => {
             try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
             try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+            try validateNestedTryAwaitOrder(path, tree);
           }
           none => {}
         }
@@ -3700,6 +3716,7 @@ function validateNativeBody(
           some(tree) => {
             try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
             try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+            try validateNestedTryAwaitOrder(path, tree);
           }
           none => {}
         }
@@ -4316,11 +4333,13 @@ function validateHoistedAwaitResults(
   while (index < tree.nodes.length) {
     const node = view tree.nodes[index];
     if (node.kind == ExpressionKind.awaitExpression && index != handled) {
-      // `attempt await f()` hoists the materialized Result.
+      // `attempt await f()` hoists the materialized Result; `try await f()`
+      // holds the success value.
       let valueNode = index;
       let parent: usize = 0;
       while (parent < tree.nodes.length) {
-        if (tree.nodes[parent].kind == ExpressionKind.attemptExpression
+        if ((tree.nodes[parent].kind == ExpressionKind.attemptExpression
+          || tree.nodes[parent].kind == ExpressionKind.tryExpression)
           && tree.nodes[parent].children.length == 1 && tree.nodes[parent].children[0] == index) valueNode = parent;
         parent = parent + 1;
       }
@@ -4342,6 +4361,46 @@ function validateHoistedAwaitResults(
       }
     }
     index = index + 1;
+  }
+}
+
+// A `try await` inside a larger expression runs ahead of its statement, as a
+// prelude, in source order with the statement's awaits but after its
+// value-producing scopes. Suspensions are awaited in source order, so one
+// written before such a scope is refused.
+function validateNestedTryAwaitOrder(in path: String, in tree: ExpressionTree): void throws ModuleResolveError {
+  let tries = Array<usize>();
+  let scopes = Array<usize>();
+  collectTryAwaitsAndScopes(tree, tree.root, inout tries, inout scopes);
+  for (const attempted of tries) {
+    for (const valueScope of scopes) {
+      if (tree.nodes[valueScope].offset > tree.nodes[attempted].offset) {
+        throw loweringBoundary(path, "Z0700",
+          "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first",
+          tree.nodes[attempted].line, tree.nodes[attempted].column, 3);
+      }
+    }
+  }
+}
+
+// The `try await`s and value-producing scopes of an expression, outside its
+// closures.
+function collectTryAwaitsAndScopes(
+  in tree: ExpressionTree, index: usize, inout tries: Array<usize>, inout scopes: Array<usize>
+): void {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return;
+  if (node.kind == ExpressionKind.tryExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.awaitExpression) {
+    tries.push(index);
+    return;
+  }
+  if (node.kind == ExpressionKind.asyncScopeExpression) {
+    scopes.push(index);
+    return;
+  }
+  for (const child of node.children) {
+    collectTryAwaitsAndScopes(tree, child, inout tries, inout scopes);
   }
 }
 
@@ -4526,6 +4585,59 @@ function refuseRepeatedAsyncBlockNamesIn(
           const repeated = repeatedBlockLocalName(body, node.statements, inout names);
           if (repeated.byteLength > 0) throw loweringBoundary(path, "Z0700",
             `an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "${repeated}" is declared twice`,
+            node.line, node.column, 5);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// An async closure that runs as a frame of its own is lifted only when the
+// general frame holds its body, and never in generic code, so one it cannot
+// hold is refused as a suspending function's body is. A worker block keeps
+// its own tier.
+function refuseUnframedAsyncClosures(
+  in path: String, in program: Program, in body: StatementArena, generic: boolean
+): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    try refuseUnframedAsyncClosuresIn(path, program, body, statement.expression, generic);
+    try refuseUnframedAsyncClosuresIn(path, program, body, statement.secondExpression, generic);
+  }
+}
+
+function refuseUnframedAsyncClosuresIn(
+  in path: String,
+  in program: Program,
+  in body: StatementArena,
+  in syntax: Option<ExpressionSyntax>,
+  generic: boolean
+): void throws ModuleResolveError {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let workers = Array<usize>();
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          const worker = threadSpawnBlockClosure(tree, index);
+          if (worker < tree.nodes.length) workers.push(worker);
+          index = index + 1;
+        }
+        let closure: usize = 0;
+        while (closure < tree.nodes.length) {
+          const node = view tree.nodes[closure];
+          closure = closure + 1;
+          if (node.kind != ExpressionKind.closureExpression || !asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
+          let worker = false;
+          for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
+          if (worker) continue;
+          if (generic) throw loweringBoundary(path, "Z0700",
+            "a suspending async closure in generic code is not executable in the native compiler yet",
+            node.line, node.column, 5);
+          if (asyncClosureFrameHoldsBody(program, body, tree, closure - 1)) continue;
+          throw loweringBoundary(path, "Z0700",
+            "suspending async closure is not executable in the native compiler yet",
             node.line, node.column, 5);
         }
       }
@@ -5008,6 +5120,9 @@ function validateNativeFunction(
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
   // Generic code lowers only when used, so these refuse in plain code only.
   try refuseRepeatedAsyncBlockNames(path, declaration.body, typeParameters.length > 0);
+  if (parsedModule < modules.length) {
+    try refuseUnframedAsyncClosures(path, modules[parsedModule].program, declaration.body, typeParameters.length > 0);
+  }
   if (!asynchronous) {
     let yields = false;
     for (const root of declaration.body.roots) {

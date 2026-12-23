@@ -19314,6 +19314,11 @@ function appendCallableOwnerHelpers(
             captureLabelStart,
             "environment"
           );
+          // A by-value parameter the body does not move on is destroyed
+          // after it, as a synchronous closure's is.
+          for (const flag of expression.closureParameterLiveFlags) {
+            output.append(`  bool ${flag} = true;\n`);
+          }
           // A closure typed by an expected `throws E` succeeds with its
           // body's value, as a synchronous one does.
           const immediateThrows = expression.kind == LoweredExpressionKind.closureValue
@@ -19351,6 +19356,23 @@ function appendCallableOwnerHelpers(
           output.append(";\n");
           if (immediateVoid) {
             output.append(`  frame->result = (${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success };\n`);
+          }
+          let owned: usize = 0;
+          while (expression.closureParameterLiveFlags.length > 0 && owned < functionType.parameters.length) {
+            const ownedName = copy expression.labels[parameterLabelStart + owned];
+            const guard = callableCaptureLiveFlag(ownedName);
+            for (const flag of expression.closureParameterLiveFlags) {
+              if (flag != guard) continue;
+              appendCleanup(inout output, LoweredCleanup({
+                name: copy ownedName,
+                type: LoweredType({
+                  kind: functionType.parameters[owned].type.kind,
+                  name: copy functionType.parameters[owned].type.name,
+                }),
+                guard: copy guard,
+              }), 1);
+            }
+            owned = owned + 1;
           }
           appendCallableCaptureLiveMacroUndefs(
             inout output,

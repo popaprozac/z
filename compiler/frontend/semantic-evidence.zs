@@ -703,12 +703,13 @@ export function recordExpressionResolution(
 // with the scope (`async scope { ... } > 3`) starts at the scope's own
 // offset; no expression starts inside a keyword, so each keeps its record.
 // The key an operand's checked type is recorded under when its expression
-// holds a match value: lowering may run the operand ahead of that match, into
-// a temporary of this type. Expression nodes that start at the same source
-// offset share an offset key, so this one is made of the expression's start
-// and the node's index, above any source offset.
+// holds a match value or a nested `try`: lowering may run the operand ahead
+// of it, into a temporary of this type. Expression nodes that start at the
+// same source offset share an offset key, so this one is made of the
+// expression's start and the node's index, above any source offset and the
+// narrowed-read keys. It stays an exact integer for the Stage 0 bridge.
 export function operandTypeKey(expressionOffset: usize, node: usize): usize {
-  return 4611686018427387904 + expressionOffset * 65536 + node;
+  return 6755399441055744 + expressionOffset * 65536 + node;
 }
 
 // Where a `for` loop over an `Iterator<T>` records the type its `next`

@@ -848,6 +848,20 @@ call's temporary in synchronous code. A result holding an Objective-C
 reference, a borrowed view, or other native storage remains outside this tier
 (Z0700).
 
+A nested `try await`, such as `` `${try await load(name)}!` `` or
+`measure(try await textTask)`, runs ahead of its statement in the same way, in
+source order with the statement's other awaits, and a failure releases what
+the statement had already produced. A synchronous `try` may sit anywhere in
+such a statement too, as in `await fetch(try check(id))`; it runs after the
+awaits, left to right with the rest of the statement. Both hold in an async
+closure as in a named async function. An async closure whose expression body
+awaits or uses `try` inside a larger expression, such as
+``async () => `${await name()}!` ``, runs as `{ return <body>; }` would, and
+a closure body the native frame cannot run yet is Z0700 at the closure, as the
+same body is in a named function; so is such a closure in generic code. In the native compiler a `try await` written
+before a value-producing `async scope` in the same expression is Z0700 for
+now; bind one of them to a `const` first.
+
 Fixed arrays, `Array<T>`, and `Slice<T>` support positional local patterns:
 
 ```z
@@ -1982,8 +1996,8 @@ const operation: Operation = async () =>
 The stored callable is infallible at its outer boundary: invoking it produces
 one `Result<Value, OperationError>`. Its child task's existing result storage is
 transferred into the callable frame without an additional allocation or nested
-result. Suspended `try await` propagation from a stored closure remains a later
-native lowering tier.
+result. A closure whose type declares `throws` may instead propagate the
+failure to its caller with `try await`, alone or inside a larger expression.
 
 The fixed-point emitter now reuses that same frame for the first public
 callable-backed task shape inside an unnamed `async scope`. A stored
@@ -2373,11 +2387,13 @@ const total = combine(
 const length = measure(try await textTask);
 ```
 
-Each operation is awaited in source order. A failure skips the enclosing value
-expression, destroys already-produced hidden values plus ordinary live owners,
-and returns the compatible error from the enclosing function. A successful
-cleanup-bearing value is borrowed or transferred according to the receiving
-parameter capability exactly as though it had first been given a local name.
+Each operation is awaited in source order, before the rest of the statement,
+which then runs left to right, a synchronous `try` included. A failure skips
+the enclosing value expression, destroys already-produced hidden values plus
+ordinary live owners, and returns the compatible error from the enclosing
+function. A successful cleanup-bearing value is borrowed or transferred
+according to the receiving parameter capability exactly as though it had
+first been given a local name.
 
 Synchronous and async error values may contain cleanup-bearing fields such as
 `String`, ARC identity, or move-only native owners nested in a Z value.
@@ -2774,9 +2790,10 @@ runs first, and a number, boolean, or plain enum read before it keeps the
 value it had then, even if an arm changes the storage it came from. In an arm
 of `?:` or the right operand of `&&` or `||` it runs only when that branch
 does. `return`, `throw`, `break`, and `continue` in an arm keep their meaning,
-and what the expression had already computed is released. A value-producing
-`try`, `await`, or `async scope` in the same statement keeps its own rule and
-runs ahead of the statement.
+and what the expression had already computed is released. A synchronous `try`
+in the same expression runs where it is written in the same way. An `await`
+(with any `try` or `attempt` of it) or a value-producing `async scope` in the
+same statement keeps its own rule and runs ahead of the statement.
 
 A synchronous closure's expression body is a statement of its own,
 `return <body>;`, or the body itself when the closure returns `void`, so a
@@ -4978,9 +4995,7 @@ function. A `try` in a closure inside the scope belongs to
 that body, and an attempted scope inside another catches its own failures.
 The enclosing function needs no error type of its own, and a `try` outside
 the scope still propagates to it. Only the native compiler implements the
-attempted form. In it, `for try await` inside an attempted scope is `Z1000`,
-and a `try await` nested in a larger expression (`select try await f()`) has
-the frame's existing limit: bind its value first.
+attempted form. In it, `for try await` inside an attempted scope is `Z1000`.
 
 Code performing long synchronous chunks inside an async task can cooperate
 with its current executor explicitly:
