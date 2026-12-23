@@ -7142,7 +7142,8 @@ struct CleanupMoveIndex {
   movedNames: Set<String>;
   // Locals assigned after their declaration; a move does not end their life.
   reassignedNames: Set<String>;
-  borrowedBridgeNames: Set<String>;
+  // Locals that may still own their value after a move of their name.
+  keptNames: Set<String>;
   movedThreadBindingOffsets: Array<usize>;
   hasControlFlow: boolean;
 }
@@ -7218,6 +7219,13 @@ function collectDirectStatementMovedNames(
   }
 }
 
+// Sibling scopes and closures may each declare a name, and a move of one counts
+// for all of them here: a live flag on each tells which one moved.
+function noteDeclaredName(in name: String, inout declared: Set<String>, inout kept: Set<String>): void {
+  if (declared.has(name)) kept.add(copy name);
+  declared.add(copy name);
+}
+
 function cleanupMoveIndex(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -7228,9 +7236,19 @@ function cleanupMoveIndex(
 ): CleanupMoveIndex {
   let movedNames = Set<String>();
   let reassignedNames = Set<String>();
-  let borrowedBridgeNames = Set<String>();
+  let keptNames = Set<String>();
+  let declaredNames = Set<String>();
   let hasControlFlow = false;
   for (const statement of arena.nodes) {
+    if (statement.kind == StatementKind.variableStatement) {
+      noteDeclaredName(statement.name, inout declaredNames, inout keptNames);
+    }
+    for (const binding of statement.objectBindings) {
+      noteDeclaredName(binding.bindingName, inout declaredNames, inout keptNames);
+    }
+    for (const binding of statement.arrayBindings) {
+      noteDeclaredName(binding.bindingName, inout declaredNames, inout keptNames);
+    }
     collectDirectStatementMovedNames(
       program,
       importedTypes,
@@ -7270,7 +7288,14 @@ function cleanupMoveIndex(
       // contextual NSString conversion. Keep the source's lexical cleanup;
       // only a real lowered move may clear its live flag later.
       const root = loweredExpressionStorageRoot(expressions, expression.children[0]);
-      if (root.byteLength > 0) borrowedBridgeNames.add(move root);
+      if (root.byteLength > 0) keptNames.add(move root);
+    }
+    // A closure may move on the reference it retained, by the owner's name. The
+    // owner still has its own: only its own move clears its live flag.
+    if (expression.kind == LoweredExpressionKind.retainValue && expression.children.length == 1) {
+      const owner = expression.children[0];
+      if (expressions[owner].kind == LoweredExpressionKind.localValue
+        || expressions[owner].kind == LoweredExpressionKind.parameterValue) keptNames.add(copy expressions[owner].value);
     }
     if (
       (expression.kind != LoweredExpressionKind.moveValue
@@ -7334,7 +7359,7 @@ function cleanupMoveIndex(
   return CleanupMoveIndex({
     movedNames: move movedNames,
     reassignedNames: move reassignedNames,
-    borrowedBridgeNames: move borrowedBridgeNames,
+    keptNames: move keptNames,
     movedThreadBindingOffsets: move movedThreadBindingOffsets,
     hasControlFlow,
   });
@@ -7344,7 +7369,7 @@ function cleanupMoveIndex(
 // its last use. Reassignment revives it, so it must be tracked like control flow.
 function cleanupIndexNeedsGuard(in index: CleanupMoveIndex, in name: String): boolean {
   return index.hasControlFlow
-    || index.borrowedBridgeNames.has(name)
+    || index.keptNames.has(name)
     || index.reassignedNames.has(name);
 }
 
@@ -10957,10 +10982,10 @@ function pushThreadCaptureValue(
     Array<String>()
   );
   if (!capture.owned) return local;
-  // A sending endpoint or a shared Option is retained, not moved: the source
-  // keeps its own reference, as it does for the class or function it holds.
-  if ((capture.type.kind == LoweredTypeKind.channelEndpointType
-      && moduleTypeRetainsCapturedIdentity(capture.type))
+  // A shared identity, such as a function value or a sending endpoint, or an
+  // Option of one, is retained, not moved: the source keeps its own reference
+  // and may still use it.
+  if (moduleTypeRetainsCapturedIdentity(capture.type)
     || moduleOptionSharesPayload(program, importedTypes, capture.type)) {
     let retained = Array<usize>();
     retained.push(local);
@@ -11072,26 +11097,6 @@ function collectMutexClosureCaptures(
     index = index + 1;
   }
   return captures;
-}
-
-function pushMutexCaptureValue(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  inout expressions: Array<LoweredExpression>,
-  in capture: LoweredClosureCapture
-): usize {
-  if (!capture.owned || !moduleTypeRetainsCapturedIdentity(capture.type)) {
-    return pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
-  }
-  const local = pushExpression(
-    inout expressions,
-    capture.name == "this" ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue,
-    capture.name, Array<usize>(), Array<String>()
-  );
-  return pushExpression(
-    inout expressions, LoweredExpressionKind.retainValue, capture.type.name,
-    Array<usize>(local), Array<String>()
-  );
 }
 
 function collectObjCPoolClosureCaptures(
@@ -18337,7 +18342,7 @@ function lowerExpressionNode(
                 capture.name.byteLength
               ));
               labels.push(captureTypeIdentity(capture.type));
-              const captureValue = pushMutexCaptureValue(program, importedTypes, inout output, capture);
+              const captureValue = pushThreadCaptureValue(program, importedTypes, inout output, capture);
               children.push(captureValue);
             }
             const mutexName = intrinsicMutexName(valueType);
@@ -28895,7 +28900,7 @@ function completeNativeClosureBlocks(
       expressions[expressionIndex].labels.push(
         captureTypeIdentity(capture.type)
       );
-      const captureValue = pushMutexCaptureValue(program, importedTypes, inout expressions, capture);
+      const captureValue = pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
       expressions[expressionIndex].children.push(captureValue);
     }
     const mutexResultType = try lowerModuleTypeName(
