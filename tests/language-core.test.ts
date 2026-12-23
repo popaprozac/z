@@ -136,7 +136,7 @@ test("keeps field storage spelling consistent across C backends without changing
     assert.equal(cFieldName(name), name);
   }
   assert.throws(() => compileToC("struct Item { _z_field_signed: i32; }", "reserved-field.zs"), /reserved for compiler-generated storage/);
-  assert.throws(() => compileToC("export c struct Item { signed: i32; }", "public-field.zs"), /not a valid public C identifier/);
+  assert.throws(() => compileToC("@abi(c)\nexport struct Item { signed: i32; }", "public-field.zs"), /not a valid public C identifier/);
 });
 import type {
   ForeignFunctionDeclaration,
@@ -2858,7 +2858,9 @@ test("keeps linked module identities out of source-facing diagnostics", () => {
 
       export class Application {
         readonly name: String;
-        status: i32 on thread.main;
+
+        @thread(main)
+        status: i32;
       }
 
       export struct Status {
@@ -4133,8 +4135,10 @@ test("borrows disjoint fixed-layout value-struct fields independently", () => {
   check(asyncProjection, "projected-async-inout.zs");
   const asyncProjectionRejections: Array<[string, string, RegExp]> = [
     [
-      "await increment(inout point.x);",
-      "await on thread.main increment(inout point.x);",
+      "async function main(): i32 {",
+      "@thread(main)\n    async function incrementOnMain(inout value: i32): void { value = value + 1; }\n"
+        + "    async function work(): void {\n      let point = Point({ x: 40 });\n      await incrementOnMain(inout point.x);\n    }\n"
+        + "    async function main(): i32 {",
       /a projected field borrow cannot cross to another executor/,
     ],
     [
@@ -5077,6 +5081,8 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
     .find((pattern: { name: string }) => pattern.name === "keyword.control.concurrent.capture.z");
   const ownershipPattern = grammar.repository.keywords.patterns
     .find((pattern: { name: string }) => pattern.name === "keyword.operator.ownership.z");
+  const overloadPattern = new RegExp(grammar.repository.keywords.patterns
+    .find((pattern: { name: string }) => pattern.name === "storage.modifier.overload.z")?.match ?? "$^");
   const asyncProjection = foreignDeclarationPatterns
     .find((pattern: { name: string }) => pattern.name === "meta.declaration.async-callback-projection.foreign.z");
   const asyncProjectionPattern = new RegExp(asyncProjection?.begin ?? "$^");
@@ -5086,9 +5092,29 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
     .find((pattern: { name: string }) => pattern.name === "meta.declaration.field-projection.foreign.z");
   assert.equal(exportPattern?.name, "keyword.control.export.z");
   assert.match("task fetch()", new RegExp(taskPattern?.match ?? "$^"));
-  assert.match("task on thread.main", new RegExp(taskPattern?.match ?? "$^"));
   assert.match("using (in value)", new RegExp(usingPattern?.match ?? "$^"));
   assert.doesNotMatch("const using = operation;", new RegExp(usingPattern?.match ?? "$^"));
+  for (const declaration of ["export overload function describe(value: i32)", "overload async function load()", "internal overload inline function f()", "overload cold function fail()",
+    "private overload static function make()", "overload constructor(value: i32)"]) {
+    assert.match(declaration, overloadPattern, declaration);
+  }
+  for (const name of ["const overload = 3;", "overload(value);", "function overload(value: i32)"]) {
+    assert.doesNotMatch(name, overloadPattern, name);
+  }
+  const keywordRule = (scope: string) => new RegExp(grammar.repository.keywords.patterns
+    .find((pattern: { name: string }) => pattern.name === scope)?.match ?? "$^");
+  const placementPattern = keywordRule("storage.modifier.placement.z");
+  for (const declaration of ["inline function numericAdd(a: Value)", "export cold function fail()", "static inline function f()"]) {
+    assert.match(declaration, placementPattern, declaration);
+  }
+  for (const name of ["const inline = true;", "cold(value);", "function cold(): void"]) {
+    assert.doesNotMatch(name, placementPattern, name);
+  }
+  const dispatchPattern = keywordRule("keyword.control.dispatch.z");
+  assert.match("dispatch while (true) {", dispatchPattern);
+  for (const name of ["const dispatch = 1;", "dispatch(event);", "dispatch.while"]) {
+    assert.doesNotMatch(name, dispatchPattern, name);
+  }
   assert.match(".yield()", memberCallPattern);
   assert.match("thread.main", executorPathPattern);
   assert.equal(executorPath.captures[1].name, "entity.name.namespace.z");
@@ -5215,6 +5241,12 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.match(stringPatterns, /meta\.interpolation\.z/);
   assert.match(stringPatterns, /punctuation\.definition\.template-expression\.begin\.z/);
   assert.match(stringPatterns, /punctuation\.definition\.template-expression\.end\.z/);
+  // Code inside `${...}` is embedded, so themes stop drawing its punctuation in
+  // string color, and its own braces nest instead of ending it.
+  const interpolation = grammar.repository.strings.patterns[0].patterns
+    .find((rule: { name?: string }) => rule.name === "meta.interpolation.z");
+  assert.equal(interpolation.contentName, "meta.embedded.line.z");
+  assert.deepEqual(interpolation.patterns, [{ include: "$self" }, { include: "#blocks" }]);
   assert.match(commentPatterns, /comment\.block\.z/);
   assert.doesNotMatch(keywordPattern, /success|failure/);
 
@@ -5227,4 +5259,37 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.match(extension, /semanticTokensRegistration\?\.dispose\(\)/);
   assert.match(extension, /createFileSystemWatcher/);
   assert.match(extension, /restartLanguageServer/);
+});
+
+test("the TextMate grammar highlights compiler attributes and `@raw` native bodies", () => {
+  type Rule = {
+    readonly match?: string;
+    readonly begin?: string;
+    readonly end?: string;
+    readonly patterns?: ReadonlyArray<{ readonly include?: string }>;
+  };
+  const grammar = JSON.parse(readFileSync(resolve(projectRoot, "editors/vscode/syntaxes/z.tmLanguage.json"), "utf8")) as {
+    readonly patterns: ReadonlyArray<{ readonly include?: string }>;
+    readonly repository: Record<string, { readonly patterns: ReadonlyArray<Rule> }>;
+  };
+  assert.ok(grammar.patterns.some((pattern) => pattern.include === "#attributes"));
+  const attributes = grammar.repository.attributes!.patterns.map((rule) => new RegExp(rule.match ?? rule.begin!));
+  for (const source of ["@thread(main)", "@thread(any)", "@thread(main);", "@abi(c)", '@abi(c, name: "z_add")', "@if(target.macos)"]) {
+    assert.ok(attributes.some((pattern) => pattern.test(source)), source);
+  }
+  assert.ok(!attributes.some((pattern) => pattern.test("@thread(sideways)")));
+  assert.ok(!attributes.some((pattern) => pattern.test('@abi(c, name: "1x")')));
+  // An `@if` condition may nest parentheses before its closing `)`.
+  const condition = grammar.repository.attributeCondition!.patterns[0]!;
+  assert.equal(condition.patterns?.[0]?.include, "#attributeCondition");
+
+  // `@raw(c)` embeds the function's body, the first `{` after its signature.
+  const rawBodies = grammar.repository.rawNativeBodies!.patterns;
+  for (const [language, body] of [["c", "#rawCBody"], ["cpp", "#rawCppBody"], ["objc", "#rawObjCBody"]] as const) {
+    const rule = rawBodies.find((candidate) => candidate.begin?.startsWith("(@)")
+      && new RegExp(candidate.begin).exec(`@raw(${language})`)?.[4] === language);
+    assert.ok(rule, language);
+    assert.equal(rule.patterns?.[0]?.include, body);
+    assert.equal(rule.end, "(?<=\\})");
+  }
 });

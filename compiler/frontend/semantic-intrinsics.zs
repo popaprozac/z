@@ -300,6 +300,24 @@ export function numericBitsSignature(in valueType: String, fromBits: boolean): M
   });
 }
 
+// `usize.addressOf(in handle)`: one borrowed native pointer in, its address out.
+export function nativeHandleAddressSignature(in handleType: String): ModuleFunctionSignature {
+  return ModuleFunctionSignature({
+    asynchronous: false,
+    executorAffinity: "",
+    threadContract: "",
+    typeParameters: Array<String>(),
+    typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
+    parameterModes: Array<String>("in"),
+    parameterTypes: Array<String>(copy handleType),
+    viewParameter: Option<usize>.none,
+    invalidatesParameters: Array<usize>(),
+    invalidatesLifetimes: Array<String>(),
+    returnType: "usize",
+    errorType: "",
+  });
+}
+
 export function collectionMethodSignature(
   in ownerType: String,
   in methodName: String

@@ -20,18 +20,58 @@ z check [entry.zs | project-directory | z.json]
 z test [entry.zs | project-directory | z.json]
 z emit [entry.zs | project-directory | z.json]
 z emit <entry.zs> <output.c>                 # bootstrap compatibility
-z metadata [entry.zs | project-directory | z.json]
+z metadata [entry.zs | project-directory | z.json] [--declarations]
 z build [project-directory | z.json] [--release]
 z build <entry.zs> <output> [--release]
 z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 ```
 
 `metadata` emits versioned compiler-owned JSON for tools that need checked
-public symbols and resolved public call sites. Literal call arguments remain
-literal evidence, while non-literals retain only their checked Z type. The
-artifact is framework-neutral: consumers such as Zapp interpret their own
-public builder calls without teaching the Z compiler about services or scanning
-source text.
+public symbols, resolved public call sites (`calls`), and struct literal sites
+(`structLiterals`). A struct literal is listed when its struct is exported,
+wherever it is written, whether named (`Type({ ... })`) or taking its type from
+its context (`send({ ... })`, `return { ... };`, `const o: Type = { ... };`, a
+payload). Its `fields` are the fields it writes that are public, in source
+order, and a leading `...source` spread appears as a `spread` entry. That
+entry's `mode` is `plain`, `copy`, or `move`, and its `source` is the `name`,
+`line`, `column`, and `offset` of the declaration of the local it reads: a
+`const` or `let`, a parameter, or a name a closure, loop, match arm, or
+destructuring binds. When that local is a `const` initialized directly by a
+literal of the same struct, `literal.offset` is the `offset` of that literal's
+entry, so a consumer can follow a chain of spreads back to the fields each one
+writes; otherwise the entry has no `literal`. Fields
+left to their defaults are absent, so `{}` has no fields. Literal call
+arguments and field values remain literal evidence, while non-literals retain
+only their checked Z type. An argument's type is its parameter's type and a
+field's is the field's declared type, with type arguments resolved, so a value
+written to an optional field `name?: T` reports `Option<T>`. A call's `offset`,
+`line`, and `column` are its opening parenthesis (the `new` keyword for a
+constructor call) and `end` is just past its closing `)`. A named literal is
+anchored the same way, at the `(` of `Type({ ... })` through its `)`, and is
+listed once; a contextual literal is anchored at its `{` and ends just past its
+`}`. A call or literal written inside another one is its own entry, so a
+consumer attributes it by span containment. The artifact is framework-neutral:
+consumers such as Zapp interpret their own public builder calls and literals
+without teaching the Z compiler about services or scanning source text.
+Function, method, and constructor signatures list their parameters' names in
+`parameterNames`, beside `parameterModes` and `parameterTypes`.
+
+`metadata --declarations` serves tools, such as code generators, that need a
+program's declarations before its bodies check. It parses every module and
+resolves imports and declaration signatures but checks no body and prepares
+nothing for lowering, so `calls` and `structLiterals` are empty and generated
+call adapters, which need checked bodies, are not applied. Declaration errors,
+such as an unknown type in a signature, an imported name that is not exported,
+or a duplicate declaration, are listed in the top-level `diagnostics` list,
+each with `path`, `line`, `column`, `code` (`null` when the error has none),
+and `message`. A module's signatures are checked up to its first error, so a
+module lists at most one such error. Errors inside bodies are not reported.
+The command exits 0 whenever it writes JSON, so a consumer reads `diagnostics`
+rather than the exit status; it exits 1 with nothing on stdout only when
+nothing can be written: a lexer or parser error in any module, since the
+parser does not recover, or an entry, module, or foreign import that cannot be
+loaded. Without the flag, any error fails the command with exit 1, so
+`diagnostics` is always empty.
 
 This is still narrower than the Stage-0 compiler in language and foreign
 coverage even though it already has a more artifact-oriented command surface.
@@ -51,8 +91,8 @@ is configured, the driver supplies its host platform, but never invents a minimu
 OS version. Deprecation warnings and remaining native availability composition
 are separate parity work; native subclass execution remains gated.
 Swift target preparation, broader foreign declaration records, cross-platform
-target selection, custom profiles, polished diagnostics, cache eviction, and
-the complete production command options remain with Stage 0
+target selection, custom profiles, polished diagnostics, build-cache eviction,
+and the complete production command options remain with Stage 0
 until equivalent native paths are proven. Versioned shared-library policy,
 Windows import-library publication, and header-only emission are not
 implemented yet. Project `emit` prints its selected complete translation unit
@@ -105,7 +145,8 @@ constants, records, plain value-ABI functions, and Objective-C declarations
 remain usable without an empty sidecar; when a `.zd` is present the driver
 normalizes its extra facts in Z. The driver supplies only checked callables to
 native semantic analysis. Artifacts live under the owning
-project's `.z-cache/foreign`; their driver identity includes the importing
+project's `.z-cache/foreign`, or in a machine-wide cache that projects read in
+place; their driver identity includes the importing
 module, header, contract contents, include directories, and target settings.
 The adapter metadata additionally hashes Clang's preprocessed header view, so a
 cache hit skips the AST producer while changes in transitive headers invalidate
@@ -141,13 +182,18 @@ it receives no cleanup and cannot escape or become owned `Option` storage. C++,
 Objective-C, Swift, unions, callbacks, owner-tied borrowed provenance, and richer
 `.zd` facts remain with Stage 0 until their raw records and
 normalized FIIR cross together.
-Foreign-cache locking and cache eviction remain toolchain hardening.
+After a load that ran the adapter, at most once a day for each cache
+directory, the driver removes foreign artifacts whose recorded inputs changed;
+see [the Foreign Interface IR](../../docs/foreign-interface-ir.md).
+Foreign-cache locking remains toolchain hardening.
 
 `check` accepts an export-only entry module. `emit`, `build`, and `run` require
 `function main(): i32`; a present but incompatible `main` is rejected by every
 command before native emission. Lexer, parser, and semantic failures render
 their canonical Z path, line and column, source line, and caret without
-round-tripping through Stage 0.
+round-tripping through Stage 0, then each note in the same shape and an
+optional `help:` line. `z lsp` reads that output back: notes become the
+diagnostic's related information and the help follows its message.
 
 The bootstrap regression first emits this driver through the trusted Stage-0
 seed, then asks that native executable to build `main.zs` again. The

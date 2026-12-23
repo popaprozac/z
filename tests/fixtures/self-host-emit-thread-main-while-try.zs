@@ -37,11 +37,12 @@ function finish(value: i32): i32 throws LoopTryError {
   return value;
 }
 
+@thread(main)
 async function inspect(
   limit: i32,
   failBeforeWait: boolean,
   failAfterWait: boolean
-): i32 throws LoopTryError on thread.main {
+): i32 throws LoopTryError {
   let current = 0;
   let observed = 0;
   while (current < limit) {
@@ -65,9 +66,10 @@ async function inspect(
   return observed;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const successWorker = thread.spawn(async (): i32 throws LoopTryError => {
-    return try await on thread.main inspect(2, false, false);
+    return try await inspect(2, false, false);
   });
   const successResult = attempt await successWorker;
   const successCode: i32 = match (successResult) {
@@ -76,7 +78,7 @@ async function main(): i32 on thread.main {
   };
 
   const beforeWorker = thread.spawn(async (): i32 throws LoopTryError => {
-    return try await on thread.main inspect(2, true, false);
+    return try await inspect(2, true, false);
   });
   const beforeResult = attempt await beforeWorker;
   const beforeCode: i32 = match (beforeResult) {
@@ -85,7 +87,7 @@ async function main(): i32 on thread.main {
   };
 
   const afterWorker = thread.spawn(async (): i32 throws LoopTryError => {
-    return try await on thread.main inspect(2, false, true);
+    return try await inspect(2, false, true);
   });
   const afterResult = attempt await afterWorker;
   const afterCode: i32 = match (afterResult) {

@@ -4,7 +4,6 @@ import { basename, delimiter, resolve } from "node:path";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -13,6 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { mkdtempSync } from "./temporary-directories.ts";
 import { test as bunTest } from "bun:test";
 import {
   analyzeSource,
@@ -52,6 +52,7 @@ import {
   definition,
   diagnostics,
   hover,
+  semanticTokenModifiers,
   semanticTokens,
   semanticTokenTypes,
 } from "../../compiler/src/language-service.ts";
@@ -109,6 +110,7 @@ export {
   resolveForeignFunctionDeclarationStreams,
   rmSync,
   runWithBufferedStdoutOrSpill,
+  semanticTokenModifiers,
   semanticTokens,
   semanticTokenTypes,
   spawn,

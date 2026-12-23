@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import type { ImportDeclaration } from "./ast.ts";
 import { parse } from "./parser.ts";
 import { lex, type Token } from "./lexer.ts";
-import { prepareProject } from "./project.ts";
+import { prepareProject, type DeploymentTarget } from "./project.ts";
 import {
   fingerprintForeignFunctionDeclarations,
   resolveForeignFunctionDeclarationStream,
@@ -22,7 +22,7 @@ import { foreignDeclarationProtocolVersion } from "./foreign-declaration-protoco
 // Bump when producer semantics change without changing the ZFDCL wire shape.
 // Cached declaration evidence must be regenerated even when an older artifact
 // remains structurally decodable by the native frontend.
-const foreignDeclarationProducerRevision = 11;
+const foreignDeclarationProducerRevision = 12;
 
 function adjacentContract(
   sourcePath: string,
@@ -112,16 +112,29 @@ export function moduleImports(source: string, sourcePath: string): ImportDeclara
   return parse(importTokens, sourcePath).imports;
 }
 
+// The native driver's effective project settings. When the driver passes
+// them, its z.json reading is the only one; Stage 0's does not know native-only
+// manifest fields such as `platforms`.
+export type ForeignImportSettings = {
+  readonly includeDirectories: readonly string[];
+  readonly deploymentTarget: DeploymentTarget | null;
+  // Preprocessor definitions from pkg-config, as `NAME` or `NAME=VALUE`.
+  readonly defines?: readonly string[];
+};
+
 export function writeForeignDeclarationArtifact(
   sourceArgument: string,
   header: string,
   outputArgument: string,
-  projectArgument?: string,
+  projectArgument?: string | ForeignImportSettings,
 ): void {
   const sourcePath = resolve(sourceArgument);
   const source = readFileSync(sourcePath, "utf8");
   const imports = moduleImports(source, sourcePath);
-  const project = prepareProject(projectArgument ?? sourcePath);
+  const project = typeof projectArgument === "object"
+    ? projectArgument
+    : prepareProject(projectArgument ?? sourcePath);
+  const defines = typeof projectArgument === "object" ? projectArgument.defines ?? [] : [];
   const declaration = imports.find((candidate) => candidate.header === header);
   if (!declaration) {
     throw new Error(
@@ -136,6 +149,7 @@ export function writeForeignDeclarationArtifact(
     project.includeDirectories,
     project.deploymentTarget,
     `${outputPath}.${process.pid}.deps.make`,
+    defines,
   );
   const contract = adjacentContract(
     sourcePath,
@@ -191,6 +205,7 @@ export function writeForeignDeclarationArtifact(
     // Also invalidate the in-process header cache when this API is called
     // repeatedly and only a transitive header (not the root header) changed.
     producerFingerprint.value,
+    defines,
   );
   if (shared === null) {
     mkdirSync(dirname(sharedPath), { recursive: true });

@@ -36,7 +36,10 @@ function standardSignature(
   });
 }
 
-function namespaceHeader(
+// The module a namespace import names. `import { console } from "std"`
+// binds std/console through the std facade, as `import console from
+// "std/console"` does.
+export function namespaceHeader(
   in program: Program,
   in namespaceName: String
 ): String {
@@ -48,8 +51,50 @@ function namespaceHeader(
       0,
       declaration.header.byteLength
     );
+    if (declaration.selective && declaration.header == "std") {
+      for (const binding of declaration.bindings) {
+        if (binding.importedName == "console" && binding.localName == namespaceName) return "std/console";
+      }
+    }
   }
   return "";
+}
+
+// `thread` is imported by name (`import { thread } from "std/thread"`).
+function threadBinding(
+  in program: Program,
+  in localName: String
+): boolean {
+  for (const declaration of program.imports) {
+    if (!declaration.selective || declaration.header != "std/thread") continue;
+    for (const binding of declaration.bindings) {
+      if (binding.importedName == "thread" && binding.localName == localName) return true;
+    }
+  }
+  return false;
+}
+
+// Host-loop integration for the main executor: a loop that owns the main
+// thread runs its ready work (drainMain) and, on Linux, watches its wake
+// descriptor.
+function threadCall(
+  in memberName: String,
+  argumentCount: usize
+): Option<NativeStandardCallShape> {
+  if (argumentCount != 0) return Option<NativeStandardCallShape>.none;
+  if (memberName == "drainMain") {
+    return Option.some(NativeStandardCallShape({
+      name: "thread.drainMain",
+      signature: standardSignature(Array<String>(), Array<String>(), "Option<u64>", ""),
+    }));
+  }
+  if (memberName == "mainWakeDescriptor") {
+    return Option.some(NativeStandardCallShape({
+      name: "thread.mainWakeDescriptor",
+      signature: standardSignature(Array<String>(), Array<String>(), "Option<i32>", ""),
+    }));
+  }
+  return Option<NativeStandardCallShape>.none;
 }
 
 function fsCall(in memberName: String): Option<NativeStandardCallShape> {
@@ -178,6 +223,45 @@ function fsCall(in memberName: String): Option<NativeStandardCallShape> {
       ),
     }));
   }
+  if (memberName == "list") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    return Option.some(NativeStandardCallShape({
+      name: "fs.list",
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "Array<String>",
+        "String"
+      ),
+    }));
+  }
+  if (memberName == "delete") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    return Option.some(NativeStandardCallShape({
+      name: "fs.delete",
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "boolean",
+        "String"
+      ),
+    }));
+  }
+  if (memberName == "deleteTree") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    return Option.some(NativeStandardCallShape({
+      name: "fs.deleteTree",
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "boolean",
+        "String"
+      ),
+    }));
+  }
   if (memberName == "realPath") {
     parameterModes.push("in");
     parameterTypes.push("String");
@@ -232,6 +316,30 @@ function processCall(in memberName: String): Option<NativeStandardCallShape> {
         "i32",
         "String"
       ),
+    }));
+  }
+  return Option<NativeStandardCallShape>.none;
+}
+
+// A std/io stream's method, named `stream.method` (`stdin.read`): the streams
+// are not values, so each call names its stream.
+function ioCall(in memberName: String): Option<NativeStandardCallShape> {
+  if (memberName == "stdin.read") {
+    return Option.some(NativeStandardCallShape({
+      name: "io.stdin.read",
+      signature: standardSignature(Array<String>("inout"), Array<String>("Array<u8>"), "usize", "String"),
+    }));
+  }
+  if (memberName == "stdout.write") {
+    return Option.some(NativeStandardCallShape({
+      name: "io.stdout.write",
+      signature: standardSignature(Array<String>("in"), Array<String>("Array<u8>"), "void", "String"),
+    }));
+  }
+  if (memberName == "stdout.flush") {
+    return Option.some(NativeStandardCallShape({
+      name: "io.stdout.flush",
+      signature: standardSignature(Array<String>(), Array<String>(), "void", "String"),
     }));
   }
   return Option<NativeStandardCallShape>.none;
@@ -369,5 +477,7 @@ export function nativeStandardCall(
     return mathCall(memberName, argumentType, argumentCount);
   }
   if (header == "std/console") return consoleCall(memberName, argumentCount);
+  if (header == "std/io") return ioCall(memberName);
+  if (threadBinding(program, namespaceName)) return threadCall(memberName, argumentCount);
   return Option<NativeStandardCallShape>.none;
 }

@@ -1,10 +1,12 @@
 import { Map, Set } from "std/collections";
+import { NativeLoopExit } from "./semantic-flow-state.zs";
 
 export struct ModuleSource {
   path: String;
   source: String;
   packageIdentity: String = "";
   targetPlatform: String = "";
+  targetArchitecture: String = "";
   targetMinimumVersion: String = "";
   packageSpecifiers: Array<String>;
 }
@@ -25,6 +27,16 @@ export enum ModuleResolveErrorKind {
   unsupportedLowering,
 }
 
+// Another place an error involves, such as where a used value moved. It is
+// printed after the error, in the error's shape.
+export struct ModuleResolveNote {
+  path: String;
+  line: usize;
+  column: usize;
+  length: usize;
+  message: String;
+}
+
 export struct ModuleResolveError {
   kind: ModuleResolveErrorKind;
   code: String = "";
@@ -33,6 +45,9 @@ export struct ModuleResolveError {
   line: usize;
   column: usize;
   length: usize = 1;
+  notes: Array<ModuleResolveNote> = Array<ModuleResolveNote>();
+  // A fix to suggest, printed last with no location; empty for none.
+  help: String = "";
 }
 
 export function moduleResolutionError(
@@ -79,6 +94,9 @@ export struct ResolvedModule {
   dependencies: Array<usize>;
   symbols: Array<ModuleSymbol>;
   symbolIndices: Map<String, usize>;
+  // `export { ... } from` entries (reexportSymbol): exports of this module
+  // that are not names in it, so no lookup of `symbols` sees them.
+  reexports: Array<ModuleSymbol>;
   semanticEvidence: ModuleSemanticEvidence;
 }
 
@@ -95,6 +113,18 @@ export struct ModuleMatchSubjectType {
 export struct ModuleClosureCaptures {
   offset: usize;
   names: Array<String>;
+}
+
+// A checked closure: where it starts and its body ends, and its parameters'
+// names, checked types and positions. Each name bound inside it, a parameter
+// or a local, is scoped to it: lowering resolves names as the check did.
+export struct ModuleClosureScope {
+  offset: usize;
+  endOffset: usize;
+  parameterNames: Array<String>;
+  parameterTypes: Array<String>;
+  parameterLines: Array<usize>;
+  parameterColumns: Array<usize>;
 }
 
 // A call that omits trailing parameters with defaults, keyed by the offset
@@ -127,24 +157,79 @@ export struct ModuleOptionalAccessType {
   typeName: String;
 }
 
+// A checked `Type({ ... })` literal of a struct, by the offset of its `(`.
+// Program metadata reports these sites; nothing else reads them.
+export struct ModuleStructLiteralResolution {
+  offset: usize;
+  line: usize;
+  column: usize;
+  targetModuleIndex: usize;
+  targetSymbolIndex: usize;
+  typeArguments: Array<String>;
+  // Each written entry's checked type, in source order: a field's type, or
+  // the source type of a leading spread.
+  entryTypes: Array<String>;
+}
+
+// A static method read as a value, `Type.m`, by the offset of its name: its
+// place among the type's methods, and its emitted name.
+export struct ModuleStaticMethodValue {
+  offset: usize;
+  methodIndex: usize;
+  name: String;
+}
+
 export struct ModuleSemanticEvidence {
   callResolutions: Array<ModuleCallResolution>;
   // Derived lookup state; callResolutions remains the protocol truth.
   callResolutionIndices: Map<usize, usize> = Map<usize, usize>();
+  structLiterals: Array<ModuleStructLiteralResolution> =
+    Array<ModuleStructLiteralResolution>();
   bindingResolutions: Array<ModuleBindingResolution>;
   expressionResolutions: Array<ModuleExpressionResolution>;
   matchSubjectTypes: Array<ModuleMatchSubjectType> = Array<ModuleMatchSubjectType>();
   closureCaptures: Array<ModuleClosureCaptures> = Array<ModuleClosureCaptures>();
+  closureScopes: Array<ModuleClosureScope> = Array<ModuleClosureScope>();
   defaultArguments: Array<ModuleDefaultArguments> = Array<ModuleDefaultArguments>();
   // Async requirements this module awaits through a trait value, keyed
   // `traitModule:traitSymbol:requirement`; and, once every module is checked,
   // this module's `Type.method` methods that implement one of any module's.
   traitAsyncDispatches: Array<String> = Array<String>();
   traitDispatchedMethods: Array<String> = Array<String>();
-  // Each checked `build.<fact>` read, by the offset of its `build` name, and
-  // whether any `if comptime` was checked: the build mode folds both away
-  // before lowering (comptime.zs).
+  // Each overload-set member of this module's types that satisfies a trait's
+  // requirement, as `Type.m__O_...`: a trait value's vtable calls it.
+  overloadedTraitMethods: Array<String> = Array<String>();
+  // Each `for` loop over an iterator whose `next` is a member of an overload
+  // set, by the loop's offset.
+  overloadedIteratorSteps: Set<usize> = Set<usize>();
+  // Each checked `build.<fact>` and `target.<fact>` read, by the offset of its
+  // `build` or `target` name, and whether any `if comptime` was checked: they
+  // are folded away before lowering (comptime.zs).
   buildFactReads: Array<usize> = Array<usize>();
+  // Each `await f()` or `task f()` that hops to thread.main, by the offset of
+  // its `await` or `task`: it becomes the placed call it was checked as.
+  awaitedHops: Array<usize> = Array<usize>();
+  // Calls through a function value, by call offset: they have no call
+  // resolution, which a placed call needs (inferPlacedCallType).
+  valueCalls: Set<usize> = Set<usize>();
+  // Names read as a module function's value, by offset: a binding in scope,
+  // a closure's parameter included, is never one.
+  functionValueReads: Set<usize> = Set<usize>();
+  // Each `move` or `...move` spread in a generic body of a value whose type
+  // names one of its type parameters, by offset: every specialization allows
+  // it, as a plain copy where the instance's type is copyable.
+  typeParameterMoves: Set<usize> = Set<usize>();
+  // Each call to an overload set in a generic body, by call offset: the
+  // member the body's own check chose, as the symbol index in the set's
+  // module or, for a type's set, the index among its methods or its
+  // constructors. Every instance of the body calls that member.
+  genericOverloadChoices: Map<usize, usize> = Map<usize, usize>();
+  // Each name of an overload set read as a function value, by offset: the
+  // symbol index, in the set's module, of the member whose function type is
+  // the expected type. Lowering names that member.
+  overloadValueChoices: Map<usize, usize> = Map<usize, usize>();
+  staticMethodValues: Array<ModuleStaticMethodValue> = Array<ModuleStaticMethodValue>();
+  targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.
   expressionResolutionIndices: Map<usize, usize> = Map<usize, usize>();
@@ -164,6 +249,10 @@ export struct ModuleSemanticEvidence {
   objectiveCSelectors: Array<ModuleObjCSelectorResolution> = Array<ModuleObjCSelectorResolution>();
   objectiveCSubclasses: Array<ModuleObjCSubclassPlan> =
     Array<ModuleObjCSubclassPlan>();
+  // Checking state, not evidence: the `break` and `continue` states of the
+  // loops being checked, innermost last. Each loop takes its own when its
+  // body is checked.
+  loopExits: Array<NativeLoopExit> = Array<NativeLoopExit>();
 }
 
 // Source-owned native classes are not Z ARC aggregates or protocol adapters.
@@ -348,6 +437,8 @@ export struct ModuleCallResolution {
   objectiveCAsyncCallbackParameter: Option<usize> = Option<usize>.none;
   objectiveCAsyncResultParameter: Option<usize> = Option<usize>.none;
   objectiveCAsyncErrorParameter: Option<usize> = Option<usize>.none;
+  // The callee's foreignResultAcquire.
+  foreignResultAcquire: boolean = false;
 }
 
 export struct ModuleForeignArgument {
@@ -356,6 +447,10 @@ export struct ModuleForeignArgument {
   value: String;
   mode: String;
   thread: String;
+  // A C callback adapter's native signature (NativeForeignCallbackContract).
+  adapter: String = "";
+  // The string argument that chooses this declaration of the function.
+  literal: String = "";
 }
 
 export enum ModuleSymbolKind {
@@ -368,6 +463,9 @@ export enum ModuleSymbolKind {
   enumSymbol,
   namespaceSymbol,
   importedSymbol,
+  // `export { name } from "module";` in ResolvedModule.reexports:
+  // targetModule and importedName name the original declaration.
+  reexportSymbol,
 }
 
 export struct ModuleSymbol {
@@ -398,6 +496,9 @@ export struct ModuleSymbol {
   foreignOverloadName: String = "";
   // "constructor" or "static" for a C++ value type's callable member.
   foreignMemberRole: String = "";
+  // A Z `overload function`: every function symbol of this module that
+  // shares its name is a member of the same set.
+  overloaded: boolean = false;
 }
 
 export struct ModuleFieldSignature {
@@ -480,6 +581,12 @@ export struct ModuleMethodSignature {
   visibility: String;
   receiverMode: String;
   signature: ModuleFunctionSignature;
+  // `overload function`: one member of the type's set of this name.
+  overloaded: boolean = false;
+  // Where Z source declares it; zero for a foreign method.
+  offset: usize = 0;
+  line: usize = 0;
+  column: usize = 0;
   objectiveCImplementationSelector: String = "";
   objectiveCSelector: String = "";
   objectiveCNativeReturnType: String = "";
@@ -528,8 +635,11 @@ export readonly class ModuleTypeSignature {
   customDeinit: boolean;
   deinitThreadAny: boolean;
   customConstructor: boolean;
+  // The first constructor. The C bridge to Stage 0 reads both by these names.
   constructorVisibility: String;
   constructorSignature: Option<ModuleFunctionSignature>;
+  // Each named "constructor"; several only as an overload set.
+  constructors: Array<ModuleMethodSignature>;
   foreignKind: String;
   foreignLayout: String;
   foreignNativeName: String;
@@ -537,6 +647,10 @@ export readonly class ModuleTypeSignature {
   foreignUnderlyingType: String;
   foreignFlags: boolean;
   foreignResourceRelease: String;
+  // A shared (reference-counted) handle: the C function that takes another
+  // reference, and the one that takes a floating reference. Empty otherwise.
+  foreignResourceShare: String;
+  foreignResourceSink: String;
   foreignDiscriminantMember: String;
   foreignDiscriminantType: String;
   foreignUnionVariants: Array<ModuleForeignUnionVariantSignature>;
@@ -569,6 +683,7 @@ export function moduleTypeSignatureWithMethods(
     customConstructor: signature.customConstructor,
     constructorVisibility: copy signature.constructorVisibility,
     constructorSignature: copy signature.constructorSignature,
+    constructors: copy signature.constructors,
     foreignKind: copy signature.foreignKind,
     foreignLayout: copy signature.foreignLayout,
     foreignNativeName: copy signature.foreignNativeName,
@@ -576,6 +691,8 @@ export function moduleTypeSignatureWithMethods(
     foreignUnderlyingType: copy signature.foreignUnderlyingType,
     foreignFlags: signature.foreignFlags,
     foreignResourceRelease: copy signature.foreignResourceRelease,
+    foreignResourceShare: copy signature.foreignResourceShare,
+    foreignResourceSink: copy signature.foreignResourceSink,
     foreignDiscriminantMember: copy signature.foreignDiscriminantMember,
     foreignDiscriminantType: copy signature.foreignDiscriminantType,
     foreignUnionVariants: copy signature.foreignUnionVariants,
@@ -601,8 +718,13 @@ export struct ModuleFunctionSignature {
   typeParameterConstraints: Array<ModuleTypeParameterConstraint>;
   parameterModes: Array<String>;
   parameterTypes: Array<String>;
+  // As declared in Z source; empty for signatures that have no source names.
+  parameterNames: Array<String> = Array<String>();
   // How many trailing parameters declare a default a call may omit.
   defaultedParameters: usize = 0;
+  // On a signature being called: the emitted name of the overload-set member
+  // it is, `m__O_...` or `Type.m__O_...`; empty for any other callee.
+  overloadMember: String = "";
   // A C variadic function accepts promoted scalar or text arguments after these.
   variadic: boolean = false;
   // A foreign view result borrows from this parameter when present.
@@ -621,6 +743,9 @@ export struct ModuleFunctionSignature {
   invalidatesLifetimes: Array<String>;
   returnType: String;
   errorType: String;
+  // A borrowed foreign result of a shared handle type: the call takes Z's
+  // own reference to it.
+  foreignResultAcquire: boolean = false;
 }
 
 export struct ModuleGraph {

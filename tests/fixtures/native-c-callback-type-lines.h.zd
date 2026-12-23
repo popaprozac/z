@@ -1,0 +1,25 @@
+declare module "native-c-callback-type-lines.h" {
+  export function z_tl_context_default(): _ { borrowed; }
+  export function z_tl_context_iterate(in context: _ | null, block: _): _;
+  export function z_tl_item_value(in item: _): _;
+  export function z_tl_button_get(): _ { borrowed; }
+  export function z_tl_button_id(in button: _): _;
+  export function z_tl_visit(in visit: _, data: _, pass_null: _): _ {
+    callback visit {
+      context data;
+      invoked once;
+      type (in item: _, data: _) => _;
+    }
+  }
+  export function z_tl_connect(in instance: _, move handler: _, data: _, notify: _): _ {
+    callback handler {
+      context data;
+      deinit notify;
+      thread caller;
+      invoked repeatedly;
+      type (in button: ZTlButton, data: _) => z_tl_boolean;
+    }
+  }
+  export function z_tl_emit(): _;
+  export function z_tl_disconnect(): _;
+}

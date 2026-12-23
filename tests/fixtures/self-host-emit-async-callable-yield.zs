@@ -2,7 +2,7 @@ import { scheduler } from "std/async";
 import { thread } from "std/thread";
 
 type AsyncAction =
-  async () => void on thread.any;
+  @thread(any) async () => void;
 
 async function main(): i32 {
   const action: AsyncAction =

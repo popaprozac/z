@@ -5,7 +5,7 @@ import { decodeRawForeignDeclarations } from "../../compiler/frontend/foreign-de
 import { normalizeForeignContracts, parseForeignContracts } from "../../compiler/frontend/foreign-contracts.zs";
 import { buildResolvedModules, parseModule } from "../../compiler/frontend/module-graph.zs";
 import { ParsedModule } from "../../compiler/frontend/module-symbols.zs";
-import { ModuleSource, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
+import { ModuleResolveError, ModuleSource, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
 import { attachForeignContracts, NativeForeignModuleContract } from "../../compiler/frontend/semantic-foreign.zs";
 import {
   prepareNativeObjCSubclassTypes, validateNativeObjCSubclassDeclarations,
@@ -27,7 +27,7 @@ function inspect(in path: String, in sourcePath: String, in mode: String, in pla
   }
   const source = try fs.readText(path);
   const module = try decodeRawForeignDeclarations(source);
-  if (module.version != 16) throw "wrong foreign protocol version";
+  if (module.version != 18) throw "wrong foreign protocol version";
   let foundBase = false;
   let foundFinal = false;
   let observed: usize = 0;
@@ -108,10 +108,9 @@ function inspect(in path: String, in sourcePath: String, in mode: String, in pla
   };
   let parsedModules = Array<ParsedModule>();
   parsedModules.push(parsed);
-  let resolved = match (attempt buildResolvedModules(parsedModules)) {
-    success(value) => value;
-    failure(error) => throw copy error.message;
-  };
+  let importErrors = Array<ModuleResolveError>();
+  let resolved = buildResolvedModules(parsedModules, inout importErrors);
+  if (importErrors.length > 0) throw copy importErrors[0].message;
   let foreignModules = Array<NativeForeignModuleContract>();
   foreignModules.push(NativeForeignModuleContract({
     modulePath: "probe.zs", cacheKey: "subclass-wire", dependencyPath: "", contracts: normalized,
@@ -214,7 +213,7 @@ function inspect(in path: String, in sourcePath: String, in mode: String, in pla
       // A caller assembling its own unchecked graph cannot accidentally get
       // an ordinary Z ARC class from a native subclass declaration either.
       const detachedSource = ModuleSource({ path: "unlinked.zs", source:
-        "class Probe extends MissingBase on thread.main { constructor() { super.init(); } } function main(): i32 { return 0; }",
+        "@thread(main) class Probe extends MissingBase { constructor() { super.init(); } } function main(): i32 { return 0; }",
         packageSpecifiers: Array<String>(),
       });
       const detached = match (attempt parseModule(detachedSource)) {

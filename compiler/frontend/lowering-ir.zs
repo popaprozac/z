@@ -5,6 +5,14 @@
 // construction is no longer a call-shaped syntax node. Cleanup plans will join
 // this representation when ownership-bearing aggregates land.
 
+import {
+  nameOverloadDeclarations,
+  overloadMemberName,
+  overloadMethodName,
+  overloadSourceName,
+  iteratorStepMemberName,
+  programsDeclareOverloads,
+} from "./semantic-overloads.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
 import { isContextualNumericLiteral, isContextualNumericOperand } from "./semantic-expression-types.zs";
@@ -23,6 +31,7 @@ import {
   FieldDeclaration,
   FunctionDeclaration,
   ModuleConstantDeclaration,
+  nativeCSpelling,
   ObjectBinding,
   Parameter,
   ParameterMode,
@@ -36,7 +45,6 @@ import {
   TypeParameter,
   TypeReference,
   Visibility,
-  decimalLabelValue,
   expressionKindName,
   statementKindName,
 } from "./parser.zs";
@@ -59,13 +67,16 @@ import {
   ModuleObjCSubclassEntry,
   ModuleObjCSubclassHelper,
   ModuleObjCSubclassPlan,
+  ModuleClosureScope,
   ModuleSemanticEvidence,
+  ModuleStaticMethodValue,
   ModuleSymbolKind,
   ModuleTypeIdentity,
   ModuleTypeSignature,
   parameterDefaultHelperName,
 } from "./semantic-model.zs";
 import {
+  arrayElementType,
   fixedArrayShape,
   genericTypeShape,
   isIntegerTypeName,
@@ -97,7 +108,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableIdentifierLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey, staticMethodValueAt } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -114,8 +125,9 @@ import { TextBuffer } from "std/text";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
-import { requireNativeInstanceCopies } from "./native-lowerability.zs";
-import { statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
+import { foldCompileTimeBranches } from "./comptime.zs";
+import { asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -195,7 +207,8 @@ export struct LoweredStruct {
   threadShareable: boolean;
   workerDestructible: boolean;
   needsDeinit: boolean;
-  initializer: Option<LoweredFunction>;
+  // More than one only for an overload set.
+  constructors: Array<LoweredFunction>;
   deinitializer: Option<LoweredFunction>;
   // The type's name as source spells it (`Pair<i32>`), for written values.
   displayName: String = "";
@@ -314,6 +327,8 @@ export enum LoweredExpressionKind {
   checkedNegateInteger,
   integerConversion,
   numericBitReinterpretation,
+  // `usize.addressOf(in handle)`: the one child is the borrowed native pointer.
+  nativeHandleAddress,
   wrappingAddInteger,
   wrappingSubtractInteger,
   wrappingMultiplyInteger,
@@ -350,6 +365,16 @@ export enum LoweredExpressionKind {
   // Option type ("" for void); the Result the call itself returns ("" unless
   // it throws); and the stored Option type "lend" reads ("" otherwise).
   optionalChain,
+  // `left ?? fallback`. Children: the left side, then the fallback, which
+  // runs only when the left side has no payload. Labels: the left side's
+  // form ("option" with a tag, "view-option" a pointer to the payload, a
+  // nullable Objective-C "reference", or an Option of an Objective-C object
+  // whose payload is read in place, "objc-borrow", or taken, "objc-take");
+  // its C type; whether the result is the payload's "value" or, for a lent
+  // payload, a view "pointer"; how the fallback gives that ("value", its
+  // "address", or a view "pointer"); and the Objective-C payload type ("" for
+  // the other forms).
+  optionalFallback,
   optionFromNullable,
   directCall,
   functionCall,
@@ -464,6 +489,8 @@ export enum LoweredExpressionKind {
   textBufferAppendAscii,
   textBufferAppendCodePoint,
   hasherAdd,
+  // A function value that cannot fail, held where one that may is expected.
+  functionValueAdapter,
 }
 
 export struct LoweredExpression {
@@ -475,6 +502,8 @@ export struct LoweredExpression {
   // One-based source call offset (zero means no checked call identity).
   // Resolve this against the containing function's source module after all
   // module/specialization names are settled; a bare target name is ambiguous.
+  // On a named function reference, the one-based offset of a name of an
+  // overload set, whose chosen member the module's evidence records.
   callTargetOffset: usize = 0;
   // A contextually typed named callback still needs its module-local alias
   // resolved, even though there is no source call expression at this use.
@@ -488,12 +517,15 @@ export struct LoweredExpression {
   // its root at that body, which completion lowers as `return <body>;`.
   closureReturnBody: Array<ExpressionTree> = Array<ExpressionTree>();
   closureBodyLowered: boolean = false;
+  // The source closure's offset, for a closure completed apart from its tree.
+  closureSourceOffset: usize = 0;
   closureReturnType: String = "";
   closureAsynchronous: boolean = false;
   // An objc.pool-style block helper without an autorelease pool: a placed
   // block that runs where it is (`main`'s `on thread.main` blocks).
   placedInline: boolean = false;
-  // Its `inout` and `move` captures, which the helper may update in place.
+  // The captures its helper may update in place: a placed block's `inout`
+  // and `move` captures, or the assignable bindings an objc.pool closure uses.
   placedMutableCaptures: Array<String> = Array<String>();
   // An async `thread.spawn` worker whose body runs as this lifted general
   // frame (a program function) on the worker's executor; empty otherwise.
@@ -661,9 +693,16 @@ struct LoweredClosureCapture {
   scopeStatementStart: usize = 0;
   // The captured binding is itself a view: capture its pointer, not its address.
   view: boolean = false;
+  // A `@thread(main)` function value's module type, whose thread its lowered
+  // identity drops: a call through it from a worker hops on that thread.
+  mainFunctionType: String = "";
 }
 
 export struct LoweredFunction {
+  // A copy of a class's constructor or deinit (see LoweredProgram.functions).
+  classBody: boolean = false;
+  // A member of an overload set that satisfies a trait's requirement.
+  overloadedTraitMethod: boolean = false;
   nativeObjCClass: String = "";
   nativeObjCEntry: Option<ModuleObjCSubclassEntry> = Option<ModuleObjCSubclassEntry>.none;
   name: String;
@@ -672,6 +711,9 @@ export struct LoweredFunction {
   testName: String;
   sourcePath: String;
   nativeCExportName: String;
+  // The Z name callers use for a C export; differs from nativeCExportName
+  // under `@abi(c, name: "...")`.
+  nativeCExportSourceName: String = "";
   // `inline` or `cold`, from the declaration.
   optimization: String = "";
   compilerIntrinsic: String = "";
@@ -734,6 +776,10 @@ export struct LoweredForeignResource {
   nativeTypeName: String;
   releaseName: String;
   handle: boolean;
+  // A shared handle: a copy calls retainName; a borrowed result calls
+  // sinkName when declared, else retainName.
+  retainName: String = "";
+  sinkName: String = "";
 }
 
 export struct LoweredObjCProtocolMethod {
@@ -816,6 +862,10 @@ export struct LoweredProgram {
   functionTypes: Array<LoweredFunctionType>;
   structs: Array<LoweredStruct>;
   enums: Array<LoweredEnum>;
+  // Every lowered body. The functions come first; after them, a copy of each
+  // class's constructor and deinit marked classBody, so a scan that decides
+  // what helpers to emit sees those bodies too. The class emits its own
+  // bodies from structs, so function emission skips the copies.
   functions: Array<LoweredFunction>;
   // Native spellings of the C++ value types the program uses.
   cxxValueTypes: Array<String> = Array<String>();
@@ -854,6 +904,8 @@ function collectForeignResources(
         imported.resourceRelease.byteLength
       ),
       handle: imported.kind == LoweredTypeKind.foreignHandleType,
+      retainName: imported.resourceShare.copyBytes(0, imported.resourceShare.byteLength),
+      sinkName: imported.resourceSink.copyBytes(0, imported.resourceSink.byteLength),
     }));
   }
 }
@@ -1159,6 +1211,9 @@ struct LoweredImportedType {
   cxxMoveOnly: boolean = false;
   // Any C++ value type (copyable or move-only).
   cxxValue: boolean = false;
+  // A shared handle's `share` and `sink` functions.
+  resourceShare: String = "";
+  resourceSink: String = "";
 }
 
 struct LoweredGenericStructField {
@@ -1310,6 +1365,11 @@ function appendModuleEvidence(
       if (existing == dispatched) present = true;
     }
     if (!present) instance.traitDispatchedMethods.push(copy dispatched);
+  }
+  for (const member of module.overloadedTraitMethods) {
+    if (!containsString(instance.overloadedTraitMethods, member)) {
+      instance.overloadedTraitMethods.push(copy member);
+    }
   }
 }
 
@@ -2280,7 +2340,8 @@ function appendCallDeclarationTypeIdentities(
       }
       const methodName = qualifiedTypeMember(resolution.targetName);
       for (const method of owner.methods) {
-        if (method.name != methodName) continue;
+        const declaredName = overloadMethodName(method);
+        if (declaredName != methodName) continue;
         for (const parameter of method.signature.typeParameters) {
           typeParameters.push(parameter.copyBytes(0, parameter.byteLength));
         }
@@ -2867,7 +2928,7 @@ function appendGenericFunctionUse(
         consumerModuleIndex,
         ownerModuleIndex: resolution.targetModuleIndex,
         ownerSymbolIndex: resolution.targetSymbolIndex,
-        name: symbol.name.copyBytes(0, symbol.name.byteLength),
+        name: overloadMemberName(symbol),
         typeParameters: copyStrings(signature.typeParameters),
         typeArguments: move arguments,
         typeArgumentIdentities: move identities,
@@ -3138,7 +3199,7 @@ function collectGenericMethodUseForSignature(
   let methodIndex: usize = signature.methods.length;
   let candidateIndex: usize = 0;
   while (candidateIndex < signature.methods.length) {
-    const target = `${ownerName}.${signature.methods[candidateIndex].name}`;
+    const target = `${ownerName}.${overloadMethodName(signature.methods[candidateIndex])}`;
     if (resolution.targetName == target) {
       methodIndex = candidateIndex;
       break;
@@ -3197,11 +3258,12 @@ function collectGenericMethodUseForSignature(
     } else methodArguments.push(move argument);
     argumentIndex = argumentIndex + 1;
   }
+  const methodName = overloadMethodName(method);
   if (containsGenericMethodUse(
     uses,
     resolution.targetModuleIndex,
     resolution.targetSymbolIndex,
-    method.name,
+    methodName,
     allArgumentIdentities
   )) return;
   uses.push(LoweredGenericMethodUse({
@@ -3209,7 +3271,7 @@ function collectGenericMethodUseForSignature(
     ownerModuleIndex: resolution.targetModuleIndex,
     ownerSymbolIndex: resolution.targetSymbolIndex,
     ownerName: ownerName.copyBytes(0, ownerName.byteLength),
-    methodName: method.name.copyBytes(0, method.name.byteLength),
+    methodName: copy methodName,
     ownerTypeArguments: move ownerArguments,
     methodTypeParameters: copyStrings(method.signature.typeParameters),
     methodTypeArguments: move methodArguments,
@@ -3328,9 +3390,8 @@ function aggregateInstanceBodyContains(
   for (const method of aggregate.methods) {
     if (method.typeParameters.length == 0 && bodyContainsCallResolution(method.body, resolution)) return true;
   }
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => if (bodyContainsCallResolution(initializer.body, resolution)) return true;
-    none => {}
+  for (const initializer of aggregate.constructors) {
+    if (bodyContainsCallResolution(initializer.body, resolution)) return true;
   }
   match (in aggregate.deinitializer) {
     some(deinitializer) => if (bodyContainsCallResolution(deinitializer.body, resolution)) return true;
@@ -3953,7 +4014,7 @@ function intrinsicChannelType(in kind: String, in payload: LoweredType): Lowered
   const identity = loweredTypeIdentity(payload);
   const storedKind = kind == "Channel" ? "Endpoints" : copy kind;
   return LoweredType({
-    kind: kind == "Closed" || kind == "Endpoints" || kind == "Channel"
+    kind: kind == "Closed" || kind == "Endpoints" || kind == "Channel" || kind == "OneshotEndpoints"
       ? LoweredTypeKind.structType : LoweredTypeKind.channelEndpointType,
     name: channelIdentity(storedKind, identity),
   });
@@ -4117,7 +4178,7 @@ function lowerTypeName(
   }
   if (stringStartsWith(name, "__z_Channel_")) {
     const kind = channelIdentityKind(name);
-    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints"
+    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints" || kind == "OneshotEndpoints"
       ? LoweredTypeKind.structType : LoweredTypeKind.channelEndpointType, name: copy name });
   }
   if (stringStartsWith(name, "Mutex_")) {
@@ -4571,7 +4632,7 @@ function lowerModuleTypeName(
   }
   if (stringStartsWith(name, "__z_Channel_")) {
     const kind = channelIdentityKind(name);
-    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints"
+    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints" || kind == "OneshotEndpoints"
       ? LoweredTypeKind.structType : LoweredTypeKind.channelEndpointType, name: copy name });
   }
   if (stringStartsWith(name, "Mutex_")) {
@@ -5546,12 +5607,27 @@ function moduleTypeSharesOnTransfer(
   in type: LoweredType
 ): boolean {
   return (type.kind != LoweredTypeKind.mutexType && moduleTypeRetainsCapturedIdentity(type))
+    || importedHandleShares(importedTypes, type)
     || moduleOptionSharesPayload(program, importedTypes, type);
 }
 
-// An Option of a shared value (an ARC class, a Weak, a function value, or a
-// sending channel endpoint) is shared like what it holds: a stored one is
-// retained when passed on, not moved out of its owner.
+// A foreign handle whose type declares `share`: passing it on takes a
+// reference, as for an ARC class.
+function importedHandleShares(
+  in importedTypes: Array<LoweredImportedType>,
+  in type: LoweredType
+): boolean {
+  if (type.kind != LoweredTypeKind.foreignHandleType) return false;
+  for (const imported of importedTypes) {
+    if (imported.targetName == type.name && imported.resourceShare.byteLength > 0) return true;
+  }
+  return false;
+}
+
+// An Option of a shared value (an ARC class, an Objective-C reference, a
+// Weak, a function value, or a sending channel endpoint) is shared like what
+// it holds: a stored one is retained when passed on, not moved out of its
+// owner.
 function moduleOptionSharesPayload(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -5564,6 +5640,7 @@ function moduleOptionSharesPayload(
   };
   return match (attempt lowerModuleTypeName(program, importedTypes, payload)) {
     success(lowered) => lowered.kind == LoweredTypeKind.classType
+      || lowered.kind == LoweredTypeKind.foreignObjCType
       || lowered.kind == LoweredTypeKind.weakType
       || lowered.kind == LoweredTypeKind.functionType
       || (lowered.kind == LoweredTypeKind.channelEndpointType
@@ -6487,15 +6564,12 @@ function throwingFunctionResult(
     }
   }
   // A class constructor that throws gives the object or the error.
-  if (stringEndsWithBytes(ownerName, ".constructor")) {
-    for (const aggregate of program.aggregates) {
-      if (ownerName != `${aggregate.name}.constructor`) continue;
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => match (in initializer.errorType) {
-          some(errorType) => return try intrinsicResultDeclaration(program, importedTypes,
-            `Result<${aggregate.name}, ${errorType.name}>`);
-          none => return Option<LoweredEnum>.none;
-        }
+  for (const aggregate of program.aggregates) {
+    for (const initializer of aggregate.constructors) {
+      if (ownerName != semanticMethodOwnerName(aggregate.name, initializer.name)) continue;
+      match (in initializer.errorType) {
+        some(errorType) => return try intrinsicResultDeclaration(program, importedTypes,
+          `Result<${aggregate.name}, ${errorType.name}>`);
         none => return Option<LoweredEnum>.none;
       }
     }
@@ -7083,7 +7157,8 @@ struct CleanupMoveIndex {
   movedNames: Set<String>;
   // Locals assigned after their declaration; a move does not end their life.
   reassignedNames: Set<String>;
-  borrowedBridgeNames: Set<String>;
+  // Locals that may still own their value after a move of their name.
+  keptNames: Set<String>;
   movedThreadBindingOffsets: Array<usize>;
   hasControlFlow: boolean;
 }
@@ -7159,6 +7234,13 @@ function collectDirectStatementMovedNames(
   }
 }
 
+// Sibling scopes and closures may each declare a name, and a move of one counts
+// for all of them here: a live flag on each tells which one moved.
+function noteDeclaredName(in name: String, inout declared: Set<String>, inout kept: Set<String>): void {
+  if (declared.has(name)) kept.add(copy name);
+  declared.add(copy name);
+}
+
 function cleanupMoveIndex(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -7169,9 +7251,19 @@ function cleanupMoveIndex(
 ): CleanupMoveIndex {
   let movedNames = Set<String>();
   let reassignedNames = Set<String>();
-  let borrowedBridgeNames = Set<String>();
+  let keptNames = Set<String>();
+  let declaredNames = Set<String>();
   let hasControlFlow = false;
   for (const statement of arena.nodes) {
+    if (statement.kind == StatementKind.variableStatement) {
+      noteDeclaredName(statement.name, inout declaredNames, inout keptNames);
+    }
+    for (const binding of statement.objectBindings) {
+      noteDeclaredName(binding.bindingName, inout declaredNames, inout keptNames);
+    }
+    for (const binding of statement.arrayBindings) {
+      noteDeclaredName(binding.bindingName, inout declaredNames, inout keptNames);
+    }
     collectDirectStatementMovedNames(
       program,
       importedTypes,
@@ -7203,14 +7295,22 @@ function cleanupMoveIndex(
     ) hasControlFlow = true;
   }
   for (const expression of expressions) {
-    if (expression.kind == LoweredExpressionKind.conditionalValue) hasControlFlow = true;
+    if (expression.kind == LoweredExpressionKind.conditionalValue
+      || expression.kind == LoweredExpressionKind.optionalFallback) hasControlFlow = true;
     if (expression.kind == LoweredExpressionKind.objectiveCStringFromZ
       && expression.value == "borrowed" && expression.children.length == 1) {
       // Source-level return/call/assignment syntax may look consuming before
       // contextual NSString conversion. Keep the source's lexical cleanup;
       // only a real lowered move may clear its live flag later.
       const root = loweredExpressionStorageRoot(expressions, expression.children[0]);
-      if (root.byteLength > 0) borrowedBridgeNames.add(move root);
+      if (root.byteLength > 0) keptNames.add(move root);
+    }
+    // A closure may move on the reference it retained, by the owner's name. The
+    // owner still has its own: only its own move clears its live flag.
+    if (expression.kind == LoweredExpressionKind.retainValue && expression.children.length == 1) {
+      const owner = expression.children[0];
+      if (expressions[owner].kind == LoweredExpressionKind.localValue
+        || expressions[owner].kind == LoweredExpressionKind.parameterValue) keptNames.add(copy expressions[owner].value);
     }
     if (
       (expression.kind != LoweredExpressionKind.moveValue
@@ -7274,7 +7374,7 @@ function cleanupMoveIndex(
   return CleanupMoveIndex({
     movedNames: move movedNames,
     reassignedNames: move reassignedNames,
-    borrowedBridgeNames: move borrowedBridgeNames,
+    keptNames: move keptNames,
     movedThreadBindingOffsets: move movedThreadBindingOffsets,
     hasControlFlow,
   });
@@ -7284,7 +7384,7 @@ function cleanupMoveIndex(
 // its last use. Reassignment revives it, so it must be tracked like control flow.
 function cleanupIndexNeedsGuard(in index: CleanupMoveIndex, in name: String): boolean {
   return index.hasControlFlow
-    || index.borrowedBridgeNames.has(name)
+    || index.keptNames.has(name)
     || index.reassignedNames.has(name);
 }
 
@@ -8864,6 +8964,37 @@ function referenceIdentityOperandLabels(
   );
 }
 
+// `eight` or `util.eight` read as a value, `in` written out or not: a name, but
+// of no stored place.
+function expressionNamesFunction(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.argumentReferenceExpression && tree.nodes[index].children.length == 1) {
+    return expressionNamesFunction(evidence, tree, tree.nodes[index].children[0]);
+  }
+  return (kind == ExpressionKind.identifierExpression || kind == ExpressionKind.argumentBindingExpression
+    || kind == ExpressionKind.memberExpression)
+    && evidence.functionValueReads.has(tree.nodes[index].offset);
+}
+
+// A borrowed argument that names a stored callable lends that storage. Lowered
+// for its expected type it takes a reference, for an owner to keep, and that
+// fresh value has no address to lend.
+function lendStoredCallable(
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  in mode: String,
+  value: usize,
+  in output: Array<LoweredExpression>
+): usize {
+  if (mode == "value" || !expressionBorrowsStoredReference(tree, argumentInput)
+    || output[value].kind != LoweredExpressionKind.retainValue) return value;
+  return output[value].children[0];
+}
+
 // An `in` argument with no addressable storage of its own: a template, an
 // Array, a cleanup-bearing struct literal, a closure, or a fresh weak handle.
 // The caller holds it in a hidden owner for the call and destroys it after,
@@ -8876,6 +9007,7 @@ function lendTemporaryArgument(
   value: usize,
   inout output: Array<LoweredExpression>
 ): usize throws String {
+  if (heldByPreludeLocal(output, value)) return value;
   if (tree.nodes[argumentInput].kind == ExpressionKind.templateExpression) {
     return pushExpression(
       inout output, LoweredExpressionKind.borrowedTemporary,
@@ -8947,6 +9079,18 @@ function lendTemporaryArgument(
       inout output, LoweredExpressionKind.borrowedTemporary,
       closureType, Array<usize>(value), Array<String>()
     );
+  }
+  // So is a widening adapter made for the call.
+  if (output[value].kind == LoweredExpressionKind.functionValueAdapter) {
+    const adapterType = copy output[value].value;
+    return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+      adapterType, Array<usize>(value), Array<String>());
+  }
+  // A named function's value captures nothing, so there is nothing to destroy.
+  if (output[value].kind == LoweredExpressionKind.directFunctionValue
+    && output[value].namedFunctionReference && output[value].labels.length > 0) {
+    const functionType = copy output[value].labels[0];
+    return lendCleanupFreeTemporary(functionType, value, inout output);
   }
   // A trait value made for the call is held, and dropped, by the caller.
   if (output[value].kind == LoweredExpressionKind.traitValue && output[value].labels.length == 3
@@ -9044,6 +9188,7 @@ function lendReturnedText(
   inout output: Array<LoweredExpression>
 ): usize {
   if (tree.nodes[argumentInput].kind != ExpressionKind.callExpression) return value;
+  if (heldByPreludeLocal(output, value)) return value;
   if (output[value].kind == LoweredExpressionKind.borrowedTemporary
     || output[value].kind == LoweredExpressionKind.cstringProjection) return value;
   return pushExpression(
@@ -9296,6 +9441,53 @@ function markCxxMovedLocals(inout functions: Array<LoweredFunction>): void {
   }
 }
 
+// The passes over every lowered body walk `functions`. A class's constructor
+// and deinit join them at the end for those passes, and
+// restoreClassBodiesAfterPasses returns them to their class. Returns where the
+// class bodies start.
+function appendClassBodiesForPasses(
+  in structs: Array<LoweredStruct>,
+  inout functions: Array<LoweredFunction>
+): usize {
+  const first = functions.length;
+  for (const aggregate of structs) {
+    for (const body of aggregate.constructors) {
+      functions.push(copy body);
+    }
+    match (in aggregate.deinitializer) {
+      some(body) => functions.push(copy body);
+      none => {}
+    }
+  }
+  return first;
+}
+
+function restoreClassBodiesAfterPasses(
+  first: usize,
+  inout structs: Array<LoweredStruct>,
+  inout functions: Array<LoweredFunction>
+): void throws String {
+  let structIndex = structs.length;
+  while (structIndex > 0) {
+    structIndex = structIndex - 1;
+    let deinitializer = false;
+    match (in structs[structIndex].deinitializer) {
+      some(_) => deinitializer = true;
+      none => {}
+    }
+    if (deinitializer) structs[structIndex].deinitializer = functions.pop();
+    let constructorIndex = structs[structIndex].constructors.length;
+    while (constructorIndex > 0) {
+      constructorIndex = constructorIndex - 1;
+      match (functions.pop()) {
+        some(body) => structs[structIndex].constructors[constructorIndex] = move body;
+        none => {}
+      }
+    }
+  }
+  if (functions.length != first) throw "native lowering lost track of class bodies";
+}
+
 function wrapOwnedStorage(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -9540,7 +9732,10 @@ function wrapOwnedStorageZType(
     // `Option.none` is a member expression too, but a new value, not a place.
     && output[value].kind != LoweredExpressionKind.enumValue
   ) {
-    if (output[value].kind == LoweredExpressionKind.retainValue) {
+    if (
+      output[value].kind == LoweredExpressionKind.retainValue
+      || output[value].kind == LoweredExpressionKind.functionValueAdapter
+    ) {
       return value;
     }
     let children = Array<usize>();
@@ -9602,6 +9797,24 @@ function resolvedCallTarget(
     0,
     resolution.targetName.byteLength
   ));
+}
+
+// The name of the method or constructor a checked call chose: the emitted
+// name of an overload set's member, else the name the source wrote.
+function resolvedMemberName(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  in sourceName: String
+): String {
+  match (resolvedCallTarget(evidence, tree, index)) {
+    some(target) => {
+      const member = qualifiedTypeMember(target);
+      if (stringStartsWith(member, `${sourceName}__O_`)) return member;
+    }
+    none => {}
+  }
+  return copy sourceName;
 }
 
 function preserveCallTargetIdentity(
@@ -10267,6 +10480,7 @@ function resolvedForeignArguments(
       value: argument.value.copyBytes(0, argument.value.byteLength),
       mode: argument.mode.copyBytes(0, argument.mode.byteLength),
       thread: argument.thread.copyBytes(0, argument.thread.byteLength),
+      adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
     }));
   }
   return arguments;
@@ -10391,6 +10605,7 @@ function collectForeignLowering(
         value: argument.value.copyBytes(0, argument.value.byteLength),
         mode: argument.mode.copyBytes(0, argument.mode.byteLength),
         thread: argument.thread.copyBytes(0, argument.thread.byteLength),
+        adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
       }));
     }
     functions.push(LoweredForeignFunction({
@@ -10801,10 +11016,10 @@ function pushThreadCaptureValue(
     Array<String>()
   );
   if (!capture.owned) return local;
-  // A sending endpoint or a shared Option is retained, not moved: the source
-  // keeps its own reference, as it does for the class or function it holds.
-  if ((capture.type.kind == LoweredTypeKind.channelEndpointType
-      && moduleTypeRetainsCapturedIdentity(capture.type))
+  // A shared identity, such as a function value or a sending endpoint, or an
+  // Option of one, is retained, not moved: the source keeps its own reference
+  // and may still use it.
+  if (moduleTypeRetainsCapturedIdentity(capture.type)
     || moduleOptionSharesPayload(program, importedTypes, capture.type)) {
     let retained = Array<usize>();
     retained.push(local);
@@ -10918,26 +11133,6 @@ function collectMutexClosureCaptures(
   return captures;
 }
 
-function pushMutexCaptureValue(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  inout expressions: Array<LoweredExpression>,
-  in capture: LoweredClosureCapture
-): usize {
-  if (!capture.owned || !moduleTypeRetainsCapturedIdentity(capture.type)) {
-    return pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
-  }
-  const local = pushExpression(
-    inout expressions,
-    capture.name == "this" ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue,
-    capture.name, Array<usize>(), Array<String>()
-  );
-  return pushExpression(
-    inout expressions, LoweredExpressionKind.retainValue, capture.type.name,
-    Array<usize>(local), Array<String>()
-  );
-}
-
 function collectObjCPoolClosureCaptures(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -11041,10 +11236,25 @@ function collectObjCPoolClosureCaptures(
         typeName
       );
     };
+    // As for ordinary closures, a lowered local before the body decides, since
+    // binding evidence leaves out annotated locals; evidence covers `inout`
+    // parameters.
+    let mutableBinding = false;
+    if (expressions[index].kind == LoweredExpressionKind.localValue) {
+      mutableBinding = capturedBindingIsMutable(program, evidence, ownerName, captureName, useOffset);
+      let prior: usize = 0;
+      while (prior < statementStart) {
+        if (statements[prior].kind == LoweredStatementKind.localStatement && statements[prior].name == captureName) {
+          mutableBinding = statements[prior].mutableBinding;
+        }
+        prior = prior + 1;
+      }
+    }
     captures.push(LoweredClosureCapture({
       name: move captureName,
       type,
       owned: false,
+      mutableBinding,
     }));
     index = index + 1;
   }
@@ -11162,20 +11372,45 @@ function collectThreadClosureCaptures(
         );
       }
     };
-    captures.push(try threadClosureCapture(program, importedTypes, captureName, type));
+    let typeName = "";
+    if (type.kind == LoweredTypeKind.functionType) {
+      match (namedValueTypeName(program, evidence, ownerName, captureName, useOffset)) {
+        some(name) => typeName = move name;
+        none => {}
+      }
+    }
+    captures.push(try threadClosureCapture(program, importedTypes, captureName, type, typeName));
     index = index + 1;
   }
   return captures;
 }
 
-// The thread transfer rule for one capture: which types may cross, and
-// which the worker owns (moved in) rather than shares.
+// Whether a module type names a `@thread(main)` function value.
+function moduleTypeIsMainFunction(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in name: String
+): boolean {
+  const target = moduleCallableAliasTarget(program, importedTypes, name);
+  return match (nativeFunctionSignature(target)) {
+    some(signature) => signature.threadContract == "thread.main";
+    none => false;
+  };
+}
+
+// The thread transfer rule for one capture of module type `typeName` (empty
+// where unknown): which types may cross, and which the worker owns (moved in)
+// rather than shares. A `@thread(main)` function value crosses opaquely, as a
+// main-isolated class does: the worker shares it only with calls placed on
+// thread.main, and its owner releases it.
 function threadClosureCapture(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in captureName: String,
-  in type: LoweredType
+  in type: LoweredType,
+  in typeName: String
 ): LoweredClosureCapture throws String {
+    const mainFunction = moduleTypeIsMainFunction(program, importedTypes, typeName);
     const needsCleanup = moduleTypeNeedsCleanup(
       program,
       importedTypes,
@@ -11184,9 +11419,13 @@ function threadClosureCapture(
     // A worker is lifted before this module's own classes are registered, so
     // their declarations answer for them.
     const shareVisiting = Array<String>();
+    const affinityVisiting = Array<String>();
+    // A main-isolated class crosses opaquely: the worker carries a reference
+    // only into calls placed on thread.main, and its owner releases it.
     const sharedArc = type.kind == LoweredTypeKind.classType
       && (importedTypeThreadShareable(importedTypes, type)
-        || moduleTypeIsThreadShareable(program, importedTypes, type.name, shareVisiting));
+        || moduleTypeIsThreadShareable(program, importedTypes, type.name, shareVisiting)
+        || moduleTypeHasExecutorAffinity(program, importedTypes, type.name, affinityVisiting));
     const sharedScope = type.kind == LoweredTypeKind.taskScopeType;
     const onceLifetime = type.kind == LoweredTypeKind.onceLifetimeType;
     if (onceLifetime) {
@@ -11206,7 +11445,8 @@ function threadClosureCapture(
     return LoweredClosureCapture({
       name: copy captureName,
       type: copy type,
-      owned: needsCleanup && !sharedArc && !sharedScope,
+      owned: needsCleanup && !sharedArc && !sharedScope && !mainFunction,
+      mainFunctionType: mainFunction ? copy typeName : "",
     });
 }
 
@@ -11335,6 +11575,16 @@ function ownerReceiverAggregate(in ownerName: String, in aggregate: AggregateDec
   return false;
 }
 
+// The constructor `ownerName` names, or the constructor count.
+function ownerConstructor(in ownerName: String, in aggregate: AggregateDeclaration): usize {
+  let index: usize = 0;
+  while (index < aggregate.constructors.length) {
+    if (ownerName == semanticMethodOwnerName(aggregate.name, aggregate.constructors[index].name)) return index;
+    index = index + 1;
+  }
+  return index;
+}
+
 // A closure captures `this` as a parameter with the owning method's receiver
 // mode: its storage is mutable only under `inout this`.
 function ownerReceiverCapture(
@@ -11345,7 +11595,7 @@ function ownerReceiverCapture(
 ): LoweredClosureCapture throws String {
   for (const aggregate of program.aggregates) {
     // A constructor initializes its `this`.
-    if (ownerName == `${aggregate.name}.constructor`) {
+    if (ownerConstructor(ownerName, aggregate) < aggregate.constructors.length) {
       const type = try lowerModuleTypeName(program, importedTypes, aggregate.name);
       return LoweredClosureCapture({
         name: "this", owned: moduleTypeNeedsCleanup(program, importedTypes, type),
@@ -11456,29 +11706,7 @@ function resolveCallableCaptures(
             importedTypes,
             typeName
           );
-          for (const binding of evidence.bindingResolutions) {
-            if (binding.name == captureName && binding.offset <= useOffset) {
-              mutableBinding = binding.mutableBinding;
-            }
-          }
-          for (const declaration of program.functions) {
-            if (declaration.name != ownerName) continue;
-            for (const parameter of declaration.parameters) {
-              if (parameter.name == captureName) {
-                mutableBinding = parameter.mode == ParameterMode.inputOutput;
-              }
-            }
-          }
-          for (const aggregate of program.aggregates) {
-            for (const method of aggregate.methods) {
-              if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
-              for (const parameter of method.parameters) {
-                if (parameter.name == captureName) {
-                  mutableBinding = parameter.mode == ParameterMode.inputOutput;
-                }
-              }
-            }
-          }
+          mutableBinding = capturedBindingIsMutable(program, evidence, ownerName, captureName, useOffset);
           captures.push(LoweredClosureCapture({
             name: move captureName,
             owned: !viewBinding && moduleTypeNeedsCleanup(program, importedTypes, type),
@@ -11495,6 +11723,43 @@ function resolveCallableCaptures(
     }
   }
   return captures;
+}
+
+// Whether a closure may assign a binding it captures from outside the
+// lowered body: a `let` binding, or an `inout` parameter of its owner.
+function capturedBindingIsMutable(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in ownerName: String,
+  in captureName: String,
+  useOffset: usize
+): boolean {
+  let mutableBinding = false;
+  for (const binding of evidence.bindingResolutions) {
+    if (binding.name == captureName && binding.offset <= useOffset
+      && !closureHidesBinding(evidence, binding.offset, useOffset)) {
+      mutableBinding = binding.mutableBinding;
+    }
+  }
+  for (const declaration of program.functions) {
+    if (declaration.name != ownerName) continue;
+    for (const parameter of declaration.parameters) {
+      if (parameter.name == captureName) {
+        mutableBinding = parameter.mode == ParameterMode.inputOutput;
+      }
+    }
+  }
+  for (const aggregate of program.aggregates) {
+    for (const method of aggregate.methods) {
+      if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
+      for (const parameter of method.parameters) {
+        if (parameter.name == captureName) {
+          mutableBinding = parameter.mode == ParameterMode.inputOutput;
+        }
+      }
+    }
+  }
+  return mutableBinding;
 }
 
 function expressionTreeContainsNode(in tree: ExpressionTree, root: usize, target: usize): boolean {
@@ -11561,6 +11826,10 @@ function resolvedExpressionResolutionIndex(
   in tree: ExpressionTree,
   index: usize
 ): usize {
+  // A conditional starts where its condition does, so the record at that
+  // offset is the condition's: its type, or the module constant or foreign
+  // value it names. resolvedExpressionTypeName reads a conditional's arms.
+  if (tree.nodes[index].kind == ExpressionKind.conditionalExpression) return evidence.expressionResolutions.length;
   // A value-producing scope keeps its type under its own key, apart from
   // any expression that begins with it.
   const offset = tree.nodes[index].kind == ExpressionKind.asyncScopeExpression
@@ -11720,19 +11989,26 @@ function resolvedExpressionTargetName(
   ));
 }
 
+// The latest annotated binding of `name` in scope at `useOffset`, unless one
+// bound later is already `resolved`; `heldOnly` keeps those a closure around
+// the use holds.
 function annotatedBindingTypeInArena(
   in arena: StatementArena,
+  in evidence: ModuleSemanticEvidence,
   in name: String,
-  useOffset: usize
-): Option<String> {
-  let resolved = "";
-  let resolvedOffset: usize = 0;
+  useOffset: usize,
+  heldOnly: boolean,
+  inout resolved: String,
+  inout resolvedOffset: usize
+): void {
   for (const statement of arena.nodes) {
     if (
       statement.kind != StatementKind.variableStatement
       || statement.name != name
       || statement.nameOffset > useOffset
       || statement.nameOffset < resolvedOffset
+      || closureHidesBinding(evidence, statement.nameOffset, useOffset)
+      || (heldOnly && !closureHoldsBinding(evidence, statement.nameOffset, useOffset))
     ) continue;
     match (in statement.typeAnnotation) {
       some(type) => {
@@ -11742,8 +12018,69 @@ function annotatedBindingTypeInArena(
       none => {}
     }
   }
-  if (resolved.byteLength > 0) return Option.some(move resolved);
-  return Option<String>.none;
+}
+
+// Closures are the only scopes a name may be bound again in. A binding inside
+// one is out of scope outside it; a closure's own position is outside it, as
+// its captures are named there.
+function closureHidesBinding(in evidence: ModuleSemanticEvidence, bindingOffset: usize, useOffset: usize): boolean {
+  for (const extent of evidence.closureScopes) {
+    if (closureScopeHolds(extent, bindingOffset) && !closureScopeHolds(extent, useOffset)) return true;
+  }
+  return false;
+}
+
+// Whether a closure around `useOffset` holds the binding at `bindingOffset`.
+function closureHoldsBinding(in evidence: ModuleSemanticEvidence, bindingOffset: usize, useOffset: usize): boolean {
+  for (const extent of evidence.closureScopes) {
+    if (closureScopeHolds(extent, bindingOffset) && closureScopeHolds(extent, useOffset)) return true;
+  }
+  return false;
+}
+
+function closureScopeHolds(in extent: ModuleClosureScope, offset: usize): boolean {
+  return extent.offset < offset && offset < extent.endOffset;
+}
+
+// The innermost binding of `name` a closure around `useOffset` holds: one of
+// its parameters, or a local bound in it before the use. It hides any
+// binding of the name outside the closure.
+function closureHeldBindingTypeName(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in name: String,
+  useOffset: usize
+): Option<String> {
+  let enclosed = false;
+  let resolved = "";
+  let resolvedOffset: usize = 0;
+  for (const extent of evidence.closureScopes) {
+    if (!closureScopeHolds(extent, useOffset)) continue;
+    enclosed = true;
+    let parameter: usize = 0;
+    while (parameter < extent.parameterNames.length && parameter < extent.parameterTypes.length) {
+      if (extent.parameterNames[parameter] == name && extent.offset >= resolvedOffset) {
+        resolved = copy extent.parameterTypes[parameter];
+        resolvedOffset = extent.offset;
+      }
+      parameter = parameter + 1;
+    }
+  }
+  if (!enclosed) return Option<String>.none;
+  for (const binding of evidence.bindingResolutions) {
+    if (
+      binding.name != name
+      || binding.offset > useOffset
+      || binding.offset < resolvedOffset
+      || closureHidesBinding(evidence, binding.offset, useOffset)
+      || !closureHoldsBinding(evidence, binding.offset, useOffset)
+    ) continue;
+    resolved = copy binding.typeName;
+    resolvedOffset = binding.offset;
+  }
+  annotatedLocalBinding(program, evidence, name, useOffset, true, inout resolved, inout resolvedOffset);
+  if (resolved.byteLength == 0) return Option<String>.none;
+  return Option.some(move resolved);
 }
 
 // Where the function, constructor, deinitializer, or method holding a source
@@ -11760,11 +12097,8 @@ function enclosingDeclarationOffset(in program: Program, useOffset: usize, lifte
     ) ownerOffset = declaration.offset;
   }
   for (const aggregate of program.aggregates) {
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => if (initializer.offset <= useOffset && initializer.offset >= ownerOffset) {
-        ownerOffset = initializer.offset;
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset <= useOffset && initializer.offset >= ownerOffset) ownerOffset = initializer.offset;
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => if (deinitializer.offset <= useOffset && deinitializer.offset >= ownerOffset) {
@@ -11781,39 +12115,68 @@ function enclosingDeclarationOffset(in program: Program, useOffset: usize, lifte
   return ownerOffset;
 }
 
-function annotatedLocalBindingTypeName(
+// The latest annotated local of `name` in scope at `useOffset`, as
+// annotatedBindingTypeInArena.
+function annotatedLocalBinding(
   in program: Program,
+  in evidence: ModuleSemanticEvidence,
   in name: String,
-  useOffset: usize
-): Option<String> {
+  useOffset: usize,
+  heldOnly: boolean,
+  inout resolved: String,
+  inout resolvedOffset: usize
+): void {
   const ownerOffset = enclosingDeclarationOffset(program, useOffset, true);
+  annotatedBindingTypeInOwner(program, evidence, name, useOffset, ownerOffset, heldOnly,
+    inout resolved, inout resolvedOffset);
+  // A lifted closure body sits at the closure's position inside the
+  // declaration it was lifted from, so it is the nearest owner of every use
+  // after the closure too. A name its body does not bind is that
+  // declaration's, as for unannotated bindings.
+  const sourceOffset = enclosingDeclarationOffset(program, useOffset, false);
+  if (sourceOffset == ownerOffset) return;
+  annotatedBindingTypeInOwner(program, evidence, name, useOffset, sourceOffset, heldOnly,
+    inout resolved, inout resolvedOffset);
+}
+
+function annotatedBindingTypeInOwner(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in name: String,
+  useOffset: usize,
+  ownerOffset: usize,
+  heldOnly: boolean,
+  inout resolved: String,
+  inout resolvedOffset: usize
+): void {
   for (const declaration of program.functions) {
     if (declaration.offset != ownerOffset) continue;
-    return annotatedBindingTypeInArena(
-      declaration.body,
-      name,
-      useOffset
-    );
+    annotatedBindingTypeInArena(declaration.body, evidence, name, useOffset, heldOnly,
+      inout resolved, inout resolvedOffset);
+    return;
   }
   for (const aggregate of program.aggregates) {
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => if (initializer.offset == ownerOffset) {
-        return annotatedBindingTypeInArena(initializer.body, name, useOffset);
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset != ownerOffset) continue;
+      annotatedBindingTypeInArena(initializer.body, evidence, name, useOffset, heldOnly,
+        inout resolved, inout resolvedOffset);
+      return;
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => if (deinitializer.offset == ownerOffset) {
-        return annotatedBindingTypeInArena(deinitializer.body, name, useOffset);
+        annotatedBindingTypeInArena(deinitializer.body, evidence, name, useOffset, heldOnly,
+          inout resolved, inout resolvedOffset);
+        return;
       }
       none => {}
     }
     for (const method of aggregate.methods) {
       if (method.offset != ownerOffset) continue;
-      return annotatedBindingTypeInArena(method.body, name, useOffset);
+      annotatedBindingTypeInArena(method.body, evidence, name, useOffset, heldOnly,
+        inout resolved, inout resolvedOffset);
+      return;
     }
   }
-  return Option<String>.none;
 }
 
 function loweredIntegerSourceType(
@@ -12217,6 +12580,13 @@ function namedValueTypeName(
   in name: String,
   useOffset: usize
 ): Option<String> {
+  // As the checker scopes names: a closure's parameter or local hides any
+  // binding of its name outside the closure, and one inside a closure the
+  // use is not in is out of scope.
+  match (closureHeldBindingTypeName(program, evidence, name, useOffset)) {
+    some(typeName) => return Option.some(move typeName);
+    none => {}
+  }
   if (ownerName.byteLength > 0) {
     for (const declaration of program.functions) {
       if (declaration.name != ownerName) continue;
@@ -12232,18 +12602,13 @@ function namedValueTypeName(
     let methodType = "";
     for (const aggregate of program.aggregates) {
       // A method's or constructor's receiver is a parameter named `this`.
-      if (name == "this" && (ownerName == `${aggregate.name}.constructor`
+      const constructorIndex = ownerConstructor(ownerName, aggregate);
+      const ownsConstructor = constructorIndex < aggregate.constructors.length;
+      if (name == "this" && (ownsConstructor
         || ownerReceiverAggregate(ownerName, aggregate))) return Option.some(copy aggregate.name);
-      if (ownerName == `${aggregate.name}.constructor`) {
-        match (in aggregate.constructorDeclaration) {
-          some(initializer) => for (const parameter of initializer.parameters) {
-            if (parameter.name != name) continue;
-            return Option.some(parameter.type.name.copyBytes(
-              0,
-              parameter.type.name.byteLength
-            ));
-          }
-          none => {}
+      if (ownsConstructor) {
+        for (const parameter of aggregate.constructors[constructorIndex].parameters) {
+          if (parameter.name == name) return Option.some(copy parameter.type.name);
         }
       }
       for (const method of aggregate.methods) {
@@ -12277,6 +12642,7 @@ function namedValueTypeName(
           scopedOwnerFound
           && declaration.offset < scopedOwnerOffset
         )
+        || closureHidesBinding(evidence, declaration.offset, useOffset)
       ) continue;
       scopedOwnerFound = true;
       scopedOwnerOffset = declaration.offset;
@@ -12291,29 +12657,26 @@ function namedValueTypeName(
       }
     }
     for (const aggregate of program.aggregates) {
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          if (
-            initializer.offset <= useOffset
-            && (
-              !scopedOwnerFound
-              || initializer.offset >= scopedOwnerOffset
-            )
-          ) {
-            scopedOwnerFound = true;
-            scopedOwnerOffset = initializer.offset;
-            scopedParameterType = name == "this" ? copy aggregate.name : "";
-            for (const parameter of initializer.parameters) {
-              if (parameter.name == name) {
-                scopedParameterType = parameter.type.name.copyBytes(
-                  0,
-                  parameter.type.name.byteLength
-                );
-              }
+      for (const initializer of aggregate.constructors) {
+        if (
+          initializer.offset <= useOffset
+          && (
+            !scopedOwnerFound
+            || initializer.offset >= scopedOwnerOffset
+          )
+        ) {
+          scopedOwnerFound = true;
+          scopedOwnerOffset = initializer.offset;
+          scopedParameterType = name == "this" ? copy aggregate.name : "";
+          for (const parameter of initializer.parameters) {
+            if (parameter.name == name) {
+              scopedParameterType = parameter.type.name.copyBytes(
+                0,
+                parameter.type.name.byteLength
+              );
             }
           }
         }
-        none => {}
       }
       for (const method of aggregate.methods) {
         if (
@@ -12341,16 +12704,14 @@ function namedValueTypeName(
       return Option.some(move scopedParameterType);
     }
   }
-  match (annotatedLocalBindingTypeName(program, name, useOffset)) {
-    some(typeName) => return Option.some(move typeName);
-    none => {}
-  }
+  let resolved = "";
+  let resolvedOffset: usize = 0;
+  annotatedLocalBinding(program, evidence, name, useOffset, false, inout resolved, inout resolvedOffset);
+  if (resolved.byteLength > 0) return Option.some(move resolved);
   // A binding of this name in an earlier declaration is another variable.
   // A lifted frame's use still sees the bindings of the declaration it was
   // lifted from.
   const ownerOffset = enclosingDeclarationOffset(program, useOffset, false);
-  let resolved = "";
-  let resolvedOffset: usize = 0;
   for (const binding of evidence.bindingResolutions) {
     if (
       binding.name == name
@@ -12360,6 +12721,7 @@ function namedValueTypeName(
         resolved.byteLength == 0
         || binding.offset >= resolvedOffset
       )
+      && !closureHidesBinding(evidence, binding.offset, useOffset)
     ) {
       resolved = binding.typeName.copyBytes(0, binding.typeName.byteLength);
       resolvedOffset = binding.offset;
@@ -13190,6 +13552,99 @@ function staticallyResolvedExpressionTypeName(
   return Option<String>.none;
 }
 
+// The payload type of `endpoint.operation()` on a channel endpoint of this
+// kind, or "".
+function awaitedChannelPayload(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, call: usize, in kind: String, in operation: String
+): String {
+  if (!programUsesChannels(program) || tree.nodes[call].kind != ExpressionKind.callExpression
+    || tree.nodes[call].children.length == 0) return "";
+  const callee = tree.nodes[call].children[0];
+  if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1
+    || tree.nodes[callee].value != operation) return "";
+  let name = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, tree.nodes[callee].children[0])) {
+    some(found) => found;
+    none => return "";
+  };
+  match (localTypeAliasTarget(program, name)) {
+    some(target) => name = move target;
+    none => {}
+  }
+  return match (genericTypeShape(name)) {
+    some(shape) => shape.arguments.length == 1 && channelTypeKind(program, shape.base) == kind
+      ? copy shape.arguments[0] : "";
+    none => "";
+  };
+}
+
+// An async function that awaits a channel operation itself (outside
+// closures) runs in the general frame, which awaits the operation's leaf task.
+function functionAwaitsChannel(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in declaration: FunctionDeclaration
+): boolean {
+  if (!declaration.asynchronous || !programUsesChannels(program)) return false;
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let statementIndex: usize = 0;
+  for (const statement of declaration.body.nodes) {
+    statementIndex = statementIndex + 1;
+    if (closureOwned[statementIndex - 1]) continue;
+    if (syntaxAwaitsChannel(program, importedTypes, evidence, statement.expression)
+      || syntaxAwaitsChannel(program, importedTypes, evidence, statement.secondExpression)) return true;
+  }
+  return false;
+}
+
+function syntaxAwaitsChannel(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in syntax: Option<ExpressionSyntax>
+): boolean {
+  return match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => treeAwaitsChannel(program, importedTypes, evidence, tree, tree.root);
+      none => false;
+    }
+    none => false;
+  };
+}
+
+function treeAwaitsChannel(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, index: usize
+): boolean {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return false;
+  if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1) {
+    const received = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Receiver", "receive");
+    const sent = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Sender", "send");
+    if (received.byteLength > 0 || sent.byteLength > 0) return true;
+  }
+  for (const child of node.children) {
+    if (treeAwaitsChannel(program, importedTypes, evidence, tree, child)) return true;
+  }
+  return false;
+}
+
+// `sender.send(x)` as a channel send leaf: the endpoint, then the message the
+// leaf takes ownership of.
+function lowerChannelSend(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, call: usize, in payloadName: String, kind: LoweredExpressionKind,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (tree.nodes[call].children.length != 2) throw "native channel send lowering expects one message";
+  const payload = try lowerModuleTypeName(program, importedTypes, payloadName);
+  const endpoint = try lowerExpression(program, importedTypes, evidence, tree,
+    tree.nodes[tree.nodes[call].children[0]].children[0], inout output);
+  const input = tree.nodes[call].children[1];
+  let message = try lowerExpressionExpected(program, importedTypes, evidence, tree, input, payloadName, inout output);
+  message = wrapOwnedStorageType(program, importedTypes, tree, input, payload, message, inout output);
+  const senderType = intrinsicChannelType("Sender", payload);
+  return pushExpression(inout output, kind, senderType.name, Array<usize>(endpoint, message),
+    Array<String>("channel-send"));
+}
+
 function evidenceResolvedExpressionTypeName(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -13682,6 +14137,9 @@ function lowerAsyncMethodTailCall(
         inout output
       );
     }
+    if (parameterModes.length >= argument) {
+      value = lendStoredCallable(tree, argumentInput, parameterModes[argument - 1], value, output);
+    }
     if (
       parameterModes.length >= argument
       && parameterModes[argument - 1] == "value"
@@ -13704,7 +14162,8 @@ function lowerAsyncMethodTailCall(
       : "value");
     argument = argument + 1;
   }
-  const target = userMethodTarget(receiverType.name, sourceMethodName, genericMethodSuffix);
+  const methodName = resolvedMemberName(evidence, tree, index, sourceMethodName);
+  const target = userMethodTarget(receiverType.name, methodName, genericMethodSuffix);
   return pushExpression(
     inout output,
     LoweredExpressionKind.methodCall,
@@ -14032,7 +14491,8 @@ function lowerDirectAsyncFunctionCall(
       some(ownerType) => {
         const callee = tree.nodes[taskInput].children[0];
         const methodSuffix = try resolvedGenericMethodSuffix(program, importedTypes, evidence, tree, taskInput);
-        target = userMethodTarget(ownerType.name, tree.nodes[callee].value, methodSuffix);
+        const methodName = resolvedMemberName(evidence, tree, taskInput, tree.nodes[callee].value);
+        target = userMethodTarget(ownerType.name, methodName, methodSuffix);
       }
       none => throw "native static async method lowering lost its owner type";
     }
@@ -14079,6 +14539,7 @@ function lowerDirectAsyncFunctionCall(
       resolution.parameterTypes[argument],
       inout output
     );
+    value = lendStoredCallable(tree, argumentInput, resolution.parameterModes[argument], value, output);
     // A stored Array passed where a Slice is expected is borrowed as one.
     const sliceTypeName = resolvedLocalTypeAlias(program, resolution.parameterTypes[argument]);
     value = try lowerSliceArgument(program, importedTypes, evidence, tree,
@@ -14339,12 +14800,11 @@ function lowerOptionalAccess(
   );
 }
 
-// `raw c using (in a, inout b, out c): T { ... }`: a call of the hidden raw
-// function appendRawExpressionHelpers emits for it. Until then the callee
-// carries that function's language, source, source line and column, result
-// type, and each operand's capability, name, and type. An `in` cstring
-// passes the pointer it already is.
-function lowerRawExpression(
+// `left ?? fallback`: the left side is evaluated once, its payload is the
+// value when it has one, and only otherwise does the fallback run. A lent
+// payload is a view, which is a pointer: the payload's address in place, or
+// the fallback's.
+function lowerOptionalFallback(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
@@ -14352,122 +14812,75 @@ function lowerRawExpression(
   index: usize,
   inout output: Array<LoweredExpression>
 ): usize throws String {
-  const node = view tree.nodes[index];
-  let calleeLabels = Array<String>();
-  calleeLabels.push(copy node.labels[0]);
-  calleeLabels.push(copy node.value);
-  calleeLabels.push(copy node.labels[1]);
-  calleeLabels.push(copy node.labels[2]);
-  calleeLabels.push(copy node.typeReferences[0].name);
-  let modes = Array<String>();
-  for (const operand of node.children) {
-    const bindingIndex = tree.nodes[operand].children[0];
-    const typeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, operand)) {
-      some(name) => name;
-      none => throw `native lowering lost the type of raw operand ${tree.nodes[bindingIndex].value}`;
-    };
-    const type = try lowerModuleTypeName(program, importedTypes, typeName);
-    let mode = copy tree.nodes[operand].value;
-    if (mode == "in" && type.kind == LoweredTypeKind.cstringType) mode = "value";
-    calleeLabels.push(copy mode);
-    calleeLabels.push(copy tree.nodes[bindingIndex].value);
-    calleeLabels.push(move typeName);
-    modes.push(move mode);
+  if (tree.nodes[index].children.length != 2) throw "native lowering received a malformed `??`";
+  const leftInput = tree.nodes[index].children[0];
+  const fallbackInput = tree.nodes[index].children[1];
+  let optionTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, leftInput)) {
+    some(name) => name;
+    none => throw "native `??` lowering could not resolve the type of its left side";
+  };
+  if (stringStartsWith(optionTypeName, "view ")) optionTypeName = optionTypeName.copyBytes(5, optionTypeName.byteLength);
+  const resultTypeName = match (resolvedExpressionTypeName(evidence, tree, index)) {
+    some(name) => name;
+    none => throw "native `??` lowering lost its checked type";
+  };
+  const valueTypeName = stringStartsWith(resultTypeName, "view ")
+    ? resultTypeName.copyBytes(5, resultTypeName.byteLength)
+    : copy resultTypeName;
+  const sourceType = try lowerModuleTypeName(program, importedTypes, optionTypeName);
+  let form = "option";
+  const nullableTarget = nullableTargetType(optionTypeName);
+  if (nullableTarget.byteLength > 0) form = "reference";
+  else if (stringStartsWith(sourceType.name, "__z_NicheViewOption_")) form = "view-option";
+  const pointer = isPointerViewTypeName(resultTypeName);
+  const valueType = try lowerModuleTypeName(program, importedTypes, valueTypeName);
+  let objectiveCPayload = "";
+  if (form == "option" && valueType.kind == LoweredTypeKind.foreignObjCType) {
+    // ARC retains an Objective-C payload wherever the result is stored, so a
+    // stored left side is read in place and one the left side made gives up
+    // its own reference.
+    objectiveCPayload = copy valueType.name;
+    form = expressionBorrowsStoredReference(tree, leftInput) ? "objc-borrow" : "objc-take";
   }
-  const callee = pushExpression(inout output, LoweredExpressionKind.localValue,
-    `_z_raw_expression_${node.offset}`, Array<usize>(), move calleeLabels);
-  let children = Array<usize>();
-  children.push(callee);
-  for (const operand of node.children) {
-    children.push(try lowerExpression(program, importedTypes, evidence, tree, operand, inout output));
+  let source = try lowerExpression(program, importedTypes, evidence, tree, leftInput, inout output);
+  let fallback = try lowerExpressionExpected(program, importedTypes, evidence, tree, fallbackInput,
+    valueTypeName, inout output);
+  if (!pointer && (form == "option" || form == "objc-take")) {
+    // A taken payload leaves the left side, so a `try` or `match` result
+    // lowering holds in a local is not destroyed after the move. A stored
+    // shared payload (a class, Weak, function value, or sending endpoint) is
+    // retained instead, as a plain read retains it.
+    source = wrapOwnedStorageType(program, importedTypes, tree, leftInput, sourceType, source, inout output);
+    // An owned fallback moves into the result only when it is chosen, as a
+    // conditional arm does, so a named one keeps a live flag for its cleanup.
+    // A stored shared fallback is retained.
+    fallback = wrapOwnedStorageType(program, importedTypes, tree, fallbackInput, valueType, fallback, inout output);
   }
-  return pushExpression(inout output, LoweredExpressionKind.directCall, "", children, modes);
-}
-
-// The hidden raw functions the raw expressions lowered since `firstFunction`
-// call, one per expression (a body lowered twice shares it). The name gains
-// the module's index so modules cannot collide.
-function appendRawExpressionHelpers(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in sourcePath: String,
-  moduleIndex: usize,
-  firstFunction: usize,
-  inout functions: Array<LoweredFunction>
-): void throws String {
-  const prefix = "_z_raw_expression_";
-  let helpers = Array<LoweredFunction>();
-  let functionIndex = firstFunction;
-  while (functionIndex < functions.length) {
-    let expressionIndex: usize = 0;
-    while (expressionIndex < functions[functionIndex].expressions.length) {
-      const callee = copy functions[functionIndex].expressions[expressionIndex];
-      expressionIndex = expressionIndex + 1;
-      if (
-        callee.kind != LoweredExpressionKind.localValue
-        || !stringStartsWith(callee.value, prefix)
-        || callee.labels.length < 5
-      ) continue;
-      const offset = callee.value.copyBytes(prefix.byteLength, callee.value.byteLength);
-      const name = `${prefix}${moduleIndex}_${offset}`;
-      functions[functionIndex].expressions[expressionIndex - 1].value = copy name;
-      functions[functionIndex].expressions[expressionIndex - 1].labels = Array<String>();
-      let emitted = false;
-      for (const helper of helpers) {
-        if (helper.name == name) emitted = true;
-      }
-      if (emitted) continue;
-      let parameters = Array<LoweredParameter>();
-      let label: usize = 5;
-      while (label + 2 < callee.labels.length) {
-        const capability = view callee.labels[label];
-        const mode = capability == "in" ? LoweredParameterMode.input
-          : capability == "inout" ? LoweredParameterMode.inputOutput
-          : capability == "out" ? LoweredParameterMode.output
-          : LoweredParameterMode.value;
-        parameters.push(LoweredParameter({
-          name: copy callee.labels[label + 1],
-          type: try lowerModuleTypeName(program, importedTypes, callee.labels[label + 2]),
-          mode,
-        }));
-        label = label + 3;
-      }
-      const rawLine = decimalLabelValue(callee.labels[2]);
-      const rawColumn = decimalLabelValue(callee.labels[3]);
-      helpers.push(LoweredFunction({
-        name: copy name,
-        testName: "",
-        sourcePath: copy sourcePath,
-        nativeCExportName: "",
-        compilerIntrinsic: "",
-        compilerIntrinsicType: Option<LoweredType>.none,
-        rawLanguage: copy callee.labels[0],
-        rawSource: copy callee.labels[1],
-        rawLine,
-        rawColumn,
-        asynchronous: false,
-        asyncSuspension: "",
-        mainDelaySegments: Array<LoweredMainDelaySegment>(),
-        mainDelayIfs: Array<LoweredMainDelayIf>(),
-        mainDelayMatches: Array<LoweredMainDelayMatch>(),
-        mainDelayLoops: Array<LoweredMainDelayLoop>(),
-        receiverType: Option<LoweredType>.none,
-        receiverMode: LoweredParameterMode.value,
-        parameters,
-        returnType: try lowerModuleTypeName(program, importedTypes, callee.labels[4]),
-        fallthroughExpression: Option<usize>.none,
-        expressions: Array<LoweredExpression>(),
-        statements: Array<LoweredStatement>(),
-        roots: Array<usize>(),
-        fallthroughCleanups: Array<LoweredCleanup>(),
-        liveFlags: Array<LoweredLiveFlag>(),
-      }));
+  let fallbackForm = "value";
+  if (pointer) {
+    fallbackForm = "address";
+    if (output[fallback].resultView || output[fallback].kind == LoweredExpressionKind.viewProjection) {
+      fallbackForm = "pointer";
     }
-    functionIndex = functionIndex + 1;
+    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, fallbackInput)) {
+      some(name) => {
+        if (isPointerViewTypeName(name)) fallbackForm = "pointer";
+      }
+      none => {}
+    }
   }
-  for (const helper of helpers) {
-    functions.push(copy helper);
-  }
+  let labels = Array<String>();
+  labels.push(move form);
+  labels.push(copy sourceType.name);
+  labels.push(pointer ? "pointer" : "value");
+  labels.push(move fallbackForm);
+  labels.push(move objectiveCPayload);
+  let children = Array<usize>();
+  children.push(source);
+  children.push(fallback);
+  const value = pushExpression(inout output, LoweredExpressionKind.optionalFallback, "", children, labels);
+  output[value].resultView = pointer;
+  return value;
 }
 
 // `embed.bytes("./file")`, which the checker proved names a file.
@@ -14570,9 +14983,6 @@ function lowerExpressionNode(
     return pushExpression(inout output, LoweredExpressionKind.directCall, "",
       Array<usize>(helper), Array<String>());
   }
-  if (tree.nodes[index].kind == ExpressionKind.rawExpression) {
-    return try lowerRawExpression(program, importedTypes, evidence, tree, index, inout output);
-  }
   if (isEmbedBytesCall(program, tree, index)) return lowerEmbedBytesCall(tree, index, inout output);
   // A bare `{ ... }` checked as the struct its context expects: that
   // struct's construction, spelled without its name.
@@ -14586,6 +14996,9 @@ function lowerExpressionNode(
   }
   if (isOptionalAccess(tree, index)) {
     return try lowerOptionalAccess(program, importedTypes, evidence, tree, index, inout output);
+  }
+  if (tree.nodes[index].kind == ExpressionKind.binaryExpression && tree.nodes[index].value == "??") {
+    return try lowerOptionalFallback(program, importedTypes, evidence, tree, index, inout output);
   }
   if (tree.nodes[index].kind == ExpressionKind.matchExpression) {
     const bindingName = `_z_stage1_nested_match_${tree.nodes[index].offset}`;
@@ -14726,7 +15139,7 @@ function lowerExpressionNode(
       || tree.nodes[index].labels[2] != "call"
       || tree.nodes[index].children.length != 3
     ) {
-      throw "native executor placement lowering currently supports direct `await on thread.main` calls";
+      throw "native executor placement lowering currently supports direct awaited `@thread(main)` calls";
     }
     const executorInput = tree.nodes[index].children[1];
     if (
@@ -14766,6 +15179,9 @@ function lowerExpressionNode(
         0,
         resolution.errorType.byteLength
       );
+    } else if (evidence.valueCalls.has(tree.nodes[callInput].offset)) {
+      // Native lowerability rejects these: only a lifted hop calls a function value.
+      throw "native main placement lost the hop for a call through a function value";
     }
     let returnType = try lowerModuleTypeName(
       program,
@@ -15128,6 +15544,18 @@ function lowerExpressionNode(
         && !isIntegerTypeName(typeName)
         && typeName != "f64"
       ) {
+        // A non-null NSString part is its fresh owned UTF-8 copy, through the
+        // same conversion a String destination uses; the template frees it.
+        const objectiveCString = match (attempt lowerModuleTypeName(program, importedTypes, typeName)) {
+          success(type) => type.kind == LoweredTypeKind.foreignObjCType && type.name == "NSString";
+          failure(_) => false;
+        };
+        if (objectiveCString) {
+          children[children.length - 1] = pushExpression(inout output, LoweredExpressionKind.objectiveCStringToZ, "",
+            Array<usize>(child), Array<String>());
+          labels.push("owned String");
+          continue;
+        }
         const childKind = expressionKindName(tree.nodes[childInput].kind);
         throw `native template lowering does not support ${childKind} interpolation of ${typeName} at ${tree.nodes[childInput].line}:${tree.nodes[childInput].column}`;
       }
@@ -15275,6 +15703,7 @@ function lowerExpressionNode(
           parameterTypes[argument],
           inout output
         );
+        value = lendStoredCallable(tree, argumentInput, parameterModes[argument], value, output);
         if (parameterModes[argument] == "value") {
           value = try wrapOwnedStorage(
             program,
@@ -15296,6 +15725,9 @@ function lowerExpressionNode(
         ));
         argument = argument + 1;
       }
+      // A member of an overload set is named after its argument modes.
+      const memberName = resolvedMemberName(evidence, tree, index, "constructor");
+      if (memberName != "constructor") labels.push(memberName);
       return pushExpression(
         inout output,
         nativeSubclass ? LoweredExpressionKind.nativeObjCConstruction : LoweredExpressionKind.classValue,
@@ -15480,6 +15912,17 @@ function lowerExpressionNode(
         importedTypes,
         operandTypeName
       );
+      // A shared value copies as ordinary assignment shares it: a stored one
+      // is retained, a fresh one is already owned. Objective-C ARC retains
+      // an identity wherever it is stored.
+      if (operandType.kind == LoweredTypeKind.foreignObjCType) return operand;
+      if (moduleTypeSharesOnTransfer(program, importedTypes, operandType)) {
+        if (!expressionBorrowsStoredReference(tree, operandInput)) return operand;
+        let retained = Array<usize>();
+        retained.push(operand);
+        return pushExpression(inout output, LoweredExpressionKind.retainValue,
+          operandType.name, move retained, Array<String>());
+      }
       if (
         operandType.kind == LoweredTypeKind.booleanType
         || operandType.kind == LoweredTypeKind.i8Type
@@ -15962,6 +16405,12 @@ function lowerExpressionNode(
       || tree.nodes[taskInput].children.length == 0
     ) throw "native callable task lowering requires a direct call";
     const callableInput = tree.nodes[taskInput].children[0];
+    // `task sender.send(x)` starts the send leaf an await would.
+    const spawnedSendPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Sender", "send");
+    if (spawnedSendPayload.byteLength > 0) {
+      return try lowerChannelSend(program, importedTypes, evidence, tree, taskInput, spawnedSendPayload,
+        LoweredExpressionKind.asyncFunctionTask, inout output);
+    }
     // `task f(args)` of a named async function starts the same child an
     // `await f(args)` would, without joining it.
     const taskResolution = resolvedCallResolutionIndex(evidence, tree, taskInput);
@@ -16057,6 +16506,7 @@ function lowerExpressionNode(
         signature.parameterTypes[argument],
         inout output
       );
+      value = lendStoredCallable(tree, argumentInput, signature.parameterModes[argument], value, output);
       if (signature.parameterModes[argument] == "value") {
         value = try wrapOwnedStorage(
           program,
@@ -16172,6 +16622,22 @@ function lowerExpressionNode(
             Array<usize>(stream), Array<String>("generator-next"));
         }
       }
+    }
+    // `await sender.send(x)` starts the channel's send leaf, which owns x.
+    const sentPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Sender", "send");
+    if (sentPayload.byteLength > 0) {
+      return try lowerChannelSend(program, importedTypes, evidence, tree, taskInput, sentPayload,
+        LoweredExpressionKind.asyncFunctionAwait, inout output);
+    }
+    // `await receiver.receive()` starts the channel's receive leaf.
+    const receivedPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Receiver", "receive");
+    if (receivedPayload.byteLength > 0) {
+      const payload = try lowerModuleTypeName(program, importedTypes, receivedPayload);
+      const endpoint = try lowerExpression(program, importedTypes, evidence, tree,
+        tree.nodes[tree.nodes[taskInput].children[0]].children[0], inout output);
+      const receiverType = intrinsicChannelType("Receiver", payload);
+      return pushExpression(inout output, LoweredExpressionKind.asyncFunctionAwait,
+        receiverType.name, Array<usize>(endpoint), Array<String>("channel-receive"));
     }
     if (
       tree.nodes[taskInput].kind == ExpressionKind.callExpression
@@ -16299,6 +16765,7 @@ function lowerExpressionNode(
                 signature.parameterTypes[argument],
                 inout output
               );
+              value = lendStoredCallable(tree, argumentInput, signature.parameterModes[argument], value, output);
               if (signature.parameterModes[argument] == "value") {
                 value = try wrapOwnedStorage(
                   program,
@@ -16690,7 +17157,7 @@ function lowerExpressionNode(
         none => "";
       };
       if (importedAsyncHandleBinding(program, receiverTypeName, "TaskControl")) {
-        const receiver = try lowerExpression(
+        let receiver = try lowerExpression(
           program,
           importedTypes,
           evidence,
@@ -16698,6 +17165,12 @@ function lowerExpressionNode(
           receiverInput,
           inout output
         );
+        // A control a call made lives to the end of the statement, as a
+        // class temporary does, and is released after.
+        if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression && !heldByPreludeLocal(output, receiver)) {
+          receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+            "TaskControl", Array<usize>(receiver), Array<String>("class"));
+        }
         let children = Array<usize>();
         children.push(receiver);
         return pushExpression(
@@ -17350,6 +17823,11 @@ function lowerExpressionNode(
             const payload = try lowerModuleTypeName(program, importedTypes, shape.arguments[0]);
             const type = intrinsicChannelType(kind, payload);
             let children = Array<usize>();
+            if (kind == "Channel" && method == "oneshot") {
+              const pair = intrinsicChannelType("OneshotEndpoints", payload);
+              return pushExpression(inout output, LoweredExpressionKind.channelOperation,
+                `Z_${pair.name}_oneshot`, Array<usize>(), Array<String>());
+            }
             if (kind == "Channel" && method == "bounded") {
               const capacityInput = tree.nodes[index].children[1];
               const capacity = try lowerExpressionExpected(program, importedTypes, evidence, tree,
@@ -17900,7 +18378,7 @@ function lowerExpressionNode(
                 capture.name.byteLength
               ));
               labels.push(captureTypeIdentity(capture.type));
-              const captureValue = pushMutexCaptureValue(program, importedTypes, inout output, capture);
+              const captureValue = pushThreadCaptureValue(program, importedTypes, inout output, capture);
               children.push(captureValue);
             }
             const mutexName = intrinsicMutexName(valueType);
@@ -18116,6 +18594,24 @@ function lowerExpressionNode(
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
       const bitMethod = view tree.nodes[calleeInput].value;
+      if (bitMethod == "addressOf" && tree.nodes[index].children.length == 2
+        && tree.nodes[receiverInput].kind == ExpressionKind.identifierExpression) {
+        const namedType = attempt lowerModuleTypeName(program, importedTypes, tree.nodes[receiverInput].value);
+        match (namedType) {
+          success(type) => {
+            if (loweredTypeIdentity(type) == "usize") {
+              let handleInput = tree.nodes[index].children[1];
+              if (tree.nodes[handleInput].kind == ExpressionKind.argumentReferenceExpression) {
+                handleInput = tree.nodes[handleInput].children[0];
+              }
+              const handle = try lowerExpression(program, importedTypes, evidence, tree, handleInput, inout output);
+              return pushExpression(inout output, LoweredExpressionKind.nativeHandleAddress, "usize",
+                Array<usize>(handle), Array<String>());
+            }
+          }
+          failure(_) => {}
+        }
+      }
       let bitSource = "";
       let bitTarget = "";
       let bitOperand = receiverInput;
@@ -18961,7 +19457,14 @@ function lowerExpressionNode(
             }
             // Storage transfer is type-directed: primitive elements must not
             // inherit a same-named owner's move flag from another scope.
-            const elementTypeName = receiverType.name.copyBytes(10, receiverType.name.byteLength);
+            let elementTypeName = receiverType.name.copyBytes(10, receiverType.name.byteLength);
+            // A function value that gains an error needs the signature the
+            // element's own spelling gives.
+            const elementSpelling = arrayElementType(receiverTypeName);
+            match (throwingWideningSource(program, importedTypes, evidence, tree, argumentInput, elementSpelling)) {
+              some(_) => elementTypeName = copy elementSpelling;
+              none => {}
+            }
             let argument: usize = 0;
             let traitElement = false;
             match (expectedTraitType(program, importedTypes, elementTypeName)) {
@@ -19434,8 +19937,14 @@ function lowerExpressionNode(
           // base, but semantic analysis intentionally leaves no callable
           // resolution for aggregate construction. Ordinary function calls do,
           // so only that construction-shaped case may adopt the resolved type.
+          // A call of a function value has no callable resolution either, but
+          // its callee is a value with a type.
           const callKind = resolvedCallKind(evidence, tree, index);
-          if (callKind.byteLength == 0) match (importedStructTarget(
+          const calleeIsValue = match (resolvedExpressionTypeName(evidence, tree, calleeInput)) {
+            some(_) => true;
+            none => false;
+          };
+          if (callKind.byteLength == 0 && !calleeIsValue) match (importedStructTarget(
             importedTypes,
             resolvedTypeName
           )) {
@@ -19749,7 +20258,9 @@ function lowerExpressionNode(
                   fieldChildren,
                   Array<String>()
                 );
-                if (spreadMode == "copy") {
+                // A shared identity is retained for the new value, as `copy` of it is.
+                const sharedField = moduleTypeSharesOnTransfer(program, importedTypes, fieldType);
+                if (spreadMode == "copy" && !sharedField) {
                   if (moduleTypeNeedsCleanup(
                     program,
                     importedTypes,
@@ -19772,10 +20283,8 @@ function lowerExpressionNode(
                     throw `native copy struct-spread lowering does not support field "${field.name}" of type ${field.type.name} yet`;
                   }
                 } else if (
-                  spreadMode.byteLength == 0
-                  && moduleTypeSharesOnTransfer(program, importedTypes, fieldType)
+                  (spreadMode.byteLength == 0 || spreadMode == "copy") && sharedField
                 ) {
-                  // A shared identity is retained for the new value, as a stored read is.
                   value = pushExpression(inout output, LoweredExpressionKind.retainValue,
                     fieldType.name, Array<usize>(value), Array<String>());
                 } else if (
@@ -19916,7 +20425,9 @@ function lowerExpressionNode(
                   fieldChildren,
                   Array<String>()
                 );
-                if (spreadMode == "copy") {
+                // A shared identity is retained for the new value, as `copy` of it is.
+                const sharedField = moduleTypeSharesOnTransfer(program, importedTypes, field.type);
+                if (spreadMode == "copy" && !sharedField) {
                   if (moduleTypeNeedsCleanup(
                     program,
                     importedTypes,
@@ -19940,10 +20451,8 @@ function lowerExpressionNode(
                     throw `native copy struct-spread lowering does not support field "${field.name}" of type ${fieldTypeName} yet`;
                   }
                 } else if (
-                  spreadMode.byteLength == 0
-                  && moduleTypeSharesOnTransfer(program, importedTypes, field.type)
+                  (spreadMode.byteLength == 0 || spreadMode == "copy") && sharedField
                 ) {
-                  // A shared identity is retained for the new value, as a stored read is.
                   value = pushExpression(inout output, LoweredExpressionKind.retainValue,
                     field.type.name, Array<usize>(value), Array<String>());
                 } else if (
@@ -20087,6 +20596,7 @@ function lowerExpressionNode(
       tree,
       index
     );
+    const methodName = resolvedMemberName(evidence, tree, index, sourceMethodName);
     const staticMethodOwner = try resolvedStaticMethodOwnerType(
       program,
       importedTypes,
@@ -20102,7 +20612,7 @@ function lowerExpressionNode(
           && ownerType.kind != LoweredTypeKind.foreignObjCType
         ) throw "native static-method lowering requires a concrete struct or class owner";
         if (ownerType.kind != LoweredTypeKind.foreignObjCType) {
-          const target = userMethodTarget(ownerType.name, sourceMethodName, genericMethodSuffix);
+          const target = userMethodTarget(ownerType.name, methodName, genericMethodSuffix);
           staticMethodTarget = move target;
         }
       }
@@ -20135,7 +20645,7 @@ function lowerExpressionNode(
       }
       let children = Array<usize>();
       const argumentInput = tree.nodes[index].children[1];
-      const bytes = try lowerExpressionExpected(
+      const lowered = try lowerExpressionExpected(
         program,
         importedTypes,
         evidence,
@@ -20144,6 +20654,10 @@ function lowerExpressionNode(
         parameterTypes[0],
         inout output
       );
+      // An Array passed where the copy expects Slice<u8> is borrowed as one.
+      const expectedTypeName = resolvedLocalTypeAlias(program, parameterTypes[0]);
+      const bytes = try lowerSliceArgument(program, importedTypes, evidence, tree,
+        argumentInput, expectedTypeName, lowered, inout output);
       children.push(bytes);
       return pushExpression(
         inout output,
@@ -20437,7 +20951,7 @@ function lowerExpressionNode(
         for (const imported of importedTypes) {
           if (!imported.nativeObjCSubclass || imported.nativeTypeName != receiverType.name) continue;
           for (const helper of imported.nativeObjCZMethods) {
-            if (helper.sourceName == sourceMethodName
+            if (helper.sourceName == methodName
               && (helper.receiverMode == receiverMode
                 || (receiverMode.byteLength == 0 && helper.receiverMode == "in"))) checkedHelper = true;
           }
@@ -20542,6 +21056,9 @@ function lowerExpressionNode(
           argumentInput,
           inout output
         );
+        if (parameterModes.length >= argument) {
+          value = lendStoredCallable(tree, argumentInput, parameterModes[argument - 1], value, output);
+        }
         if (parameterTypes.length >= argument) {
           const expectedTypeName = resolvedLocalTypeAlias(program, parameterTypes[argument - 1]);
           value = try lowerSliceArgument(program, importedTypes, evidence, tree,
@@ -20633,7 +21150,7 @@ function lowerExpressionNode(
         labels.push(move argumentMode);
         argument = argument + 1;
       }
-      const target = userMethodTarget(receiverType.name, sourceMethodName, genericMethodSuffix);
+      const target = userMethodTarget(receiverType.name, methodName, genericMethodSuffix);
       return pushExpression(
         inout output,
         LoweredExpressionKind.methodCall,
@@ -20669,10 +21186,15 @@ function lowerExpressionNode(
           || target == "fs.exists"
           || target == "fs.isDirectory"
           || target == "fs.createDirectories"
+          || target == "fs.list"
+          || target == "fs.delete"
+          || target == "fs.deleteTree"
           || target == "fs.realPath"
           || target == "process.args"
           || target == "process.executablePath"
           || target == "process.run"
+          || target == "thread.drainMain"
+          || target == "thread.mainWakeDescriptor"
           || target == "math.trunc.f32"
           || target == "math.trunc.f64"
           || target == "math.floor.f32"
@@ -20682,6 +21204,9 @@ function lowerExpressionNode(
           || target == "console.write"
           || target == "console.error"
           || target == "console.debug"
+          || target == "io.stdin.read"
+          || target == "io.stdout.write"
+          || target == "io.stdout.flush"
         ) standardTarget = move target;
       }
       none => {}
@@ -20870,9 +21395,21 @@ function lowerExpressionNode(
         && tree.nodes[argumentInput].children.length == 1
         && tree.nodes[tree.nodes[argumentInput].children[0]].kind == ExpressionKind.identifierExpression
         && tree.nodes[tree.nodes[argumentInput].children[0]].value == "Option";
+      // A function place whose type gains `throws E` lends an adapter.
+      let widenedPlace = false;
+      if (parameterTypes.length >= argument) {
+        match (throwingWideningSource(program, importedTypes, evidence, tree, argumentInput,
+          parameterTypes[argument - 1])) {
+          some(_) => widenedPlace = true;
+          none => {}
+        }
+      }
       const borrowedPlace = parameterModes.length >= argument
         && parameterModes[argument - 1] != "value"
         && !contextualNone
+        && !widenedPlace
+        // A foreign call's argument plan makes a callback's value itself.
+        && (foreignTarget.byteLength > 0 || !expressionNamesFunction(evidence, tree, argumentInput))
         && expressionBorrowsStoredReference(tree, argumentInput);
       if (parameterTypes.length >= argument && !borrowedPlace) value = try lowerExpressionExpected(
         program,
@@ -21111,7 +21648,8 @@ function lowerExpressionNode(
           let callbackChildren = Array<usize>();
           const callbackInput = tree.nodes[index].children[nativeArgument.source + 1];
           if (nativeArgument.kind == "callbackDirect"
-            && tree.nodes[callbackInput].kind == ExpressionKind.identifierExpression) {
+            && (tree.nodes[callbackInput].kind == ExpressionKind.identifierExpression
+              || expressionNamesFunction(evidence, tree, callbackInput))) {
             // A function named where the callback goes is a function value of
             // the callback's type, as it is when bound to a `const` first.
             callbackChildren.push(try lowerExpressionExpected(program, importedTypes, evidence, tree,
@@ -21134,6 +21672,10 @@ function lowerExpressionNode(
           callbackLabels.push(nativeArgument.thread.copyBytes(
             0,
             nativeArgument.thread.byteLength
+          ));
+          callbackLabels.push(nativeArgument.adapter.copyBytes(
+            0,
+            nativeArgument.adapter.byteLength
           ));
           nativeChildren.push(pushExpression(
             inout output,
@@ -21284,13 +21826,37 @@ function lowerExpressionNode(
         none => {}
       }
     }
-    return pushExpression(
+    const call = pushExpression(
       inout output,
       LoweredExpressionKind.directCall,
       resultMode,
       children,
       callLabels
     );
+    // A borrowed result of a shared handle type: take Z's own reference.
+    const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, index);
+    if (
+      resolutionIndex < evidence.callResolutions.length
+      && evidence.callResolutions[resolutionIndex].foreignResultAcquire
+    ) {
+      let handleType = copy evidence.callResolutions[resolutionIndex].returnType;
+      if (stringEndsWithBytes(handleType, " | null")) {
+        handleType = handleType.copyBytes(0, handleType.byteLength - 7);
+      }
+      const lowered = try lowerModuleTypeName(program, importedTypes, handleType);
+      let acquireLabels = Array<String>();
+      acquireLabels.push("acquire");
+      let acquireChildren = Array<usize>();
+      acquireChildren.push(call);
+      return pushExpression(
+        inout output,
+        LoweredExpressionKind.retainValue,
+        lowered.name,
+        acquireChildren,
+        acquireLabels
+      );
+    }
+    return call;
   }
   if (tree.nodes[index].kind == ExpressionKind.indexExpression) {
     if (tree.nodes[index].children.length != 2) {
@@ -21335,7 +21901,7 @@ function lowerExpressionNode(
     ) {
       throw `native lowering does not support indexing ${receiverTypeName} yet`;
     }
-    const receiver = try lowerExpression(
+    let receiver = try lowerExpression(
       program,
       importedTypes,
       evidence,
@@ -21343,6 +21909,13 @@ function lowerExpressionNode(
       receiverInput,
       inout output
     );
+    // An Array a call or an await made is held for the statement.
+    if (receiverType.kind == LoweredTypeKind.arrayType && !receiverView
+      && !heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+        || makesAwaitedValue(tree, receiverInput))) {
+      receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+        receiverType.name, Array<usize>(receiver), Array<String>());
+    }
     const offsetInput = tree.nodes[index].children[1];
     const offset = try lowerExpression(
       program,
@@ -21423,7 +21996,7 @@ function lowerExpressionNode(
             || tree.nodes[index].value == "isCancellationRequested"
           )
         ) {
-          const receiver = try lowerExpression(
+          let receiver = try lowerExpression(
             program,
             importedTypes,
             evidence,
@@ -21431,6 +22004,11 @@ function lowerExpressionNode(
             receiverInput,
             inout output
           );
+          // A control a call made lives to the end of the statement.
+          if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression && !heldByPreludeLocal(output, receiver)) {
+            receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+              "TaskControl", Array<usize>(receiver), Array<String>("class"));
+          }
           let children = Array<usize>();
           children.push(receiver);
           let labels = Array<String>();
@@ -21537,7 +22115,7 @@ function lowerExpressionNode(
             || receiverType.kind == LoweredTypeKind.sliceType
             || receiverType.kind == LoweredTypeKind.staticBytesType
           ) {
-            const receiver = try lowerExpression(
+            let receiver = try lowerExpression(
               program,
               importedTypes,
               evidence,
@@ -21545,6 +22123,13 @@ function lowerExpressionNode(
               receiverInput,
               inout output
             );
+            // An Array a call or an await made is held for the statement.
+            if (receiverType.kind == LoweredTypeKind.arrayType && !receiverView
+              && !heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+                || makesAwaitedValue(tree, receiverInput))) {
+              receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+                receiverType.name, Array<usize>(receiver), Array<String>());
+            }
             let children = Array<usize>();
             children.push(receiver);
             let labels = Array<String>();
@@ -21563,7 +22148,7 @@ function lowerExpressionNode(
             receiverType.kind == LoweredTypeKind.mapType
             || receiverType.kind == LoweredTypeKind.setType
           ) {
-            const receiver = try lowerExpression(
+            let receiver = try lowerExpression(
               program,
               importedTypes,
               evidence,
@@ -21571,6 +22156,12 @@ function lowerExpressionNode(
               receiverInput,
               inout output
             );
+            // So is a Map or Set.
+            if (!receiverView && !heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+              || makesAwaitedValue(tree, receiverInput))) {
+              receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+                receiverType.name, Array<usize>(receiver), Array<String>("discarded"));
+            }
             let children = Array<usize>();
             children.push(receiver);
             let labels = Array<String>();
@@ -21760,7 +22351,7 @@ function lowerExpressionNode(
         none => {}
       }
     }
-    const receiver = try lowerExpression(
+    let receiver = try lowerExpression(
       program,
       importedTypes,
       evidence,
@@ -21768,6 +22359,23 @@ function lowerExpressionNode(
       receiverInput,
       inout output
     );
+    // A class a call or `new` made lives to the end of the statement: a
+    // hidden owner holds it and releases it after, as a lent argument is.
+    if (!heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+      || tree.nodes[receiverInput].kind == ExpressionKind.newExpression)) {
+      match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+        some(receiverTypeName) => {
+          match (attempt lowerModuleTypeName(program, importedTypes, receiverTypeName)) {
+            success(type) => if (type.kind == LoweredTypeKind.classType) {
+              receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+                type.name, Array<usize>(receiver), Array<String>("class"));
+            }
+            failure(_) => {}
+          }
+        }
+        none => {}
+      }
+    }
     let children = Array<usize>();
     children.push(receiver);
     let labels = Array<String>();
@@ -22062,9 +22670,10 @@ function namesNamespaceMember(
   }
 }
 
-// An identifier that names a function, not a value, stored where a function
-// value of `expectedTypeName` is expected. Only the expected function type
-// can make its callable wrapper.
+// A name that reads a function, not a value, stored where a function value of
+// `expectedTypeName` is expected; or a function value stored where its type
+// gains `throws E`. Only the expected function type can make the callable
+// wrapper, or the adapter.
 function namesFunctionForFunctionType(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22073,13 +22682,18 @@ function namesFunctionForFunctionType(
   input: usize,
   in expectedTypeName: String
 ): boolean {
-  if (tree.nodes[input].kind != ExpressionKind.identifierExpression) return false;
   const expected = attempt lowerModuleTypeName(program, importedTypes, expectedTypeName);
   const callable = match (expected) {
     success(type) => type.kind == LoweredTypeKind.functionType;
     failure(_) => false;
   };
   if (!callable) return false;
+  if (expressionNamesFunction(evidence, tree, input)) return true;
+  match (throwingWideningSource(program, importedTypes, evidence, tree, input, expectedTypeName)) {
+    some(_) => return true;
+    none => {}
+  }
+  if (tree.nodes[input].kind != ExpressionKind.identifierExpression) return false;
   match (namedValueTypeName(
     program,
     evidence,
@@ -22220,6 +22834,57 @@ function lendTraitView(
     none => {}
   }
   return value;
+}
+
+// The signature of a function that cannot fail, given where the same function
+// type plus `throws E` is expected: the one widening semantic analysis admits
+// between function types.
+function throwingWideningSource(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  in expectedTypeName: String
+): Option<ModuleFunctionSignature> {
+  const expectedCallable = moduleCallableAliasTarget(program, importedTypes, expectedTypeName);
+  const expected = match (nativeFunctionSignature(expectedCallable)) {
+    some(signature) => signature;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  if (expected.errorType.byteLength == 0) return Option<ModuleFunctionSignature>.none;
+  // A call shares its callee's offset; its own result type is the call's.
+  const evidenceName = tree.nodes[index].kind == ExpressionKind.callExpression
+    ? resolvedCallReturnTypeName(evidence, tree, index)
+    : loweringExpressionTypeName(program, evidence, tree, index);
+  let actualName = match (evidenceName) {
+    some(name) => name;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  if (stringStartsWith(actualName, "view ")) {
+    const target = actualName.copyBytes(5, actualName.byteLength);
+    actualName = move target;
+  }
+  const actualCallable = moduleCallableAliasTarget(program, importedTypes, actualName);
+  const actual = match (nativeFunctionSignature(actualCallable)) {
+    some(signature) => signature;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  if (actual.errorType.byteLength > 0 || actual.asynchronous != expected.asynchronous) {
+    return Option<ModuleFunctionSignature>.none;
+  }
+  return Option.some(actual);
+}
+
+// The closures an expression holds directly, not those inside them.
+function collectDirectClosures(in tree: ExpressionTree, index: usize, inout found: Array<usize>): void {
+  for (const child of tree.nodes[index].children) {
+    if (tree.nodes[child].kind == ExpressionKind.closureExpression) {
+      found.push(child);
+      continue;
+    }
+    collectDirectClosures(tree, child, inout found);
+  }
 }
 
 function lowerExpressionExpected(
@@ -22520,46 +23185,81 @@ function lowerExpressionExpected(
       );
     }
   }
+  // A function value that cannot fail, where one that may fail is expected, is
+  // held by an adapter that returns its result as success. A named function
+  // keeps its own callable helper, which the emitter makes return the
+  // function's result as success. The checker says which names are functions:
+  // a closure's parameter is a local lowering cannot type.
+  const namedFunction = expressionNamesFunction(evidence, tree, index);
+  if (namedFunction && tree.nodes[index].kind == ExpressionKind.argumentReferenceExpression) {
+    return try lowerExpressionExpected(program, importedTypes, evidence, tree,
+      tree.nodes[index].children[0], expectedTypeName, inout output);
+  }
+  if (
+    expectedCallableIdentity.byteLength > 0
+    && !namedFunction
+    && tree.nodes[index].kind != ExpressionKind.closureExpression
+  ) {
+    match (throwingWideningSource(program, importedTypes, evidence, tree, index, expectedTypeName)) {
+      some(source) => {
+        const sourceIdentity = try moduleFunctionTypeIdentity(program, importedTypes, source);
+        let held = try lowerExpression(program, importedTypes, evidence, tree, index, inout output);
+        if (expressionBorrowsStoredReference(tree, index)) {
+          held = pushExpression(inout output, LoweredExpressionKind.retainValue,
+            sourceIdentity, Array<usize>(held), Array<String>());
+        }
+        return pushExpression(inout output, LoweredExpressionKind.functionValueAdapter,
+          expectedCallableIdentity, Array<usize>(held), Array<String>(move sourceIdentity));
+      }
+      none => {}
+    }
+  }
   // Imported methods can expose an already-lowered callable identity rather
   // than its source alias. Named functions need only that identity to create
   // the callable wrapper; parsing an unavailable alias is unnecessary.
   if (
     expectedCallableIdentity.byteLength > 0
-    && tree.nodes[index].kind == ExpressionKind.identifierExpression
+    && (namedFunction || tree.nodes[index].kind == ExpressionKind.identifierExpression)
   ) {
-    const bindingName = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    match (namedValueTypeName(
-      program,
-      evidence,
-      "",
-      bindingName,
-      tree.nodes[index].offset
-    )) {
-      some(_) => {
-        const local = try lowerExpression(
-          program, importedTypes, evidence, tree, index, inout output
-        );
-        return pushExpression(
-          inout output,
-          LoweredExpressionKind.retainValue,
-          expectedCallableIdentity,
-          Array<usize>(local),
-          Array<String>()
-        );
+    if (!namedFunction) {
+      const local = try lowerExpression(
+        program, importedTypes, evidence, tree, index, inout output
+      );
+      return pushExpression(
+        inout output,
+        LoweredExpressionKind.retainValue,
+        expectedCallableIdentity,
+        Array<usize>(local),
+        Array<String>()
+      );
+    }
+    // Named as written, `util.plain` too; the call-target rewrite resolves it.
+    // A static method's own function is named here, after its type.
+    let spelled = tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
+      ? copy tree.nodes[index].value
+      : typeExpressionName(tree, index);
+    let staticMethod = false;
+    match (staticMethodValueAt(evidence, tree.nodes[index].offset)) {
+      some(value) => {
+        const ownerName = typeExpressionName(tree, tree.nodes[index].children[0]);
+        const ownerType = try lowerModuleTypeName(program, importedTypes, ownerName);
+        spelled = userMethodTarget(ownerType.name, value.name, "");
+        staticMethod = true;
       }
       none => {}
     }
     const callable = pushExpression(
       inout output,
       LoweredExpressionKind.directFunctionValue,
-      bindingName,
+      spelled,
       Array<usize>(),
       Array<String>(move expectedCallableIdentity)
     );
     output[callable].namedFunctionReference = true;
+    // A name of an overload set reads the member the checker chose by offset.
+    if (staticMethod || evidence.overloadValueChoices.has(tree.nodes[index].offset)) {
+      output[callable].callTargetOffset = tree.nodes[index].offset + 1;
+    }
     return callable;
   }
   const callableTypeName = moduleCallableAliasTarget(
@@ -22615,20 +23315,27 @@ function lowerExpressionExpected(
         if (parameterNames.length != signature.parameterTypes.length) {
           throw "native callable closure lost its parameter shape";
         }
-        // An async block is a lifted frame function the closure awaits
-        // (see collectLiftedOperations); a synchronous one runs in place.
+        // An async block, or an async expression body that propagates with
+        // `try`, is a lifted frame function the closure awaits (see
+        // collectLiftedOperations); a synchronous one runs in place.
         const bodyStart = output.length;
         let liftedAwait = false;
         let liftedBody: usize = 0;
-        if (bodyKind == "block" && closureAsynchronous) {
+        if (asyncClosureBodyRunsAsFrame(tree, index)) {
           liftedBody = try lowerLiftedOperationAwait(program, importedTypes, tree, index, inout output);
           liftedAwait = true;
         }
         // A synchronous expression body that propagates with `try` lowers as
         // the block `{ return <body>; }`, whose statements carry the
-        // propagation (completeNativeClosureBlocks).
+        // propagation (completeNativeClosureBlocks). So does one holding a
+        // `match` value, which runs ahead of that return as a prelude, and a
+        // void body of a closure that may throw: its Result has no success
+        // value to hold the body, which runs as a statement before the empty
+        // success.
         const returnsTry = bodyKind == "expression" && !closureAsynchronous
-          && bodyInput < tree.nodes.length && expressionTreeContainsTry(tree, bodyInput);
+          && bodyInput < tree.nodes.length && (expressionTreeContainsTry(tree, bodyInput)
+            || expressionTreeContainsMatch(tree, bodyInput)
+            || (signature.errorType.byteLength > 0 && signature.returnType == "void"));
         if ((bodyKind == "block" || returnsTry) && !liftedAwait) {
           let labels = Array<String>();
           labels.push(functionType.name.copyBytes(
@@ -22667,6 +23374,7 @@ function lowerExpressionExpected(
             output[closure].closureReturnBody.push(move returned);
           }
           output[closure].closureBlockBody = true;
+          output[closure].closureSourceOffset = tree.nodes[index].offset;
           output[closure].closureReturnType = copy signature.returnType;
           output[closure].closureParameterCount = parameterNames.length;
           for (const parameterMode of signature.parameterModes) {
@@ -22679,8 +23387,9 @@ function lowerExpressionExpected(
               try lowerModuleTypeName(program, importedTypes, parameterType)
             );
           }
-          output[closure].threadSafe = signature.threadContract
-            == "thread.any";
+          // A worker carrying a `@thread(main)` closure opaquely retains and
+          // releases it off main too.
+          output[closure].threadSafe = signature.threadContract.byteLength > 0;
           return closure;
         }
         if (!liftedAwait && bodyInput >= tree.nodes.length) {
@@ -22688,6 +23397,10 @@ function lowerExpressionExpected(
         }
         let asyncSuspension = "";
         let materializesAttemptAwait = false;
+        // `try await f()` passes on f's typed error, which is the closure's
+        // own: the closure's Result is f's, as a named async function's
+        // `return try await f()` returns it.
+        let propagatedAwait = tree.nodes.length;
         if (liftedAwait) asyncSuspension = "method-await";
         else if (closureAsynchronous) {
           if (expressionTreeContainsAwait(tree, bodyInput)) {
@@ -22702,8 +23415,12 @@ function lowerExpressionExpected(
             } else if (
               tree.nodes[suspensionBody].kind
                 == ExpressionKind.tryExpression
+              && tree.nodes[suspensionBody].children.length == 1
+              && signature.errorType.byteLength > 0
             ) {
-              throw "native stored async closures do not propagate typed errors across suspension yet; use `attempt await` to materialize a Result";
+              materializesAttemptAwait = true;
+              suspensionBody = tree.nodes[suspensionBody].children[0];
+              propagatedAwait = suspensionBody;
             }
             if (
               signature.returnType == "void"
@@ -22734,6 +23451,16 @@ function lowerExpressionExpected(
             Array<usize>(),
             Array<String>()
           );
+        } else if (propagatedAwait < tree.nodes.length) {
+          const awaitedSuccess = match (resolvedExpressionTypeName(evidence, tree, bodyInput)) {
+            some(name) => try lowerModuleTypeName(program, importedTypes, name);
+            none => throw "native stored async closure lost its `try await` type";
+          };
+          const closureReturn = try lowerModuleTypeName(program, importedTypes, signature.returnType);
+          if (awaitedSuccess.name != closureReturn.name) {
+            throw "native stored async closure `try await` requires the awaited success type exactly";
+          }
+          body = try lowerExpression(program, importedTypes, evidence, tree, propagatedAwait, inout output);
         } else {
           const expectedBodyType = signature.errorType.byteLength > 0
             ? `Result<${signature.returnType}, ${signature.errorType}>`
@@ -22759,9 +23486,11 @@ function lowerExpressionExpected(
         ) throw "native stored async closure suspension currently requires one direct async call";
         // Each call owns its by-value parameters, as a block body's call does
         // (completeNativeClosureBlocks): one the body does not move on is
-        // destroyed after it, behind a live flag the body's moves clear.
+        // destroyed after it, behind a live flag the body's moves clear. An
+        // async body that runs at once does the same; a suspending one keeps
+        // its parameters in its frame, which destroys them.
         let parameterFlags = Array<LoweredLiveFlag>();
-        if (!closureAsynchronous) {
+        if (!closureAsynchronous || asyncSuspension.byteLength == 0) {
           let owned: usize = 0;
           while (owned < parameterNames.length) {
             if (signature.parameterModes[owned] == "value") {
@@ -22890,6 +23619,74 @@ function lowerExpressionExpected(
           captureNames.push(candidate.copyBytes(0, candidate.byteLength));
           captureTypes.push(move captureType);
         }
+        // A closure in the body lowered as a block (a block body, or one
+        // that propagates with `try`) is completed later, apart from this
+        // tree, so its uses are not among these. What it captures from
+        // outside this closure, this closure captures too: its environment
+        // is made in this closure's body. One inside a nested expression
+        // closure is that closure's to forward.
+        let completedLater = Array<usize>();
+        let lowered = bodyStart;
+        while (lowered < output.length) {
+          if (output[lowered].kind == LoweredExpressionKind.closureValue
+            && output[lowered].closureBlockBody && !output[lowered].closureBodyLowered) {
+            completedLater.push(output[lowered].closureSourceOffset);
+          }
+          lowered = lowered + 1;
+        }
+        let nestedClosures = Array<usize>();
+        if (bodyInput < tree.nodes.length) {
+          if (tree.nodes[bodyInput].kind == ExpressionKind.closureExpression) {
+            nestedClosures.push(bodyInput);
+          } else collectDirectClosures(tree, bodyInput, inout nestedClosures);
+        }
+        for (const nested of nestedClosures) {
+          let later = false;
+          for (const offset of completedLater) {
+            if (offset == tree.nodes[nested].offset) later = true;
+          }
+          if (!later) continue;
+          for (const entry of evidence.closureCaptures) {
+            if (entry.offset != tree.nodes[nested].offset) continue;
+            for (const candidate of entry.names) {
+              let known = false;
+              for (const parameterName of parameterNames) {
+                if (parameterName == candidate) known = true;
+              }
+              for (const captureName of captureNames) {
+                if (captureName == candidate) known = true;
+              }
+              if (known) continue;
+              let sourceMode = "";
+              let forwardedType = LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
+              let resolved = false;
+              const enclosingParameter = try enclosingClosureParameterCapture(
+                program, importedTypes, evidence, tree, index, candidate
+              );
+              match (in enclosingParameter) {
+                some(parameterCapture) => {
+                  sourceMode = parameterCapture.mutableBinding ? "inout" : "in";
+                  forwardedType = LoweredType({
+                    kind: parameterCapture.type.kind,
+                    name: copy parameterCapture.type.name,
+                  });
+                  resolved = true;
+                }
+                none => match (namedValueTypeName(program, evidence, "", candidate, tree.nodes[index].offset)) {
+                  some(typeName) => {
+                    forwardedType = try lowerModuleTypeName(program, importedTypes, typeName);
+                    resolved = true;
+                  }
+                  none => {}
+                }
+              }
+              if (!resolved) continue;
+              captureSourceModes.push(move sourceMode);
+              captureTypes.push(move forwardedType);
+              captureNames.push(copy candidate);
+            }
+          }
+        }
         // A capture lent to the awaited call is lent from the environment
         // itself: the copy a poll makes of it does not outlive that poll.
         if (closureAsynchronous && output[body].kind == LoweredExpressionKind.asyncFunctionAwait
@@ -23006,7 +23803,9 @@ function lowerExpressionExpected(
           children,
           labels
         );
-        output[closure].threadSafe = signature.threadContract == "thread.any";
+        // A worker carrying a `@thread(main)` closure opaquely retains and
+        // releases it off main too.
+        output[closure].threadSafe = signature.threadContract.byteLength > 0;
         output[closure].closureAsynchronous = closureAsynchronous;
         output[closure].closureParameterCount = parameterNames.length;
         for (const flag of parameterFlags) {
@@ -23562,7 +24361,7 @@ function loweredSourceEnum(
   return LoweredEnum({
     name: loweredName.name.copyBytes(0, loweredName.name.byteLength),
     nativeCName: program.enums[index].nativeCLayout
-      ? program.enums[index].name.copyBytes(0, program.enums[index].name.byteLength)
+      ? nativeCSpelling(program.enums[index].name, program.enums[index].nativeCName)
       : "",
     nativeCUnderlyingType,
     variants,
@@ -23600,7 +24399,9 @@ function directThrowingCallResult(
       const receiver = tree.nodes[callee].children[0];
       match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiver)) {
         some(name) => match (genericTypeShape(name)) {
-          some(shape) => if (channelTypeKind(program, shape.base) == "SyncSender" && shape.arguments.length == 1) {
+          some(shape) => if ((channelTypeKind(program, shape.base) == "Sender"
+            || channelTypeKind(program, shape.base) == "SyncSender"
+            || channelTypeKind(program, shape.base) == "OneshotSender") && shape.arguments.length == 1) {
             return try intrinsicResultDeclaration(program, importedTypes, `Result<void, ChannelClosed<${shape.arguments[0]}>>`);
           }
           none => {}
@@ -25283,17 +26084,28 @@ function testBorrowInput(in tree: ExpressionTree, index: usize): usize {
   return index;
 }
 
-// Whether a String expression makes a String no place owns: a call, a
-// template, a `copy` or `move`, or a conditional with such an arm.
+// Whether a String expression makes a String no place owns: a call, an
+// await, a template, a `copy` or `move`, a `??` that takes its payload (one
+// that lends it gives a `view String`), or a conditional with such an arm.
 function makesUnownedText(in tree: ExpressionTree, input: usize): boolean {
   const kind = tree.nodes[input].kind;
-  if (kind == ExpressionKind.callExpression || kind == ExpressionKind.templateExpression) return true;
+  if (kind == ExpressionKind.callExpression || kind == ExpressionKind.templateExpression
+    || makesAwaitedValue(tree, input)) return true;
+  if (kind == ExpressionKind.binaryExpression && tree.nodes[input].value == "??") return true;
   if (kind == ExpressionKind.unaryExpression) {
     return tree.nodes[input].value == "copy" || tree.nodes[input].value == "move";
   }
   if (kind != ExpressionKind.conditionalExpression || tree.nodes[input].children.length != 3) return false;
   return makesUnownedText(tree, tree.nodes[input].children[1])
     || makesUnownedText(tree, tree.nodes[input].children[2]);
+}
+
+// Whether the expression is an await, which gives a value no place owns, as
+// a call does.
+function makesAwaitedValue(in tree: ExpressionTree, input: usize): boolean {
+  const kind = tree.nodes[input].kind;
+  return kind == ExpressionKind.awaitExpression
+    || (kind == ExpressionKind.executorPlacementExpression && tree.nodes[input].value == "await");
 }
 
 // Whether the lowered value of a makesUnownedText expression is still the
@@ -25305,6 +26117,7 @@ function unownedTextIsFresh(
   in output: Array<LoweredExpression>
 ): boolean {
   if (output[value].kind == LoweredExpressionKind.borrowedTemporary) return false;
+  if (heldByPreludeLocal(output, value)) return false;
   if (tree.nodes[input].kind != ExpressionKind.conditionalExpression) return true;
   if (output[value].kind != LoweredExpressionKind.conditionalValue
     || output[value].children.length != 3) return false;
@@ -25470,15 +26283,11 @@ function threadCaptureBindingOffset(
   // A method's or constructor's parameter is identified by its declaration,
   // and its receiver `this` by the method or constructor itself.
   for (const aggregate of program.aggregates) {
-    if (ownerName == `${aggregate.name}.constructor`) {
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          if (name == "this") return initializer.offset;
-          for (const parameter of initializer.parameters) {
-            if (parameter.name == name) return parameter.offset;
-          }
-        }
-        none => {}
+    const constructorIndex = ownerConstructor(ownerName, aggregate);
+    if (constructorIndex < aggregate.constructors.length) {
+      if (name == "this") return aggregate.constructors[constructorIndex].offset;
+      for (const parameter of aggregate.constructors[constructorIndex].parameters) {
+        if (parameter.name == name) return parameter.offset;
       }
     }
     for (const method of aggregate.methods) {
@@ -25781,7 +26590,7 @@ function liftedWorkerCaptures(
         none => throw `native async worker frame cannot resolve capture ${name}`;
       };
       const type = try lowerModuleTypeName(program, importedTypes, typeName);
-      captures.push(try threadClosureCapture(program, importedTypes, name, type));
+      captures.push(try threadClosureCapture(program, importedTypes, name, type, typeName));
     }
   }
   if (!found) throw "native async worker frame lost its checked closure captures";
@@ -25846,10 +26655,41 @@ function liftedClosureDeclaration(
   in forwarded: Array<Parameter>,
   in name: String
 ): FunctionDeclaration {
-  const sourceStatements = copy tree.nodes[closure].statements;
-  const first = view arena.nodes[sourceStatements[0]];
-  const bodyOffset = first.offset;
-  let body = extractStatementArena(arena, sourceStatements);
+  const declaredResult = tree.nodes[closure].labels[0].copyBytes(0, tree.nodes[closure].labels[0].byteLength);
+  let resultName = declaredResult.byteLength > 0 ? copy declaredResult : "void";
+  let errorName = copy tree.nodes[closure].labels[1];
+  // The checked closure type supplies what the literal leaves unwritten: an
+  // undeclared result is the inferred worker handle's (Task<T, E>), and an
+  // undeclared error the expected function type's.
+  if (declaredResult.byteLength == 0 || tree.nodes[closure].labels[1].byteLength == 0) {
+    for (const resolution of evidence.expressionResolutions) {
+      if (resolution.offset != tree.nodes[closure].offset) continue;
+      match (nativeFunctionSignature(resolution.typeName)) {
+        some(signature) => {
+          if (declaredResult.byteLength == 0) resultName = copy signature.returnType;
+          if (tree.nodes[closure].labels[1].byteLength == 0) errorName = copy signature.errorType;
+        }
+        none => {}
+      }
+    }
+  }
+  let body = extractStatementArena(arena, tree.nodes[closure].statements);
+  // An expression body runs as `{ return <body>; }` (asyncClosureBodyRunsAsFrame).
+  if (tree.nodes[closure].labels[2] == "expression") {
+    let returned = copy tree;
+    returned.root = closureExpressionBody(tree, closure);
+    const returnArena = closureReturnArena(arena, returned, resultName != "void");
+    body = extractStatementArena(returnArena, Array<usize>(returnArena.nodes.length - 1));
+  }
+  // An empty body has no first statement: its frame takes the closure's place.
+  let bodyOffset = tree.nodes[closure].offset;
+  let bodyLine = tree.nodes[closure].line;
+  let bodyColumn = tree.nodes[closure].column;
+  if (body.roots.length > 0) {
+    bodyOffset = body.nodes[body.roots[0]].offset;
+    bodyLine = body.nodes[body.roots[0]].line;
+    bodyColumn = body.nodes[body.roots[0]].column;
+  }
   // The body may run off the main executor: its placed blocks hop there.
   const threadNames = mainPlacementThreadNames(program);
   normalizeMainHops(inout body, threadNames);
@@ -25857,38 +26697,24 @@ function liftedClosureDeclaration(
   let parameters = Array<Parameter>();
   let captureIndex: usize = 0;
   for (const capture of captures) {
+    const typeName = capture.mainFunctionType.byteLength > 0 ? copy capture.mainFunctionType
+      : loweredTypeIdentity(capture.type);
     parameters.push(Parameter({
       name: copy capture.name,
       mode: modes[captureIndex],
-      type: TypeReference({ name: loweredTypeIdentity(capture.type), references: Array<TypeNameReference>(),
-        offset: bodyOffset, line: first.line, column: first.column }),
-      offset: bodyOffset, line: first.line, column: first.column,
+      type: TypeReference({ name: typeName, references: Array<TypeNameReference>(),
+        offset: bodyOffset, line: bodyLine, column: bodyColumn }),
+      offset: bodyOffset, line: bodyLine, column: bodyColumn,
     }));
     captureIndex = captureIndex + 1;
   }
   for (const parameter of forwarded) {
     parameters.push(copy parameter);
   }
-  const declaredResult = tree.nodes[closure].labels[0].copyBytes(0, tree.nodes[closure].labels[0].byteLength);
-  let resultName = declaredResult.byteLength > 0 ? copy declaredResult : "void";
-  let errorName = copy tree.nodes[closure].labels[1];
-  // An undeclared result is the inferred worker handle's: Task<T, E>.
-  if (declaredResult.byteLength == 0) {
-    for (const resolution of evidence.expressionResolutions) {
-      if (resolution.offset != tree.nodes[closure].offset) continue;
-      match (nativeFunctionSignature(resolution.typeName)) {
-        some(signature) => {
-          resultName = copy signature.returnType;
-          errorName = copy signature.errorType;
-        }
-        none => {}
-      }
-    }
-  }
   let errorType = Option<TypeReference>.none;
   if (errorName.byteLength > 0) {
     errorType = Option.some(TypeReference({ name: errorName, references: Array<TypeNameReference>(),
-      offset: bodyOffset, line: first.line, column: first.column }));
+      offset: bodyOffset, line: bodyLine, column: bodyColumn }));
   }
   return FunctionDeclaration({
     name: copy name,
@@ -25902,15 +26728,15 @@ function liftedClosureDeclaration(
     receiverMode: ReceiverMode.none,
     parameters,
     returnType: TypeReference({ name: resultName, references: Array<TypeNameReference>(),
-      offset: bodyOffset, line: first.line, column: first.column }),
+      offset: bodyOffset, line: bodyLine, column: bodyColumn }),
     errorType,
     executorAffinity: "",
     threadContract: "",
     liftedFromOffset: closureOffset,
     body,
     offset: bodyOffset,
-    line: first.line,
-    column: first.column,
+    line: bodyLine,
+    column: bodyColumn,
   });
 }
 
@@ -25919,11 +26745,12 @@ function collectLiftedWorkers(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
+  in body: StatementArena,
+  in ownerName: String,
   inout lifted: Array<FunctionDeclaration>
 ): void throws String {
   const liftThreadNames = mainPlacementThreadNames(program);
-  for (const statement of declaration.body.nodes) {
+  for (const statement of body.nodes) {
     match (in statement.expression) {
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
@@ -25942,10 +26769,12 @@ function collectLiftedWorkers(
                 }
               }
             }
-            if (closure < tree.nodes.length
-              && workerClosureLifts(declaration.body, tree, closure, liftThreadNames)) {
-              const worker = try liftedWorkerDeclaration(program, importedTypes, evidence, declaration.body,
-                declaration.name, tree, closure);
+            // A frame function is a free function: a worker that captures
+            // `this` keeps its earlier tier.
+            if (closure < tree.nodes.length && workerClosureLifts(body, tree, closure, liftThreadNames)
+              && !closureCapturesReceiver(evidence, tree.nodes[closure].offset)) {
+              const worker = try liftedWorkerDeclaration(program, importedTypes, evidence, body,
+                ownerName, tree, closure);
               // A TaskScope capture keeps the worker tier that propagates
               // child cancellation through the scope.
               let capturesScope = false;
@@ -25964,6 +26793,15 @@ function collectLiftedWorkers(
       none => {}
     }
   }
+}
+
+// Whether the closure at `offset` captures `this`.
+function closureCapturesReceiver(in evidence: ModuleSemanticEvidence, offset: usize): boolean {
+  for (const entry of evidence.closureCaptures) {
+    if (entry.offset != offset) continue;
+    for (const name of entry.names) { if (name == "this") return true; }
+  }
+  return false;
 }
 
 function liftedOperationName(closureOffset: usize): String {
@@ -26123,7 +26961,8 @@ function liftedOperationCaptures(
         some(parameter) => mutableBinding = parameter.mutableBinding;
         none => {
           for (const binding of evidence.bindingResolutions) {
-            if (binding.name == name && binding.offset <= closureOffset) mutableBinding = binding.mutableBinding;
+            if (binding.name == name && binding.offset <= closureOffset
+              && !closureHidesBinding(evidence, binding.offset, closureOffset)) mutableBinding = binding.mutableBinding;
           }
           for (const candidate of program.functions) {
             if (candidate.name != ownerName) continue;
@@ -26149,8 +26988,9 @@ function liftedOperationCaptures(
   return captures;
 }
 
-// A block-bodied async closure becomes a general frame of its own, as an
-// async worker's body does, and the closure is the await of that frame.
+// A block-bodied async closure, or one whose expression body propagates with
+// `try`, becomes a general frame of its own, as an async worker's body does,
+// and the closure is the await of that frame.
 //
 // `scope.schedule(thread.main, async move (): void => { ... })` runs at most
 // once, so its frame owns the captures. Any other closure value may be called
@@ -26277,8 +27117,7 @@ function collectLiftedTreeClosures(
   while (closure < tree.nodes.length) {
     const node = view tree.nodes[closure];
     closure = closure + 1;
-    if (node.kind != ExpressionKind.closureExpression || node.labels.length < 4 || node.labels[2] != "block"
-      || node.labels[3] != "async" || node.statements.length == 0) continue;
+    if (node.kind != ExpressionKind.closureExpression || !asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
     const index = closure - 1;
     let once = false;
     for (const candidate of scheduled) { if (candidate == index) once = true; }
@@ -26287,12 +27126,7 @@ function collectLiftedTreeClosures(
     if (worker) continue;
     // The frame function is a free function: a block that needs `this`
     // keeps the earlier limit.
-    let capturesReceiver = false;
-    for (const entry of evidence.closureCaptures) {
-      if (entry.offset != node.offset) continue;
-      for (const name of entry.names) { if (name == "this") capturesReceiver = true; }
-    }
-    if (capturesReceiver) continue;
+    if (closureCapturesReceiver(evidence, node.offset)) continue;
     const captures = try liftedOperationCaptures(program, importedTypes, evidence, declaration.body,
       ownerName, statement, tree, index);
     let modes = valueCaptureModes(captures.length);
@@ -26305,23 +27139,37 @@ function collectLiftedTreeClosures(
     const operation = liftedClosureDeclaration(program, evidence, declaration.body, tree, index, captures,
       modes, forwarded, name);
     // The body already runs on its caller's executor: one that places work
-    // elsewhere keeps its own tier.
+    // elsewhere keeps its own tier. A worker it spawns runs on its own thread
+    // and lifts on its own (collectLiftedWorkers), so its placements do not
+    // count.
+    const threadNames = mainPlacementThreadNames(program);
+    const workerStatements = spawnedWorkerStatements(operation.body, threadNames);
     let places = false;
+    let ownedIndex: usize = 0;
     for (const owned of operation.body.nodes) {
-      match (in owned.expression) {
-        some(ownedSyntax) => match (in ownedSyntax.tree) {
-          some(ownedTree) => for (const expression of ownedTree.nodes) {
-            if (isMainHopNode(expression) || expression.kind == ExpressionKind.executorPlacementExpression) {
-              places = true;
-            }
-          }
-          none => {}
-        }
-        none => {}
-      }
+      if (!workerStatements[ownedIndex]
+        && (syntaxPlacesWork(owned.expression) || syntaxPlacesWork(owned.secondExpression))) places = true;
+      ownedIndex = ownedIndex + 1;
     }
     if (!places && functionUsesGeneralFrame(program, operation)) lifted.push(operation);
   }
+}
+
+// A placement or hop anywhere in the expression.
+function syntaxPlacesWork(in value: Option<ExpressionSyntax>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let places = false;
+        for (const expression of tree.nodes) {
+          if (expression.kind == ExpressionKind.executorPlacementExpression) places = true;
+        }
+        select places;
+      }
+      none => false;
+    }
+    none => false;
+  };
 }
 
 // The callable type of a lifted closure body's frame function. No source call
@@ -26458,6 +27306,7 @@ function mainHopName(offset: usize): String {
 // by the bindings visible at the block; its own `select` returns the result.
 function liftedMainHopDeclaration(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in owner: FunctionDeclaration,
   statementIndex: usize,
@@ -26468,7 +27317,7 @@ function liftedMainHopDeclaration(
   const node = view tree.nodes[hop];
   const offset = node.offset;
   if (node.labels.length > 2 && node.labels[2] == "call") {
-    return try liftedMainHopCallDeclaration(program, evidence, owner, statementIndex, tree, hop);
+    return try liftedMainHopCallDeclaration(program, importedTypes, evidence, owner, statementIndex, tree, hop);
   }
   if (node.statements.length == 0) throw "native placed block lowering requires a non-empty block";
   let body = extractStatementArena(owner.body, node.statements);
@@ -26538,9 +27387,13 @@ function liftedMainHopDeclaration(
 // whose body is `return [try] [await] f(...)` (or the bare call statement for
 // a void callee) over the original call, so its
 // checked call resolution still types it; it runs on the main executor, so a
-// main-affine `f` starts there.
+// main-affine `f` starts there. An awaited hop `await f(...)` takes its
+// arguments as parameters instead, which its caller evaluates before it hops
+// (lowerMainHop): the body passes those to `f`. An awaited field read such as
+// `await copy window.title` has the body `return copy window.title;`.
 function liftedMainHopCallDeclaration(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in owner: FunctionDeclaration,
   statementIndex: usize,
@@ -26551,9 +27404,10 @@ function liftedMainHopCallDeclaration(
   const offset = node.offset;
   if (node.children.length != 3) throw "native placed call lowering received a malformed placement";
   const call = node.children[2];
-  // Arguments are evaluated on the main executor: they must not own statements
-  // of the enclosing function (closure bodies).
-  let pending = Array<usize>(call);
+  const awaitedHop = isAwaitedHop(evidence, offset);
+  // What runs on the main executor must not own statements of the enclosing
+  // function (closure bodies): the whole call, or an awaited hop's callee.
+  let pending = Array<usize>(awaitedHop ? tree.nodes[call].children[0] : call);
   let cursor: usize = 0;
   while (cursor < pending.length) {
     const index = pending[cursor];
@@ -26565,22 +27419,83 @@ function liftedMainHopCallDeclaration(
       pending.push(child);
     }
   }
+  let asynchronous = false;
+  let returnType = "";
+  let errorName = "";
+  let modes = Array<String>();
+  let types = Array<String>();
   const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, call);
-  if (resolutionIndex >= evidence.callResolutions.length) {
-    throw "native placed call lost its checked call resolution";
+  if (isPlacedFieldRead(tree, call)) {
+    returnType = match (resolvedExpressionTypeName(evidence, tree, call)) {
+      some(found) => found;
+      none => throw "native awaited field read lost its checked type";
+    };
+  } else if (resolutionIndex < evidence.callResolutions.length) {
+    asynchronous = evidence.callResolutions[resolutionIndex].asynchronous;
+    returnType = copy evidence.callResolutions[resolutionIndex].returnType;
+    errorName = copy evidence.callResolutions[resolutionIndex].errorType;
+    modes = copy evidence.callResolutions[resolutionIndex].parameterModes;
+    types = copy evidence.callResolutions[resolutionIndex].parameterTypes;
+  } else {
+    const signature = match (placedValueCallSignature(program, importedTypes, evidence, owner.name, tree, call)) {
+      some(found) => found;
+      none => throw "native placed call lost its checked call resolution";
+    };
+    asynchronous = signature.asynchronous;
+    returnType = copy signature.returnType;
+    errorName = copy signature.errorType;
+    modes = copy signature.parameterModes;
+    types = copy signature.parameterTypes;
   }
-  const resolution = view evidence.callResolutions[resolutionIndex];
-  let body = copy tree;
-  // The hop node itself stays behind in the copy, inert.
-  body.nodes[hop].value = "lifted";
-  let root = call;
-  if (resolution.asynchronous) {
+  let parameters = try mainHopParameters(program, evidence, owner, tree, hop);
+  let called = copy tree;
+  if (awaitedHop) {
+    if (modes.length + 1 != tree.nodes[call].children.length || types.length != modes.length) {
+      throw "native awaited hop lost its callee's parameters";
+    }
+    let argument: usize = 0;
+    while (argument < modes.length) {
+      const passed = view tree.nodes[tree.nodes[call].children[argument + 1]];
+      const name = hopArgumentName(argument);
+      let mode = ParameterMode.value;
+      if (modes[argument] == "in") mode = ParameterMode.input;
+      if (modes[argument] == "inout") mode = ParameterMode.inputOutput;
+      if (modes[argument] == "out") mode = ParameterMode.output;
+      parameters.push(Parameter({ name: copy name, mode,
+        type: TypeReference({ name: copy types[argument], references: Array<TypeNameReference>(),
+          offset: passed.offset, line: passed.line, column: passed.column }),
+        offset: passed.offset, line: passed.line, column: passed.column }));
+      // The call passes the parameter as the argument was passed.
+      const lent = mode == ParameterMode.inputOutput || mode == ParameterMode.output;
+      let value = called.nodes.length;
+      called.nodes.push(ExpressionNode({ kind: lent
+        ? ExpressionKind.argumentBindingExpression : ExpressionKind.identifierExpression,
+        value: copy name, optionalAccess: false, children: Array<usize>(), statements: Array<usize>(),
+        labels: Array<String>(), typeReferences: Array<TypeReference>(),
+        offset: passed.offset, line: passed.line, column: passed.column }));
+      if (lent) {
+        value = called.nodes.length;
+        called.nodes.push(ExpressionNode({ kind: ExpressionKind.argumentReferenceExpression, value: copy modes[argument],
+          optionalAccess: false, children: Array<usize>(value - 1), statements: Array<usize>(),
+          labels: Array<String>(), typeReferences: Array<TypeReference>(),
+          offset: passed.offset, line: passed.line, column: passed.column }));
+      }
+      called.nodes[call].children[argument + 1] = value;
+      argument = argument + 1;
+    }
+  }
+  // Only the call's own nodes: another hop in the statement is lifted from
+  // the statement, not again from this body.
+  let body = subtreeOf(called, call);
+  let root = body.root;
+  if (asynchronous) {
+    const operand = root;
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.awaitExpression, value: "", optionalAccess: false,
-      children: Array<usize>(call), statements: Array<usize>(), labels: Array<String>(),
+      children: Array<usize>(operand), statements: Array<usize>(), labels: Array<String>(),
       typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column }));
   }
-  if (resolution.errorType.byteLength > 0) {
+  if (errorName.byteLength > 0) {
     const operand = root;
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.tryExpression, value: "", optionalAccess: false,
@@ -26590,7 +27505,7 @@ function liftedMainHopCallDeclaration(
   body.root = root;
   let statement = copy owner.body.nodes[statementIndex];
   // A void callee has no value to return: the call is the whole body.
-  statement.kind = resolution.returnType == "void"
+  statement.kind = returnType == "void"
     ? StatementKind.expressionStatement
     : StatementKind.returnStatement;
   statement.mutableBinding = false;
@@ -26605,8 +27520,8 @@ function liftedMainHopCallDeclaration(
   let nodes = Array<Statement>();
   nodes.push(move statement);
   let errorType = Option<TypeReference>.none;
-  if (resolution.errorType.byteLength > 0) {
-    errorType = Option.some(TypeReference({ name: copy resolution.errorType, references: Array<TypeNameReference>(),
+  if (errorName.byteLength > 0) {
+    errorType = Option.some(TypeReference({ name: copy errorName, references: Array<TypeNameReference>(),
       offset, line: node.line, column: node.column }));
   }
   return FunctionDeclaration({
@@ -26619,8 +27534,8 @@ function liftedMainHopCallDeclaration(
     visibility: Visibility.privateVisibility,
     typeParameters: Array<TypeParameter>(),
     receiverMode: ReceiverMode.none,
-    parameters: try mainHopParameters(program, evidence, owner, tree, hop),
-    returnType: TypeReference({ name: copy resolution.returnType, references: Array<TypeNameReference>(),
+    parameters,
+    returnType: TypeReference({ name: returnType, references: Array<TypeNameReference>(),
       offset, line: node.line, column: node.column }),
     errorType,
     executorAffinity: "",
@@ -26631,6 +27546,65 @@ function liftedMainHopCallDeclaration(
     line: node.line,
     column: node.column,
   });
+}
+
+// Whether the placement at `offset` is an awaited hop `await f(...)` or
+// `task f(...)`, not a written `on thread.main` placement.
+function isAwaitedHop(in evidence: ModuleSemanticEvidence, offset: usize): boolean {
+  for (const hop of evidence.awaitedHops) {
+    if (hop == offset) return true;
+  }
+  return false;
+}
+
+// The lifted parameter an awaited hop's argument at `index` arrives in.
+function hopArgumentName(index: usize): String {
+  return `__z_hop_argument_${index}`;
+}
+
+// An awaited hop's argument, which its caller evaluates before it hops, as it
+// evaluates an argument of an awaited async call.
+function lowerHopArgument(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in parameter: Parameter,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const typeName = view parameter.type.name;
+  let value = try lowerExpressionExpected(program, importedTypes, evidence, tree, input, typeName, inout output);
+  const sliceTypeName = resolvedLocalTypeAlias(program, typeName);
+  value = try lowerSliceArgument(program, importedTypes, evidence, tree, input, sliceTypeName, value, inout output);
+  if (parameter.mode == ParameterMode.inputOutput) {
+    value = try lendInoutSlice(program, importedTypes, evidence, tree, input, typeName, value, inout output);
+  }
+  if (parameter.mode == ParameterMode.value) {
+    value = try wrapOwnedStorage(program, importedTypes, tree, input, typeName, value, inout output);
+  }
+  return value;
+}
+
+// The function type a placed call through a function value calls, which
+// records no call resolution: its callee binding's, through any alias.
+function placedValueCallSignature(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in ownerName: String,
+  in tree: ExpressionTree,
+  call: usize
+): Option<ModuleFunctionSignature> {
+  if (tree.nodes[call].children.length == 0) return Option<ModuleFunctionSignature>.none;
+  const callee = view tree.nodes[tree.nodes[call].children[0]];
+  if (callee.kind != ExpressionKind.identifierExpression) return Option<ModuleFunctionSignature>.none;
+  const name = match (namedValueTypeName(program, evidence, ownerName, callee.value, callee.offset)) {
+    some(found) => found;
+    none => return Option<ModuleFunctionSignature>.none;
+  };
+  const target = moduleCallableAliasTarget(program, importedTypes, name);
+  return nativeFunctionSignature(target);
 }
 
 // A hop's parameters: the placement's checked captures, typed by the
@@ -26691,6 +27665,7 @@ function mainHopParameters(
 // lifted function.
 function collectMainHops(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in declaration: FunctionDeclaration,
   in threadNames: Array<String>,
@@ -26703,16 +27678,16 @@ function collectMainHops(
     if (!owned[statementIndex]) {
       match (in declaration.body.nodes[statementIndex].expression) {
         some(syntax) => match (in syntax.tree) {
-          some(tree) => try collectTreeMainHops(program, evidence, declaration, statementIndex, tree, threadNames,
-            inout lifted);
+          some(tree) => try collectTreeMainHops(program, importedTypes, evidence, declaration, statementIndex, tree,
+            threadNames, inout lifted);
           none => {}
         }
         none => {}
       }
       match (in declaration.body.nodes[statementIndex].secondExpression) {
         some(syntax) => match (in syntax.tree) {
-          some(tree) => try collectTreeMainHops(program, evidence, declaration, statementIndex, tree, threadNames,
-            inout lifted);
+          some(tree) => try collectTreeMainHops(program, importedTypes, evidence, declaration, statementIndex, tree,
+            threadNames, inout lifted);
           none => {}
         }
         none => {}
@@ -26724,6 +27699,7 @@ function collectMainHops(
 
 function collectTreeMainHops(
   in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in declaration: FunctionDeclaration,
   statementIndex: usize,
@@ -26734,8 +27710,8 @@ function collectTreeMainHops(
   let index: usize = 0;
   while (index < tree.nodes.length) {
     if (isMainHopNode(tree.nodes[index])) {
-      lifted.push(try liftedMainHopDeclaration(program, evidence, declaration, statementIndex, tree, index,
-        threadNames));
+      lifted.push(try liftedMainHopDeclaration(program, importedTypes, evidence, declaration, statementIndex, tree,
+        index, threadNames));
     }
     index = index + 1;
   }
@@ -26748,7 +27724,8 @@ function mainHopCallResolution(in hop: FunctionDeclaration): ModuleCallResolutio
   let types = Array<String>();
   for (const parameter of hop.parameters) {
     modes.push(parameter.mode == ParameterMode.input ? "in"
-      : parameter.mode == ParameterMode.inputOutput ? "inout" : "value");
+      : parameter.mode == ParameterMode.inputOutput ? "inout"
+      : parameter.mode == ParameterMode.output ? "out" : "value");
     types.push(copy parameter.type.name);
   }
   const errorName = match (in hop.errorType) {
@@ -26804,10 +27781,28 @@ function lowerMainHop(
   const identity = try moduleCallFunctionTypeIdentity(program, importedTypes, resolution);
   const callable = pushExpression(inout output, LoweredExpressionKind.directFunctionValue, name,
     Array<usize>(), Array<String>(copy identity));
-  const moved = mainHopMovedCaptures(evidence, tree, hop);
+  const moved = mainHopMovedCaptures(program, importedTypes, evidence, tree, hop);
+  // An awaited hop's last parameters are its call's arguments, evaluated
+  // here in order before it hops.
+  let call: usize = 0;
+  let passed: usize = 0;
+  if (tree.nodes[hop].children.length == 3 && isAwaitedHop(evidence, tree.nodes[hop].offset)) {
+    call = tree.nodes[hop].children[2];
+    passed = tree.nodes[call].children.length - 1;
+  }
   let children = Array<usize>(callable);
   let labels = Array<String>();
+  let parameterIndex: usize = 0;
   for (const parameter of parameters) {
+    parameterIndex = parameterIndex + 1;
+    if (parameterIndex + passed > parameters.length) {
+      const argument = tree.nodes[call].children[parameterIndex + passed - parameters.length];
+      children.push(try lowerHopArgument(program, importedTypes, evidence, tree, argument, parameter, inout output));
+      labels.push(parameter.mode == ParameterMode.input ? "in"
+        : parameter.mode == ParameterMode.inputOutput ? "inout"
+        : parameter.mode == ParameterMode.output ? "out" : "value");
+      continue;
+    }
     const type = try lowerModuleTypeName(program, importedTypes, parameter.type.name);
     let value = pushExpression(inout output, LoweredExpressionKind.localValue, parameter.name,
       Array<usize>(), Array<String>());
@@ -26821,15 +27816,17 @@ function lowerMainHop(
       if (movedName == parameter.name) consumed = true;
     }
     const needsCleanup = moduleTypeNeedsCleanup(program, importedTypes, type);
-    if (consumed && type.kind != LoweredTypeKind.classType) {
+    const mainFunction = moduleTypeIsMainFunction(program, importedTypes, parameter.type.name);
+    if (consumed && type.kind != LoweredTypeKind.classType && !mainFunction) {
       // `using (move x)`, or a value argument of the placed call, moves to
       // the main executor under the same transfer rule as a worker capture.
-      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type);
+      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type, parameter.type.name);
       value = pushThreadCaptureValue(program, importedTypes, inout output, capture);
-    } else if (type.kind == LoweredTypeKind.classType && needsCleanup) {
-      // A shareable class is shared with the main executor: the hop's frame
-      // holds its own reference (the transfer rule rejects other classes).
-      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type);
+    } else if ((type.kind == LoweredTypeKind.classType && needsCleanup) || mainFunction) {
+      // A shareable class, or a `@thread(main)` function value, is shared
+      // with the main executor: the hop's frame holds its own reference (the
+      // transfer rule rejects other classes).
+      const capture = try threadClosureCapture(program, importedTypes, parameter.name, type, parameter.type.name);
       if (capture.owned) throw `native placed calls cannot transfer ${parameter.name} of type ${type.name}`;
       value = pushExpression(inout output, LoweredExpressionKind.retainValue, type.name,
         Array<usize>(value), Array<String>());
@@ -26850,14 +27847,29 @@ function lowerMainHop(
 
 // The captures a placed call consumes: names passed directly (or with
 // `move`) as value arguments of the call, which the call would have moved.
-function mainHopMovedCaptures(in evidence: ModuleSemanticEvidence, in tree: ExpressionTree, hop: usize): Array<String> {
+function mainHopMovedCaptures(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  hop: usize
+): Array<String> {
   let moved = Array<String>();
   const node = view tree.nodes[hop];
   if (node.labels.length < 3 || node.labels[2] != "call" || node.children.length != 3) return moved;
+  // An awaited hop's arguments are its own parameters, not captures.
+  if (isAwaitedHop(evidence, node.offset)) return moved;
   const call = node.children[2];
   const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, call);
-  if (resolutionIndex >= evidence.callResolutions.length) return moved;
-  const modes = view evidence.callResolutions[resolutionIndex].parameterModes;
+  let modes = Array<String>();
+  if (resolutionIndex < evidence.callResolutions.length) {
+    modes = copy evidence.callResolutions[resolutionIndex].parameterModes;
+  } else {
+    match (placedValueCallSignature(program, importedTypes, evidence, "", tree, call)) {
+      some(signature) => modes = copy signature.parameterModes;
+      none => return moved;
+    }
+  }
   let argument: usize = 1;
   while (argument < tree.nodes[call].children.length) {
     let value = tree.nodes[call].children[argument];
@@ -26871,11 +27883,17 @@ function mainHopMovedCaptures(in evidence: ModuleSemanticEvidence, in tree: Expr
 }
 
 // A copy of `arena` that ends with one more statement, `return <body>;`.
-function closureReturnArena(in arena: StatementArena, in body: ExpressionTree): StatementArena {
+function closureReturnArena(in arena: StatementArena, in body: ExpressionTree, returnsValue: boolean): StatementArena {
   const root = view body.nodes[body.root];
   let bodyArena = copy arena;
+  // A void body has no value to return: it is the whole statement, and a
+  // void `match` one a match statement.
+  let kind = StatementKind.returnStatement;
+  if (!returnsValue) {
+    kind = root.kind == ExpressionKind.matchExpression ? StatementKind.matchStatement : StatementKind.expressionStatement;
+  }
   bodyArena.nodes.push(Statement({
-    kind: StatementKind.returnStatement,
+    kind,
     mutableBinding: false,
     name: "",
     nameOffset: 0,
@@ -27300,23 +28318,35 @@ function completeNativeClosureBlocks(
       const captures = try resolveCallableCaptures(program, importedTypes,
         evidence, ownerName, expressions, uses, statements, statementCount,
         closureUseOffset, hints);
-      if (captures.length != expressions[expressionIndex].captureTypes.length) {
+      const captureCount = expressions[expressionIndex].captureTypes.length;
+      if (captures.length != captureCount) {
         throw "native expression callable lost its lexical capture identity";
       }
-      let captureIndex: usize = 0;
+      const captureLabelStart = 3 + expressions[expressionIndex].closureParameterCount;
+      let modes = Array<String>();
+      while (modes.length < captureCount) {
+        modes.push("");
+      }
       for (const capture of captures) {
-        if (capture.name != expressions[expressionIndex].labels[
-          3 + expressions[expressionIndex].closureParameterCount + captureIndex]) {
-          throw "native expression callable changed its lexical capture order";
+        let position = captureCount;
+        let candidate: usize = 0;
+        while (candidate < captureCount) {
+          if (expressions[expressionIndex].labels[captureLabelStart + candidate] == capture.name) position = candidate;
+          candidate = candidate + 1;
+        }
+        if (position == captureCount || modes[position].byteLength > 0) {
+          throw "native expression callable changed its lexical capture identity";
         }
         const mode = ownsEnvironment || capture.type.kind == LoweredTypeKind.cstringType
           ? "value" : capture.view ? "view" : capture.mutableBinding ? "inout" : "in";
-        expressions[expressionIndex].closureCaptureModes.push(copy mode);
+        modes[position] = copy mode;
         for (const use of capture.uses) {
           expressions[use].kind = LoweredExpressionKind.closureCaptureValue;
           expressions[use].labels = Array<String>(copy mode);
         }
-        captureIndex = captureIndex + 1;
+      }
+      for (const mode of modes) {
+        expressions[expressionIndex].closureCaptureModes.push(copy mode);
       }
     }
     if (
@@ -27339,7 +28369,8 @@ function completeNativeClosureBlocks(
         // An expression body that propagates with `try` lowers as
         // `{ return <body>; }`, a statement added to a copy of the arena,
         // which keeps every index the body's own closures name.
-        const bodyArena = closureReturnArena(arena, expressions[expressionIndex].closureReturnBody[0]);
+        const bodyArena = closureReturnArena(arena, expressions[expressionIndex].closureReturnBody[0],
+          expressions[expressionIndex].closureReturnType != "void");
         expressions[expressionIndex].statements = Array<usize>(bodyArena.nodes.length - 1);
         try completeClosureBlockBody(program, importedTypes, evidence, bodyArena, ownerName,
           blockContext, closureUseOffset, expressionIndex, inout expressions, inout statements);
@@ -27795,6 +28826,9 @@ function completeNativeClosureBlocks(
           bodyExpressionStart,
           capture.name
         );
+        if (capture.mutableBinding) {
+          expressions[expressionIndex].placedMutableCaptures.push(copy capture.name);
+        }
         expressions[expressionIndex].labels.push(capture.name.copyBytes(
           0,
           capture.name.byteLength
@@ -27926,7 +28960,7 @@ function completeNativeClosureBlocks(
       expressions[expressionIndex].labels.push(
         captureTypeIdentity(capture.type)
       );
-      const captureValue = pushMutexCaptureValue(program, importedTypes, inout expressions, capture);
+      const captureValue = pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
       expressions[expressionIndex].children.push(captureValue);
     }
     const mutexResultType = try lowerModuleTypeName(
@@ -28028,6 +29062,18 @@ function expressionTreeContainsTry(
   if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
   for (const child of tree.nodes[index].children) {
     if (expressionTreeContainsTry(tree, child)) return true;
+  }
+  return false;
+}
+
+function expressionTreeContainsMatch(
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.matchExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (expressionTreeContainsMatch(tree, child)) return true;
   }
   return false;
 }
@@ -28288,6 +29334,9 @@ function statementIsFirstTierTailAwait(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // A `try` among the operands can fail before the await; the general
+        // frame runs it and propagates its failure.
+        if (expressionTreeContainsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         return tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -28942,6 +29991,8 @@ function statementIsFirstTierAwaitLocal(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // As for a tail await, a `try` among the operands needs the frame.
+        if (expressionTreeContainsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         select tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -29531,7 +30582,8 @@ function appendNestedConditionalBranch(
   if (expressionTreeContainsMatchValue(tree, branchInput)) {
     const branchSource = try statementHoldingTree(arena, tree);
     try appendMatchPreludesUnder(program, importedTypes, evidence, arena, ownerName, context, branchSource,
-      tree, branchInput, tree.nodes.length, inout expressions, inout statements, inout branchRoots);
+      tree, branchInput, tree.nodes.length, tree.nodes.length, inout expressions, inout statements,
+      inout branchRoots);
   }
   const expectedTypeName = loweredTypeIdentity(destinationType);
   let branchValue = try lowerExpressionExpected(
@@ -29781,7 +30833,44 @@ function appendNestedTryPreludeTree(
         some(declaration) => declaration;
         none => throw "native nested try lowering requires an enclosing throwing function";
   };
-  for (const nestedTry of nested) {
+  // The preludes keep the statement's evaluation order: its suspensions
+  // first, in source order, then its synchronous parts left to right.
+  let steps = Array<usize>();
+  let stepTops = Array<usize>();
+  let start = root;
+  if (suspendedOperand(tree, root) < tree.nodes.length) start = suspendedOperand(tree, root);
+  orderNestedTrySteps(tree, start, nested, inout steps, inout stepTops);
+  for (const site of nested) {
+    if (indexListHas(steps, site)) continue;
+    steps.push(site);
+    stepTops.push(root);
+  }
+  // Awaits after the last site stay in the statement, which runs them next.
+  let stepCount = steps.length;
+  while (stepCount > 0 && !indexListHas(nested, steps[stepCount - 1])) {
+    stepCount = stepCount - 1;
+  }
+  let stepIndex: usize = 0;
+  while (stepIndex < stepCount) {
+    const nestedTry = steps[stepIndex];
+    const top = stepTops[stepIndex];
+    stepIndex = stepIndex + 1;
+    if (!indexListHas(nested, nestedTry)) {
+      try appendSpilledOperand(program, importedTypes, evidence, arena, ownerName, tree, nestedTry,
+        inout expressions, inout statements, inout roots);
+      continue;
+    }
+    // A synchronous site runs after the match values and operands written
+    // before it.
+    if (suspendedOperand(tree, nestedTry) >= tree.nodes.length) {
+      if (expressionTreeContainsMatchValue(tree, top)) {
+        const source = try statementHoldingTree(arena, tree);
+        try appendMatchPreludesUnder(program, importedTypes, evidence, arena, ownerName, context, source,
+          tree, top, tree.nodes.length, nestedTry, inout expressions, inout statements, inout roots);
+      }
+      try appendOperandsBefore(program, importedTypes, evidence, arena, ownerName, tree, top, nestedTry,
+        inout expressions, inout statements, inout roots);
+    }
     if (
       tree.nodes[nestedTry].kind
         == ExpressionKind.conditionalExpression
@@ -29931,6 +31020,77 @@ function appendNestedTryPreludeTree(
           matchBindingNeedsCleanup: false,
         }));
     roots.push(local);
+  }
+}
+
+function indexListHas(in values: Array<usize>, value: usize): boolean {
+  for (const candidate of values) {
+    if (candidate == value) return true;
+  }
+  return false;
+}
+
+// For an await, or a `try` or `attempt` of one, the node its operands are
+// evaluated under; otherwise the tree length.
+function suspendedOperand(in tree: ExpressionTree, index: usize): usize {
+  const kind = tree.nodes[index].kind;
+  let awaited = index;
+  if ((kind == ExpressionKind.tryExpression || kind == ExpressionKind.attemptExpression)
+    && tree.nodes[index].children.length == 1) awaited = tree.nodes[index].children[0];
+  if (tree.nodes[awaited].kind != ExpressionKind.awaitExpression
+    || tree.nodes[awaited].children.length != 1) return tree.nodes.length;
+  return tree.nodes[awaited].children[0];
+}
+
+// The suspensions under `index` that run ahead of its statement, outermost
+// ones in source order. A closure's run elsewhere, a lazy branch's only when
+// chosen, and a scope runs as a prelude of its own.
+function collectStatementSuspensions(in tree: ExpressionTree, index: usize, inout output: Array<usize>): void {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.closureExpression || kind == ExpressionKind.asyncScopeExpression
+    || kind == ExpressionKind.spawnExpression) return;
+  if (suspendedOperand(tree, index) < tree.nodes.length) {
+    output.push(index);
+    return;
+  }
+  const lazy = kind == ExpressionKind.conditionalExpression || kind == ExpressionKind.matchExpression
+    || kind == ExpressionKind.ifExpression
+    || (kind == ExpressionKind.binaryExpression && (tree.nodes[index].value == "&&" || tree.nodes[index].value == "||"));
+  let position: usize = 0;
+  for (const child of tree.nodes[index].children) {
+    if (!lazy || position == 0) collectStatementSuspensions(tree, child, inout output);
+    position = position + 1;
+  }
+}
+
+// The order the nested `try` sites under `top` run in, with the suspensions
+// they follow. As in Stage 0, an expression's suspensions run first, in
+// source order, each after the sites its own operands hold; its other sites
+// follow, left to right. `tops` holds the expression each site's earlier
+// operands are spilled from.
+function orderNestedTrySteps(
+  in tree: ExpressionTree,
+  top: usize,
+  in sites: Array<usize>,
+  inout steps: Array<usize>,
+  inout tops: Array<usize>
+): void {
+  let suspensions = Array<usize>();
+  collectStatementSuspensions(tree, top, inout suspensions);
+  for (const suspension of suspensions) {
+    orderNestedTrySteps(tree, suspendedOperand(tree, suspension), sites, inout steps, inout tops);
+    steps.push(suspension);
+    tops.push(top);
+  }
+  for (const site of sites) {
+    if (!expressionTreeContainsNode(tree, top, site) || indexListHas(steps, site)) continue;
+    let inSuspension = false;
+    for (const suspension of suspensions) {
+      if (expressionTreeContainsNode(tree, suspension, site)) inSuspension = true;
+    }
+    if (inSuspension) continue;
+    steps.push(site);
+    tops.push(top);
   }
 }
 
@@ -30133,28 +31293,31 @@ function lowerStatement(
   );
 }
 
-// A match value anywhere in an expression runs as a prelude of its statement
-// (appendNestedMatchPreludes). To keep evaluation left to right, an operand
-// written before it runs first, into a temporary of this name.
+// A match value or a `try` anywhere in an expression runs as a prelude of its
+// statement (appendNestedMatchPreludes, appendNestedTryPreludeTree). To keep
+// evaluation left to right, an operand written before it runs first, into a
+// temporary of this name.
 function spilledOperandName(in tree: ExpressionTree, index: usize): String {
   return `_z_stage1_spill_${tree.nodes[index].offset}_${index}`;
 }
 
 // The temporary a spilled operand left its value in, or the output length.
-// Only a tree that holds a match value inside it can have spilled operands.
+// Only a tree that holds a match value or a `try` inside it can have spilled
+// operands.
 function spilledOperandValue(
   in tree: ExpressionTree,
   index: usize,
   in output: Array<LoweredExpression>
 ): usize {
-  // Nothing is written before a match that is the whole expression.
-  let holdsMatch = false;
+  // Nothing is written before a match or `try` that is the whole expression.
+  let holdsPrelude = false;
   let node: usize = 0;
   while (node < tree.nodes.length) {
-    if (node != tree.root && tree.nodes[node].kind == ExpressionKind.matchExpression) holdsMatch = true;
+    if (node != tree.root && (tree.nodes[node].kind == ExpressionKind.matchExpression
+      || tree.nodes[node].kind == ExpressionKind.tryExpression)) holdsPrelude = true;
     node = node + 1;
   }
-  if (!holdsMatch) return output.length;
+  if (!holdsPrelude) return output.length;
   const bindingName = spilledOperandName(tree, index);
   let candidate = output.length;
   while (candidate > 0) {
@@ -30164,6 +31327,15 @@ function spilledOperandValue(
       && expressionHasLabel(output[candidate], "nested-try-binding")) return candidate;
   }
   return output.length;
+}
+
+// A value a prelude local holds: an operand run ahead of a later match or
+// `try`, or a normalized fallible or conditional value. The local owns it
+// and destroys it at scope end, so the statement must not hold it again.
+function heldByPreludeLocal(in output: Array<LoweredExpression>, value: usize): boolean {
+  return output[value].kind == LoweredExpressionKind.localValue
+    && (expressionHasLabel(output[value], "nested-try-binding")
+      || expressionHasLabel(output[value], "nested-conditional-binding"));
 }
 
 // The statement one of whose expressions is this tree: the one a prelude
@@ -30256,8 +31428,9 @@ function expressionNamesStorage(in tree: ExpressionTree, index: usize): boolean 
   return tree.nodes[place].kind == ExpressionKind.identifierExpression;
 }
 
-// Runs one operand ahead of a hoisted match, when leaving it in place could
-// let the match run first: anything that computes a value, and a number,
+// Runs one operand ahead of a hoisted match or `try`, when leaving it in
+// place could let that run first: anything that computes a value (an await
+// among them), and a number,
 // boolean, or plain enum read from storage that an arm could change. A
 // literal, a marked argument, and owned or aggregate storage (which the call
 // borrows or moves, and the checker keeps an arm from changing meanwhile)
@@ -30295,7 +31468,7 @@ function appendSpilledOperand(
     if (statements[existing].name == bindingName) return;
   }
   // The checker records an operand's type under its own key when the
-  // expression holds a match value (operandTypeKey).
+  // expression holds a match value or a nested `try` (operandTypeKey).
   const checked = evidenceResolutionAt(evidence, operandTypeKey(tree.nodes[tree.root].offset, operand));
   let typeName = "";
   if (checked < evidence.expressionResolutions.length) {
@@ -30312,7 +31485,7 @@ function appendSpilledOperand(
   if (typeName.byteLength == 0 || typeName == "void" || stringStartsWith(typeName, "view ")
     || stringStartsWith(typeName, "__z_native_")) {
     if (namesStorage) return;
-    throw `native lowering cannot run the operand at ${tree.nodes[operand].line}:${tree.nodes[operand].column} ahead of a later match value; bind it with const first`;
+    throw `native lowering cannot run the operand at ${tree.nodes[operand].line}:${tree.nodes[operand].column} ahead of a later match value or try; bind it with const first`;
   }
   const type = try lowerModuleTypeName(program, importedTypes, typeName);
   if (namesStorage) {
@@ -30420,7 +31593,7 @@ function appendNestedMatchPreludes(
     some(tree) => {
       const direct = rootIsDirect ? tree.root : tree.nodes.length;
       try appendMatchPreludesUnder(program, importedTypes, evidence, arena, ownerName, context, index,
-        tree, tree.root, direct, inout expressions, inout statements, inout roots);
+        tree, tree.root, direct, tree.nodes.length, inout expressions, inout statements, inout roots);
     }
     none => {}
   }
@@ -30439,6 +31612,7 @@ function appendMatchPreludesUnder(
   in tree: ExpressionTree,
   top: usize,
   direct: usize,
+  before: usize,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>,
   inout roots: Array<usize>
@@ -30446,6 +31620,13 @@ function appendMatchPreludesUnder(
   let sites = Array<usize>();
   collectNestedMatchValues(tree, top, direct, inout sites);
   for (const site of sites) {
+    // Given a `before` node, only the match values evaluated ahead of it:
+    // written before it, or inside it.
+    if (before < tree.nodes.length) {
+      if (expressionTreeContainsNode(tree, site, before)) continue;
+      if (tree.nodes[site].offset > tree.nodes[before].offset
+        && !expressionTreeContainsNode(tree, before, site)) continue;
+    }
     const unit = tree.nodes[site].kind != ExpressionKind.matchExpression;
     let bindingName = `_z_stage1_nested_match_${tree.nodes[site].offset}`;
     if (unit) {
@@ -31618,12 +32799,11 @@ function lowerStatementWithResult(
         some(syntax) => {
           try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context,
             index, false, syntax, inout expressions, inout statements, inout selectPreludes);
-          // A loop value's `select try f();` propagates as any `try` does:
-          // the call runs ahead, and a failure leaves the function.
-          if (context.scopeSelectExit.byteLength > 0) {
-            try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
-              true, inout expressions, inout statements, inout selectPreludes);
-          }
+          // `select try f();` propagates as any `try` does: the call runs
+          // ahead, and a failure leaves the function, or fails an attempted
+          // scope.
+          try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
+            true, inout expressions, inout statements, inout selectPreludes);
           try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
             false, syntax, inout expressions, inout statements, inout selectPreludes);
         }
@@ -32134,23 +33314,31 @@ function lowerStatementCore(
           importedTypes,
           sourceTypeName
         );
-        const sourceNeedsCleanup = moduleTypeNeedsCleanup(
-          program,
-          importedTypes,
-          sourceType
-        );
+        // A class is shared: its fields are read, never moved out. A named
+        // source is only aliased; one a call made is released after.
+        const classSource = sourceType.kind == LoweredTypeKind.classType;
+        let sourceRoot = root;
+        let classCopy = false;
+        if (classSource && tree.nodes[root].kind == ExpressionKind.unaryExpression
+          && tree.nodes[root].value == "copy" && tree.nodes[root].children.length == 1) {
+          sourceRoot = tree.nodes[root].children[0];
+          classCopy = true;
+        }
+        const sourceNeedsCleanup = classSource
+          ? !expressionBorrowsStoredReference(tree, sourceRoot)
+          : moduleTypeNeedsCleanup(program, importedTypes, sourceType);
         const sourceRead = try lowerExpressionExpected(
           program,
           importedTypes,
           evidence,
           tree,
-          root,
+          sourceRoot,
           sourceTypeName,
           inout expressions
         );
         // The hidden owner takes the value: a value held in a statement
         // temporary or a frame slot moves, so its first holder lets go.
-        const sourceValue = try wrapOwnedStorage(program, importedTypes, tree, root,
+        const sourceValue = classSource ? sourceRead : try wrapOwnedStorage(program, importedTypes, tree, root,
           sourceTypeName, sourceRead, inout expressions);
         const temporaryName = `_z_destructure_${arena.nodes[index].offset}`;
         let flattened = Array<usize>();
@@ -32204,6 +33392,7 @@ function lowerStatementCore(
           let fieldChildren = Array<usize>();
           fieldChildren.push(receiver);
           let fieldLabels = Array<String>();
+          if (classSource) fieldLabels.push("class");
           if (stringStartsWith(bindingTypeName, "view ")) {
             fieldLabels.push("resultView");
           }
@@ -32215,7 +33404,19 @@ function lowerStatementCore(
             fieldLabels
           );
           const borrowedView = stringStartsWith(bindingTypeName, "view ");
-          const bindingNeedsCleanup = !borrowedView && moduleTypeNeedsCleanup(
+          if (classSource) {
+            if (moduleTypeSharesOnTransfer(program, importedTypes, bindingType)) {
+              fieldValue = pushExpression(inout expressions, LoweredExpressionKind.retainValue,
+                bindingType.name, Array<usize>(fieldValue), Array<String>());
+            } else if (classCopy && moduleTypeNeedsCleanup(program, importedTypes, bindingType)) {
+              if (!loweredTypeSupportsCopyHelper(bindingType)) {
+                throw `native class destructuring cannot copy field ${objectBinding.fieldName} of type ${bindingTypeName} yet`;
+              }
+              fieldValue = pushExpression(inout expressions, LoweredExpressionKind.copyValue,
+                bindingType.name, Array<usize>(fieldValue), Array<String>());
+            }
+          }
+          const bindingNeedsCleanup = !classSource && !borrowedView && moduleTypeNeedsCleanup(
             program,
             importedTypes,
             bindingType
@@ -33445,6 +34646,11 @@ function lowerStatementCore(
                       && moduleTypeNeedsCleanup(program, importedTypes, resultType)) {
                       loweredValue = pushExpression(inout expressions, LoweredExpressionKind.borrowedTemporary,
                         resultType.name, Array<usize>(loweredValue), Array<String>("discarded"));
+                    } else if (resultType.kind == LoweredTypeKind.taskControlType) {
+                      // A TaskControl may be discarded: the scope still owns
+                      // the work, so its handle is only released.
+                      loweredValue = pushExpression(inout expressions, LoweredExpressionKind.borrowedTemporary,
+                        resultType.name, Array<usize>(loweredValue), Array<String>("class"));
                     }
                   }
                   none => {}
@@ -33942,7 +35148,10 @@ function lowerStatementCore(
               evidence.expressionResolutions[stepped].typeName);
             labels.push("iterator");
             labels.push(copy stepType.name);
-            labels.push(userMethodTarget(iterableType.name, "next", ""));
+            const stepMethod = evidence.overloadedIteratorSteps.has(arena.nodes[index].offset)
+              ? iteratorStepMemberName()
+              : "next";
+            labels.push(userMethodTarget(iterableType.name, stepMethod, ""));
             // As for a generator loop: the binding owns what `next` gave.
             match (in type) {
               some(elementType) => {
@@ -35097,6 +36306,18 @@ export function asyncFrameLocalRoots(
   return locals;
 }
 
+// `roots` and every statement under them. A closure's or a block helper's
+// statements are not among a statement's children: that callable owns their
+// locals and plans their cleanups itself.
+export function collectStatementTree(
+  in statements: Array<LoweredStatement>, in roots: Array<usize>, inout found: Array<usize>
+): void {
+  for (const root of roots) {
+    found.push(root);
+    collectStatementTree(statements, statements[root].children, inout found);
+  }
+}
+
 function ensureMainFrameLocalLiveFlags(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -35220,7 +36441,8 @@ function lowerFunction(
     }
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
       || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0
-      || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration);
+      || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
+      || functionAwaitsChannel(program, importedTypes, evidence, declaration);
     let firstTierSchedulerYield = !cxxFrame && executorAffinity != "thread.main"
       && functionUsesFirstTierSchedulerYield(program, declaration);
     // The first tier carries cleanup-free values and no error, as the
@@ -35469,7 +36691,8 @@ function lowerFunction(
   // main with a direct timer await runs as a general frame on a root executor.
   if (declaration.name == "main" && receiverName.byteLength == 0 && !yieldFrame
     && (functionContainsFrameDelay(program, declaration) || functionContainsFrameSpawn(declaration)
-      || functionAwaitsStreamStep(declaration) || functionContainsNamedScope(declaration))
+      || functionAwaitsStreamStep(declaration) || functionContainsNamedScope(declaration)
+      || functionAwaitsChannel(program, importedTypes, evidence, declaration))
     && functionUsesGeneralFrame(program, declaration)) generalFrame = true;
   if ((yieldFrame || generalFrame) && asyncSuspension.byteLength == 0) asyncSuspension = "yield-frame";
   // A synchronous generator's body is a frame too: its owners live there and
@@ -35796,11 +37019,7 @@ function lowerFunction(
   const rootLoopCleanups = Array<LoweredCleanup>();
   if (frameOwners) {
     let frameLocals = Array<usize>();
-    let index: usize = 0;
-    while (index < statements.length) {
-      frameLocals.push(index);
-      index = index + 1;
-    }
+    collectStatementTree(statements, planningRoots, inout frameLocals);
     ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals,
       inout statements, inout liveFlags);
   }
@@ -36011,10 +37230,15 @@ function lowerFunction(
     && returnType.kind == LoweredTypeKind.structType;
   if (asyncSuspension == "yield-frame") markFrameTaskJoins(inout expressions, statements);
   return LoweredFunction({
+    overloadedTraitMethod: receiverName.byteLength > 0
+      && containsString(evidence.overloadedTraitMethods, semanticOwnerName),
     name: declaration.name.copyBytes(0, declaration.name.byteLength),
     testName: declaration.testName.copyBytes(0, declaration.testName.byteLength),
     sourcePath: sourcePath.copyBytes(0, sourcePath.byteLength),
     nativeCExportName: declaration.nativeCExport
+      ? nativeCSpelling(declaration.name, declaration.nativeCName)
+      : "",
+    nativeCExportSourceName: declaration.nativeCExport
       ? declaration.name.copyBytes(0, declaration.name.byteLength)
       : "",
     optimization: copy declaration.optimization,
@@ -36162,7 +37386,7 @@ function lowerConstructor(
     }));
   }
 
-  const ownerName = `${sourceOwnerName}.constructor`;
+  const ownerName = semanticMethodOwnerName(sourceOwnerName, declaration.name);
   let expressions = Array<LoweredExpression>();
   let statements = Array<LoweredStatement>();
   let sourceRoots = Array<usize>();
@@ -36343,7 +37567,7 @@ function lowerConstructor(
   rewriteParameterValues(parameters, inout expressions);
 
   return LoweredFunction({
-    name: `Z_${emittedOwnerName}___constructor`,
+    name: `Z_${emittedOwnerName}___${declaration.name}`,
     testName: "",
     sourcePath: sourcePath.copyBytes(0, sourcePath.byteLength),
     nativeCExportName: "",
@@ -36818,17 +38042,14 @@ function rewriteCheckedCallTargets(
   }
   let structIndex: usize = 0;
   while (structIndex < structs.length) {
-    let initializer = Option<LoweredFunction>.none;
-    match (in structs[structIndex].initializer) {
-      some(body) => {
-        let resolved = Array<LoweredFunction>(copy body);
-        try rewriteCheckedFunctionCallTargets(parsed, graph, collisionNames,
-          sourceModules, inout resolved, 0);
-        initializer = resolved.pop();
-      }
-      none => {}
+    let constructors = copy structs[structIndex].constructors;
+    let constructorIndex: usize = 0;
+    while (constructorIndex < constructors.length) {
+      try rewriteCheckedFunctionCallTargets(parsed, graph, collisionNames,
+        sourceModules, inout constructors, constructorIndex);
+      constructorIndex = constructorIndex + 1;
     }
-    structs[structIndex].initializer = move initializer;
+    structs[structIndex].constructors = move constructors;
     let deinitializer = Option<LoweredFunction>.none;
     match (in structs[structIndex].deinitializer) {
       some(body) => {
@@ -36860,19 +38081,42 @@ function rewriteCheckedFunctionCallTargets(
         some(value) => value;
         none => throw "native named callable lost its source module";
       };
-      const location = match (callableIdentifierLocation(graph.modules, owner,
+      const nameOffset = functions[functionIndex].expressions[expressionIndex].callTargetOffset;
+      // Lowering named a static method's function already.
+      const staticMethod = nameOffset == 0
+        ? Option<ModuleStaticMethodValue>.none
+        : staticMethodValueAt(graph.modules[owner].semanticEvidence, nameOffset - 1);
+      match (in staticMethod) {
+        some(_) => {
+          expressionIndex = expressionIndex + 1;
+          continue;
+        }
+        none => {}
+      }
+      const location = match (callableNameLocation(graph.modules, owner,
         functions[functionIndex].expressions[expressionIndex].value)) {
         some(value) => value;
         none => throw "native named callable lost its checked declaration";
       };
-      const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+      let symbolIndex = location.symbolIndex;
+      if (graph.modules[location.moduleIndex].symbols[symbolIndex].overloaded) {
+        if (nameOffset == 0) throw "native overloaded function value lost its checked member";
+        const chosen = graph.modules[owner].semanticEvidence.overloadValueChoices.get(nameOffset - 1);
+        symbolIndex = match (in chosen) {
+          some(member) => member;
+          none => throw "native overloaded function value lost its checked member";
+        };
+      }
+      const symbol = view graph.modules[location.moduleIndex].symbols[symbolIndex];
+      // A member of an overload set is named by its emitted name throughout.
+      const memberName = overloadMemberName(symbol);
       functions[functionIndex].expressions[expressionIndex].value = symbol.nativeCExport
-        ? emittedNativeCExportImplementationName(location.moduleIndex, symbol.name)
+        ? emittedNativeCExportImplementationName(location.moduleIndex, memberName)
         : symbol.kind == ModuleSymbolKind.functionSymbol
           ? functionNeedsNativeNamespace(parsed[location.moduleIndex].program,
-              collisionNames, location.moduleIndex, graph.entry, symbol.name)
-            ? emittedModuleFunctionName(location.moduleIndex, symbol.name)
-            : copy symbol.name
+              collisionNames, location.moduleIndex, graph.entry, memberName)
+            ? emittedModuleFunctionName(location.moduleIndex, memberName)
+            : copy memberName
           : copy symbol.importedName;
       expressionIndex = expressionIndex + 1;
       continue;
@@ -36900,9 +38144,11 @@ function rewriteCheckedFunctionCallTargets(
       || targetSymbol >= graph.modules[targetModule].symbols.length
     ) throw "native checked call lost its target module/symbol identity";
     const symbol = view graph.modules[targetModule].symbols[targetSymbol];
+    // A member of an overload set is named by its emitted name throughout.
+    const memberName = overloadMemberName(symbol);
     if (
       symbol.kind != ModuleSymbolKind.functionSymbol
-      || symbol.name != resolution.targetName
+      || memberName != resolution.targetName
     ) throw `native checked call target identity mismatch for ${resolution.targetName}`;
     const target = view functions[functionIndex].expressions[expressionIndex].value;
     const specializedPrefix = `${resolution.targetName}__Function_`;
@@ -36914,13 +38160,13 @@ function rewriteCheckedFunctionCallTargets(
     // from the checked target declaration, never the caller's imports or
     // another same-named function in the output graph.
     const suffix = target.copyBytes(resolution.targetName.byteLength, target.byteLength);
-    let emittedName = copy symbol.name;
+    let emittedName = copy memberName;
     if (symbol.nativeCExport) {
-      emittedName = emittedNativeCExportImplementationName(targetModule, symbol.name);
+      emittedName = emittedNativeCExportImplementationName(targetModule, memberName);
     } else if (functionNeedsNativeNamespace(
-      parsed[targetModule].program, collisionNames, targetModule, graph.entry, symbol.name
+      parsed[targetModule].program, collisionNames, targetModule, graph.entry, memberName
     )) {
-      emittedName = emittedModuleFunctionName(targetModule, symbol.name);
+      emittedName = emittedModuleFunctionName(targetModule, memberName);
     }
     functions[functionIndex].expressions[expressionIndex].value = `${emittedName}${suffix}`;
     expressionIndex = expressionIndex + 1;
@@ -36932,10 +38178,9 @@ function rewriteNativeCExportCallTargets(
 ): void {
   let exportIndex: usize = 0;
   while (exportIndex < functions.length) {
-    const publicName = functions[exportIndex].nativeCExportName.copyBytes(
-      0,
-      functions[exportIndex].nativeCExportName.byteLength
-    );
+    const publicName = functions[exportIndex].nativeCExportSourceName.byteLength > 0
+      ? copy functions[exportIndex].nativeCExportSourceName
+      : copy functions[exportIndex].nativeCExportName;
     const implementationName = functions[exportIndex].name.copyBytes(
       0,
       functions[exportIndex].name.byteLength
@@ -37003,7 +38248,7 @@ function collectIntrinsicTypeName(
       optionalField: false, borrowedView: false, defaultTarget: "" }));
     structs.push(LoweredStruct({ name: "__z_std_text_Utf8Error", nativeCName: "", fields: move fields,
       referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
-      needsDeinit: false, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
+      needsDeinit: false, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
     return;
   }
   match (nativeFunctionSignature(name)) {
@@ -37017,6 +38262,13 @@ function collectIntrinsicTypeName(
       if (signature.errorType.byteLength > 0) {
         try collectIntrinsicTypeName(program, importedTypes, signature.errorType,
           inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+        // A synchronous throwing callable returns this Result, so its type
+        // needs the definition even where no `attempt` names it.
+        if (!signature.asynchronous) {
+          const resultName = `Result<${signature.returnType}, ${signature.errorType}>`;
+          try collectIntrinsicTypeName(program, importedTypes, resultName,
+            inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+        }
       }
       return;
     }
@@ -37174,7 +38426,7 @@ function collectIntrinsicTypeName(
             optionalField: false, borrowedView: false, defaultTarget: "" }));
           structs.push(LoweredStruct({ name: copy closedType.name, nativeCName: "", fields: move closedFields,
             referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
-            needsDeinit: true, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
+            needsDeinit: true, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
           let endpointFields = Array<LoweredField>();
           endpointFields.push(LoweredField({ name: "sender", type: intrinsicChannelType("Sender", valueType),
             optionalField: false, borrowedView: false, defaultTarget: "" }));
@@ -37183,13 +38435,26 @@ function collectIntrinsicTypeName(
           const pairType = intrinsicChannelType("Endpoints", valueType);
           structs.push(LoweredStruct({ name: copy pairType.name, nativeCName: "", fields: move endpointFields,
             referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
-            needsDeinit: true, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
+            needsDeinit: true, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
           const optionName = `Option<${generic.arguments[0]}>`;
           const resultName = `Result<void, ChannelClosed<${generic.arguments[0]}>>`;
           try collectIntrinsicTypeName(program, importedTypes, optionName,
             inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
           try collectIntrinsicTypeName(program, importedTypes, resultName,
             inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+        }
+        // Only a program that names a oneshot type gets the oneshot pair.
+        const oneshotType = intrinsicChannelType("OneshotEndpoints", valueType);
+        if ((channelKind == "OneshotEndpoints" || channelKind == "OneshotSender")
+          && !containsLoweredStruct(structs, oneshotType.name)) {
+          let oneshotFields = Array<LoweredField>();
+          oneshotFields.push(LoweredField({ name: "sender", type: intrinsicChannelType("OneshotSender", valueType),
+            optionalField: false, borrowedView: false, defaultTarget: "" }));
+          oneshotFields.push(LoweredField({ name: "receiver", type: intrinsicChannelType("Receiver", valueType),
+            optionalField: false, borrowedView: false, defaultTarget: "" }));
+          structs.push(LoweredStruct({ name: copy oneshotType.name, nativeCName: "", fields: move oneshotFields,
+            referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
+            needsDeinit: true, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
         }
       }
       if ((generic.base == "Generator" || generic.base == "AsyncGenerator")
@@ -37747,11 +39012,17 @@ function collectIntrinsicEnums(
   }
 }
 
+// Registers the Result enums collected from `first` on: a table already
+// holding the earlier ones passes where it stopped.
 function appendIntrinsicEnumImportedTypes(
   in enums: Array<LoweredEnum>,
+  first: usize,
   inout importedTypes: Array<LoweredImportedType>
 ): void {
-  for (const declaration of enums) {
+  let index = first;
+  while (index < enums.length) {
+    const declaration = view enums[index];
+    index = index + 1;
     if (!stringStartsWith(declaration.name, "__z_Result_")) continue;
     let variants = Array<LoweredVariant>();
     for (const variant of declaration.variants) {
@@ -38078,7 +39349,7 @@ function appendConcreteGenericStructs(
       threadShareable: importedTypes[slot].threadShareable,
       workerDestructible: importedTypes[slot].workerDestructible,
       needsDeinit: importedTypes[slot].needsDeinit,
-      initializer: Option<LoweredFunction>.none,
+      constructors: Array<LoweredFunction>(),
       deinitializer: Option<LoweredFunction>.none,
       displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
     }));
@@ -38442,8 +39713,91 @@ function appendDeferredGenericAliasType(
   return false;
 }
 
+// Every struct, class, enum, trait and type alias of the graph, in graph order.
+// Each module's imported-type table asks which of these its evidence requires
+// and which it can see; walking and naming every graph symbol for each of those
+// questions dominated lowering of programs that import large SDK headers.
+// Callers keep graph order because the table resolves names by position.
+struct GraphTypeSymbols {
+  moduleIndices: Array<usize>;
+  symbolIndices: Array<usize>;
+  // `__z_module_<module>_<name>` to the first entry with that identity.
+  identityEntries: Map<String, usize>;
+  // The next entry with the same identity; an entry's own index ends the chain.
+  sameIdentityNext: Array<usize>;
+}
+
+function graphTypeSymbols(in graph: ModuleGraph): GraphTypeSymbols {
+  let moduleIndices = Array<usize>();
+  let symbolIndices = Array<usize>();
+  let identityEntries = Map<String, usize>();
+  let lastEntries = Map<String, usize>();
+  let sameIdentityNext = Array<usize>();
+  let moduleIndex: usize = 0;
+  while (moduleIndex < graph.modules.length) {
+    let symbolIndex: usize = 0;
+    while (symbolIndex < graph.modules[moduleIndex].symbols.length) {
+      const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+      if (
+        symbol.kind == ModuleSymbolKind.structSymbol
+        || symbol.kind == ModuleSymbolKind.classSymbol
+        || symbol.kind == ModuleSymbolKind.enumSymbol
+        || symbol.kind == ModuleSymbolKind.traitSymbol
+        || symbol.kind == ModuleSymbolKind.typeAliasSymbol
+      ) {
+        const entry = moduleIndices.length;
+        const identity = `__z_module_${moduleIndex}_${symbol.name}`;
+        const previous = lastEntries.get(identity);
+        match (in previous) {
+          some(index) => {
+            const previousEntry: usize = index;
+            sameIdentityNext[previousEntry] = entry;
+          }
+          none => identityEntries.set(copy identity, entry);
+        }
+        lastEntries.set(move identity, entry);
+        moduleIndices.push(moduleIndex);
+        symbolIndices.push(symbolIndex);
+        sameIdentityNext.push(entry);
+      }
+      symbolIndex = symbolIndex + 1;
+    }
+    moduleIndex = moduleIndex + 1;
+  }
+  return GraphTypeSymbols({
+    moduleIndices,
+    symbolIndices,
+    identityEntries,
+    sameIdentityNext,
+  });
+}
+
+// Marks, by entry, the type symbols whose identity `required` names.
+function requiredTypeSymbols(
+  in typeSymbols: GraphTypeSymbols,
+  in required: Set<String>
+): Array<boolean> {
+  let marked = Array<boolean>();
+  marked.appendRepeated(false, typeSymbols.moduleIndices.length);
+  for (const identity of required) {
+    let entry = indexedImportedType(
+      typeSymbols.identityEntries,
+      identity,
+      marked.length
+    );
+    while (entry < marked.length) {
+      marked[entry] = true;
+      const next = typeSymbols.sameIdentityNext[entry];
+      if (next == entry) break;
+      entry = next;
+    }
+  }
+  return marked;
+}
+
 function appendHiddenConcreteTypeIdentities(
   in graph: ModuleGraph,
+  in typeSymbols: GraphTypeSymbols,
   in requiredNames: Set<String>,
   inout types: Array<LoweredImportedType>
 ): void {
@@ -38464,63 +39818,66 @@ function appendHiddenConcreteTypeIdentities(
     );
     typeIndex = typeIndex + 1;
   }
-  let moduleIndex: usize = 0;
-  while (moduleIndex < graph.modules.length) {
-    for (const symbol of graph.modules[moduleIndex].symbols) {
-      if (
-        symbol.kind != ModuleSymbolKind.structSymbol
-        && symbol.kind != ModuleSymbolKind.classSymbol
-        && symbol.kind != ModuleSymbolKind.enumSymbol
-      ) continue;
-      const identityName = `__z_module_${moduleIndex}_${symbol.name}`;
-      if (!requiredNames.has(identityName)) continue;
-      if (localIndices.has(identityName)) continue;
-      const privateName = emittedPrivateTypeName(moduleIndex, symbol.name);
-      let source = Option<LoweredImportedType>.none;
-      let sourceIndex = indexedImportedType(
-        targetIndices,
-        privateName,
-        types.length
-      );
-      match (in symbol.typeSignature) {
-        some(signature) => {
-          if (signature.foreignKind == "objcSubclass") sourceIndex = indexedImportedType(
-            targetIndices, signature.foreignNativeName, types.length
-          );
-        }
-        none => {}
-      }
-      if (sourceIndex >= types.length) {
-        sourceIndex = indexedImportedType(
-          targetIndices,
-          symbol.name,
-          types.length
+  const required = requiredTypeSymbols(typeSymbols, requiredNames);
+  let entry: usize = 0;
+  while (entry < required.length) {
+    const moduleIndex = typeSymbols.moduleIndices[entry];
+    const symbolIndex = typeSymbols.symbolIndices[entry];
+    const marked = required[entry];
+    entry = entry + 1;
+    if (!marked) continue;
+    const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+    if (
+      symbol.kind != ModuleSymbolKind.structSymbol
+      && symbol.kind != ModuleSymbolKind.classSymbol
+      && symbol.kind != ModuleSymbolKind.enumSymbol
+    ) continue;
+    const identityName = `__z_module_${moduleIndex}_${symbol.name}`;
+    if (localIndices.has(identityName)) continue;
+    const privateName = emittedPrivateTypeName(moduleIndex, symbol.name);
+    let source = Option<LoweredImportedType>.none;
+    let sourceIndex = indexedImportedType(
+      targetIndices,
+      privateName,
+      types.length
+    );
+    match (in symbol.typeSignature) {
+      some(signature) => {
+        if (signature.foreignKind == "objcSubclass") sourceIndex = indexedImportedType(
+          targetIndices, signature.foreignNativeName, types.length
         );
       }
-      if (sourceIndex < types.length) {
-        source = Option.some(copyImportedTypeAlias(
-          types[sourceIndex],
-          identityName
-        ));
-      }
-      match (source) {
-        some(type) => {
-          const addedIndex = types.length;
-          const targetName = type.targetName.copyBytes(
-            0,
-            type.targetName.byteLength
-          );
-          types.push(move type);
-          localIndices.set(
-            identityName.copyBytes(0, identityName.byteLength),
-            addedIndex
-          );
-          targetIndices.set(move targetName, addedIndex);
-        }
-        none => {}
-      }
+      none => {}
     }
-    moduleIndex = moduleIndex + 1;
+    if (sourceIndex >= types.length) {
+      sourceIndex = indexedImportedType(
+        targetIndices,
+        symbol.name,
+        types.length
+      );
+    }
+    if (sourceIndex < types.length) {
+      source = Option.some(copyImportedTypeAlias(
+        types[sourceIndex],
+        identityName
+      ));
+    }
+    match (source) {
+      some(type) => {
+        const addedIndex = types.length;
+        const targetName = type.targetName.copyBytes(
+          0,
+          type.targetName.byteLength
+        );
+        types.push(move type);
+        localIndices.set(
+          identityName.copyBytes(0, identityName.byteLength),
+          addedIndex
+        );
+        targetIndices.set(move targetName, addedIndex);
+      }
+      none => {}
+    }
   }
 }
 
@@ -38530,6 +39887,7 @@ function appendHiddenConcreteTypeIdentities(
 // aliases only; no source symbol or visibility fact is added to the module.
 function appendReachableTypeDefinitions(
   in graph: ModuleGraph,
+  in typeSymbols: GraphTypeSymbols,
   in structs: Array<LoweredStruct>,
   in enums: Array<LoweredEnum>,
   in privateTypeCollisionNames: Array<String>,
@@ -38553,23 +39911,21 @@ function appendReachableTypeDefinitions(
     index = index + 1;
   }
   let pending = Array<ModuleTypeIdentity>();
-  let moduleIndex: usize = 0;
-  while (moduleIndex < graph.modules.length) {
-    let symbolIndex: usize = 0;
-    for (const symbol of graph.modules[moduleIndex].symbols) {
-      const currentSymbol = symbolIndex;
-      symbolIndex = symbolIndex + 1;
-      if (symbol.foreignHeader.byteLength > 0
-        || (symbol.kind != ModuleSymbolKind.structSymbol
-          && symbol.kind != ModuleSymbolKind.classSymbol
-          && symbol.kind != ModuleSymbolKind.enumSymbol)) continue;
-      const identity = `__z_module_${moduleIndex}_${symbol.name}`;
-      if (requiredNames.has(identity)) {
-        pending.push(ModuleTypeIdentity({ path: "", targetModuleIndex: moduleIndex,
-          targetSymbolIndex: currentSymbol }));
-      }
-    }
-    moduleIndex = moduleIndex + 1;
+  const required = requiredTypeSymbols(typeSymbols, requiredNames);
+  let entry: usize = 0;
+  while (entry < required.length) {
+    const moduleIndex = typeSymbols.moduleIndices[entry];
+    const currentSymbol = typeSymbols.symbolIndices[entry];
+    const marked = required[entry];
+    entry = entry + 1;
+    if (!marked) continue;
+    const symbol = view graph.modules[moduleIndex].symbols[currentSymbol];
+    if (symbol.foreignHeader.byteLength > 0
+      || (symbol.kind != ModuleSymbolKind.structSymbol
+        && symbol.kind != ModuleSymbolKind.classSymbol
+        && symbol.kind != ModuleSymbolKind.enumSymbol)) continue;
+    pending.push(ModuleTypeIdentity({ path: "", targetModuleIndex: moduleIndex,
+      targetSymbolIndex: currentSymbol }));
   }
   let visited = Set<String>();
   index = 0;
@@ -38801,10 +40157,19 @@ function graphObjectiveCTypesForLowering(
   return types;
 }
 
+// A struct, class, enum, or type alias: a type a namespace member names.
+function namedTypeKind(kind: ModuleSymbolKind): boolean {
+  return kind == ModuleSymbolKind.structSymbol
+    || kind == ModuleSymbolKind.classSymbol
+    || kind == ModuleSymbolKind.enumSymbol
+    || kind == ModuleSymbolKind.typeAliasSymbol;
+}
+
 function importedTypesForModule(
   in program: Program,
   in graph: ModuleGraph,
   in graphObjectiveCTypes: Array<LoweredImportedType>,
+  in typeSymbols: GraphTypeSymbols,
   in structs: Array<LoweredStruct>,
   in enums: Array<LoweredEnum>,
   in genericStructUses: Array<LoweredGenericStructUse>,
@@ -39129,6 +40494,14 @@ function importedTypesForModule(
               variants: Array<LoweredVariant>(),
               payloadBearing: false,
               underlyingType: "",
+              resourceShare: signature.foreignResourceShare.copyBytes(
+                0,
+                signature.foreignResourceShare.byteLength
+              ),
+              resourceSink: signature.foreignResourceSink.copyBytes(
+                0,
+                signature.foreignResourceSink.byteLength
+              ),
             }));
           } else if (
             symbol.kind == ModuleSymbolKind.structSymbol
@@ -39359,104 +40732,106 @@ function importedTypesForModule(
       type.targetName.byteLength
     ));
   }
-  let visibleModuleIndex: usize = 0;
-  for (const candidateModule of graph.modules) {
-    const visibleOwner = visibleModuleIndex;
-    visibleModuleIndex = visibleModuleIndex + 1;
-    for (const symbol of candidateModule.symbols) {
-      if (
-        !symbol.exported
-        && !(
-          symbol.packageVisible
-          && candidateModule.packageIdentity.byteLength > 0
-          && candidateModule.packageIdentity
-            == graph.modules[moduleIndex].packageIdentity
-        )
-      ) continue;
-      const visibleName = privateTypeNeedsMangle(privateTypeCollisionNames, symbol.name)
-        ? emittedPrivateTypeName(visibleOwner, symbol.name) : copy symbol.name;
-      if (availableTypeNames.has(visibleName)) continue;
-      if (
-        symbol.kind == ModuleSymbolKind.structSymbol
-        || symbol.kind == ModuleSymbolKind.classSymbol
-      ) {
-        match (loweredStructCleanup(structs, visibleName)) {
-          some(needsDeinit) => {
-            const fields = loweredStructFields(structs, visibleName);
-            types.push(LoweredImportedType({
-              localName: copy visibleName,
-              targetName: copy visibleName,
-              nativeTypeName: "",
-              kind: loweredStructIsReference(structs, visibleName)
-                ? LoweredTypeKind.classType
-                : LoweredTypeKind.structType,
-              executorBound: loweredStructExecutorBound(
-                structs,
-                visibleName
-              ),
-              threadShareable: loweredStructThreadShareable(
-                structs,
-                visibleName
-              ),
-              workerDestructible: loweredStructWorkerDestructible(
-                structs,
-                visibleName
-              ),
-              needsDeinit,
-              resourceRelease: "",
-              fields,
-              variants: Array<LoweredVariant>(),
-              payloadBearing: false,
-              underlyingType: "",
-            }));
-            availableTypeNames.add(copy visibleName);
-          }
-          none => {}
+  let visibleEntry: usize = 0;
+  while (visibleEntry < typeSymbols.moduleIndices.length) {
+    const visibleOwner = typeSymbols.moduleIndices[visibleEntry];
+    const visibleSymbol = typeSymbols.symbolIndices[visibleEntry];
+    visibleEntry = visibleEntry + 1;
+    const candidateModule = view graph.modules[visibleOwner];
+    const symbol = view graph.modules[visibleOwner].symbols[visibleSymbol];
+    if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) continue;
+    if (
+      !symbol.exported
+      && !(
+        symbol.packageVisible
+        && candidateModule.packageIdentity.byteLength > 0
+        && candidateModule.packageIdentity
+          == graph.modules[moduleIndex].packageIdentity
+      )
+    ) continue;
+    const visibleName = privateTypeNeedsMangle(privateTypeCollisionNames, symbol.name)
+      ? emittedPrivateTypeName(visibleOwner, symbol.name) : copy symbol.name;
+    if (availableTypeNames.has(visibleName)) continue;
+    if (
+      symbol.kind == ModuleSymbolKind.structSymbol
+      || symbol.kind == ModuleSymbolKind.classSymbol
+    ) {
+      match (loweredStructCleanup(structs, visibleName)) {
+        some(needsDeinit) => {
+          const fields = loweredStructFields(structs, visibleName);
+          types.push(LoweredImportedType({
+            localName: copy visibleName,
+            targetName: copy visibleName,
+            nativeTypeName: "",
+            kind: loweredStructIsReference(structs, visibleName)
+              ? LoweredTypeKind.classType
+              : LoweredTypeKind.structType,
+            executorBound: loweredStructExecutorBound(
+              structs,
+              visibleName
+            ),
+            threadShareable: loweredStructThreadShareable(
+              structs,
+              visibleName
+            ),
+            workerDestructible: loweredStructWorkerDestructible(
+              structs,
+              visibleName
+            ),
+            needsDeinit,
+            resourceRelease: "",
+            fields,
+            variants: Array<LoweredVariant>(),
+            payloadBearing: false,
+            underlyingType: "",
+          }));
+          availableTypeNames.add(copy visibleName);
         }
-      } else if (symbol.kind == ModuleSymbolKind.enumSymbol) {
-        match (loweredEnumCopy(enums, visibleName)) {
-          some(declaration) => {
-            let variants = Array<LoweredVariant>();
-            for (const variant of declaration.variants) {
-              variants.push(copyLoweredVariant(variant));
-            }
-            types.push(LoweredImportedType({
-              localName: copy visibleName,
-              targetName: copy visibleName,
-              nativeTypeName: "",
-              kind: LoweredTypeKind.enumType,
-              executorBound: false,
-              threadShareable: false,
-              workerDestructible: !declaration.needsDeinit,
-              needsDeinit: declaration.needsDeinit,
-              resourceRelease: "",
-              fields: Array<LoweredField>(),
-              variants,
-              payloadBearing: declaration.payloadBearing,
-              underlyingType: "",
-            }));
-            availableTypeNames.add(copy visibleName);
-          }
-          none => {}
-        }
-      } else if (symbolIsZTrait(symbol)) {
-        types.push(LoweredImportedType({
-          localName: copy visibleName,
-          targetName: copy visibleName,
-          nativeTypeName: "",
-          kind: LoweredTypeKind.traitType,
-          executorBound: false,
-          threadShareable: false,
-          workerDestructible: false,
-          needsDeinit: true,
-          resourceRelease: "",
-          fields: Array<LoweredField>(),
-          variants: Array<LoweredVariant>(),
-          payloadBearing: false,
-          underlyingType: "",
-        }));
-        availableTypeNames.add(copy visibleName);
+        none => {}
       }
+    } else if (symbol.kind == ModuleSymbolKind.enumSymbol) {
+      match (loweredEnumCopy(enums, visibleName)) {
+        some(declaration) => {
+          let variants = Array<LoweredVariant>();
+          for (const variant of declaration.variants) {
+            variants.push(copyLoweredVariant(variant));
+          }
+          types.push(LoweredImportedType({
+            localName: copy visibleName,
+            targetName: copy visibleName,
+            nativeTypeName: "",
+            kind: LoweredTypeKind.enumType,
+            executorBound: false,
+            threadShareable: false,
+            workerDestructible: !declaration.needsDeinit,
+            needsDeinit: declaration.needsDeinit,
+            resourceRelease: "",
+            fields: Array<LoweredField>(),
+            variants,
+            payloadBearing: declaration.payloadBearing,
+            underlyingType: "",
+          }));
+          availableTypeNames.add(copy visibleName);
+        }
+        none => {}
+      }
+    } else if (symbolIsZTrait(symbol)) {
+      types.push(LoweredImportedType({
+        localName: copy visibleName,
+        targetName: copy visibleName,
+        nativeTypeName: "",
+        kind: LoweredTypeKind.traitType,
+        executorBound: false,
+        threadShareable: false,
+        workerDestructible: false,
+        needsDeinit: true,
+        resourceRelease: "",
+        fields: Array<LoweredField>(),
+        variants: Array<LoweredVariant>(),
+        payloadBearing: false,
+        underlyingType: "",
+      }));
+      availableTypeNames.add(copy visibleName);
     }
   }
   // An accessible aggregate field may intentionally expose the behavior of a
@@ -39556,13 +40931,14 @@ function importedTypesForModule(
     }
     reachableTypeIndex = reachableTypeIndex + 1;
   }
-  appendReachableTypeDefinitions(graph, structs, enums, privateTypeCollisionNames,
+  appendReachableTypeDefinitions(graph, typeSymbols, structs, enums, privateTypeCollisionNames,
     inout requiredHiddenTypeNames, inout types);
   // Callable aliases can contain compiler-only nominal spellings for types
   // that are not directly nameable by this module. Make those concrete
   // identities available before resolving transparent aliases.
   appendHiddenConcreteTypeIdentities(
     graph,
+    typeSymbols,
     requiredHiddenTypeNames,
     inout types
   );
@@ -39583,101 +40959,102 @@ function importedTypesForModule(
   let addedPublicAlias = true;
   while (addedPublicAlias) {
     addedPublicAlias = false;
-    let candidateModuleIndex: usize = 0;
-    for (const candidateModule of graph.modules) {
-      const aliasModuleIndex = candidateModuleIndex;
-      candidateModuleIndex = candidateModuleIndex + 1;
-      for (const symbol of candidateModule.symbols) {
-        if (
-          !symbol.exported
-          && !(
-            symbol.packageVisible
-            && candidateModule.packageIdentity.byteLength > 0
-            && candidateModule.packageIdentity
-              == graph.modules[moduleIndex].packageIdentity
-          )
-        ) continue;
-        if (symbol.kind != ModuleSymbolKind.typeAliasSymbol) continue;
-        if (resolvedAliasNames.has(symbol.name)) continue;
-        const aliasTarget = rebaseTypeName(
-          graph.modules,
-          aliasModuleIndex,
-          moduleIndex,
-          symbol.importedName
-        );
-        const loweredAttempt = attempt lowerModuleTypeName(
-          program,
-          types,
-          aliasTarget
-        );
-        match (loweredAttempt) {
-          success(lowered) => {
-            const visiting = Array<String>();
-            // An enum alias shares its target's variants; an empty variant list
-            // would hide `Target.variant` from imported enum lookup.
-            let aliasVariants = Array<LoweredVariant>();
-            let aliasPayloadBearing = false;
-            if (lowered.kind == LoweredTypeKind.enumType) {
-              match (loweredEnumCopy(enums, lowered.name)) {
-                some(declaration) => {
-                  for (const variant of declaration.variants) {
-                    aliasVariants.push(copyLoweredVariant(variant));
-                  }
-                  aliasPayloadBearing = declaration.payloadBearing;
+    let aliasEntry: usize = 0;
+    while (aliasEntry < typeSymbols.moduleIndices.length) {
+      const aliasModuleIndex = typeSymbols.moduleIndices[aliasEntry];
+      const aliasSymbol = typeSymbols.symbolIndices[aliasEntry];
+      aliasEntry = aliasEntry + 1;
+      const candidateModule = view graph.modules[aliasModuleIndex];
+      const symbol = view graph.modules[aliasModuleIndex].symbols[aliasSymbol];
+      if (
+        !symbol.exported
+        && !(
+          symbol.packageVisible
+          && candidateModule.packageIdentity.byteLength > 0
+          && candidateModule.packageIdentity
+            == graph.modules[moduleIndex].packageIdentity
+        )
+      ) continue;
+      if (symbol.kind != ModuleSymbolKind.typeAliasSymbol) continue;
+      if (resolvedAliasNames.has(symbol.name)) continue;
+      const aliasTarget = rebaseTypeName(
+        graph.modules,
+        aliasModuleIndex,
+        moduleIndex,
+        symbol.importedName
+      );
+      const loweredAttempt = attempt lowerModuleTypeName(
+        program,
+        types,
+        aliasTarget
+      );
+      match (loweredAttempt) {
+        success(lowered) => {
+          const visiting = Array<String>();
+          // An enum alias shares its target's variants; an empty variant list
+          // would hide `Target.variant` from imported enum lookup.
+          let aliasVariants = Array<LoweredVariant>();
+          let aliasPayloadBearing = false;
+          if (lowered.kind == LoweredTypeKind.enumType) {
+            match (loweredEnumCopy(enums, lowered.name)) {
+              some(declaration) => {
+                for (const variant of declaration.variants) {
+                  aliasVariants.push(copyLoweredVariant(variant));
                 }
-                none => {}
+                aliasPayloadBearing = declaration.payloadBearing;
               }
+              none => {}
             }
-            types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(
-                0,
-                symbol.name.byteLength
-              ),
-              targetName: lowered.name.copyBytes(
-                0,
-                lowered.name.byteLength
-              ),
-              nativeTypeName: "",
-              kind: lowered.kind,
-              executorBound: moduleTypeHasExecutorAffinity(
-                program,
-                types,
-                lowered.name,
-                visiting
-              ),
-              threadShareable: moduleTypeIsThreadShareable(
-                program,
-                types,
-                aliasTarget,
-                visiting
-              ),
-              workerDestructible: moduleTypeIsWorkerDestructible(
-                program,
-                types,
-                lowered.name,
-                visiting
-              ),
-              needsDeinit: moduleTypeNeedsCleanup(
-                program,
-                types,
-                lowered
-              ),
-              resourceRelease: "",
-              fields: Array<LoweredField>(),
-              variants: move aliasVariants,
-              payloadBearing: aliasPayloadBearing,
-              underlyingType: lowered.kind == LoweredTypeKind.functionType
-                ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
-                : "",
-            }));
-            resolvedAliasNames.add(symbol.name.copyBytes(
+          }
+          types.push(LoweredImportedType({
+            localName: symbol.name.copyBytes(
               0,
               symbol.name.byteLength
-            ));
-            addedPublicAlias = true;
-          }
-          failure(_) => {}
+            ),
+            targetName: lowered.name.copyBytes(
+              0,
+              lowered.name.byteLength
+            ),
+            nativeTypeName: "",
+            kind: lowered.kind,
+            executorBound: moduleTypeHasExecutorAffinity(
+              program,
+              types,
+              lowered.name,
+              visiting
+            ),
+            threadShareable: moduleTypeIsThreadShareable(
+              program,
+              types,
+              aliasTarget,
+              visiting
+            ),
+            workerDestructible: moduleTypeIsWorkerDestructible(
+              program,
+              types,
+              lowered.name,
+              visiting
+            ),
+            needsDeinit: moduleTypeNeedsCleanup(
+              program,
+              types,
+              lowered
+            ),
+            resourceRelease: "",
+            fields: Array<LoweredField>(),
+            variants: move aliasVariants,
+            payloadBearing: aliasPayloadBearing,
+            underlyingType: lowered.kind == LoweredTypeKind.functionType
+              ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
+              : "",
+          }));
+          resolvedAliasNames.add(symbol.name.copyBytes(
+            0,
+            symbol.name.byteLength
+          ));
+          addedPublicAlias = true;
         }
+        failure(_) => {}
       }
     }
   }
@@ -39717,7 +41094,7 @@ function importedTypesForModule(
     // (an imported Objective-C class of the same name). Add it first.
     if (stringStartsWith(aliasTarget, "__z_module_") && !requiredHiddenTypeNames.has(aliasTarget)) {
       requiredHiddenTypeNames.add(copy aliasTarget);
-      appendReachableTypeDefinitions(graph, structs, enums, privateTypeCollisionNames,
+      appendReachableTypeDefinitions(graph, typeSymbols, structs, enums, privateTypeCollisionNames,
         inout requiredHiddenTypeNames, inout types);
     }
     const loweredOutcome = attempt lowerModuleTypeName(
@@ -39850,187 +41227,193 @@ function importedTypesForModule(
     }
     importedTypeIndex = importedTypeIndex + 1;
   }
-  let identityModuleIndex: usize = 0;
-  while (identityModuleIndex < graph.modules.length) {
-    for (const symbol of graph.modules[identityModuleIndex].symbols) {
-      if (
-        symbol.kind != ModuleSymbolKind.structSymbol
-        && symbol.kind != ModuleSymbolKind.classSymbol
-        && symbol.kind != ModuleSymbolKind.enumSymbol
-        && symbol.kind != ModuleSymbolKind.typeAliasSymbol
-      ) continue;
-      const identityName = `__z_module_${identityModuleIndex}_${symbol.name}`;
-      if (!requiredHiddenTypeNames.has(identityName)) continue;
-      if (importedLocalIndices.has(identityName)) continue;
-      if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) {
-        const aliasTarget = rebaseTypeName(
-          graph.modules,
-          identityModuleIndex,
-          moduleIndex,
-          symbol.importedName
-        );
-        const loweredAlias = attempt lowerModuleTypeName(
-          program,
-          types,
-          aliasTarget
-        );
-        match (loweredAlias) {
-          success(lowered) => {
-            let fields = Array<LoweredField>();
-            let variants = Array<LoweredVariant>();
-            let payloadBearing = false;
-            let executorBound = false;
-            let threadShareable = threadShareablePrimitive(lowered.name);
-            let workerDestructible = false;
-            let needsDeinit = moduleTypeNeedsCleanup(
+  const requiredIdentities = requiredTypeSymbols(
+    typeSymbols,
+    requiredHiddenTypeNames
+  );
+  let identityEntry: usize = 0;
+  while (identityEntry < requiredIdentities.length) {
+    const identityModuleIndex = typeSymbols.moduleIndices[identityEntry];
+    const identitySymbol = typeSymbols.symbolIndices[identityEntry];
+    const marked = requiredIdentities[identityEntry];
+    identityEntry = identityEntry + 1;
+    if (!marked) continue;
+    const symbol = view graph.modules[identityModuleIndex].symbols[identitySymbol];
+    if (
+      symbol.kind != ModuleSymbolKind.structSymbol
+      && symbol.kind != ModuleSymbolKind.classSymbol
+      && symbol.kind != ModuleSymbolKind.enumSymbol
+      && symbol.kind != ModuleSymbolKind.typeAliasSymbol
+    ) continue;
+    const identityName = `__z_module_${identityModuleIndex}_${symbol.name}`;
+    if (importedLocalIndices.has(identityName)) continue;
+    if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) {
+      const aliasTarget = rebaseTypeName(
+        graph.modules,
+        identityModuleIndex,
+        moduleIndex,
+        symbol.importedName
+      );
+      const loweredAlias = attempt lowerModuleTypeName(
+        program,
+        types,
+        aliasTarget
+      );
+      match (loweredAlias) {
+        success(lowered) => {
+          let fields = Array<LoweredField>();
+          let variants = Array<LoweredVariant>();
+          let payloadBearing = false;
+          let executorBound = false;
+          let threadShareable = threadShareablePrimitive(lowered.name);
+          let workerDestructible = false;
+          let needsDeinit = moduleTypeNeedsCleanup(
+            program,
+            types,
+            lowered
+          );
+          if (
+            lowered.kind == LoweredTypeKind.structType
+            || lowered.kind == LoweredTypeKind.classType
+          ) {
+            fields = loweredStructFields(structs, lowered.name);
+            executorBound = loweredStructExecutorBound(
+              structs,
+              lowered.name
+            );
+            threadShareable = loweredStructThreadShareable(
+              structs,
+              lowered.name
+            );
+            workerDestructible = loweredStructWorkerDestructible(
+              structs,
+              lowered.name
+            );
+          } else if (lowered.kind == LoweredTypeKind.enumType) {
+            match (loweredEnumCopy(enums, lowered.name)) {
+              some(declaration) => {
+                for (const variant of declaration.variants) {
+                  variants.push(copyLoweredVariant(variant));
+                }
+                payloadBearing = declaration.payloadBearing;
+                needsDeinit = declaration.needsDeinit;
+                workerDestructible = !declaration.needsDeinit;
+              }
+              none => {}
+            }
+          } else {
+            const visiting = Array<String>();
+            executorBound = moduleTypeHasExecutorAffinity(
               program,
               types,
-              lowered
+              lowered.name,
+              visiting
             );
-            if (
-              lowered.kind == LoweredTypeKind.structType
-              || lowered.kind == LoweredTypeKind.classType
-            ) {
-              fields = loweredStructFields(structs, lowered.name);
-              executorBound = loweredStructExecutorBound(
-                structs,
-                lowered.name
-              );
-              threadShareable = loweredStructThreadShareable(
-                structs,
-                lowered.name
-              );
-              workerDestructible = loweredStructWorkerDestructible(
-                structs,
-                lowered.name
-              );
-            } else if (lowered.kind == LoweredTypeKind.enumType) {
-              match (loweredEnumCopy(enums, lowered.name)) {
-                some(declaration) => {
-                  for (const variant of declaration.variants) {
-                    variants.push(copyLoweredVariant(variant));
-                  }
-                  payloadBearing = declaration.payloadBearing;
-                  needsDeinit = declaration.needsDeinit;
-                  workerDestructible = !declaration.needsDeinit;
-                }
-                none => {}
-              }
-            } else {
-              const visiting = Array<String>();
-              executorBound = moduleTypeHasExecutorAffinity(
-                program,
-                types,
-                lowered.name,
-                visiting
-              );
-              threadShareable = moduleTypeIsThreadShareable(
-                program,
-                types,
-                aliasTarget,
-                visiting
-              );
-              workerDestructible = moduleTypeIsWorkerDestructible(
-                program,
-                types,
-                lowered.name,
-                visiting
-              );
-            }
-            const addedIndex = types.length;
-            types.push(LoweredImportedType({
-              localName: identityName.copyBytes(
-                0,
-                identityName.byteLength
-              ),
-              targetName: lowered.name.copyBytes(
-                0,
-                lowered.name.byteLength
-              ),
-              nativeTypeName: "",
-              kind: lowered.kind,
-              executorBound,
-              threadShareable,
-              workerDestructible,
-              needsDeinit,
-              resourceRelease: "",
-              fields,
-              variants,
-              payloadBearing,
-              underlyingType: lowered.kind == LoweredTypeKind.functionType
-                ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
-                : "",
-            }));
-            importedLocalIndices.set(
-              identityName.copyBytes(0, identityName.byteLength),
+            threadShareable = moduleTypeIsThreadShareable(
+              program,
+              types,
+              aliasTarget,
+              visiting
+            );
+            workerDestructible = moduleTypeIsWorkerDestructible(
+              program,
+              types,
+              lowered.name,
+              visiting
+            );
+          }
+          const addedIndex = types.length;
+          types.push(LoweredImportedType({
+            localName: identityName.copyBytes(
+              0,
+              identityName.byteLength
+            ),
+            targetName: lowered.name.copyBytes(
+              0,
+              lowered.name.byteLength
+            ),
+            nativeTypeName: "",
+            kind: lowered.kind,
+            executorBound,
+            threadShareable,
+            workerDestructible,
+            needsDeinit,
+            resourceRelease: "",
+            fields,
+            variants,
+            payloadBearing,
+            underlyingType: lowered.kind == LoweredTypeKind.functionType
+              ? aliasTarget.copyBytes(0, aliasTarget.byteLength)
+              : "",
+          }));
+          importedLocalIndices.set(
+            identityName.copyBytes(0, identityName.byteLength),
+            addedIndex
+          );
+          if (!importedTargetIndices.has(lowered.name)) {
+            importedTargetIndices.set(
+              lowered.name.copyBytes(0, lowered.name.byteLength),
               addedIndex
             );
-            if (!importedTargetIndices.has(lowered.name)) {
-              importedTargetIndices.set(
-                lowered.name.copyBytes(0, lowered.name.byteLength),
-                addedIndex
-              );
-            }
           }
-          failure(_) => {}
         }
-        continue;
+        failure(_) => {}
       }
-      const collisionName = emittedPrivateTypeName(
-        identityModuleIndex,
-        symbol.name
-      );
-      let collisionSource = Option<LoweredImportedType>.none;
-      const collisionIndex = indexedImportedType(
-        importedTargetIndices,
-        collisionName,
-        types.length
-      );
-      if (collisionIndex < types.length) {
-        collisionSource = Option.some(copyImportedTypeAlias(
-          types[collisionIndex],
-          identityName
-        ));
-      }
-      let addedCollision = false;
-      match (collisionSource) {
-        some(type) => {
-          const addedIndex = types.length;
-          types.push(move type);
-          importedLocalIndices.set(
-            identityName.copyBytes(0, identityName.byteLength),
-            addedIndex
-          );
-          addedCollision = true;
-        }
-        none => {}
-      }
-      if (addedCollision) continue;
-      let sourceType = Option<LoweredImportedType>.none;
-      const sourceIndex = indexedImportedType(
-        importedTargetIndices,
-        symbol.name,
-        types.length
-      );
-      if (sourceIndex < types.length) {
-        sourceType = Option.some(copyImportedTypeAlias(
-          types[sourceIndex],
-          identityName
-        ));
-      }
-      match (sourceType) {
-        some(type) => {
-          const addedIndex = types.length;
-          types.push(move type);
-          importedLocalIndices.set(
-            identityName.copyBytes(0, identityName.byteLength),
-            addedIndex
-          );
-        }
-        none => {}
-      }
+      continue;
     }
-    identityModuleIndex = identityModuleIndex + 1;
+    const collisionName = emittedPrivateTypeName(
+      identityModuleIndex,
+      symbol.name
+    );
+    let collisionSource = Option<LoweredImportedType>.none;
+    const collisionIndex = indexedImportedType(
+      importedTargetIndices,
+      collisionName,
+      types.length
+    );
+    if (collisionIndex < types.length) {
+      collisionSource = Option.some(copyImportedTypeAlias(
+        types[collisionIndex],
+        identityName
+      ));
+    }
+    let addedCollision = false;
+    match (collisionSource) {
+      some(type) => {
+        const addedIndex = types.length;
+        types.push(move type);
+        importedLocalIndices.set(
+          identityName.copyBytes(0, identityName.byteLength),
+          addedIndex
+        );
+        addedCollision = true;
+      }
+      none => {}
+    }
+    if (addedCollision) continue;
+    let sourceType = Option<LoweredImportedType>.none;
+    const sourceIndex = indexedImportedType(
+      importedTargetIndices,
+      symbol.name,
+      types.length
+    );
+    if (sourceIndex < types.length) {
+      sourceType = Option.some(copyImportedTypeAlias(
+        types[sourceIndex],
+        identityName
+      ));
+    }
+    match (sourceType) {
+      some(type) => {
+        const addedIndex = types.length;
+        types.push(move type);
+        importedLocalIndices.set(
+          identityName.copyBytes(0, identityName.byteLength),
+          addedIndex
+        );
+      }
+      none => {}
+    }
   }
   // Preserve namespace-qualified source names before local collision aliases
   // are appended. Looking up only the final component of `errors.Failure`
@@ -40043,14 +41426,26 @@ function importedTypesForModule(
       none => {}
     }
     if (targetModule >= graph.modules.length) continue;
+    // The target's type names: its own, and those it re-exports, named by
+    // the kind of the declaration each re-export ends at.
+    let memberTypeNames = Array<String>();
     for (const symbol of graph.modules[targetModule].symbols) {
-      if (
-        symbol.kind != ModuleSymbolKind.structSymbol
-        && symbol.kind != ModuleSymbolKind.classSymbol
-        && symbol.kind != ModuleSymbolKind.enumSymbol
-        && symbol.kind != ModuleSymbolKind.typeAliasSymbol
-      ) continue;
-      const qualifiedName = `${namespaceSymbol.name}.${symbol.name}`;
+      if (namedTypeKind(symbol.kind)) memberTypeNames.push(copy symbol.name);
+    }
+    for (const reexport of graph.modules[targetModule].reexports) {
+      match (in reexport.targetModule) {
+        some(origin) => {
+          const originIndex = moduleSymbolIndex(graph.modules[origin], reexport.importedName);
+          if (originIndex < graph.modules[origin].symbols.length
+            && namedTypeKind(graph.modules[origin].symbols[originIndex].kind)) {
+            memberTypeNames.push(copy reexport.name);
+          }
+        }
+        none => {}
+      }
+    }
+    for (const memberName of memberTypeNames) {
+      const qualifiedName = `${namespaceSymbol.name}.${memberName}`;
       if (importedLocalIndices.has(qualifiedName)) continue;
       match (typeSymbolLocation(graph.modules, moduleIndex, qualifiedName)) {
         some(location) => {
@@ -40103,10 +41498,19 @@ function appendOwnedStructArgumentTypes(
   inout types: Array<LoweredImportedType>
 ): void throws String {
   for (const use of genericStructUses) {
-    if (
-      use.consumerModuleIndex != moduleIndex
-      || use.ownerModuleIndex != moduleIndex
-    ) continue;
+    if (use.consumerModuleIndex != moduleIndex) continue;
+    // A module that only uses the instance spells its arguments as its own
+    // source does, so they are in its table already, unless one of its
+    // generic bodies built the instance for another module's caller: then it
+    // names that caller's types by identity (`Holder<__z_module_0_Item>`),
+    // and its fields' types (`Array<__z_module_0_Item>`) need them too.
+    if (use.ownerModuleIndex != moduleIndex) {
+      let hidden = Set<String>();
+      for (const argument of use.typeArguments) {
+        collectRequiredHiddenTypeNames(argument, inout hidden);
+      }
+      if (hidden.length == 0) continue;
+    }
     try appendGenericDemandArgumentTypes(
       parsed,
       graph,
@@ -40167,6 +41571,32 @@ function appendGenericDemandArgumentTypes(
       0,
       typeArguments[argumentIndex].byteLength
     );
+    // An Objective-C class, imported or a Z subclass of one, lowers through
+    // its graph-wide foreign entry, found by native name: never as a Z
+    // aggregate under its source spelling (`Card`, `AppKit.NSView`).
+    const objcNativeName = match (in symbol.typeSignature) {
+      some(signature) => signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass"
+        ? copy signature.foreignNativeName : "";
+      none => "";
+    };
+    if (objcNativeName.byteLength > 0) {
+      let abiIndex = types.length;
+      let lastLocal = types.length;
+      let typeIndex: usize = 0;
+      while (typeIndex < types.length) {
+        if (abiIndex == types.length && types[typeIndex].kind == LoweredTypeKind.foreignObjCType
+          && types[typeIndex].nativeTypeName == objcNativeName) abiIndex = typeIndex;
+        if (types[typeIndex].localName == sourceName) lastLocal = typeIndex;
+        typeIndex = typeIndex + 1;
+      }
+      if (abiIndex == types.length) throw `native generic demand lost Objective-C type ${sourceName}`;
+      if (lastLocal == types.length || types[lastLocal].kind != LoweredTypeKind.foreignObjCType
+        || types[lastLocal].nativeTypeName != objcNativeName) {
+        types.push(copyImportedTypeAlias(types[abiIndex], sourceName));
+      }
+      argumentIndex = argumentIndex + 1;
+      continue;
+    }
     // An instance of a generic aggregate (Wire<String>) is emitted under its
     // own name, which the declaring module may never have spelled.
     let instanceName = "";
@@ -40340,6 +41770,40 @@ function appendGenericDemandArgumentTypes(
       }
     }
     argumentIndex = argumentIndex + 1;
+  }
+  // An argument can name another module's type inside another type
+  // (`Array<Todo>`, `Option<Todo>`, `() => Todo`). A type this module can
+  // only name by identity is laid out like a direct argument.
+  for (const argument of typeArguments) {
+    let hidden = Set<String>();
+    collectRequiredHiddenTypeNames(argument, inout hidden);
+    if (hidden.length == 0) continue;
+    let identities = Array<ModuleTypeIdentity>();
+    collectTypeIdentities(graph.modules, moduleIndex, argument, "", inout identities);
+    for (const identity of identities) {
+      // An empty path is the argument itself, laid out above.
+      if (
+        identity.path.byteLength == 0
+        || identity.targetModuleIndex >= graph.modules.length
+        || identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length
+      ) continue;
+      const symbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
+      const identityName = `__z_module_${identity.targetModuleIndex}_${symbol.name}`;
+      if (!hidden.has(identityName)) continue;
+      try appendGenericDemandArgumentTypes(
+        parsed,
+        graph,
+        structs,
+        enums,
+        privateTypeCollisionNames,
+        genericStructUses,
+        moduleIndex,
+        Array<String>(copy identityName),
+        Array<usize>(identity.targetModuleIndex),
+        Array<usize>(identity.targetSymbolIndex),
+        inout types
+      );
+    }
   }
 }
 
@@ -40855,6 +42319,17 @@ function collectProgramFunctionTypes(
         inout functionTypes
       );
     }
+    for (const initializer of aggregate.constructors) {
+      for (const parameter of initializer.parameters) {
+        try collectProgramFunctionTypeName(
+          program,
+          importedTypes,
+          callableAliasTargets,
+          parameter.type.name,
+          inout functionTypes
+        );
+      }
+    }
     for (const method of aggregate.methods) {
       if (method.typeParameters.length > 0) continue;
       try collectFunctionDeclarationTypes(
@@ -40864,6 +42339,52 @@ function collectProgramFunctionTypes(
         method,
         inout functionTypes
       );
+    }
+  }
+  // A trait's requirements are emitted in its layout whether or not anything
+  // calls them.
+  for (const declaration of program.traits) {
+    if (declaration.typeParameters.length > 0) continue;
+    for (const method of declaration.methods) {
+      if (method.typeParameters.length > 0) continue;
+      try collectFunctionDeclarationTypes(
+        program,
+        importedTypes,
+        callableAliasTargets,
+        method,
+        inout functionTypes
+      );
+    }
+  }
+}
+
+// The requirements a generic trait instance's layout holds, as
+// appendLoweredTraitLayout lowers them.
+function collectTraitInstanceFunctionTypes(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in callableAliasTargets: ModuleCallableAliasTargets,
+  in use: LoweredGenericStructUse,
+  inout functionTypes: Array<LoweredFunctionType>
+): void throws String {
+  let substitutions = Array<NativeValueBinding>();
+  let index: usize = 0;
+  while (index < use.typeParameters.length && index < use.typeArguments.length) {
+    addValueBinding(inout substitutions, use.typeParameters[index], use.typeArguments[index]);
+    index = index + 1;
+  }
+  for (const declaration of program.traits) {
+    if (declaration.name != use.ownerName) continue;
+    for (const method of declaration.methods) {
+      if (method.staticMethod || method.typeParameters.length > 0) continue;
+      for (const parameter of method.parameters) {
+        const parameterType = substituteGenericType(parameter.type.name, substitutions);
+        try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, parameterType,
+          inout functionTypes);
+      }
+      const returnType = substituteGenericType(method.returnType.name, substitutions);
+      try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, returnType,
+        inout functionTypes);
     }
   }
 }
@@ -40950,8 +42471,9 @@ function lowerInlinePlacedBlock(
   return block;
 }
 
-// `main` runs on the main executor: its `on thread.main` placements are the
-// placed operations themselves (normalizeMainPlacements).
+// `main` and other `@thread(main)` functions run on the main executor: their
+// `on thread.main` placements are the placed operations themselves
+// (normalizeMainPlacements).
 function lowerFreeFunction(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -40959,7 +42481,7 @@ function lowerFreeFunction(
   in declaration: FunctionDeclaration,
   in sourcePath: String
 ): LoweredFunction throws String {
-  if (declaration.name != "main") {
+  if (declaration.name != "main" && declaration.executorAffinity != "thread.main") {
     return try lowerFunction(program, importedTypes, evidence, declaration, declaration.name, sourcePath,
       "", LoweredTypeKind.voidType, ReceiverMode.none);
   }
@@ -41223,7 +42745,7 @@ function appendLoweredProgram(
   // Async worker bodies that need frames lower as functions of their own.
   let lifted = Array<FunctionDeclaration>();
   for (const declaration of program.functions) {
-    try collectLiftedWorkers(program, liftingTypes, evidence, declaration, inout lifted);
+    try collectLiftedWorkers(program, liftingTypes, evidence, declaration.body, declaration.name, inout lifted);
     try collectLiftedOperations(program, liftingTypes, evidence, declaration, declaration.name, inout lifted);
   }
   // A closure written in a method lifts the same way. A generic aggregate's
@@ -41233,12 +42755,22 @@ function appendLoweredProgram(
     for (const method of aggregate.methods) {
       if (method.typeParameters.length > 0) continue;
       const methodOwner = semanticMethodOwnerName(aggregate.name, method.name);
+      try collectLiftedWorkers(program, liftingTypes, evidence, method.body, methodOwner, inout lifted);
       try collectLiftedOperations(program, liftingTypes, evidence, method, methodOwner, inout lifted);
+    }
+    // A constructor spawns workers as any synchronous function does.
+    for (const initializer of aggregate.constructors) {
+      const constructorOwner = semanticMethodOwnerName(aggregate.name, initializer.name);
+      try collectLiftedWorkers(program, liftingTypes, evidence, initializer.body, constructorOwner, inout lifted);
     }
   }
   // Outside `main`, placed work hops to the main executor: the function may
   // run on any executor, so its placed work is never run in place.
   const threadNames = mainPlacementThreadNames(program);
+  let asyncCallOffsets = Array<usize>();
+  for (const resolution of evidence.callResolutions) {
+    if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
+  }
   let hoppedIndices = Array<usize>();
   let hopped = Array<FunctionDeclaration>();
   let functionIndex: usize = 0;
@@ -41250,13 +42782,11 @@ function appendLoweredProgram(
         hoppedIndices.push(functionIndex);
         hopped.push(move candidate);
       }
-    } else if (program.functions[functionIndex].asynchronous && program.functions[functionIndex].name == "main") {
-      // `main` runs its awaited placements in place; a `task on thread.main
-      // { ... }` block it spawns is a child frame on its own executor.
-      let asyncCallOffsets = Array<usize>();
-      for (const resolution of evidence.callResolutions) {
-        if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
-      }
+    } else if (program.functions[functionIndex].asynchronous && (program.functions[functionIndex].name == "main"
+      || program.functions[functionIndex].executorAffinity == "thread.main")) {
+      // `main` and other `@thread(main)` functions run their awaited
+      // placements in place; a `task on thread.main { ... }` block one spawns
+      // is a child frame on its own executor.
       let candidate = copy program.functions[functionIndex];
       normalizeMainPlacements(inout candidate.body, threadNames, asyncCallOffsets);
       if (normalizeMainHops(inout candidate.body, threadNames)) {
@@ -41266,21 +42796,43 @@ function appendLoweredProgram(
     }
     functionIndex = functionIndex + 1;
   }
+  // A method follows the same rule: on thread.main by its own `@thread(main)`,
+  // or by its type's unless `@thread(any)` opts it out, it runs its awaited
+  // placements in place; elsewhere they hop.
+  let hoppedAggregates = Array<usize>();
+  let hoppedMethodIndices = Array<usize>();
+  let hoppedMethods = Array<FunctionDeclaration>();
+  let aggregateIndex: usize = 0;
+  while (aggregateIndex < program.aggregates.length) {
+    const aggregate = view program.aggregates[aggregateIndex];
+    let methodIndex: usize = 0;
+    while (aggregate.typeParameters.length == 0 && methodIndex < aggregate.methods.length) {
+      const method = view aggregate.methods[methodIndex];
+      if (method.asynchronous && method.typeParameters.length == 0) {
+        let candidate = copy method;
+        let placed = false;
+        if (method.executorAffinity == "thread.main"
+          || (aggregate.executorAffinity == "thread.main" && method.threadContract != "thread.any")) {
+          placed = normalizeMainPlacements(inout candidate.body, threadNames, asyncCallOffsets);
+        }
+        const methodHops = normalizeMainHops(inout candidate.body, threadNames);
+        if ((placed || methodHops) && !hopCapturesReceiver(candidate.body, evidence.closureCaptures)) {
+          hoppedAggregates.push(aggregateIndex);
+          hoppedMethodIndices.push(methodIndex);
+          hoppedMethods.push(move candidate);
+        }
+      }
+      methodIndex = methodIndex + 1;
+    }
+    aggregateIndex = aggregateIndex + 1;
+  }
   let liftedHops = false;
   for (const worker of lifted) {
     for (const node of worker.body.nodes) {
-      match (in node.expression) {
-        some(syntax) => match (in syntax.tree) {
-          some(tree) => for (const expression of tree.nodes) {
-            if (isMainHopNode(expression)) liftedHops = true;
-          }
-          none => {}
-        }
-        none => {}
-      }
+      if (syntaxPlacesWork(node.expression) || syntaxPlacesWork(node.secondExpression)) liftedHops = true;
     }
   }
-  if (lifted.length == 0 && hopped.length == 0) {
+  if (lifted.length == 0 && hopped.length == 0 && hoppedMethods.length == 0) {
     try appendLoweredProgramBody(program, sourcePath, inout importedTypes, genericStructUses, genericMethodUses,
       genericFunctionUses, structInstances, evidence, nativeCExportNames, privateTypeCollisionNames, moduleIndex,
       entryIndex, includeTests, inout embeddedBytes, inout constants, inout fixedArrays, inout arrays, inout slices,
@@ -41293,10 +42845,17 @@ function appendLoweredProgram(
     extended.functions[hoppedIndices[hoppedIndex]] = copy hopped[hoppedIndex];
     hoppedIndex = hoppedIndex + 1;
   }
+  hoppedIndex = 0;
+  while (hoppedIndex < hoppedMethods.length) {
+    const replacedAggregate = hoppedAggregates[hoppedIndex];
+    const replacedMethod = hoppedMethodIndices[hoppedIndex];
+    extended.aggregates[replacedAggregate].methods[replacedMethod] = copy hoppedMethods[hoppedIndex];
+    hoppedIndex = hoppedIndex + 1;
+  }
   for (const worker of lifted) {
     extended.functions.push(copy worker);
   }
-  if (hopped.length == 0 && !liftedHops) {
+  if (hopped.length == 0 && hoppedMethods.length == 0 && !liftedHops) {
     try appendLoweredProgramBody(extended, sourcePath, inout importedTypes, genericStructUses, genericMethodUses,
       genericFunctionUses, structInstances, evidence, nativeCExportNames, privateTypeCollisionNames, moduleIndex,
       entryIndex, includeTests, inout embeddedBytes, inout constants, inout fixedArrays, inout arrays, inout slices,
@@ -41307,12 +42866,20 @@ function appendLoweredProgram(
   // a function of its own, called through checked call evidence of its shape.
   let hops = Array<FunctionDeclaration>();
   for (const declaration of extended.functions) {
-    try collectMainHops(extended, evidence, declaration, threadNames, inout hops);
+    try collectMainHops(extended, importedTypes, evidence, declaration, threadNames, inout hops);
+  }
+  // A method's hops name its bindings by its owned name.
+  hoppedIndex = 0;
+  while (hoppedIndex < hoppedMethods.length) {
+    let owner = copy hoppedMethods[hoppedIndex];
+    owner.name = semanticMethodOwnerName(program.aggregates[hoppedAggregates[hoppedIndex]].name, owner.name);
+    try collectMainHops(extended, importedTypes, evidence, owner, threadNames, inout hops);
+    hoppedIndex = hoppedIndex + 1;
   }
   let hopCursor: usize = 0;
   while (hopCursor < hops.length) {
     const nested = copy hops[hopCursor];
-    try collectMainHops(extended, evidence, nested, threadNames, inout hops);
+    try collectMainHops(extended, importedTypes, evidence, nested, threadNames, inout hops);
     hopCursor = hopCursor + 1;
   }
   for (const hop of hops) {
@@ -41416,7 +42983,8 @@ function appendLoweredProgramBody(
   // Result<T, E> lowers to a collision-safe intrinsic enum name. Preserve its
   // variants in the same lookup table as imported/source enums so a local
   // inferred as that emitted identity can still be matched with payloads.
-  appendIntrinsicEnumImportedTypes(enums, inout importedTypes);
+  appendIntrinsicEnumImportedTypes(enums, 0, inout importedTypes);
+  const registeredResultEnums = enums.length;
   for (const declaration of program.enums) {
     const emittedName = privateTypeNeedsMangle(
       privateTypeCollisionNames,
@@ -41473,7 +43041,7 @@ function appendLoweredProgramBody(
     enums.push(LoweredEnum({
       name: emittedName.copyBytes(0, emittedName.byteLength),
       nativeCName: declaration.nativeCLayout
-        ? declaration.name.copyBytes(0, declaration.name.byteLength)
+        ? nativeCSpelling(declaration.name, declaration.nativeCName)
         : "",
       nativeCUnderlyingType,
       variants,
@@ -41544,28 +43112,21 @@ function appendLoweredProgramBody(
         defaultTarget,
       }));
     }
-    let initializer = Option<LoweredFunction>.none;
+    let constructors = Array<LoweredFunction>();
     if (aggregate.kind == DeclarationKind.classDeclaration) {
-      match (in aggregate.constructorDeclaration) {
-        some(source) => {
-          let loweredInitializer = try lowerConstructor(
-            program,
-            importedTypes,
-            evidence,
-            sourcePath,
-            aggregate.name,
-            emittedName,
-            source
-          );
-          annotateObjectiveCEnumPayloadsInFunction(
-            enums,
-            inout loweredInitializer
-          );
-          rewriteModuleCallTargets(program, nativeCExportNames,
-            moduleIndex, entryIndex, inout loweredInitializer);
-          initializer = Option.some(move loweredInitializer);
-        }
-        none => {}
+      for (const source of aggregate.constructors) {
+        let loweredInitializer = try lowerConstructor(
+          program,
+          importedTypes,
+          evidence,
+          sourcePath,
+          aggregate.name,
+          emittedName,
+          source
+        );
+        rewriteModuleCallTargets(program, nativeCExportNames,
+          moduleIndex, entryIndex, inout loweredInitializer);
+        constructors.push(move loweredInitializer);
       }
     }
     let deinitializer = Option<LoweredFunction>.none;
@@ -41580,7 +43141,6 @@ function appendLoweredProgramBody(
           source.body
         );
         body.name = `Z_${emittedName}___deinitializer`;
-        annotateObjectiveCEnumPayloadsInFunction(enums, inout body);
         rewriteModuleCallTargets(program, nativeCExportNames,
           moduleIndex, entryIndex, inout body);
         deinitializer = Option.some(move body);
@@ -41627,7 +43187,7 @@ function appendLoweredProgramBody(
     structs.push(LoweredStruct({
       name: emittedName,
       nativeCName: aggregate.nativeCLayout
-        ? aggregate.name.copyBytes(0, aggregate.name.byteLength)
+        ? nativeCSpelling(aggregate.name, aggregate.nativeCName)
         : "",
       fields,
       referenceType: aggregate.kind == DeclarationKind.classDeclaration,
@@ -41635,7 +43195,7 @@ function appendLoweredProgramBody(
       threadShareable,
       workerDestructible,
       needsDeinit,
-      initializer,
+      constructors,
       deinitializer,
       displayName: copy aggregate.name,
     }));
@@ -41709,6 +43269,12 @@ function appendLoweredProgramBody(
         inout functionTypes
       );
     }
+    // A trait instance's layout, lowered in the trait's own module, names its
+    // requirements' types the same way.
+    if (use.traitInstance && use.ownerModuleIndex == moduleIndex) {
+      try collectTraitInstanceFunctionTypes(program, importedTypes, instanceAliasTargets, use,
+        inout functionTypes);
+    }
   }
 
   let structUseIndex: usize = 0;
@@ -41749,18 +43315,14 @@ function appendLoweredProgramBody(
       some(_) => hasDeinitializer = true;
       none => {}
     }
-    let hasInitializer = false;
-    match (in aggregate.constructorDeclaration) {
-      some(_) => hasInitializer = true;
-      none => {}
-    }
+    const hasInitializer = aggregate.constructors.length > 0;
     if (
       aggregate.methods.length == 0
       && !hasDefaults
       && !hasDeinitializer
       && !hasInitializer
     ) continue;
-    const methodImportedTypes = try genericMethodImportedTypes(
+    let methodImportedTypes = try genericMethodImportedTypes(
       program,
       importedTypes,
       use
@@ -41773,8 +43335,12 @@ function appendLoweredProgramBody(
       try collectInferredInstanceTypes(program, methodImportedTypes, structInstances[useIndex].inferredTypes,
         inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
     }
-    match (in aggregate.constructorDeclaration) {
-      some(source) => for (const parameter of source.parameters) {
+    // A Result only instances infer, such as Result<T, E> of a call at this
+    // instance's T, is collected after the module's table was built; cleanup
+    // planning needs it there to see that the Result owns its payload.
+    appendIntrinsicEnumImportedTypes(enums, registeredResultEnums, inout methodImportedTypes);
+    for (const source of aggregate.constructors) {
+      for (const parameter of source.parameters) {
         try collectProgramFunctionTypeName(
           program,
           methodImportedTypes,
@@ -41783,10 +43349,24 @@ function appendLoweredProgramBody(
           inout functionTypes
         );
       }
-      none => {}
     }
+    let typedMethodIndex: usize = 0;
     for (const method of aggregate.methods) {
+      const methodPosition = typedMethodIndex;
+      typedMethodIndex = typedMethodIndex + 1;
       if (method.typeParameters.length > 0) continue;
+      // The instance's own check settles what the method's body calls, such
+      // as `await this.load()`, which starts through that callable's type.
+      if (
+        useIndex < structInstances.length
+        && structInstances[useIndex].checked
+        && methodPosition < structInstances[useIndex].methods.length
+      ) {
+        try collectInstanceFunctionTypes(program, methodImportedTypes, method,
+          structInstances[useIndex].methods[methodPosition], structInstances[useIndex].inferredTypes,
+          inout functionTypes);
+        continue;
+      }
       try collectFunctionDeclarationTypes(
         program,
         methodImportedTypes,
@@ -41795,26 +43375,12 @@ function appendLoweredProgramBody(
         inout functionTypes
       );
     }
-    match (in aggregate.constructorDeclaration) {
-      some(source) => {
-        for (const parameter of source.parameters) {
-          try collectIntrinsicTypeName(
-            program,
-            methodImportedTypes,
-            parameter.type.name,
-            inout fixedArrays,
-            inout arrays,
-            inout slices,
-            inout maps,
-            inout sets,
-            inout enums,
-            inout structs
-          );
-        }
-        try collectArenaIntrinsicEnums(
+    for (const source of aggregate.constructors) {
+      for (const parameter of source.parameters) {
+        try collectIntrinsicTypeName(
           program,
           methodImportedTypes,
-          source.body,
+          parameter.type.name,
           inout fixedArrays,
           inout arrays,
           inout slices,
@@ -41823,45 +43389,50 @@ function appendLoweredProgramBody(
           inout enums,
           inout structs
         );
-        let loweredInitializer = try lowerInstanceConstructor(
-          program,
-          methodImportedTypes,
-          structInstances,
-          useIndex,
-          evidence,
-          sourcePath,
-          aggregate.name,
-          use.emittedName,
-          source
-        );
-        annotateObjectiveCEnumPayloadsInFunction(
-          enums,
-          inout loweredInitializer
-        );
-        rewriteModuleCallTargets(
-          program,
-          nativeCExportNames,
-          moduleIndex,
-          entryIndex,
-          inout loweredInitializer
-        );
-        let structIndex: usize = 0;
-        let installed = false;
-        while (structIndex < structs.length) {
-          if (structs[structIndex].name == use.emittedName) {
-            structs[structIndex].initializer = Option.some(
-              move loweredInitializer
-            );
-            installed = true;
-            break;
-          }
-          structIndex = structIndex + 1;
-        }
-        if (!installed) {
-          throw `native generic constructor lowering lost ${use.sourceName}`;
-        }
       }
-      none => {}
+      try collectArenaIntrinsicEnums(
+        program,
+        methodImportedTypes,
+        source.body,
+        inout fixedArrays,
+        inout arrays,
+        inout slices,
+        inout maps,
+        inout sets,
+        inout enums,
+        inout structs
+      );
+      let loweredInitializer = try lowerInstanceConstructor(
+        program,
+        methodImportedTypes,
+        structInstances,
+        useIndex,
+        evidence,
+        sourcePath,
+        aggregate.name,
+        use.emittedName,
+        source
+      );
+      rewriteModuleCallTargets(
+        program,
+        nativeCExportNames,
+        moduleIndex,
+        entryIndex,
+        inout loweredInitializer
+      );
+      let structIndex: usize = 0;
+      let installed = false;
+      while (structIndex < structs.length) {
+        if (structs[structIndex].name == use.emittedName) {
+          structs[structIndex].constructors.push(move loweredInitializer);
+          installed = true;
+          break;
+        }
+        structIndex = structIndex + 1;
+      }
+      if (!installed) {
+        throw `native generic constructor lowering lost ${use.sourceName}`;
+      }
     }
     match (in aggregate.deinitializer) {
       some(source) => {
@@ -41888,10 +43459,6 @@ function appendLoweredProgramBody(
           source.body
         );
         loweredDeinitializer.name = `Z_${use.emittedName}___deinitializer`;
-        annotateObjectiveCEnumPayloadsInFunction(
-          enums,
-          inout loweredDeinitializer
-        );
         rewriteModuleCallTargets(
           program,
           nativeCExportNames,
@@ -42072,21 +43639,17 @@ function appendLoweredProgramBody(
       some(plan) => {
         emittedName = copy plan.nativeName;
         receiverKind = LoweredTypeKind.foreignObjCType;
-        match (in aggregate.constructorDeclaration) {
-          some(source) => {
-            let body = try lowerConstructor(program, importedTypes, evidence,
-              sourcePath, aggregate.name, emittedName, source);
-            body.name = `${emittedName}___initializer`;
-            body.receiverType = Option.some(LoweredType({kind: LoweredTypeKind.foreignObjCType, name: copy emittedName}));
-            body.nativeObjCClass = copy emittedName;
-            body.nativeObjCEntry = Option.some(copy plan.initializer);
-            body.compilerIntrinsic = "objcInitializer";
-            rewriteModuleCallTargets(program, nativeCExportNames,
-              moduleIndex, entryIndex, inout body);
-            functions.push(move body);
-          }
-          none => throw "native subclass lowering lost its constructor";
-        }
+        if (aggregate.constructors.length != 1) throw "native subclass lowering lost its constructor";
+        let constructed = try lowerConstructor(program, importedTypes, evidence,
+          sourcePath, aggregate.name, emittedName, aggregate.constructors[0]);
+        constructed.name = `${emittedName}___initializer`;
+        constructed.receiverType = Option.some(LoweredType({kind: LoweredTypeKind.foreignObjCType, name: copy emittedName}));
+        constructed.nativeObjCClass = copy emittedName;
+        constructed.nativeObjCEntry = Option.some(copy plan.initializer);
+        constructed.compilerIntrinsic = "objcInitializer";
+        rewriteModuleCallTargets(program, nativeCExportNames,
+          moduleIndex, entryIndex, inout constructed);
+        functions.push(move constructed);
         match (in aggregate.deinitializer) {
           some(source) => {
             let body = try lowerDeinitializer(program, importedTypes, evidence, sourcePath, aggregate.name, source.body);
@@ -42456,7 +44019,6 @@ function appendLoweredProgramBody(
     loweredFunction.nativeCExportName = "";
     functions.push(move loweredFunction);
   }
-  try appendRawExpressionHelpers(program, importedTypes, sourcePath, moduleIndex, firstFunction, inout functions);
   try appendEmbeddedBytesValues(sourcePath, moduleIndex, firstFunction, inout functions, inout embeddedBytes, inout constants);
 }
 
@@ -42467,6 +44029,7 @@ function collectInstanceFunctionTypes(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in declaration: FunctionDeclaration,
+  in evidence: ModuleSemanticEvidence,
   in inferredTypes: Array<String>,
   inout functionTypes: Array<LoweredFunctionType>
 ): void throws String {
@@ -42476,6 +44039,16 @@ function collectInstanceFunctionTypes(
   for (const name of inferredTypes) {
     if (typeContainsGenericParameter(name, unsettledTypeParameters)) continue;
     try collectProgramFunctionTypeName(program, importedTypes, callableAliasTargets, name, inout functionTypes);
+  }
+  // An async call the instance settles, such as `await finish<T>(value)` in a
+  // closure, starts through its own callable type.
+  for (const call of evidence.callResolutions) {
+    let unsettled = typeContainsGenericParameter(call.returnType, unsettledTypeParameters)
+      || (call.errorType.byteLength > 0 && typeContainsGenericParameter(call.errorType, unsettledTypeParameters));
+    for (const parameterType of call.parameterTypes) {
+      if (typeContainsGenericParameter(parameterType, unsettledTypeParameters)) unsettled = true;
+    }
+    if (!unsettled) try collectProgramAsyncCallFunctionType(program, importedTypes, call, inout functionTypes);
   }
 }
 
@@ -42562,7 +44135,7 @@ function appendDeferredGenericMethod(
       noTypeArguments
     );
   }
-  const methodImportedTypes = try specializedCallableImportedTypes(
+  let methodImportedTypes = try specializedCallableImportedTypes(
     program,
     ownerImportedTypes,
     use.methodTypeParameters,
@@ -42592,7 +44165,10 @@ function appendDeferredGenericMethod(
     );
     try collectInferredInstanceTypes(program, methodImportedTypes, inferredTypes,
       inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
-    try collectInstanceFunctionTypes(program, methodImportedTypes, method, inferredTypes, inout functionTypes);
+    // The owner's table holds no Result enums: cleanup planning finds the
+    // instance's, such as Result<T, E> at its T, only once they are added.
+    appendIntrinsicEnumImportedTypes(enums, 0, inout methodImportedTypes);
+    try collectInstanceFunctionTypes(program, methodImportedTypes, method, evidence, inferredTypes, inout functionTypes);
     const ownerName = semanticMethodOwnerName(
       aggregate.name,
       method.name
@@ -42675,7 +44251,7 @@ function appendDeferredGenericFunction(
     throw `native generic-function lowering lost ${use.name}`;
   }
   const declaration = view program.functions[declarationIndex];
-  const specializedTypes = try specializedCallableImportedTypes(
+  let specializedTypes = try specializedCallableImportedTypes(
     program,
     importedTypes,
     use.typeParameters,
@@ -42695,7 +44271,10 @@ function appendDeferredGenericFunction(
   );
   try collectInferredInstanceTypes(program, specializedTypes, inferredTypes,
     inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
-  try collectInstanceFunctionTypes(program, specializedTypes, declaration, inferredTypes, inout functionTypes);
+  // The owner's table holds no Result enums: cleanup planning finds the
+  // instance's, such as Result<T, E> at its T, only once they are added.
+  appendIntrinsicEnumImportedTypes(enums, 0, inout specializedTypes);
+  try collectInstanceFunctionTypes(program, specializedTypes, declaration, evidence, inferredTypes, inout functionTypes);
   const suffix = try genericCallableSpecializationSuffix(
     program,
     specializedTypes,
@@ -42742,43 +44321,6 @@ function appendDeferredGenericFunction(
   loweredFunction.name = `${baseName}${suffix}`;
   loweredFunction.nativeCExportName = "";
   functions.push(move loweredFunction);
-}
-
-function annotateObjectiveCEnumPayloadsInFunction(
-  in enums: Array<LoweredEnum>,
-  inout declaration: LoweredFunction
-): void {
-  let expressionIndex: usize = 0;
-  while (expressionIndex < declaration.expressions.length) {
-    if (
-      declaration.expressions[expressionIndex].kind
-        == LoweredExpressionKind.enumPayloadValue
-      && declaration.expressions[expressionIndex].labels.length > 0
-    ) {
-      for (const enumeration of enums) {
-        if (
-          enumeration.name
-            != declaration.expressions[expressionIndex].value
-        ) continue;
-        for (const variant of enumeration.variants) {
-          if (
-            variant.name
-              != declaration.expressions[expressionIndex].labels[0]
-          ) continue;
-          match (in variant.payload) {
-            some(payload) => {
-              if (payload.kind == LoweredTypeKind.foreignObjCType) {
-                declaration.expressions[expressionIndex]
-                  .objectiveCOwnedPayload = true;
-              }
-            }
-            none => {}
-          }
-        }
-      }
-    }
-    expressionIndex = expressionIndex + 1;
-  }
 }
 
 function annotateObjectiveCEnumPayloads(
@@ -42887,12 +44429,15 @@ function lowerProgramUnchecked(
   let traits = Array<LoweredTrait>();
   try appendLoweredTraits(program, importedTypes, genericStructUses, 0, inout enums, inout traits);
   rewriteNativeCExportCallTargets(inout functions);
+  const classBodies = appendClassBodiesForPasses(structs, inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
   let cxxValueNames = Array<String>();
   let cxxMoveOnlyNames = Array<String>();
   collectCxxTypeNames(importedTypes, inout cxxValueNames, inout cxxMoveOnlyNames);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
+  try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
+  appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({
     foreignHeaders,
     foreignFunctions,
@@ -42915,6 +44460,26 @@ function lowerProgramUnchecked(
     cxxValueTypes: cxxValueNames,
     traits,
   });
+}
+
+// Appends the copies LoweredProgram.functions keeps of class bodies, after
+// every pass over functions and structs, so they match what is emitted.
+function appendClassBodyCopies(in structs: Array<LoweredStruct>, inout functions: Array<LoweredFunction>): void {
+  for (const aggregate of structs) {
+    for (const body of aggregate.constructors) {
+      let copied = copy body;
+      copied.classBody = true;
+      functions.push(move copied);
+    }
+    match (in aggregate.deinitializer) {
+      some(body) => {
+        let copied = copy body;
+        copied.classBody = true;
+        functions.push(move copied);
+      }
+      none => {}
+    }
+  }
 }
 
 export function lowerProgram(
@@ -42964,6 +44529,22 @@ export function fillDefaultArguments(
   }
 }
 
+// Every emitting command runs these after checking and before lowering, in
+// this order: the build mode folds `build.<fact>` reads and `if comptime`
+// branches and turns awaited hops into placed calls, placing workers become
+// blocks, lowerability is validated, and left-off default arguments are
+// filled in.
+export function prepareCheckedModules(
+  inout modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  release: boolean
+): void throws ModuleResolveError {
+  foldCompileTimeBranches(inout modules, graph, release);
+  blockPlacingWorkers(inout modules);
+  try validateNativeLowerability(modules, graph);
+  fillDefaultArguments(inout modules, graph);
+}
+
 function fillProgramDefaultArguments(
   inout program: Program,
   in entries: Array<ModuleDefaultArguments>,
@@ -42996,20 +44577,12 @@ function fillProgramDefaultArguments(
       aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
       fieldIndex = fieldIndex + 1;
     }
-    let initializerFilled = Option<ConstructorDeclaration>.none;
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let filled = copy initializer;
-        let body = copy filled.body;
-        fillArenaDefaultArguments(inout body, entries, calls);
-        filled.body = body;
-        initializerFilled = Option.some(filled);
-      }
-      none => {}
-    }
-    match (initializerFilled) {
-      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
-      none => {}
+    let constructorIndex: usize = 0;
+    while (constructorIndex < aggregate.constructors.length) {
+      let body = copy aggregate.constructors[constructorIndex].body;
+      fillArenaDefaultArguments(inout body, entries, calls);
+      aggregate.constructors[constructorIndex].body = body;
+      constructorIndex = constructorIndex + 1;
     }
     let methodIndex: usize = 0;
     while (methodIndex < aggregate.methods.length) {
@@ -43347,12 +44920,9 @@ function closeGenericBodyStructDemands(
         const methodLast = bodyLastOffset(method.body);
         if (methodLast > last) last = methodLast;
       }
-      match (in aggregate.constructorDeclaration) {
-        some(declaration) => {
-          const constructorLast = bodyLastOffset(declaration.body);
-          if (constructorLast > last) last = constructorLast;
-        }
-        none => {}
+      for (const declaration of aggregate.constructors) {
+        const constructorLast = bodyLastOffset(declaration.body);
+        if (constructorLast > last) last = constructorLast;
       }
       match (in aggregate.deinitializer) {
         some(declaration) => {
@@ -43396,9 +44966,10 @@ function genericDemandError(
   in arguments: Array<String>
 ): ModuleResolveError {
   let message = TextBuffer();
+  const sourceName = overloadSourceName(callableName);
   message.append(error.message);
   message.append(" (in specialization ");
-  message.append(callableName);
+  message.append(sourceName);
   message.append("<");
   let index: usize = 0;
   while (index < parameters.length && index < arguments.length) {
@@ -43416,8 +44987,14 @@ function genericDemandError(
 
 // A source diagnostic as the lowering phase reports one.
 function genericDemandMessage(in error: ModuleResolveError): String {
-  if (error.code.byteLength > 0) return `${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`;
-  return `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
+  let message = TextBuffer();
+  if (error.code.byteLength > 0) message.append(`${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`);
+  else message.append(`${error.path}:${error.line}:${error.column}: error: ${error.message}`);
+  for (const note of error.notes) {
+    message.append(`\n${note.path}:${note.line}:${note.column}: note: ${note.message}`);
+  }
+  if (error.help.byteLength > 0) message.append(`\nhelp: ${error.help}`);
+  return message.finish();
 }
 
 // A demand's type arguments, spelled where the generic is declared: a type
@@ -43497,9 +45074,8 @@ function derivedJsonStructProblem(
   const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
   for (const aggregate of parsed[location.moduleIndex].program.aggregates) {
     if (aggregate.name != symbol.name) continue;
-    match (in aggregate.constructorDeclaration) {
-      some(_) => return `cannot derive JSON for "${display}" because it defines a constructor`;
-      none => {}
+    if (aggregate.constructors.length > 0) {
+      return `cannot derive JSON for "${display}" because it defines a constructor`;
     }
     match (in aggregate.deinitializer) {
       some(_) => return `cannot derive JSON for "${display}" because it defines deinit`;
@@ -43605,16 +45181,13 @@ function validateGenericDemandExpressions(
         use.ownerModuleIndex, aggregate, ownerType, use.typeParameters, ownerArguments);
       match (lifecycle) {
         success(lifecycleEvidence) => {
-          match (in aggregate.constructorDeclaration) {
-            some(initializer) => {
-              const copies = attempt requireNativeInstanceCopies(parsed[use.ownerModuleIndex].path, graph,
-                use.ownerModuleIndex, initializer.body, lifecycleEvidence);
-              match (copies) {
-                success => {}
-                failure(error) => throw genericDemandError(error, aggregate.name, use.typeParameters, use.typeArguments);
-              }
+          for (const initializer of aggregate.constructors) {
+            const copies = attempt requireNativeInstanceCopies(parsed[use.ownerModuleIndex].path, graph,
+              use.ownerModuleIndex, initializer.body, lifecycleEvidence);
+            match (copies) {
+              success => {}
+              failure(error) => throw genericDemandError(error, aggregate.name, use.typeParameters, use.typeArguments);
             }
-            none => {}
           }
           match (in aggregate.deinitializer) {
             some(deinitializer) => {
@@ -43758,6 +45331,18 @@ function validateGenericDemandExpressions(
 export function checkGenericDemandInstances(
   in parsed: Array<ParsedModule>, in graph: ModuleGraph
 ): void throws ModuleResolveError {
+  if (programsDeclareOverloads(parsed)) {
+    let named = copy parsed;
+    nameOverloadDeclarations(inout named, graph);
+    try checkNamedGenericDemandInstances(named, graph);
+    return;
+  }
+  try checkNamedGenericDemandInstances(parsed, graph);
+}
+
+function checkNamedGenericDemandInstances(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph
+): void throws ModuleResolveError {
   let instances = LoweredGenericInstanceEvidence({
     functions: Array<ModuleSemanticEvidence>(),
     methods: Array<ModuleSemanticEvidence>(),
@@ -43777,7 +45362,21 @@ export function checkGenericDemandInstances(
   try validateGenericDemandExpressions(parsed, graph, demands, inout instances);
 }
 
+// Lowering finds functions by name, so the members of an overload set take
+// their emitted names first (nameOverloadDeclarations). A program without one
+// is lowered as checked.
 function lowerCheckedModules(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph, includeTests: boolean
+): LoweredProgram throws String {
+  if (programsDeclareOverloads(parsed)) {
+    let named = copy parsed;
+    nameOverloadDeclarations(inout named, graph);
+    return try lowerNamedCheckedModules(named, graph, includeTests);
+  }
+  return try lowerNamedCheckedModules(parsed, graph, includeTests);
+}
+
+function lowerNamedCheckedModules(
   in parsed: Array<ParsedModule>, in graph: ModuleGraph, includeTests: boolean
 ): LoweredProgram throws String {
   const demandsOutcome = attempt collectGenericDemands(parsed, graph);
@@ -43882,12 +45481,14 @@ function lowerModulesIncludingTests(
   // once, preserving first-declaration order; local imports still take
   // precedence when each module extends its own lowering table.
   const graphObjectiveCTypes = try graphObjectiveCTypesForLowering(graph);
+  const typeSymbols = graphTypeSymbols(graph);
   let traits = Array<LoweredTrait>();
   for (const moduleIndex of graph.dependencyOrder) {
     const importedTypesOutcome = attempt importedTypesForModule(
       parsed[moduleIndex].program,
       graph,
       graphObjectiveCTypes,
+      typeSymbols,
       structs,
       enums,
       genericStructUses,
@@ -44047,6 +45648,7 @@ function lowerModulesIncludingTests(
       parsed[genericOwnerModuleIndex].program,
       graph,
       graphObjectiveCTypes,
+      typeSymbols,
       structs,
       enums,
       genericStructUses,
@@ -44119,9 +45721,7 @@ function lowerModulesIncludingTests(
           `${parsed[genericOwnerModuleIndex].path}: ${message}`;
       }
     }
-    // Deferred instances hold their owner module's raw expressions and embedded files too.
-    try appendRawExpressionHelpers(parsed[genericOwnerModuleIndex].program, importedTypes,
-      parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex, firstDeferred, inout functions);
+    // Deferred instances hold their owner module's embedded files too.
     try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
       firstDeferred, inout functions, inout embeddedBytes, inout constants);
   }
@@ -44142,6 +45742,7 @@ function lowerModulesIncludingTests(
       parsed[genericOwnerModuleIndex].program,
       graph,
       graphObjectiveCTypes,
+      typeSymbols,
       structs,
       enums,
       genericStructUses,
@@ -44212,17 +45813,18 @@ function lowerModulesIncludingTests(
           `${parsed[genericOwnerModuleIndex].path}: ${message}`;
       }
     }
-    try appendRawExpressionHelpers(parsed[genericOwnerModuleIndex].program, importedTypes,
-      parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex, firstDeferred, inout functions);
     try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
       firstDeferred, inout functions, inout embeddedBytes, inout constants);
   }
   try rewriteCheckedCallTargets(parsed, graph, nativeCExportNames, inout functions, inout structs);
   rewriteNativeCExportCallTargets(inout functions);
+  const classBodies = appendClassBodiesForPasses(structs, inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
   markUnconvertedTraitInstanceChecks(inout functions);
+  try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
+  appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({
     traits,
     foreignHeaders,

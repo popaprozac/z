@@ -1,5 +1,6 @@
 import console from "std/console";
 import { TaskControl, TaskScope } from "std/async";
+import { Channel, Sender } from "std/channel";
 import { thread } from "std/thread";
 import { delay } from "std/time";
 
@@ -18,6 +19,18 @@ async function announce(value: i32, wait: u64): void {
 
 function submit(updates: TaskScope, value: i32, wait: u64): boolean {
   const control: TaskControl = updates.schedule(thread.main, async move (): void => await announce(value, wait));
+  return control.accepted;
+}
+
+// Tells `started` once it runs, so the caller can wait for that instead of
+// guessing how long the executor takes to get to it.
+function submitStarted(updates: TaskScope, value: i32, started: Sender<i32>, wait: u64): boolean {
+  const control: TaskControl = updates.schedule(thread.main, async move (): void => {
+    console.log(`operation ${value} started`);
+    const told = attempt await started.send(value);
+    await delay(wait);
+    console.log(`operation ${value} finished`);
+  });
   return control.accepted;
 }
 
@@ -69,10 +82,11 @@ async function leaves(early: boolean): i32 {
 }
 
 async function raises(): i32 throws Failure {
+  const { sender, receiver } = Channel<i32>.bounded(1);
   async scope updates {
-    const accepted = submit(updates, 7, 5000);
+    const accepted = submitStarted(updates, 7, move sender, 5000);
     // The operation starts, then the throw cancels it.
-    await delay(1);
+    const started = await receiver.receive();
     if (accepted) throw Failure.broken;
     console.log("raises body should not continue");
   }
@@ -141,9 +155,9 @@ async function fromWorker(): boolean {
   return accepted;
 }
 
-async function long(): i32 {
+async function long(started: Sender<i32>): i32 {
   async scope updates {
-    const accepted = submit(updates, 50, 5000);
+    const accepted = submitStarted(updates, 50, move started, 5000);
     console.log(`long accepted ${accepted}`);
     await delay(5000);
     console.log("long body should not finish");
@@ -173,8 +187,10 @@ async function main(): i32 {
   console.log(`nests ${nested}`);
   const submitted = await fromWorker();
   console.log(`worker submitted ${submitted}`);
-  const pending = task long();
-  await delay(20);
+  const { sender, receiver } = Channel<i32>.bounded(1);
+  const pending = task long(move sender);
+  // Cancel once operation 50 runs.
+  const running = await receiver.receive();
   await pending.cancel();
   console.log("cancelled");
   return 0;

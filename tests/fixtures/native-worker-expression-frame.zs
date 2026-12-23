@@ -11,13 +11,16 @@ async function report(base: i32): i32 {
   return base + 1;
 }
 
+@thread(main)
+async function next(value: i32): i32 {
+  return value + 1;
+}
+
 async function main(): i32 {
   const worker = thread.spawn(async () => await report(5));
   const value = await worker;
   console.log(`joined ${value}`);
-  const job = task on thread.main: i32 {
-    select value + 1;
-  };
+  const job = task next(value);
   const jobValue = await job;
   console.log(`job ${jobValue}`);
   return 0;

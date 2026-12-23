@@ -166,12 +166,14 @@ Z sema and native backends
 The first adapter seam is now executable. The real Clang header producer can
 frame functions, scalar typedefs, nominal enum types, typed native constants,
 record layouts/fields, and the first Objective-C declaration graph as a
-versioned `ZFDCL` raw-declaration stream. Version 15 carries scalar
+versioned `ZFDCL` raw-declaration stream. Version 18 carries scalar
 alias/underlying identity, enum identity/underlying type and flag-enum status,
 constant identity/type, record identity/layout, canonical C record identity
 across typedef aliases, field order/types, function names, namespaces,
 overloads, native type
-spellings, parameters, source locations, executor affinity, availability,
+spellings, parameters (each also spelled with its typedefs resolved when that
+differs, and a function-pointer parameter's whole signature resolved), source
+locations, executor affinity, availability,
 Objective-C interfaces, protocols, inherited protocol names, methods,
 method-parameter `id<Protocol>` qualifiers, async projection indices, and
 interface properties with getter/setter, ownership, protocol qualifiers,
@@ -205,15 +207,95 @@ The same producer/decoder seam is now exposed across standalone processes.
 Stage 0's internal command and the `z-foreign-adapter` executable share one
 header-addressed producer. The self-emitted native driver finds the adjacent
 `.zd`, prefers an adapter packaged beside its own executable and otherwise
-invokes one from `PATH`, decodes its project-local
-`.z-cache/foreign` artifact, and performs contract normalization itself without
-relying on a TypeScript representation. Driver identities include module,
+invokes one from `PATH`, decodes its artifact from the project's
+`.z-cache/foreign` or a machine-wide cache, and performs contract normalization itself without
+relying on a TypeScript representation. The driver passes the adapter the
+include directories, preprocessor definitions, and deployment target it
+resolved from `z.json`, including the matching `platforms` entries and
+`pkgConfig` results; the adapter does not read `z.json` itself. Driver identities include module,
 header, contract, include directories, and target settings. Adapter metadata
 hashes Clang's complete preprocessed header view plus the contract; a hit skips
 AST production, while a direct or transitive header change regenerates the
-stream. Decoding untrusted declarations is still not equivalent to validated
-FIIR. The versioned stream projects only declaration categories this native
-tier can represent, so unrelated declarations do not poison a supported import.
+stream. After each adapter run the driver writes a `.stamp` beside the
+artifact: the import's module name; the toolchain selection, which is `PATH`,
+`DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, the first `clang` on `PATH` and, on
+macOS, the `xcode-select` link; the adapter it ran; and the modification time,
+size, and inode of every path the adapter recorded in `.deps`, which covers
+every header Clang read, the contract, and the adapter itself. While those
+still match, later runs, `z lsp` checks included, reuse the artifact without
+starting the adapter. A run during which a recorded input was modified writes
+no usable stamp, so the next run starts the adapter again. A new header that
+would shadow a recorded one earlier on the include path is not detected, as
+with make-style depfiles; on Windows the adapter always runs.
+
+An import whose recorded inputs, other than its `.zd`, all lie outside the
+project and outside the importing module's directory is also shared between
+projects through a machine-wide cache: `$Z_CACHE_DIR/foreign`, else
+`~/Library/Caches/z/foreign` on macOS and `$XDG_CACHE_HOME/z/foreign` or
+`~/.cache/z/foreign` elsewhere. `Z_CACHE_DIR=off` turns it off, and Windows
+has none. Each entry is a directory named by the SHA-256 of the header, the
+file it names in an include directory, if any, the `.zd`'s text, if any, the
+include directories, definitions, target, and architecture, and the stamp's
+module, toolchain, and adapter lines. It holds `contract.zfdcl` and its
+`.deps`, `.meta`, and `.stamp`; the entry's `.deps` leaves out the `.zd` and
+the adapter.
+
+Every project reads the entry in place. Under the import's identity it keeps
+only `.entry`, the entry's name; `.deps`, the entry's with the adapter and the
+project's own `.zd` added, which the run and build caches read; and the
+`.stamp` of those. The driver compares the entry's own `.stamp` after reading
+its contract, so an entry deleted or replaced meanwhile is never used: the
+import is loaded again, from the entry there now or by running the adapter. It
+is tried three times, the last without the machine-wide cache. A project
+artifact that goes before it is read is handled the same way.
+
+An entry's stamp identifies the adapter by the SHA-256 of its contents rather
+than by its modification time, size, and inode, so one built again with the
+same bytes, or installed elsewhere, uses the same entries. The hash is kept in
+the machine-wide cache as `<SHA-256 of the adapter's path>.adapter`, with the
+adapter's file stamp, and taken again only when that changes. An adapter found
+through `PATH` is not hashed; it is recorded like any other input.
+
+The adapter searches the importing module's directory first, and an entry does
+not name it, so an entry is not used while that directory holds a file an
+include of a recorded input would find instead, such as `sys/types.h` or
+`Foundation/NSString.h`. Without an entry to use, the adapter writes to a new
+directory in the machine-wide cache, which is then renamed into place. An
+entry another run published first stays while it is current, and a stale one is
+replaced. An artifact that turns out to have read something in the project or
+the module's directory is moved to the project instead.
+
+The directory can be deleted at any time, at the cost of one adapter run for
+each entry still in use: the first project to need an entry publishes it for
+the others.
+
+Both caches evict stale artifacts. After a load that started the
+adapter, and at most once a day for each cache directory, timed by its
+`.evicted` file, the driver removes:
+
+- machine-wide entries whose `.stamp` records a file that is gone or has
+  changed, such as the selected `clang` or a header, or the contents of an
+  adapter that is no longer installed. An adapter counts as installed while an
+  `.adapter` file has its hash and the path it was at still exists; a new
+  build at that path replaces the hash when it first runs. So compilers with
+  different adapters keep each other's entries. An `.adapter` file goes with
+  its path.
+- project artifacts with such a stamp or with none, unless they were written
+  within the last hour, since another run may still be producing them.
+- project copies of a contract that a current machine-wide entry also holds.
+- the adapter's `shared/*.json` copies whose key no artifact's `.meta` names.
+- from both caches, directories an interrupted run left behind, named
+  `.staged-*` or `.stale-*`, once they are an hour old.
+
+A stamp in a format the driver cannot parse is left alone, as is any file or
+directory the caches do not write. A failed removal never fails the command.
+Runs that start no adapter evict nothing, and neither does `z lsp`. On Windows
+only the `shared` copies are removed. Entries still current are kept however
+long ago they were used.
+
+Decoding untrusted declarations is still not equivalent to validated FIIR. The
+versioned stream projects only declaration categories this native tier can
+represent, so unrelated declarations do not poison a supported import.
 Function records retain their exact native type spellings; a missing
 adapter/contract, a `.zd` declaration that depends on an omitted type category,
 or any unsupported contract fact still rejects the import during normalization.
@@ -357,7 +439,7 @@ selective and namespace calls without exposing producer records to lowering.
    frame storage;
 4. expand block/callback adapters with threading and callback-to-async
    synthesis;
-5. add cross-process locking and eviction to the implemented target-aware
+5. add cross-process locking to the implemented target-aware
    foreign artifact cache, then add richer records, callbacks, Objective-C
    declarations, interfaces, and protocols without
    weakening its fail-closed boundary;

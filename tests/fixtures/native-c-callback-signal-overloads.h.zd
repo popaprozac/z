@@ -1,0 +1,27 @@
+declare module "native-c-callback-signal-overloads.h" {
+  export function z_so_button(): _ { borrowed; }
+  export function z_so_window(): _ { borrowed; }
+  export function z_so_button_id(in button: _): _;
+  export function z_so_window_id(in window: _): _;
+  export function z_so_signal_connect(in instance: ZSoButton, detailed_signal: "clicked", move handler: _, data: _, destroy_data: _, flags: _): _ {
+    callback handler {
+      context data;
+      deinit destroy_data;
+      thread caller;
+      invoked repeatedly;
+      type (in button: ZSoButton, data: _) => void;
+    }
+  }
+  export function z_so_signal_connect(in instance: ZSoWindow, detailed_signal: "close-request", move handler: _, data: _, destroy_data: _, flags: _): _ {
+    callback handler {
+      context data;
+      deinit destroy_data;
+      thread caller;
+      invoked repeatedly;
+      type (in window: ZSoWindow, data: _) => z_so_boolean;
+    }
+  }
+  export function z_so_emit_clicked(): _;
+  export function z_so_emit_close_request(): _;
+  export function z_so_disconnect_all(): _;
+}

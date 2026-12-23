@@ -2,7 +2,8 @@ import native from "objc-optional-overrides.h";
 import { thread } from "std/thread";
 import objc from "std/objc";
 
-function readDropValue(in info: native.ZDropInfo): i32 on thread.main {
+@thread(main)
+function readDropValue(in info: native.ZDropInfo): i32 {
   if (info.value < 0) return -1;
   let total = 0;
   let index = 0;
@@ -16,7 +17,8 @@ function readDropValue(in info: native.ZDropInfo): i32 on thread.main {
   return info.value;
 }
 
-class Destination extends native.ZCallbackDestination on thread.main {
+@thread(main)
+class Destination extends native.ZCallbackDestination {
   constructor() { super.init(); }
 
   override function accept(in info: native.ZDropInfo): i32 as "acceptInfo:" {
@@ -64,7 +66,8 @@ class Destination extends native.ZCallbackDestination on thread.main {
   }
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   native.z_callback_prepare();
   const target = new Destination();
   if (native.z_callback_dispatch(target) != 42) return 1;

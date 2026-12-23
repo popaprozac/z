@@ -14,7 +14,9 @@ Bare `bun test` uses the same 60-second default budget through the Bun test
 preload configured in `bunfig.toml`. Focused tests may declare tighter budgets,
 while the tier runner supplies its explicit 60- or 120-second default through
 the environment. This keeps toolchain-heavy tests deterministic under
-full-suite contention without changing the tier boundaries.
+full-suite contention without changing the tier boundaries. The preload also
+sets `Z_CACHE_DIR` to a temporary directory for the run, so drivers the tests
+start never read or write the user's machine-wide header cache.
 
 `bun run test` records each file's duration in `.z-cache/test-timings.json`.
 With `--parallel=N`, the next run starts the slowest files first, so the
@@ -26,9 +28,11 @@ Run one tier while developing:
 |---|---|
 | `bun run test:language` | Core syntax, semantics, ownership, collections, generators, errors, standard modules, documentation links, and editor smoke tests |
 | `bun run test:native-interop` | C ABI export, C/C++ imports, `.zd`, callbacks, `unsafe`, and `raw` |
-| `bun run test:objc-interop` | Objective-C, AppKit, application pressure tests, ARC, and callback lifetimes |
+| `bun run test:objc-interop` | Objective-C imports, AppKit, application pressure tests, ARC, and callback, adapter, and string lifetimes |
+| `bun run test:objc-subclasses` | Native Objective-C subclasses, optional overrides, selector contracts and execution, header composition, and Objective-C storage in async frames |
 | `bun run test:swift-interop` | Generated Objective-C/C++ Swift interfaces, task projection, and current ABI boundaries |
-| `bun run test:self-hosting` | Native lexer, parser, resolver, semantic evidence, emission, fixed point, and standalone driver |
+| `bun run test:self-hosting` | Native lexer, parser, resolver, semantic evidence, emission, and fixed point |
+| `bun run test:native-execution` | Standalone native driver and its Stage 0 parity runs, and programs built by the native emitter: async yield frames, channels, cleanup, and symbol hygiene |
 | `bun run test:async` | Async expressions, tasks, cancellation, executor placement, native threads, and ownership across suspension |
 
 The tier manifest lives in `scripts/test-tiers.ts`. Run `bun run test:tiers`
@@ -148,26 +152,28 @@ values are not implicitly converted; comparing `u32` and `i32` bindings still
 requires an explicit numeric conversion. Failure messages preserve the full
 signed or unsigned value, including 64-bit bounds.
 
-A test that uses main-thread code says so with `on thread.main`:
+A test that uses main-thread code says so with `@thread(main)`:
 
 ```z
 import { expect } from "std/test";
 
-function greeting(): String on thread.main {
+@thread(main)
+function greeting(): String {
   return "hello";
 }
 
-test "the greeting" on thread.main {
+@thread(main)
+test "the greeting" {
   const text = greeting();
   expect(text).toEqual("hello");
 }
 ```
 
-Its body is then main-thread code, like a function declared `on thread.main`,
+Its body is then main-thread code, like a `@thread(main)` function,
 so it may construct main-thread classes and call main-thread functions and
 callables. Without it, such a call is rejected (`Z0711`). The runner calls
-every test on the process main thread. `on thread.main` is the only executor
-a test accepts, and only the native compiler parses it; frozen Stage 0 does
+every test on the process main thread. `main` is the only thread a test
+accepts, and only the native compiler parses it; frozen Stage 0 does
 not.
 
 Expectation failures preserve deterministic cleanup, return an internal owned

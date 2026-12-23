@@ -140,8 +140,12 @@ test("does not emit ARC release adapters for executor-bound value structs", () =
   try {
     const source = `
       import { thread } from "std/thread";
-      struct Metadata on thread.main { title: String; }
-      async function main(): i32 on thread.main {
+
+      @thread(main)
+      struct Metadata { title: String; }
+
+      @thread(main)
+      async function main(): i32 {
         const metadata = Metadata({ title: "application" });
         const worker = thread.spawn(move (): i32 => 42);
         const result = await worker;
@@ -663,11 +667,13 @@ test("rejects a Mutex payload that cannot be destroyed on a worker", () => {
     import { Mutex } from "std/sync";
     import { thread } from "std/thread";
 
-    class WindowState on thread.main {
+    @thread(main)
+    class WindowState {
       value: i32;
     }
 
-    async function main(): i32 on thread.main {
+    @thread(main)
+    async function main(): i32 {
       const state = Mutex(new WindowState({ value: 42 }));
       const worker = thread.spawn(
         move (): i32 => state.withLock(
@@ -714,42 +720,42 @@ test("checks thread-any deinitializers without weakening ownership or isolation"
     import { thread } from "std/thread";`;
   const cases = [
     { source: `struct Inner { deinit {} }
-        struct Owner { field: Inner; deinit on thread.any {} }`, error: /cannot be destroyed on an arbitrary thread/ },
+        struct Owner { field: Inner; @thread(any) deinit {} }`, error: /cannot be destroyed on an arbitrary thread/ },
     { source: `struct Inner { deinit {} }
-        struct Owner { field: Mutex<Inner>; deinit on thread.any {} }`, error: /cannot be destroyed on an arbitrary thread/ },
-    { source: `class UI on thread.main { value: i32; }
-        struct Owner { field: UI; deinit on thread.any {} }`, error: /cannot be destroyed on an arbitrary thread|executor-bound/ },
-    { source: `class UI on thread.main { deinit on thread.any {} }`, error: /executor-bound/ },
-    { source: `class UI { value: i32 on thread.main; deinit on thread.any {} }`, error: /cannot be destroyed on an arbitrary thread|executor-bound/ },
-    { source: `function update(): void on thread.main {}
-        struct Owner { deinit on thread.any { update(); } }`, error: /requires thread.main/ },
-    { source: `struct Owner { deinit on thread.main {} }`, error: /must be.*on thread.any/ },
-    { source: `struct Owner { deinit on fake.any {} }`, error: /thread.any capability/ },
-    { source: `struct Owner { value: i32; deinit on thread.any {} }
+        struct Owner { field: Mutex<Inner>; @thread(any) deinit {} }`, error: /cannot be destroyed on an arbitrary thread/ },
+    { source: `@thread(main)\nclass UI { value: i32; }
+        struct Owner { field: UI; @thread(any) deinit {} }`, error: /cannot be destroyed on an arbitrary thread|executor-bound/ },
+    { source: `@thread(main)\nclass UI { @thread(any) deinit {} }`, error: /executor-bound/ },
+    { source: `class UI { @thread(main) value: i32; @thread(any) deinit {} }`, error: /cannot be destroyed on an arbitrary thread|executor-bound/ },
+    { source: `@thread(main)\nfunction update(): void {}
+        struct Owner { @thread(any) deinit { update(); } }`, error: /requires thread.main/ },
+    { source: `struct Owner { @thread(main) deinit {} }`, error: /runs anywhere only as `@thread\(any\) deinit`/ },
+    { source: `struct Owner { value: i32; @thread(any) deinit {} }
         function consume(value: Owner): void {}
         function check(): void { const value = Owner({value: 1}); consume(move value); consume(move value); }`, error: /moved value|after.*mov/ },
-    { source: `class State { value: i32; deinit on thread.any {} }
+    { source: `class State { value: i32; @thread(any) deinit {} }
         async function check(): i32 { const state = new State({value: 1});
           const worker = thread.spawn(move (): i32 => state.value); return await worker; }`, error: /readonly|transfer/ },
   ];
   for (const [index, entry] of cases.entries()) {
     assert.match(diagnostics(`${prelude}\n${entry.source}`, `/tmp/z-thread-any-deinit-${index}.zs`)[0]?.message ?? "", entry.error);
   }
-  assert.match(diagnostics(`struct Owner { deinit on thread.any {} }`, "/tmp/z-deinit-no-import.zs")[0]?.message ?? "", /thread.any capability/);
+  // The attribute names no import.
+  assert.deepEqual(diagnostics(`struct Owner { @thread(any) deinit {} }`, "/tmp/z-deinit-no-import.zs"), []);
   assert.match(diagnostics(`${prelude}
     struct Local { deinit {} }
-    struct Parcel<T> { value: T; deinit on thread.any {} }
+    struct Parcel<T> { value: T; @thread(any) deinit {} }
     function main(): i32 { const item = Parcel<Local>({value: Local()}); return 0; }
   `, "/tmp/z-generic-deinit-invalid.zs")[0]?.message ?? "", /cannot be destroyed on an arbitrary thread/);
 });
 
 test("surfaces the checked deinitializer contract in editor hover", () => {
   const source = `import { thread } from "std/thread";
-    struct Resource { value: i32; deinit on thread.any {} }`;
+    struct Resource { value: i32; @thread(any) deinit {} }`;
   assert.match(hover(source, "/tmp/z-deinit-hover.zs", source.indexOf("deinit") + 2)?.contents.value ?? "",
-    /deinit on thread.any[\s\S]*final owner[\s\S]*nested field cleanup/);
+    /@thread\(any\) deinit[\s\S]*final owner[\s\S]*nested field cleanup/);
   const tokens = decodeSemanticTokens(semanticTokens(source, "/tmp/z-deinit-hover.zs").data);
-  for (const [word, kind] of [["deinit", "keyword"], ["on", "keyword"], ["thread", "namespace"], ["any", "property"]]) {
+  for (const [word, kind] of [["deinit", "keyword"], ["thread", "modifier"], ["any", "property"]]) {
     const position = positionForOffset(source, source.lastIndexOf(word));
     assert.ok(tokens.some(token => token.line === position.line && token.character === position.character
       && token.length === word!.length && semanticTokenTypes[token.type] === kind), `missing ${word} ${kind}`);
@@ -781,7 +787,9 @@ test("shares mixed-affinity class identity while isolating selected members", ()
       class Application {
         readonly name: String;
         readonly state: Mutex<State>;
-        windowId: i32 on thread.main;
+
+        @thread(main)
+        windowId: i32;
 
         function count(): i32 {
           return this.state.withLock(
@@ -789,12 +797,14 @@ test("shares mixed-affinity class identity while isolating selected members", ()
           );
         }
 
-        function windowValue(): i32 on thread.main {
+        @thread(main)
+        function windowValue(): i32 {
           return this.windowId;
         }
       }
 
-      async function main(): i32 on thread.main {
+      @thread(main)
+      async function main(): i32 {
         const app = new Application({
           name: "Z",
           state: Mutex(State({ count: 42 })),
@@ -829,7 +839,7 @@ test("shares mixed-affinity class identity while isolating selected members", ()
       file,
       source.indexOf("windowId:") + 1,
     )?.contents.value ?? "";
-    assert.match(windowHover, /windowId: i32 on thread\.main/);
+    assert.match(windowHover, /@thread\(main\) windowId: i32/);
     const windowUseHover = hover(
       source,
       file,
@@ -838,11 +848,12 @@ test("shares mixed-affinity class identity while isolating selected members", ()
     assert.match(windowUseHover, /executor-isolated to thread\.main/);
 
     const incompleteAffinity = source.replace(
-      "windowId: i32 on thread.main;",
-      "windowId: i32 on thread.ma;",
+      /@thread\(main\)(\n\s*windowId: i32;)/,
+      "@thread(ma)$1",
     );
-    const affinityOffset = incompleteAffinity.indexOf("thread.ma")
-      + "thread.ma".length;
+    assert.notEqual(incompleteAffinity, source);
+    const affinityOffset = incompleteAffinity.indexOf("@thread(ma)")
+      + "@thread(ma".length;
     assert.equal(
       completions(incompleteAffinity, file, affinityOffset)
         .find((item) => item.label === "main")?.kind,
@@ -883,7 +894,9 @@ test("transports executor-bound ARC handles through value aggregates", () => {
 
       class Application {
         readonly state: Mutex<State>;
-        windowId: i32 on thread.main;
+
+        @thread(main)
+        windowId: i32;
 
         function count(): i32 {
           return this.state.withLock(
@@ -891,7 +904,8 @@ test("transports executor-bound ARC handles through value aggregates", () => {
           );
         }
 
-        function windowValue(): i32 on thread.main {
+        @thread(main)
+        function windowValue(): i32 {
           return this.windowId;
         }
       }
@@ -926,7 +940,8 @@ test("transports executor-bound ARC handles through value aggregates", () => {
         return context.application.count() - expected(in context.request);
       }
 
-      async function main(): i32 on thread.main {
+      @thread(main)
+      async function main(): i32 {
         const application = new Application({
           state: Mutex(State({ count: 42 })),
           windowId: 7,
@@ -985,7 +1000,8 @@ test("transports executor-bound ARC handles through value aggregates", () => {
       import { thread } from "std/thread";
 
       struct MainValue {
-        value: i32 on thread.main;
+        @thread(main)
+        value: i32;
       }
 
       struct Envelope {

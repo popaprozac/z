@@ -5,26 +5,34 @@ import {
   activeTaskLoanConflict,
   addValueBinding,
   arenaBundleMoveIsAllowed,
+  arenaStoreMoveIsAllowed,
   expressionCopiesObjectiveCString,
   liveViewBindingForOwner,
-  setValueBindingOwnership,
+  markValueBindingMoved,
   taskLoansAreLive,
+  valueBindingMoveSite,
   valueBindingType,
   valueBindingInitialization,
   valueBindingIsBorrowed,
   valueBindingIsMatchBorrowed,
+  valueBindingIsOwnedViewBearing,
   valueBindingOwnership,
 } from "./semantic-flow-state.zs";
 import {
   isKnownMatchVariant,
   typeExpressionName,
 } from "./semantic-member-lookups.zs";
-import { substituteGenericType, typeMovesOnOwnedUse } from "./semantic-type-ownership.zs";
+import {
+  substituteGenericType,
+  typeMovesOnOwnedUse,
+  typeSupportsExplicitCopy,
+} from "./semantic-type-ownership.zs";
 import { typeSymbolLocation, transparentTypeName } from "./semantic-type-identities.zs";
 import { genericTypeShape, nativeFunctionSignature, stringStartsWith } from "./semantic-type-shapes.zs";
 import {
   ModuleResolveError,
   ModuleResolveErrorKind,
+  ModuleResolveNote,
   ModuleSymbolKind,
   ResolvedModule,
   codedModuleResolutionError,
@@ -48,6 +56,8 @@ export function identifierLookupName(in name: String): String {
 
 export function requireInitializedBinding(
   in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
   in tree: ExpressionTree,
   index: usize,
   in bindings: Array<NativeValueBinding>,
@@ -66,18 +76,62 @@ export function requireInitializedBinding(
       tree.nodes[index].column
     );
   }
-  const ownership = valueBindingOwnership(bindings, name);
-  if (ownership == NativeOwnershipState.available) return;
-  const message = ownership == NativeOwnershipState.moved
-    ? `use of moved value "${name}"`
-    : `value "${name}" may have moved on another control-flow path`;
-  throw moduleResolutionError(
+  if (valueBindingOwnership(bindings, name) == NativeOwnershipState.available) return;
+  throw movedValueError(
+    module, modules, moduleIndex, bindings, name, "use",
+    tree.nodes[index].line, tree.nodes[index].column, name.byteLength
+  );
+}
+
+// The `action` ("use" or "capture") of `name` at `line`:`column` after it
+// moved, or after it may have moved on another path, with a note at the move.
+export function movedValueError(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in name: String,
+  in action: String,
+  line: usize,
+  column: usize,
+  length: usize
+): ModuleResolveError {
+  const maybe = valueBindingOwnership(bindings, name) == NativeOwnershipState.maybeMoved;
+  const code = maybe ? "Z0202" : "Z0201";
+  const message = maybe
+    ? `value "${name}" may have been moved on another control-flow path`
+    : `${action} of moved value "${name}"`;
+  let error = codedModuleResolutionError(
     ModuleResolveErrorKind.typeMismatch,
+    code,
     module.path,
     message,
-    tree.nodes[index].line,
-    tree.nodes[index].column
+    line,
+    column,
+    length
   );
+  const site = valueBindingMoveSite(bindings, name);
+  if (site.line == 0) return error;
+  // Only a loop reaches its own move again.
+  const repeated = site.line == line && site.column == column;
+  error.notes.push(ModuleResolveNote({
+    path: copy module.path,
+    line: site.line,
+    column: site.column,
+    length: site.length,
+    message: repeated
+      ? `"${name}" was moved here in an earlier iteration`
+      : `"${name}" was moved here`,
+  }));
+  // `copy` is suggested only where it compiles.
+  let visiting = Array<String>();
+  const typeName = valueBindingType(bindings, name);
+  if (typeSupportsExplicitCopy(modules, moduleIndex, typeName, visiting)) {
+    error.help = repeated
+      ? "copy it here, so each iteration moves its own copy"
+      : "copy it at the earlier use, or copy it into a const before both";
+  }
+  return error;
 }
 
 export function requireInitializedOutputParameters(
@@ -122,6 +176,52 @@ export function expressionStorageRootName(
     }
   }
   return "";
+}
+
+// The node naming expressionStorageRootName's root: `index` itself when it
+// has none.
+export function expressionStorageRootNode(
+  in tree: ExpressionTree,
+  index: usize
+): usize {
+  const kind = tree.nodes[index].kind;
+  if (
+    (
+      kind == ExpressionKind.argumentReferenceExpression
+      || kind == ExpressionKind.memberExpression
+      || kind == ExpressionKind.indexExpression
+    )
+    && tree.nodes[index].children.length > 0
+  ) return expressionStorageRootNode(tree, tree.nodes[index].children[0]);
+  return index;
+}
+
+// `root`, the storage root of the expression at `index`, moved there.
+export function markExpressionRootMoved(
+  inout bindings: Array<NativeValueBinding>,
+  in root: String,
+  in tree: ExpressionTree,
+  index: usize
+): void {
+  const at = expressionStorageRootNode(tree, index);
+  markValueBindingMoved(inout bindings, root, tree.nodes[at].line, tree.nodes[at].column, root.byteLength);
+}
+
+// Plain member reads from a call or `new`: `make().box.n`. The checker lets
+// the first read through only from a class, which lives to the end of its
+// statement, so the path borrows as a named binding's path does.
+export function expressionIsTemporaryMemberPath(
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  let at = index;
+  if (tree.nodes[at].kind != ExpressionKind.memberExpression) return false;
+  while (tree.nodes[at].kind == ExpressionKind.memberExpression) {
+    if (tree.nodes[at].optionalAccess || tree.nodes[at].children.length != 1) return false;
+    at = tree.nodes[at].children[0];
+  }
+  return tree.nodes[at].kind == ExpressionKind.callExpression
+    || tree.nodes[at].kind == ExpressionKind.newExpression;
 }
 
 export function requireOwnedClosureEnvironment(
@@ -178,9 +278,12 @@ export function consumeOwnedExpressionNode(
     const receiverIndex = tree.nodes[index].children[0];
     const enumType = typeExpressionName(tree, receiverIndex);
     const variantName = identifierLookupName(tree.nodes[index].value);
+    // The destination may name the enum through an alias, as a bare
+    // `Option.none` returned as `type MaybeText = Option<String>` does.
+    const destinationType = transparentTypeName(modules, moduleIndex, typeName);
     if (
       isKnownMatchVariant(modules, moduleIndex, enumType, variantName)
-      || isKnownMatchVariant(modules, moduleIndex, typeName, variantName)
+      || isKnownMatchVariant(modules, moduleIndex, destinationType, variantName)
     ) return;
   }
   let consumesWholeReceiver = false;
@@ -249,12 +352,14 @@ export function consumeOwnedExpressionNode(
     (kind == ExpressionKind.memberExpression && !consumesWholeReceiver)
     || kind == ExpressionKind.indexExpression
   ) {
-    throw moduleResolutionError(
+    throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
+      "Z0204",
       module.path,
       "cannot move an ownership-bearing field or element out of its owner",
       tree.nodes[index].line,
-      tree.nodes[index].column
+      tree.nodes[index].column,
+      1
     );
   }
   const root = expressionStorageRootName(tree, index);
@@ -290,10 +395,17 @@ export function consumeOwnedExpressionNode(
   if (
     valueBindingIsBorrowed(bindings, root)
     && !arenaBundleMoveIsAllowed(bindings, tree.nodes[index].offset)
+    && !(
+      valueBindingIsOwnedViewBearing(bindings, root)
+      && arenaStoreMoveIsAllowed(bindings, tree.nodes[index].offset)
+    )
   ) {
-    const message = valueBindingIsMatchBorrowed(bindings, root)
-      ? `cannot move borrowed match binding "${root}"`
-      : `cannot move borrowed parameter "${root}"`;
+    let message = `cannot move borrowed parameter "${root}"`;
+    if (valueBindingIsMatchBorrowed(bindings, root)) {
+      message = `cannot move borrowed match binding "${root}"`;
+    } else if (valueBindingIsOwnedViewBearing(bindings, root)) {
+      message = `view-bearing value "${root}" can only move into the Arena that owns its views`;
+    }
     throw moduleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
@@ -302,7 +414,7 @@ export function consumeOwnedExpressionNode(
       tree.nodes[index].column
     );
   }
-  setValueBindingOwnership(inout bindings, root, NativeOwnershipState.moved);
+  markExpressionRootMoved(inout bindings, root, tree, index);
 }
 
 export function consumeOwnedExpressionSyntax(

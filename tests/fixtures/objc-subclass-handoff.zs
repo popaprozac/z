@@ -2,7 +2,8 @@ import native from "./objc-subclass.h";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class HandoffCounter extends native.ZSubclassFixture on thread.main {
+@thread(main)
+class HandoffCounter extends native.ZSubclassFixture {
   private total: i32;
   private label: String;
   private pending: native.ZSubclassStoredResource | null;
@@ -104,7 +105,8 @@ class HandoffCounter extends native.ZSubclassFixture on thread.main {
   }
 }
 
-function exercise(): i32 on thread.main {
+@thread(main)
+function exercise(): i32 {
   const counter = new HandoffCounter(40);
   const scenario = native.z_subclass_access_scenario();
   if (scenario == 1) return counter.afterHandoff();
@@ -125,7 +127,8 @@ function exercise(): i32 on thread.main {
   return objectSnapshots();
 }
 
-function objectSnapshots(): i32 on thread.main {
+@thread(main)
+function objectSnapshots(): i32 {
   const counter = new HandoffCounter(40);
   if (counter.fieldSnapshot() != 1) return 9;
   const sender: native.ZSubclassStoredResource = native.z_subclass_stored_resource(7);
@@ -152,7 +155,8 @@ function main(): i32 {
   return 0;
 }
 
-function publish(): void on thread.main {
+@thread(main)
+function publish(): void {
   const counter = new HandoffCounter(40);
   native.z_subclass_publish(counter);
 }

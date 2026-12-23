@@ -178,9 +178,15 @@ function nativeFunctionSignaturesCompatible(
               expectedSignature.errorType.byteLength == 0
               && actualSignature.errorType.byteLength > 0
             )
+            // Only the error effect may be added: a function that cannot fail
+            // widens to one that may, and lowering adapts it. An async
+            // generator returns its stream, not an awaited result to adapt.
+            || expectedSignature.asynchronous != actualSignature.asynchronous
             || (
-              expectedSignature.errorType.byteLength > 0
+              actualSignature.asynchronous
+              && expectedSignature.errorType.byteLength > 0
               && actualSignature.errorType.byteLength == 0
+              && stringStartsWith(actualSignature.returnType, "AsyncGenerator<")
             )
             || (
               expectedSignature.threadContract
@@ -208,7 +214,10 @@ function nativeFunctionSignaturesCompatible(
             expectedSignature.returnType,
             actualSignature.returnType
           )) return false;
-          if (expectedSignature.errorType.byteLength == 0) return true;
+          if (
+            expectedSignature.errorType.byteLength == 0
+            || actualSignature.errorType.byteLength == 0
+          ) return true;
           return equivalentTypes(
             modules,
             moduleIndex,
@@ -543,7 +552,7 @@ export function requireExpressionType(
     throw moduleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      `${implementorDisplay} is bound to thread.main, so it can become a ${traitDisplay} value only if ${traitDisplay} is declared on thread.main`,
+      `${implementorDisplay} is bound to thread.main, so it can become a ${traitDisplay} value only if ${traitDisplay} is marked \`@thread(main)\``,
       tree.nodes[index].line,
       tree.nodes[index].column
     );

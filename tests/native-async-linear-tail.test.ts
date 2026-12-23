@@ -290,16 +290,14 @@ test("composes native-thread joins independently of TaskScope and through main-b
       .replace("  const updates = new TaskScope();\n", "")
       .replace("  await updates.cancel();\n", "");
     const mainMethod = withoutScope.replace("thread as threads", "thread").replaceAll("threads.spawn", "thread.spawn")
-      .replace("async function startup(", "readonly class Reader {\nasync function startup(")
-      .replace("input: Message): Message throws Failure {\n  const before", "input: Message): Message throws Failure on thread.main {\n  const before")
+      .replace("async function startup(", "readonly class Reader {\n@thread(main)\nasync function startup(")
       .replace("\nfunction inspect(", "\n}\nfunction inspect(")
-      .replace("async function main(): i32 {", "async function main(): i32 on thread.main {\n  const reader = new Reader({});")
+      .replace("async function main(): i32 {", "@thread(main)\nasync function main(): i32 {\n  const reader = new Reader({});")
       .replaceAll("attempt await startup(", "attempt await reader.startup(");
     const mainHop = withoutScope.replace("thread as threads", "thread").replaceAll("threads.spawn", "thread.spawn")
-      .replace("async function startup(", "function publish(value: String): String on thread.main { return value; }\nasync function startup(")
-      .replace("async (): String => await listen()", "async (): String => await on thread.main publish(\"worker result\")")
-      .replace("input: Message): Message throws Failure {\n  const before", "input: Message): Message throws Failure on thread.main {\n  const before")
-      .replace("async function main(): i32 {", "async function main(): i32 on thread.main {");
+      .replace("async function startup(", "@thread(main)\nfunction publish(value: String): String { return value; }\n@thread(main)\nasync function startup(")
+      .replace("async (): String => await listen()", "async (): String => await publish(\"worker result\")")
+      .replace("async function main(): i32 {", "@thread(main)\nasync function main(): i32 {");
     const expected = "released parent\nreleased continuation\nreleased parent\n".repeat(2);
     for (const source of [withoutScope, mainMethod, ...(process.platform === "darwin" ? [mainHop] : [])]) {
       execute(compileToC(source, input), expected);
@@ -405,7 +403,9 @@ int main(void) {
     for (int early = 0; early <= 1; ++early) {
       for (int fail = 0; fail <= 1; ++fail) {
         for (int steps = 0; steps <= 40; ++steps) {
+          // Scheduling on a scope gives the runtime cross-thread executors.
           Z_AsyncExecutor executor = {0};
+          z_stage1_async_executor_init_external(&executor);
           createdScopes = releasedScopes = activeJobs = finishedJobs = guardDrops = messageDrops = errorDrops = 0;
           Z_AsyncInvocation parent = ${start}(NULL, &executor, early, fail,
             (Z_Message){ .text = Z_STRING_LITERAL("owned") });
@@ -430,6 +430,7 @@ int main(void) {
           }
           if (messageDrops != (steps == 0 ? 1 : 2) || errorDrops > fail) return 4;
           if (executor.head != NULL || executor.tail != NULL || executor.timers != NULL) return 5;
+          z_stage1_async_executor_destroy_external(&executor);
         }
       }
     }
@@ -461,6 +462,7 @@ static void native_callback(void) {
 }
 int main(void) {
   Z_AsyncExecutor executor = {0};
+  z_stage1_async_executor_init_external(&executor);
   scope = z_stage1_task_scope_new(&executor);
   boundaryHook = native_callback;
   z_stage1_current_executor = &executor;
@@ -473,6 +475,7 @@ int main(void) {
   Z_TaskControl_release(direct); Z_TaskControl_release(callbackControl);
   if (scope->refcount != 1 || executor.head != NULL || executor.timers != NULL) return 4;
   Z_TaskScope_release(scope);
+  z_stage1_async_executor_destroy_external(&executor);
   return 0;
 }`);
 }, 240_000);
@@ -626,6 +629,327 @@ int main(void) {
   assert.equal(output.match(/after cancel/g)?.length, 2);
 }, 240_000);
 
+test("frees each TaskScope job as it finishes, though nothing joins the scope", () => {
+  execute(`#define main z_fixture_main\n${emitScopeJoin()}\n#undef main
+static int finished, released;
+static void test_poll(Z_AsyncTask *task) { ++finished; task->completed = true; }
+static void test_destroy(Z_AsyncTask *task) { if (!task->completed) abort(); free(task); }
+static void test_release(void *context) { if (context != &released) abort(); ++released; }
+static Z_AsyncInvocation test_start(void *context, Z_AsyncExecutor *executor) {
+  if (context != &released) abort();
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = test_poll; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = test_destroy };
+}
+// Submitted from inside the scope's executor, a job waits in its queue.
+static Z_TaskControl *submit(Z_TaskScope *scope, Z_AsyncExecutor *executor) {
+  z_stage1_current_executor = executor;
+  Z_TaskControl *control = z_stage1_task_scope_spawn_async(scope, test_start, &released, test_release);
+  z_stage1_current_executor = NULL;
+  return control;
+}
+int main(void) {
+  Z_AsyncExecutor executor = {0};
+  Z_TaskScope *scope = z_stage1_task_scope_new(&executor);
+  // One control kept past its job's end; the others dropped before theirs.
+  Z_TaskControl *held = submit(scope, &executor);
+  for (int i = 0; i < 1000; ++i) Z_TaskControl_release(submit(scope, &executor));
+  if (scope->pending != 1001 || scope->jobs == NULL) return 1;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (finished != 1001 || released != 1001 || scope->pending != 0 || scope->closing || scope->jobs != NULL) return 2;
+  if (held->job != NULL || z_stage1_task_control_request_cancel(held) || held->cancellation_requested) return 3;
+  // A job another thread pins as it retires stays listed until that pin goes.
+  Z_TaskControl *pinned = submit(scope, &executor);
+  Z_TaskScopeJob *job = pinned->job;
+  z_stage1_task_scope_lock(scope);
+  job->pins += 1;
+  z_stage1_task_scope_unlock(scope);
+  while (z_stage1_async_run_one(&executor)) {}
+  if (scope->pending != 0 || scope->jobs != job || job->scope_next != NULL || !job->retired) return 4;
+  z_stage1_task_scope_unpin(scope, job);
+  if (scope->jobs != NULL) return 5;
+  Z_TaskControl_release(pinned);
+  Z_TaskControl_release(held);
+  if (scope->refcount != 1) return 6;
+  Z_TaskScope_release(scope);
+  return 0;
+}`);
+}, 240_000);
+
+test("cancels TaskScope jobs from another thread through their executor's queue", () => {
+  execute(`#define main z_fixture_main\n${emitOwnedScope()}\n#undef main
+#include <pthread.h>
+static int unwound;
+// A child that finishes only once it is cancelled.
+static void parked_poll(Z_AsyncTask *task) {
+  if (!task->cancellation_requested) return;
+  ++unwound;
+  task->cancelled = true;
+  task->completed = true;
+}
+static void parked_cancel(Z_AsyncTask *task) { if (!task->queued) z_stage1_async_enqueue(task->executor, task); }
+static void parked_destroy(Z_AsyncTask *task) { if (!task->completed) abort(); free(task); }
+static Z_AsyncInvocation parked_start(void *context, Z_AsyncExecutor *executor) {
+  (void)context;
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = parked_poll; task->request_cancel = parked_cancel; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = parked_destroy };
+}
+static void *cancel_control(void *control) { return z_stage1_task_control_request_cancel(control) ? control : NULL; }
+static void *drop_scope(void *scope) { Z_TaskScope_release(scope); return NULL; }
+static void *on_thread(void *(*body)(void *), void *argument) {
+  pthread_t thread;
+  void *result;
+  if (pthread_create(&thread, NULL, body, argument) != 0 || pthread_join(thread, &result) != 0) abort();
+  return result;
+}
+int main(void) {
+  z_stage1_async_main_executor_start();
+  Z_AsyncExecutor *executor = z_stage1_main_executor;
+  // Made on main outside a task, the scope runs on main's executor.
+  Z_TaskScope *scope = z_stage1_task_scope_new(NULL);
+  Z_TaskControl *first = z_stage1_task_scope_spawn_async(scope, parked_start, NULL, NULL);
+  Z_TaskControl *second = z_stage1_task_scope_spawn_async(scope, parked_start, NULL, NULL);
+  while (z_stage1_async_run_one(executor)) {}
+  if (scope->executor != executor || scope->pending != 2) return 1;
+  // Another thread's request waits in main's queue: the job is main's.
+  Z_TaskScopeJob *job = first->job;
+  if (on_thread(cancel_control, first) != first || !first->cancellation_requested) return 2;
+  if (executor->cancellations != &job->task || !job->task.cancel_queued || job->task.cancellation_requested) return 3;
+  while (z_stage1_async_run_one(executor)) {}
+  if (unwound != 1 || scope->pending != 1 || first->job != NULL || executor->cancellations != NULL) return 4;
+  // So does the cancellation of a scope dropped on another thread.
+  job = second->job;
+  on_thread(drop_scope, scope);
+  if (executor->cancellations != &job->task || job->task.cancellation_requested) return 5;
+  while (z_stage1_async_run_one(executor)) {}
+  if (unwound != 2 || scope->pending != 0 || scope->jobs != NULL || !second->cancellation_requested) return 6;
+  Z_TaskControl_release(first);
+  Z_TaskControl_release(second);
+  return 0;
+}`);
+}, 240_000);
+
+test("leaves a task's TaskScope executor to its own thread, and alone once its jobs retire", () => {
+  execute(`#define main z_fixture_main\n${emitOwnedScope()}\n#undef main
+#include <pthread.h>
+static int unwound;
+// A child that finishes only once it is cancelled.
+static void parked_poll(Z_AsyncTask *task) {
+  if (!task->cancellation_requested) return;
+  ++unwound;
+  task->cancelled = true;
+  task->completed = true;
+}
+static void parked_cancel(Z_AsyncTask *task) { if (!task->queued) z_stage1_async_enqueue(task->executor, task); }
+static void parked_destroy(Z_AsyncTask *task) { if (!task->completed) abort(); free(task); }
+static Z_AsyncInvocation parked_start(void *context, Z_AsyncExecutor *executor) {
+  (void)context;
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = parked_poll; task->request_cancel = parked_cancel; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = parked_destroy };
+}
+static void *schedule_parked(void *scope) { return z_stage1_task_scope_spawn_async(scope, parked_start, NULL, NULL); }
+static void *cancel_control(void *control) { return z_stage1_task_control_request_cancel(control) ? control : NULL; }
+// What requestCancel and a scope's drop do once they have pinned a job.
+static void *forward_cancel(void *job) { z_stage1_task_scope_cancel_job(((Z_TaskScopeJob *)job)->scope, job); return NULL; }
+static void *on_thread(void *(*body)(void *), void *argument) {
+  pthread_t thread;
+  void *result;
+  if (pthread_create(&thread, NULL, body, argument) != 0 || pthread_join(thread, &result) != 0) abort();
+  return result;
+}
+int main(void) {
+  z_stage1_async_main_executor_start();
+  // An executor a task drives on this thread, as a worker drives its own.
+  Z_AsyncExecutor executor = {0};
+  z_stage1_async_executor_init_external(&executor);
+  Z_TaskScope *scope = z_stage1_task_scope_new(&executor);
+  // Work another thread schedules waits in the executor's queue for this thread.
+  Z_TaskControl *control = on_thread(schedule_parked, scope);
+  Z_TaskScopeJob *job = control->job;
+  if (executor.posted_head != &job->task || executor.head != NULL || scope->refcount != 2) return 1;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (scope->pending != 1 || job->child.task == NULL || executor.posted_head != NULL) return 2;
+  // So does its request to cancel.
+  if (on_thread(cancel_control, control) != control) return 3;
+  if (executor.cancellations != &job->task || job->task.cancellation_requested || scope->refcount != 2) return 4;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (unwound != 1 || scope->pending != 0 || scope->jobs != NULL || executor.cancellations != NULL) return 5;
+  // A job another thread has pinned to cancel finishes, and this thread is
+  // done with its executor before that thread forwards the request.
+  Z_TaskControl *late = on_thread(schedule_parked, scope);
+  while (z_stage1_async_run_one(&executor)) {}
+  job = late->job;
+  z_stage1_task_scope_lock(scope);
+  job->pins += 1;
+  z_stage1_task_scope_unlock(scope);
+  if (!z_stage1_task_control_request_cancel(late)) return 6;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (unwound != 2 || !job->retired || scope->jobs != job) return 7;
+  z_stage1_async_executor_destroy_external(&executor);
+  on_thread(forward_cancel, job);
+  z_stage1_task_scope_unpin(scope, job);
+  if (scope->jobs != NULL) return 8;
+  Z_TaskControl_release(control);
+  Z_TaskControl_release(late);
+  if (scope->refcount != 1) return 9;
+  Z_TaskScope_release(scope);
+  return 0;
+}`);
+}, 240_000);
+
+test("closes the TaskScopes made on a worker's executor before it goes", () => {
+  execute(`#define main z_fixture_main\n${emitOwnedScope()}\n#undef main
+#include <pthread.h>
+static int finished, unwound;
+static Z_TaskScope *inner;
+// A child that finishes on its second poll.
+typedef struct { Z_AsyncTask task; int polls; } Twice;
+static void twice_poll(Z_AsyncTask *task) {
+  if (((Twice *)task)->polls++ == 0) { z_stage1_async_enqueue(task->executor, task); return; }
+  ++finished;
+  task->completed = true;
+}
+static void done_destroy(Z_AsyncTask *task) { if (!task->completed) abort(); free(task); }
+static Z_AsyncInvocation twice_start(void *context, Z_AsyncExecutor *executor) {
+  (void)context;
+  Twice *twice = calloc(1, sizeof(*twice));
+  twice->task.poll = twice_poll; twice->task.executor = executor;
+  return (Z_AsyncInvocation){ .task = &twice->task, .destroy = done_destroy };
+}
+// A child that makes another scope on its executor and gives it work.
+static void nesting_poll(Z_AsyncTask *task) {
+  inner = z_stage1_task_scope_new(task->executor);
+  Z_TaskControl_release(z_stage1_task_scope_spawn_async(inner, twice_start, NULL, NULL));
+  task->completed = true;
+}
+static Z_AsyncInvocation nesting_start(void *context, Z_AsyncExecutor *executor) {
+  (void)context;
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = nesting_poll; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = done_destroy };
+}
+// A child that finishes only once it is cancelled.
+static void parked_poll(Z_AsyncTask *task) {
+  if (!task->cancellation_requested) return;
+  ++unwound;
+  task->cancelled = true;
+  task->completed = true;
+}
+static void parked_cancel(Z_AsyncTask *task) { if (!task->queued) z_stage1_async_enqueue(task->executor, task); }
+static Z_AsyncInvocation parked_start(void *context, Z_AsyncExecutor *executor) {
+  (void)context;
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = parked_poll; task->request_cancel = parked_cancel; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = done_destroy };
+}
+// Submitted from inside the scope's executor, as a worker's task does.
+static Z_TaskControl *submit(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *)) {
+  z_stage1_current_executor = scope->executor;
+  Z_TaskControl *control = z_stage1_task_scope_spawn_async(scope, start, NULL, NULL);
+  z_stage1_current_executor = NULL;
+  return control;
+}
+static void *schedule_parked(void *scope) { return z_stage1_task_scope_spawn_async(scope, parked_start, NULL, NULL); }
+static void *drop_scope(void *scope) { Z_TaskScope_release(scope); return NULL; }
+static void *on_thread(void *(*body)(void *), void *argument) {
+  pthread_t thread;
+  void *result;
+  if (pthread_create(&thread, NULL, body, argument) != 0 || pthread_join(thread, &result) != 0) abort();
+  return result;
+}
+int main(void) {
+  z_stage1_async_main_executor_start();
+  // A worker's executor, on the heap here so that it can be spoiled once gone.
+  Z_AsyncExecutor *executor = calloc(1, sizeof(*executor));
+  executor->tracks_scopes = true;
+  z_stage1_async_executor_init_external(executor);
+  // It lists the scopes made on it, oldest first, and a scope leaves the list
+  // when it is freed, so making and dropping scopes does not grow it.
+  Z_TaskScope *kept = z_stage1_task_scope_new(executor);
+  for (int i = 0; i < 1000; ++i) Z_TaskScope_release(z_stage1_task_scope_new(executor));
+  Z_TaskScope *newest = z_stage1_task_scope_new(executor);
+  if (executor->scopes != kept || kept->tracked_next != newest || newest->tracked_prev != kept
+    || executor->scopes_tail != newest || newest->tracked_next != NULL || kept->refcount != 1) return 1;
+  // Main's executor lists none.
+  Z_TaskScope *on_main = z_stage1_task_scope_new(NULL);
+  if (on_main->tracked || on_main->executor != z_stage1_main_executor || z_stage1_main_executor->scopes != NULL) return 2;
+  Z_TaskScope_release(on_main);
+  // Closing waits for every accepted job, and closes the scope a job makes.
+  Z_TaskControl *slow = submit(kept, twice_start);
+  Z_TaskControl *nesting = submit(newest, nesting_start);
+  while (z_stage1_task_scope_close_next(executor, false)) {}
+  if (finished != 2 || inner == NULL || executor->scopes != NULL || executor->scopes_tail != NULL) return 3;
+  if (!kept->closing || kept->cancelling || kept->pending != 0 || kept->tracker != NULL
+    || !inner->closing || inner->pending != 0 || inner->tracker != NULL) return 4;
+  // Closing for a cancelled or failed worker cancels them instead.
+  Z_TaskScope *parked_scope = z_stage1_task_scope_new(executor);
+  Z_TaskControl *parked = submit(parked_scope, parked_start);
+  while (z_stage1_async_run_one(executor)) {}
+  if (parked_scope->pending != 1) return 5;
+  while (z_stage1_task_scope_close_next(executor, true)) {}
+  if (unwound != 1 || !parked_scope->cancelling || !parked->cancellation_requested || executor->scopes != NULL) return 6;
+  // Another thread lets go of a scope while the executor closes it. Whichever
+  // goes first, the scope leaves the list once and is freed once.
+  for (int i = 0; i < 200; ++i) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, drop_scope, z_stage1_task_scope_new(executor)) != 0) abort();
+    while (z_stage1_task_scope_close_next(executor, false)) {}
+    if (pthread_join(thread, NULL) != 0) abort();
+    if (executor->scopes != NULL) return 7;
+  }
+  // With the executor gone, its closed scopes refuse work, cancel nothing,
+  // close and drop without reaching it.
+  z_stage1_async_executor_destroy_external(executor);
+  memset(executor, 0xA5, sizeof(*executor));
+  Z_TaskControl *late = on_thread(schedule_parked, kept);
+  if (late->accepted || z_stage1_task_control_request_cancel(slow) || z_stage1_task_control_request_cancel(nesting)) return 8;
+  // As \`await tasks.close()\` on main does, and a synchronous close.
+  Z_AsyncInvocation join = z_stage1_task_scope_join_start(newest, false, z_stage1_main_executor);
+  z_stage1_async_enqueue(z_stage1_main_executor, join.task);
+  while (!join.task->completed) if (!z_stage1_async_run_one(z_stage1_main_executor)) abort();
+  join.destroy(join.task);
+  z_stage1_task_scope_join(inner, true);
+  on_thread(drop_scope, kept);
+  Z_TaskScope_release(newest);
+  Z_TaskScope_release(inner);
+  Z_TaskScope_release(parked_scope);
+  Z_TaskControl_release(slow);
+  Z_TaskControl_release(nesting);
+  Z_TaskControl_release(parked);
+  Z_TaskControl_release(late);
+  free(executor);
+  return 0;
+}`);
+}, 240_000);
+
+test("closes a TaskScope made during a synchronous wait off main before the wait returns", () => {
+  const input = resolve(projectRoot, "tests/fixtures/async-linear-blocking-scope.zs");
+  const emitted = spawnSync(process.execPath, [cli, "self-host-emit", input], {
+    encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(emitted.status, 0, emitted.stderr || String(emitted.error));
+  execute(`#define main z_fixture_main\n${emitted.stdout}\n#undef main
+#include <pthread.h>
+static void *wait_for_hand(void *unused) { (void)unused; return _z_function_0_hand(); }
+static void nothing(void *context) { (void)context; }
+int main(void) {
+  // Without a main executor, the operation runs where its scope does: on
+  // the executor of the wait, which is gone once the wait returns.
+  pthread_t thread;
+  void *returned;
+  if (pthread_create(&thread, NULL, wait_for_hand, NULL) != 0 || pthread_join(thread, &returned) != 0) abort();
+  Z_TaskScope *tasks = returned;
+  if (_z_function_0_tally(0) != 1 || !tasks->tracked || tasks->tracker != NULL || !tasks->closing || tasks->pending != 0) return 1;
+  Z_TaskControl *late = z_stage1_task_scope_spawn(tasks, nothing, NULL, NULL);
+  if (late->accepted) return 2;
+  Z_TaskControl_release(late);
+  Z_TaskScope_release(tasks);
+  return 0;
+}`);
+}, 240_000);
+
 test("composes early awaited returns with an owned awaited-local continuation", () => {
   const expected = "released before\nreleased later\nreleased before\n".repeat(4);
   execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
@@ -641,13 +965,15 @@ test("keeps broader continuation shapes explicit instead of reporting a timer er
     const input = resolve(directory, "main.zs");
     const source = `import { thread } from "std/thread";
 async function operation(): i32 { return 0; }
-async function startup(early: boolean): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean): i32 {
   if (early) return await operation();
   const first = await operation();
   const second = await operation();
   return first + second;
 }
-async function main(): i32 on thread.main { return await startup(false); }`;
+@thread(main)
+async function main(): i32 { return await startup(false); }`;
     compileToC(source, input);
     writeFileSync(input, source);
     const emitted = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -659,14 +985,16 @@ async function main(): i32 on thread.main { return await startup(false); }`;
     const ownedScope = `import { TaskScope as Scope } from "std/async";
 import { thread } from "std/thread";
 async function operation(): i32 { return 0; }
-async function startup(early: boolean): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean): i32 {
   const updates = new Scope();
   if (early) return await operation();
   const outcome = await operation();
   await updates.cancel();
   return outcome;
 }
-async function main(): i32 on thread.main { return await startup(false); }`;
+@thread(main)
+async function main(): i32 { return await startup(false); }`;
     compileToC(ownedScope, input);
     writeFileSync(input, ownedScope);
     const safeUnwind = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -689,13 +1017,15 @@ async function main(): i32 on thread.main { return await startup(false); }`;
       const ordinaryReceiver = `import { thread } from "std/thread";
 readonly class Other { async function ${method}(): void {} }
 async function operation(): i32 { return 0; }
-async function startup(early: boolean, other: Other): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean, other: Other): i32 {
   if (early) return await operation();
   const value = await operation();
   await other.${method}();
   return value;
 }
-async function main(): i32 on thread.main { return await startup(false, new Other({})); }`;
+@thread(main)
+async function main(): i32 { return await startup(false, new Other({})); }`;
       compileToC(ordinaryReceiver, input);
       writeFileSync(input, ordinaryReceiver);
       const emittedReceiver = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -714,7 +1044,8 @@ async function main(): i32 on thread.main { return await startup(false, new Othe
     const nested = `import { thread } from "std/thread";
 struct Request { text: String; }
 async function read(in request: Request): i32 { return i32(request.text.byteLength); }
-async function startup(early: boolean): i32 on thread.main {
+@thread(main)
+async function startup(early: boolean): i32 {
   if (early) {
     const request = Request({ text: "nested" });
     return await read(in request);
@@ -723,7 +1054,8 @@ async function startup(early: boolean): i32 on thread.main {
   const value = await read(in request);
   return value;
 }
-async function main(): i32 on thread.main { return await startup(false); }`;
+@thread(main)
+async function main(): i32 { return await startup(false); }`;
     assert.throws(() => compileToC(nested, input), /conditional-local binding needs lexical frame cleanup states/);
     writeFileSync(input, nested);
     const rejected = spawnSync(process.execPath, [cli, "self-host-emit", input], {
@@ -737,13 +1069,15 @@ async function main(): i32 on thread.main { return await startup(false); }`;
 struct Failure { code: i32; }
 async function operation(): i32 throws Failure { return 0; }
 readonly class Importer {
-  async function read(): i32 throws Failure on thread.main {
+  @thread(main)
+  async function read(): i32 throws Failure {
     const first = attempt await operation();
     const second = attempt await operation();
     return match (second) { success(value) => value; failure(error) => throw error; };
   }
 }
-async function main(): i32 throws Failure on thread.main {
+@thread(main)
+async function main(): i32 throws Failure {
   const importer = new Importer({});
   return try await importer.read();
 }`;

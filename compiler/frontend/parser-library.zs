@@ -3,7 +3,7 @@
 
 import { renderProgram } from "./parser-protocol.zs";
 import { emitModulesC } from "./c-emitter.zs";
-import { validateNativeLowerability } from "./native-lowerability.zs";
+import { prepareCheckedModules } from "./lowering-ir.zs";
 import { parseModuleSources } from "./module-graph.zs";
 import { resolveParsedModules } from "./module-resolver.zs";
 import {
@@ -70,10 +70,7 @@ function stage1SymbolHasTypeSignature(in symbol: ModuleSymbol): boolean {
 
 function stage1TypeHasConstructorSignature(in symbol: ModuleSymbol): boolean {
   match (in symbol.typeSignature) {
-    some(signature) => return match (in signature.constructorSignature) {
-      some(_) => true;
-      none => false;
-    };
+    some(signature) => return signature.constructors.length > 0;
     none => return false;
   }
 }
@@ -90,15 +87,14 @@ function emitParsedModuleBatch(
   in parsedBatch: ParsedModuleBatch,
   in entryPath: String
 ): String throws ModuleResolveError {
-  const parsed = parsedBatch.modules;
   const graph = try resolveParsedModules(
-    in parsed,
+    in parsedBatch.modules,
     entryPath
   );
-  try validateNativeLowerability(
-    in parsed,
-    graph
-  );
+  // The batch is readonly; the shared post-check step rewrites its own copy.
+  // Emission is in debug mode, as `z emit` is.
+  let parsed = copy parsedBatch.modules;
+  try prepareCheckedModules(inout parsed, graph, false);
   const emitOutcome = attempt emitModulesC(in parsed, graph);
   return match (emitOutcome) {
     success(emitted) => emitted;

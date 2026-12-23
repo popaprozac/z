@@ -20,26 +20,47 @@ export function add(left: i32, right: i32): i32 {
 }
 ```
 
-A C export additionally publishes a C ABI symbol:
+`@abi(c)` on the line above additionally publishes a C ABI symbol. The
+attribute applies to functions, structs, and enums:
 
 ```z
-export c function z_math_add(left: i32, right: i32): i32 {
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
   return left + right;
 }
 ```
 
-`c` is contextual at a native ABI declaration; it does not reserve ordinary
-bindings named `c`. The source function name is initially the exact public C symbol. C APIs
-normally prefix global symbols, and requiring that spelling keeps the first
-tier explicit without adding ABI-alias grammar prematurely. A project that
-wants a different internal name can use a boundary wrapper:
+`export` only decides whether Z importers see the function:
+an `@abi(c)` function without `export` is still a C entry point. `name:` sets
+the C name of a function, struct, or enum, and every header signature and field
+that uses a renamed type spells that name. Z callers keep the Z name. Both forms
+are native-compiler only:
+
+```z
+@abi(c, name: "z_math_add")
+export function add(left: i32, right: i32): i32 {
+  return left + right;
+}
+
+@abi(c, name: "ZMathPoint")
+struct Point {
+  x: i32;
+  y: i32;
+}
+```
+
+`c` is only an attribute argument; it does not reserve ordinary bindings named
+`c`. Without `name:`, the source function name is the exact public C symbol. A
+project that wants a different Z name writes `@abi(c, name: "...")` as above,
+or, in Stage 0, a boundary wrapper:
 
 ```z
 function add(left: i32, right: i32): i32 {
   return left + right;
 }
 
-export c function z_math_add(left: i32, right: i32): i32 {
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
   return add(left, right);
 }
 ```
@@ -49,8 +70,8 @@ module graph. They are not silently module-mangled because their names are an
 external ABI contract.
 
 Z package visibility and native ABI visibility are separate contracts.
-`internal` has no C equivalent, and `internal c function` is rejected: a C
-entry point must be declared explicitly with `export c function`. Generated
+`internal` has no C equivalent, and an `internal` `@abi(c)` function is
+rejected: a C entry point must be declared explicitly with `@abi(c)`. Generated
 consumer headers omit internal functions, constants, constructors, and
 members. An exported C wrapper may call internal Z code, so a library can keep
 its implementation package-private while publishing a narrow checked ABI.
@@ -58,16 +79,16 @@ its implementation package-private while publishing a narrow checked ABI.
 This boundary is encapsulation rather than a security sandbox. Shared-library
 builds hide compiler-owned implementation symbols by default, and all symbols
 outside the generated header are unsupported and unstable. A non-exported
-`c struct` or `c enum` that occurs in a public C signature is necessarily
+`@abi(c)` struct or enum that occurs in a public C signature is necessarily
 emitted into the header because the consumer must be able to express that ABI;
 doing so does not make the declaration part of the public Z package surface.
 
-`export c function` is preferred over:
+`@abi(c)` on the declaration is preferred over:
 
 - treating every Z module export as a native symbol;
 - `extern`, which conventionally describes an implementation supplied
   elsewhere;
-- comments or decorators that sit outside ordinary semantic checking;
+- comments or runtime decorators that sit outside ordinary semantic checking;
 - a manifest list separated from the declaration it exposes; or
 - `as c`, because TypeScript-shaped `as` does not perform conversion or create
   linkage.
@@ -88,8 +109,8 @@ The first executable slice accepts only types with an unambiguous scalar C ABI:
 The boundary still rejects `String` results, collections, general slices, nullable
 values, ordinary Z structs and enums, classes, closures, generic functions,
 typed errors, async functions, and executor-affine functions. Owned `String`
-inputs, read-only `Slice<u8>` inputs, and checked `c struct` and `c enum` values are the deliberate
-exceptions described below. A targeted diagnostic must name the unsupported
+inputs, read-only `Slice<u8>` inputs, and checked `@abi(c)` struct and enum
+values are the deliberate exceptions described below. A targeted diagnostic must name the unsupported
 boundary type or effect rather than letting generated C fail.
 
 The initial proof uses ordinary by-value scalar parameters. Mapping `in`,
@@ -106,7 +127,8 @@ An owned Z `String` parameter deliberately projects to a borrowed C string at
 the public ABI:
 
 ```z
-export c function z_message_length(message: String): usize {
+@abi(c)
+export function z_message_length(message: String): usize {
   return message.byteLength;
 }
 ```
@@ -135,7 +157,8 @@ A synchronous, read-only `Slice<u8>` parameter projects to two adjacent C
 arguments, in data-then-length order:
 
 ```z
-export c function byteCount(bytes: Slice<u8>): usize {
+@abi(c)
+export function byteCount(bytes: Slice<u8>): usize {
   return bytes.length;
 }
 ```
@@ -186,16 +209,18 @@ results remain unsupported. See the runnable
 
 ## C-layout structs
 
-`c struct` is a representation contract independent from ordinary Z module
-visibility:
+`@abi(c)` on a struct is a representation contract independent from ordinary Z
+module visibility:
 
 ```z
-c struct ZMathPoint {
+@abi(c)
+struct ZMathPoint {
   x: i32;
   y: i32;
 }
 
-export c function z_math_translate(
+@abi(c)
+export function z_math_translate(
   point: ZMathPoint,
   dx: i32,
   dy: i32
@@ -223,13 +248,13 @@ Z_API ZMathPoint z_math_translate(
 );
 ```
 
-`export c struct` composes ordinary Z module export with the same C layout
-contract. Header generation follows reachability from C-exported function
-signatures, so an internal `c struct` can still define a public function's ABI
-without becoming a general Z module export.
+`export` on an `@abi(c)` struct composes ordinary Z module export with the same
+C layout contract. Header generation follows reachability from C-exported
+function signatures, so a non-exported `@abi(c)` struct can still define a
+public function's ABI without becoming a general Z module export.
 
 The first struct tier permits public mutable fields containing fixed-width
-scalars or other `c struct` values. It rejects empty and generic structs,
+scalars or other `@abi(c)` struct values. It rejects empty and generic structs,
 classes, private or readonly fields, traits, executor affinity, constructors,
 and `deinit`. These restrictions prevent the C representation from bypassing
 an invariant or cleanup obligation that the header cannot express. Methods do
@@ -237,23 +262,26 @@ not affect layout and remain Z-only.
 
 ## Fixed-representation C enums
 
-`c enum` keeps Z's nominal enum and exhaustive-match semantics while fixing its
+`@abi(c)` on an enum keeps Z's nominal enum and exhaustive-match semantics while fixing its
 public scalar representation:
 
 ```z
-c enum ZMathStatus: i32 {
+@abi(c)
+enum ZMathStatus: i32 {
   negative,
   zero,
   positive,
 }
 
-export c function z_math_classify(value: i32): ZMathStatus {
+@abi(c)
+export function z_math_classify(value: i32): ZMathStatus {
   if (value < 0) return ZMathStatus.negative;
   if (value == 0) return ZMathStatus.zero;
   return ZMathStatus.positive;
 }
 
-export c function z_math_status_code(status: ZMathStatus): i32 {
+@abi(c)
+export function z_math_status_code(status: ZMathStatus): i32 {
   return match (status) {
     negative => -1;
     zero => 0;
@@ -274,8 +302,8 @@ typedef int32_t ZMathStatus;
 
 The first tier requires an integer representation, at least one payload-free
 variant, and valid C identifiers. Explicit discriminants are a later extension.
-A C caller can manufacture any integer, so every exported function accepting a
-`c enum` validates the input before it enters ordinary safe Z. An unknown value
+A C caller can manufacture any integer, so every exported function accepting an
+`@abi(c)` enum validates the input before it enters ordinary safe Z. An unknown value
 traps at that boundary rather than making an exhaustive Z match unsound.
 
 ## Generated interface
@@ -385,11 +413,15 @@ the host-native dynamic artifact:
 | --- | --- |
 | macOS | `build/lib<name>.dylib` |
 | Linux | `build/lib<name>.so` |
-| Windows | `build/<name>.dll` |
+| Windows | `build/<name>.dll`, plus the import library `build/<name>.lib` |
+
+On Windows a consumer links the DLL through its import library: pass
+`build/<name>.lib`, or `-Lbuild -l<name>`; MinGW and MSVC toolchains both
+accept that name. Native `z` asks the linker for it; Stage 0 does not.
 
 [`examples/interop/c/z-shared-export`](../examples/interop/c/z-shared-export)
-builds and runs the dynamic form. Versioned sonames/install names, installation
-layout, and Windows import-library publication remain packaging work. An
+builds and runs the dynamic form. Versioned sonames/install names and
+installation layout remain packaging work. An
 inspectable project-level `z emit` prints the complete generated translation
 unit selected by `target.entry` without writing an artifact. Header publication
 remains part of `z build`; a separate header-emission command is not yet
@@ -505,7 +537,8 @@ runtime:
 import { Once, OnceLifetime } from "std/sync";
 import { thread } from "std/thread";
 
-class Application on thread.main {
+@thread(main)
+class Application {
   readonly name: String;
 
   deinit {
@@ -515,7 +548,8 @@ class Application on thread.main {
 
 const application = Once<Application>();
 
-function initializeRuntime(): OnceLifetime<Application> on thread.main {
+@thread(main)
+function initializeRuntime(): OnceLifetime<Application> {
   return application.initialize(new Application({ name: "Embedded" }));
 }
 ```
@@ -536,8 +570,8 @@ Runtime entry establishes ownership context, not executor affinity.
 
 The first tier requires a zero-argument, synchronous, non-throwing,
 non-generic, ordinary Z function whose result needs cleanup. It cannot also be
-`export c`. Main-bound returned storage requires the initializer itself to end
-in `on thread.main`; the generated header then requires both host hooks above.
+`@abi(c)`. Main-bound returned storage requires the initializer itself to be
+`@thread(main)`; the generated header then requires both host hooks above.
 Native by-value resources are temporarily rejected as direct root fields until
 placement construction lands; put them behind a Z class or owned native handle.
 
@@ -577,7 +611,7 @@ directions from the host thread and host-created worker threads, shut down, and
 pass strict compilation and execution tests.
 
 The bootstrap compiler now satisfies that executable boundary in both its test
-suite and the readable example: it parses and checks `export c function`, keeps
+suite and the readable example: it parses and checks `@abi(c)` functions, keeps
 the declaration available through ordinary Z imports and calls, emits a private
 implementation plus exact public C symbol, generates the guarded header,
 builds the selected library artifact through `z build`, and runs handwritten

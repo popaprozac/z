@@ -224,7 +224,7 @@ not expose a Promise or Future wrapper in their signatures.
 The call may be statically named or stored in an async function value:
 
 ```z
-type Loader = async (id: i32) => String throws LoadError on thread.any;
+type Loader = @thread(any) async (id: i32) => String throws LoadError;
 
 async function loadLater(in loader: Loader): String throws LoadError {
   const loading = task loader(42);
@@ -285,11 +285,11 @@ value instead transfers its owner and the source binding becomes unavailable.
 An async worker is written explicitly:
 
 ```z
-const worker = thread.spawn(async move (): String throws WorkError => {
-  const status = try await on thread.main: String throws WorkError {
-    select try await buildMainStatus();
-  };
+@thread(main)
+async function buildMainStatus(): String throws WorkError { /* ... */ }
 
+const worker = thread.spawn(async move (): String throws WorkError => {
+  const status = try await buildMainStatus();
   return status;
 });
 
@@ -298,19 +298,19 @@ const status = try await worker;
 
 The closure owns a private executor bound to the dedicated worker. Ordinary
 continuations, including children started with `task`, run on that same worker.
-`await on thread.main` crosses to the main executor. An `await` nested inside
-that placement suspends and resumes with main-executor proof. After the placed
-operation completes, the outer continuation is enqueued back onto the worker.
+`await` on a `@thread(main)` callee crosses to the main executor. An `await`
+inside that callee suspends and resumes with main-executor proof. After the
+callee completes, the worker's continuation is enqueued back onto the worker.
 The OS thread stays alive while suspended; this preserves exact thread affinity
 rather than merely resuming on an arbitrary pool thread. Cancellation is routed
 to the executor that owns a placed child before structured cleanup joins it. The
 source return annotation remains the logical `T throws E`; `thread.spawn`
 supplies the `Task<T, E>` wrapper.
 
-A `thread.main`-isolated Z class can also be captured by that worker as an
+A `@thread(main)` Z class can also be captured by that worker as an
 opaque executor-bound capability. Z retains it before launching the thread,
-rejects every worker-side use outside `await on thread.main` or
-`task on thread.main`, lends the pointer to the placed child without another
+rejects every worker-side use other than passing it to a `@thread(main)` callee
+with `await` or `task`, lends the pointer to the placed call without another
 retain, and queues the worker's release back to main. This does not make the
 class shareable and does not make its ARC counter atomic. Direct Objective-C
 identity remains outside this transfer tier; a main-isolated Z presenter may
@@ -367,14 +367,14 @@ contract:
 ```z
 import { thread } from "std/thread";
 
-type Handler = (in message: Message) => i32 on thread.any;
+type Handler = @thread(any) (in message: Message) => i32;
 
 readonly class Router {
   readonly handlers: readonly Map<String, Handler>;
 }
 ```
 
-`on thread.any` means the callable may be invoked concurrently on arbitrary
+`@thread(any)` means the callable may be invoked concurrently on arbitrary
 registered threads; it does not schedule or create work. Capturing closures get
 atomic environment ownership, and their captures must themselves be
 cross-thread shareable. The maintained router example freezes its handler Map,
@@ -387,7 +387,7 @@ work:
 
 ```z
 type AsyncHandler =
-  async (in message: Message) => Reply throws RouteError on thread.any;
+  @thread(any) async (in message: Message) => Reply throws RouteError;
 
 const handler: AsyncHandler = async move (in message) => {
   return try await route(in message);
@@ -664,17 +664,15 @@ thread-pool I/O, custom engines, and deterministic tests.
 
 Phase 0 implements parsing, static typing, ownership restrictions, diagnostics,
 hover, completion, and highlighting for `async`, `await`, `try await`,
-`attempt await`, `async scope`, `task`, inferred task handles, and the
-`await on thread.main` and `task on thread.main` placement forms. Declaration
-headers use `on thread.main` as an isolation contract. `z check` accepts these
-programs. The executable placement tier lowers
-blocks into structured task frames. Cleanup-free Copy values and owned String
-snapshots may be inferred; ownership-bearing lexical captures use contextual
-`using (in value, inout state, move owner)`. Loans remain active through join,
-and borrowed placed children require an explicit async scope. Native workers
-publish main children without blocking the main executor, and Darwin wakes an
-installed `CFRunLoopSource`. `out` capture, additional executor targets, and
-Windows/Linux UI-loop adapters remain; see
+`attempt await`, `async scope`, `task`, and inferred task handles.
+Declarations use `@thread(main)` as an isolation contract, and `await` or
+`task` on such a callee hops to the main executor. `z check` accepts these
+programs. The executable placement tier lowers those hops into structured task
+frames. Arguments cross as their parameters take them; `in` and `inout` loans
+remain active through join, and borrowed placed children require an explicit
+async scope. Native workers publish main children without blocking the main
+executor, and Darwin wakes an installed `CFRunLoopSource`. Additional executor
+targets and Windows/Linux UI-loop adapters remain; see
 [`executor-placement.md`](executor-placement.md).
 
 Phase 1 executes owned async functions and methods on deterministic serial FIFO
@@ -737,8 +735,9 @@ capability-aware arguments, and typed console output lower between suspension
 states without yielding. Concise synchronous `match` expressions over
 cleanup-free enum subjects and results lower atomically in a poll state, with
 payload bindings, plain-data object destructuring, and checked integer
-arithmetic. Embedded awaits with cleanup-free results normalize into hidden
-task-frame slots. Their calls run once in left-to-right order, including awaits
+arithmetic. Embedded awaits normalize into hidden task-frame slots; natively,
+an owned result there (a `String`, `Array`, or owned aggregate) is live-tracked
+and released after its statement, or on error or cancellation before then. Their calls run once in left-to-right order, including awaits
 inside ordinary call arguments or another awaited call, and awaited `if`
 conditions resume through explicit branch states. Inline `match (attempt await
 operation())` therefore needs no source-level temporary. Consuming matches move
@@ -762,7 +761,7 @@ is added. The next Phase 1 layers add broader foreign-call shapes and
 brace-local value cleanup.
 
 A syntactic child-task site currently has one fixed child slot in its owning
-task frame. Z therefore rejects `task`, `task on`, and `thread.spawn` when that
+task frame. Z therefore rejects `task` and `thread.spawn` when that
 child could remain live across a loop back-edge. Direct `await` is valid for
 sequential iteration. Multiple children may be started inside an
 `async scope` created within the loop body, because that scope joins them

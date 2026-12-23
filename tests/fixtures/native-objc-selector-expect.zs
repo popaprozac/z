@@ -5,7 +5,8 @@ import objc from "std/objc";
 import { expect } from "std/test";
 import { thread } from "std/thread";
 
-test "compare a menu item's action inline" on thread.main {
+@thread(main)
+test "compare a menu item's action inline" {
   const item = AppKit.NSMenuItem.alloc().init();
   item.action = objc.action("copy:");
   expect(item.action == objc.action("copy:")).toEqual(true);

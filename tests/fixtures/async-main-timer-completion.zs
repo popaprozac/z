@@ -18,9 +18,11 @@ function openResource(fail: boolean): Option<Resource> {
 function verify(fail: boolean, code: i32): void throws Failure {
   if (fail) throw Failure({ code });
 }
-async function child(): void on thread.main { await delay(1); }
+@thread(main)
+async function child(): void { await delay(1); }
 
-async function operation(stage: i32, guard: Resource): i32 throws Failure on thread.main {
+@thread(main)
+async function operation(stage: i32, guard: Resource): i32 throws Failure {
   const selected = match (openResource(stage == 0)) {
     some(value) => move value;
     none => throw Failure({ code: 10 });
@@ -44,14 +46,16 @@ function report(outcome: Result<i32, Failure>): void {
   }
 }
 
-async function hold(guard: Resource): void on thread.main {
+@thread(main)
+async function hold(guard: Resource): void {
   const selected = match (openResource(false)) { some(value) => move value; none => return; };
   console.log("entered");
   await delay(1000);
   console.log("unexpected completion");
 }
 
-async function cancelRunning(): void on thread.main {
+@thread(main)
+async function cancelRunning(): void {
   const updates = new TaskScope();
   const control = updates.schedule(thread.main, async (): void => await hold(Resource({ id: 4 })));
   await delay(5);
@@ -59,7 +63,8 @@ async function cancelRunning(): void on thread.main {
   await updates.close();
 }
 
-class Service on thread.main {
+@thread(main)
+class Service {
   deinit { console.log("service released"); }
   async function read(found: boolean): i32 {
     const selected = match (openResource(!found)) { some(value) => move value; none => return 7; };
@@ -78,7 +83,8 @@ function registerHandler(callback: () => i32): Resource throws Failure {
 }
 function readNumber(in value: i32): i32 { return value; }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const capture = new Capture({ id: 8 });
   if (readNumber(in capture.id) != 8) return 2;
   const registration = match (attempt registerHandler(move (): i32 => capture.id)) {

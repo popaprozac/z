@@ -33,6 +33,7 @@ function makeHandler(prefix: String): Handler {
   };
 }
 
+// A captured annotated `let` keeps its value from one call to the next.
 function makeNamer(): Namer {
   let seen: usize = 0;
   return async move (name: String): usize => {

@@ -4,6 +4,7 @@ import type {
   Expression,
   EnumDeclaration,
   FunctionDeclaration,
+  HopArgument,
   MatchObjectBinding,
   FieldDeclaration,
   Program,
@@ -817,6 +818,21 @@ type AnalysisState = {
   readonly placementErrorTypes: (TypeReference | null)[];
   readonly observer: SemanticObserver | null;
   executorContext: "main" | null;
+  // The call an `await` or `task` is checking. When its callee needs
+  // thread.main and the caller is elsewhere, the check stops (AwaitedHop) and
+  // runs it as a placed call; `onMain` records a callee already satisfied.
+  // The awaited call being probed for a hop; `object` is its callee's object, as
+  // an Objective-C class whose static method is called. A `granted` probe is
+  // the hop itself: its callee runs on thread.main, its arguments here.
+  hopProbe: {
+    readonly location: SourceLocation;
+    readonly object?: SourceLocation;
+    readonly granted?: boolean;
+    onMain: boolean;
+  } | null;
+  // Each `await f()` or `task f()` that hops to thread.main, and the placed
+  // call it becomes before code generation.
+  readonly awaitedHops: Map<Expression, Extract<Expression, { kind: "executorPlacement" }>>;
   nativeThreadBodyDepth: number;
   regionLoopDepth: number;
   asyncScopeDepth: number;
@@ -1515,6 +1531,8 @@ export function analyze(
     placementErrorTypes: [],
     observer,
     executorContext: null,
+    hopProbe: null,
+    awaitedHops: new Map(),
     nativeThreadBodyDepth: 0,
     regionLoopDepth: 0,
     asyncScopeDepth: 0,
@@ -2106,7 +2124,7 @@ export function analyze(
   }
 
   for (const declaration of program.typeAliases) {
-    validateCallableThreadTypeCapability(declaration.target, globals, fileName);
+    if (!program.threadAttributes) validateCallableThreadTypeCapability(declaration.target, globals, fileName);
     validateType(declaration.target, structs, enums, foreignNamedTypes, fileName, true, state);
   }
 
@@ -2407,6 +2425,11 @@ export function analyze(
   }
   if (state.generatedOptionalEnums.size > 0) {
     (program.enums as EnumDeclaration[]).push(...state.generatedOptionalEnums.values());
+  }
+  // Each awaited hop becomes the placed call it was checked as.
+  for (const [node, placement] of state.awaitedHops) {
+    for (const key of Object.keys(node)) delete (node as Record<string, unknown>)[key];
+    Object.assign(node, placement);
   }
   if (![...state.standardTypeBindings.values()].includes("Utf8Error")
     && ![...state.standardFunctionReferences.values()].includes("String.fromBytes")) {
@@ -2800,6 +2823,7 @@ function validateExecutorAffinity(
   fileName: string,
 ): void {
   if (!affinity) return;
+  if (affinity.attribute && affinity.executor.kind === "member" && affinity.executor.property === "main") return;
   if (
     affinity.executor.location.fileName
     && affinity.executor.location.fileName !== fileName
@@ -2862,6 +2886,7 @@ function validateCallableThreadContract(
     });
   }
   const capability = contract.capability;
+  if (contract.attribute) return;
   if (
     capability.location.fileName
     && capability.location.fileName !== fileName
@@ -2922,6 +2947,8 @@ function validateCallableThreadTypeCapabilities(
   globals: Map<string, SymbolValue>,
   fileName: string,
 ): void {
+  // `@thread(...)` names built-in threads, so a file using it needs no import.
+  if (program.threadAttributes) return;
   const validateFunction = (declaration: FunctionDeclaration): void => {
     declaration.parameters.forEach((parameter) => validateCallableThreadTypeCapability(parameter.type, globals, fileName));
     validateCallableThreadTypeCapability(declaration.returnType, globals, fileName);
@@ -8464,7 +8491,9 @@ function inferExecutorPlacement(
   state: AnalysisState,
   allowThrowingCall: boolean,
 ): ValueType {
-  const executor = inferExpression(expression.executor, locals, globals, structs, enums, fileName, state);
+  const executor = expression.implicit
+    ? "__z_executor:main"
+    : inferExpression(expression.executor, locals, globals, structs, enums, fileName, state);
   if (executor !== "__z_executor:main") {
     throw new DiagnosticError(fileName, expression.executor.location, `on requires an executor capability, found ${describeValueType(executor, state)}`, {
       code: "Z0710",
@@ -8521,7 +8550,14 @@ function inferExecutorPlacement(
       calls: 0,
       cancellationCalls: 0,
     };
-    state.executorContext = "main";
+    // An awaited hop evaluates its arguments here, in order, before it hops:
+    // the call is checked where it is written, with only its callee's
+    // thread.main requirement met. `await on thread.main f(...)` runs the
+    // whole call on main.
+    const callerLocals = expression.implicit ? new Map(locals) : null;
+    const previousProbe = state.hopProbe;
+    if (expression.implicit) state.hopProbe = { ...hopProbeOf(expression.call), granted: true };
+    else state.executorContext = "main";
     state.asyncCallContexts.push(context);
     let callType: ValueType;
     try {
@@ -8529,6 +8565,11 @@ function inferExecutorPlacement(
     } finally {
       state.asyncCallContexts.pop();
       state.executorContext = previousExecutor;
+      state.hopProbe = previousProbe;
+    }
+    // An async callee's frame already takes its arguments from the caller.
+    if (callerLocals && context.calls === 0 && expression.call.arguments.length > 0) {
+      passHopArguments(expression, callerLocals, globals, structs, enums, fileName, state);
     }
     if (context.calls > 1) {
       throw new DiagnosticError(fileName, expression.call.location, "direct executor placement accepts exactly one async call", {
@@ -9399,6 +9440,16 @@ function registerAsyncCall(
   context.calls += 1;
 }
 
+// Signals that the call an `await` or `task` is checking has a callee that
+// runs on thread.main, so it is checked again as a hop.
+class AwaitedHop {}
+
+function hopProbeOf(call: Extract<Expression, { kind: "call" }>): NonNullable<AnalysisState["hopProbe"]> {
+  return call.callee.kind === "member"
+    ? { location: call.location, object: call.callee.object.location, onMain: false }
+    : { location: call.location, onMain: false };
+}
+
 function requireMainExecutorContext(
   required: boolean,
   location: SourceLocation,
@@ -9406,8 +9457,17 @@ function requireMainExecutorContext(
   fileName: string,
   state: AnalysisState,
   inherited: ExecutorAffinityInfo | null = null,
+  // A Z callee's own requirement, reported before its arguments are checked.
+  callee = false,
 ): void {
-  if (!required || state.executorContext === "main") return;
+  if (!required) return;
+  if (callee && state.hopProbe && (state.hopProbe.location === location || state.hopProbe.object === location)) {
+    if (state.hopProbe.granted) return;
+    if (state.executorContext !== "main") throw new AwaitedHop();
+    state.hopProbe.onMain = true;
+    return;
+  }
+  if (state.executorContext === "main") return;
   const sourceSubject = [...state.typeDisplayNames]
     .sort(([left], [right]) => right.length - left.length)
     .reduce((text, [internal, display]) => text.replaceAll(internal, display), subject);
@@ -9419,10 +9479,110 @@ function requireMainExecutorContext(
     notes: inherited?.declared === false
       ? [`main-thread isolation is inherited from ${displayAssignableType(inherited.originType, state)}${path}`]
       : ["the declaration is isolated with `on thread.main`"],
-    helps: [state.activeFunction?.async
-      ? "perform this operation inside `await on thread.main { ... }`"
-      : "call it from a function declared `on thread.main`, or make the caller async and hop to main"],
+    helps: callee
+      ? [state.activeFunction?.async
+        ? "write `await` before the call to run it on thread.main"
+        : "mark the caller `@thread(main)`, or make it `async` and `await` the call; synchronous code can queue the work with `tasks.schedule(thread.main, ...)`"]
+      : [state.activeFunction?.async
+        ? "perform this operation inside `await on thread.main { ... }`"
+        : "call it from a function declared `on thread.main`, or make the caller async and hop to main"],
   });
+}
+
+// `await f()` or `task f()` whose callee is marked `@thread(main)`, from a
+// caller elsewhere: checked as the placed call `await on thread.main f()` it
+// runs as, which replaces it before code generation.
+function inferAwaitedHop(
+  expression: Extract<Expression, { kind: "await" | "spawn" }>,
+  call: Extract<Expression, { kind: "call" }>,
+  locals: Map<string, ValueType>,
+  globals: Map<string, SymbolValue>,
+  structs: Map<string, StructDeclaration>,
+  enums: Map<string, EnumDeclaration>,
+  fileName: string,
+  state: AnalysisState,
+  allowThrowingCall: boolean,
+): ValueType {
+  const location = expression.location;
+  const placement: Extract<Expression, { kind: "executorPlacement" }> = {
+    kind: "executorPlacement",
+    mode: expression.kind === "spawn" ? "spawn" : "await",
+    executor: { kind: "member", object: { kind: "identifier", name: "thread", location }, property: "main", location },
+    captures: [],
+    returnType: null,
+    errorType: null,
+    body: { kind: "block", statements: [], location: call.location },
+    call,
+    location,
+    onLocation: location,
+    implicit: true,
+  };
+  state.awaitedHops.set(expression, placement);
+  return inferExecutorPlacement(placement, locals, globals, structs, enums, fileName, state, allowThrowingCall);
+}
+
+// A synchronous callee's hop runs a lifted call on thread.main. The caller,
+// already checked with `callerLocals` as they were before the call, passes
+// each argument into a parameter of that call: by the access it spells, by
+// value when the callee takes it by value (it moved or shares it), and
+// otherwise as a read-only borrow. The call passing those parameters is
+// checked here on thread.main, so its moves and shares are known.
+function passHopArguments(
+  expression: Extract<Expression, { kind: "executorPlacement" }>,
+  callerLocals: Map<string, ValueType>,
+  globals: Map<string, SymbolValue>,
+  structs: Map<string, StructDeclaration>,
+  enums: Map<string, EnumDeclaration>,
+  fileName: string,
+  state: AnalysisState,
+): void {
+  const call = expression.call!;
+  const hopLocals = new Map(callerLocals);
+  const hopArguments: HopArgument[] = [];
+  const passed = call.arguments.map((argument, index): Expression => {
+    // A literal reads the same on either thread and keeps its contextual
+    // type (`5` for an `isize` parameter).
+    if (argument.kind === "number" || argument.kind === "string" || argument.kind === "boolean"
+      || argument.kind === "null" || (argument.kind === "unary" && argument.operand.kind === "number")) {
+      return argument;
+    }
+    const name = `__z_hop_${call.location.offset}_${index}`;
+    // Below every source offset and every other synthetic one.
+    const location = { ...argument.location, offset: -(2 ** 40) - argument.location.offset };
+    const named = argument.kind === "argumentReference" ? argument.name
+      : argument.kind === "identifier" ? argument.name
+      : null;
+    const type = String(underlyingType(named === null
+      ? state.expressionTypes.get(argument.location.offset) ?? "void"
+      : callerLocals.get(named) ?? "void"));
+    const shared = state.movedExpressions.has(argument.location.offset)
+      || state.managedCopies.has(argument.location.offset)
+      || !hasOwnershipType(type, structs, enums, state);
+    const mode: HopArgument["mode"] = argument.kind === "argumentReference" ? argument.access
+      : argument.kind === "identifier" && !shared ? "in"
+      : "value";
+    hopArguments.push({ name, mode, type, expression: argument });
+    const borrowed = mode === "value" ? "" : borrowedPrefix;
+    const mutable = mode === "inout" || mode === "out" ? mutablePrefix : "";
+    hopLocals.set(name, `${borrowed}${mutable}${type}`);
+    if (structs.get(type)?.kind === "class") {
+      state.classAliasIdentities.set(name, new Set([`parameter:${name}`]));
+    }
+    return mode === "value" || mode === "in"
+      ? { kind: "identifier", name, location }
+      : { kind: "argumentReference", access: mode, name, nameLocation: location, location };
+  });
+  const hopCall = { ...call, arguments: passed };
+  const previousExecutor = state.executorContext;
+  state.executorContext = "main";
+  state.asyncCallContexts.push({ mode: "await", spawnOffset: null, placed: true, calls: 0, cancellationCalls: 0 });
+  try {
+    inferExpression(hopCall, hopLocals, globals, structs, enums, fileName, state, true);
+  } finally {
+    state.asyncCallContexts.pop();
+    state.executorContext = previousExecutor;
+  }
+  Object.assign(expression, { call: hopCall, hopArguments });
 }
 
 function executorAffinityForType(
@@ -10906,12 +11066,22 @@ function inferExpressionInner(
         });
       }
       const context = { mode: "await" as const, spawnOffset: null, calls: 0, cancellationCalls: 0 };
+      const operand = expression.expression;
+      const probe = operand.kind === "call" ? hopProbeOf(operand) : null;
+      const previousProbe = state.hopProbe;
+      state.hopProbe = probe;
       state.asyncCallContexts.push(context);
-      let awaited: ValueType;
+      let awaited: ValueType | null = null;
       try {
-        awaited = inferExpression(expression.expression, locals, globals, structs, enums, fileName, state, allowThrowingCall);
+        awaited = inferExpression(operand, locals, globals, structs, enums, fileName, state, allowThrowingCall);
+      } catch (error) {
+        if (!(error instanceof AwaitedHop)) throw error;
       } finally {
         state.asyncCallContexts.pop();
+        state.hopProbe = previousProbe;
+      }
+      if (awaited === null) {
+        return inferAwaitedHop(expression, operand as Extract<Expression, { kind: "call" }>, locals, globals, structs, enums, fileName, state, allowThrowingCall);
       }
       if (context.cancellationCalls > 0 && !isTaskCancellationCall(expression.expression)) {
         throw new DiagnosticError(fileName, expression.expression.location, "Task.cancel must be the direct operation beneath await", {
@@ -10937,6 +11107,12 @@ function inferExpressionInner(
         }
         return task.successType;
       }
+      if (context.calls === 0 && probe?.onMain) {
+        throw new DiagnosticError(fileName, expression.location, "this call is already on thread.main and cannot suspend; call it directly", {
+          code: "Z0701",
+          helps: ["remove `await`: a `@thread(main)` function runs synchronously when called on thread.main"],
+        });
+      }
       if (context.calls === 0) {
         throw new DiagnosticError(fileName, expression.location, "await requires an async call or Task value", {
           code: "Z0701",
@@ -10947,13 +11123,17 @@ function inferExpressionInner(
     }
     case "spawn": {
       rejectLoopCarriedChildTask(expression.location, fileName, state);
-      if (!state.activeFunction?.async) {
-        throw new DiagnosticError(fileName, expression.location, "task requires an enclosing async function", {
-          code: "Z0703",
-          helps: ["add `async` before the enclosing function declaration"],
-        });
-      }
-      if (expression.expression.kind !== "call") {
+      // A synchronous thread.spawn body may start a child on thread.main,
+      // as `task on thread.main` may.
+      const workerBody = !state.activeFunction?.async && state.nativeThreadBodyDepth > 0;
+      const asyncRequired = new DiagnosticError(fileName, expression.location, "task requires an enclosing async function", {
+        code: "Z0703",
+        helps: ["add `async` before the enclosing function declaration"],
+      });
+      if (!state.activeFunction?.async && !workerBody) throw asyncRequired;
+      const operand = expression.expression;
+      if (operand.kind !== "call") {
+        if (workerBody) throw asyncRequired;
         throw new DiagnosticError(fileName, expression.location, "task requires a direct async function or method call");
       }
       const context = {
@@ -10962,13 +11142,20 @@ function inferExpressionInner(
         calls: 0,
         cancellationCalls: 0,
       };
+      const previousProbe = state.hopProbe;
+      state.hopProbe = operand.kind === "call" ? hopProbeOf(operand) : { location: operand.location, onMain: false };
       state.asyncCallContexts.push(context);
-      let spawned: ValueType;
+      let spawned: ValueType | null = null;
       try {
-        spawned = inferExpression(expression.expression, locals, globals, structs, enums, fileName, state, true);
+        spawned = inferExpression(operand, locals, globals, structs, enums, fileName, state, true);
+      } catch (error) {
+        if (!(error instanceof AwaitedHop)) throw error;
       } finally {
         state.asyncCallContexts.pop();
+        state.hopProbe = previousProbe;
       }
+      if (spawned === null) return inferAwaitedHop(expression, operand, locals, globals, structs, enums, fileName, state, true);
+      if (workerBody) throw asyncRequired;
       if (context.calls !== 1) {
         throw new DiagnosticError(fileName, expression.location, "task requires exactly one direct async call");
       }
@@ -11057,6 +11244,8 @@ function inferExpressionInner(
           `Objective-C class ${JSON.stringify(objcClass.className)}`,
           fileName,
           state,
+          null,
+          true,
         );
         state.objcClassNames.set(expression.location.offset, objcClass.className);
         return `${objcClassPrefix}${objcClass.typeName}`;
@@ -12248,6 +12437,7 @@ function inferExpressionInner(
                     capture.name,
                     false,
                     !capturedClass!.executorAffinity,
+                    state.awaitedHops,
                   );
                   if (invalidUse) {
                     throw new DiagnosticError(
@@ -12260,7 +12450,7 @@ function inferExpressionInner(
                           `${capturedClass!.name} remains owned by thread.main; the worker may carry its identity but cannot access, copy, return, or escape it`,
                         ],
                         helps: [
-                          `access ${JSON.stringify(capture.name)} only inside \`await on thread.main { ... }\` or \`task on thread.main { ... }\``,
+                          `use ${JSON.stringify(capture.name)} only in a call that runs on thread.main, such as \`await ${capture.name}.method()\` on a \`@thread(main)\` method`,
                         ],
                       },
                     );
@@ -12543,6 +12733,7 @@ function inferExpressionInner(
               fileName,
               state,
               staticAffinity,
+              true,
             );
             rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
             checkArguments(callable, expression.arguments, locals, globals, structs, enums, fileName, expression.location, state);
@@ -14290,6 +14481,8 @@ function inferExpressionInner(
             `Objective-C method ${JSON.stringify(objcReceiverType.declaration.className)}.${JSON.stringify(method.selector)}`,
             fileName,
             state,
+            null,
+            true,
           );
           checkForeignAvailability(method.metadata, method.selector, expression.callee.location, fileName, state);
           const checkedMethod = selection.projected
@@ -14479,6 +14672,7 @@ function inferExpressionInner(
             fileName,
             state,
             fieldAffinity,
+            true,
           );
           rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
           state.expressionTypes.set(expression.callee.location.offset, field.type.name);
@@ -14536,6 +14730,7 @@ function inferExpressionInner(
           fileName,
           state,
           methodAffinity,
+          true,
         );
         rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
         if (
@@ -14682,6 +14877,8 @@ function inferExpressionInner(
             `function value ${JSON.stringify(expression.callee.name)}`,
             fileName,
             state,
+            null,
+            true,
           );
           state.expressionTypes.set(expression.callee.location.offset, String(underlyingType(localCallee)));
           const declaration = functionTypeDeclaration(
@@ -14933,6 +15130,8 @@ function inferExpressionInner(
         `function ${JSON.stringify(callable.name)}`,
         fileName,
         state,
+        null,
+        true,
       );
       rejectLabeledArguments(expression.argumentLabels, expression.location, fileName);
       checkArguments(callable, expression.arguments, locals, globals, structs, enums, fileName, expression.location, state);
@@ -15147,6 +15346,10 @@ function checkArguments(
     readonly mode: "inout" | "move";
   } | null = null,
 ): void {
+  // An awaited hop runs a synchronous callee on thread.main while the caller
+  // waits or keeps running beside the child task: its arguments are lent
+  // across that suspension, as an async callee's are.
+  const suspends = target.async || (state.hopProbe?.granted === true && state.hopProbe.location === location);
   if (target.parameters.length !== args.length) {
     throw new DiagnosticError(
       fileName,
@@ -15198,7 +15401,7 @@ function checkArguments(
       && containsStoredViewType(String(underlyingType(locals.get(argument.name) ?? "unknown")), structs, enums)
       && !isArenaOwnerBundleType(String(underlyingType(locals.get(argument.name) ?? "unknown")), structs, enums)
     ) {
-      if (parameter.mode !== "in" || target.async) {
+      if (parameter.mode !== "in" || suspends) {
         throw new DiagnosticError(fileName, argument.location, `view-bearing value ${JSON.stringify(argument.name)} can only enter a synchronous in parameter`, {
           code: "Z0206",
           notes: ["the call cannot store the view or suspend beyond the owner's proven region"],
@@ -15251,7 +15454,7 @@ function checkArguments(
       state.expressionTypes.set(argument.location.offset, String(underlyingType(stored)));
       state.expressionTypes.set(capabilityPath.rootLocation.offset, String(underlyingType(stored)));
       const asyncContext = state.asyncCallContexts.at(-1);
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         throw new DiagnosticError(fileName, argument.location, `child-task output borrow of ${JSON.stringify(bindingName)} is not supported`, {
           code: "Z0704",
           notes: ["direct await suspends the caller until initialization finishes; a child-task output would leave caller storage concurrently observable"],
@@ -15279,7 +15482,7 @@ function checkArguments(
       const projected = capabilityPath.fields.length > 0;
       const stored = locals.get(bindingName);
       const asyncContext = state.asyncCallContexts.at(-1);
-      const spawnedAsyncBorrow = Boolean(target.async && asyncContext?.mode === "spawn");
+      const spawnedAsyncBorrow = Boolean(suspends && asyncContext?.mode === "spawn");
       if (!spawnedAsyncBorrow) {
         rejectOwnerMutationWhileViewed(
           bindingName,
@@ -15327,7 +15530,7 @@ function checkArguments(
         state.inoutTargetRoots.delete(capabilityPath.rootLocation.offset);
       }
       validateProjectedCapabilityPath(capabilityPath, locals, structs, fileName, state);
-      const asyncFields = projected && target.async
+      const asyncFields = projected && suspends
         ? requireAsyncFieldBorrowPath(capabilityPath.target, argument.location, locals, structs, enums, fileName, state)
         : undefined;
       const ownedClassProjection = projected
@@ -15366,7 +15569,7 @@ function checkArguments(
       state.nativeArgumentAccesses.set(argument.location.offset, "inout");
       state.expressionTypes.set(argument.location.offset, String(storedType));
       state.expressionTypes.set(capabilityPath.rootLocation.offset, String(underlyingType(stored)));
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         if (state.asyncScopeDepth === 0) {
           throw new DiagnosticError(fileName, argument.location, `child-task mutable borrow of ${JSON.stringify(bindingName)} requires an explicit async scope`, {
             code: "Z0704",
@@ -15480,9 +15683,9 @@ function checkArguments(
       const frameMaterializedTemporary = callAsyncContext?.mode === "await" && freshAggregate;
       // A synchronous call holds a fresh aggregate in a hidden owner for the
       // call only; an `in` borrow cannot outlive the call, so this is sound.
-      const callMaterializedTemporary = !target.async && freshAggregate;
+      const callMaterializedTemporary = !suspends && freshAggregate;
       if (
-        target.async
+        suspends
         && !isNamedStorageExpression(borrowedArgument)
         && !frameMaterializedTemporary
       ) {
@@ -15518,7 +15721,7 @@ function checkArguments(
       const actual = inferExpression(borrowedArgument, locals, globals, structs, enums, fileName, state);
       // An explicit `in owner.field` must be a supported field borrow; an
       // implicit field read keeps the whole-root loan when it is not one.
-      const asyncFields = !target.async
+      const asyncFields = !suspends
         ? undefined
         : capabilityPath && capabilityPath.fields.length > 0
           ? requireAsyncFieldBorrowPath(borrowedArgument, argument.location, locals, structs, enums, fileName, state)
@@ -15556,7 +15759,7 @@ function checkArguments(
         );
       }
       const asyncContext = state.asyncCallContexts.at(-1);
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         const borrowedRoot = storageRoot(borrowedArgument)?.name ?? null;
         if (state.asyncScopeDepth === 0) {
           throw new DiagnosticError(fileName, argument.location, `child-task borrow of ${JSON.stringify(borrowedRoot ?? "value")} requires an explicit async scope`, {
@@ -15598,7 +15801,7 @@ function checkArguments(
         requireAssignable(parameter.type.name, actual, argument, fileName, structs, enums, state);
       }
       const asyncContext = state.asyncCallContexts.at(-1);
-      if (target.async && asyncContext?.mode === "spawn") {
+      if (suspends && asyncContext?.mode === "spawn") {
         const borrowedRoot = storageRoot(argument)?.name ?? null;
         if (state.asyncScopeDepth === 0) {
           throw new DiagnosticError(fileName, argument.location, `child-task Slice borrow of ${JSON.stringify(borrowedRoot ?? "value")} requires an explicit async scope`, {
@@ -18514,20 +18717,25 @@ function explicitAggregateCopyable(
   return result;
 }
 
+// `hops` maps each `await f()` the checker found to be a hop onto thread.main
+// to the placed call it becomes, which may use the capture.
 function executorBoundCaptureUseOutsideMain(
   value: unknown,
   name: string,
   onMain = false,
   allowMemberRoot = false,
+  hops?: AnalysisState["awaitedHops"],
 ): SourceLocation | null {
   if (!value || typeof value !== "object") return null;
   if (Array.isArray(value)) {
     for (const child of value) {
-      const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot);
+      const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot, hops);
       if (invalid) return invalid;
     }
     return null;
   }
+  const hop = hops?.get(value as Expression);
+  if (hop) return executorBoundCaptureUseOutsideMain(hop, name, onMain, allowMemberRoot, hops);
   const node = value as {
     readonly kind?: string;
     readonly name?: string;
@@ -18541,15 +18749,27 @@ function executorBoundCaptureUseOutsideMain(
     return onMain ? null : node.location ?? null;
   }
   if (node.kind === "executorPlacement") {
-    const executorUse = executorBoundCaptureUseOutsideMain(node.executor, name, onMain, allowMemberRoot);
-    const callUse = node.call ? executorBoundCaptureUseOutsideMain(node.call, name, true, allowMemberRoot) : null;
-    return executorUse ?? callUse ?? executorBoundCaptureUseOutsideMain(node.body, name, true, allowMemberRoot);
+    const executorUse = executorBoundCaptureUseOutsideMain(node.executor, name, onMain, allowMemberRoot, hops);
+    // An awaited hop's arguments are evaluated before it hops; one that names
+    // the capture passes it across, as the call's own reference to it.
+    const placement = value as Extract<Expression, { kind: "executorPlacement" }>;
+    if (placement.implicit && placement.call) {
+      const passed = placement.hopArguments?.map((argument) => argument.expression) ?? placement.call.arguments;
+      for (const argument of passed) {
+        if (argument.kind === "identifier" || argument.kind === "argumentReference") continue;
+        const invalid = executorBoundCaptureUseOutsideMain(argument, name, onMain, allowMemberRoot, hops);
+        if (invalid) return invalid;
+      }
+      return executorUse ?? executorBoundCaptureUseOutsideMain(placement.call.callee, name, true, allowMemberRoot, hops);
+    }
+    const callUse = node.call ? executorBoundCaptureUseOutsideMain(node.call, name, true, allowMemberRoot, hops) : null;
+    return executorUse ?? callUse ?? executorBoundCaptureUseOutsideMain(node.body, name, true, allowMemberRoot, hops);
   }
   if (node.kind === "closure") {
     // A nested closure can outlive the placement that constructs it. Keep this
     // first tier structural: only the worker's direct main-placement regions
     // may borrow executor-bound identity.
-    return executorBoundCaptureUseOutsideMain(node.body, name, false, false);
+    return executorBoundCaptureUseOutsideMain(node.body, name, false, false, hops);
   }
   if (
     allowMemberRoot
@@ -18570,7 +18790,7 @@ function executorBoundCaptureUseOutsideMain(
       || key === "errorType"
       || key === "executorAffinity"
     ) continue;
-    const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot);
+    const invalid = executorBoundCaptureUseOutsideMain(child, name, onMain, allowMemberRoot, hops);
     if (invalid) return invalid;
   }
   return null;
@@ -19884,6 +20104,8 @@ function checkForeignFunctionCall(
       `${subject} ${JSON.stringify(target.qualifiedName)}`,
       fileName,
       state,
+      null,
+      true,
     );
     checkForeignAvailability(selected.metadata, target.qualifiedName, location, fileName, state);
     state.foreignFunctionNames.set(calleeOffset, selected.cName);
@@ -19950,6 +20172,8 @@ function checkForeignFunctionCall(
     `${subject} ${JSON.stringify(target.qualifiedName)}`,
     fileName,
     state,
+    null,
+    true,
   );
   checkForeignAvailability(selected.metadata, target.qualifiedName, location, fileName, state);
   state.foreignFunctionNames.set(calleeOffset, selected.cName);

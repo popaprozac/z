@@ -1,9 +1,10 @@
 import AppKit from "AppKit/AppKit.h";
 import { thread } from "std/thread";
 
+@thread(main)
 function wakeApplication(
   in application: AppKit.NSApplication
-): void on thread.main {
+): void {
   const wake = AppKit.NSEvent.otherEventWithType(
     AppKit.NSEventTypeApplicationDefined,
     location: AppKit.NSMakePoint(0.0, 0.0),

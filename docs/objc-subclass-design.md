@@ -38,7 +38,8 @@ identity, overrides, or superclass dispatch.
 import AppKit from "AppKit/AppKit.h";
 import { thread } from "std/thread";
 
-class SmoothWindow extends AppKit.NSWindow on thread.main {
+@thread(main)
+class SmoothWindow extends AppKit.NSWindow {
   constructor(frame: AppKit.NSRect) {
     super.initWithContentRect(
       frame,
@@ -69,7 +70,7 @@ uses `new SmoothWindow(frame)`, not an object-literal initializer.
 - `as "selector:"` reuses the existing explicit native-selector mapping.
 - `super` invokes the superclass implementation on the same native object;
   ordinary virtual dispatch back into the override would be incorrect.
-- `on thread.main` uses the existing executor vocabulary. Declaring affinity
+- `@thread(main)` uses the existing executor vocabulary. Declaring affinity
   does not prove that arbitrary native callers honor it; callback provenance
   and inherited requirements remain part of checking.
 - Ordinary Z-to-Z inheritance is not enabled. Existing Z ARC classes and
@@ -225,7 +226,7 @@ declare module "AppKit/AppKit.h" {
   ): _ {
     callback selector {
       target target;
-      type (in link: CADisplayLink) => void on thread.main;
+      type @thread(main) (in link: CADisplayLink) => void;
       invoked repeatedly;
     }
   }
@@ -241,7 +242,7 @@ The executable slice checks the referenced method's signature and the target's
 receiver type against that assertion. This is not an independently Clang-verified callback
 typedef, unlike the existing C callback contract.
 
-The function type's `on thread.main` is an inbound requirement, not a claim
+The function type's `@thread(main)` is an inbound requirement, not a claim
 that the factory schedules delivery there. Generated method entries must
 check main before touching Z state, with no implicit hop; the caller must add
 the link to the main run loop. Do not invent an unconditional `thread caller`
@@ -345,7 +346,10 @@ before that scope ended failed the regression oracle. The gate name is protected
 by raw-source generated-symbol hygiene. Native subclass bindings also enforce Z's
 existing reserved `_z_` prefix, and generated accesses qualify the receiver. A
 superclass initializer returning an already-ready receiver is rejected instead
-of letting another construction operate on its live state. This is internal ABI
+of letting another construction operate on its live state. It must also return an
+instance of the Z class or of a subclass the runtime derives from it, as
+key-value observation does when a superclass observes itself during
+initialization; any other object traps. This is internal ABI
 hygiene and lifecycle enforcement, not a raw sandbox.
 
 The differential fixture checks 200 iterations / 400 objects per run, with
@@ -500,7 +504,8 @@ freshly bootstrapped compiler rather than Stage 0.
 ### Inline owned storage
 
 ```zs
-class Counter extends native.CounterBase on thread.main {
+@thread(main)
+class Counter extends native.CounterBase {
   private offset: i32;
   private title: String;
 

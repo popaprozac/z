@@ -1,11 +1,13 @@
 import { TaskScope } from "std/async";
 import { thread } from "std/thread";
 
-class Runtime on thread.main {
+@thread(main)
+class Runtime {
   readonly updates: TaskScope;
 }
 
-function inspect(in runtime: Runtime): i32 on thread.main {
+@thread(main)
+function inspect(in runtime: Runtime): i32 {
   const updates = runtime.updates;
   return 1;
 }
@@ -14,7 +16,8 @@ async function complete(): void {
   return;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const runtime = new Runtime({ updates: new TaskScope() });
   const result = inspect(in runtime) + inspect(in runtime) - 2;
   const updates = runtime.updates;

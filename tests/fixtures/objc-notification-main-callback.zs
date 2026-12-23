@@ -3,12 +3,14 @@ import { thread } from "std/thread";
 
 const notificationName: String = "ZCallerExecutor";
 
-class Observations on thread.main {
+@thread(main)
+class Observations {
   count: i32;
   function observe(inout this): void { this.count = this.count + 1; }
 }
 
-class Subject extends native.NSWindow on thread.main {
+@thread(main)
+class Subject extends native.NSWindow {
   constructor() {
     super.initWithContentRect(native.NSMakeRect(0, 0, 100, 100),
       styleMask: native.NSWindowStyleMaskTitled,
@@ -18,7 +20,8 @@ class Subject extends native.NSWindow on thread.main {
   function read(): i32 as "read" { return 1; }
 }
 
-function observeEvents(): i32 on thread.main {
+@thread(main)
+function observeEvents(): i32 {
   const app = native.NSApplication.sharedApplication;
   const center = native.NSNotificationCenter.defaultCenter;
   const state = new Observations({ count: 0 });

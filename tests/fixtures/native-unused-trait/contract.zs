@@ -5,7 +5,8 @@ export struct Failure {
 }
 
 // Requirements whose types nothing else in an importing program names.
-export trait Service on thread.main {
+@thread(main)
+export trait Service {
   function many(): Option<Array<String>>;
   function index(): Option<usize>;
   function names(in prefix: String): Option<Set<String>>;

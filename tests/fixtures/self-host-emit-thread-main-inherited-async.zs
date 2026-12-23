@@ -1,9 +1,11 @@
 import { thread } from "std/thread";
 
-async function load(): i32 on thread.main {
+@thread(main)
+async function load(): i32 {
   return 42;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   return await load() - 42;
 }

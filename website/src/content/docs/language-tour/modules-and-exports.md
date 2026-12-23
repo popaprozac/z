@@ -52,8 +52,8 @@ inaccessible constructor signature is omitted from public metadata and editor
 call surfaces.
 
 `internal` is a Z package boundary, not a C visibility annotation or a
-native-code security boundary. An internal function cannot also be `export c`;
-only explicit `export c function` declarations become supported C entry points
+native-code security boundary. An internal function cannot also be `@abi(c)`;
+only explicit `@abi(c)` function declarations become supported C entry points
 and appear in generated consumer headers. Public C wrappers may call internal Z
 operations, preserving a narrow external ABI. A C-layout type that appears in
 that ABI must still be described in the header even when dependent Z packages

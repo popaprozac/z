@@ -98,7 +98,22 @@ export struct NativeValueBinding {
   suspensionBorrowRoot: String;
   initialization: NativeInitializationState;
   ownership: NativeOwnershipState;
+  // Where the value moved while `ownership` is not available: on a path that
+  // may have moved it, that path's move. Line 0 when no site is known.
+  movedLine: usize = 0;
+  movedColumn: usize = 0;
+  movedLength: usize = 0;
   outputParameter: boolean;
+  // An owned local holding Arena views. It is a view binding only for its
+  // provenance, so it can still move into its Arena; a borrow in place clears it.
+  ownedViewBearing: boolean = false;
+}
+
+// Where a binding's value moved, as NativeValueBinding records it.
+export struct NativeMoveSite {
+  line: usize;
+  column: usize;
+  length: usize;
 }
 
 export function copyValueBindings(
@@ -126,7 +141,11 @@ export function copyValueBindings(
       ),
       initialization: binding.initialization,
       ownership: binding.ownership,
+      movedLine: binding.movedLine,
+      movedColumn: binding.movedColumn,
+      movedLength: binding.movedLength,
       outputParameter: binding.outputParameter,
+      ownedViewBearing: binding.ownedViewBearing,
     }));
   }
   return copied;
@@ -350,9 +369,33 @@ export function arenaBundleMoveIsAllowed(
   ) == "allowed";
 }
 
+function arenaStoreMoveBindingName(offset: usize): String {
+  return `__z_native_arena_store_move_${offset}`;
+}
+
+// Arena.create stores this value in the Arena that owns every view in it.
+export function allowArenaStoreMove(
+  inout bindings: Array<NativeValueBinding>,
+  offset: usize
+): void {
+  const name = arenaStoreMoveBindingName(offset);
+  addValueBinding(inout bindings, name, "allowed");
+}
+
+export function arenaStoreMoveIsAllowed(
+  in bindings: Array<NativeValueBinding>,
+  offset: usize
+): boolean {
+  const name = arenaStoreMoveBindingName(offset);
+  return valueBindingType(bindings, name) == "allowed";
+}
+
+// The Arena's views moved with it into the bundle built at `line`:`column`.
 export function closeArenaViewBindings(
   inout bindings: Array<NativeValueBinding>,
-  in owner: String
+  in owner: String,
+  line: usize,
+  column: usize
 ): void {
   let index: usize = 0;
   while (index < bindings.length) {
@@ -362,6 +405,7 @@ export function closeArenaViewBindings(
     ) {
       bindings[index].viewLive = false;
       bindings[index].ownership = NativeOwnershipState.moved;
+      setBindingMoveSite(inout bindings, index, line, column, 1);
     }
     index = index + 1;
   }
@@ -558,7 +602,11 @@ export function setValueBindingClassAlias(
       ),
       initialization: bindings[index].initialization,
       ownership: bindings[index].ownership,
+      movedLine: bindings[index].movedLine,
+      movedColumn: bindings[index].movedColumn,
+      movedLength: bindings[index].movedLength,
       outputParameter: bindings[index].outputParameter,
+      ownedViewBearing: bindings[index].ownedViewBearing,
     });
     return;
   }
@@ -589,7 +637,11 @@ function replaceBindingClassAliasContained(
     ),
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
+    movedLine: bindings[index].movedLine,
+    movedColumn: bindings[index].movedColumn,
+    movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -699,6 +751,18 @@ export function valueBindingViewPath(
   return "";
 }
 
+export function valueBindingIsOwnedViewBearing(
+  in bindings: Array<NativeValueBinding>,
+  in name: String
+): boolean {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) return bindings[index].ownedViewBearing;
+  }
+  return false;
+}
+
 export function valueBindingIsMatchBorrowed(
   in bindings: Array<NativeValueBinding>,
   in name: String
@@ -770,7 +834,11 @@ function replaceBindingInitialization(
     ),
     initialization,
     ownership: bindings[index].ownership,
+    movedLine: bindings[index].movedLine,
+    movedColumn: bindings[index].movedColumn,
+    movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -814,7 +882,11 @@ function replaceBindingType(
     ),
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
+    movedLine: bindings[index].movedLine,
+    movedColumn: bindings[index].movedColumn,
+    movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -846,7 +918,11 @@ function replaceBindingViewOwner(
     ),
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
+    movedLine: bindings[index].movedLine,
+    movedColumn: bindings[index].movedColumn,
+    movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -878,7 +954,11 @@ function replaceBindingViewPath(
     ),
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
+    movedLine: bindings[index].movedLine,
+    movedColumn: bindings[index].movedColumn,
+    movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -913,7 +993,11 @@ function replaceBindingViewLive(
     ),
     initialization: bindings[index].initialization,
     ownership: bindings[index].ownership,
+    movedLine: bindings[index].movedLine,
+    movedColumn: bindings[index].movedColumn,
+    movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -1063,7 +1147,11 @@ function replaceBindingOwnership(
     ),
     initialization: bindings[index].initialization,
     ownership,
+    movedLine: bindings[index].movedLine,
+    movedColumn: bindings[index].movedColumn,
+    movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
+    ownedViewBearing: bindings[index].ownedViewBearing,
   });
 }
 
@@ -1080,6 +1168,56 @@ export function setValueBindingOwnership(
       return;
     }
   }
+}
+
+function setBindingMoveSite(
+  inout bindings: Array<NativeValueBinding>,
+  index: usize,
+  line: usize,
+  column: usize,
+  length: usize
+): void {
+  bindings[index].movedLine = line;
+  bindings[index].movedColumn = column;
+  bindings[index].movedLength = length;
+}
+
+// The value moved at `line`:`column`, over `length` bytes of source.
+export function markValueBindingMoved(
+  inout bindings: Array<NativeValueBinding>,
+  in name: String,
+  line: usize,
+  column: usize,
+  length: usize
+): void {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) {
+      bindings[index].ownership = NativeOwnershipState.moved;
+      setBindingMoveSite(inout bindings, index, line, column, length);
+      return;
+    }
+  }
+}
+
+// Where a moved or maybe-moved binding moved; line 0 when that is unknown.
+export function valueBindingMoveSite(
+  in bindings: Array<NativeValueBinding>,
+  in name: String
+): NativeMoveSite {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) {
+      return NativeMoveSite({
+        line: bindings[index].movedLine,
+        column: bindings[index].movedColumn,
+        length: bindings[index].movedLength,
+      });
+    }
+  }
+  return NativeMoveSite({ line: 0, column: 0, length: 0 });
 }
 
 export function borrowValueBindingInPlace(
@@ -1116,6 +1254,9 @@ export function borrowValueBindingInPlace(
         ),
         initialization: bindings[index].initialization,
         ownership: bindings[index].ownership,
+        movedLine: bindings[index].movedLine,
+        movedColumn: bindings[index].movedColumn,
+        movedLength: bindings[index].movedLength,
         outputParameter: bindings[index].outputParameter,
       });
       return;
@@ -1154,6 +1295,9 @@ export function borrowMatchValueBindingInPlace(
         suspensionBorrowRoot: name.copyBytes(0, name.byteLength),
         initialization: bindings[index].initialization,
         ownership: bindings[index].ownership,
+        movedLine: bindings[index].movedLine,
+        movedColumn: bindings[index].movedColumn,
+        movedLength: bindings[index].movedLength,
         outputParameter: bindings[index].outputParameter,
       });
       return;
@@ -1195,6 +1339,9 @@ export function borrowClosureBindingInPlace(
         ),
         initialization: bindings[index].initialization,
         ownership: bindings[index].ownership,
+        movedLine: bindings[index].movedLine,
+        movedColumn: bindings[index].movedColumn,
+        movedLength: bindings[index].movedLength,
         outputParameter: bindings[index].outputParameter,
       });
       return;
@@ -1262,8 +1409,31 @@ export function copyBindingFlowStates(
       ),
       initialization: source[index].initialization,
       ownership: source[index].ownership,
+      movedLine: source[index].movedLine,
+      movedColumn: source[index].movedColumn,
+      movedLength: source[index].movedLength,
       outputParameter: target[index].outputParameter,
+      ownedViewBearing: target[index].ownedViewBearing,
     });
+    index = index + 1;
+  }
+}
+
+// The types, narrowed or not, that `source` gives each of the program's own
+// bindings; their flow states stay as `target` has them. Compiler bindings
+// (`__z_native...`) keep their merged values, which a loop still needs from
+// a branch that left for it.
+export function copyBindingNarrowing(
+  inout target: Array<NativeValueBinding>,
+  in source: Array<NativeValueBinding>
+): void {
+  let index: usize = 0;
+  while (index < target.length && index < source.length) {
+    if (!bindingNameHasPrefix(target[index].name, "__z_native")) {
+      target[index].typeName = copy source[index].typeName;
+      target[index].instanceNarrowed = source[index].instanceNarrowed;
+      target[index].narrowedFrom = copy source[index].narrowedFrom;
+    }
     index = index + 1;
   }
 }
@@ -1346,8 +1516,84 @@ export function mergeBindingFlowStates(
       index,
       mergedOwnership(left[index].ownership, right[index].ownership)
     );
+    // A move on either path is where a later use finds it moved.
+    if (left[index].ownership != NativeOwnershipState.available) {
+      setBindingMoveSite(inout target, index, left[index].movedLine, left[index].movedColumn,
+        left[index].movedLength);
+    } else {
+      setBindingMoveSite(inout target, index, right[index].movedLine, right[index].movedColumn,
+        right[index].movedLength);
+    }
     index = index + 1;
   }
+}
+
+// Joins `incoming`, another state that reaches the same point, into `target`.
+export function joinBindingFlowStates(
+  inout target: Array<NativeValueBinding>,
+  in incoming: Array<NativeValueBinding>
+): void {
+  const current = copyValueBindings(target);
+  mergeBindingFlowStates(inout target, current, incoming);
+}
+
+// Joins the ownership and initialization of `incoming`, another state that
+// reaches the same point, into each binding of `target`, and answers whether
+// that changed any.
+export function joinBindingOwnership(
+  inout target: Array<NativeValueBinding>,
+  in incoming: Array<NativeValueBinding>
+): boolean {
+  let changed = false;
+  let index: usize = 0;
+  while (index < target.length && index < incoming.length) {
+    const ownership = mergedOwnership(target[index].ownership, incoming[index].ownership);
+    if (
+      target[index].ownership == NativeOwnershipState.available
+      && incoming[index].ownership != NativeOwnershipState.available
+    ) {
+      setBindingMoveSite(inout target, index, incoming[index].movedLine, incoming[index].movedColumn,
+        incoming[index].movedLength);
+    }
+    if (ownership != target[index].ownership) {
+      replaceBindingOwnership(inout target, index, ownership);
+      changed = true;
+    }
+    const initialization = mergedInitialization(
+      target[index].initialization,
+      incoming[index].initialization
+    );
+    if (initialization != target[index].initialization) {
+      replaceBindingInitialization(inout target, index, initialization);
+      changed = true;
+    }
+    index = index + 1;
+  }
+  return changed;
+}
+
+// Gives the first `count` bindings of `target` their ownership and
+// initialization in `source`.
+export function copyBindingOwnership(
+  inout target: Array<NativeValueBinding>,
+  in source: Array<NativeValueBinding>,
+  count: usize
+): void {
+  let index: usize = 0;
+  while (index < count && index < target.length && index < source.length) {
+    replaceBindingOwnership(inout target, index, source[index].ownership);
+    setBindingMoveSite(inout target, index, source[index].movedLine, source[index].movedColumn,
+      source[index].movedLength);
+    replaceBindingInitialization(inout target, index, source[index].initialization);
+    index = index + 1;
+  }
+}
+
+// The bindings where a `break` or `continue` leaves its block. A break's
+// state reaches the loop's exit; a continue's also starts the next iteration.
+export struct NativeLoopExit {
+  continuing: boolean;
+  bindings: Array<NativeValueBinding>;
 }
 
 // Child-task loans. Each explicit `async scope` opens one task-loan binding

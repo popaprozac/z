@@ -211,7 +211,7 @@ bun run z run path/to/project/smoke.zs
 
 An executable build publishes the target's named native binary. The
 `"static-library"` and `"shared-library"` kinds instead require one or more
-checked `export c function` declarations and publish a guarded C/C++ header
+checked `@abi(c)` function declarations and publish a guarded C/C++ header
 plus the selected native library. The header includes target-scoped runtime
 initialization and shutdown; native hosts initialize before their first export
 call and shut down after joining native workers and releasing callbacks. See
@@ -278,7 +278,7 @@ The bootstrapped native command accepts the same project-directory forms for
 z check [entry.zs | project-directory | z.json]
 z test [entry.zs | project-directory | z.json]
 z emit [entry.zs | project-directory | z.json]
-z metadata [entry.zs | project-directory | z.json]
+z metadata [entry.zs | project-directory | z.json] [--declarations]
 z emit <entry.zs> <output.c>                 # bootstrap compatibility
 z build [project-directory | z.json] [--release]
 z build <entry.zs> <output> [--release]      # bootstrap compatibility
@@ -286,11 +286,22 @@ z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 ```
 
 `emit` prints readable C without invoking Clang or writing a project artifact;
-the two-path bootstrap compatibility form writes the requested file. `build`
+the two-path bootstrap compatibility form writes the requested file.
+`metadata --declarations` lists the program's declarations without checking
+bodies, for generators that run before the generated bodies check: declaration
+errors are listed in its JSON `diagnostics`, and it exits 0 whenever it writes
+JSON. See [the native driver](../compiler/driver/README.md) for the schema. `build`
 retains generated C in its cache while publishing the requested native output.
 Native `run` uses the project-local
 `.z-cache/run` and skips Clang when emitted C, target/toolchain settings,
-foreign evidence, and resolved library bytes are unchanged.
+foreign evidence, and resolved library bytes are unchanged. Header contracts
+live in the project's `.z-cache/foreign`, except those that read nothing in the
+project but their `.zd`: every project reads these from one machine-wide cache,
+`~/Library/Caches/z` on macOS and `$XDG_CACHE_HOME/z` or `~/.cache/z`
+elsewhere. Set `Z_CACHE_DIR` to move it, or to `off` to turn it off. Deleting
+it is safe; the next run makes what it needs again. Contracts whose headers or toolchain
+changed are removed from both, at most once a day; see
+[the Foreign Interface IR](foreign-interface-ir.md).
 
 The native-frontend flag enables a deliberately narrow hybrid mode. Stage 0
 still produces the user-facing diagnostics first; after it succeeds, the native frontend
@@ -439,6 +450,50 @@ subtarget. Reusable libraries declare the corresponding requirements under
 `library.native.includeDirectories` and `library.native.link`; consumers gain
 them automatically through the checked dependency graph.
 
+Requirements that differ by platform go under `platforms`, in `target` and in
+`library.native`. Its keys are `macos`, `linux`, and `windows`, and each entry
+takes `includeDirectories`, `link`, and `pkgConfig`:
+
+```json
+{
+  "library": {
+    "entry": "src/host.zs",
+    "native": {
+      "platforms": {
+        "macos": { "link": { "frameworks": ["AppKit", "WebKit"] } },
+        "linux": { "pkgConfig": ["gtk4", "webkitgtk-6.0"] },
+        "windows": { "link": { "libraries": ["ole32", "user32"] } }
+      }
+    }
+  }
+}
+```
+
+The entry for the platform being built joins the common requirements, and a
+dependency's entry composes like its common ones. The other entries are not
+applied, so their directories need not exist on this machine. The platform is
+`target.platform` when set, and otherwise the compiler's own. Frameworks exist
+only on Apple platforms: a framework listed for `linux` or `windows` is a
+manifest error, and so is a common one when building for either, which names
+the manifest and the framework rather than leaving it to the linker. Stage 0
+does not read `platforms`.
+
+`pkgConfig` lists system packages, such as GTK on Linux, whose paths differ
+between machines. It is accepted in `target`, in `library.native`, and in each
+`platforms` entry. The native driver runs `pkg-config --cflags` and
+`pkg-config --libs` for each package, or the program named by the `PKG_CONFIG`
+environment variable, and maps the flags onto the settings above: `-I` and
+`-isystem` become include directories, `-L` and `-l` library directories and
+libraries, `-framework` (also as `-Wl,-framework,`) frameworks on macOS, and
+`-D`, `-pthread`, and `-Wl,-rpath,` the preprocessor definitions, threading
+flag, and runtime search paths that only pkg-config supplies. Compiler tuning
+and warning flags in `--cflags` (`-m…`, `-f…`, `-W…`) are skipped, since Z
+chooses how it compiles C; any other flag is a manifest error naming the
+package and the flag. A package pkg-config cannot find is an error, and so is
+a missing `pkg-config`. pkg-config describes the machine it runs on, so it runs
+only when building for the compiler's own platform. Its results join the build
+cache key and reach header import. Stage 0 does not read `pkgConfig`.
+
 Run the macOS probe in project mode:
 
 ```sh
@@ -471,20 +526,39 @@ descriptions, required-field diagnostics, and primitive shape validation.
 Definitions include Z modules plus imported project, SDK, and generated native
 headers when the toolchain reports a concrete declaration location.
 
-Diagnostics for `.zs` files come from the native compiler's `z check`, which
-reads saved files, so they update when a file opens or saves. The server uses
-the `z.compilerPath` setting, then `z` on `PATH`, then the repository's
-`.z-cache/bootstrap/z`. With none of these, and for `.zd` files and untitled
-buffers, the Stage 0 checker reports diagnostics as you type. Highlighting,
-hover, completion, and definitions come from Stage 0, so code that only the
-native compiler accepts can lose them.
+Hover, definitions, diagnostics, and semantic highlighting come from `z lsp`, the native compiler's
+language server, which the extension starts from the `z.compilerPath` setting,
+then `z` on `PATH`, then the repository's `.z-cache/bootstrap/z`. `z lsp`
+checks the editor's unsaved text: once edits pause for 200 ms, it re-checks
+the open modules the edit reaches and reports the first error on the file that
+has it, which may be an imported module. Hover shows a binding's checked type,
+or a declaration's signature with its attributes and the comment above it;
+definitions go to Z declarations in any module or package, and to `.zd`
+declarations of header imports. Both need the module's last check to succeed:
+while it has an error they answer nothing. Highlighting colors each name by
+what the check resolved it to, with Stage 0's token legend: types, classes,
+traits, enums and their members, functions, methods, fields, parameters,
+locals, type parameters, namespaces, and compiler attributes. A name the check
+did not resolve gets no token, so the TextMate grammar colors it. While a file
+has an error, or before an edit's check finishes, keywords and attributes are
+colored from the text and names keep the last successful check's colors
+outside the text edited since; each finished check refreshes them. Completion
+still comes from Stage 0, so code that only the native compiler accepts can
+lose it. When `z lsp` cannot start, the extension says so once
+and Stage 0 answers everything: diagnostics then come from `z check` when a
+file opens or saves, or, without a native `z`, from the Stage 0 checker as you
+type. A `z check` can take several seconds: the status bar shows it while it
+runs, and a save during a check lets it finish, then checks the latest saved
+text once more. Saving unchanged text reuses the last result unless another
+file was saved since.
 
-Editor information is error-tolerant. A semantic diagnostic does not erase the
-rest of the document: Z keeps syntax-derived highlighting and local declaration
-hover available, and an unchanged document retains its last successful rich
-semantic information when one of its dependencies becomes invalid. The
-diagnostic remains authoritative; fallback editor information is never treated
-as proof that the program compiles.
+Stage 0's editor information is error-tolerant. A semantic diagnostic does not
+erase the rest of the document: Z keeps syntax-derived highlighting and local
+declaration hover available. A name whose kind needs analysis, such as a
+member, or a local name once parsing fails, gets no semantic token, so the
+TextMate grammar colors it. An unchanged document retains its last successful
+rich semantic information when one of its dependencies becomes invalid. The diagnostic remains authoritative; fallback editor information is
+never treated as proof that the program compiles.
 
 The extension watches `compiler/src` and restarts its language server after
 compiler changes. Grammar or extension-host changes still require an editor
@@ -492,10 +566,11 @@ reload. Bun must be discoverable on the editor's `PATH`; the extension also
 checks the standard `~/.bun/bin/bun` installation and supports the `z.bunPath`
 setting.
 
-Another LSP client can start the server directly:
+Another LSP client can start either server directly:
 
 ```sh
-bun run lsp
+z lsp        # hover, definitions, diagnostics, and semantic highlighting
+bun run lsp  # Stage 0: completion, and the rest
 ```
 
 ## Where to continue

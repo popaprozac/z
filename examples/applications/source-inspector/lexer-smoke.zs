@@ -24,13 +24,13 @@ function verifyLexer(): i32 throws LexerError {
   if (!hasKind(numberTokens, 0, TokenKind.number)) return 13;
   if (numberTokens[0].text != "42.5e-2") return 14;
 
-  const templateTokens = try tokenize("`ready ${value + 1}` on thread.main");
+  const templateTokens = try tokenize("`ready ${value + 1}` on");
   if (!hasKind(templateTokens, 0, TokenKind.templateStart)) return 15;
   if (!hasKind(templateTokens, 1, TokenKind.templateText)) return 16;
   if (!hasKind(templateTokens, 2, TokenKind.templateExpressionStart)) return 17;
   if (!hasKind(templateTokens, 6, TokenKind.templateExpressionEnd)) return 18;
   if (!hasKind(templateTokens, 7, TokenKind.templateEnd)) return 19;
-  if (!hasKind(templateTokens, 8, TokenKind.onKeyword)) return 20;
+  if (!hasKind(templateTokens, 8, TokenKind.identifier)) return 20;
 
   const commentTokens = try tokenize("const /* first\nsecond */ value = 1;");
   if (commentTokens.length != 6) return 21;
@@ -59,7 +59,7 @@ function main(): i32 {
   };
   if (commentStatus != 0) return commentStatus;
 
-  const invalid = attempt tokenize("@");
+  const invalid = attempt tokenize("#");
   return match (invalid) {
     success(tokens) => 29;
     failure(error) => error.line == 1 && error.column == 1 ? 0 : 30;

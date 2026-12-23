@@ -4,6 +4,7 @@ import type {
   NewExpression,
   Program,
 } from "./ast.ts";
+import { threadAttributedTypeSpelling } from "./function-types.ts";
 import type { SourceModuleBatch } from "./modules.ts";
 import type {
   Stage1ModuleGraph,
@@ -193,6 +194,16 @@ export function createZProgramMetadata(
   };
 }
 
+const typeNameKeys = new Set(["typeName", "returnType", "errorType", "payloadType", "type"]);
+const typeNameArrayKeys = new Set(["parameterTypes", "typeArguments"]);
+
+// Types are written as source spells them: `@thread(main) () => void`.
 export function renderZProgramMetadata(metadata: ZProgramMetadata): string {
-  return `${JSON.stringify(metadata)}\n`;
+  return `${JSON.stringify(metadata, (key, value) => {
+    if (typeof value === "string" && typeNameKeys.has(key)) return threadAttributedTypeSpelling(value);
+    if (Array.isArray(value) && typeNameArrayKeys.has(key)) {
+      return value.map((item) => typeof item === "string" ? threadAttributedTypeSpelling(item) : item);
+    }
+    return value;
+  })}\n`;
 }

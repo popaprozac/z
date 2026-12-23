@@ -30,7 +30,7 @@ import { lex } from "./lexer.ts";
 import { parse } from "./parser.ts";
 import { displayArrayType, parseDynamicArrayType, parseFixedArrayType, parseSliceType } from "./array-types.ts";
 import { genericTypeName, parseGenericType } from "./generic-types.ts";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, resolve } from "node:path";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import {
@@ -493,6 +493,8 @@ function serviceDiagnostic(diagnostic: DiagnosticError, fileName: string): Servi
 }
 
 export function completions(source: string, fileName: string, offset: number): CompletionItem[] {
+  const attribute = attributeCompletions(source, fileName, offset);
+  if (attribute) return attribute;
   if (fileName.endsWith(".zd")) return foreignDeclarationCompletions(source, fileName, offset);
   const selectiveImport = selectiveImportCompletions(source, fileName, offset);
   if (selectiveImport) return selectiveImport;
@@ -593,6 +595,162 @@ export function completions(source: string, fileName: string, offset: number): C
   return labels.length > 0 ? labels : symbolCompletions(source, fileName, offset);
 }
 
+// The compiler attributes, their arguments, and what each means, as the
+// language reference states them.
+const compilerAttributes: Record<string, { readonly detail: string; readonly arguments: Record<string, string> }> = {
+  thread: {
+    detail: "the thread a declaration runs on: main or any",
+    arguments: {
+      main: "callable only on the main thread; other threads `await` it and hop to main",
+      any: "may run on any thread; it does not schedule or hop",
+    },
+  },
+  abi: {
+    detail: "C symbol and layout for an exported function, struct, or enum",
+    arguments: { c: "C symbol and layout; `name:` sets the C name" },
+  },
+  raw: {
+    detail: "a function body written as C, C++, or Objective-C source",
+    arguments: {
+      c: "the function body is C source",
+      cpp: "the function body is C++ source",
+      objc: "the function body is Objective-C source",
+    },
+  },
+  if: {
+    detail: "keeps a declaration only where a target condition holds",
+    arguments: {},
+  },
+};
+const targetFacts: Record<string, string> = {
+  macos: "compiling for macOS",
+  linux: "compiling for Linux",
+  windows: "compiling for Windows",
+  arm64: "compiling for arm64",
+  x64: "compiling for x64",
+};
+const attributeStart = String.raw`(?:^|[\s=(:,<])@`;
+const attributeNamePattern = new RegExp(`${attributeStart}([A-Za-z_]*)$`);
+// An unclosed `@name(` on the line before the cursor, with its arguments so far.
+const openAttributePattern = new RegExp(
+  `${attributeStart}(thread|abi|raw|if)\\s*\\(((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*)$`,
+);
+
+function lineBefore(source: string, offset: number): string {
+  return source.slice(source.lastIndexOf("\n", offset - 1) + 1, offset);
+}
+
+// Completion for an attribute name after `@`, then for its arguments. A `.zd`
+// file takes only `@thread(main)`. Null when the cursor is not in an attribute.
+function attributeCompletions(source: string, fileName: string, offset: number): CompletionItem[] | null {
+  const declarations = fileName.endsWith(".zd");
+  const line = lineBefore(source, offset);
+  const named = attributeNamePattern.exec(line);
+  if (named) {
+    return filterCompletions(
+      Object.entries(compilerAttributes)
+        .filter(([name]) => !declarations || name === "thread")
+        .map(([name, attribute]) => ({ label: name, kind: completionKinds.keyword, detail: attribute.detail, sortText: `0-${name}` })),
+      named[1],
+      10,
+    );
+  }
+  const open = openAttributePattern.exec(line);
+  if (!open) return null;
+  const [, name, written] = open;
+  if (declarations && name !== "thread") return [];
+  const prefix = /[A-Za-z_]*$/.exec(written)![0];
+  const head = written.slice(0, written.length - prefix.length);
+  const item = (label: string, kind: number, detail: string, insertText?: string): CompletionItem => (
+    { label, kind, detail, sortText: `0-${label}`, ...(insertText ? { insertText } : {}) }
+  );
+  let items: CompletionItem[] = [];
+  if (name === "if") {
+    if (/\btarget\.$/.test(head)) {
+      items = Object.entries(targetFacts)
+        .map(([fact, detail]) => item(fact, completionKinds.property, `target.${fact}: boolean  // ${detail}`));
+    } else if (/(?:^|[\s(!&|])$/.test(head)) {
+      items = [
+        item("target", completionKinds.module, "target facts from std/target: macos, linux, windows, arm64, x64"),
+        item("true", completionKinds.keyword, "always kept"),
+        item("false", completionKinds.keyword, "never kept"),
+      ];
+    }
+  } else if (name === "abi" && /^\s*c\s*,\s*$/.test(head)) {
+    items = [item("name", completionKinds.property, "name: \"symbol\"  // sets the C name", "name: ")];
+  } else if (/^\s*$/.test(head)) {
+    items = Object.entries(compilerAttributes[name].arguments)
+      .filter(([argument]) => !declarations || argument === "main")
+      .map(([argument, detail]) => item(
+        argument,
+        name === "thread" ? completionKinds.property : completionKinds.keyword,
+        `@${name}(${argument})  // ${detail}`,
+      ));
+  }
+  return filterCompletions(items, prefix, 20);
+}
+
+// What the attribute name or argument at `offset` means.
+function attributeHover(source: string, offset: number): Hover | null {
+  const word = wordAt(source, offset);
+  if (!word) return null;
+  const line = lineBefore(source, word.start);
+  const show = (value: string) => markdownHover(value, source, word.start, word.end);
+  let name: string;
+  let argument: string | undefined;
+  if (attributeNamePattern.exec(line)?.[1] === "" && Object.hasOwn(compilerAttributes, word.text)) {
+    name = word.text;
+    argument = /^\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(source.slice(word.end))?.[1];
+  } else {
+    const open = openAttributePattern.exec(line);
+    if (!open) return null;
+    name = open[1];
+    argument = name === "abi" ? "c" : word.text;
+    if (name === "if" && /\btarget\.$/.test(open[2]) && Object.hasOwn(targetFacts, word.text)) {
+      return show(`target.${word.text}: boolean  // ${targetFacts[word.text]}`);
+    }
+  }
+  if (name === "if") return show("@if(condition)  // the declaration exists only when the condition holds");
+  const meaning = argument ? compilerAttributes[name].arguments[argument] : undefined;
+  return meaning
+    ? show(`@${name}(${argument})  // ${meaning}`)
+    : show(`@${name}(${Object.keys(compilerAttributes[name].arguments).join(" | ")})  // ${compilerAttributes[name].detail}`);
+}
+
+// Attribute tokens read as their parts: `@name` as a modifier, a thread as the
+// `thread.main` property it names, a native language as a keyword, `name:` as
+// a parameter label, and an `@if` fact as a property of `target`. Like
+// completion and hover, an attribute is read on its own line.
+function attributeTokenClassifications(
+  tokens: ReturnType<typeof lex>,
+): Map<number, { readonly type: number; readonly modifiers: number }> {
+  const classifications = new Map<number, { readonly type: number; readonly modifiers: number }>();
+  const classify = (token: ReturnType<typeof lex>[number], type: (typeof semanticTokenTypes)[number], modifiers = 0): void => {
+    classifications.set(token.location.offset, { type: semanticTokenTypes.indexOf(type), modifiers });
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const name = tokens[index + 1]?.text ?? "";
+    if (tokens[index].kind !== "at" || !Object.hasOwn(compilerAttributes, name) || tokens[index + 2]?.kind !== "leftParen") continue;
+    classify(tokens[index], "modifier");
+    classify(tokens[index + 1], "modifier");
+    const line = tokens[index].location.line;
+    let depth = 0;
+    for (let cursor = index + 2; cursor < tokens.length && tokens[cursor].location.line === line; cursor += 1) {
+      const token = tokens[cursor];
+      if (token.kind === "leftParen") depth += 1;
+      else if (token.kind === "rightParen") {
+        depth -= 1;
+        if (depth === 0) break;
+      } else if (name === "thread" && (token.text === "main" || token.text === "any")) classify(token, "property", 6);
+      else if (name === "if" && token.text === "target" && tokens[cursor + 1]?.kind === "dot") classify(token, "namespace", 4);
+      else if (name === "if" && tokens[cursor - 1]?.kind === "dot" && tokens[cursor - 2]?.text === "target") classify(token, "property", 6);
+      else if (name !== "if" && Object.hasOwn(compilerAttributes[name].arguments, token.text)) classify(token, "keyword");
+      else if (name === "abi" && token.text === "name" && tokens[cursor + 1]?.kind === "colon") classify(token, "parameter");
+    }
+  }
+  return classifications;
+}
+
 export const semanticTokenTypes = [
   "namespace",
   "type",
@@ -618,8 +776,12 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
   if (!context) return syntacticSemanticTokens(source, fileName);
   const classifications = new Map<number, { readonly type: number; readonly modifiers: number }>();
   const bindings = collectBindings(context);
+  // Only this document's bindings classify its tokens; filtered once here
+  // rather than for every token.
+  const documentFileName = resolve(fileName);
   const bindingsByName = new Map<string, Binding[]>();
   for (const binding of bindings) {
+    if (binding.fileName && resolve(binding.fileName) !== documentFileName) continue;
     const named = bindingsByName.get(binding.name) ?? [];
     named.push(binding);
     bindingsByName.set(binding.name, named);
@@ -817,7 +979,7 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
       continue;
     }
     const callableAliasParameter = next?.kind === "colon"
-      && /(?:^|\n)\s*(?:(?:export|internal)\s+)?type\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:async\s+)?\([^;]*$/.test(
+      && /(?:^|\n)\s*(?:(?:export|internal)\s+)?type\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:@thread\((?:main|any)\)\s*)?(?:async\s+)?\([^;]*$/.test(
         source.slice(Math.max(0, token.location.offset - 1000), token.location.offset),
       );
     if (callableAliasParameter) {
@@ -926,9 +1088,7 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
       classifications.set(token.location.offset, { type: semanticTokenTypes.indexOf("method"), modifiers: 0 });
       continue;
     }
-    const namedBindings = (bindingsByName.get(token.text) ?? []).filter((candidate) => (
-      !candidate.fileName || resolve(candidate.fileName) === resolve(fileName)
-    ));
+    const namedBindings = bindingsByName.get(token.text) ?? [];
     const binding = namedBindings.filter((candidate) => candidate.offset <= token.location.offset).at(-1);
     if (binding) {
       const declaration = token.location.offset === binding.offset ? 1 : 0;
@@ -1131,6 +1291,7 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
     }
   }
 
+  for (const [offset, classification] of attributeTokenClassifications(tokens)) classifications.set(offset, classification);
   const encoded: number[] = [];
   let previousLine = 0;
   let previousCharacter = 0;
@@ -1148,7 +1309,9 @@ export function semanticTokens(source: string, fileName: string): { readonly dat
 }
 
 export function hover(source: string, fileName: string, offset: number): Hover | null {
-  if (fileName.endsWith(".zd")) return foreignDeclarationHover(source, fileName, offset);
+  if (fileName.endsWith(".zd")) return foreignDeclarationHover(source, fileName, offset) ?? attributeHover(source, offset);
+  const attribute = attributeHover(source, offset);
+  if (attribute) return attribute;
   const word = wordAt(source, offset);
   if (!word) return null;
   const context = safeAnalysis(source, fileName)
@@ -1158,8 +1321,8 @@ export function hover(source: string, fileName: string, offset: number): Hover |
   if (word.text === "deinit" && nativeOwner?.deinitializer?.location.offset === word.start) {
     const anyThread = Boolean(nativeOwner.deinitializer.threadContract);
     return markdownHover(anyThread
-      ? "deinit on thread.any\n// Runs exactly once on the thread releasing the final owner.\n// The body and automatic nested field cleanup must be safe on that thread.\n// Does not permit concurrent access or weaken move/borrow rules."
-      : "deinit\n// Deterministic cleanup before automatic field destruction.\n// Custom cleanup is not transferable across threads without a checked on thread.any contract.",
+      ? "@thread(any) deinit\n// Runs exactly once on the thread releasing the final owner.\n// The body and automatic nested field cleanup must be safe on that thread.\n// Does not permit concurrent access or weaken move/borrow rules."
+      : "deinit\n// Deterministic cleanup before automatic field destruction.\n// Custom cleanup is not transferable across threads without a checked `@thread(any)` contract.",
       source, word.start, word.end);
   }
   if (nativeOwner?.nativeBase && ["extends", "override", "super"].includes(word.text)) {
@@ -1171,7 +1334,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
     return markdownHover(details[word.text as keyof typeof details], source, word.start, word.end);
   }
   const nativeClass = context.sourceProgram.structs.find((declaration) => declaration.nativeBase && declaration.name === word.text);
-  if (nativeClass?.nativeBase) return markdownHover(`class ${nativeClass.name} extends ${nativeClass.nativeBase.name} on thread.main\n// native Objective-C ARC identity with private inline stored fields\n// Z entries become active after constructor cleanup; overrides call the superclass during construction and destruction\n// new callback entries trap outside Ready; all entries check main and receiver exclusivity\n// deinit runs before automatic field cleanup; stored field access stays inside the guarded receiver body`, source, word.start, word.end);
+  if (nativeClass?.nativeBase) return markdownHover(`@thread(main) class ${nativeClass.name} extends ${nativeClass.nativeBase.name}\n// native Objective-C ARC identity with private inline stored fields\n// Z entries become active after constructor cleanup; overrides call the superclass during construction and destruction\n// new callback entries trap outside Ready; all entries check main and receiver exclusivity\n// deinit runs before automatic field cleanup; stored field access stays inside the guarded receiver body`, source, word.start, word.end);
   const immediateMemberOwner = source.slice(0, word.start)
     .match(/([A-Za-z_][A-Za-z0-9_]*(?:<[^<>]+>)?)\.$/)?.[1];
   const immediateChannel = immediateMemberOwner
@@ -1195,7 +1358,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
   }
   if (word.text === "raw") {
     return markdownHover(
-      "raw c | raw cpp | raw objc  // isolated native-source boundary; prefer checked header import plus .zd when representable",
+      "@raw(c) | @raw(cpp) | @raw(objc)  // isolated native-source boundary; prefer checked header import plus .zd when representable",
       source,
       word.start,
       word.end,
@@ -1248,7 +1411,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
     )
   ) {
     return markdownHover(
-      "c  // checked C ABI contract: `export c function`, `c struct`, or fixed-representation `c enum`",
+      "c  // checked C ABI contract, written `@abi(c)` on a function, struct, or fixed-representation enum",
       source,
       word.start,
       word.end,
@@ -2013,7 +2176,7 @@ export function hover(source: string, fileName: string, offset: number): Hover |
           && ((method.visibility ?? "public") === "public"
             || insideAggregateBody(source, fileName, word.start, owner.name)
             || (method.visibility === "internal" && canAccessInternalMembers(context, owner)))) : null;
-      if (helper) return markdownHover(`${methodDetail(helper, context.typeDisplayNames)}\n// Z-only method; not an Objective-C selector\n// on thread.main; direct this calls borrow the active receiver access`, source, word.start, word.end);
+      if (helper) return markdownHover(`${methodDetail(helper, context.typeDisplayNames)}\n// Z-only method; not an Objective-C selector\n// @thread(main); direct this calls borrow the active receiver access`, source, word.start, word.end);
       if (!resolved.instance && resolved.declaration.className === "NSData" && (word.text === "copy" || word.text === "borrow")) {
         return word.text === "copy"
           ? objCDataCopyHover(resolved.declaration.typeName, source, word.start, word.end)
@@ -2112,9 +2275,9 @@ export function hover(source: string, fileName: string, offset: number): Hover |
     }
     if (resolved?.kind === "once") {
       const value = displayType(resolved.valueType, context.typeDisplayNames);
-      const placement = context.semanticInfo.shareableClasses.has(resolved.valueType) ? "" : " on thread.main";
+      const placement = context.semanticInfo.shareableClasses.has(resolved.valueType) ? "" : "@thread(main) ";
       const detail = word.text === "initialize"
-        ? `initialize(move value: ${value}): OnceLifetime<${value}>${placement}\n// publishes exactly once; the returned move-only guard owns the initialized interval`
+        ? `${placement}initialize(move value: ${value}): OnceLifetime<${value}>\n// publishes exactly once; the returned move-only guard owns the initialized interval`
         : word.text === "get"
           ? `get(): ${value}\n// synchronized retrieval from any Z-managed thread; member executor contracts still govern use`
           : word.text === "state"
@@ -3350,12 +3513,12 @@ function symbolCompletions(
       && !declaration.executorAffinity
       && Boolean(affinity);
     const executor = !mixedClass && (affinity || declaration.executorAffinity)
-      ? " on thread.main"
+      ? "@thread(main) "
       : "";
     items.push({
       label: declaration.name,
       kind: declaration.kind === "class" ? completionKinds.class : completionKinds.struct,
-      detail: `${declaration.kind} ${declaration.name}${declaration.nativeBase ? ` extends ${displayType(declaration.nativeBase.name, context.typeDisplayNames)}` : ""}${executor}${
+      detail: `${executor}${declaration.kind} ${declaration.name}${declaration.nativeBase ? ` extends ${displayType(declaration.nativeBase.name, context.typeDisplayNames)}` : ""}${
         mixedClass && affinity ? mixedClassLifecycleHover(affinity) : ""
       }`,
     });
@@ -3528,8 +3691,6 @@ function objcProtocolMethodCompletions(
   const prefix = source.slice(0, offset).match(/([A-Za-z_][A-Za-z0-9_]*)$/)?.[1] ?? "";
   const start = offset - prefix.length;
   const sanitized = source.slice(0, start) + source.slice(offset);
-  const context = safeAnalysis(sanitized, fileName) ?? importAnalysis(sanitized, fileName);
-  if (!context) return null;
   let sourceProgram: Program;
   try {
     sourceProgram = parse(lex(sanitized, fileName), fileName);
@@ -3538,6 +3699,10 @@ function objcProtocolMethodCompletions(
   }
   const owner = enclosingAggregateAt(sanitized, fileName, start, sourceProgram);
   if (!owner || owner.kind !== "class" || owner.implements.length === 0) return null;
+  // Only a class that implements protocols needs the analysis, which also
+  // replaces the document's cached one, so check the syntax first.
+  const context = safeAnalysis(sanitized, fileName) ?? importAnalysis(sanitized, fileName);
+  if (!context) return null;
   const protocols = owner.implements.flatMap((reference) => {
     const protocolName = parseObjCProtocolType(reference.name)?.protocol ?? reference.name;
     const protocol = context.semanticInfo.foreignProtocols.get(protocolName);
@@ -4153,7 +4318,7 @@ function foreignDeclarationCompletions(source: string, fileName: string, offset:
         detail: `${name}: ${type}; native receiver paired with this SEL callback`, insertText: `${name};`, sortText: `0-${name}` });
     }
   }
-  const selectorTypePrefix = /\btype\s*\([^;{}]*:\s*([A-Za-z_]*)$/.exec(before)?.[1];
+  const selectorTypePrefix = /\btype\s*(?:@thread\(main\)\s*)?\([^;{}]*:\s*([A-Za-z_]*)$/.exec(before)?.[1];
   if (module && selectorTypePrefix !== undefined) {
     for (const declaration of module.interfaces.values()) {
       if (!declaration.exportName.toLowerCase().startsWith(selectorTypePrefix.toLowerCase())) continue;
@@ -4424,7 +4589,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
       const detail = declaration
         ? `type ${foreignNamedTypeDetail(declaration)}`
         : `type ${interfaceDeclaration!.exportName}: Objective-C class ${interfaceDeclaration!.className}`;
-      return markdownHover(`${detail}${contract.executorAffinity ? " on thread.main" : ""}`, source, word.start, word.end);
+      return markdownHover(`${contract.executorAffinity ? "@thread(main) " : ""}${detail}`, source, word.start, word.end);
     }
     if (
       contract.executorAffinityLocation
@@ -4432,7 +4597,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
       && word.start < contract.executorAffinityLocation.offset + "on thread.main".length
     ) {
       return markdownHover(
-        `on thread.main  // ${contract.name} is executor-isolated to the main thread`,
+        `@thread(main)  // ${contract.name} is executor-isolated to the main thread`,
         source,
         word.start,
         word.end,
@@ -4575,7 +4740,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
       && word.start < contract.executorAffinityLocation.offset + "on thread.main".length
     ) {
       return markdownHover(
-        `on thread.main  // ${contract.name} may only be called on the main executor`,
+        `@thread(main)  // ${contract.name} may only be called on the main executor`,
         source,
         word.start,
         word.end,
@@ -4821,7 +4986,7 @@ function foreignDeclarationHover(source: string, fileName: string, offset: numbe
         .filter((type): type is Extract<ForeignType, { kind: "callback" }> => type?.kind === "callback");
       const nativeCallback = callbackTypes[0];
       if (callback.signature) {
-        const signature = `(${callback.signature.parameters.map((parameter) => `${parameter.mode === "in" ? "in " : ""}${parameter.name}: ${parameter.typeName}`).join(", ")}) => ${callback.signature.returnType} on thread.main`;
+        const signature = `@thread(main) (${callback.signature.parameters.map((parameter) => `${parameter.mode === "in" ? "in " : ""}${parameter.name}: ${parameter.typeName}`).join(", ")}) => ${callback.signature.returnType}`;
         if (callback.parameterLocation.offset === word.start || callback.signature.location.offset === word.start) {
           return markdownHover(`${callback.parameter}: ${signature}\n// SEL callback paired with target ${callback.target}; signature asserted by .zd, not encoded by SEL\n// main-thread requirement, not an automatic hop or delivery guarantee`, source, word.start, word.end);
         }
@@ -5115,34 +5280,42 @@ type Binding = {
   readonly fileName?: string;
 };
 
+// Authored type names by declaration offset, built once per program:
+// completion asks for every binding before the cursor, and walking the whole
+// program for each one made large files quadratic.
+const sourceBindingTypeNames = new WeakMap<Program, Map<number, string>>();
+
 function sourceBindingTypeName(program: Program, offset: number): string | null {
-  let result: string | null = null;
-  const visit = (value: unknown): void => {
-    if (result || !value || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item);
-      return;
-    }
-    const record = value as {
-      readonly nameLocation?: SourceLocation;
-      readonly location?: SourceLocation;
-      readonly name?: string;
-      readonly type?: TypeReference | null;
+  let names = sourceBindingTypeNames.get(program);
+  if (!names) {
+    const collected = new Map<number, string>();
+    // The first declaration in source order wins, as the per-offset search did.
+    const add = (key: number | undefined, name: string): void => {
+      if (key !== undefined && !collected.get(key)) collected.set(key, name);
     };
-    if (
-      record.type
-      && (
-        record.nameLocation?.offset === offset
-        || (record.name !== undefined && record.location?.offset === offset)
-      )
-    ) {
-      result = record.type.name;
-      return;
-    }
-    for (const child of Object.values(value as Record<string, unknown>)) visit(child);
-  };
-  visit(program);
-  return result;
+    const visit = (value: unknown): void => {
+      if (!value || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item);
+        return;
+      }
+      const record = value as {
+        readonly nameLocation?: SourceLocation;
+        readonly location?: SourceLocation;
+        readonly name?: string;
+        readonly type?: TypeReference | null;
+      };
+      if (record.type) {
+        add(record.nameLocation?.offset, record.type.name);
+        if (record.name !== undefined) add(record.location?.offset, record.type.name);
+      }
+      for (const child of Object.values(value as Record<string, unknown>)) visit(child);
+    };
+    visit(program);
+    names = collected;
+    sourceBindingTypeNames.set(program, names);
+  }
+  return names.get(offset) ?? null;
 }
 
 function sourceAliasDisplayType(context: AnalyzedSource, typeName: string): string | null {
@@ -6600,7 +6773,7 @@ function sourceExportDetail(
     return `${access}const ${displayName}: ${displayType(type, typeDisplayNames)}${executorAffinityHover(affinity)}`;
   }
   if (declaration.kind === "function") {
-    return `${access}${zFunctionDetail(
+    return zFunctionDetail(
       displayName,
       declaration.parameters,
       declaration.returnType.name,
@@ -6611,23 +6784,24 @@ function sourceExportDetail(
       declaration.errorType?.name,
       Boolean(declaration.executorAffinity),
       Boolean(declaration.threadContract),
-    )}`;
+      access,
+    );
   }
   if (declaration.kind === "struct" || declaration.kind === "class") {
     const affinity = sourceProgramExecutorAffinity(module.program, declaration.name);
     const executor = affinity && (declaration.kind !== "class" || declaration.executorAffinity)
-      ? " on thread.main"
+      ? "@thread(main) "
       : "";
     const affinityDetail = declaration.kind === "class"
       && !declaration.executorAffinity
       && affinity
       ? mixedClassLifecycleHover(affinity)
       : executorAffinityHover(affinity);
-    return `${access}${declaration.kind} ${displayName}${formatTypeParameters(
+    return `${executor}${access}${declaration.kind} ${displayName}${formatTypeParameters(
       declaration.typeParameters ?? [],
       declaration.typeParameterConstraints ?? [],
       typeDisplayNames,
-    )}${executor}${affinityDetail}`;
+    )}${affinityDetail}`;
   }
   if (declaration.kind === "trait") {
     return `${access}trait ${displayName}${formatTypeParameters(
@@ -6948,6 +7122,9 @@ function syntacticSemanticTokens(source: string, fileName: string): { readonly d
       classify(token.location.offset, "property", 6);
       continue;
     }
+    // A member's kind depends on its receiver's type, which only a successful
+    // analysis knows.
+    if (previous?.kind === "dot") continue;
     if (fieldOffsets.has(token.location.offset)) {
       classify(token.location.offset, "property", 1 | (readonlyFields.has(token.location.offset) ? 2 : 0));
       continue;
@@ -7016,15 +7193,8 @@ function syntacticSemanticTokens(source: string, fileName: string): { readonly d
       classify(token.location.offset, previous.kind === "class" ? "class" : previous.kind === "trait" ? "interface" : previous.kind === "enum" ? "enum" : "type", 1);
       continue;
     }
-    if (previous?.kind === "dot") {
-      classify(token.location.offset, next?.kind === "leftParen" ? "method" : "property");
-      continue;
-    }
-    if (next?.kind === "leftParen") {
-      classify(token.location.offset, "function");
-      continue;
-    }
-    if (/^[A-Z]/.test(token.text)) classify(token.location.offset, "type");
+    // Anything else is unresolved: no token leaves the grammar's color, where
+    // a kind guessed from the token's shape would override it wrongly.
   }
 
   if (fileName.endsWith(".zd")) {
@@ -7053,6 +7223,7 @@ function syntacticSemanticTokens(source: string, fileName: string): { readonly d
     }
   }
 
+  for (const [offset, classification] of attributeTokenClassifications(tokens)) classifications.set(offset, classification);
   const encoded: number[] = [];
   let previousLine = 0;
   let previousCharacter = 0;
@@ -7202,7 +7373,7 @@ function syntacticHover(
   }
   if (name === "raw") {
     return markdownHover(
-      "raw c | raw cpp | raw objc  // isolated native-source boundary; prefer checked header import plus .zd when representable",
+      "@raw(c) | @raw(cpp) | @raw(objc)  // isolated native-source boundary; prefer checked header import plus .zd when representable",
       source,
       start,
       end,
@@ -7399,13 +7570,13 @@ function onceCompletions(
   shareable?: boolean,
 ): CompletionItem[] {
   const value = displayType(valueType, typeDisplayNames);
-  const placement = shareable === true ? "" : shareable === false
-    ? " on thread.main" : "  // initialization and cleanup affinity follow the payload class";
+  const thread = shareable === false ? "@thread(main) " : "";
+  const placement = shareable === undefined ? "  // initialization and cleanup affinity follow the payload class" : "";
   return [
     {
       label: "initialize",
       kind: completionKinds.method,
-      detail: `initialize(move value: ${value}): OnceLifetime<${value}>${placement}`,
+      detail: `${thread}initialize(move value: ${value}): OnceLifetime<${value}>${placement}`,
       insertText: "initialize()",
     },
     {
@@ -7847,8 +8018,8 @@ function moduleCompletions(
       });
     }
     for (const declaration of module.interfaces.values()) {
-      const executor = declaration.metadata.executorAffinity === "main" ? " on thread.main" : "";
-      items.push({ label: declaration.exportName, kind: completionKinds.class, detail: `Objective-C class ${declaration.className}${executor}` });
+      const executor = declaration.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+      items.push({ label: declaration.exportName, kind: completionKinds.class, detail: `${executor}Objective-C class ${declaration.className}` });
     }
     for (const declaration of module.protocols.values()) {
       items.push({
@@ -8010,9 +8181,22 @@ function objCDataBorrowHover(
   );
 }
 
+// Reads back from the owner for `<objc binding>.selector(` instead of
+// matching the whole preceding source: semantic tokens ask once per member
+// token, so a prefix match made large files quadratic.
 function inObjCSelectorReference(source: string, ownerStart: number, context: AnalyzedSource): boolean {
-  const match = source.slice(0, ownerStart).match(/([A-Za-z_][A-Za-z0-9_]*)\.selector\s*\(\s*$/);
-  return Boolean(match && context.semanticInfo.standardModuleBindings.get(match[1]) === "objc");
+  let end = ownerStart;
+  while (end > 0 && /\s/.test(source[end - 1])) end -= 1;
+  if (source[end - 1] !== "(") return false;
+  end -= 1;
+  while (end > 0 && /\s/.test(source[end - 1])) end -= 1;
+  const selector = ".selector";
+  if (end < selector.length || !source.startsWith(selector, end - selector.length)) return false;
+  end -= selector.length;
+  let start = end;
+  while (start > 0 && /[A-Za-z0-9_]/.test(source[start - 1])) start -= 1;
+  while (start < end && /[0-9]/.test(source[start])) start += 1;
+  return start < end && context.semanticInfo.standardModuleBindings.get(source.slice(start, end)) === "objc";
 }
 
 function selectorMethodCompletions(declaration: StructDeclaration, context: AnalyzedSource, source: string, fileName: string, offset: number): CompletionItem[] {
@@ -8077,9 +8261,9 @@ function memberFieldCompletionDetail(
   const visibility = field.visibility === "private" ? "private " : field.visibility === "internal" ? "internal " : "";
   const readonly = field.readonly ? "readonly " : "";
   const storedType = displayType(field.type.name, typeDisplayNames);
-  const executor = field.executorAffinity ? " on thread.main" : "";
-  if (field.optional) return `${visibility}${readonly}${storedType}${executor} (optional presence; omitted → none)`;
-  return `${visibility}${readonly}${storedType}${executor}${field.defaultValue ? " (defaulted)" : ""}`;
+  const executor = field.executorAffinity ? "@thread(main) " : "";
+  if (field.optional) return `${executor}${visibility}${readonly}${storedType} (optional presence; omitted → none)`;
+  return `${executor}${visibility}${readonly}${storedType}${field.defaultValue ? " (defaulted)" : ""}`;
 }
 
 function fieldDetail(
@@ -8091,13 +8275,13 @@ function fieldDetail(
   const readonly = field.readonly ? "readonly " : "";
   const defaulted = field.defaultValue ? " = default" : "";
   const storedType = displayType(field.type.name, typeDisplayNames);
-  const executor = field.executorAffinity ? " on thread.main" : "";
-  if (!field.optional) return `${visibility}${readonly}${field.name}: ${storedType}${executor}${defaulted}`;
+  const executor = field.executorAffinity ? "@thread(main) " : "";
+  if (!field.optional) return `${executor}${visibility}${readonly}${field.name}: ${storedType}${defaulted}`;
   const payload = /^Option<(.+)>$/.exec(storedType)?.[1] ?? storedType;
   if (sourceSpelling) {
-    return `${visibility}${readonly}${field.name}?: ${payload}${executor}  // stored as ${storedType}; omission initializes Option.none`;
+    return `${executor}${visibility}${readonly}${field.name}?: ${payload}  // stored as ${storedType}; omission initializes Option.none`;
   }
-  return `${visibility}${readonly}${field.name}: ${storedType}${executor}  // optional presence; match some/none`;
+  return `${executor}${visibility}${readonly}${field.name}: ${storedType}  // optional presence; match some/none`;
 }
 
 function staticCompletions(
@@ -8728,8 +8912,8 @@ function objCMethodDetail(method: ForeignObjCMethod, inheritedMain: boolean | nu
     const sourceName = index === 0 ? parameter.name ?? "value" : label;
     return `${sourceName}: ${foreignTypeName(parameter.type)}`;
   }).join(", ");
-  const executor = method.metadata.executorAffinity === "main" || inheritedMain === true ? " on thread.main" : "";
-  const raw = `${method.baseName}(${signature(method.parameters)}): ${foreignTypeName(method.returnType)}${executor}  // ${method.selector}${foreignAvailabilityDetail(method.metadata)}`;
+  const executor = method.metadata.executorAffinity === "main" || inheritedMain === true ? "@thread(main) " : "";
+  const raw = `${executor}${method.baseName}(${signature(method.parameters)}): ${foreignTypeName(method.returnType)}  // ${method.selector}${foreignAvailabilityDetail(method.metadata)}`;
   if (method.asyncCallbackParameter === null) return raw;
   const callback = method.parameters[method.asyncCallbackParameter].type;
   const result = callback.kind === "block" && method.asyncResultParameter !== null
@@ -8742,7 +8926,7 @@ function objCMethodDetail(method: ForeignObjCMethod, inheritedMain: boolean | nu
     : null;
   const throws = error?.kind === "object" ? ` throws ${publicObjCTypeName(error.typeName)}` : "";
   const visible = method.parameters.filter((_, index) => index !== method.asyncCallbackParameter);
-  return `async ${method.baseName}(${signature(visible)}): ${result}${throws}${executor}  // synthesized from exactly-once callback\n${raw}`;
+  return `${executor}async ${method.baseName}(${signature(visible)}): ${result}${throws}  // synthesized from exactly-once callback\n${raw}`;
 }
 
 function objCMethodHover(
@@ -8981,8 +9165,8 @@ function describeModuleMember(module: ForeignModule, namespacePath: readonly str
   if (constant) return `${foreignConstantDetail(constant)}${foreignAvailabilityDetail(constant.metadata)}`;
   const objc = module.interfaces.get(name);
   if (objc) {
-    const executor = objc.metadata.executorAffinity === "main" ? " on thread.main" : "";
-    return `Objective-C class ${objc.className}${executor}${foreignAvailabilityDetail(objc.metadata)}`;
+    const executor = objc.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+    return `${executor}Objective-C class ${objc.className}${foreignAvailabilityDetail(objc.metadata)}`;
   }
   const protocol = module.protocols.get(name);
   return protocol ? `Objective-C protocol ${protocol.protocolName}${foreignAvailabilityDetail(protocol.metadata)}` : null;
@@ -8998,17 +9182,17 @@ function foreignConstantDetail(constant: ForeignConstant): string {
 }
 
 function foreignNamedTypeDetail(named: ForeignNamedType): string {
-  const executor = named.metadata.executorAffinity === "main" ? " on thread.main" : "";
+  const executor = named.metadata.executorAffinity === "main" ? "@thread(main) " : "";
   if (named.kind === "record" && named.layout === "union") {
-    return `${named.exportName}: ${named.cName}${executor}  // native union; scalar member reads require unsafe`;
+    return `${executor}${named.exportName}: ${named.cName}  // native union; scalar member reads require unsafe`;
   }
   if (named.kind === "record" && named.resource) {
-    return `${named.exportName}: ${named.cName}${executor}  // move-only native C resource; deinit ${named.resource.release}`;
+    return `${executor}${named.exportName}: ${named.cName}  // move-only native C resource; deinit ${named.resource.release}`;
   }
   if (named.kind === "record" && named.viewOnly) {
-    return `${named.exportName}: view ${named.cName}${executor}  // native record; pointer-bearing fields are hidden`;
+    return `${executor}${named.exportName}: view ${named.cName}  // native record; pointer-bearing fields are hidden`;
   }
-  if (named.kind !== "value") return `${named.exportName}: ${named.cName}${executor}`;
+  if (named.kind !== "value") return `${executor}${named.exportName}: ${named.cName}`;
   const available = (["copy", "move", "deinit"] as const).filter((capability) => named.lifecycle[capability]);
   const unavailable = (["copy", "move", "deinit"] as const).filter((capability) => !named.lifecycle[capability]);
   const missing = unavailable.length ? `; unavailable: ${unavailable.join(", ")}` : "";
@@ -9022,7 +9206,7 @@ function foreignNamedTypeDetail(named: ForeignNamedType): string {
     return `${named.exportName}(${parameters.join(", ")}): ${named.typeName}  // C++ constructor`;
   });
   const constructorDetail = constructors.length ? `\n${constructors.join("\n")}` : "";
-  return `${named.exportName}: ${named.cName}${executor}  // native value: ${available.join(", ")}${missing}${thread}${constructorDetail}`;
+  return `${executor}${named.exportName}: ${named.cName}  // native value: ${available.join(", ")}${missing}${thread}${constructorDetail}`;
 }
 
 function foreignFunctionDetail(declaration: ForeignFunction, module?: ForeignModule): string {
@@ -9045,7 +9229,7 @@ function foreignFunctionDetail(declaration: ForeignFunction, module?: ForeignMod
     const result = overload.status
       ? `${overload.connection ? "native.Connection" : "void"} throws ${foreignTypeName(overload.returnType, module)}`
       : foreignTypeName(overload.returnType, module);
-    const executor = overload.metadata.executorAffinity === "main" ? " on thread.main" : "";
+    const executor = overload.metadata.executorAffinity === "main" ? "@thread(main) " : "";
     const callbackError = overload.parameters.some((parameter) => (
       parameter.type.kind === "callback" && parameter.type.failure !== null
     ));
@@ -9055,7 +9239,7 @@ function foreignFunctionDetail(declaration: ForeignFunction, module?: ForeignMod
       && overload.returnType.ownership
       ? `; ${overload.returnType.ownership} native resource`
       : "";
-    return `${declaration.name}${callbackError ? "<E>" : ""}(${parameters.join(", ")}): ${result}${executor}  // C: ${overload.cSignature}${resourceOwnership}${foreignAvailabilityDetail(overload.metadata)}`;
+    return `${executor}${declaration.name}${callbackError ? "<E>" : ""}(${parameters.join(", ")}): ${result}  // C: ${overload.cSignature}${resourceOwnership}${foreignAvailabilityDetail(overload.metadata)}`;
   }).join("\n");
 }
 
@@ -9069,8 +9253,8 @@ function foreignCxxMethodDetail(method: ForeignCxxMethod): string {
     const receiver = overload.receiverAccess === "in"
       ? "C++ const borrow"
       : overload.receiverAccess === "inout" ? "C++ mutable borrow" : "C++ consuming receiver";
-    const executor = overload.metadata.executorAffinity === "main" ? " on thread.main" : "";
-    return `${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}${executor}  // ${receiver}; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
+    const executor = overload.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+    return `${executor}${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}  // ${receiver}; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
   }).join("\n");
 }
 
@@ -9080,8 +9264,8 @@ function foreignCxxStaticMethodDetail(method: ForeignCxxStaticMethod): string {
       foreignParameterDetail(parameter, index)
     ));
     if (overload.variadic) parameters.push("...arguments");
-    const executor = overload.metadata.executorAffinity === "main" ? " on thread.main" : "";
-    return `${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}${executor}  // C++ static; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
+    const executor = overload.metadata.executorAffinity === "main" ? "@thread(main) " : "";
+    return `${executor}${method.name}(${parameters.join(", ")}): ${foreignTypeName(overload.returnType)}  // C++ static; ${overload.cSignature}${foreignAvailabilityDetail(overload.metadata)}`;
   }).join("\n");
 }
 
@@ -9222,12 +9406,12 @@ function declarationHover(
       );
       const info = executorAffinities.get(struct.name);
       const mixedClass = struct.kind === "class" && !struct.executorAffinity && Boolean(info);
-      const executor = !mixedClass && (info || struct.executorAffinity) ? " on thread.main" : "";
+      const executor = !mixedClass && (info || struct.executorAffinity) ? "@thread(main) " : "";
       const affinityDetail = mixedClass && info
         ? mixedClassLifecycleHover(info)
         : executorAffinityHover(info);
       return markdownHover(
-        `${struct.kind} ${struct.name}${parameters}${executor}${affinityDetail}`,
+        `${executor}${struct.kind} ${struct.name}${parameters}${affinityDetail}`,
         source,
         start,
         end,
@@ -9372,15 +9556,16 @@ function zFunctionDetail(
   errorType: string | undefined = undefined,
   mainIsolated = false,
   anyThread = false,
+  access = "",
 ): string {
   const generic = formatTypeParameters(typeParameters, typeParameterConstraints, typeDisplayNames);
   const asyncPrefix = isAsync ? "async " : "";
   const throws = errorType ? ` throws ${displayType(errorType, typeDisplayNames)}` : "";
-  const executor = mainIsolated ? " on thread.main" : anyThread ? " on thread.any" : "";
-  return `${asyncPrefix}function ${name}${generic}(${parameters.map((item) => {
+  const executor = mainIsolated ? "@thread(main) " : anyThread ? "@thread(any) " : "";
+  return `${executor}${access}${asyncPrefix}function ${name}${generic}(${parameters.map((item) => {
     const capability = item.mode && item.mode !== "value" ? `${item.mode} ` : "";
     return `${capability}${item.name}: ${displayType(item.type.name, typeDisplayNames)}`;
-  }).join(", ")}): ${displayType(returnType, typeDisplayNames)}${throws}${executor}`;
+  }).join(", ")}): ${displayType(returnType, typeDisplayNames)}${throws}`;
 }
 
 function methodDetail(
@@ -9411,10 +9596,10 @@ function methodDetail(
   const throws = method.errorType
     ? ` throws ${displaySubstitutedType(method.errorType.name, substitutions, typeDisplayNames)}`
     : "";
-  const executor = method.executorAffinity ? " on thread.main" : "";
+  const executor = method.executorAffinity ? "@thread(main) " : "";
   const override = method.override ? " override" : "";
   const selector = method.nativeSelector ? ` as ${JSON.stringify(method.nativeSelector)}` : "";
-  return `${visibility}${override}${staticPrefix}${asyncPrefix} function ${method.name}${generic}(${parameters.join(", ")}): ${result}${throws}${executor}${selector}`;
+  return `${executor}${visibility}${override}${staticPrefix}${asyncPrefix} function ${method.name}${generic}(${parameters.join(", ")}): ${result}${throws}${selector}`;
 }
 
 function executorBoundClassTransportHover(
@@ -9607,7 +9792,7 @@ function displayType(type: string, typeDisplayNames: ReadonlyMap<string, string>
   if (nullableObjC) return `${displayType(nullableObjC[1], typeDisplayNames)} | null`;
   const nonnullObjC = /^__z_objc:nonnull:(.+)$/.exec(type);
   if (nonnullObjC) return displayType(nonnullObjC[1], typeDisplayNames);
-  const functionType = displayFunctionType(type, (nested) => displayType(nested, typeDisplayNames));
+  const functionType = displayFunctionType(type, (nested) => displayType(nested, typeDisplayNames), true);
   if (functionType) return functionType;
   const option = parseOptionType(type);
   if (option) return `Option<${displayType(option.target, typeDisplayNames)}>`;
@@ -9873,6 +10058,7 @@ function displaySubstitutedType(
         functionType.async,
       ),
       (nested) => displayType(nested, typeDisplayNames),
+      true,
     )!;
   }
   const generic = parseGenericType(type);
@@ -10071,5 +10257,5 @@ function diagnosticUri(fileName: string): string {
 
 function uriToFileName(uri: string): string {
   if (!uri.startsWith("file://")) return uri;
-  return decodeURIComponent(new URL(uri).pathname);
+  return fileURLToPath(uri);
 }

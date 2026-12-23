@@ -178,8 +178,9 @@ test("hoists awaits nested in expressions ahead of their statement in general na
   assert.match(source, /frame->_z_binding__z_await_value_\d+ = _z_child_result_\d+;/);
   execute(source, expected);
 
-  // An owned nested result needs a frame slot handoff: both compilers reject it.
-  const directory = mkdtempSync("/tmp/z-async-frame-hoist-boundary-");
+  // An owned nested result is held in the frame until its statement ends.
+  // Stage 0 still rejects it; native runs it.
+  const directory = mkdtempSync("/tmp/z-async-frame-hoist-owned-");
   try {
     const input = resolve(directory, "main.zs");
     const program = `import { delay } from "std/time";
@@ -195,12 +196,7 @@ async function main(): i32 {
 }`;
     writeFileSync(input, program);
     assert.throws(() => compileToC(program, input), /an ownership-bearing nested await result is not executable yet/);
-    const result = spawnSync(process.execPath, [cli, "self-host-emit", input], {
-      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
-    });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /main\.zs:9:22: error\[Z0700\]: an ownership-bearing nested await result is not executable yet/);
-    assert.doesNotMatch(result.stderr, /internal compiler error/);
+    execute(emit(input), "");
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 

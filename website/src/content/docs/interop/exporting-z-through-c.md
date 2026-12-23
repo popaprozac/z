@@ -5,19 +5,21 @@ sidebar:
   order: 9
 ---
 
-Interop works in both directions. `export c function` keeps a function callable
-from Z while additionally publishing a stable C symbol:
+Interop works in both directions. `@abi(c)` on an exported function keeps it
+callable from Z while additionally publishing a stable C symbol:
 
 ```z
 function double(value: i32): i32 {
   return value * 2;
 }
 
-export c function z_math_add(left: i32, right: i32): i32 {
+@abi(c)
+export function z_math_add(left: i32, right: i32): i32 {
   return left + right;
 }
 
-export c function z_math_answer(): i32 {
+@abi(c)
+export function z_math_answer(): i32 {
   return z_math_add(double(10), 22);
 }
 ```
@@ -39,7 +41,8 @@ Z implementation directly; they do not cross the generated foreign wrapper.
 An owned Z `String` input projects as borrowed `const char *` at the C ABI:
 
 ```z
-export c function z_text_byte_length(text: String): usize {
+@abi(c)
+export function z_text_byte_length(text: String): usize {
   return text.byteLength;
 }
 ```
@@ -54,7 +57,8 @@ remains unsupported until the public ABI can state allocator and release rules.
 Use a read-only `Slice<u8>` when the input is bytes rather than promised text:
 
 ```z
-export c function byteCount(bytes: Slice<u8>): usize {
+@abi(c)
+export function byteCount(bytes: Slice<u8>): usize {
   return bytes.length;
 }
 ```
@@ -85,12 +89,14 @@ Ordinary Z structs do not silently become public native layouts. Mark the
 representation explicitly:
 
 ```z
-c struct ZMathPoint {
+@abi(c)
+struct ZMathPoint {
   x: i32;
   y: i32;
 }
 
-export c function z_math_translate(
+@abi(c)
+export function z_math_translate(
   point: ZMathPoint,
   dx: i32,
   dy: i32
@@ -106,7 +112,8 @@ Fixed-representation enums retain nominal Z matching while publishing an exact
 integer representation:
 
 ```z
-c enum ZMathStatus: i32 {
+@abi(c)
+enum ZMathStatus: i32 {
   negative,
   zero,
   positive,
@@ -116,7 +123,7 @@ c enum ZMathStatus: i32 {
 The wrapper validates enum inputs from C before they enter safe Z, because a C
 caller can manufacture an integer outside the declared variants.
 
-The first `c struct` tier accepts public mutable scalar or nested C-layout
+The first `@abi(c)` struct tier accepts public mutable scalar or nested C-layout
 fields and rejects cleanup-bearing, generic, private, readonly, class, or
 executor-affine layouts that a plain C header could not preserve safely.
 

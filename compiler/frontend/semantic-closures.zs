@@ -122,6 +122,10 @@ export function resolveClosureSignature(
   }
   const closureAsynchronous = tree.nodes[index].labels.length > 3
     && tree.nodes[index].labels[3] == "async";
+  // A closure's own `@thread(...)`, the fifth label, names its thread when no
+  // expected type does, and must agree with one that does.
+  const declaredThread = tree.nodes[index].labels.length > 4 ? copy tree.nodes[index].labels[4] : "";
+  threadContract = copy declaredThread;
   match (nativeFunctionSignature(expandedContextualType)) {
     some(signature) => {
       if (signature.asynchronous != closureAsynchronous) {
@@ -135,6 +139,18 @@ export function resolveClosureSignature(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
           `expected ${expected}, found ${actual}`,
+          tree.nodes[index].line,
+          tree.nodes[index].column
+        );
+      }
+      if (declaredThread.byteLength > 0 && declaredThread != signature.threadContract) {
+        const expected = signature.threadContract.byteLength > 0
+          ? `\`@thread(${stringAfterDot(signature.threadContract)})\``
+          : "no thread";
+        throw moduleResolutionError(
+          ModuleResolveErrorKind.typeMismatch,
+          module.path,
+          `closure is marked \`@thread(${stringAfterDot(declaredThread)})\`, but its expected function type names ${expected}`,
           tree.nodes[index].line,
           tree.nodes[index].column
         );
@@ -563,4 +579,10 @@ export function collectClosureStatementCaptures(
       inout captures
     );
   }
+}
+
+// "thread.main" -> "main".
+function stringAfterDot(in value: String): String {
+  if (value.byteLength > 7 && value.copyBytes(0, 7) == "thread.") return value.copyBytes(7, value.byteLength);
+  return copy value;
 }

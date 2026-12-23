@@ -254,6 +254,8 @@ export function addMatchArmValueBindings(
         payloadOwner,
         ""
       );
+      // The payload stays in the enum, so a move names it a match binding.
+      bindings[bindings.length - 1].matchBorrowedBinding = true;
     } else if (
       borrowedMatch
       && typeHasCleanup(modules, moduleIndex, variant.payloadType, visiting)

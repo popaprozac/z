@@ -3,15 +3,18 @@ import objc from "std/objc";
 import console from "std/console";
 import { thread } from "std/thread";
 
-class Observer on thread.main implements native.NSWindowDelegate {
+@thread(main)
+class Observer implements native.NSWindowDelegate {
   deinit { console.log("released optional adapter"); }
 }
 
-class Owner on thread.main {
+@thread(main)
+class Owner {
   readonly adapter: Option<objc.Adapter<native.NSWindowDelegate>>;
 }
 
-function inspect(in owner: Owner): i32 on thread.main {
+@thread(main)
+function inspect(in owner: Owner): i32 {
   return match (in owner.adapter) {
     some(adapter) => {
       const values = native.NSArray.arrayWithObject(adapter);
@@ -21,7 +24,8 @@ function inspect(in owner: Owner): i32 on thread.main {
   };
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const empty = new Owner({ adapter: Option.none });
   if (inspect(in empty) != 0) return 1;
   const observer = new Observer({});

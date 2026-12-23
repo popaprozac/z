@@ -16,13 +16,15 @@ function duplicate(in value: String): String {
 }
 
 readonly class DeliveryService {
-  async function complete(requestId: i32): void on thread.main {
+  @thread(main)
+  async function complete(requestId: i32): void {
     await delay(1);
     if (requestId != 40) return;
     console.log("completed request 40");
   }
 
-  async function hold(): void on thread.main {
+  @thread(main)
+  async function hold(): void {
     const pending = PendingDelivery({
       message: duplicate("request 41"),
     });
@@ -31,7 +33,8 @@ readonly class DeliveryService {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const completed = new TaskScope();
   const completionService = new DeliveryService({});
   const completion = completed.schedule(

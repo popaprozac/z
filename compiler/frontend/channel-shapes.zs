@@ -10,17 +10,18 @@ export function programUsesChannels(in program: Program): boolean {
 
 export function channelTypeKind(in program: Program, in base: String): String {
   if (base == "Channel.Endpoints" || base == "__z_ChannelEndpoints") return "Endpoints";
+  if (base == "Channel.OneshotEndpoints") return "OneshotEndpoints";
   for (const declaration of program.imports) {
     if (declaration.header != "std/channel") continue;
     if (base == "ChannelClosed") return "Closed";
     if (base == "Channel" || base == "Sender" || base == "Receiver"
-      || base == "SyncSender" || base == "SyncReceiver") return copy base;
+      || base == "SyncSender" || base == "SyncReceiver" || base == "OneshotSender") return copy base;
     for (const binding of declaration.bindings) {
       if (binding.localName != base) continue;
       const name = view binding.importedName;
       if (name == "ChannelClosed") return "Closed";
       if (name == "Channel" || name == "Sender" || name == "Receiver"
-        || name == "SyncSender" || name == "SyncReceiver") {
+        || name == "SyncSender" || name == "SyncReceiver" || name == "OneshotSender") {
         return copy binding.importedName;
       }
     }
@@ -52,5 +53,5 @@ export function channelPayloadIdentity(in name: String): String {
 }
 
 export function channelKindRetains(in kind: String): boolean {
-  return kind == "Sender" || kind == "SyncSender";
+  return kind == "Sender" || kind == "SyncSender" || kind == "OneshotSender";
 }

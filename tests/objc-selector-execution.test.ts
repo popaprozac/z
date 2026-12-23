@@ -29,8 +29,8 @@ const cases: [string, string, RegExp][] = [
   ["constructing alias", source.replace("this.total = value;", "this.total = value; const alias = this; alias.registerTarget(alias, selector: objc.selector(Receiver.receive));"), /constructing or dying/],
   ["dying receiver", source.replace("private total: i32;", 'private total: i32; deinit { this.registerTarget(this, selector: objc.selector(Receiver.receive)); }'), /dying receiver/],
   ["indirect dying receiver", source.replace("private total: i32;", "private total: i32; deinit { registerReceiver(this); }")
-    + "\nfunction registerReceiver(in receiver: Receiver): void on thread.main { " + registration + " }", /dying receiver/],
-  ["off main", source.replace("function exercise(): i32 on thread.main", "function exercise(): i32"), /thread.main|main.thread/],
+    + "\n@thread(main)\nfunction registerReceiver(in receiver: Receiver): void { " + registration + " }", /dying receiver/],
+  ["off main", source.replace("@thread(main)\nfunction exercise(): i32", "function exercise(): i32"), /thread.main|main.thread/],
 ];
 
 hostToolchainTest("checks selector declaration evidence and surfaces the intrinsic in the editor", () => {
@@ -53,6 +53,17 @@ hostToolchainTest("checks selector declaration evidence and surfaces the intrins
     const position = positionForOffset(source, offset);
     assert.ok(tokens.some((token) => token.line === position.line && token.character === position.character
       && token.length === word.length && semanticTokenTypes[token.type] === kind), `${word} must be highlighted as ${kind}`);
+  }
+  // The selector reference is found by reading back from its owner, across
+  // spacing and line breaks, through whatever name binds std/objc.
+  for (const variant of [
+    source.replace("objc.selector(Receiver.receive)", "objc.selector(\n    Receiver.receive)"),
+    source.replace("objc.selector(Receiver.receive)", "objc.selector ( Receiver.receive)"),
+    source.replace('import objc from "std/objc";', 'import runtime from "std/objc";').replaceAll("objc.selector(", "runtime.selector("),
+  ]) {
+    const position = positionForOffset(variant, variant.indexOf("Receiver.receive") + "Receiver.".length);
+    assert.ok(decodeSemanticTokens(semanticTokens(variant, fixture).data).some((token) => token.line === position.line
+      && token.character === position.character && semanticTokenTypes[token.type] === "method"), `receive must be highlighted as method in:\n${variant.slice(variant.indexOf("selector") - 8, variant.indexOf("Receiver.receive") + 16)}`);
   }
   for (const [name, candidate, expected] of cases) assert.throws(() => compileToNative(candidate, fixture), expected, name);
 });
@@ -84,8 +95,8 @@ hostToolchainTest("executes checked target/selector pairs and explicit invalidat
       return spawnSync(oracle, [wire, input, companion, contract], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 });
     };
     const indirect = source.replace("this.total = value;", "this.total = value; registerReceiver(this);")
-      + "\nfunction registerReceiver(in receiver: Receiver): void on thread.main { " + registration + " }";
-    const split = source.indexOf("function exercise");
+      + "\n@thread(main)\nfunction registerReceiver(in receiver: Receiver): void { " + registration + " }";
+    const split = source.indexOf("@thread(main)\nfunction exercise");
     const companion = resolve(temporary, "receiver.zs");
     writeFileSync(companion, source.slice(0, split).replace("class Receiver", "export class Receiver"));
     const crossModule = 'import native from "./objc-subclass.h"; import objc from "std/objc"; import { thread } from "std/thread"; import { Receiver as Listener } from "./receiver.zs";\n'

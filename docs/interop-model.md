@@ -20,7 +20,7 @@ explicit and fail closed rather than relying on a generated-call error as the
 first type check.
 
 The reverse direction has a separate accepted design:
-`export c function` deliberately publishes a Z implementation through a stable
+an `@abi(c)` function deliberately publishes a Z implementation through a stable
 C ABI, generated header, and native library artifact. That syntax is not
 executable yet; its scalar-first boundary and ownership growth path are recorded
 in [the C export design](c-exports.md).
@@ -141,9 +141,9 @@ The outer `move` and `deinit` describe ordinary value lifetime. Inside
 native facts: Z verifies their shape and enforces them, but cannot prove a
 vendor library's thread guarantees from its ABI. The first executable tier
 requires both facts and supports move-only C++ RAII values plus owned C handles.
-`share` is reserved and parsed for a future retained/shared native identity; it
-is rejected at `thread.spawn` until a concrete retain/release representation is
-available.
+`share` inside `thread` is reserved and parsed for native identity shared
+across threads; it is rejected at `thread.spawn`. A type-level `share` (Shared
+handles in `docs/z-declarations.md`) counts references on one thread.
 
 The move-only tier covers direct synchronous locals, owned parameters and
 returns, whole Z value structs, dynamic arrays, named enum payloads, and
@@ -338,6 +338,18 @@ symbolic spelling in generated source and uses Clang's typedef/underlying type
 evidence rather than substituting an integer literal. Namespace-qualified C++
 constant variables remain a future extension of nested foreign lookup.
 
+Members of an enum with no typedef, such as Carbon's
+`enum { kVK_ANSI_J = 0x26 };`, a fixed `enum : uint16_t { ... }`, or a tagged
+`enum Tag { ... }`, are typed native constants too. Each has the type Clang
+gives it: `i32` for an ordinary member, the fixed type for a fixed enum
+(`uint16_t`, which reads as `u16`), and `u32`, `i64`, or `u64` for a value too
+large for `int`. Carbon's key codes are therefore `i32`, and a `u16` key code
+compares as `u16(Carbon.kVK_ANSI_J) == keyCode`. Enums at file scope and, in
+C, enums nested in records import; an enum declared inside a function body
+does not. A member takes precedence over a same-named macro. In C++, Clang
+types each member with its own enum, which has no Z name, so those members do
+not import.
+
 The expression form uses Z's ordinary value-block rule: `select` supplies the
 unsafe expression's value, while `return` still exits the enclosing function.
 Only a safe result may be selected. Representable scalars and independently
@@ -361,32 +373,29 @@ lifetime such as raylib's window/graphics context. Future `lifetime` facts may
 relax that wall by tying borrowed records to an explicit owner.
 
 Raw native source is the final escape hatch when an API cannot be represented
-as a Z call even with `.zd` facts. The anonymous form is an immediately applied
-generated helper, never an inline statement expression:
+as a Z call even with `.zd` facts. `@raw(c)`, `@raw(cpp)`, or `@raw(objc)` on
+a top-level function makes its body native source, and its ordinary Z
+signature is the boundary:
 
 ```z
-const status = raw c
-  using (in input, inout state, out result)
-  : i32 {
-    *result = native_operation(input, state);
-    return *result;
-  };
-```
+@raw(c)
+function nativeStatus(in input: i32, inout state: i32, out result: i32): i32 {
+  *result = native_operation(*input, *state);
+  return *result;
+}
 
-The helper boundary makes native `return` local, prevents access to undeclared
-lexical Z values, and preserves enclosing Z cleanup. `out` initializes its
-mutable Z binding on successful helper return. Tier 1 accepts only ABI-stable
-scalars, `cstring`, and imported native types; `move` operands and Z-owned
-representations are rejected.
-
-A whole function can use native source without repeating its declared
-contract:
-
-```z
-function nativeCount(input: i32): i32 = raw cpp {
+@raw(cpp)
+function nativeCount(input: i32): i32 {
   return static_cast<int32_t>(input);
 }
 ```
+
+The function boundary makes native `return` local, gives the body only its
+parameters, and preserves the caller's Z cleanup. `in`, `inout`, and `out`
+parameters reach the body through pointers, and an `out` argument initializes
+its mutable Z binding when the function returns. Tier 1 accepts only ABI-stable
+scalars, `cstring`, and imported native types; `move` operands and Z-owned
+representations are rejected.
 
 Both compiler frontends retain the body verbatim and include the native
 headers explicitly imported by that Z module, even when no ordinary checked Z
@@ -402,7 +411,7 @@ nested native blocks without pretending to provide native type evidence.
 Clang-backed completion, hover, diagnostics, and definition lookup remain a
 separate future layer.
 
-`raw objc` may be combined with `on thread.main`. Async, throwing, generic, and
+`@raw(objc)` may be combined with `@thread(main)`. Async, throwing, generic, and
 method raw bodies remain outside the first tier. Clang diagnostics are mapped
 back to the raw source location. Until helpers move to separate translation
 units, embedded identifiers are compared with the symbols this compilation
@@ -496,8 +505,10 @@ unavailable:
 
 ```z
 declare module "LegacyUI.h" {
-  export type LegacyWindow on thread.main;
-  export function LegacyWindow.refresh(): _ on thread.main;
+  @thread(main)
+  export type LegacyWindow;
+  @thread(main)
+  export function LegacyWindow.refresh(): _;
 }
 ```
 
@@ -659,11 +670,95 @@ declare module "callbacks.h" {
 The first name after `callback` is the native callback parameter; the name after
 `context` is its paired native context parameter. Z infers the inner callback
 position when the function-pointer signature contains exactly one `void *`.
-Zero or multiple candidates are rejected rather than guessed. The generated
+Zero or multiple candidates are rejected rather than guessed. The context may
+be at any position and may be spelled through a typedef that resolves to
+`void *`, such as GLib's `gpointer`.
+
+In the native compiler, the callback's other parameters may be scalars, enums
+(with their Z enum type), `const char *` text, and pointers to opaque structs,
+directly or through a typedef such as `CFRunLoopObserverRef`. A pointer arrives
+as a borrowed handle view for one invocation, with the rules of a
+`{ borrowed; }` result: null-check it and pass it to `in` parameters, but do not
+store, capture, or return it. It is `view T | null` unless Clang marks the
+parameter `_Nonnull`; then it is `view T`, and the adapter stops the program
+with a runtime error if C passes NULL anyway. A pointer to a complete C record
+is accepted only when another contract has already made that record a handle,
+such as an owned or borrowed producer; other pointer shapes are rejected. The
+generated adapter is declared with the header's own parameter spellings, so its
+type is exactly the callback type. Stage 0 keeps the scalar-only tier. The generated
 trampoline casts the native context back to the borrowed Z function value and
 invokes its `call` entry with the owned environment. Since the lifetime is
 call-only, the caller keeps the ARC owner alive and no native retain/release
 protocol is invented.
+
+A `type` line in the callback block lists every C parameter, the context
+included, and refines the header's signature:
+
+```zs
+callback visit {
+  context data;
+  invoked once;
+  type (in item: _, data: _) => _;
+}
+```
+
+`_` keeps the header's type; on a handle it also makes the handle non-null
+(`view T`, checked on entry, as `_Nonnull` does), and `_ | null` keeps it
+nullable even when Clang marks it `_Nonnull`. A handle is written `in`, a
+value without a mode. The list must match the header's arity, and nullability
+is the only refinement: anything else is an error.
+
+A header that erases the callback type to `void (*)(void)`, as GLib's
+`GCallback` does, cannot be checked against its real signature, so the `type`
+line states it: the parameter named as the context is the `void *`, and every
+other type is named, either a handle another declaration in the module uses,
+a scalar, an enum, a scalar typedef such as `gboolean`, or `cstring`:
+
+```zs
+callback handler {
+  context data;
+  deinit destroy_data;
+  thread caller;
+  invoked repeatedly;
+  type (in button: GtkButton, data: _) => gboolean;
+}
+```
+
+The adapter has that signature and is passed cast to the header's type. The
+claim is unchecked, like an Objective-C selector's signature, so it belongs in
+reviewed `.zd` metadata. A release callback must return void and take one
+`void *` context; other parameters, such as `GClosureNotify`'s `GClosure *`,
+are accepted and ignored by an adapter with the header's exact signature.
+Stage 0 does not apply a C callback's `type` line.
+
+When the types depend on a string argument, as a GObject signal's handler
+depends on the signal name, the `.zd` declares the function once per string,
+with the string in place of the parameter's type:
+
+```zs
+export function g_signal_connect_data(in instance: GtkButton, detailed_signal: "clicked",
+    move c_handler: _, data: _, destroy_data: _, connect_flags: _): _ {
+  callback c_handler {
+    context data;
+    deinit destroy_data;
+    thread caller;
+    invoked repeatedly;
+    type (in button: GtkButton, data: _) => void;
+  }
+}
+```
+
+A call passes one of the declared strings as a literal, and that literal
+chooses the declaration whose types the call is checked against:
+`native.g_signal_connect_data(button, "clicked", move (button) => { ... }, 0)`.
+Every declaration of the function names its string at the same C text
+parameter, no two name the same string, and a call that passes another string,
+or a string that is not a literal, is an error listing the declared ones. A
+handle type written for an `in` parameter, as `in instance: GtkButton` above,
+types a `void *` parameter, such as GObject's `gpointer` instance, as that
+handle; the handle must be one another declaration in the module uses. Like
+an erased callback signature, both are unchecked claims about the C library.
+Stage 0 does not apply either.
 
 A closure written at the call may capture by borrow, an `inout` parameter or a
 local it assigns included. The call-only lifetime is the proof that the borrow
@@ -817,9 +912,7 @@ synthesize an async sequence:
 const events = native.watchEvents();
 
 try for await (const event of events) {
-  await on thread.main {
-    display(event);
-  }
+  await display(event); // a @thread(main) function
 }
 ```
 
@@ -843,7 +936,7 @@ richer metadata.
 ## Direct Objective-C imports versus `std/objc`
 
 For APIs that require a genuine native subclass, both compilers now have a bounded stateful
-`class ... extends NativeClass on thread.main` tier. `constructor` begins with a
+`@thread(main) class ... extends NativeClass` tier. `constructor` begins with a
 checked designated `super.init...(...)`; explicit `override function ... as
 "selector:"` bodies use native dispatch and ARC identity, not a protocol adapter.
 See [native subclass construction and restrictions](objc-subclass-design.md).

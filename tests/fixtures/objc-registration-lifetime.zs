@@ -4,7 +4,8 @@ import console from "std/console";
 import { thread } from "std/thread";
 import { Handler } from "./objc-registration-handler.zs";
 
-function registeredCall(): void on thread.main {
+@thread(main)
+function registeredCall(): void {
   const owner = native.ZRegistrationOwner.alloc().init();
   const handler = new Handler({});
   const registration = objc.register({
@@ -14,7 +15,8 @@ function registeredCall(): void on thread.main {
   owner.emitValue(42);
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   registeredCall();
   console.log("scope returned");
   return 0;

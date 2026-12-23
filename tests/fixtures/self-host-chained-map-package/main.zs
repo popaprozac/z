@@ -5,7 +5,8 @@ import {
   existingItem,
 } from "./owner.zs";
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const owner: Owner = createOwner();
   const item = existingItem(in owner);
   const found = owner.registry.values.get("answer");

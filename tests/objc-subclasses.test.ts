@@ -6,7 +6,8 @@ const fixture = resolve(projectRoot, "tests/fixtures/objc-subclass.zs");
 const baseline = `
 import native from "./objc-subclass.h";
 import { thread } from "std/thread";
-class Counter extends native.ZSubclassFixture on thread.main {
+@thread(main)
+class Counter extends native.ZSubclassFixture {
   constructor(value: i32) { super.initWithValue(value); }
   override function value(): i32 as "value" { return super.value() + 2; }
 }
@@ -23,7 +24,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       header: "objc-subclass-wire.h",
       location: { fileName: decoder, offset: 0, line: 1, column: 1 },
     }], decoder, [resolve(projectRoot, "tests/fixtures")]).get("native")!;
-    assert.match(stream, /^ZFDCL0000000000000010\n/);
+    assert.match(stream, /^ZFDCL0000000000000012\n/);
     const emission = spawnSync(process.execPath, [cli, "self-host-emit", decoder], {
       encoding: "utf8", timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
     });
@@ -114,7 +115,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       nativeBaseline.replace('override function value(): i32 as "value" { return super.value() + 2; }',
         'override function read(in object: native.ZWireBase): i32 as "readObject:" { return object.value(); }'),
       nativeBaseline.replace('override function value()', 'override function observed()'),
-      nativeBaseline.replace('function main()', 'class Other extends native.ZWireBase on thread.main { constructor(value: i32) { super.initWithValue(value); } }\nfunction main()'),
+      nativeBaseline.replace('function main()', '@thread(main)\nclass Other extends native.ZWireBase { constructor(value: i32) { super.initWithValue(value); } }\nfunction main()'),
     ];
     for (const [index, source] of entryShapes.entries()) {
       const emitted = runDeclaration(source, "interfaces");
@@ -132,10 +133,10 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     assert.match(renamedEntry.stdout, /- \(int\)value;/);
     assert.doesNotMatch(renamedEntry.stdout, /observed/);
     const cases: [string, string, RegExp][] = [
-      ["ordinary base", nativeBaseline.replace("native.ZWireBase", "Parent").replace("class Counter", "class Parent {}\nclass Counter"), /imported Objective-C class/],
+      ["ordinary base", nativeBaseline.replace("native.ZWireBase", "Parent").replace("@thread(main)\nclass Counter", "class Parent {}\n@thread(main)\nclass Counter"), /imported Objective-C class/],
       ["struct", nativeBaseline.replace("class Counter", "struct Counter"), /native Objective-C class declaration/],
       ["generic", nativeBaseline.replace("class Counter", "class Counter<T>"), /generic native subclasses/],
-      ["affinity", nativeBaseline.replace(" on thread.main", ""), /must declare `on thread.main`/],
+      ["affinity", nativeBaseline.replace("@thread(main)\nclass Counter", "class Counter"), /must be marked `@thread\(main\)`/],
       ["state", nativeBaseline.replace("constructor(value", "stored: i32; constructor(value"), /must be private/],
       ["dying receiver", nativeBaseline.replace("constructor(value", "deinit { const alias = this; } constructor(value"), /dying receiver/],
       ["constructor", nativeBaseline.replace("constructor(value: i32) { super.initWithValue(value); }", ""), /explicit constructor/],
@@ -203,7 +204,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       ["super expression closure", overrideBody("const callback = (): i32 => super.value(); return callback();"), /cannot be captured/],
       ["super block closure", overrideBody("const callback = (): i32 => { return super.value(); }; return callback();"), /cannot be captured/],
       ["super nested closure", overrideBody("const callback = (): i32 => { const inner = (): i32 => super.value(); return inner(); }; return callback();"), /cannot be captured/],
-      ["direct receiver capture", overrideBody("const callback: () => i32 on thread.main = move (): i32 => this.value(); return callback();"), /capturing `this`/],
+      ["direct receiver capture", overrideBody("const callback: @thread(main) () => i32 = move (): i32 => this.value(); return callback();"), /capturing `this`/],
       ["receiver capture without dispatch", overrideBody("const callback: () => i32 = move (): i32 => { const alias = this; return 42; }; return callback();"), /capturing `this`/],
       ["nested receiver capture", overrideBody("const callback = (): i32 => { const inner = (): i32 => { const alias = this; return 42; }; return inner(); }; return callback();"), /capturing `this`/],
       ["constructor receiver capture", constructorTail("const callback = (): i32 => { const alias = this; return 42; }; const observed = callback();"), /capturing `this`/],
@@ -257,14 +258,13 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     }
     for (const [name, source, expected] of [
       ["initializer argument type", nativeBaseline.replace("super.initWithValue(value)", 'super.initWithValue("bad")'), /i32.*String|String.*i32/],
-      ["missing executor capability", nativeBaseline.replace('import { thread } from "std/thread";', ''), /imported thread.main capability/],
       ["super argument type", overrideBody('return super.add(20, to: "bad");'), /i32.*String|String.*i32/],
       ["override result type", overrideBody('return "bad";'), /i32.*String|String.*i32/],
       ["unknown receiver property", overrideBody("return this.missing;"), /missing/],
       ["unknown local", overrideBody("return absent;"), /absent/],
       ["nominal downcast", overrideBody("const base: native.ZWireBase = this; const child: Counter = base; return child.value();"), /Counter/],
       ["sibling nominal identity", overrideBody("const sibling: Sibling = this; return sibling.value();")
-        + '\nclass Sibling extends native.ZWireBase on thread.main { constructor(value: i32) { super.initWithValue(value); } }', /Sibling/],
+        + '\n@thread(main)\nclass Sibling extends native.ZWireBase { constructor(value: i32) { super.initWithValue(value); } }', /Sibling/],
       ["missing return", overrideBody("const observed = super.value();"), /return.*continuing path/],
       ["this reinitialization", overrideBody("this.initWithValue(1); return 42;"), /checked constructor/],
       ["alias reinitialization", overrideBody("const alias = this; alias.initWithValue(1); return 42;"), /checked constructor/],
@@ -277,7 +277,6 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       ["move imported base alias", overrideBody("const alias: native.ZWireBase = this; const other = move alias; return other.value();"), /no unique ownership to move/],
       ["move nullable base alias", overrideBody("const alias: native.ZWireBase | null = this; const other = move alias; return 42;"), /no unique ownership to move/],
       ["move transparent native alias", overrideBody("const alias: CounterAlias = this; const other = move alias; return 42;") + "\ntype CounterAlias = Counter;", /no unique ownership to move/],
-      ["copy native receiver", overrideBody("const alias = copy this; return alias.value();"), /cannot be explicitly copied/],
       ["moved String use", overrideBody('const message = "hello"; const moved = move message; return i32(message.byteLength);'), /use of moved value/],
       ["owned String capture use", overrideBody('const message = "hello"; const callback: () => i32 = move (): i32 => i32(message.byteLength); return i32(message.byteLength);'), /use of moved value/],
       ["borrowed String move inside callback", overrideBody('const text = "hello"; const take = (): String => { return move text; }; return 42;'), /cannot transfer ownership|cannot move borrowed/],
@@ -289,16 +288,23 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       assert.match(checked.stdout, expected, name);
       assert.throws(() => compileToNative(source, decoder), undefined, `Stage 0: ${name}`);
     }
+    // `copy this` shares the receiver, as assignment does natively; Stage 0 is
+    // frozen rejecting it.
+    const copyReceiver = overrideBody("const alias = copy this; return alias.value();");
+    const copiedReceiver = runDeclaration(copyReceiver, "types");
+    assert.equal(copiedReceiver.status, 0, `copy native receiver: ${copiedReceiver.stdout}${copiedReceiver.stderr}`);
+    assert.throws(() => compileToNative(copyReceiver, decoder), undefined, "Stage 0: copy native receiver");
     for (const [name, source] of [
       ["native this dispatch", overrideBody("return this.add(20, to: 22);")],
+      ["attribute without a thread import", nativeBaseline.replace('import { thread } from "std/thread";', '')],
       ["native base conversion", overrideBody("const base: native.ZWireBase = this; return base.add(20, to: 22);")],
       ["native receiver argument", overrideBody("return super.readObject(this);")],
       ["ordinary local computation", overrideBody("let total = super.value(); if (total > 0) { total = total + 2; } return total;")],
       ["native property read", overrideBody("return this.configuredValue;")],
       ["native property initialization", constructorTail("this.configuredValue = value;")],
       ["ordinary retained argument", overrideBody("consume(this); return this.value();") + "\nfunction consume(value: Counter): void {}"],
-      ["owned native alias capture", overrideBody("const alias = this; const callback: () => i32 on thread.main = move (): i32 => alias.value(); return callback() + alias.value();")],
-      ["inline borrowed alias capture", overrideBody("const alias = this; return inspect((): i32 => alias.value());") + "\nfunction inspect(in callback: () => i32 on thread.main): i32 on thread.main { return callback(); }"],
+      ["owned native alias capture", overrideBody("const alias = this; const callback: @thread(main) () => i32 = move (): i32 => alias.value(); return callback() + alias.value();")],
+      ["inline borrowed alias capture", overrideBody("const alias = this; return inspect((): i32 => alias.value());") + "\n@thread(main)\nfunction inspect(in callback: @thread(main) () => i32): i32 { return callback(); }"],
       ["inferred lexical scalar capture", overrideBody("const count = 42; const callback = (): i32 => count; return callback();")],
       ["noncapturing function value", overrideBody("const callback: () => i32 = (): i32 => 42; return callback();")],
       ["owned scalar function value", overrideBody("const count = 42; const callback: () => i32 = move (): i32 => count; return callback();")],
@@ -307,7 +313,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       ["borrowed cleanup-bearing block", overrideBody('let state = State({ count: 40, text: "owned" }); const add = (): i32 => { state.count = state.count + 1; return state.count; }; return add();') + '\nstruct State { count: i32; text: String; deinit {} }'],
       ["locally handled typed error", overrideBody('const callback = (): i32 throws Failure => { throw Failure({ message: "rejected" }); }; return match (attempt callback()) { success(value) => value; failure(error) => i32(error.message.byteLength); };') + '\nstruct Failure { message: String; }'],
       ["ordinary Z ARC move and id shadowing", overrideBody("const item = new id({ value: 42 }); const other = move item; return other.value;") + "\nclass id { value: i32; }"],
-      ["retained borrowed object capture", overrideBody("const callback: () => i32 on thread.main = move (): i32 => object.value(); return callback() + object.value();")
+      ["retained borrowed object capture", overrideBody("const callback: @thread(main) () => i32 = move (): i32 => object.value(); return callback() + object.value();")
         .replace('override function value()', 'override function read(in object: native.ZWireBase)')
         .replace('as "value"', 'as "readObject:"')],
       ["declared override borrow", overrideBody("return this.read(in this);")
@@ -326,7 +332,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       "const alias: native.ZWireBase = this; alias.consume(); return 42;",
       "this.takeIndex(0, this); return 42;",
       "const alias: native.ZWireBase = this; alias.initWithValue(1); return 42;",
-      "const alias: native.ZWireBase = this; const callback: () => i32 on thread.main = move (): i32 => { alias.consume(); return 42; }; return callback();",
+      "const alias: native.ZWireBase = this; const callback: @thread(main) () => i32 = move (): i32 => { alias.consume(); return 42; }; return callback();",
     ]) {
       const checked = runDeclaration(overrideBody(body), "types");
       assert.equal(checked.status, 1, checked.stdout + checked.stderr);
@@ -344,7 +350,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     // inference and owned storage. Rejection must precede the execution gate.
     const capturedScalar = "const count = 42; const callback = (): i32 => count; ";
     for (const [name, source] of [
-      ["typed receiver capture", overrideBody("const alias = this; const callback: () => i32 on thread.main = (): i32 => alias.value(); return callback();")],
+      ["typed receiver capture", overrideBody("const alias = this; const callback: @thread(main) () => i32 = (): i32 => alias.value(); return callback();")],
       ["typed scalar capture", overrideBody("const count = 42; const callback: () => i32 = (): i32 => count; return callback();")],
       ["inferred alias conversion", overrideBody(capturedScalar + "const stored: () => i32 = callback; return stored();")],
       ["transparent alias conversion", overrideBody(capturedScalar + "const stored: Callback = callback; return stored();") + "\ntype Callback = () => i32;"],
@@ -392,8 +398,8 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       ["getter introduced", availabilityBody("return this.futureProperty;"), "13.0", /futureProperty.*requires macos 14.3/],
       ["setter introduced", availableBaseline.replace("super.initWithValue(value);", "super.initWithValue(value); this.futureProperty = value;"), "13.0", /futureProperty.*requires macos 14.3/],
       ["aliased method introduced", availabilityBody("const alias = this; return alias.futureValue();"), "13.0", /futureValue.*requires macos 14.2/],
-      ["borrowed callback availability", availabilityBody("const alias = this; return inspect((): i32 => alias.futureValue());") + '\nfunction inspect(in callback: () => i32 on thread.main): i32 on thread.main { return callback(); }', "13.0", /futureValue.*requires macos 14.2/],
-      ["owned callback availability", availabilityBody("const alias = this; const read: () => i32 on thread.main = move (): i32 => alias.futureProperty; return read();"), "13.0", /futureProperty.*requires macos 14.3/],
+      ["borrowed callback availability", availabilityBody("const alias = this; return inspect((): i32 => alias.futureValue());") + '\n@thread(main)\nfunction inspect(in callback: @thread(main) () => i32): i32 { return callback(); }', "13.0", /futureValue.*requires macos 14.2/],
+      ["owned callback availability", availabilityBody("const alias = this; const read: @thread(main) () => i32 = move (): i32 => alias.futureProperty; return read();"), "13.0", /futureProperty.*requires macos 14.3/],
     ] satisfies [string, string, string, RegExp][]) {
       const checked = runAvailability(source, version);
       assert.equal(checked.status, 1, `${name}: ${checked.stdout}${checked.stderr}`);
@@ -430,9 +436,9 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     assert.equal(incompleteAvailability.status, 1, incompleteAvailability.stdout + incompleteAvailability.stderr);
     assert.match(incompleteAvailability.stdout, /ended|expected|invalid/);
 
-    const obsolete = run(stream.replace("ZFDCL0000000000000010", "ZFDCL000000000000000f"));
+    const obsolete = run(stream.replace("ZFDCL0000000000000012", "ZFDCL0000000000000011"));
     assert.equal(obsolete.status, 1, obsolete.stderr);
-    assert.match(obsolete.stdout, /unsupported foreign declaration stream version 15/);
+    assert.match(obsolete.stdout, /unsupported foreign declaration stream version 17/);
     // Skip the J record's owner, indices, selector, and base name, then its
     // instance/instancetype booleans. The next byte is the new initializer fact.
     let flagOffset = stream.indexOf("\nJ") + 2;
@@ -482,9 +488,9 @@ hostToolchainTest("surfaces native subclass identity, overrides, and superclass 
 hostToolchainTest("rejects unsupported native subclass construction, effects, and lifecycle shapes", () => {
   if (process.platform !== "darwin") return;
   const cases: [string, string, RegExp][] = [
-    ["ordinary inheritance", baseline.replace("native.ZSubclassFixture", "Parent").replace("class Counter", "class Parent {}\nclass Counter"), /imported Objective-C class/],
+    ["ordinary inheritance", baseline.replace("native.ZSubclassFixture", "Parent").replace("@thread(main)\nclass Counter", "class Parent {}\n@thread(main)\nclass Counter"), /imported Objective-C class/],
     ["struct inheritance", baseline.replace("class Counter", "struct Counter"), /native Objective-C class declaration/],
-    ["missing affinity", baseline.replace(" on thread.main", ""), /must declare `on thread.main`/],
+    ["missing affinity", baseline.replace("@thread(main)\nclass Counter", "class Counter"), /must declare `on thread.main`/],
     ["public stored state", baseline.replace("constructor(value", "stored: i32; constructor(value"), /must be private/],
     ["dying receiver", baseline.replace("constructor(value", "deinit { const alias = this; } constructor(value"), /dying receiver/],
     ["missing constructor", baseline.replace("constructor(value: i32) { super.initWithValue(value); }", ""), /explicit constructor/],
@@ -509,7 +515,7 @@ hostToolchainTest("rejects unsupported native subclass construction, effects, an
     ["direct method", baseline.replace('as "value"', 'as "directValue"'), /direct Objective-C method cannot be overridden/],
     ["consuming argument", baseline.replace('as "value"', 'as "takeObject:"'), /consuming native override ownership/],
     ["implicit receiver shadow", baseline.replace("constructor(value: i32)", "constructor(self: i32)"), /cannot be shadowed/],
-    ["raw generated identity", baseline + '\nfunction bypass(): i32 = raw objc { return [ZNative_Counter new] != nil; }\n', /compiler-owned symbol/],
+    ["raw generated identity", baseline + '\n@raw(objc)\nfunction bypass(): i32 { return [ZNative_Counter new] != nil; }\n', /compiler-owned symbol/],
     ["lifecycle override", baseline.replace('as "value"', 'as "dealloc"'), /lifecycle or runtime selector/],
     ["manual release", baseline.replace("return super.value() + 2;", "super.release(); return 42;"), /ARC lifecycle methods/],
     ["super value", baseline.replace("return super.value() + 2;", "const base = super; return 42;"), /direct receiver/],
@@ -542,7 +548,9 @@ hostToolchainTest("compiles an actual AppKit subclass without launching an appli
     import QuartzCore from "QuartzCore/CADisplayLink.h";
     import objc from "std/objc";
     import { thread } from "std/thread";
-    class SmoothWindow extends AppKit.NSWindow on thread.main {
+
+    @thread(main)
+    class SmoothWindow extends AppKit.NSWindow {
       private displayLink: QuartzCore.CADisplayLink | null;
       constructor(frame: AppKit.NSRect) {
         super.initWithContentRect(frame, styleMask: AppKit.NSWindowStyleMaskTitled | AppKit.NSWindowStyleMaskResizable,
@@ -566,7 +574,7 @@ hostToolchainTest("compiles an actual AppKit subclass without launching an appli
   try {
     writeFileSync(resolve(temporary, "AppKit.h.zd"), `declare module "AppKit/AppKit.h" {
       export function NSWindow.displayLinkWithTarget(target: _, selector: _): _ {
-        callback selector { target target; type (in link: CADisplayLink) => void on thread.main; invoked repeatedly; }
+        callback selector { target target; type @thread(main) (in link: CADisplayLink) => void; invoked repeatedly; }
       }
     }`);
     const artifact = compileToNative(source, resolve(temporary, "main.zs"));
@@ -658,7 +666,7 @@ hostToolchainTest("executes native subclass lifecycle and reentrant receiver acc
     assert.equal(native.status, 0, native.stderr);
     assert.match(native.stdout, /@implementation ZNative_0_Counter/);
     assert.match(native.stdout, /\[super value\]/);
-    assert.match(native.stdout, /object_getClass\(self\) != \[ZNative_0_Counter class\]/);
+    assert.match(native.stdout, /!_z_native_subclass_is_instance\(self, \[ZNative_0_Counter class\]\)/);
     assert.match(native.stdout, /if \(!self->_z_native_subclass_ready\) \{ if \(class_getInstanceMethod\(class_getSuperclass\(objc_getClass\("ZNative_0_Counter"\)\), @selector\(value\)\) == NULL\) \{[^\n]*abort\(\); \}\n_Pragma\("clang diagnostic push"\) _Pragma\("clang diagnostic ignored \\"-Wdeprecated-declarations\\""\) return \[super value\];\n_Pragma\("clang diagnostic pop"\) \}/);
     assert.match(native.stdout, /- \(void\)dealloc \{\s+(?:\(void\)self;\s+)?if \(!\[NSThread isMainThread\]\) abort\(\);\s+self->_z_native_subclass_ready = 0;/);
     assert.doesNotMatch(native.stdout, /Z_Counter.*_z_refcount|typedef struct Z_ZNative_0_Counter/);
@@ -719,7 +727,7 @@ hostToolchainTest("executes native subclass lifecycle and reentrant receiver acc
       ["move field", stored.replace("return super.value() + this.offset;", "const moved = move this.text; return 0;"), /borrow|move|consum/],
       ["captured field", stored.replace("return super.value() + this.offset;", "const callback = (): i32 => this.offset; return callback();"), /captur/],
       ["unsupported storage", stored.replace("private text: String;", "private text: Array<String>;"), /stored fields currently support/],
-      ["source subclass storage", baseline.slice(baseline.indexOf("class Counter"), baseline.indexOf("function main")).replaceAll("Counter", "Companion")
+      ["source subclass storage", baseline.slice(baseline.indexOf("@thread(main)\nclass Counter"), baseline.indexOf("function main")).replaceAll("Counter", "Companion")
         + stored.replace("private text: String;", "private text: Companion;"), /stored fields currently support/],
       ["nonnull field initialized null", nativeStored.replace("this.owned = native.z_subclass_stored_resource(1)", "this.owned = null"), /null|assign|expected/],
       ["nullable field dereference", nativeStored.replace("return super.value() + this.offset;", "return this.optional.value();"), /null/],
@@ -750,7 +758,7 @@ hostToolchainTest("executes native subclass lifecycle and reentrant receiver acc
     }
     const rawProbe = resolve(directory, "raw-probe.zs");
     const emitRaw = (body: string) => {
-      writeFileSync(rawProbe, baseline + `\nfunction rawProbe(): i32 = raw c { ${body} }\n`);
+      writeFileSync(rawProbe, baseline + `\n@raw(c)\nfunction rawProbe(): i32 { ${body} }\n`);
       return spawnSync(oracle, [wire, rawProbe], { encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 });
     };
     for (const name of ["ZNative_0_Counter", "ZNative_0_Counter_new", "_z_native_subclass_ready", "_z_native_subclass_access", "_z_native_subclass_access_begin", "_z_native_subclass_access_end", "_z_native_subclass_access_guard", "_z_native_subclass_owner", "_z_native_subclass_loan"]) {
@@ -758,8 +766,8 @@ hostToolchainTest("executes native subclass lifecycle and reentrant receiver acc
       assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
       assert.match(rejected.stderr, /Z0820: raw native source cannot reference compiler-owned symbol/);
     }
-    assert.throws(() => compileToNative(baseline + '\nfunction rawProbe(): i32 = raw c { return (int)sizeof(_z_native_subclass_ready); }', fixture), /compiler-owned symbol "_z_native_subclass_ready"/);
-    assert.throws(() => compileToNative(baseline + '\nfunction rawProbe(): i32 = raw c { return (int)sizeof(_z_native_subclass_access); }', fixture), /compiler-owned symbol "_z_native_subclass_access"/);
+    assert.throws(() => compileToNative(baseline + '\n@raw(c)\nfunction rawProbe(): i32 { return (int)sizeof(_z_native_subclass_ready); }', fixture), /compiler-owned symbol "_z_native_subclass_ready"/);
+    assert.throws(() => compileToNative(baseline + '\n@raw(c)\nfunction rawProbe(): i32 { return (int)sizeof(_z_native_subclass_access); }', fixture), /compiler-owned symbol "_z_native_subclass_access"/);
     // The existing compiler-storage prefix restriction applies to native bodies too.
     const shadowSource = baseline.replaceAll("value: i32", "_z_native_subclass_ready: i32")
       .replace("super.initWithValue(value)", "super.initWithValue(_z_native_subclass_ready)");

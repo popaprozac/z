@@ -35,6 +35,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   viewPayloadLoadsAsValue,
   decodedObjCProtocolIdentity,
   asyncFrameLocalRoots,
+  collectStatementTree,
   userMethodTarget,
 } from "./lowering-ir.zs";
 import { ParsedModule } from "./module-symbols.zs";
@@ -50,8 +51,8 @@ import { internalBackendFailure } from "./native-backend-errors.zs";
 import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from "./channel-shapes.zs";
 import { channelHandleDefinitions, channelRuntimeDeclarations, channelRuntimeDefinitions } from "./channel-runtime.zs";
 import { taskScopeJoinRuntime } from "./task-scope-join-runtime.zs";
-import { asyncHostWakeRuntime } from "./async-host-wake-runtime.zs";
-import { asyncExecutorWaitRuntime } from "./async-executor-wait-runtime.zs";
+import { asyncHostWakeRuntime, hostWakePlatforms } from "./async-host-wake-runtime.zs";
+import { asyncExecutorWaitRuntime, mainRunLoopWaitRuntime } from "./async-executor-wait-runtime.zs";
 
 function labelsContain(in labels: Array<String>, in candidate: String): boolean {
   for (const label of labels) {
@@ -403,6 +404,13 @@ function appendNativeObjCSubclassAccessRuntime(inout output: TextBuffer): void {
   output.append("  _z_native_subclass_access_end(entry);\n  return (_z_native_subclass_handoff){ entry, true };\n}\n");
   output.append("static __attribute__((unused)) void _z_native_subclass_handoff_end(_z_native_subclass_handoff *handoff) {\n");
   output.append("  if (!handoff->active) return;\n  *handoff->entry = _z_native_subclass_access_begin(handoff->entry->state, handoff->entry->exclusive);\n  handoff->active = false;\n}\n");
+  // Whether a superclass initializer returned an instance of the Z class.
+  // Key-value observation swaps the class for a runtime subclass of it, so
+  // walk the real class chain rather than comparing it or sending -class,
+  // which observation and native code override.
+  output.append("static __attribute__((unused)) bool _z_native_subclass_is_instance(id object, Class expected) {\n");
+  output.append("  for (Class current = object_getClass(object); current != Nil; current = class_getSuperclass(current)) {\n");
+  output.append("    if (current == expected) return true;\n  }\n  return false;\n}\n");
 }
 
 function appendNativeObjCStoredCleanup(inout output: TextBuffer, in plan: ModuleObjCSubclassPlan): void {
@@ -3339,6 +3347,87 @@ function appendAsyncTailConsumeMatchSubject(
   }
 }
 
+// A throwing function's `return await f()` of an f that does not throw
+// returns the awaited value as its Result's success.
+function asyncTailSuccessWrappedAwait(
+  in declaration: LoweredFunction,
+  expression: usize
+): Option<usize> {
+  if (declaration.asyncSuspension != "tail-await" || !declaration.throwsError) {
+    return Option<usize>.none;
+  }
+  const wrapper = view declaration.expressions[expression];
+  if (
+    wrapper.kind != LoweredExpressionKind.enumPayloadValue
+    || wrapper.labels.length != 1
+    || wrapper.labels[0] != "success"
+    || wrapper.children.length != 1
+  ) return Option<usize>.none;
+  const awaited = wrapper.children[0];
+  if (
+    declaration.expressions[awaited].kind != LoweredExpressionKind.asyncFunctionAwait
+    && declaration.expressions[awaited].kind != LoweredExpressionKind.threadAwait
+  ) return Option<usize>.none;
+  return Option.some(awaited);
+}
+
+function asyncTailWrapsSuccess(in declaration: LoweredFunction): boolean {
+  for (const statement of declaration.statements) {
+    if (statement.kind != LoweredStatementKind.returnStatement) continue;
+    match (in statement.expression) {
+      some(expression) => match (asyncTailSuccessWrappedAwait(declaration, expression)) {
+        some(_) => return true;
+        none => {}
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
+// The resume of a tail child: state 1 takes its value as the frame's result,
+// state 2 wraps it as the success of the frame's Result.
+function appendAsyncTailResume(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction
+): void {
+  output.append(asyncTailWrapsSuccess(declaration)
+    ? "  }\n  if ((frame->_z_resume_state != 1 && frame->_z_resume_state != 2)"
+    : "  }\n  if (frame->_z_resume_state != 1");
+  output.append(" || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+}
+
+function appendAsyncTailResultTake(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunction,
+  in functionType: LoweredFunctionType
+): void throws String {
+  if (functionType.returnType.kind == LoweredTypeKind.voidType) {
+    output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+    return;
+  }
+  if (!asyncTailWrapsSuccess(declaration)) {
+    output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
+    return;
+  }
+  const result = copy functionType.returnType.name;
+  output.append("  if (frame->_z_resume_state == 2) {\n");
+  match (loweredResultVariantPayload(program, functionType.returnType, "success")) {
+    some(payload) => {
+      const payloadType = try cType(payload);
+      output.append(`    if (frame->child.take_result == NULL) abort();\n    ${payloadType} _z_tail_success;\n`);
+      output.append("    frame->child.take_result(frame->child.task, &_z_tail_success);\n");
+      output.append(`    frame->result = (Z_${result}){.tag = Z_${result}Tag_success, .payload = { .success = _z_tail_success }};\n`);
+    }
+    none => {
+      output.append("    if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+      output.append(`    frame->result = (Z_${result}){.tag = Z_${result}Tag_success};\n`);
+    }
+  }
+  output.append("  } else {\n    if (frame->child.take_result == NULL) abort();\n    frame->child.take_result(frame->child.task, &frame->result);\n  }\n");
+}
+
 function appendAsyncTailDispatchStatement(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -3351,7 +3440,21 @@ function appendAsyncTailDispatchStatement(
 ): void throws String {
   const statement = view declaration.statements[index];
   if (statement.kind == LoweredStatementKind.returnStatement) {
+    // The success-wrapped await of a throwing function waits in state 2,
+    // so the resume wraps the child's value.
+    let returned = Option<usize>.none;
+    let waitingState: usize = 1;
     match (in statement.expression) {
+      some(expression) => match (asyncTailSuccessWrappedAwait(declaration, expression)) {
+        some(awaited) => {
+          returned = Option.some(awaited);
+          waitingState = 2;
+        }
+        none => returned = Option.some(expression);
+      }
+      none => {}
+    }
+    match (returned) {
       some(expression) => if (
         declaration.expressions[expression].kind
             == LoweredExpressionKind.asyncFunctionAwait
@@ -3380,7 +3483,6 @@ function appendAsyncTailDispatchStatement(
           }
         }
         const noClosureParameterNames = Array<String>();
-        let waitingState: usize = 1;
         if (declaration.asyncSuspension == "linear-await") {
           if (declaration.expressions[expression].kind == LoweredExpressionKind.asyncFunctionAwait) {
             let childType = "";
@@ -3816,22 +3918,61 @@ function programMutexTypeNames(
   return names;
 }
 
+// A channel operation's leaf task: `await receiver.receive()`,
+// `await sender.send(x)`, or `task sender.send(x)`.
+function yieldFrameAwaitsChannel(in expression: LoweredExpression): boolean {
+  return (expression.kind == LoweredExpressionKind.asyncFunctionAwait
+      || expression.kind == LoweredExpressionKind.asyncFunctionTask)
+    && expression.labels.length > 0
+    && (expression.labels[0] == "channel-receive" || expression.labels[0] == "channel-send");
+}
+
+function yieldFrameChannelSends(in expression: LoweredExpression): boolean {
+  return yieldFrameAwaitsChannel(expression) && expression.labels[0] == "channel-send";
+}
+
+// Whether some frame runs this channel operation ("" for either) on a
+// channel of this payload identity ("" for any).
+function programAwaitsChannel(in program: LoweredProgram, in id: String, in operation: String): boolean {
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (yieldFrameAwaitsChannel(expression)
+        && (operation.byteLength == 0 || expression.labels[0] == operation)
+        && (id.byteLength == 0 || channelPayloadIdentity(expression.value) == id)) return true;
+    }
+  }
+  return false;
+}
+
+// Whether a oneshot sender of this payload identity appears in the program.
+function programUsesOneshotChannel(in program: LoweredProgram, in id: String): boolean {
+  for (const aggregate of program.structs) {
+    if (channelIdentityKind(aggregate.name) == "OneshotEndpoints"
+      && channelPayloadIdentity(aggregate.name) == id) return true;
+  }
+  return false;
+}
+
 function appendChannelRuntime(inout output: TextBuffer, in program: LoweredProgram, declarations: boolean): void throws String {
   for (const aggregate of program.structs) {
     if (channelIdentityKind(aggregate.name) != "Closed") continue;
     const id = channelPayloadIdentity(aggregate.name);
     const valueType = view aggregate.fields[0].type;
     const nativeType = try cType(valueType);
+    const asyncReceive = programAwaitsChannel(program, id, "channel-receive");
+    const asyncSend = programAwaitsChannel(program, id, "channel-send");
+    const oneshot = programUsesOneshotChannel(program, id);
     if (declarations) {
-      output.append(channelRuntimeDeclarations(id, nativeType));
+      output.append(channelRuntimeDeclarations(id, nativeType, asyncReceive, asyncSend, oneshot));
     } else {
       let cleanup = "";
+      let drop = "";
       if (loweredTypeNeedsDeinit(program, valueType)) {
-        cleanup = valueType.kind == LoweredTypeKind.classType
-          ? `Z_${valueType.name}_release(s->items[index]);`
-          : `Z_${valueType.name}_deinit(&s->items[index]);`;
+        const classValue = valueType.kind == LoweredTypeKind.classType;
+        cleanup = classValue ? `Z_${valueType.name}_release(s->items[index]);` : `Z_${valueType.name}_deinit(&s->items[index]);`;
+        drop = classValue ? `Z_${valueType.name}_release(*value);` : `Z_${valueType.name}_deinit(value);`;
       }
-      output.append(channelRuntimeDefinitions(id, nativeType, cleanup));
+      output.append(channelRuntimeDefinitions(id, nativeType, cleanup, drop, asyncReceive, asyncSend, oneshot));
     }
   }
 }
@@ -3860,24 +4001,31 @@ function programTaskTypeNames(
     }
   }
   for (const declaration of program.functions) {
-    appendTaskTypeName(inout names, declaration.returnType);
-    for (const parameter of declaration.parameters) {
-      appendTaskTypeName(inout names, parameter.type);
-    }
-    let index: usize = 0;
-    for (const statement of declaration.statements) {
-      // A general async frame's task local is an invocation slot.
-      const frameSlot = declaration.asyncSuspension == "yield-frame"
-        && yieldFrameSpawnExpression(declaration, index) < declaration.expressions.length;
-      index = index + 1;
-      if (frameSlot) continue;
-      match (in statement.type) {
-        some(type) => appendTaskTypeName(inout names, type);
-        none => {}
-      }
-    }
+    appendOwnerTaskTypeNames(inout names, declaration);
   }
   return names;
+}
+
+function appendOwnerTaskTypeNames(
+  inout names: Array<String>,
+  in declaration: LoweredFunction
+): void {
+  appendTaskTypeName(inout names, declaration.returnType);
+  for (const parameter of declaration.parameters) {
+    appendTaskTypeName(inout names, parameter.type);
+  }
+  let index: usize = 0;
+  for (const statement of declaration.statements) {
+    // A general async frame's task local is an invocation slot.
+    const frameSlot = declaration.asyncSuspension == "yield-frame"
+      && yieldFrameSpawnExpression(declaration, index) < declaration.expressions.length;
+    index = index + 1;
+    if (frameSlot) continue;
+    match (in statement.type) {
+      some(type) => appendTaskTypeName(inout names, type);
+      none => {}
+    }
+  }
 }
 
 function typeUsesTaskScope(in type: LoweredType): boolean {
@@ -3930,12 +4078,6 @@ function programUsesTaskScope(in program: LoweredProgram): boolean {
   for (const aggregate of program.structs) {
     for (const field of aggregate.fields) {
       if (typeUsesTaskScope(field.type)) return true;
-    }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        if (expressionsUseTaskScope(deinitializer.expressions)) return true;
-      }
-      none => {}
     }
   }
   for (const declaration of program.enums) {
@@ -4004,7 +4146,7 @@ function loweredTypeForIdentity(
   if (identity == "TaskScope") return LoweredType({ kind: LoweredTypeKind.taskScopeType, name: "TaskScope" });
   if (identity == "TaskControl") return LoweredType({ kind: LoweredTypeKind.taskControlType, name: "TaskControl" });
   const channelKind = channelIdentityKind(identity);
-  if (channelKind == "Sender" || channelKind == "SyncSender"
+  if (channelKind == "Sender" || channelKind == "SyncSender" || channelKind == "OneshotSender"
     || channelKind == "Receiver" || channelKind == "SyncReceiver") {
     return LoweredType({ kind: LoweredTypeKind.channelEndpointType, name: copy identity });
   }
@@ -4017,6 +4159,12 @@ function loweredTypeForIdentity(
         kind: LoweredTypeKind.onceLifetimeType,
         name: copy identity,
       });
+    }
+  }
+  if (stringStartsWith(identity, "Mutex_")) {
+    const mutexNames = programMutexTypeNames(program);
+    for (const mutexName of mutexNames) {
+      if (mutexName == identity) return LoweredType({ kind: LoweredTypeKind.mutexType, name: copy identity });
     }
   }
   if (
@@ -4138,16 +4286,6 @@ function programArenaValueTypes(
       inout values
     );
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => try collectArenaValueTypes(
-        program,
-        deinitializer.expressions,
-        inout values
-      );
-      none => {}
-    }
-  }
   return values;
 }
 
@@ -4177,15 +4315,6 @@ function programMemoryReplaceValueTypes(
       declaration.expressions,
       inout values
     );
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => collectMemoryReplaceValueTypes(
-        deinitializer.expressions,
-        inout values
-      );
-      none => {}
-    }
   }
   return values;
 }
@@ -4243,12 +4372,6 @@ function programUsesArena(in program: LoweredProgram): boolean {
     for (const field of aggregate.fields) {
       if (field.type.kind == LoweredTypeKind.arenaType) return true;
     }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        if (expressionsUseArena(deinitializer.expressions)) return true;
-      }
-      none => {}
-    }
   }
   for (const declaration of program.functions) {
     if (declaration.returnType.kind == LoweredTypeKind.arenaType) return true;
@@ -4268,30 +4391,10 @@ function programUsesArena(in program: LoweredProgram): boolean {
   return false;
 }
 
-// Every lowered expression belongs to a function or to a struct's
-// initializer or deinitializer.
 function programUsesStringAffix(in program: LoweredProgram): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (expression.kind == LoweredExpressionKind.stringAffix) return true;
-    }
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(initializer) => {
-        for (const expression of initializer.expressions) {
-          if (expression.kind == LoweredExpressionKind.stringAffix) return true;
-        }
-      }
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        for (const expression of deinitializer.expressions) {
-          if (expression.kind == LoweredExpressionKind.stringAffix) return true;
-        }
-      }
-      none => {}
     }
   }
   return false;
@@ -4743,21 +4846,20 @@ function appendClassFinalizationBody(
 
 // A class's constructor as C: `Z_<Class>_new(parameters)`. One that throws
 // returns its Result, the object or the error; any other returns the object.
-function classConstructionResult(in aggregate: LoweredStruct): String {
-  match (in aggregate.initializer) {
-    some(initializer) => {
-      if (initializer.returnType.kind == LoweredTypeKind.enumType) return copy initializer.returnType.name;
-    }
-    none => {}
-  }
-  return "";
+// `constructorIndex` is the count for the synthesized one of a class that
+// declares none.
+function classConstructionResult(in aggregate: LoweredStruct, constructorIndex: usize): String {
+  if (constructorIndex >= aggregate.constructors.length) return "";
+  const initializer = view aggregate.constructors[constructorIndex];
+  return initializer.returnType.kind == LoweredTypeKind.enumType ? copy initializer.returnType.name : "";
 }
 
 function appendClassConstructorSignature(
   inout output: TextBuffer,
-  in aggregate: LoweredStruct
+  in aggregate: LoweredStruct,
+  constructorIndex: usize
 ): void throws String {
-  const constructionResult = classConstructionResult(aggregate);
+  const constructionResult = classConstructionResult(aggregate, constructorIndex);
   output.append("static __attribute__((unused)) Z_");
   if (constructionResult.byteLength > 0) {
     output.append(constructionResult);
@@ -4767,46 +4869,49 @@ function appendClassConstructorSignature(
     output.append(" *Z_");
   }
   output.append(aggregate.name);
-  output.append("_new(");
-  match (in aggregate.initializer) {
-    some(initializer) => {
-      let parameter: usize = 0;
-      while (parameter < initializer.parameters.length) {
-        if (parameter > 0) output.append(", ");
-        const parameterType = try cType(
-          initializer.parameters[parameter].type
-        );
-        output.append(parameterType);
-        if (
-          initializer.parameters[parameter].mode
-            == LoweredParameterMode.input
-        ) output.append(" const *");
-        else if (
-          initializer.parameters[parameter].mode
-            != LoweredParameterMode.value
-        ) output.append(" *");
-        else output.append(" ");
-        appendCBindingName(
-          inout output,
-          initializer.parameters[parameter].name
-        );
-        parameter = parameter + 1;
-      }
-      if (initializer.parameters.length == 0) output.append("void");
+  output.append("_new");
+  if (constructorIndex < aggregate.constructors.length) {
+    const initializer = view aggregate.constructors[constructorIndex];
+    // A member of an overload set carries its suffix.
+    const declared = `Z_${aggregate.name}___constructor`;
+    output.append(initializer.name.copyBytes(declared.byteLength, initializer.name.byteLength));
+    output.append("(");
+    let parameter: usize = 0;
+    while (parameter < initializer.parameters.length) {
+      if (parameter > 0) output.append(", ");
+      const parameterType = try cType(
+        initializer.parameters[parameter].type
+      );
+      output.append(parameterType);
+      if (
+        initializer.parameters[parameter].mode
+          == LoweredParameterMode.input
+      ) output.append(" const *");
+      else if (
+        initializer.parameters[parameter].mode
+          != LoweredParameterMode.value
+      ) output.append(" *");
+      else output.append(" ");
+      appendCBindingName(
+        inout output,
+        initializer.parameters[parameter].name
+      );
+      parameter = parameter + 1;
     }
-    none => {
-      let field: usize = 0;
-      while (field < aggregate.fields.length) {
-        if (field > 0) output.append(", ");
-        const fieldType = try cType(aggregate.fields[field].type);
-        output.append(fieldType);
-        output.append(" ");
-        output.append("_z_init_");
-        output.append(aggregate.fields[field].name);
-        field = field + 1;
-      }
-      if (aggregate.fields.length == 0) output.append("void");
+    if (initializer.parameters.length == 0) output.append("void");
+  } else {
+    output.append("(");
+    let field: usize = 0;
+    while (field < aggregate.fields.length) {
+      if (field > 0) output.append(", ");
+      const fieldType = try cType(aggregate.fields[field].type);
+      output.append(fieldType);
+      output.append(" ");
+      output.append("_z_init_");
+      output.append(aggregate.fields[field].name);
+      field = field + 1;
     }
+    if (aggregate.fields.length == 0) output.append("void");
   }
   output.append(")");
 }
@@ -4820,59 +4925,63 @@ function appendClassConstructors(
 ): void throws String {
   for (const aggregate of program.structs) {
     if (!aggregate.referenceType) continue;
-    const constructionResult = classConstructionResult(aggregate);
-    const customConstructor = match (in aggregate.initializer) {
-      some(_) => true;
-      none => false;
-    };
-    try appendClassConstructorSignature(inout output, aggregate);
-    output.append(" {\n  Z_");
-    output.append(aggregate.name);
-    output.append(" *self = (Z_");
-    output.append(aggregate.name);
-    output.append(" *)calloc(1, sizeof(Z_");
-    output.append(aggregate.name);
-    output.append("));\n  if (self == NULL) abort();\n");
-    output.append("  self->_z_refcount = 1;\n");
-    output.append("  self->_z_weak = NULL;\n");
-    if (customConstructor) {
-      match (in aggregate.initializer) {
-        some(initializer) => {
-          for (const parameter of initializer.parameters) {
-            output.append("  (void)");
-            appendCBindingName(inout output, parameter.name);
-            output.append(";\n");
-          }
-          for (const flag of initializer.liveFlags) {
-            if (!flag.parameter && !flag.constructorField) continue;
-            output.append("  bool ");
-            appendCBindingName(inout output, flag.name);
-            output.append(flag.constructorField ? " = false;\n" : " = true;\n");
-          }
-          try appendFunctionTail(inout output, initializer);
-          // The tail releases at its end only for a function that returns
-          // nothing; this one returns the object.
-          if (constructionResult.byteLength > 0) {
-            appendCleanups(inout output, initializer.fallthroughCleanups, 1);
-          }
-        }
-        none => {}
-      }
-    } else {
-      for (const item of aggregate.fields) {
-        output.append("  self->");
-        appendCFieldName(inout output, item.name);
-        output.append(" = ");
-        output.append("_z_init_");
-        output.append(item.name);
-        output.append(";\n");
-      }
+    let constructorIndex: usize = 0;
+    while (constructorIndex == 0 || constructorIndex < aggregate.constructors.length) {
+      try appendClassConstructor(inout output, aggregate, constructorIndex);
+      constructorIndex = constructorIndex + 1;
     }
+  }
+}
+
+function appendClassConstructor(
+  inout output: TextBuffer,
+  in aggregate: LoweredStruct,
+  constructorIndex: usize
+): void throws String {
+  const constructionResult = classConstructionResult(aggregate, constructorIndex);
+  try appendClassConstructorSignature(inout output, aggregate, constructorIndex);
+  output.append(" {\n  Z_");
+  output.append(aggregate.name);
+  output.append(" *self = (Z_");
+  output.append(aggregate.name);
+  output.append(" *)calloc(1, sizeof(Z_");
+  output.append(aggregate.name);
+  output.append("));\n  if (self == NULL) abort();\n");
+  output.append("  self->_z_refcount = 1;\n");
+  output.append("  self->_z_weak = NULL;\n");
+  if (constructorIndex < aggregate.constructors.length) {
+    const initializer = view aggregate.constructors[constructorIndex];
+    for (const parameter of initializer.parameters) {
+      output.append("  (void)");
+      appendCBindingName(inout output, parameter.name);
+      output.append(";\n");
+    }
+    for (const flag of initializer.liveFlags) {
+      if (!flag.parameter && !flag.constructorField) continue;
+      output.append("  bool ");
+      appendCBindingName(inout output, flag.name);
+      output.append(flag.constructorField ? " = false;\n" : " = true;\n");
+    }
+    try appendFunctionTail(inout output, initializer);
+    // The tail releases at its end only for a function that returns
+    // nothing; this one returns the object.
     if (constructionResult.byteLength > 0) {
-      output.append(`  return (Z_${constructionResult}){ .tag = Z_${constructionResult}Tag_success, .payload = { .success = self } };\n}\n\n`);
-    } else {
-      output.append("  return self;\n}\n\n");
+      appendCleanups(inout output, initializer.fallthroughCleanups, 1);
     }
+  } else {
+    for (const item of aggregate.fields) {
+      output.append("  self->");
+      appendCFieldName(inout output, item.name);
+      output.append(" = ");
+      output.append("_z_init_");
+      output.append(item.name);
+      output.append(";\n");
+    }
+  }
+  if (constructionResult.byteLength > 0) {
+    output.append(`  return (Z_${constructionResult}){ .tag = Z_${constructionResult}Tag_success, .payload = { .success = self } };\n}\n\n`);
+  } else {
+    output.append("  return self;\n}\n\n");
   }
 }
 
@@ -4917,25 +5026,6 @@ function appendClassAndOnceRuntime(
     output.append(" *lifetime);\n");
   }
   if (onceNames.length > 0) output.append("\n");
-  // Generic classes can be emitted before an ordinary ARC class stored in one
-  // of their fields. Declare every ARC lifecycle helper before any constructor
-  // or finalizer body so aggregate order never becomes C declaration order.
-  for (const aggregate of program.structs) {
-    if (!aggregate.referenceType) continue;
-    output.append("static inline __attribute__((unused)) Z_");
-    output.append(aggregate.name);
-    output.append(" *Z_");
-    output.append(aggregate.name);
-    output.append("_retain(const Z_");
-    output.append(aggregate.name);
-    output.append(" *borrowed);\n");
-    output.append("static __attribute__((unused)) void Z_");
-    output.append(aggregate.name);
-    output.append("_release(Z_");
-    output.append(aggregate.name);
-    output.append(" *self);\n");
-  }
-  if (program.structs.length > 0) output.append("\n");
   // A class may store Weak<AnotherClass> even when the target class appears
   // later in source/dependency order. Declare every typed weak cleanup helper
   // before emitting any class finalizer so those safe identity cycles remain
@@ -4953,8 +5043,12 @@ function appendClassAndOnceRuntime(
   for (const aggregate of program.structs) {
     if (!aggregate.referenceType) continue;
     // The constructor's prototype; its body follows the helpers it may use.
-    try appendClassConstructorSignature(inout output, aggregate);
-    output.append(";\n\n");
+    let constructorIndex: usize = 0;
+    while (constructorIndex == 0 || constructorIndex < aggregate.constructors.length) {
+      try appendClassConstructorSignature(inout output, aggregate, constructorIndex);
+      output.append(";\n\n");
+      constructorIndex = constructorIndex + 1;
+    }
     output.append("static inline __attribute__((unused)) Z_");
     output.append(aggregate.name);
     output.append(" *Z_");
@@ -5039,6 +5133,10 @@ function appendClassAndOnceRuntime(
       try appendClassFinalizationBody(inout output, program, aggregate, 1);
     }
     output.append("}\n\n");
+    if (aggregate.executorBound) {
+      // A worker hands its reference back to the owner thread as a request.
+      output.append(`static __attribute__((unused)) void Z_${aggregate.name}_release_opaque(void *value) {\n  Z_${aggregate.name}_release((Z_${aggregate.name} *)value);\n}\n\n`);
+    }
   }
   for (const onceName of onceNames) {
     const prefix = "Once_";
@@ -5693,14 +5791,32 @@ function appendExpression(
       declaration.expressions[index].labels[1].byteLength
     );
     if (role == "callbackAdapter") {
+      if (declaration.expressions[index].labels.length >= 4) {
+        const cast = callbackAdapterCast(declaration.expressions[index].labels[3]);
+        if (cast.byteLength > 0) output.append(`(${cast})`);
+      }
       output.append("z_stage1_c_callback_Z_");
       output.append(declaration.expressions[index].value);
+      if (
+        declaration.expressions[index].labels.length >= 4
+        && declaration.expressions[index].labels[3].byteLength > 0
+      ) appendCallbackAdapterSignatureSuffix(
+        inout output,
+        declaration.expressions[index].labels[3]
+      );
       return;
     }
     if (role == "callbackRelease") {
       output.append("Z_");
       output.append(declaration.expressions[index].value);
       output.append("_c_escape_box_release");
+      if (
+        declaration.expressions[index].labels.length >= 4
+        && declaration.expressions[index].labels[3].byteLength > 0
+      ) appendCallbackAdapterSignatureSuffix(
+        inout output,
+        declaration.expressions[index].labels[3]
+      );
       return;
     }
     if (role == "callbackContext") {
@@ -6705,6 +6821,15 @@ function appendExpression(
     output.append(")");
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.nativeHandleAddress) {
+    if (declaration.expressions[index].children.length != 1) {
+      throw "native C emission received a malformed native handle address";
+    }
+    output.append("((size_t)(uintptr_t)(");
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append("))");
+    return;
+  }
   if (declaration.expressions[index].kind == LoweredExpressionKind.numericBitReinterpretation) {
     if (declaration.expressions[index].children.length != 1 || declaration.expressions[index].labels.length != 1) {
       throw "native C emission received malformed numeric bit reinterpretation";
@@ -6964,6 +7089,17 @@ function appendExpression(
     output.append(")){}");
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.functionValueAdapter) {
+    if (
+      declaration.expressions[index].children.length != 1
+      || declaration.expressions[index].labels.length != 1
+    ) throw "native C emission received a malformed function value adapter";
+    output.append(functionValueAdapterName(declaration.expressions[index]));
+    output.append("(");
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append(")");
+    return;
+  }
   if (declaration.expressions[index].kind == LoweredExpressionKind.retainValue) {
     if (declaration.expressions[index].children.length != 1) {
       throw "native C emission received a malformed retain expression";
@@ -6971,7 +7107,13 @@ function appendExpression(
     const operand = declaration.expressions[index].children[0];
     output.append("Z_");
     output.append(declaration.expressions[index].value);
-    output.append("_retain(");
+    // A borrowed shared-handle result takes its reference with the type's
+    // sink; every other retain takes another reference.
+    if (
+      declaration.expressions[index].labels.length == 1
+      && declaration.expressions[index].labels[0] == "acquire"
+    ) output.append("_acquire(");
+    else output.append("_retain(");
     try appendExpression(inout output, declaration, operand);
     output.append(")");
     return;
@@ -7145,6 +7287,10 @@ function appendExpression(
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
     try appendOptionalChain(inout output, declaration, index);
+    return;
+  }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
+    try appendOptionalFallback(inout output, declaration, index);
     return;
   }
   if (
@@ -7698,6 +7844,21 @@ function appendExpression(
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.list"
+    ) output.append("z_stage1_fs_list");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.delete"
+    ) output.append("z_stage1_fs_delete");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.deleteTree"
+    ) output.append("z_stage1_fs_delete_tree");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "fs.realPath"
     ) output.append("z_stage1_fs_real_path");
     else if (
@@ -7716,6 +7877,16 @@ function appendExpression(
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "process.run"
     ) output.append("z_stage1_process_run");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "thread.drainMain"
+    ) output.append("z_stage1_thread_drain_main");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "thread.mainWakeDescriptor"
+    ) output.append("z_stage1_thread_main_wake_descriptor");
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
@@ -7761,6 +7932,18 @@ function appendExpression(
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "console.debug"
     ) output.append("z_stage1_console_debug");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdin.read"
+    ) output.append("z_stage1_io_stdin_read");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.write"
+    ) output.append("z_stage1_io_stdout_write");
+    else if (
+      declaration.expressions[callee].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "io.stdout.flush"
+    ) output.append("z_stage1_io_stdout_flush");
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
@@ -7825,6 +8008,24 @@ function appendExpression(
   ) {
     if (declaration.expressions[index].children.length == 0) {
       throw "native C emission received a malformed async function-value await";
+    }
+    // Outside a frame (a worker whose body is `return await receiver.receive()`),
+    // the operation blocks its thread, as every await there does.
+    if (yieldFrameChannelSends(declaration.expressions[index])) {
+      const id = channelPayloadIdentity(declaration.expressions[index].value);
+      output.append(`Z___z_Channel_SyncSender_${id}_send((Z___z_Channel_SyncSender_${id}){ .storage = (`);
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+      output.append(").storage }, ");
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[1]);
+      output.append(")");
+      return;
+    }
+    if (yieldFrameAwaitsChannel(declaration.expressions[index])) {
+      const id = channelPayloadIdentity(declaration.expressions[index].value);
+      output.append(`Z___z_Channel_SyncReceiver_${id}_receive((Z___z_Channel_SyncReceiver_${id}){ .storage = (`);
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+      output.append(").storage })");
+      return;
     }
     if (
       declaration.expressions[index].labels.length > 0
@@ -7909,7 +8110,15 @@ function appendExpression(
     || declaration.expressions[index].kind == LoweredExpressionKind.nativeObjCConstruction) {
     if (declaration.expressions[index].kind == LoweredExpressionKind.classValue) output.append("Z_");
     output.append(declaration.expressions[index].value);
-    output.append("_new(");
+    output.append("_new");
+    // A member of an overload set is named after its argument modes.
+    const memberLabel = declaration.expressions[index].children.length + 1;
+    if (declaration.expressions[index].labels.length > memberLabel) {
+      const memberName = view declaration.expressions[index].labels[memberLabel];
+      const declared: String = "constructor";
+      output.append(memberName.copyBytes(declared.byteLength, memberName.byteLength));
+    }
+    output.append("(");
     let field: usize = 0;
     while (field < declaration.expressions[index].children.length) {
       if (field > 0) output.append(", ");
@@ -8556,7 +8765,8 @@ function containsBorrowedTemporary(
     return closureBorrowsEnvironmentStorage(declaration, declaration.expressions[index].children[0]);
   }
   if (isLazyOperation(declaration, index)) return false;
-  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain
+    || declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
     return containsBorrowedTemporary(declaration, declaration.expressions[index].children[0]);
   }
   if (
@@ -8584,7 +8794,8 @@ function appendBorrowedTemporaryInitializers(
     return;
   }
   if (isLazyOperation(declaration, index)) return;
-  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain
+    || declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
     try appendBorrowedTemporaryInitializers(inout output, declaration, declaration.expressions[index].children[0], depth);
     return;
   }
@@ -8622,7 +8833,8 @@ function appendBorrowedTemporaryInitializers(
           == LoweredExpressionKind.traitValue))
     && !(declaration.expressions[index].labels.length == 1
       && (declaration.expressions[index].labels[0] == "discarded"
-        || declaration.expressions[index].labels[0] == "cleanup-free"))
+        || declaration.expressions[index].labels[0] == "cleanup-free"
+        || declaration.expressions[index].labels[0] == "class"))
   ) {
     throw "native C emission received an unsupported borrowed temporary type";
   }
@@ -8632,7 +8844,7 @@ function appendBorrowedTemporaryInitializers(
   appendIndent(inout output, depth);
   output.append("Z_");
   output.append(declaration.expressions[index].value);
-  output.append(" ");
+  output.append(labelsContain(declaration.expressions[index].labels, "class") ? " *" : " ");
   output.append(`_z_stage1_borrow_${index}`);
   output.append(" = ");
   const initializer = declaration.expressions[index].children[0];
@@ -8652,7 +8864,8 @@ function appendBorrowedTemporaryCleanups(
 ): void {
   if (isInlineBorrowedCallableTemporary(declaration, index)) return;
   if (isLazyOperation(declaration, index)) return;
-  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain) {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain
+    || declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
     appendBorrowedTemporaryCleanups(inout output, declaration, declaration.expressions[index].children[0], depth);
     return;
   }
@@ -8670,6 +8883,8 @@ function appendBorrowedTemporaryCleanups(
       // The typed helper releases a Z class's or an Objective-C class's handle.
       const weakValue = declaration.expressions[index].children[0];
       output.append(`Z_${declaration.expressions[weakValue].value}_weak_deinit(&`);
+    } else if (labelsContain(declaration.expressions[index].labels, "class")) {
+      output.append(`Z_${declaration.expressions[index].value}_release(`);
     } else {
       output.append("Z_");
       output.append(declaration.expressions[index].value);
@@ -8812,6 +9027,55 @@ function appendOptionalChain(
   if (sourceForm == "owned-temporary") output.append(`Z_${sourceType}_deinit(&${sourceName}_value); `);
   if (resultType.byteLength > 0) output.append(`${result}; `);
   output.append("})");
+}
+
+// `left ?? fallback` (LoweredExpressionKind.optionalFallback names its
+// children and labels). The left side is evaluated once into a local; the
+// fallback, with its own borrowed temporaries, runs only when that local has
+// no payload. A lent payload is read in place, so the result is a view. An
+// Objective-C payload is read in place or taken from a made Option, and ARC
+// retains it where the result is stored.
+function appendOptionalFallback(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): void throws String {
+  const expression = view declaration.expressions[index];
+  if (expression.children.length != 2 || expression.labels.length != 5) {
+    throw "native C emission received a malformed `??`";
+  }
+  const source = expression.children[0];
+  const fallback = expression.children[1];
+  const form = view expression.labels[0];
+  const sourceType = view expression.labels[1];
+  const pointer = expression.labels[2] == "pointer";
+  const fallbackForm = view expression.labels[3];
+  const sourceName = `_z_stage1_fallback_source_${index}`;
+  output.append("({ ");
+  if (form == "option" && pointer) {
+    output.append(`Z_${sourceType} const * const ${sourceName} = `);
+    try appendAddressOf(inout output, declaration, source);
+    output.append(`; ${sourceName}->tag == Z_${sourceType}Tag_some ? &${sourceName}->payload.some : `);
+  } else {
+    output.append(`__auto_type ${sourceName} = `);
+    try appendExpression(inout output, declaration, source);
+    output.append("; ");
+    if (form == "option") output.append(`${sourceName}.tag == Z_${sourceType}Tag_some ? ${sourceName}.payload.some : `);
+    else if (form == "objc-borrow" || form == "objc-take") {
+      const payloadType = try cType(LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: copy expression.labels[4] }));
+      const access = form == "objc-take" ? "z_stage1_objc_take" : "z_stage1_objc_borrow";
+      output.append(`${sourceName}.tag == Z_${sourceType}Tag_some ? (${payloadType})${access}(&${sourceName}.payload.some) : `);
+    } else if (form == "view-option" && pointer) output.append(`${sourceName} != NULL ? ${sourceName} : `);
+    else if (form == "view-option") output.append(`${sourceName} != NULL ? *${sourceName} : `);
+    else output.append(`${sourceName} != nil ? ${sourceName} : `);
+  }
+  if (fallbackForm == "address") {
+    if (containsBorrowedTemporary(declaration, fallback)) {
+      throw "native C emission cannot take the address of a `??` fallback with temporaries";
+    }
+    try appendAddressOf(inout output, declaration, fallback);
+  } else try appendScopedValue(inout output, declaration, fallback, "__auto_type");
+  output.append("; })");
 }
 
 function appendBranch(
@@ -9139,6 +9403,22 @@ function appendTestFormattedValue(
   throw `native C emission cannot format test value type ${target}`;
 }
 
+// A void value has no storage: evaluating it is the whole statement, and
+// reading a void local evaluates nothing.
+function appendVoidValueStatement(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  expression: usize,
+  depth: usize
+): void throws String {
+  if (declaration.expressions[expression].kind == LoweredExpressionKind.localValue) return;
+  try appendBorrowedTemporaryInitializers(inout output, declaration, expression, depth);
+  appendIndent(inout output, depth);
+  try appendExpression(inout output, declaration, expression);
+  output.append(";\n");
+  appendBorrowedTemporaryCleanups(inout output, declaration, expression, depth);
+}
+
 function appendLocalStatementStorage(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
@@ -9149,6 +9429,13 @@ function appendLocalStatementStorage(
     some(type) => try cType(type);
     none => throw "native C emission received an untyped local";
   };
+  if (type == "void") {
+    match (in declaration.statements[index].expression) {
+      some(expression) => try appendVoidValueStatement(inout output, declaration, expression, depth);
+      none => {}
+    }
+    return;
+  }
   const asyncTry = declaration.statements[index].labels.length == 3
     && declaration.statements[index].labels[0] == "async-try";
   if (asyncTry) {
@@ -10075,6 +10362,23 @@ function appendStatement(
     return;
   }
   if (declaration.statements[index].kind == LoweredStatementKind.returnStatement) {
+    let returnedType = "";
+    match (in declaration.statements[index].type) {
+      some(type) => returnedType = try cType(type);
+      none => returnedType = try cType(declaration.returnType);
+    }
+    if (returnedType == "void" && !declaration.returnsView) {
+      match (in declaration.statements[index].expression) {
+        some(expression) => {
+          try appendVoidValueStatement(inout output, declaration, expression, depth);
+          appendCleanups(inout output, declaration.statements[index].cleanups, depth);
+          appendIndent(inout output, depth);
+          output.append("return;\n");
+          return;
+        }
+        none => {}
+      }
+    }
     let returnExpression = Option<usize>.none;
     match (in declaration.statements[index].expression) {
       some(expression) => {
@@ -10269,9 +10573,9 @@ function appendStatement(
           try appendExpression(inout output, declaration, expression);
           output.append(";\n");
           appendIndent(inout output, depth);
-          output.append("if (self == nil || object_getClass(self) != [");
+          output.append("if (self == nil || !_z_native_subclass_is_instance(self, [");
           output.append(declaration.nativeObjCClass);
-          output.append(" class] || self->_z_native_subclass_ready) abort();\n");
+          output.append(" class]) || self->_z_native_subclass_ready) abort();\n");
           return;
         }
       }
@@ -10292,7 +10596,8 @@ function appendStatement(
         if (declaration.expressions[expression].kind == LoweredExpressionKind.borrowedTemporary
           // An optional access whose value the statement does not use.
           || (declaration.expressions[expression].kind == LoweredExpressionKind.optionalChain
-            && declaration.expressions[expression].value.byteLength > 0)) output.append("(void)");
+            && declaration.expressions[expression].value.byteLength > 0)
+          || declaration.expressions[expression].kind == LoweredExpressionKind.optionalFallback) output.append("(void)");
         try appendExpression(inout output, declaration, expression);
       }
       none => throw "native C emission received an empty expression statement";
@@ -10605,14 +10910,23 @@ function appendCollectionLoopBindings(
   inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in position: String, depth: usize
 ): void throws String {
   const statement = view declaration.statements[index];
-  const elementType = match (in statement.type) {
-    some(type) => try cType(type);
+  const element = match (in statement.type) {
+    some(type) => copy type;
     none => throw "native C emission received an untyped for binding";
   };
+  const elementType = try cType(element);
   // A loop may count elements without reading its binding.
-  output.append("__attribute__((unused)) const ");
-  output.append(elementType);
-  output.append(" ");
+  output.append("__attribute__((unused)) ");
+  // An Objective-C binding is a const pointer to a mutable object, so it
+  // converts to an ordinary object pointer when returned, passed, or stored.
+  if (element.kind == LoweredTypeKind.foreignObjCType) {
+    output.append(elementType);
+    output.append(" const ");
+  } else {
+    output.append("const ");
+    output.append(elementType);
+    output.append(" ");
+  }
   appendCBindingName(inout output, statement.name);
   output.append(" = ");
   try appendCollectionLoopElement(inout output, declaration, index, position);
@@ -11039,14 +11353,6 @@ function programUsesOwnedTemplateParts(in program: LoweredProgram): boolean {
   for (const declaration of program.functions) {
     if (functionUsesOwnedTemplateParts(declaration)) return true;
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(declaration) => {
-        if (functionUsesOwnedTemplateParts(declaration)) return true;
-      }
-      none => {}
-    }
-  }
   return false;
 }
 
@@ -11056,16 +11362,6 @@ function programFormatDemands(in program: LoweredProgram): Array<String> {
   let demanded = Array<String>();
   for (const declaration of program.functions) {
     collectFunctionFormatDemands(program, declaration, inout demanded);
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(declaration) => collectFunctionFormatDemands(program, declaration, inout demanded);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(declaration) => collectFunctionFormatDemands(program, declaration, inout demanded);
-      none => {}
-    }
   }
   return demanded;
 }
@@ -12584,6 +12880,34 @@ function appendYieldFrameArguments(
   }
 }
 
+// Which statements declare a local the frame holds: the locals under its
+// roots. A closure's or a block helper's statements are not under them; that
+// callable is its own C function and keeps its locals there.
+function frameHeldLocals(in declaration: LoweredFunction): Array<boolean> {
+  let held = Array<boolean>();
+  while (held.length < declaration.statements.length) {
+    held.push(false);
+  }
+  let own = Array<usize>();
+  collectStatementTree(declaration.statements, declaration.roots, inout own);
+  for (const index of own) {
+    held[index] = declaration.statements[index].kind == LoweredStatementKind.localStatement;
+  }
+  return held;
+}
+
+// The local the frame holds under `name`, or the statement count. Its name is
+// unique in the frame; a closure's local of that name is not the frame's.
+function frameLocalNamed(in declaration: LoweredFunction, in name: String): usize {
+  const held = frameHeldLocals(declaration);
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    if (held[index] && declaration.statements[index].name == name) return index;
+    index = index + 1;
+  }
+  return declaration.statements.length;
+}
+
 function appendYieldFrameCleanups(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   in cleanups: Array<LoweredCleanup>, depth: usize
@@ -12592,12 +12916,8 @@ function appendYieldFrameCleanups(
   while (remaining > 0) {
     remaining = remaining - 1;
     let cleanup = copy cleanups[remaining];
-    for (const local of declaration.statements) {
-      if (local.kind == LoweredStatementKind.localStatement
-        && local.name == cleanup.name) {
-        cleanup.guard = copy local.liveFlag;
-      }
-    }
+    const local = frameLocalNamed(declaration, cleanup.name);
+    if (local < declaration.statements.length) cleanup.guard = copy declaration.statements[local].liveFlag;
     if (loweredTypeNeedsDeinit(program, cleanup.type)) {
       appendAsyncFrameCleanup(inout output, declaration, cleanup, depth);
     }
@@ -12670,10 +12990,10 @@ function collectYieldFrameAwaits(
   in declaration: LoweredFunction, index: usize, skip: usize, inout found: Array<usize>
 ): void {
   if (yieldFrameRunsElsewhere(declaration.expressions[index])) return;
-  if (index != skip) {
-    for (const child of declaration.expressions[index].children) {
-      collectYieldFrameAwaits(declaration, child, skip, inout found);
-    }
+  // The statement's own await suspends in place, after the awaits in its
+  // operands (another call's argument, a hop's) have run.
+  for (const child of declaration.expressions[index].children) {
+    collectYieldFrameAwaits(declaration, child, skip, inout found);
   }
   if (index != skip && yieldFrameIsAwait(declaration, index)) found.push(index);
 }
@@ -12704,7 +13024,14 @@ function collectYieldFrameHoisted(
   for (const child of declaration.expressions[index].children) {
     collectYieldFrameHoisted(declaration, child, inout found);
   }
-  if (declaration.expressions[index].hoistedAwait > 0) found.push(index);
+  if (declaration.expressions[index].hoistedAwait == 0) return;
+  // The awaits in a hoisted await's operands, such as another hop's
+  // argument, were hoisted before it.
+  const moved = declaration.expressions[index].hoistedAwait - 1;
+  for (const child of declaration.expressions[moved].children) {
+    collectYieldFrameHoisted(declaration, child, inout found);
+  }
+  found.push(index);
 }
 
 // The frame-temporary nodes standing for a statement's hoisted awaits.
@@ -12719,32 +13046,6 @@ function yieldFrameHoistedAwaits(in declaration: LoweredFunction, index: usize):
     none => {}
   }
   return found;
-}
-
-// Whether the statement's value moves a hoisted await's result straight
-// into its destination: the await is the value's root or sits under enum
-// payload or move construction only.
-function yieldFrameHoistMovesIntoValue(in declaration: LoweredFunction, statementIndex: usize, site: usize): boolean {
-  const statement = view declaration.statements[statementIndex];
-  let current = declaration.expressions.length;
-  if (statement.kind == LoweredStatementKind.assignmentStatement) {
-    match (in statement.secondExpression) { some(value) => current = value; none => {} }
-  } else if (statement.kind == LoweredStatementKind.localStatement
-    || statement.kind == LoweredStatementKind.returnStatement
-    // A match owns its subject: its arms take or release what it holds.
-    || statement.kind == LoweredStatementKind.matchStatement
-    // A scope's `select` stores its value before the scope starts to leave.
-    || (statement.kind == LoweredStatementKind.breakStatement && labelsContain(statement.labels, "scope-select"))) {
-    match (in statement.expression) { some(value) => current = value; none => {} }
-  }
-  while (current < declaration.expressions.length) {
-    if (current == site) return true;
-    const node = view declaration.expressions[current];
-    if ((node.kind != LoweredExpressionKind.enumValue && node.kind != LoweredExpressionKind.enumPayloadValue
-      && node.kind != LoweredExpressionKind.moveValue) || node.children.length != 1) return false;
-    current = node.children[0];
-  }
-  return false;
 }
 
 // Whether running this statement can suspend the frame.
@@ -12957,6 +13258,13 @@ function yieldFrameAwaitType(
   if (yieldFrameAwaitsStream(awaited)) {
     return LoweredType({ kind: LoweredTypeKind.enumType, name: generatorStepName(awaited.value) });
   }
+  if (yieldFrameChannelSends(awaited)) {
+    return LoweredType({ kind: LoweredTypeKind.enumType,
+      name: `__z_Result_void___z_Channel_Closed_${channelPayloadIdentity(awaited.value)}` });
+  }
+  if (yieldFrameAwaitsChannel(awaited)) {
+    return LoweredType({ kind: LoweredTypeKind.enumType, name: `__z_Option_${channelPayloadIdentity(awaited.value)}` });
+  }
   if (awaited.kind == LoweredExpressionKind.threadCancel || yieldFrameAwaitsScope(awaited)) {
     return LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
   }
@@ -12971,10 +13279,9 @@ function yieldFrameAwaitType(
     }
     throw "native yield frame lost its method child result type";
   }
-  if (awaited.children.length == 0
-    || declaration.expressions[awaited.children[0]].kind != LoweredExpressionKind.directFunctionValue) {
-    throw "native yield frames currently await direct named functions or methods only";
-  }
+  // A named function or a function value: either starts through its
+  // callable type's `start`, and the frame keeps the value alive meanwhile.
+  if (awaited.children.length == 0) throw "native yield frame lost its awaited callable";
   for (const functionType of program.functionTypes) {
     if (functionType.name != awaited.value) continue;
     if (!functionType.asynchronous || functionType.parameters.length + 1 != awaited.children.length) {
@@ -13244,11 +13551,10 @@ function appendYieldFrameScopeSelect(
   appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
   // The local owns the value from here on, also if the frame unwinds while
   // the scope is still joining.
-  for (const local of declaration.statements) {
-    if (local.kind != LoweredStatementKind.localStatement || local.name != destination
-      || local.liveFlag.byteLength == 0) continue;
+  const local = frameLocalNamed(declaration, destination);
+  if (local < declaration.statements.length && declaration.statements[local].liveFlag.byteLength > 0) {
     appendIndent(inout output, depth);
-    output.append(`${local.liveFlag} = true;\n`);
+    output.append(`${declaration.statements[local].liveFlag} = true;\n`);
   }
   appendIndent(inout output, depth);
   output.append("}\n");
@@ -13298,9 +13604,29 @@ function appendYieldFrameHoistedAwait(
     appendYieldFrameStoreStart(inout output, program, resultType, `_z_binding__z_await_value_${site}`);
     output.append(yieldFrameMovedValue(program, resultType, `_z_child_result_${virtual}`));
     appendYieldFrameStoreEnd(inout output, program, resultType);
+    if (loweredTypeNeedsDeinit(program, resultType)) {
+      appendIndent(inout output, depth + 1);
+      output.append(`_z_await_value_${site}_live = true;\n`);
+    }
   }
   appendIndent(inout output, depth);
   output.append("}\n");
+}
+
+// A channel operation's leaf starts on this frame's executor.
+function appendChannelOperationStart(
+  inout output: TextBuffer, in declaration: LoweredFunction, in operation: LoweredExpression
+): void throws String {
+  const sends = yieldFrameChannelSends(operation);
+  if (operation.children.length != (sends ? 2 : 1)) throw "native async frame received a malformed channel operation";
+  const operationName = sends ? "send" : "receive";
+  output.append(`z_channel_${channelPayloadIdentity(operation.value)}_${operationName}_start(task->executor, `);
+  try appendExpression(inout output, declaration, operation.children[0]);
+  if (sends) {
+    output.append(", ");
+    try appendExpression(inout output, declaration, operation.children[1]);
+  }
+  output.append(");\n");
 }
 
 function appendYieldFrameSpawn(
@@ -13318,7 +13644,10 @@ function appendYieldFrameSpawn(
     try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth, false);
   }
   appendIndent(inout output, depth);
-  if (spawned.labels.length > 0 && spawned.labels[0] == "method") {
+  if (yieldFrameChannelSends(spawned)) {
+    output.append(`${slot} = `);
+    try appendChannelOperationStart(inout output, declaration, spawned);
+  } else if (spawned.labels.length > 0 && spawned.labels[0] == "method") {
     // A method child starts through its spawn-site helper.
     const method = view declaration.expressions[spawned.children[0]];
     if (method.kind != LoweredExpressionKind.methodCall) throw "native async frame spawns Z methods only in this tier";
@@ -13411,13 +13740,10 @@ function appendYieldFrameJoin(
 function appendFrameTaskLiveDisarm(
   inout output: TextBuffer, in declaration: LoweredFunction, in name: String, depth: usize
 ): void {
-  for (const statement of declaration.statements) {
-    if (statement.kind != LoweredStatementKind.localStatement || statement.name != name) continue;
-    if (statement.liveFlag.byteLength == 0) return;
-    appendIndent(inout output, depth);
-    output.append(`${statement.liveFlag} = false;\n`);
-    return;
-  }
+  const local = frameLocalNamed(declaration, name);
+  if (local == declaration.statements.length || declaration.statements[local].liveFlag.byteLength == 0) return;
+  appendIndent(inout output, depth);
+  output.append(`${declaration.statements[local].liveFlag} = false;\n`);
 }
 
 function appendYieldFrameCancel(
@@ -13604,7 +13930,8 @@ function appendYieldFrameBorrowTemporaries(
   statementIndex: usize, expression: usize, depth: usize, release: boolean
 ): void throws String {
   const call = view declaration.expressions[expression];
-  if (yieldFrameAwaitsStream(call) || yieldFrameAwaitsWorker(call) || yieldFrameAwaitsScope(call)) return;
+  if (yieldFrameAwaitsStream(call) || yieldFrameAwaitsWorker(call) || yieldFrameAwaitsScope(call)
+    || yieldFrameAwaitsChannel(call)) return;
   const functionType = try yieldFrameChildFunctionType(program, declaration, expression);
   let argument: usize = 1;
   while (argument < call.children.length) {
@@ -13676,6 +14003,9 @@ function appendYieldFrameAwait(
     output.append(`frame->child = Z_${awaited.value}_start_next(`);
     try appendAddressOf(inout output, declaration, awaited.children[0]);
     output.append(", task->executor);\n");
+  } else if (yieldFrameAwaitsChannel(awaited)) {
+    output.append("frame->child = ");
+    try appendChannelOperationStart(inout output, declaration, awaited);
   } else if (yieldFrameAwaitsScope(awaited)) {
     if (awaited.children.length != 1) throw "native async frame received a malformed TaskScope join";
     output.append("frame->child = z_stage1_task_scope_join_start(");
@@ -14094,10 +14424,21 @@ function appendYieldFrameStatement(
     output.append(`return;\n_z_resume_${index}:;\n`);
     return;
   }
-  // Awaits nested in this statement's expressions run first.
+  // Awaits nested in this statement's expressions run first. Then the
+  // statement owns their results: it moves each owned one on, or holds it in
+  // a borrowed temporary it releases.
   const hoisted = yieldFrameHoistedAwaits(declaration, index);
   for (const site of hoisted) {
     try appendYieldFrameHoistedAwait(inout output, program, declaration, site, depth);
+  }
+  for (const site of hoisted) {
+    const moved = declaration.expressions[site].hoistedAwait - 1;
+    const resultType = yieldFrameAwaitsChild(declaration.expressions[moved])
+      ? try yieldFrameAwaitType(program, declaration, moved)
+      : try taskResultType(program, declaration.expressions[moved].value);
+    if (!loweredTypeNeedsDeinit(program, resultType)) continue;
+    appendIndent(inout output, depth);
+    output.append(`_z_await_value_${site}_live = false;\n`);
   }
   if (scopeSelect) {
     try appendYieldFrameScopeSelect(inout output, program, declaration, index, leftScopes, depth);
@@ -14774,14 +15115,19 @@ function appendGeneratorHelpers(
     const step = generatorStepName(source.returnType.name);
     const shape = try generatorStepShape(program, source.returnType.name);
     let declaration = copy source;
+    // The frame holds its own statements' locals, not a closure's.
+    const held = frameHeldLocals(source);
     for (const parameter of source.parameters) {
       if (parameter.mode != LoweredParameterMode.value) {
         throw "native generators take owned value parameters in this tier";
       }
       declaration.asyncFrameBindings.push(copy parameter.name);
     }
+    let boundStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind == LoweredStatementKind.localStatement) {
+      const frameLocal = held[boundStatement];
+      boundStatement = boundStatement + 1;
+      if (frameLocal) {
         if (asyncFrameBinds(declaration, statement.name)) {
           throw "native generators cannot reuse a local binding name yet";
         }
@@ -14797,8 +15143,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`  bool ${guard};\n`);
     }
+    let fieldStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[fieldStatement];
+      fieldStatement = fieldStatement + 1;
+      if (!frameLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native generator lost local type evidence";
@@ -14815,8 +15164,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#define ${guard} (frame->${guard})\n`);
     }
+    let macroStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[macroStatement];
+      macroStatement = macroStatement + 1;
+      if (!frameLocal) continue;
       output.append("#define _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append(` (frame->${yieldFrameBindingField(statement.name)})\n`);
@@ -14834,8 +15186,9 @@ function appendGeneratorHelpers(
     let cleanupStatement: usize = 0;
     for (const statement of source.statements) {
       appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
+      const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement || statement.liveFlag.byteLength == 0) continue;
+      if (!frameLocal || statement.liveFlag.byteLength == 0) continue;
       match (in statement.type) {
         some(type) => cleanup.push(LoweredCleanup({ name: copy statement.name, type: copy type, guard: copy statement.liveFlag }));
         none => {}
@@ -14891,8 +15244,11 @@ function appendGeneratorHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#undef ${guard}\n`);
     }
+    let undefStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[undefStatement];
+      undefStatement = undefStatement + 1;
+      if (!frameLocal) continue;
       output.append("#undef _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append("\n");
@@ -14983,11 +15339,16 @@ function appendYieldFrameHelpers(
     const ownsChildren = hasSpawns || scopeHandleNames.length > 0 || ownedScopes.length > 0
       || yieldFrameHasAttemptedScope(source);
     let declaration = copy source;
+    // The frame holds its own statements' locals, not a closure's.
+    const held = frameHeldLocals(source);
     for (const parameter of source.parameters) {
       declaration.asyncFrameBindings.push(copy parameter.name);
     }
+    let boundStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[boundStatement];
+      boundStatement = boundStatement + 1;
+      if (!frameLocal) continue;
       if (asyncFrameBinds(declaration, statement.name)) {
         throw "native yield frames cannot reuse a local binding name yet";
       }
@@ -15059,14 +15420,11 @@ function appendYieldFrameHelpers(
           ? try yieldFrameAwaitType(program, declaration, moved)
           : try taskResultType(program, declaration.expressions[moved].value);
         if (yieldFrameAwaitsChild(declaration.expressions[moved])) hasChild = true;
-        // A value whose root (an assignment's value, a returned or initialized
-        // value, a match arm's selection) is the await, or wraps it only in
-        // enum or move construction, takes the result with no suspension
-        // between: the temporary never owns it across a resume.
-        const ownedHandoff = yieldFrameHoistMovesIntoValue(declaration, hoistStatement, site);
-        if ((!ownedHandoff && loweredTypeNeedsDeinit(program, resultType))
-          || typeContainsObjectiveCStrongSlot(program, resultType)) {
-          throw "native async frame received a hoisted await with an owned result";
+        // An owned result stays in the frame, live, until its statement runs
+        // and takes or releases it; if the frame ends first (a later hoisted
+        // await fails or is cancelled), its cleanup releases it.
+        if (typeContainsObjectiveCStrongSlot(program, resultType)) {
+          throw "native async frame received a hoisted await holding an Objective-C reference";
         }
         declaration.expressions[site].kind = LoweredExpressionKind.localValue;
         declaration.expressions[site].value = `_z_await_value_${site}`;
@@ -15090,6 +15448,9 @@ function appendYieldFrameHelpers(
     while (hoistedField < hoistedSites.length) {
       if (hoistedTypes[hoistedField].kind != LoweredTypeKind.voidType) {
         try appendYieldFrameField(inout output, program, hoistedTypes[hoistedField], `_z_binding__z_await_value_${hoistedSites[hoistedField]}`);
+        if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedField])) {
+          output.append(`  bool _z_await_value_${hoistedSites[hoistedField]}_live;\n`);
+        }
       }
       hoistedField = hoistedField + 1;
     }
@@ -15152,6 +15513,7 @@ function appendYieldFrameHelpers(
     while (borrowStatement < source.statements.length) {
       const awaitedCall = yieldFrameAwaitExpression(source, borrowStatement);
       if (awaitedCall < source.expressions.length && !yieldFrameAwaitsStream(source.expressions[awaitedCall])
+        && !yieldFrameAwaitsChannel(source.expressions[awaitedCall])
         && !yieldFrameAwaitsWorker(source.expressions[awaitedCall])
         && !yieldFrameAwaitsScope(source.expressions[awaitedCall])) {
         const childType = try yieldFrameChildFunctionType(program, source, awaitedCall);
@@ -15194,7 +15556,8 @@ function appendYieldFrameHelpers(
     for (const site of hoistedSites) {
       const moved = declaration.expressions[site].hoistedAwait - 1;
       if (declaration.expressions[moved].kind != LoweredExpressionKind.asyncFunctionAwait
-        || yieldFrameAwaitsStream(declaration.expressions[moved])) continue;
+        || yieldFrameAwaitsStream(declaration.expressions[moved])
+        || yieldFrameAwaitsChannel(declaration.expressions[moved])) continue;
       const virtual = yieldFrameHoistedState(declaration, site);
       const childType = try yieldFrameChildFunctionType(program, declaration, moved);
       let argument: usize = 1;
@@ -15220,8 +15583,9 @@ function appendYieldFrameHelpers(
     let localStatement: usize = 0;
     for (const statement of source.statements) {
       const spawnLocal = yieldFrameSpawnExpression(source, localStatement) < source.expressions.length;
+      const frameLocal = held[localStatement];
       localStatement = localStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      if (!frameLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost local type evidence";
@@ -15277,6 +15641,9 @@ function appendYieldFrameHelpers(
       const site = hoistedSites[hoistedMacro];
       appendYieldFrameMacro(inout output, program, hoistedTypes[hoistedMacro],
         `_z_stage1_frame_binding__z_await_value_${site}`, `_z_binding__z_await_value_${site}`);
+      if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedMacro])) {
+        output.append(`#define _z_await_value_${site}_live (frame->_z_await_value_${site}_live)\n`);
+      }
       hoistedMacro = hoistedMacro + 1;
     }
     appendYieldFramePayloadMacros(inout output, payloads, true);
@@ -15302,8 +15669,9 @@ function appendYieldFrameHelpers(
     let macroStatement: usize = 0;
     for (const statement of source.statements) {
       const spawnLocal = yieldFrameSpawnExpression(source, macroStatement) < source.expressions.length;
+      const frameLocal = held[macroStatement];
       macroStatement = macroStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      if (!frameLocal) continue;
       output.append("#define _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append(" (frame->_z_binding_");
@@ -15334,8 +15702,9 @@ function appendYieldFrameHelpers(
     for (const statement of source.statements) {
       appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
       const spawnLocal = yieldFrameSpawnExpression(source, cleanupStatement) < source.expressions.length;
+      const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (statement.kind != LoweredStatementKind.localStatement || spawnLocal) continue;
+      if (!frameLocal || spawnLocal) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost cleanup type evidence";
@@ -15343,6 +15712,16 @@ function appendYieldFrameHelpers(
       if (statement.liveFlag.byteLength == 0
         && !typeContainsObjectiveCStrongSlot(program, type)) continue;
       cleanup.push(LoweredCleanup({ name: copy statement.name, type, guard: copy statement.liveFlag }));
+    }
+    let hoistedCleanup: usize = 0;
+    while (hoistedCleanup < hoistedSites.length) {
+      if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedCleanup])) {
+        const site = hoistedSites[hoistedCleanup];
+        cleanup.push(LoweredCleanup({
+          name: `_z_await_value_${site}`, type: copy hoistedTypes[hoistedCleanup], guard: `_z_await_value_${site}_live`,
+        }));
+      }
+      hoistedCleanup = hoistedCleanup + 1;
     }
     let borrowCleanup: usize = 0;
     while (borrowCleanup < borrowNames.length) {
@@ -15377,8 +15756,7 @@ function appendYieldFrameHelpers(
     while (cxxLocal > 0) {
       cxxLocal = cxxLocal - 1;
       const statement = view source.statements[cxxLocal];
-      if (statement.kind != LoweredStatementKind.localStatement
-        || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
+      if (!held[cxxLocal] || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
       match (in statement.type) {
         some(type) => {
           if (yieldFrameHoldsCxx(program, type)) {
@@ -15580,15 +15958,22 @@ function appendYieldFrameHelpers(
       const guard = yieldFrameParameterGuard(source, parameter.name);
       if (guard.byteLength > 0) output.append(`#undef ${guard}\n`);
     }
+    let undefStatement: usize = 0;
     for (const statement of source.statements) {
-      if (statement.kind != LoweredStatementKind.localStatement) continue;
+      const frameLocal = held[undefStatement];
+      undefStatement = undefStatement + 1;
+      if (!frameLocal) continue;
       output.append("#undef _z_stage1_frame_binding_");
       appendCBindingName(inout output, statement.name);
       output.append("\n");
       if (statement.liveFlag.byteLength > 0) output.append(`#undef ${statement.liveFlag}\n`);
     }
-    for (const site of hoistedSites) {
+    let hoistedUndef: usize = 0;
+    while (hoistedUndef < hoistedSites.length) {
+      const site = hoistedSites[hoistedUndef];
       output.append(`#undef _z_stage1_frame_binding__z_await_value_${site}\n`);
+      if (loweredTypeNeedsDeinit(program, hoistedTypes[hoistedUndef])) output.append(`#undef _z_await_value_${site}_live\n`);
+      hoistedUndef = hoistedUndef + 1;
     }
     appendYieldFramePayloadMacros(inout output, payloads, false);
     let borrowUndef: usize = 0;
@@ -15649,6 +16034,45 @@ function appendYieldFrameHelpers(
   }
 }
 
+// A synchronous wait for an async call drives an executor of its own, except
+// on the main thread of a program that hops there: it drives the main
+// executor, so work a worker posts to main runs while main waits. Emits the
+// executor and returns the C expression that names it.
+function appendBlockingExecutor(inout output: TextBuffer, in program: LoweredProgram, in indent: String): String {
+  if (programUsesExecutorHop(program)) {
+    output.append(`${indent}Z_AsyncExecutor executor_storage = {};\n`);
+    if (programTracksExecutorScopes(program)) output.append(`${indent}executor_storage.tracks_scopes = true;\n`);
+    output.append(`${indent}Z_AsyncExecutor *executor = z_stage1_async_blocking_executor(&executor_storage);\n`);
+    return "executor";
+  }
+  output.append(`${indent}Z_AsyncExecutor executor = {};\n`);
+  if (programUsesAsyncExternalCompletion(program)) {
+    output.append(`${indent}z_stage1_async_executor_init_external(&executor);\n`);
+  }
+  return "&executor";
+}
+
+// The scopes made on a blocking wait's own executor close as a worker's do,
+// cancelled if the awaited call failed; `result` holds what it returned.
+// shortcut: a lowered function type does not say whether it throws, so a
+// callable's wait takes a returned failure for a thrown one; give the type an
+// error field when that matters.
+function appendBlockingExecutorEnd(
+  inout output: TextBuffer, in program: LoweredProgram, in indent: String, in resultType: LoweredType,
+  mayThrow: boolean
+): void {
+  if (programUsesExecutorHop(program)) {
+    if (programTracksExecutorScopes(program)) {
+      let failed = mayThrow ? resultFailureTest(resultType, "result") : "";
+      if (failed.byteLength == 0) failed = "false";
+      output.append(`${indent}while (executor == &executor_storage && z_stage1_task_scope_close_next(executor, ${failed})) {}\n`);
+    }
+    output.append(`${indent}z_stage1_async_blocking_executor_end(executor, &executor_storage);\n`);
+  } else if (programUsesAsyncExternalCompletion(program)) {
+    output.append(`${indent}z_stage1_async_executor_destroy_external(&executor);\n`);
+  }
+}
+
 function appendYieldFrameDriver(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   processArguments: boolean
@@ -15667,14 +16091,9 @@ function appendYieldFrameDriver(
   }
   // `main` runs on the program's main executor when work can be posted to it.
   const onMain = declaration.name == "main" && programUsesExecutorHop(program);
-  const executor = onMain ? "z_stage1_main_executor" : "&executor";
+  let executor = "z_stage1_main_executor";
   if (onMain) output.append("  z_stage1_async_main_executor_start();\n");
-  else {
-    output.append("  Z_AsyncExecutor executor = {};\n");
-    if (programUsesAsyncExternalCompletion(program)) {
-      output.append("  z_stage1_async_executor_init_external(&executor);\n");
-    }
-  }
+  else executor = appendBlockingExecutor(inout output, program, "  ");
   output.append(`  Z_AsyncInvocation invocation = ${name}_start(${executor}`);
   // A method's synchronous entry hands its receiver to the frame.
   match (in declaration.receiverType) {
@@ -15688,9 +16107,7 @@ function appendYieldFrameDriver(
     appendInvocationResultTake(inout output, program, declaration.returnType, resultType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  if (!onMain && programUsesAsyncExternalCompletion(program)) {
-    output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
-  }
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType, declaration.throwsError);
   if (declaration.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
 }
@@ -15720,16 +16137,10 @@ function appendPersistentAsyncParentDriver(
     output.append("  z_stage1_process_argv = argv;\n");
   }
   const onMain = declaration.name == "main" && programUsesExecutorHop(program);
-  const executor = onMain ? "z_stage1_main_executor" : "&executor";
-  if (onMain) output.append("  z_stage1_async_main_executor_start();\n  ");
-  else {
-    output.append("  Z_AsyncExecutor executor = {};\n  ");
-    if (
-      programUsesAsyncExternalCompletion(program)
-    ) {
-      output.append("z_stage1_async_executor_init_external(&executor);\n  ");
-    }
-  }
+  let executor = "z_stage1_main_executor";
+  if (onMain) output.append("  z_stage1_async_main_executor_start();\n");
+  else executor = appendBlockingExecutor(inout output, program, "  ");
+  output.append("  ");
   appendPersistentAsyncParentName(inout output, declaration);
   output.append(" *frame = ");
   appendPersistentAsyncParentName(inout output, declaration);
@@ -15742,13 +16153,9 @@ function appendPersistentAsyncParentDriver(
   output.append(" result = frame->result;\n  ");
   if (resultNeedsDeinit) output.append("frame->live_result = false;\n  ");
   appendPersistentAsyncParentName(inout output, declaration);
-  output.append("_destroy(frame);\n  ");
-  if (
-    !onMain && programUsesAsyncExternalCompletion(program)
-  ) {
-    output.append("z_stage1_async_executor_destroy_external(&executor);\n  ");
-  }
-  output.append("return result;\n}\n\n");
+  output.append("_destroy(frame);\n");
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType, declaration.throwsError);
+  output.append("  return result;\n}\n\n");
 }
 
 // `dispatch while` (docs/dispatch-loop-design.md): each arm of the loop's
@@ -16523,7 +16930,13 @@ function appendFunction(
     output.append("  z_stage1_process_argv = argv;\n");
   }
   if (declaration.name == "main" && programUsesExecutorHop(program)) {
-    output.append("  z_stage1_async_main_executor_start();\n");
+    // Work posted to main also wakes the host's loop (the main queue on
+    // Apple, a message-only window on Windows, a descriptor on Linux), so it
+    // runs while main is inside a loop the program handed the thread to. An
+    // async `main` drives main's executor itself, and a loop inside one of
+    // its polls runs no main work, so it attaches none: wakes and timers
+    // nothing services would only slow main's own polls.
+    output.append("  z_stage1_async_main_executor_start();\n  z_stage1_async_host_attach_main(z_stage1_main_executor);\n");
   }
   if (declaration.rawLanguage.byteLength > 0) {
     output.append("#line ");
@@ -16662,6 +17075,196 @@ function programUsesThreadAnyForeignCallbacks(
   return false;
 }
 
+// A C callback adapter's name carries its native signature, so callbacks
+// that share a Z function type but differ in C get distinct, exactly typed
+// adapters. Every byte but a letter or digit is escaped, so names stay unique.
+function appendCallbackAdapterSignatureSuffix(
+  inout output: TextBuffer,
+  in adapter: String
+): void {
+  output.append("_");
+  let index: usize = 0;
+  while (index < adapter.byteLength) {
+    const byte = adapter.byteAt(index);
+    if (
+      (byte >= 48 && byte <= 57)
+      || (byte >= 65 && byte <= 90)
+      || (byte >= 97 && byte <= 122)
+    ) output.appendAscii(byte);
+    else {
+      output.appendAscii(95);
+      const high = byte / 16;
+      const low = byte % 16;
+      output.appendAscii(high < 10 ? 48 + high : 87 + high);
+      output.appendAscii(low < 10 ? 48 + low : 87 + low);
+    }
+    index = index + 1;
+  }
+}
+
+// An adapter for a header that erases its callback type (GCallback) starts
+// `=spelling;`: the call passes the adapter cast to that spelling.
+function callbackAdapterCast(in adapter: String): String {
+  if (adapter.byteLength == 0 || adapter.byteAt(0) != 61) return "";
+  let index: usize = 1;
+  while (index < adapter.byteLength && adapter.byteAt(index) != 59) {
+    index = index + 1;
+  }
+  return adapter.copyBytes(1, index);
+}
+
+function callbackAdapterEntries(in adapter: String): Array<String> {
+  let entries = Array<String>();
+  let start: usize = 0;
+  let index: usize = 0;
+  if (adapter.byteLength > 0 && adapter.byteAt(0) == 61) {
+    while (index < adapter.byteLength && adapter.byteAt(index) != 59) {
+      index = index + 1;
+    }
+    index = index + 1;
+    start = index;
+  }
+  while (index < adapter.byteLength) {
+    if (adapter.byteAt(index) == 59) {
+      entries.push(adapter.copyBytes(start, index));
+      start = index + 1;
+    }
+    index = index + 1;
+  }
+  entries.push(adapter.copyBytes(start, adapter.byteLength));
+  return entries;
+}
+
+// A release C calls with more than the context, as GClosureNotify: declared
+// with the header's spellings, it ignores the rest and frees the box.
+function appendForeignReleaseAdapters(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunctionType
+): void throws String {
+  let adapters = Array<String>();
+  for (const function_ of program.functions) {
+    for (const expression of function_.expressions) {
+      if (
+        expression.kind != LoweredExpressionKind.foreignCallbackValue
+        || expression.value != declaration.name
+        || expression.labels.length < 4
+        || expression.labels[0] != "callbackRelease"
+        || expression.labels[3].byteLength == 0
+      ) continue;
+      let known = false;
+      for (const adapter of adapters) {
+        if (adapter == expression.labels[3]) known = true;
+      }
+      if (!known) adapters.push(copy expression.labels[3]);
+    }
+  }
+  for (const adapter of adapters) {
+    const entries = callbackAdapterEntries(adapter);
+    output.append("static __attribute__((unused)) void Z_");
+    output.append(declaration.name);
+    output.append("_c_escape_box_release");
+    appendCallbackAdapterSignatureSuffix(inout output, adapter);
+    output.append("(");
+    let position: usize = 1;
+    while (position < entries.length) {
+      const entry = view entries[position];
+      if (entry.byteLength < 3) throw "native C release adapter has a malformed parameter";
+      if (position > 1) output.append(", ");
+      output.append(entry.copyBytes(2, entry.byteLength));
+      output.append(entry.byteAt(0) == 99 ? " context" : ` ignored${position}`);
+      position = position + 1;
+    }
+    output.append(") {\n");
+    position = 1;
+    while (position < entries.length) {
+      if (entries[position].byteAt(0) != 99) output.append(`  (void)ignored${position};\n`);
+      position = position + 1;
+    }
+    output.append("  Z_");
+    output.append(declaration.name);
+    output.append("_c_escape_box_release((void *)context);\n}\n\n");
+  }
+}
+
+// The adapter C calls: declared with the header's own spellings so its type
+// is the callback's, it traps on NULL for a non-null handle, then calls the Z
+// function value with each argument in the closure's C type.
+function appendTypedForeignCallbackAdapter(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunctionType,
+  in adapter: String,
+  anyThread: boolean
+): void throws String {
+  const entries = callbackAdapterEntries(adapter);
+  const nativeReturn = entries[0].copyBytes(0, entries[0].byteLength);
+  output.append("static __attribute__((unused)) ");
+  output.append(nativeReturn);
+  output.append(" z_stage1_c_callback_Z_");
+  output.append(declaration.name);
+  appendCallbackAdapterSignatureSuffix(inout output, adapter);
+  output.append("(");
+  let values: usize = 0;
+  let position: usize = 1;
+  while (position < entries.length) {
+    const entry = view entries[position];
+    if (entry.byteLength < 3) throw "native C callback adapter has a malformed parameter";
+    if (position > 1) output.append(", ");
+    output.append(entry.copyBytes(2, entry.byteLength));
+    if (entry.byteAt(0) == 99) output.append(" callback_context");
+    else {
+      output.append(` native_argument${position}`);
+      values = values + 1;
+    }
+    position = position + 1;
+  }
+  if (entries.length == 1) output.append("void");
+  if (values != declaration.parameters.length) {
+    throw "native C callback adapter does not match its Z function type";
+  }
+  output.append(") {\n  ");
+  appendAsyncNativeEntry(inout output, program);
+  if (anyThread) {
+    output.append(`Z_${declaration.name}_c_escape_box_storage *box = (Z_${declaration.name}_c_escape_box_storage *)callback_context;\n  `);
+  } else {
+    output.append(`Z_${declaration.name} *callback = (Z_${declaration.name} *)callback_context;\n  `);
+  }
+  position = 1;
+  while (position < entries.length) {
+    if (entries[position].byteAt(0) == 110) {
+      output.append(`if (native_argument${position} == NULL) { fputs("Z runtime error: a C callback received NULL for a non-null handle\\n", stderr); abort(); }\n  `);
+    }
+    position = position + 1;
+  }
+  if (anyThread) {
+    output.append("Z_ForeignThreadEntry entry = z_foreign_thread_enter(box->runtime_context, box->runtime_enqueue);\n  ");
+  }
+  const voidReturn = declaration.returnType.kind == LoweredTypeKind.voidType;
+  if (!voidReturn) {
+    if (anyThread) output.append(`${nativeReturn} result = (${nativeReturn})`);
+    else output.append(`return (${nativeReturn})`);
+  }
+  output.append(`Z_${declaration.name}_call(`);
+  output.append(anyThread ? "box->value" : "*callback");
+  let parameter: usize = 0;
+  position = 1;
+  while (position < entries.length) {
+    if (entries[position].byteAt(0) != 99) {
+      const type = try cType(declaration.parameters[parameter].type);
+      output.append(`, (${type})native_argument${position}`);
+      parameter = parameter + 1;
+    }
+    position = position + 1;
+  }
+  output.append(");\n");
+  if (anyThread) {
+    output.append("  z_foreign_thread_leave(entry);\n");
+    if (!voidReturn) output.append("  return result;\n");
+  }
+  output.append("}\n\n");
+}
+
 function appendForeignCallbackHelpers(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -16690,6 +17293,31 @@ function appendForeignCallbackHelpers(
     output.append(declaration.name);
     output.append("_c_escape_box_storage;\n\n");
   }
+  let adapters = Array<String>();
+  let untyped = false;
+  for (const function_ of program.functions) {
+    for (const expression of function_.expressions) {
+      if (
+        expression.kind != LoweredExpressionKind.foreignCallbackValue
+        || expression.value != declaration.name
+        || expression.labels.length == 0
+        || expression.labels[0] != "callbackAdapter"
+      ) continue;
+      if (expression.labels.length < 4 || expression.labels[3].byteLength == 0) {
+        untyped = true;
+        continue;
+      }
+      let known = false;
+      for (const adapter of adapters) {
+        if (adapter == expression.labels[3]) known = true;
+      }
+      if (!known) adapters.push(copy expression.labels[3]);
+    }
+  }
+  for (const adapter of adapters) {
+    try appendTypedForeignCallbackAdapter(inout output, program, declaration, adapter, anyThread);
+  }
+  if (untyped || adapters.length == 0) {
   output.append("static __attribute__((unused)) ");
   output.append(returnType);
   output.append(" z_stage1_c_callback_Z_");
@@ -16743,6 +17371,7 @@ function appendForeignCallbackHelpers(
     }
   }
   output.append("}\n\n");
+  }
   output.append("static __attribute__((unused)) void *Z_");
   output.append(declaration.name);
   output.append("_c_escape_box(Z_");
@@ -16776,6 +17405,7 @@ function appendForeignCallbackHelpers(
     output.append(declaration.name);
     output.append("_deinit(box);\n  free(box);\n}\n\n");
   }
+  try appendForeignReleaseAdapters(inout output, program, declaration);
 }
 
 function programUsesObjectiveCBlockArguments(
@@ -16799,9 +17429,12 @@ function appendObjCReceivedBlockRuntime(inout output: TextBuffer): void {
   output.append("@implementation ZStage1ObjCReceivedBlockBox\n- (instancetype)initWithBlock:(id)block {\n  self = [super init];\n  if (self != nil) _z_block = [block copy];\n  return self;\n}\n@end\n\n");
 }
 
+// With `prototypes`, each adapter's block type and declaration; class bodies,
+// emitted before the adapters, call them too.
 function appendObjCBlockArgumentHelpers(
   inout output: TextBuffer,
-  in program: LoweredProgram
+  in program: LoweredProgram,
+  prototypes: boolean
 ): void throws String {
   for (const owner of program.functions) {
     let expressionIndex: usize = 0;
@@ -16839,12 +17472,14 @@ function appendObjCBlockArgumentHelpers(
         throw "native Objective-C block adapter could not resolve its function type";
       }
       const functionType = view program.functionTypes[functionTypeIndex];
-      try appendObjCBlockTypedef(
-        inout output,
-        expression.objectiveCBlockNativeType,
-        owner,
-        expressionIndex
-      );
+      if (prototypes) {
+        try appendObjCBlockTypedef(
+          inout output,
+          expression.objectiveCBlockNativeType,
+          owner,
+          expressionIndex
+        );
+      }
       output.append("static ");
       appendObjCBlockArgumentTypeName(
         inout output,
@@ -16859,6 +17494,11 @@ function appendObjCBlockArgumentHelpers(
       );
       output.append("(Z_");
       output.append(functionType.name);
+      if (prototypes) {
+        output.append(" value);\n");
+        expressionIndex = expressionIndex + 1;
+        continue;
+      }
       output.append(" value) {\n  ZStage1ObjCClosureBox *box = [[ZStage1ObjCClosureBox alloc] initConsumingContext:value.context releaseFunction:value.release];\n  return ^");
       // A scalar is spelled as the header spells it: the block's type must
       // match the parameter's exactly, and `NSModalResponse` (a `long`) is
@@ -16917,16 +17557,6 @@ function appendCallableEnvironmentTypes(
   for (const owner of program.functions) {
     try appendCallableOwnerEnvironmentTypes(inout output, program, owner);
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => try appendCallableOwnerEnvironmentTypes(inout output, program, owner);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => try appendCallableOwnerEnvironmentTypes(inout output, program, owner);
-      none => {}
-    }
-  }
 }
 
 function appendCallableOwnerEnvironmentTypes(
@@ -16978,22 +17608,6 @@ function appendCallableHelpers(
   for (const owner of program.functions) {
     try appendCallableOwnerHelpers(inout output, program, owner);
     try appendDirectCallbackHelpers(inout output, program, owner);
-  }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => {
-        try appendCallableOwnerHelpers(inout output, program, owner);
-        try appendDirectCallbackHelpers(inout output, program, owner);
-      }
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => {
-        try appendCallableOwnerHelpers(inout output, program, owner);
-        try appendDirectCallbackHelpers(inout output, program, owner);
-      }
-      none => {}
-    }
   }
 }
 
@@ -17056,6 +17670,24 @@ function appendDirectCallbackHelpers(
   }
 }
 
+// What a named function that cannot fail returns, when its value has a type
+// that may fail.
+function widenedNamedFunctionResult(
+  in program: LoweredProgram, in expression: LoweredExpression, in functionType: LoweredFunctionType
+): Option<LoweredType> {
+  if (expression.kind != LoweredExpressionKind.directFunctionValue
+    || !stringStartsWith(functionType.returnType.name, "__z_Result_")) return Option<LoweredType>.none;
+  for (const target of program.functions) {
+    if (
+      target.name != expression.value
+      || target.throwsError
+      || target.returnType.name == functionType.returnType.name
+    ) continue;
+    return Option.some(copy target.returnType);
+  }
+  return Option<LoweredType>.none;
+}
+
 function appendCallableOwnerHelpers(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -17085,7 +17717,20 @@ function appendCallableOwnerHelpers(
       if (functionTypeIndex >= program.functionTypes.length) {
         throw `native callable helper could not resolve its function type ${expression.labels[0]}`;
       }
-      const functionType = view program.functionTypes[functionTypeIndex];
+      let functionType = copy program.functionTypes[functionTypeIndex];
+      // An async function that cannot fail, given a type that may, keeps the
+      // frame of its own type; the value starts it through a success task.
+      const widenedResult = widenedNamedFunctionResult(program, expression, functionType);
+      let successStart = "";
+      match (in widenedResult) {
+        some(result) => if (functionType.asynchronous) {
+          functionType.returnType = copy result;
+          let helper = TextBuffer();
+          appendCallableHelperName(inout helper, owner, expressionIndex);
+          successStart = helper.finish();
+        }
+        none => {}
+      }
       const noClosureParameterNames = Array<String>();
       const returnType = try cType(functionType.returnType);
       const parameterLabelStart: usize = 3;
@@ -17178,7 +17823,12 @@ function appendCallableOwnerHelpers(
           appendCBindingName(inout output, expression.value);
           output.append("_start(executor");
           appendYieldFrameArguments(inout output, program, functionType.parameters);
-          output.append(");\n}\nstatic Z_");
+          output.append(");\n}\n");
+          if (successStart.byteLength > 0) {
+            try appendAsyncSuccessTask(inout output, program, functionType.returnType,
+              program.functionTypes[functionTypeIndex], `${successStart}_success`, `${successStart}_start(context`);
+          }
+          output.append("static Z_");
           output.append(functionType.name);
           output.append(" ");
           appendCallableHelperName(inout output, owner, expressionIndex);
@@ -17186,7 +17836,7 @@ function appendCallableOwnerHelpers(
           output.append(functionType.name);
           output.append("){ .start = ");
           appendCallableHelperName(inout output, owner, expressionIndex);
-          output.append("_start };\n}\n\n");
+          output.append(successStart.byteLength > 0 ? "_success_start };\n}\n\n" : "_start };\n}\n\n");
           expressionIndex = expressionIndex + 1;
           continue;
         }
@@ -17702,7 +18352,48 @@ function appendCallableOwnerHelpers(
             2
           );
           output.append("    task->cancelled = true; task->completed = true; return;\n  }\n");
-          if (closureAttemptAwait) {
+          // A closure typed by an expected `throws E` may fail where the call
+          // it awaits cannot: that call's result is the closure's success.
+          let awaitedResult = LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
+          let awaitedTyped = false;
+          for (const childType of program.functionTypes) {
+            if (childType.name != awaited.value || !childType.asynchronous) continue;
+            awaitedResult = copy childType.returnType;
+            awaitedTyped = true;
+          }
+          if (!awaitedTyped) throw "native async closure lost the result type of the call it awaits";
+          const wrapsSuccess = functionType.returnType.kind != LoweredTypeKind.voidType
+            && (awaitedResult.kind != functionType.returnType.kind
+              || awaitedResult.name != functionType.returnType.name);
+          if (wrapsSuccess) {
+            match (loweredResultVariantPayload(program, functionType.returnType, "failure")) {
+              some(_) => {}
+              none => throw "native async closure result does not match the call it awaits";
+            }
+            const result = copy functionType.returnType.name;
+            output.append("  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
+            match (loweredResultVariantPayload(program, functionType.returnType, "success")) {
+              some(payload) => {
+                if (payload.kind != awaitedResult.kind || payload.name != awaitedResult.name) {
+                  throw "native async closure result does not match the call it awaits";
+                }
+                const successType = try cType(payload);
+                output.append(`  if (frame->child.take_result == NULL) abort();\n  ${successType} _z_closure_success;\n`);
+                output.append("  frame->child.take_result(frame->child.task, &_z_closure_success);\n");
+                output.append(`  frame->result = (Z_${result}){.tag = Z_${result}Tag_success, .payload = { .success = _z_closure_success }};\n`);
+              }
+              none => {
+                if (awaitedResult.kind != LoweredTypeKind.voidType) {
+                  throw "native async closure result does not match the call it awaits";
+                }
+                output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
+                output.append(`  frame->result = (Z_${result}){.tag = Z_${result}Tag_success};\n`);
+              }
+            }
+            if (resultNeedsDeinit) {
+              output.append("  frame->live_result = true;\n");
+            }
+          } else if (closureAttemptAwait) {
             output.append("  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
             if (resultNeedsDeinit) {
               output.append("  frame->live_result = true;\n");
@@ -17859,7 +18550,7 @@ function appendCallableOwnerHelpers(
               2
             );
           }
-          output.append("  }\n  if (frame->_z_resume_state != 1 || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+          appendAsyncTailResume(inout output, tailDeclaration);
           appendCallableHelperName(inout output, owner, expressionIndex);
           output.append("_release_child(frame);\n");
           try appendAsyncTailMatchBindingCleanup(
@@ -17882,13 +18573,9 @@ function appendCallableOwnerHelpers(
             2
           );
           output.append("    task->cancelled = true;\n    task->completed = true;\n    return;\n  }\n  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
-          if (functionType.returnType.kind == LoweredTypeKind.voidType) {
-            output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
-          } else {
-            output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
-            if (resultNeedsDeinit) {
-              output.append("  frame->live_result = true;\n");
-            }
+          try appendAsyncTailResultTake(inout output, program, tailDeclaration, functionType);
+          if (functionType.returnType.kind != LoweredTypeKind.voidType && resultNeedsDeinit) {
+            output.append("  frame->live_result = true;\n");
           }
           output.append("  ");
           appendCallableHelperName(inout output, owner, expressionIndex);
@@ -18702,8 +19389,27 @@ function appendCallableOwnerHelpers(
             captureLabelStart,
             "environment"
           );
-          if (functionType.returnType.kind != LoweredTypeKind.voidType) {
+          // A by-value parameter the body does not move on is destroyed
+          // after it, as a synchronous closure's is.
+          for (const flag of expression.closureParameterLiveFlags) {
+            output.append(`  bool ${flag} = true;\n`);
+          }
+          // A closure typed by an expected `throws E` succeeds with its
+          // body's value, as a synchronous one does.
+          const immediateThrows = expression.kind == LoweredExpressionKind.closureValue
+            && expression.labels.length > 2 && expression.labels[2] == "throwing";
+          let immediateVoid = false;
+          if (immediateThrows) {
+            match (loweredResultVariantPayload(program, functionType.returnType, "success")) {
+              some(_) => {}
+              none => immediateVoid = true;
+            }
+          }
+          if (functionType.returnType.kind != LoweredTypeKind.voidType && !immediateVoid) {
             output.append("  frame->result = ");
+            if (immediateThrows) {
+              output.append(`(${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success, .payload = { .success = `);
+            }
           } else output.append("  ");
           if (expression.kind == LoweredExpressionKind.directFunctionValue) {
             appendCBindingName(inout output, expression.value);
@@ -18721,7 +19427,28 @@ function appendCallableOwnerHelpers(
           } else {
             try appendExpression(inout output, owner, expression.children[0]);
           }
+          if (immediateThrows && !immediateVoid) output.append(" } }");
           output.append(";\n");
+          if (immediateVoid) {
+            output.append(`  frame->result = (${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success };\n`);
+          }
+          let owned: usize = 0;
+          while (expression.closureParameterLiveFlags.length > 0 && owned < functionType.parameters.length) {
+            const ownedName = copy expression.labels[parameterLabelStart + owned];
+            const guard = callableCaptureLiveFlag(ownedName);
+            for (const flag of expression.closureParameterLiveFlags) {
+              if (flag != guard) continue;
+              appendCleanup(inout output, LoweredCleanup({
+                name: copy ownedName,
+                type: LoweredType({
+                  kind: functionType.parameters[owned].type.kind,
+                  name: copy functionType.parameters[owned].type.name,
+                }),
+                guard: copy guard,
+              }), 1);
+            }
+            owned = owned + 1;
+          }
           appendCallableCaptureLiveMacroUndefs(
             inout output,
             program,
@@ -18813,6 +19540,10 @@ function appendCallableOwnerHelpers(
         } else if (
           expression.kind == LoweredExpressionKind.directFunctionValue
         ) {
+          if (successStart.byteLength > 0) {
+            try appendAsyncSuccessTask(inout output, program, functionType.returnType,
+              program.functionTypes[functionTypeIndex], `${successStart}_success`, `${successStart}_start(context`);
+          }
           output.append("static Z_");
           output.append(functionType.name);
           output.append(" ");
@@ -18821,6 +19552,7 @@ function appendCallableOwnerHelpers(
           output.append(functionType.name);
           output.append("){ .start = ");
           appendCallableHelperName(inout output, owner, expressionIndex);
+          if (successStart.byteLength > 0) output.append("_success");
           output.append("_start, .context = NULL, .retain = NULL, .release = NULL };\n}\n\n");
         } else {
           output.append("Z_INTERNAL_DEFINE_BEGIN Z_INTERNAL const Z_");
@@ -19073,6 +19805,20 @@ function appendCallableOwnerHelpers(
           output.append("  return ");
         }
         if (expression.kind == LoweredExpressionKind.directFunctionValue) {
+          // A function that cannot fail, given a type that may: its result
+          // is the success (a void call is sequenced before it).
+          let addsSuccess = false;
+          let voidSuccess = false;
+          match (in widenedResult) {
+            some(result) => {
+              addsSuccess = true;
+              voidSuccess = result.kind == LoweredTypeKind.voidType;
+            }
+            none => {}
+          }
+          const successResult = `(${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success`;
+          if (voidSuccess) output.append("(");
+          else if (addsSuccess) output.append(`${successResult}, .payload = { .success = `);
           appendCBindingName(inout output, expression.value);
           output.append("(");
           parameter = 0;
@@ -19085,6 +19831,8 @@ function appendCallableOwnerHelpers(
             parameter = parameter + 1;
           }
           output.append(")");
+          if (voidSuccess) output.append(`, ${successResult} })`);
+          else if (addsSuccess) output.append(" } }");
         } else if (!expression.closureBlockBody) {
           if (expression.children.length == 0) {
             throw "native closure helper lost its body";
@@ -19200,16 +19948,6 @@ function appendCallableValuePrototypes(
   for (const owner of program.functions) {
     try appendCallableOwnerValuePrototypes(inout output, owner);
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.initializer) {
-      some(owner) => try appendCallableOwnerValuePrototypes(inout output, owner);
-      none => {}
-    }
-    match (in aggregate.deinitializer) {
-      some(owner) => try appendCallableOwnerValuePrototypes(inout output, owner);
-      none => {}
-    }
-  }
 }
 
 function appendCallableOwnerValuePrototypes(
@@ -19314,6 +20052,13 @@ function appendTaskScopeScheduleHelpers(
   }
 }
 
+// Foreign code can put work on Apple's main queue or main run loop, so in a
+// program that imports any, main's executor waits for work in that loop.
+function programWaitsInMainRunLoop(in program: LoweredProgram): boolean {
+  return program.foreignHeaders.length > 0
+    && (programUsesMainDelay(program) || programUsesAsyncExternalCompletion(program));
+}
+
 function appendAsyncCallableRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -19334,16 +20079,18 @@ function appendAsyncCallableRuntime(
   if (usesHop) required = true;
   if (programUsesAsyncThreadAwait(program)) required = true;
   if (!required) return;
+  const runLoop = programWaitsInMainRunLoop(program);
+  if (runLoop) output.append(mainRunLoopWaitRuntime());
   if (usesDelay) {
     output.append("static __attribute__((unused)) uint64_t z_stage1_async_now_ms(void) {\n#if defined(_WIN32)\n  return (uint64_t)GetTickCount64();\n#else\n  struct timespec now;\n  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) abort();\n  return (uint64_t)now.tv_sec * UINT64_C(1000) + (uint64_t)now.tv_nsec / UINT64_C(1000000);\n#endif\n}\n\n");
     output.append("static __attribute__((unused)) void z_stage1_async_os_sleep_ms(uint64_t milliseconds) {\n#if defined(_WIN32)\n  while (milliseconds > UINT32_MAX) { Sleep(UINT32_MAX); milliseconds -= UINT32_MAX; }\n  Sleep((DWORD)milliseconds);\n#else\n  while (milliseconds > 0) {\n    const uint64_t chunk = milliseconds > UINT64_C(86400000) ? UINT64_C(86400000) : milliseconds;\n    struct timespec remaining = { .tv_sec = (time_t)(chunk / UINT64_C(1000)), .tv_nsec = (long)((chunk % UINT64_C(1000)) * UINT64_C(1000000)) };\n    while (nanosleep(&remaining, &remaining) == -1) { if (errno != EINTR) abort(); }\n    milliseconds -= chunk;\n  }\n#endif\n}\n\n");
     output.append("static __attribute__((unused)) void z_stage1_async_remove_timer(Z_AsyncTask *task) {\n  if (task == NULL || !task->timer_scheduled) return;\n  if (task->executor == NULL) abort();\n  Z_AsyncTask **link = &task->executor->timers;\n  while (*link != NULL && *link != task) link = &(*link)->timer_next;\n  if (*link == NULL) abort();\n  *link = task->timer_next;\n  task->timer_scheduled = false;\n  task->timer_next = NULL;\n}\n\n");
   }
   if (usesExternalCompletion) {
-    output.append(asyncHostWakeRuntime(usesDelay));
+    output.append(asyncHostWakeRuntime(usesDelay, usesHop, runLoop));
     output.append("static void z_stage1_async_external_lock(Z_AsyncExecutor *executor) {\n#if defined(_WIN32)\n  EnterCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_lock(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n");
     output.append("static void z_stage1_async_external_unlock(Z_AsyncExecutor *executor) {\n#if defined(_WIN32)\n  LeaveCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_unlock(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n");
-    output.append(asyncExecutorWaitRuntime(usesDelay, usesHop));
+    output.append(asyncExecutorWaitRuntime(usesDelay, usesHop, runLoop));
     output.append(`static __attribute__((unused)) void z_stage1_async_executor_init_external(Z_AsyncExecutor *executor) {\n  if (executor == NULL) abort();\n  executor->external_completions = NULL;\n  executor->active_external_callbacks = 0;\n${usesHop ? "  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  executor->cancellations = NULL;\n" : ""}#if defined(_WIN32)\n  InitializeCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_mutex_init(&executor->external_mutex, NULL) != 0) abort();\n#endif\n  z_stage1_async_init_condition(executor);\n  z_stage1_async_host_init(executor);\n}\n\n`);
     output.append(`static __attribute__((unused)) void z_stage1_async_executor_destroy_external(Z_AsyncExecutor *executor) {\n  if (executor == NULL || executor->external_completions != NULL || executor->active_external_callbacks != 0) abort();\n${usesHop ? "  if (executor->posted_head != NULL || executor->cancellations != NULL) abort();\n" : ""}  z_stage1_async_host_destroy(executor);\n#if defined(_WIN32)\n  DeleteCriticalSection(&executor->external_mutex);\n#else\n  if (pthread_cond_destroy(&executor->external_condition) != 0) abort();\n  if (pthread_mutex_destroy(&executor->external_mutex) != 0) abort();\n#endif\n}\n\n`);
     output.append("static void z_stage1_async_begin_external_completion(Z_AsyncTask *task) {\n  if (task == NULL || task->executor == NULL || task->external_completion) abort();\n  task->external_completion = true;\n  z_stage1_async_external_lock(task->executor);\n  task->executor->active_external_callbacks += 1;\n  z_stage1_async_external_unlock(task->executor);\n}\n\n");
@@ -19360,9 +20107,6 @@ function appendAsyncCallableRuntime(
     output.append(`static __attribute__((unused)) void z_stage1_async_main_executor_start(void) {
   if (z_stage1_main_executor != NULL) return;
   z_stage1_async_executor_init_external(&z_stage1_main_executor_storage);
-  // On Apple hosts, work posted to main also wakes the main queue, so it
-  // runs while main is inside the host's run loop.
-  z_stage1_async_host_enable(&z_stage1_main_executor_storage);
 #if defined(_WIN32)
   z_stage1_main_thread = GetCurrentThreadId();
 #else
@@ -19371,11 +20115,8 @@ function appendAsyncCallableRuntime(
   z_stage1_main_executor = &z_stage1_main_executor_storage;
 }
 
-// A blocking wait on the main thread drives the main executor, so work posted
-// to main keeps running; never from inside one of its polls, which would run
-// a frame that is still executing.
-static __attribute__((unused)) bool z_stage1_async_main_thread_waits(void) {
-  if (z_stage1_main_executor == NULL || z_stage1_main_executor_polls != 0) return false;
+static __attribute__((unused)) bool z_stage1_async_is_main_thread(void) {
+  if (z_stage1_main_executor == NULL) return false;
 #if defined(_WIN32)
   return GetCurrentThreadId() == z_stage1_main_thread;
 #else
@@ -19383,9 +20124,29 @@ static __attribute__((unused)) bool z_stage1_async_main_thread_waits(void) {
 #endif
 }
 
+// A blocking wait on the main thread drives the main executor, so work posted
+// to main keeps running; never from inside one of its polls, which would run
+// a frame that is still executing. Only main touches the poll count, so a
+// worker must not read it.
+static __attribute__((unused)) bool z_stage1_async_main_thread_waits(void) {
+  return z_stage1_async_is_main_thread() && z_stage1_main_executor_polls == 0;
+}
+
 static __attribute__((unused)) Z_AsyncExecutor *z_stage1_async_main_executor(void) {
   if (z_stage1_main_executor == NULL) abort();
   return z_stage1_main_executor;
+}
+
+// A synchronous wait for an async call on the main thread runs it on the main
+// executor, so work a worker posts to main runs while main waits.
+static __attribute__((unused)) Z_AsyncExecutor *z_stage1_async_blocking_executor(Z_AsyncExecutor *storage) {
+  if (z_stage1_async_main_thread_waits()) return z_stage1_main_executor;
+  z_stage1_async_executor_init_external(storage);
+  return storage;
+}
+
+static __attribute__((unused)) void z_stage1_async_blocking_executor_end(Z_AsyncExecutor *executor, Z_AsyncExecutor *storage) {
+  if (executor == storage) z_stage1_async_executor_destroy_external(storage);
 }
 
 static void z_stage1_async_request_cancel(Z_AsyncTask *task);
@@ -19425,11 +20186,16 @@ static void z_stage1_async_cancel_from_thread(Z_AsyncExecutor *executor, Z_Async
   z_stage1_async_external_unlock(executor);
 }
 
-static void z_stage1_async_run_cancellations(Z_AsyncTask *cancelled) {
+// Each task leaves the list under the lock that queues it: a cancellation
+// posted meanwhile finds it still queued instead of relinking it.
+static void z_stage1_async_run_cancellations(Z_AsyncExecutor *executor, Z_AsyncTask *cancelled) {
   while (cancelled != NULL) {
     Z_AsyncTask *task = cancelled;
+    z_stage1_async_external_lock(executor);
     cancelled = task->cancel_next;
     task->cancel_next = NULL;
+    task->cancel_queued = false;
+    z_stage1_async_external_unlock(executor);
     z_stage1_async_request_cancel(task);
   }
 }
@@ -19438,10 +20204,9 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   z_stage1_async_external_lock(executor);
   Z_AsyncTask *cancelled = executor->cancellations;
   executor->cancellations = NULL;
-  for (Z_AsyncTask *pending = cancelled; pending != NULL; pending = pending->cancel_next) pending->cancel_queued = false;
   task->cross_wake_sent = true;
   z_stage1_async_external_unlock(executor);
-  z_stage1_async_run_cancellations(cancelled);
+  z_stage1_async_run_cancellations(executor, cancelled);
   // The waiter completes with its child; after this report the child belongs
   // to the waiter's thread.
   if (task->cancelled) waiter->cancelled = true;
@@ -19462,12 +20227,17 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
   else output.append("  (void)executor;\n  (void)task;\n");
   output.append("  z_stage1_async_enqueue(waiter->executor, waiter);\n}\n\n");
   if (usesExternalCompletion) {
-    output.append(`static bool z_stage1_async_drain_external_completions(Z_AsyncExecutor *executor) {\n  z_stage1_async_external_lock(executor);\n  Z_AsyncTask *completed = executor->external_completions;\n  executor->external_completions = NULL;\n  for (Z_AsyncTask *task = completed; task != NULL; task = task->completion_next) task->completion_queued = false;\n${usesHop ? "  Z_AsyncTask *posted = executor->posted_head;\n  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  Z_AsyncTask *cancelled = executor->cancellations;\n  executor->cancellations = NULL;\n  for (Z_AsyncTask *task = cancelled; task != NULL; task = task->cancel_next) task->cancel_queued = false;\n" : ""}  z_stage1_async_external_unlock(executor);\n${usesHop ? "  const bool observed = completed != NULL || posted != NULL || cancelled != NULL;\n  z_stage1_async_run_cancellations(cancelled);\n  while (posted != NULL) {\n    Z_AsyncTask *task = posted;\n    posted = task->posted_next;\n    task->posted_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n" : "  const bool observed = completed != NULL;\n"}  while (completed != NULL) {\n    Z_AsyncTask *task = completed;\n    completed = task->completion_next;\n    task->completion_next = NULL;\n    if (task->external_resume) {\n      task->external_completion = false;\n      z_stage1_async_enqueue(task->executor, task);\n      continue;\n    }\n    // A reported task completes here, on its own executor and already off\n    // the completion list, so whoever sees it completed may free it.\n    task->cancelled = task->cancelled || task->cancellation_requested;\n    task->completed = true;\n    if (task->waiter != NULL) {\n      Z_AsyncTask *waiter = task->waiter;\n      task->waiter = NULL;\n      z_stage1_async_wake_waiter(executor, task, waiter);\n    }\n  }\n  return observed;\n}\n\n`);
+    output.append(`static bool z_stage1_async_drain_external_completions(Z_AsyncExecutor *executor) {\n  z_stage1_async_external_lock(executor);\n  Z_AsyncTask *completed = executor->external_completions;\n  executor->external_completions = NULL;\n  for (Z_AsyncTask *task = completed; task != NULL; task = task->completion_next) task->completion_queued = false;\n${usesHop ? "  Z_AsyncTask *posted = executor->posted_head;\n  executor->posted_head = NULL;\n  executor->posted_tail = NULL;\n  Z_AsyncTask *cancelled = executor->cancellations;\n  executor->cancellations = NULL;\n" : ""}  z_stage1_async_external_unlock(executor);\n${usesHop ? "  const bool observed = completed != NULL || posted != NULL || cancelled != NULL;\n  z_stage1_async_run_cancellations(executor, cancelled);\n  while (posted != NULL) {\n    Z_AsyncTask *task = posted;\n    posted = task->posted_next;\n    task->posted_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n" : "  const bool observed = completed != NULL;\n"}  while (completed != NULL) {\n    Z_AsyncTask *task = completed;\n    completed = task->completion_next;\n    task->completion_next = NULL;\n    if (task->external_resume) {\n      task->external_completion = false;\n      z_stage1_async_enqueue(task->executor, task);\n      continue;\n    }\n    // A reported task completes here, on its own executor and already off\n    // the completion list, so whoever sees it completed may free it.\n    task->cancelled = task->cancelled || task->cancellation_requested;\n    task->completed = true;\n    if (task->waiter != NULL) {\n      Z_AsyncTask *waiter = task->waiter;\n      task->waiter = NULL;\n      z_stage1_async_wake_waiter(executor, task, waiter);\n    }\n  }\n  return observed;\n}\n\n`);
   }
   if (usesDelay) {
     output.append("static __attribute__((unused)) void z_stage1_async_schedule_delay(Z_AsyncTask *task, uint64_t milliseconds) {\n  if (task == NULL || task->executor == NULL || task->queued || task->completed) abort();\n  z_stage1_async_remove_timer(task);\n  const uint64_t now = z_stage1_async_now_ms();\n  task->wake_at_ms = milliseconds > UINT64_MAX - now ? UINT64_MAX : now + milliseconds;\n  task->timer_scheduled = true;\n  Z_AsyncTask **link = &task->executor->timers;\n  while (*link != NULL && (*link)->wake_at_ms <= task->wake_at_ms) link = &(*link)->timer_next;\n  task->timer_next = *link;\n  *link = task;\n}\n\n");
     output.append("static __attribute__((unused)) void z_stage1_async_release_timers(Z_AsyncExecutor *executor) {\n  if (executor == NULL) abort();\n  const uint64_t now = z_stage1_async_now_ms();\n  while (executor->timers != NULL && executor->timers->wake_at_ms <= now) {\n    Z_AsyncTask *task = executor->timers;\n    executor->timers = task->timer_next;\n    task->timer_scheduled = false;\n    task->timer_next = NULL;\n    z_stage1_async_enqueue(executor, task);\n  }\n}\n\n");
-    output.append("static __attribute__((unused)) void z_stage1_async_wait_for_timer(Z_AsyncExecutor *executor) {\n  if (executor == NULL || executor->timers == NULL) abort();\n  const uint64_t now = z_stage1_async_now_ms();\n  if (executor->timers->wake_at_ms > now) z_stage1_async_os_sleep_ms(executor->timers->wake_at_ms - now);\n  z_stage1_async_release_timers(executor);\n}\n\n");
+    output.append("static __attribute__((unused)) void z_stage1_async_wait_for_timer(Z_AsyncExecutor *executor) {\n  if (executor == NULL || executor->timers == NULL) abort();\n");
+    if (runLoop) {
+      // Until the timer is due, or a callback the loop ran queued work.
+      output.append("#if defined(__APPLE__)\n  if (z_stage1_main_run_loop_waits_here()) {\n    uint64_t now = z_stage1_async_now_ms();\n    while (executor->head == NULL && executor->timers != NULL && executor->timers->wake_at_ms > now) {\n      z_stage1_main_run_loop_enter();\n      z_stage1_main_run_loop_wait((double)(executor->timers->wake_at_ms - now) / 1000.0);\n      now = z_stage1_async_now_ms();\n    }\n    z_stage1_async_release_timers(executor);\n    return;\n  }\n#endif\n");
+    }
+    output.append("  const uint64_t now = z_stage1_async_now_ms();\n  if (executor->timers->wake_at_ms > now) z_stage1_async_os_sleep_ms(executor->timers->wake_at_ms - now);\n  z_stage1_async_release_timers(executor);\n}\n\n");
   }
   output.append("static __attribute__((unused)) void z_stage1_async_remove_queued(Z_AsyncTask *task) {\n");
   output.append("  if (task == NULL || !task->queued) return;\n");
@@ -19512,17 +20282,28 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
     output.append("    z_stage1_current_executor = executor;\n");
   }
   if (usesHop) output.append("    const bool main_poll = executor == z_stage1_main_executor;\n    if (main_poll) z_stage1_main_executor_polls += 1;\n");
+  if (runLoop) output.append("#if defined(__APPLE__)\n    z_stage1_async_poll_depth += 1;\n#endif\n");
   output.append("    task->poll(task);\n");
+  if (runLoop) output.append("#if defined(__APPLE__)\n    z_stage1_async_poll_depth -= 1;\n#endif\n");
   if (usesHop) output.append("    if (main_poll) z_stage1_main_executor_polls -= 1;\n");
+  if (usesHop && usesExternalCompletion) {
+    output.append(`#if ${hostWakePlatforms()}\n    if (main_poll && z_stage1_main_executor_polls == 0) z_stage1_async_host_resume(executor);\n#endif\n`);
+  }
   if (usesTaskScope) {
     output.append("    z_stage1_current_executor = previous_executor;\n");
   }
   output.append("  }\n");
+  // A waiter woken on another thread may free the task: read it first.
+  if (usesTaskScope) output.append("  void (*retire)(Z_AsyncTask *) = task->completed ? task->retire : NULL;\n");
   output.append("  if (task->completed && task->waiter != NULL) {\n");
   output.append("    Z_AsyncTask *waiter = task->waiter;\n");
   output.append("    task->waiter = NULL;\n");
   output.append("    z_stage1_async_wake_waiter(executor, task, waiter);\n");
-  output.append("  }\n  return true;\n}\n\n");
+  output.append("  }\n");
+  if (usesTaskScope) {
+    output.append("  if (retire != NULL) {\n    task->retire = NULL;\n    retire(task);\n  }\n");
+  }
+  output.append("  return true;\n}\n\n");
   if (usesExternalCompletion) {
     output.append("static __attribute__((unused)) bool z_stage1_async_drive_one(Z_AsyncExecutor *executor) {\n  if (z_stage1_async_run_one(executor)) return true;\n  if (!z_stage1_async_wait_for_work(executor)) return false;\n  (void)z_stage1_async_run_one(executor);\n  return true;\n}\n\n");
   } else if (usesDelay) {
@@ -19530,6 +20311,52 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
     output.append("  if (executor == NULL || executor->timers == NULL) return false;\n  z_stage1_async_wait_for_timer(executor);\n  return z_stage1_async_run_one(executor);\n}\n\n");
   } else {
     output.append("static __attribute__((unused)) bool z_stage1_async_drive_one(Z_AsyncExecutor *executor) { return z_stage1_async_run_one(executor); }\n\n");
+  }
+  if (usesHop && programUsesStandardCall(program, "thread.drainMain")) {
+    // A loop that owns the main thread runs main's ready work through this,
+    // and learns how long until main's next timer.
+    output.append(`static __attribute__((unused)) Z___z_Option_u64 z_stage1_thread_drain_main(void) {
+  if (!z_stage1_async_is_main_thread()) {
+    fputs("thread.drainMain() must run on the main thread\\n", stderr);
+    abort();
+  }
+  Z_AsyncExecutor *executor = z_stage1_main_executor;
+#if ${hostWakePlatforms()}
+#if defined(__linux__)
+  if (executor->host_wake != NULL) z_stage1_async_host_clear(executor->host_wake);
+#endif
+  if (executor->host_wake != NULL) z_stage1_async_host_drain(executor->host_wake);
+#else
+  if (z_stage1_main_executor_polls == 0) {
+    while (z_stage1_async_run_one(executor)) {}
+  }
+#endif
+`);
+    if (usesDelay) {
+      output.append(`  if (executor->timers != NULL) {
+    const uint64_t now = z_stage1_async_now_ms();
+    const uint64_t deadline = executor->timers->wake_at_ms;
+    return (Z___z_Option_u64){ .tag = Z___z_Option_u64Tag_some, .payload = { .some = deadline > now ? deadline - now : 0 } };
+  }
+`);
+    }
+    output.append(`  return (Z___z_Option_u64){ .tag = Z___z_Option_u64Tag_none };
+}
+
+`);
+  }
+  if (usesHop && programUsesStandardCall(program, "thread.mainWakeDescriptor")) {
+    // Readable while main has ready work or a due timer; only Linux has one.
+    output.append(`static __attribute__((unused)) Z___z_Option_i32 z_stage1_thread_main_wake_descriptor(void) {
+#if defined(__linux__)
+  if (z_stage1_main_executor != NULL && z_stage1_main_executor->host_wake != NULL) {
+    return (Z___z_Option_i32){ .tag = Z___z_Option_i32Tag_some, .payload = { .some = z_stage1_main_executor->host_wake->poll_fd } };
+  }
+#endif
+  return (Z___z_Option_i32){ .tag = Z___z_Option_i32Tag_none };
+}
+
+`);
   }
   if (usesHop) appendExecutorHopRuntime(inout output);
 }
@@ -19640,49 +20467,168 @@ function appendTaskScopeRuntime(
   if (!programUsesTaskScope(program)) return;
   const usesDelay = programUsesMainDelay(program);
   const usesExternalCompletion = programUsesAsyncExternalCompletion(program);
+  const usesHop = programUsesExecutorHop(program);
   output.append("static void z_stage1_task_scope_lock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  EnterCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_lock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
   output.append("static void z_stage1_task_scope_unlock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  LeaveCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_unlock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
-  output.append("static Z_TaskScope *Z_TaskScope_retain(Z_TaskScope *scope) {\n  if (scope != NULL) __atomic_add_fetch(&scope->refcount, 1, __ATOMIC_RELAXED);\n  return scope;\n}\n\n");
-  output.append("static Z_TaskControl *Z_TaskControl_retain(Z_TaskControl *control) {\n  if (control != NULL) __atomic_add_fetch(&control->refcount, 1, __ATOMIC_RELAXED);\n  return control;\n}\n\n");
-  output.append("static void z_stage1_task_scope_release_invocation(Z_AsyncInvocation *invocation) {\n  if (invocation == NULL || invocation->task == NULL) return;\n  if (invocation->destroy != NULL) invocation->destroy(invocation->task);\n  if (invocation->release_context != NULL) invocation->release_context(invocation->callable_context);\n  *invocation = (Z_AsyncInvocation){};\n}\n\n");
-  output.append("static void z_stage1_task_scope_discard_jobs(Z_TaskScope *scope) {\n  Z_TaskScopeJob *job = scope->jobs;\n  scope->jobs = NULL;\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->scope_next;\n    if (job->child.task != NULL) abort();\n    free(job);\n    job = next;\n  }\n}\n\n");
-  output.append("static void Z_TaskScope_release(Z_TaskScope *scope) {\n  if (scope == NULL) return;\n  if (__atomic_fetch_sub(&scope->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  if (scope->pending != 0 || scope->external_head != NULL) abort();\n  z_stage1_task_scope_discard_jobs(scope);\n");
+  if (usesHop) {
+    // Only the executor's own close, which holds a reference, or the last
+    // release takes a scope off its list, so the two never race, and the
+    // executor, which waits for its list to empty, is still there.
+    output.append("static void z_stage1_task_scope_untrack(Z_TaskScope *scope) {\n  Z_AsyncExecutor *executor = scope->tracker;\n  if (executor == NULL) return;\n  z_stage1_async_external_lock(executor);\n  if (scope->tracked_prev != NULL) scope->tracked_prev->tracked_next = scope->tracked_next;\n  else executor->scopes = scope->tracked_next;\n  if (scope->tracked_next != NULL) scope->tracked_next->tracked_prev = scope->tracked_prev;\n  else executor->scopes_tail = scope->tracked_prev;\n  scope->tracked_next = NULL;\n  scope->tracked_prev = NULL;\n  scope->tracker = NULL;\n  z_stage1_async_external_unlock(executor);\n}\n\n");
+  }
+  // A borrowed handle is const; retain takes it as a class retain does.
+  output.append("static __attribute__((unused)) Z_TaskScope *Z_TaskScope_retain(const Z_TaskScope *borrowed) {\n  Z_TaskScope *scope = (Z_TaskScope *)borrowed;\n  if (scope != NULL) __atomic_add_fetch(&scope->owners, 1, __ATOMIC_RELAXED);\n  return scope;\n}\n\n");
+  output.append("static Z_TaskScope *z_stage1_task_scope_retain_ref(Z_TaskScope *scope) {\n  __atomic_add_fetch(&scope->refcount, 1, __ATOMIC_RELAXED);\n  return scope;\n}\n\n");
+  output.append("static void z_stage1_task_scope_abandon(Z_TaskScope *scope);\n\n");
+  output.append("static Z_TaskControl *Z_TaskControl_retain(const Z_TaskControl *borrowed) {\n  Z_TaskControl *control = (Z_TaskControl *)borrowed;\n  if (control != NULL) __atomic_add_fetch(&control->refcount, 1, __ATOMIC_RELAXED);\n  return control;\n}\n\n");
+  // Releasing captures can drop the scope, which cancels this job: clear the
+  // slot first so that cancellation does not reach a destroyed child.
+  output.append("static void z_stage1_task_scope_release_invocation(Z_AsyncInvocation *invocation) {\n  if (invocation == NULL || invocation->task == NULL) return;\n  const Z_AsyncInvocation released = *invocation;\n  *invocation = (Z_AsyncInvocation){};\n  if (released.destroy != NULL) released.destroy(released.task);\n  if (released.release_context != NULL) released.release_context(released.callable_context);\n}\n\n");
+  // A job is freed by whoever lets go of it last: its retire hook, or the
+  // last thread that pinned it. A pinned job stays listed, so a pinner can
+  // still step to its successor.
+  output.append("static bool z_stage1_task_scope_unlink_retired(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n  if (!job->retired || job->pins != 0) return false;\n  if (job->scope_prev != NULL) job->scope_prev->scope_next = job->scope_next;\n  else scope->jobs = job->scope_next;\n  if (job->scope_next != NULL) job->scope_next->scope_prev = job->scope_prev;\n  return true;\n}\n\n");
+  output.append("static void z_stage1_task_scope_unpin(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n  z_stage1_task_scope_lock(scope);\n  job->pins -= 1;\n  const bool unlinked = z_stage1_task_scope_unlink_retired(scope, job);\n  z_stage1_task_scope_unlock(scope);\n  if (unlinked) free(job);\n}\n\n");
+  // A listed job's control, and every pinner, hold a reference: the last one
+  // finds the list empty.
+  output.append("static void z_stage1_task_scope_release_ref(Z_TaskScope *scope) {\n  if (__atomic_fetch_sub(&scope->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  if (scope->pending != 0 || scope->external_head != NULL || scope->jobs != NULL) abort();\n");
+  // Its executor may be closing it meanwhile: it cannot take a reference
+  // from zero, so it waits for this to take the scope off.
+  if (usesHop) output.append("  if (scope->tracked) z_stage1_task_scope_untrack(scope);\n");
   if (usesExternalCompletion) {
     output.append("  if (scope->executor == &scope->local_executor) z_stage1_async_executor_destroy_external(scope->executor);\n");
   }
   output.append("#if defined(_WIN32)\n  DeleteCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_destroy(&scope->mutex) != 0) abort();\n#endif\n  free(scope);\n}\n\n");
-  output.append("static void Z_TaskControl_release(Z_TaskControl *control) {\n  if (control == NULL) return;\n  if (__atomic_fetch_sub(&control->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  Z_TaskScope_release(control->scope);\n  free(control);\n}\n\n");
+  // The last owner's release cancels and joins what the scope still runs.
+  output.append("static void Z_TaskScope_release(Z_TaskScope *scope) {\n  if (scope == NULL) return;\n  if (__atomic_fetch_sub(&scope->owners, 1, __ATOMIC_ACQ_REL) != 1) return;\n  z_stage1_task_scope_abandon(scope);\n  z_stage1_task_scope_release_ref(scope);\n}\n\n");
+  output.append("static void Z_TaskControl_release(Z_TaskControl *control) {\n  if (control == NULL) return;\n  if (__atomic_fetch_sub(&control->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  if (control->scope != NULL) z_stage1_task_scope_release_ref(control->scope);\n  free(control);\n}\n\n");
   output.append("static __attribute__((unused)) void Z_TaskScope_deinit(Z_TaskScope **scope) {\n  if (scope == NULL) return;\n  Z_TaskScope_release(*scope);\n  *scope = NULL;\n}\n\n");
   output.append("static __attribute__((unused)) void Z_TaskControl_deinit(Z_TaskControl **control) {\n  if (control == NULL) return;\n  Z_TaskControl_release(*control);\n  *control = NULL;\n}\n\n");
   output.append("static Z_TaskControl *z_stage1_task_control_new(bool accepted) {\n  Z_TaskControl *control = (Z_TaskControl *)calloc(1, sizeof(*control));\n  if (control == NULL) abort();\n  control->refcount = 1;\n  control->accepted = accepted;\n  return control;\n}\n\n");
-  output.append("static __attribute__((unused)) Z_TaskScope *z_stage1_task_scope_new(Z_AsyncExecutor *executor) {\n  Z_TaskScope *scope = (Z_TaskScope *)calloc(1, sizeof(*scope));\n  if (scope == NULL) abort();\n  scope->refcount = 1;\n  scope->executor = executor != NULL ? executor : &scope->local_executor;\n");
+  if (usesExternalCompletion) {
+    output.append("#if defined(__APPLE__)\nstatic __attribute__((unused)) void z_stage1_task_scope_retain_owner(void *scope) { z_stage1_task_scope_retain_ref((Z_TaskScope *)scope); }\nstatic __attribute__((unused)) void z_stage1_task_scope_release_owner(void *scope) { z_stage1_task_scope_release_ref((Z_TaskScope *)scope); }\n#endif\n\n");
+  }
+  output.append("static __attribute__((unused)) Z_TaskScope *z_stage1_task_scope_new(Z_AsyncExecutor *executor) {\n  Z_TaskScope *scope = (Z_TaskScope *)calloc(1, sizeof(*scope));\n  if (scope == NULL) abort();\n  scope->refcount = 1;\n  scope->owners = 1;\n#if defined(_WIN32)\n  scope->thread = GetCurrentThreadId();\n#else\n  scope->thread = pthread_self();\n#endif\n  scope->outside_task = executor == NULL;\n");
+  if (usesHop) {
+    // One executor per thread: a scope made on main outside any task runs on
+    // the main executor, so joining it also runs work posted to main.
+    output.append("  if (executor == NULL && z_stage1_async_is_main_thread()) executor = z_stage1_main_executor;\n");
+  }
+  output.append("  scope->executor = executor != NULL ? executor : &scope->local_executor;\n");
   if (usesExternalCompletion) {
     output.append("  if (executor == NULL) z_stage1_async_executor_init_external(scope->executor);\n");
+    // A host wake that runs the embedded executor holds the scope meanwhile.
+    output.append("#if defined(__APPLE__)\n  if (executor == NULL && scope->executor->host_wake != NULL) {\n    scope->executor->host_wake->owner = scope;\n    scope->executor->host_wake->retain_owner = z_stage1_task_scope_retain_owner;\n    scope->executor->host_wake->release_owner = z_stage1_task_scope_release_owner;\n  }\n#endif\n");
   }
-  output.append("#if defined(_WIN32)\n  InitializeCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_init(&scope->mutex, NULL) != 0) abort();\n#endif\n  return scope;\n}\n\n");
-  output.append("static void z_stage1_task_scope_job_cancel(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->control != NULL) job->control->cancellation_requested = true;\n  if (job->child.task != NULL) z_stage1_async_request_cancel(job->child.task);\n}\n\n");
-  output.append("static void z_stage1_task_scope_release_callable(Z_TaskScopeJob *job) {\n  if (job->release != NULL) job->release(job->context);\n  job->start = NULL;\n  job->call = NULL;\n  job->context = NULL;\n  job->release = NULL;\n}\n\n");
-  output.append("static void z_stage1_task_scope_job_finish(Z_TaskScopeJob *job) {\n  job->task.completed = true;\n  Z_TaskScope *scope = job->scope;\n  Z_TaskControl *control = job->control;\n  z_stage1_task_scope_lock(scope);\n  if (scope->pending == 0) abort();\n  scope->pending -= 1;\n  if (control != NULL) control->job = NULL;\n  job->control = NULL;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_wake_joiners(scope);\n  Z_TaskControl_release(control);\n}\n\n");
-  output.append("static void z_stage1_task_scope_job_poll(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->state == 0) {\n    job->state = 1;\n    if (task->cancellation_requested) {\n      task->cancelled = true;\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    }\n    // A synchronous operation is the whole job.\n    if (job->call != NULL) {\n      job->call(job->context);\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    }\n    if (job->start == NULL) abort();\n    job->child = job->start(job->context, task->executor);\n    z_stage1_task_scope_release_callable(job);\n    if (task->cancellation_requested) z_stage1_async_request_cancel(job->child.task);\n    if (job->child.task == NULL) abort();\n    if (job->child.task->completed) z_stage1_async_enqueue(task->executor, task);\n    else {\n      if (job->child.task->waiter != NULL) abort();\n      job->child.task->waiter = task;\n      z_stage1_async_enqueue(task->executor, job->child.task);\n    }\n    return;\n  }\n  if (job->state != 1 || job->child.task == NULL || !job->child.task->completed) abort();\n  task->cancelled = task->cancellation_requested || job->child.task->cancelled;\n  z_stage1_task_scope_release_invocation(&job->child);\n  z_stage1_task_scope_job_finish(job);\n}\n\n");
+  output.append("#if defined(_WIN32)\n  InitializeCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_init(&scope->mutex, NULL) != 0) abort();\n#endif\n");
+  // The list holds no reference: a scope leaves it when it is freed. No
+  // other thread has the scope yet.
+  if (usesHop) output.append("  if (executor != NULL && executor->tracks_scopes) {\n    scope->tracked = true;\n    scope->tracker = executor;\n    z_stage1_async_external_lock(executor);\n    scope->tracked_prev = executor->scopes_tail;\n    if (executor->scopes_tail != NULL) executor->scopes_tail->tracked_next = scope;\n    else executor->scopes = scope;\n    executor->scopes_tail = scope;\n    z_stage1_async_external_unlock(executor);\n  }\n");
+  output.append("  return scope;\n}\n\n");
+  // requestCancel reads the control's flag under the lock, on any thread.
+  output.append("static void z_stage1_task_scope_job_cancel(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->control != NULL) {\n    z_stage1_task_scope_lock(job->scope);\n    job->control->cancellation_requested = true;\n    z_stage1_task_scope_unlock(job->scope);\n  }\n  if (job->child.task != NULL) z_stage1_async_request_cancel(job->child.task);\n}\n\n");
+  output.append("static void z_stage1_task_scope_release_callable(Z_TaskScopeJob *job) {\n  void (*release)(void *) = job->release;\n  void *context = job->context;\n  job->start = NULL;\n  job->call = NULL;\n  job->context = NULL;\n  job->release = NULL;\n  if (release != NULL) release(context);\n}\n\n");
+  output.append("static void z_stage1_task_scope_job_finish(Z_TaskScopeJob *job) {\n  job->task.completed = true;\n  Z_TaskScope *scope = job->scope;\n");
+  // A job's run on main has no scope: it reports through its hop.
+  if (usesHop) output.append("  if (scope == NULL) return;\n");
+  output.append("  Z_TaskControl *control = job->control;\n  z_stage1_task_scope_lock(scope);\n  if (scope->pending == 0) abort();\n  scope->pending -= 1;\n  if (control != NULL) control->job = NULL;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_wake_joiners(scope);\n}\n\n");
+  // Nothing reads a finished job, so it is freed here unless another thread
+  // pins it. Its control holds the scope's memory, so that goes last.
+  output.append("static void z_stage1_task_scope_job_retire(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  Z_TaskScope *scope = job->scope;\n  Z_TaskControl *control = job->control;\n  job->control = NULL;\n");
+  if (usesHop) {
+    // As a hop child does before its waiter is woken: run what other threads
+    // queued for this job, and let them queue nothing more.
+    output.append("  z_stage1_async_external_lock(scope->executor);\n  Z_AsyncTask *cancelled = scope->executor->cancellations;\n  scope->executor->cancellations = NULL;\n  task->cross_wake_sent = true;\n  z_stage1_async_external_unlock(scope->executor);\n  z_stage1_async_run_cancellations(scope->executor, cancelled);\n");
+  }
+  output.append("  z_stage1_task_scope_lock(scope);\n  job->retired = true;\n  const bool unlinked = z_stage1_task_scope_unlink_retired(scope, job);\n  z_stage1_task_scope_unlock(scope);\n  if (unlinked) free(job);\n  Z_TaskControl_release(control);\n}\n\n");
+  if (usesHop) {
+    // A job's work is placed on thread.main. Polled off main, it runs there
+    // as a second job without a scope, awaited through a hop, so the job and
+    // the scope's bookkeeping stay on the scope's executor.
+    output.append("static void z_stage1_task_scope_job_step(Z_AsyncTask *task);\n\nstatic void z_stage1_task_scope_main_run_destroy(Z_AsyncTask *task) {\n  Z_TaskScopeJob *run = (Z_TaskScopeJob *)task;\n  z_stage1_task_scope_release_callable(run);\n  free(run);\n}\n\n");
+    output.append("static Z_AsyncInvocation z_stage1_task_scope_hop_to_main(Z_TaskScopeJob *job, Z_AsyncExecutor *executor) {\n  Z_TaskScopeJob *run = (Z_TaskScopeJob *)calloc(1, sizeof(*run));\n  if (run == NULL) abort();\n  run->task.poll = z_stage1_task_scope_job_step;\n  run->task.request_cancel = z_stage1_task_scope_job_cancel;\n  run->task.executor = z_stage1_main_executor;\n  run->start = job->start;\n  run->call = job->call;\n  run->context = job->context;\n  run->release = job->release;\n  job->start = NULL;\n  job->call = NULL;\n  job->context = NULL;\n  job->release = NULL;\n  return z_stage1_async_hop_start(executor, (Z_AsyncInvocation){ .task = &run->task, .destroy = z_stage1_task_scope_main_run_destroy });\n}\n\n");
+  }
+  output.append("static void z_stage1_task_scope_job_step(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->state == 0) {\n    job->state = 1;\n    if (task->cancellation_requested) {\n      task->cancelled = true;\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    }\n");
+  // Without a Z main there is no main executor to place work on.
+  if (usesHop) output.append("    if (z_stage1_main_executor != NULL && !z_stage1_async_is_main_thread()) job->child = z_stage1_task_scope_hop_to_main(job, task->executor);\n    else ");
+  else output.append("    ");
+  output.append("if (job->call != NULL) {\n      // A synchronous operation is the whole job.\n      job->call(job->context);\n      z_stage1_task_scope_release_callable(job);\n      z_stage1_task_scope_job_finish(job);\n      return;\n    } else {\n      if (job->start == NULL) abort();\n      job->child = job->start(job->context, task->executor);\n    }\n    z_stage1_task_scope_release_callable(job);\n    if (task->cancellation_requested) z_stage1_async_request_cancel(job->child.task);\n    if (job->child.task == NULL) abort();\n    if (job->child.task->completed) z_stage1_async_enqueue(task->executor, task);\n    else {\n      if (job->child.task->waiter != NULL) abort();\n      job->child.task->waiter = task;\n      z_stage1_async_enqueue(task->executor, job->child.task);\n    }\n    return;\n  }\n  if (job->state != 1 || job->child.task == NULL || !job->child.task->completed) abort();\n  task->cancelled = task->cancellation_requested || job->child.task->cancelled;\n  z_stage1_task_scope_release_invocation(&job->child);\n  z_stage1_task_scope_job_finish(job);\n}\n\n");
+  output.append("static void z_stage1_task_scope_job_poll(Z_AsyncTask *task) {\n  Z_TaskScope *scope = ((Z_TaskScopeJob *)task)->scope;\n  scope->polling += 1;\n  z_stage1_task_scope_job_step(task);\n  scope->polling -= 1;\n}\n\n");
   output.append("static void z_stage1_task_scope_drain_external(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  Z_TaskScopeJob *job = scope->external_head;\n  scope->external_head = NULL;\n  scope->external_tail = NULL;\n  z_stage1_task_scope_unlock(scope);\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->external_next;\n    job->external_next = NULL;\n    z_stage1_async_enqueue(scope->executor, &job->task);\n    job = next;\n  }\n}\n\n");
   output.append("#if defined(__APPLE__)\nstatic void z_stage1_task_scope_dispatch_perform(void *context);\n#endif\n\n");
-  output.append("static void z_stage1_task_scope_perform(void *context) {\n  Z_TaskScope *scope = (Z_TaskScope *)context;\n  z_stage1_task_scope_lock(scope);\n  const bool joined = scope->closing && scope->pending == 0;\n  z_stage1_task_scope_unlock(scope);\n  if (joined) return; // A queued host wake must not touch a retired parent executor.\n");
+  output.append("static void z_stage1_task_scope_perform(void *context) {\n  Z_TaskScope *scope = (Z_TaskScope *)context;\n  z_stage1_task_scope_lock(scope);\n  const bool joined = scope->closing && scope->pending == 0;\n  z_stage1_task_scope_unlock(scope);\n  if (joined) return; // A queued host wake must not touch a retired parent executor.\n  // Running the executor holds the scope, which may embed that executor.\n  z_stage1_task_scope_retain_ref(scope);\n");
   if (usesExternalCompletion) output.append("  z_stage1_async_host_enable(scope->executor);\n");
   output.append("  z_stage1_task_scope_drain_external(scope);\n  while (z_stage1_async_run_one(scope->executor)) {}\n");
   if (usesDelay && usesExternalCompletion) {
-    output.append("#if defined(__APPLE__)\n  z_stage1_async_host_arm_timer(scope->executor);\n#endif\n");
+    output.append(`#if ${hostWakePlatforms()}\n  z_stage1_async_host_arm_timer(scope->executor);\n#endif\n`);
   } else if (usesDelay) {
-    output.append("#if defined(__APPLE__)\n  if (scope->executor->timers != NULL) {\n    const uint64_t now = z_stage1_async_now_ms();\n    const uint64_t remaining = scope->executor->timers->wake_at_ms > now ? scope->executor->timers->wake_at_ms - now : 0;\n    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * UINT64_C(1000000))), dispatch_get_main_queue(), Z_TaskScope_retain(scope), z_stage1_task_scope_dispatch_perform);\n  }\n#endif\n");
+    output.append("#if defined(__APPLE__)\n  if (scope->executor->timers != NULL) {\n    const uint64_t now = z_stage1_async_now_ms();\n    const uint64_t remaining = scope->executor->timers->wake_at_ms > now ? scope->executor->timers->wake_at_ms - now : 0;\n    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * UINT64_C(1000000))), dispatch_get_main_queue(), z_stage1_task_scope_retain_ref(scope), z_stage1_task_scope_dispatch_perform);\n  }\n#endif\n");
   }
-  output.append("}\n\n");
-  output.append("#if defined(__APPLE__)\nstatic void z_stage1_task_scope_dispatch_perform(void *context) {\n  Z_TaskScope *scope = (Z_TaskScope *)context;\n  z_stage1_task_scope_perform(scope);\n  Z_TaskScope_release(scope);\n}\n#endif\n\n");
-  output.append("static void z_stage1_task_scope_schedule_perform(Z_TaskScope *scope) {\n  if (z_stage1_current_executor != NULL && scope->executor == z_stage1_current_executor) {\n    z_stage1_task_scope_drain_external(scope);\n    return;\n  }\n#if defined(__APPLE__)\n  if (pthread_main_np() != 0) z_stage1_task_scope_perform(scope);\n  else dispatch_async_f(dispatch_get_main_queue(), Z_TaskScope_retain(scope), z_stage1_task_scope_dispatch_perform);\n#else\n  z_stage1_task_scope_perform(scope);\n#endif\n}\n\n");
-  output.append("static Z_TaskControl *z_stage1_task_scope_spawn_job(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void (*call)(void *), void *context, void (*release)(void *)) {\n  if (scope == NULL || (start == NULL) == (call == NULL)) abort();\n  Z_TaskControl *control = z_stage1_task_control_new(true);\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)calloc(1, sizeof(*job));\n  if (job == NULL) abort();\n  job->task.poll = z_stage1_task_scope_job_poll;\n  job->task.request_cancel = z_stage1_task_scope_job_cancel;\n  job->task.executor = scope->executor;\n  job->start = start;\n  job->call = call;\n  job->context = context;\n  job->release = release;\n  job->scope = scope;\n  z_stage1_task_scope_lock(scope);\n  if (scope->closing) {\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_release_callable(job);\n    free(job);\n    control->accepted = false;\n    return control;\n  }\n  control->scope = Z_TaskScope_retain(scope);\n  control->job = job;\n  job->control = Z_TaskControl_retain(control);\n  job->scope_next = scope->jobs;\n  scope->jobs = job;\n  if (scope->external_tail == NULL) scope->external_head = job;\n  else scope->external_tail->external_next = job;\n  scope->external_tail = job;\n  scope->pending += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_schedule_perform(scope);\n  return control;\n}\n\n");
+  output.append("  z_stage1_task_scope_release_ref(scope);\n}\n\n");
+  output.append("#if defined(__APPLE__)\nstatic void z_stage1_task_scope_dispatch_perform(void *context) {\n  Z_TaskScope *scope = (Z_TaskScope *)context;\n  z_stage1_task_scope_perform(scope);\n  z_stage1_task_scope_release_ref(scope);\n}\n#endif\n\n");
+  if (usesHop) {
+    // Posting under the scope's lock: a join that finds no unposted job finds
+    // it posted, so the main executor waits for it instead of giving up.
+    output.append("static void z_stage1_task_scope_post_external(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  Z_TaskScopeJob *job = scope->external_head;\n  scope->external_head = NULL;\n  scope->external_tail = NULL;\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->external_next;\n    job->external_next = NULL;\n    z_stage1_async_post(scope->executor, &job->task);\n    job = next;\n  }\n  z_stage1_task_scope_unlock(scope);\n}\n\n");
+    // A job and its frame belong to the thread running the scope's executor:
+    // a task's executor is bound to the thread that made the scope, main's
+    // to main. An embedded executor runs wherever its scope is driven, so
+    // only its own polls are sure to be on it.
+    output.append("static bool z_stage1_task_scope_runs_here(Z_TaskScope *scope) {\n  if (z_stage1_current_executor == scope->executor) return true;\n  if (scope->executor == z_stage1_main_executor) return z_stage1_async_is_main_thread();\n  if (scope->executor == &scope->local_executor) return false;\n#if defined(_WIN32)\n  return GetCurrentThreadId() == scope->thread;\n#else\n  return pthread_equal(pthread_self(), scope->thread) != 0;\n#endif\n}\n\n");
+  }
+  output.append("static void z_stage1_task_scope_schedule_perform(Z_TaskScope *scope) {\n  if (z_stage1_current_executor != NULL && scope->executor == z_stage1_current_executor) {\n    z_stage1_task_scope_drain_external(scope);\n    return;\n  }\n");
+  if (usesHop) {
+    // Main-executor work runs only on main, and never inside a main poll.
+    output.append("  if (scope->executor == z_stage1_main_executor) {\n    if (!z_stage1_async_is_main_thread()) z_stage1_task_scope_post_external(scope);\n    else if (z_stage1_main_executor_polls != 0) z_stage1_task_scope_drain_external(scope);\n    else z_stage1_task_scope_perform(scope);\n    return;\n  }\n");
+    // A task's executor is run in place only on its own thread, as on a
+    // re-entry from native code; another thread posts the new jobs for that
+    // thread to take.
+    output.append("  if (scope->executor != &scope->local_executor) {\n    if (z_stage1_task_scope_runs_here(scope)) z_stage1_task_scope_perform(scope);\n    else z_stage1_task_scope_post_external(scope);\n    return;\n  }\n");
+  }
+  output.append("#if defined(__APPLE__)\n  if (pthread_main_np() != 0) z_stage1_task_scope_perform(scope);\n  else dispatch_async_f(dispatch_get_main_queue(), z_stage1_task_scope_retain_ref(scope), z_stage1_task_scope_dispatch_perform);\n#else\n  z_stage1_task_scope_perform(scope);\n#endif\n}\n\n");
+  output.append("static Z_TaskControl *z_stage1_task_scope_spawn_job(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void (*call)(void *), void *context, void (*release)(void *)) {\n  if (scope == NULL || (start == NULL) == (call == NULL)) abort();\n  Z_TaskControl *control = z_stage1_task_control_new(true);\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)calloc(1, sizeof(*job));\n  if (job == NULL) abort();\n  job->task.poll = z_stage1_task_scope_job_poll;\n  job->task.request_cancel = z_stage1_task_scope_job_cancel;\n  job->task.retire = z_stage1_task_scope_job_retire;\n  job->task.executor = scope->executor;\n  job->start = start;\n  job->call = call;\n  job->context = context;\n  job->release = release;\n  job->scope = scope;\n  z_stage1_task_scope_lock(scope);\n  if (scope->closing) {\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_release_callable(job);\n    free(job);\n    control->accepted = false;\n    return control;\n  }\n  control->scope = z_stage1_task_scope_retain_ref(scope);\n  control->job = job;\n  job->control = Z_TaskControl_retain(control);\n  job->scope_next = scope->jobs;\n  if (scope->jobs != NULL) scope->jobs->scope_prev = job;\n  scope->jobs = job;\n  if (scope->external_tail == NULL) scope->external_head = job;\n  else scope->external_tail->external_next = job;\n  scope->external_tail = job;\n  scope->pending += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_schedule_perform(scope);\n  return control;\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn_async(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, start, NULL, context, release);\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn(Z_TaskScope *scope, void (*call)(void *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, NULL, call, context, release);\n}\n\n");
-  output.append("static __attribute__((unused)) bool z_stage1_task_control_request_cancel(Z_TaskControl *control) {\n  if (control == NULL || !control->accepted || control->scope == NULL) return false;\n  Z_TaskScope *scope = control->scope;\n  z_stage1_task_scope_lock(scope);\n  if (control->cancellation_requested || control->job == NULL) {\n    z_stage1_task_scope_unlock(scope);\n    return false;\n  }\n  control->cancellation_requested = true;\n  Z_TaskScopeJob *job = control->job;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_async_request_cancel(&job->task);\n  z_stage1_task_scope_schedule_perform(scope);\n  return true;\n}\n\n");
-  output.append("static __attribute__((unused)) void z_stage1_task_scope_join(Z_TaskScope *scope, bool cancel) {\n  if (scope == NULL) abort();\n  z_stage1_task_scope_lock(scope);\n  scope->closing = true;\n  if (cancel) scope->cancelling = true;\n  if (cancel) {\n    for (Z_TaskScopeJob *job = scope->jobs; job != NULL; job = job->scope_next) z_stage1_async_request_cancel(&job->task);\n  }\n  z_stage1_task_scope_unlock(scope);\n  for (;;) {\n    z_stage1_task_scope_drain_external(scope);\n    z_stage1_task_scope_lock(scope);\n    const size_t pending = scope->pending;\n    z_stage1_task_scope_unlock(scope);\n    if (pending == 0) break;\n    if (!z_stage1_async_drive_one(scope->executor)) abort();\n  }\n  z_stage1_task_scope_discard_jobs(scope);\n}\n\n");
+  // Elsewhere, a cancellation is queued for the executor to run. An executor
+  // runs each job it is given until the job retires, which marks it under
+  // the scope's lock, so a job not yet retired under that lock still has its
+  // executor (a worker's lives on its stack). The executor's lock nests
+  // inside the scope's, as in post_external.
+  output.append("static void z_stage1_task_scope_cancel_job(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n");
+  if (usesHop) output.append("  if (!z_stage1_task_scope_runs_here(scope)) {\n    z_stage1_task_scope_lock(scope);\n    if (!job->retired) z_stage1_async_cancel_from_thread(scope->executor, &job->task);\n    z_stage1_task_scope_unlock(scope);\n    return;\n  }\n");
+  else output.append("  (void)scope;\n");
+  output.append("  z_stage1_async_request_cancel(&job->task);\n}\n\n");
+  // No lock is held across a cancel, which may reach this scope again: each
+  // job is pinned while it is cancelled, and stays listed, so its successor
+  // is still listed when the walk steps to it.
+  output.append("static void z_stage1_task_scope_cancel_jobs(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  Z_TaskScopeJob *job = scope->jobs;\n  if (job != NULL) job->pins += 1;\n  z_stage1_task_scope_unlock(scope);\n  while (job != NULL) {\n    z_stage1_task_scope_cancel_job(scope, job);\n    z_stage1_task_scope_lock(scope);\n    Z_TaskScopeJob *next = job->scope_next;\n    if (next != NULL) next->pins += 1;\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_unpin(scope, job);\n    job = next;\n  }\n}\n\n");
+  // The job may finish and retire while its cancellation is forwarded; the
+  // pin keeps it allocated until then.
+  output.append("static __attribute__((unused)) bool z_stage1_task_control_request_cancel(Z_TaskControl *control) {\n  if (control == NULL || !control->accepted || control->scope == NULL) return false;\n  Z_TaskScope *scope = control->scope;\n  z_stage1_task_scope_lock(scope);\n  if (control->cancellation_requested || control->job == NULL) {\n    z_stage1_task_scope_unlock(scope);\n    return false;\n  }\n  control->cancellation_requested = true;\n  Z_TaskScopeJob *job = control->job;\n  job->pins += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_cancel_job(scope, job);\n  z_stage1_task_scope_unpin(scope, job);\n  z_stage1_task_scope_schedule_perform(scope);\n  return true;\n}\n\n");
+  output.append("static __attribute__((unused)) void z_stage1_task_scope_join(Z_TaskScope *scope, bool cancel) {\n  if (scope == NULL) abort();\n  z_stage1_task_scope_lock(scope);\n  scope->closing = true;\n  if (cancel) scope->cancelling = true;\n  z_stage1_task_scope_unlock(scope);\n  if (cancel) z_stage1_task_scope_cancel_jobs(scope);\n  for (;;) {\n    z_stage1_task_scope_drain_external(scope);\n    z_stage1_task_scope_lock(scope);\n    const size_t pending = scope->pending;\n    z_stage1_task_scope_unlock(scope);\n    if (pending == 0) break;\n    if (!z_stage1_async_drive_one(scope->executor)) abort();\n  }\n}\n\n");
   output.append(taskScopeJoinRuntime());
+  // Dropping a scope is cancelling and joining it. Only its own thread, outside
+  // the scope's own work, can wait for the jobs; from a job of the scope or
+  // another thread, they are cancelled and unwind where they run.
+  output.append("static void z_stage1_task_scope_abandon(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  const bool idle = scope->pending == 0;\n  scope->closing = true;\n  z_stage1_task_scope_unlock(scope);\n  if (idle) return;\n#if defined(_WIN32)\n  const bool owning_thread = GetCurrentThreadId() == scope->thread;\n#else\n  const bool owning_thread = pthread_equal(pthread_self(), scope->thread) != 0;\n#endif\n  if (owning_thread && scope->polling == 0\n    && !(scope->executor == &scope->local_executor && z_stage1_current_executor == scope->executor)");
+  // Inside a main poll, a main-executor scope made outside a task may be
+  // dropped by its own work: cancel it without waiting, as a job does.
+  if (usesHop) output.append("\n    && !(scope->outside_task && scope->executor == z_stage1_main_executor && z_stage1_main_executor_polls != 0)");
+  output.append(") {\n    z_stage1_task_scope_join(scope, true);\n    return;\n  }\n  z_stage1_task_scope_begin_join(scope, true);\n  z_stage1_task_scope_schedule_perform(scope);\n}\n\n");
+  if (!usesHop) return;
+  // Before an executor on a stack goes, each scope still made on it closes,
+  // and its accepted jobs run to their end or are cancelled. A job may make
+  // another scope meanwhile, so the caller repeats this, one step of the
+  // executor at a time, until it returns false. Oldest first: a scope made by
+  // a job stays open until that job is done. A scope is unlisted only once it
+  // is closed and empty, and from then on nothing it does reaches this
+  // executor.
+  output.append("static __attribute__((unused)) bool z_stage1_task_scope_close_next(Z_AsyncExecutor *executor, bool cancel) {\n  z_stage1_async_external_lock(executor);\n  Z_TaskScope *scope = executor->scopes;\n");
+  // A scope with no references left is being freed on another thread, which
+  // unlists it under this lock: let that thread run, then look again.
+  output.append("  while (scope != NULL) {\n    size_t count = __atomic_load_n(&scope->refcount, __ATOMIC_RELAXED);\n    while (count != 0 && !__atomic_compare_exchange_n(&scope->refcount, &count, count + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}\n    if (count != 0) break;\n    z_stage1_async_external_unlock(executor);\n#if defined(_WIN32)\n    SwitchToThread();\n#else\n    sched_yield();\n#endif\n    z_stage1_async_external_lock(executor);\n    scope = executor->scopes;\n  }\n  z_stage1_async_external_unlock(executor);\n  if (scope == NULL) return false;\n");
+  output.append("  z_stage1_task_scope_lock(scope);\n  const bool walk = cancel && !scope->cancelling;\n  scope->closing = true;\n  if (cancel) scope->cancelling = true;\n  z_stage1_task_scope_unlock(scope);\n  if (walk) z_stage1_task_scope_cancel_jobs(scope);\n  z_stage1_task_scope_drain_external(scope);\n  z_stage1_task_scope_lock(scope);\n  const bool settled = scope->pending == 0;\n  z_stage1_task_scope_unlock(scope);\n");
+  output.append("  if (settled) z_stage1_task_scope_untrack(scope);\n  else if (!z_stage1_async_drive_one(executor)) abort();\n  z_stage1_task_scope_release_ref(scope);\n  return true;\n}\n\n");
 }
 
 function appendAsyncCallableAwaitHelpers(
@@ -19697,7 +20643,8 @@ function appendAsyncCallableAwaitHelpers(
         expression.kind != LoweredExpressionKind.asyncFunctionAwait
         || (
           expression.labels.length > 0
-          && (expression.labels[0] == "method" || expression.labels[0] == "generator-next")
+          && (expression.labels[0] == "method" || expression.labels[0] == "generator-next"
+            || expression.labels[0] == "channel-receive" || expression.labels[0] == "channel-send")
         )
       ) {
         expressionIndex = expressionIndex + 1;
@@ -19740,15 +20687,11 @@ function appendAsyncCallableAwaitHelpers(
         );
         parameter = parameter + 1;
       }
-      output.append(") {\n  Z_AsyncExecutor executor = {};\n  ");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("z_stage1_async_executor_init_external(&executor);\n  ");
-      }
-      output.append("Z_AsyncAwaiter awaiter = {};\n  Z_AsyncInvocation invocation = Z_");
+      output.append(") {\n");
+      const executor = appendBlockingExecutor(inout output, program, "  ");
+      output.append("  Z_AsyncAwaiter awaiter = {};\n  Z_AsyncInvocation invocation = Z_");
       output.append(functionType.name);
-      output.append("_start(callable, &executor");
+      output.append(`_start(callable, ${executor}`);
       for (const functionParameter of functionType.parameters) {
         output.append(", ");
         appendForwardedArgument(inout output, program, functionParameter);
@@ -19757,12 +20700,12 @@ function appendAsyncCallableAwaitHelpers(
       output.append("  if (invocation.task == NULL) abort();\n");
       output.append("  if (!invocation.task->completed) {\n");
       output.append("    awaiter.task.poll = z_stage1_async_awaiter_poll;\n");
-      output.append("    awaiter.task.executor = &executor;\n");
+      output.append(`    awaiter.task.executor = ${executor};\n`);
       output.append("    awaiter.child = invocation.task;\n");
       output.append("    invocation.task->waiter = &awaiter.task;\n");
-      output.append("    z_stage1_async_enqueue(&executor, invocation.task);\n");
+      output.append(`    z_stage1_async_enqueue(${executor}, invocation.task);\n`);
       output.append("    while (!awaiter.task.completed) {\n");
-      output.append("      if (!z_stage1_async_drive_one(&executor)) abort();\n");
+      output.append(`      if (!z_stage1_async_drive_one(${executor})) abort();\n`);
       output.append("    }\n  }\n");
       output.append("  if (!invocation.task->completed) abort();\n");
       output.append("  if (invocation.failed != NULL && invocation.failed(invocation.task)) abort();\n");
@@ -19774,11 +20717,7 @@ function appendAsyncCallableAwaitHelpers(
       }
       output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n");
       output.append("  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
-      }
+      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -20141,20 +21080,23 @@ function appendAsyncObjectiveCMethodAwaitHelper(
     );
     parameter = parameter + 1;
   }
-  output.append(") {\n  Z_AsyncExecutor executor = {};\n  z_stage1_async_executor_init_external(&executor);\n  Z_AsyncInvocation invocation = ");
+  output.append(") {\n");
+  const executor = appendBlockingExecutor(inout output, program, "  ");
+  output.append("  Z_AsyncInvocation invocation = ");
   appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
-  output.append("_start_invocation(&executor, receiver");
+  output.append(`_start_invocation(${executor}, receiver`);
   for (const argument of functionType.parameters) {
     output.append(", ");
     appendForwardedArgument(inout output, program, argument);
   }
-  output.append(");\n  z_stage1_async_enqueue(&executor, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(&executor)) abort(); }\n  if (invocation.task->cancelled) abort();\n");
+  output.append(`);\n  z_stage1_async_enqueue(${executor}, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(${executor})) abort(); }\n  if (invocation.task->cancelled) abort();\n`);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     if (directObjectiveCResult) {
       output.append(`  ${returnType} result = nil;\n  invocation.take_result(invocation.task, &result);\n`);
     } else appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
-  output.append("  invocation.destroy(invocation.task);\n  z_stage1_async_executor_destroy_external(&executor);\n");
+  output.append("  invocation.destroy(invocation.task);\n");
+  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     output.append("  return result;\n");
   }
@@ -20894,7 +21836,7 @@ function appendAsyncMethodAwaitHelpers(
           tailRoot,
           2
         );
-        output.append("  }\n  if (frame->_z_resume_state != 1 || frame->child.task == NULL || !frame->child.task->completed) abort();\n  if (task->cancellation_requested || frame->child.task->cancelled) {\n    ");
+        appendAsyncTailResume(inout output, tailDeclaration);
         appendAsyncCallableAwaitHelperName(
           inout output,
           owner,
@@ -20921,11 +21863,9 @@ function appendAsyncMethodAwaitHelpers(
           2
         );
         output.append("    task->cancelled = true;\n    task->completed = true;\n    return;\n  }\n  if (frame->child.failed != NULL && frame->child.failed(frame->child.task)) abort();\n");
-        if (functionType.returnType.kind == LoweredTypeKind.voidType) {
-          output.append("  if (frame->child.take_result != NULL) frame->child.take_result(frame->child.task, NULL);\n");
-        } else {
-          output.append("  if (frame->child.take_result == NULL) abort();\n  frame->child.take_result(frame->child.task, &frame->result);\n");
-          if (resultNeedsDeinit) output.append("  frame->live_result = true;\n");
+        try appendAsyncTailResultTake(inout output, program, tailDeclaration, functionType);
+        if (functionType.returnType.kind != LoweredTypeKind.voidType && resultNeedsDeinit) {
+          output.append("  frame->live_result = true;\n");
         }
         output.append("  ");
         appendAsyncCallableAwaitHelperName(
@@ -21916,12 +22856,9 @@ function appendAsyncMethodAwaitHelpers(
         );
         parameter = parameter + 1;
       }
-      output.append(") {\n  Z_AsyncExecutor executor = {};\n  ");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("z_stage1_async_executor_init_external(&executor);\n  ");
-      }
+      output.append(") {\n");
+      const executor = appendBlockingExecutor(inout output, program, "  ");
+      output.append("  ");
       appendAsyncCallableAwaitHelperName(
         inout output,
         owner,
@@ -21939,7 +22876,7 @@ function appendAsyncMethodAwaitHelpers(
         owner,
         expressionIndex
       );
-      output.append("_poll;\n  frame->task.executor = &executor;\n  frame->receiver = ");
+      output.append(`_poll;\n  frame->task.executor = ${executor};\n  frame->receiver = `);
       if (classReceiver) {
         output.append("Z_");
         output.append(receiverType);
@@ -21990,7 +22927,7 @@ function appendAsyncMethodAwaitHelpers(
         }
         parameter = parameter + 1;
       }
-      output.append("  z_stage1_async_enqueue(&executor, &frame->task);\n  while (!frame->task.completed) { if (!z_stage1_async_drive_one(&executor)) abort(); }\n  if (frame->task.cancelled) abort();\n");
+      output.append(`  z_stage1_async_enqueue(${executor}, &frame->task);\n  while (!frame->task.completed) { if (!z_stage1_async_drive_one(${executor})) abort(); }\n  if (frame->task.cancelled) abort();\n`);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         if (resultNeedsDeinit) {
           output.append("  if (!frame->live_result) abort();\n");
@@ -22007,11 +22944,7 @@ function appendAsyncMethodAwaitHelpers(
         expressionIndex
       );
       output.append("_destroy(frame);\n");
-      if (
-        programUsesAsyncExternalCompletion(program)
-      ) {
-        output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
-      }
+      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -22117,17 +23050,16 @@ function appendTraitAsyncAwaitHelpers(
   appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
   output.append(`(Z_${traitName} receiver`);
   try appendTraitAwaitParameters(inout output, functionType);
-  output.append(") {\n  Z_AsyncExecutor executor = {};\n");
-  const external = programUsesAsyncExternalCompletion(program);
-  if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
-  output.append(`  Z_AsyncInvocation invocation = receiver.vtable->req_${requirementName}(receiver.data, &executor`);
+  output.append(") {\n");
+  const executor = appendBlockingExecutor(inout output, program, "  ");
+  output.append(`  Z_AsyncInvocation invocation = receiver.vtable->req_${requirementName}(receiver.data, ${executor}`);
   appendTraitAwaitArguments(inout output, functionType);
-  output.append(");\n  z_stage1_async_enqueue(&executor, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(&executor)) abort(); }\n");
+  output.append(`);\n  z_stage1_async_enqueue(${executor}, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(${executor})) abort(); }\n`);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  if (external) output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
+  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
   if (!asyncMethodAwaitStartsChild(program, owner, expressionIndex)) return;
@@ -25546,6 +26478,17 @@ function appendThreadSpawnPrototypes(
 ): void throws String {
   let emitted = false;
   for (const declaration of program.functions) {
+    if (try appendOwnerThreadSpawnPrototypes(inout output, program, declaration)) emitted = true;
+  }
+  if (emitted) output.append("\n");
+}
+
+function appendOwnerThreadSpawnPrototypes(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunction
+): boolean throws String {
+  let emitted = false;
     let expressionIndex: usize = 0;
     while (expressionIndex < declaration.expressions.length) {
       const expression = view declaration.expressions[expressionIndex];
@@ -25590,8 +26533,7 @@ function appendThreadSpawnPrototypes(
       emitted = true;
       expressionIndex = expressionIndex + 1;
     }
-  }
-  if (emitted) output.append("\n");
+  return emitted;
 }
 
 // A terminal await can drive a cold yielding child on the worker's executor.
@@ -25674,6 +26616,7 @@ function appendThreadFrameBody(
 ): void throws String {
   const external = programUsesAsyncExternalCompletion(program);
   output.append("  Z_AsyncExecutor executor = {};\n");
+  if (programTracksExecutorScopes(program)) output.append("  executor.tracks_scopes = true;\n");
   if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "&executor");
   output.append("  Z_AsyncInvocation invocation = _z_stage1_yield_");
@@ -25690,8 +26633,8 @@ function appendThreadFrameBody(
       output.append("*");
     } else if (loweredTypeNeedsDeinit(program, captureType)) {
       // A shared capture stays the context's; the frame holds its own reference.
-      if (captureType.kind != LoweredTypeKind.classType) {
-        throw "native async worker frames share only class captures in this tier";
+      if (captureType.kind != LoweredTypeKind.classType && captureType.kind != LoweredTypeKind.functionType) {
+        throw "native async worker frames share only class and `@thread(main)` function captures in this tier";
       }
       output.append(`Z_${captureType.name}_retain(*`);
       appendCBindingName(inout output, spawn.labels[captureLabel]);
@@ -25714,11 +26657,42 @@ function appendThreadFrameBody(
   } else {
     output.append("  if (!cancelled && invocation.take_result != NULL) invocation.take_result(invocation.task, NULL);\n");
   }
-  output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n  if (executor.head != NULL || executor.tail != NULL) abort();\n");
+  output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n");
+  const failed = functionThrows(program, spawn.workerFrameName) ? resultFailureTest(resultType, "result") : "";
+  appendWorkerScopesClose(inout output, program, spawn.value, failed);
+  output.append("  if (executor.head != NULL || executor.tail != NULL) abort();\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "NULL");
   if (external) output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
   output.append("  if (cancelled) _z_stage1_task_storage->continuation_cancelled = true;\n");
   if (resultType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
+}
+
+// Before a worker's executor goes, the scopes made on it close. Their jobs
+// are waited for, or cancelled once the worker is cancelled, even while it
+// waits, or has failed. Its executor is still registered, so a cancellation
+// request wakes that wait.
+function appendWorkerScopesClose(
+  inout output: TextBuffer, in program: LoweredProgram, in taskName: String, in failed: String
+): void {
+  if (!programTracksExecutorScopes(program)) return;
+  output.append("  while (z_stage1_task_scope_close_next(&executor, cancelled || ");
+  if (failed.byteLength > 0) output.append(`${failed} || `);
+  output.append(`Z_${taskName}_is_cancellation_requested(_z_stage1_task_storage))) {}\n`);
+}
+
+function functionThrows(in program: LoweredProgram, in name: String): boolean {
+  for (const target of program.functions) {
+    if (target.name == name) return target.throwsError;
+  }
+  return false;
+}
+
+// A function that throws returns a Result, whose failure is what it threw.
+// One that returns a Result as its value has not failed: ask only where the
+// function throws.
+function resultFailureTest(in type: LoweredType, in value: String): String {
+  if (type.kind != LoweredTypeKind.enumType || !stringStartsWith(type.name, "__z_Result_")) return "";
+  return `${value}.tag == Z_${type.name}Tag_failure`;
 }
 
 // While an async worker drives its private executor, waking its task storage
@@ -25741,6 +26715,7 @@ function appendThreadYieldAwaitBody(
   const awaited = view declaration.expressions[awaitedIndex];
   const external = programUsesAsyncExternalCompletion(program);
   output.append("  Z_AsyncExecutor executor = {};\n");
+  if (programTracksExecutorScopes(program)) output.append("  executor.tracks_scopes = true;\n");
   if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "&executor");
   output.append(`  Z_AsyncInvocation invocation = Z_${awaited.value}_start(`);
@@ -25762,7 +26737,10 @@ function appendThreadYieldAwaitBody(
   }
   output.append("  if (!cancelled) {\n    if (invocation.failed != NULL && invocation.failed(invocation.task)) abort();\n    if (invocation.take_result != NULL) invocation.take_result(invocation.task, ");
   output.append(resultType.kind == LoweredTypeKind.voidType ? "NULL" : "&result");
-  output.append(");\n  }\n  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n  if (executor.head != NULL || executor.tail != NULL) abort();\n");
+  output.append(");\n  }\n  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n");
+  // A failure here has already aborted.
+  appendWorkerScopesClose(inout output, program, spawn.value, "");
+  output.append("  if (executor.head != NULL || executor.tail != NULL) abort();\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "NULL");
   if (external) output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
   output.append("  if (cancelled) _z_stage1_task_storage->continuation_cancelled = true;\n");
@@ -25774,6 +26752,15 @@ function appendThreadSpawnHelpers(
   in program: LoweredProgram
 ): void throws String {
   for (const declaration of program.functions) {
+    try appendOwnerThreadSpawnHelpers(inout output, program, declaration);
+  }
+}
+
+function appendOwnerThreadSpawnHelpers(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in declaration: LoweredFunction
+): void throws String {
     let expressionIndex: usize = 0;
     while (expressionIndex < declaration.expressions.length) {
       const expression = view declaration.expressions[expressionIndex];
@@ -26056,6 +27043,34 @@ function appendThreadSpawnHelpers(
         output.append("    if (!storage->continuation_cancelled) storage->result_live = true;\n");
       }
       output.append("  }\n");
+      // A main-isolated capture's reference goes back to the owner thread,
+      // so its last release, and its deinit, run there and never here.
+      captureLabel = 6;
+      while (captureLabel + 1 < expression.labels.length) {
+        const captureType = try loweredTypeForIdentity(program, expression.labels[captureLabel + 1]);
+        if (captureType.kind == LoweredTypeKind.functionType
+          && !threadSpawnOwnsCapture(declaration, expression, bodyChildCount, (captureLabel - 6) / 2)) {
+          output.append("  if (worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(`.release != NULL) Z_${taskName}_run_on_main(storage, worker_context->`);
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(".release, worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(".context);\n  worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(".release = NULL;\n");
+        }
+        for (const aggregate of program.structs) {
+          if (captureType.kind != LoweredTypeKind.classType || !aggregate.executorBound
+            || aggregate.name != captureType.name) continue;
+          output.append(`  Z_${taskName}_run_on_main(storage, Z_${captureType.name}_release_opaque, worker_context->`);
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(");\n  worker_context->");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append(" = NULL;\n");
+        }
+        captureLabel = captureLabel + 2;
+      }
       if (captureCount > 0) {
         output.append("  ");
         appendThreadSpawnHelperName(
@@ -26140,8 +27155,12 @@ function appendThreadSpawnHelpers(
           )) output.append(
             `  worker_context->_z_stage1_capture_live_${initializedCapture} = true;\n`
           );
+          // A function capture the worker does not own is a `@thread(main)`
+          // one, shared as a main-isolated class is.
           if (captureType.kind == LoweredTypeKind.classType
-            || captureType.kind == LoweredTypeKind.taskScopeType) {
+            || captureType.kind == LoweredTypeKind.taskScopeType
+            || (captureType.kind == LoweredTypeKind.functionType
+              && !threadSpawnOwnsCapture(declaration, expression, bodyChildCount, initializedCapture))) {
             output.append("  Z_");
             output.append(captureType.name);
             output.append("_retain(worker_context->");
@@ -26190,7 +27209,6 @@ function appendThreadSpawnHelpers(
       output.append("){ .storage = storage };\n}\n\n");
       expressionIndex = expressionIndex + 1;
     }
-  }
 }
 
 function appendMutexWithLockHelpers(
@@ -26423,19 +27441,31 @@ function appendObjCAutoreleasePoolSignature(
   while (captureLabel + 1 < expression.labels.length) {
     if (captureLabel > 4) output.append(", ");
     const captureType = try loweredTypeForIdentity(program, expression.labels[captureLabel + 1]);
-    // A placed block updates its `inout`/`move` captures in place; others are
-    // read-only. ARC needs an Objective-C reference's ownership spelled out.
+    // A placed block updates its `inout`/`move` captures in place, and a pool
+    // closure its assignable bindings; others are read-only. ARC needs an
+    // Objective-C reference's ownership spelled out.
     let mutable = false;
     for (const name of expression.placedMutableCaptures) {
       if (name == expression.labels[captureLabel]) mutable = true;
     }
     if (captureType.kind == LoweredTypeKind.foreignObjCType) {
       output.append(try cType(captureType));
-      output.append(" const __strong *");
+      output.append(mutable ? " __strong *" : " const __strong *");
     } else {
-      if (!mutable) output.append("const ");
-      output.append(try cType(captureType));
-      output.append(" *");
+      match (try placedReadOnlyHandleType(program, expression, (captureLabel - 4) / 2)) {
+        some(_) => {
+          output.append("const void *");
+          appendCBindingName(inout output, expression.labels[captureLabel]);
+          output.append("_z_address");
+          captureLabel = captureLabel + 2;
+          continue;
+        }
+        none => {
+          if (!mutable) output.append("const ");
+          output.append(try cType(captureType));
+          output.append(" *");
+        }
+      }
     }
     appendCBindingName(inout output, expression.labels[captureLabel]);
     captureLabel = captureLabel + 2;
@@ -26444,13 +27474,36 @@ function appendObjCAutoreleasePoolSignature(
   output.append(")");
 }
 
+// A read-only capture of a handle (a class or TaskScope pointer) is passed by
+// untyped address: the caller may hold the pointer as `T`, `T const`, or a
+// borrowed `const` pointee, and C converts none of those addresses to the
+// others. The helper reads it back as `T const *`, const on the pointer.
+function placedReadOnlyHandleType(
+  in program: LoweredProgram,
+  in expression: LoweredExpression,
+  capture: usize
+): Option<String> throws String {
+  const nameLabel = 4 + capture * 2;
+  if (nameLabel + 1 >= expression.labels.length) return Option<String>.none;
+  for (const name of expression.placedMutableCaptures) {
+    if (name == expression.labels[nameLabel]) return Option<String>.none;
+  }
+  const captureType = try loweredTypeForIdentity(program, expression.labels[nameLabel + 1]);
+  if (captureType.kind == LoweredTypeKind.foreignObjCType) return Option<String>.none;
+  const spelled = try cType(captureType);
+  if (spelled.byteLength == 0 || spelled.byteAt(spelled.byteLength - 1) != 42) return Option<String>.none;
+  return Option.some(spelled);
+}
+
 // Frames call placed-block helpers before their bodies are emitted.
-function appendPlacedBlockPrototypes(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+// Every objc.pool helper's declaration: placed blocks, callable helpers, and
+// class bodies come before the helpers.
+function appendObjCAutoreleasePoolPrototypes(inout output: TextBuffer, in program: LoweredProgram): void throws String {
   for (const declaration of program.functions) {
     let expressionIndex: usize = 0;
     while (expressionIndex < declaration.expressions.length) {
       const expression = view declaration.expressions[expressionIndex];
-      if (expression.kind == LoweredExpressionKind.objectiveCAutoreleasePool && expression.placedInline
+      if (expression.kind == LoweredExpressionKind.objectiveCAutoreleasePool
         && expression.labels.length >= 4 && expression.labels[3] == "lowered-block") {
         try appendObjCAutoreleasePoolSignature(inout output, program, declaration, expressionIndex);
         output.append(";\n");
@@ -26485,7 +27538,22 @@ function appendObjCAutoreleasePoolHelpers(
         expression.labels[0]
       );
       try appendObjCAutoreleasePoolSignature(inout output, program, declaration, expressionIndex);
-      output.append(expression.placedInline ? " {\n  {\n" : " {\n  @autoreleasepool {\n");
+      output.append(" {\n");
+      let handleCapture: usize = 0;
+      while (4 + handleCapture * 2 + 1 < expression.labels.length) {
+        match (try placedReadOnlyHandleType(program, expression, handleCapture)) {
+          some(handle) => {
+            output.append(`  ${handle} const *`);
+            appendCBindingName(inout output, expression.labels[4 + handleCapture * 2]);
+            output.append(` = (${handle} const *)`);
+            appendCBindingName(inout output, expression.labels[4 + handleCapture * 2]);
+            output.append("_z_address;\n");
+          }
+          none => {}
+        }
+        handleCapture = handleCapture + 1;
+      }
+      output.append(expression.placedInline ? "  {\n" : "  @autoreleasepool {\n");
       for (const root of expression.statements) {
         try appendStatement(inout output, declaration, root, 2);
       }
@@ -27331,6 +28399,13 @@ function collectCopyHelperType(
     && type.kind != LoweredTypeKind.structType
     && type.kind != LoweredTypeKind.enumType
   ) return;
+  // A class reference is shared, not cloned: it has no copy helper.
+  if (type.kind == LoweredTypeKind.structType) {
+    match (loweredStructIndex(program, type.name)) {
+      some(index) => if (program.structs[index].referenceType) return;
+      none => {}
+    }
+  }
   if (copyHelperTypePresent(types, type.name)) return;
   types.push(LoweredType({
     kind: type.kind,
@@ -27361,9 +28436,6 @@ function collectCopyHelperType(
   if (type.kind == LoweredTypeKind.structType) {
     match (loweredStructIndex(program, type.name)) {
       some(index) => {
-        if (program.structs[index].referenceType) {
-          throw `native copy emission cannot copy class ${type.name}`;
-        }
         for (const field of program.structs[index].fields) {
           try collectCopyHelperType(program, field.type, inout types);
         }
@@ -27439,6 +28511,43 @@ function programCopyHelperTypes(
   return types;
 }
 
+function loweredTypeCopiesByRetain(
+  in program: LoweredProgram,
+  in type: LoweredType
+): boolean {
+  if (
+    type.kind == LoweredTypeKind.classType
+    || type.kind == LoweredTypeKind.weakType
+    || type.kind == LoweredTypeKind.functionType
+  ) return true;
+  if (type.kind == LoweredTypeKind.channelEndpointType) {
+    const kind = channelIdentityKind(type.name);
+    return channelKindRetains(kind);
+  }
+  if (type.kind == LoweredTypeKind.foreignHandleType) {
+    for (const resource of program.foreignResources) {
+      if (resource.storageName == type.name) return resource.retainName.byteLength > 0;
+    }
+    return false;
+  }
+  if (type.kind == LoweredTypeKind.structType) {
+    return match (loweredStructIndex(program, type.name)) {
+      some(index) => program.structs[index].referenceType;
+      none => false;
+    };
+  }
+  if (type.kind == LoweredTypeKind.enumType) {
+    match (loweredEnumIndex(program, type.name)) {
+      some(index) => {
+        const retain = optionSharedPayloadRetain(program.enums[index]);
+        return retain.byteLength > 0;
+      }
+      none => {}
+    }
+  }
+  return false;
+}
+
 function appendCopiedValue(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -27447,6 +28556,22 @@ function appendCopiedValue(
 ): void throws String {
   if (type.kind == LoweredTypeKind.stringType) {
     output.append("z_string_copy(");
+    output.append(value);
+    output.append(")");
+    return;
+  }
+  // A shared value (a class, a Weak, a function value, a sending endpoint,
+  // an Option of one) is copied by retaining it.
+  if (loweredTypeCopiesByRetain(program, type)) {
+    output.append("Z_");
+    output.append(type.name);
+    output.append("_retain(");
+    output.append(value);
+    output.append(")");
+    return;
+  }
+  if (type.kind == LoweredTypeKind.foreignObjCType) {
+    output.append("z_stage1_objc_owned_copy(");
     output.append(value);
     output.append(")");
     return;
@@ -27659,6 +28784,15 @@ function appendCopyHelpers(
     output.append(" source);\n");
   }
   if (types.length > 0) output.append("\n");
+}
+
+// Bodies follow every ARC and shared-Option lifecycle prototype, since a
+// copy shares (retains) each shared value it reaches.
+function appendCopyHelperBodies(
+  inout output: TextBuffer,
+  in program: LoweredProgram
+): void throws String {
+  const types = try programCopyHelperTypes(program);
   for (const type of types) {
     try appendCopyHelper(inout output, program, type);
   }
@@ -28098,6 +29232,144 @@ function appendFunctionTypeLayout(
   output.append(";\n\n");
 }
 
+function functionValueAdapterName(in expression: LoweredExpression): String {
+  return `z_stage1_adapt_${expression.labels[0]}_${expression.value}`;
+}
+
+// A function that cannot fail, held where one that may is expected: the
+// adapter owns the source callable and returns each result as success. One
+// definition serves every conversion between the same two function types.
+// Async adapters use the executor's queue, so they follow its runtime.
+function appendFunctionValueAdapters(
+  inout output: TextBuffer, in program: LoweredProgram, asynchronous: boolean
+): void throws String {
+  let emitted = Array<String>();
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind != LoweredExpressionKind.functionValueAdapter || expression.labels.length != 1) continue;
+      const name = functionValueAdapterName(expression);
+      let seen = false;
+      for (const prior of emitted) {
+        if (prior == name) seen = true;
+      }
+      if (seen) continue;
+      try appendFunctionValueAdapter(inout output, program, expression.labels[0], expression.value, name, asynchronous);
+      emitted.push(name);
+    }
+  }
+}
+
+function appendFunctionValueAdapter(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in source: String,
+  in target: String,
+  in name: String,
+  asynchronous: boolean
+): void throws String {
+  let sourceResult = LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
+  let sourceFound = false;
+  for (const declaration of program.functionTypes) {
+    if (declaration.name != source) continue;
+    sourceFound = true;
+    sourceResult = copy declaration.returnType;
+  }
+  if (!sourceFound) throw `native function value adapter lost its source type ${source}`;
+  const sourceVoid = sourceResult.kind == LoweredTypeKind.voidType;
+  for (const declaration of program.functionTypes) {
+    if (declaration.name != target) continue;
+    if (declaration.asynchronous != asynchronous) return;
+    const returnType = try cType(declaration.returnType);
+    const success = `(${returnType}){ .tag = Z_${declaration.returnType.name}Tag_success`;
+    output.append(`typedef struct ${name}_box {\n  size_t _z_refcount;\n  Z_${source} inner;\n} ${name}_box;\n\n`);
+    output.append(`static void ${name}_retain(void *context) {\n  (void)__atomic_add_fetch(&((${name}_box *)context)->_z_refcount, 1, __ATOMIC_RELAXED);\n}\n\n`);
+    output.append(`static void ${name}_release(void *context) {\n  ${name}_box *adapter = (${name}_box *)context;\n`);
+    output.append("  if (__atomic_sub_fetch(&adapter->_z_refcount, 1, __ATOMIC_ACQ_REL) != 0) return;\n");
+    output.append(`  Z_${source}_deinit(&adapter->inner);\n  free(adapter);\n}\n\n`);
+    if (asynchronous) {
+      const startChild = `Z_${source}_start(((${name}_box *)context)->inner`;
+      try appendAsyncSuccessTask(inout output, program, sourceResult, declaration, name, startChild);
+    } else {
+      output.append(`static ${returnType} ${name}_call(void *context`);
+      for (const parameter of declaration.parameters) {
+        output.append(", ");
+        try appendCallableParameterDeclaration(inout output, parameter, parameter.name);
+      }
+      output.append(`) {\n  ${name}_box *adapter = (${name}_box *)context;\n  `);
+      if (sourceVoid) output.append(`Z_${source}_call(adapter->inner`);
+      else output.append(`return ${success}, .payload = { .success = Z_${source}_call(adapter->inner`);
+      for (const parameter of declaration.parameters) {
+        output.append(", ");
+        appendForwardedArgument(inout output, program, parameter);
+      }
+      if (sourceVoid) output.append(`);\n  return ${success} };\n}\n\n`);
+      else output.append(") } };\n}\n\n");
+    }
+    output.append(`static Z_${target} ${name}(Z_${source} inner) {\n  ${name}_box *adapter = (${name}_box *)malloc(sizeof(*adapter));\n`);
+    output.append("  if (adapter == NULL) abort();\n  adapter->_z_refcount = 1;\n  adapter->inner = inner;\n");
+    const entry = asynchronous ? "start" : "call";
+    output.append(`  return (Z_${target}){ .${entry} = ${name}_${entry}, .context = adapter, .retain = ${name}_retain, .release = ${name}_release };\n}\n\n`);
+    return;
+  }
+  throw `native function value adapter lost its target type ${target}`;
+}
+
+// `<name>_start`: starts an async function that cannot fail for a type that
+// may, as a task around the function's own invocation, which `startChild`
+// opens. Its first poll queues the child and its second reports what the child
+// did. The child keeps its arguments, result, and callable alive, so
+// cancelling or destroying this task only forwards.
+function appendAsyncSuccessTask(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in sourceResult: LoweredType,
+  in declaration: LoweredFunctionType,
+  in name: String,
+  in startChild: String
+): void throws String {
+  const returnType = try cType(declaration.returnType);
+  output.append(`typedef struct ${name}_task {\n  Z_AsyncTask task;\n  Z_AsyncInvocation child;\n} ${name}_task;\n\n`);
+  output.append(`static void ${name}_poll(Z_AsyncTask *task) {\n  Z_AsyncTask *child = ((${name}_task *)task)->child.task;\n`);
+  output.append("  if (!child->completed) {\n    if (child->waiter != NULL) abort();\n    child->waiter = task;\n");
+  // Cancelling a child that waits on a timer queues it.
+  output.append("    if (!child->queued) z_stage1_async_enqueue(task->executor, child);\n    return;\n  }\n");
+  output.append("  task->cancelled = child->cancelled;\n  task->completed = true;\n}\n\n");
+  output.append(`static void ${name}_cancel(Z_AsyncTask *task) {\n  z_stage1_async_request_cancel(((${name}_task *)task)->child.task);\n}\n\n`);
+  output.append(`static void ${name}_take_result(Z_AsyncTask *task, void *destination) {\n  const Z_AsyncInvocation invocation = ((${name}_task *)task)->child;\n`);
+  const sourceVoid = sourceResult.kind == LoweredTypeKind.voidType;
+  if (sourceVoid) output.append("  if (invocation.take_result != NULL) invocation.take_result(invocation.task, NULL);\n");
+  else {
+    const resultType = try cType(sourceResult);
+    appendInvocationResultTake(inout output, program, sourceResult, resultType);
+  }
+  // C++ results are constructed in the raw storage a caller gives.
+  if (yieldFrameHoldsCxx(program, declaration.returnType)) {
+    const moved = sourceVoid ? "" : yieldFrameMovedValue(program, sourceResult, "result");
+    output.append(`  ::new (destination) ${returnType}(${returnType}::make_success(${moved}));\n}\n\n`);
+  } else {
+    const payload = sourceVoid ? "" : ", .payload = { .success = result }";
+    output.append(`  *(${returnType} *)destination = (${returnType}){ .tag = Z_${declaration.returnType.name}Tag_success${payload} };\n}\n\n`);
+  }
+  output.append(`static void ${name}_destroy(Z_AsyncTask *task) {\n  ${name}_task *frame = (${name}_task *)task;\n`);
+  output.append("  z_stage1_async_remove_queued(task);\n  frame->child.task->waiter = NULL;\n  z_stage1_async_remove_queued(frame->child.task);\n");
+  output.append("  if (frame->child.destroy != NULL) frame->child.destroy(frame->child.task);\n");
+  output.append("  if (frame->child.release_context != NULL) frame->child.release_context(frame->child.callable_context);\n  free(frame);\n}\n\n");
+  output.append(`static Z_AsyncInvocation ${name}_start(void *context, Z_AsyncExecutor *executor`);
+  for (const parameter of declaration.parameters) {
+    output.append(", ");
+    try appendCallableParameterDeclaration(inout output, parameter, parameter.name);
+  }
+  output.append(`) {\n  ${name}_task *frame = (${name}_task *)calloc(1, sizeof(*frame));\n  if (frame == NULL) abort();\n`);
+  output.append(`  frame->child = ${startChild}, executor`);
+  for (const parameter of declaration.parameters) {
+    output.append(", ");
+    appendForwardedArgument(inout output, program, parameter);
+  }
+  output.append(`);\n  if (frame->child.task == NULL) abort();\n  frame->task.poll = ${name}_poll;\n  frame->task.request_cancel = ${name}_cancel;\n`);
+  output.append("  frame->task.executor = executor;\n  frame->task.completed = frame->child.task->completed;\n");
+  output.append(`  return (Z_AsyncInvocation){ .task = &frame->task, .take_result = ${name}_take_result, .destroy = ${name}_destroy };\n}\n\n`);
+}
+
 // A parameter forwarded to another call: a by-value C++ argument moves (it
 // may be move-only).
 function appendForwardedArgument(
@@ -28335,6 +29607,30 @@ function appendTraitRuntime(inout output: TextBuffer, in program: LoweredProgram
   }
 }
 
+// The C name of the method that answers a trait's requirement: of an overload
+// set, the member with the requirement's parameters.
+function requirementTarget(
+  in program: LoweredProgram,
+  in implementor: String,
+  in requirement: LoweredTraitRequirement
+): String {
+  const member = userMethodTarget(implementor, `${requirement.name}__O_`, "");
+  for (const candidate of program.functions) {
+    if (!candidate.overloadedTraitMethod || !stringStartsWith(candidate.name, member)
+      || candidate.parameters.length != requirement.parameters.length) continue;
+    let matches = true;
+    let index: usize = 0;
+    while (index < requirement.parameters.length) {
+      const declared = loweredTypeIdentity(candidate.parameters[index].type);
+      const required = loweredTypeIdentity(requirement.parameters[index].type);
+      if (declared != required || candidate.parameters[index].mode != requirement.parameters[index].mode) matches = false;
+      index = index + 1;
+    }
+    if (matches) return copy candidate.name;
+  }
+  return userMethodTarget(implementor, requirement.name, "");
+}
+
 function appendTraitImplementation(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -28359,7 +29655,7 @@ function appendTraitImplementation(
       continue;
     }
     const returnType = try cType(requirement.returnType);
-    const target = userMethodTarget(use.implementor, requirement.name, "");
+    const target = requirementTarget(program, use.implementor, requirement);
     const returns = requirement.returnType.kind == LoweredTypeKind.voidType ? "" : "return ";
     output.append(`static ${returnType} ${prefix}_${requirement.name}(${traitReceiverCType(requirement)}data`);
     try appendTraitParameterDeclarations(inout output, requirement);
@@ -28399,7 +29695,7 @@ function appendTraitAsyncThunk(
   in use: TraitImplementationUse,
   in prefix: String
 ): void throws String {
-  const target = userMethodTarget(use.implementor, requirement.name, "");
+  const target = requirementTarget(program, use.implementor, requirement);
   let frame = program.functions.length;
   let candidate: usize = 0;
   while (candidate < program.functions.length) {
@@ -28510,6 +29806,9 @@ function appendTypeDefinitions(
       output.append("  Z_AsyncTask *timer_next;\n");
     }
     output.append("  Z_AsyncExecutor *executor;\n");
+    // Runs once after the executor's last read of a completed task, so the
+    // task may release what owns its memory.
+    if (usesTaskScope) output.append("  void (*retire)(Z_AsyncTask *task);\n");
     output.append("};\n");
     output.append("struct Z_AsyncExecutor {\n");
     output.append("  Z_AsyncTask *head;\n");
@@ -28517,11 +29816,14 @@ function appendTypeDefinitions(
     if (usesAsyncDelay) output.append("  Z_AsyncTask *timers;\n");
     if (usesExternalCompletion) {
       output.append("  Z_AsyncTask *external_completions;\n");
-      output.append("#if defined(__APPLE__)\n  struct Z_AsyncHostWake *host_wake;\n#endif\n");
+      output.append(`#if ${hostWakePlatforms()}\n  struct Z_AsyncHostWake *host_wake;\n#endif\n`);
       output.append("  size_t active_external_callbacks;\n");
       if (usesExecutorHop) output.append("  Z_AsyncTask *posted_head;\n  Z_AsyncTask *posted_tail;\n  Z_AsyncTask *cancellations;\n");
       output.append("#if defined(_WIN32)\n  CRITICAL_SECTION external_mutex;\n  CONDITION_VARIABLE external_condition;\n#else\n  pthread_mutex_t external_mutex;\n  pthread_cond_t external_condition;\n#endif\n");
     }
+    // An executor on a worker's or a blocking wait's stack lists the scopes
+    // made on it, to close them before it goes.
+    if (usesTaskScope && usesExecutorHop) output.append("  bool tracks_scopes;\n  struct Z_TaskScope *scopes;\n  struct Z_TaskScope *scopes_tail;\n");
     output.append("};\n");
     output.append("typedef struct Z_AsyncInvocation {\n");
     output.append("  Z_AsyncTask *task;\n");
@@ -28533,7 +29835,7 @@ function appendTypeDefinitions(
     output.append("  void (*release_context)(void *context);\n");
     output.append("} Z_AsyncInvocation;\n\n");
     if (usesExternalCompletion) {
-      output.append("#if defined(__APPLE__)\ntypedef struct Z_AsyncHostWake Z_AsyncHostWake;\n#endif\n");
+      output.append(`#if ${hostWakePlatforms()}\ntypedef struct Z_AsyncHostWake Z_AsyncHostWake;\n#endif\n`);
       output.append("static void z_stage1_async_begin_external_completion(Z_AsyncTask *task);\n");
       output.append("static void z_stage1_async_report_external_completion(Z_AsyncTask *task);\n");
       output.append("static __attribute__((unused)) void z_stage1_async_wake_executor(Z_AsyncExecutor *executor);\n\n");
@@ -28551,13 +29853,23 @@ function appendTypeDefinitions(
     output.append("typedef struct Z_TaskScope Z_TaskScope;\n");
     output.append("typedef struct Z_TaskControl Z_TaskControl;\n");
     output.append("struct Z_TaskScope {\n");
-    output.append("  size_t refcount;\n");
+    // Owners are the program's handles; refcount also counts controls, host
+    // wakes, and runs of the scope's executor, which keep only its memory.
+    output.append("  size_t refcount;\n  size_t owners;\n  size_t polling;\n");
+    output.append("#if defined(_WIN32)\n  DWORD thread;\n#else\n  pthread_t thread;\n#endif\n");
     output.append("  Z_AsyncExecutor local_executor;\n");
     output.append("  Z_AsyncExecutor *executor;\n");
     output.append("#if defined(_WIN32)\n  CRITICAL_SECTION mutex;\n#else\n  pthread_mutex_t mutex;\n#endif\n");
-    output.append("  bool closing;\n  bool cancelling;\n  size_t pending;\n");
+    output.append("  bool closing;\n  bool cancelling;\n  bool outside_task;\n  size_t pending;\n");
     output.append("  Z_TaskScopeJoin *join_waiters;\n");
+    // `jobs` lists the jobs not yet retired, and retired ones another thread
+    // still pins: a finished job's memory goes with it, not with the scope.
     output.append("  Z_TaskScopeJob *jobs;\n  Z_TaskScopeJob *external_head;\n  Z_TaskScopeJob *external_tail;\n");
+    // A scope made on a listing executor stays on its list until it is freed
+    // or that executor closes it. The links change under that executor's
+    // external lock. `tracker` names it while listed, and `tracked` never
+    // changes.
+    if (usesExecutorHop) output.append("  Z_TaskScope *tracked_next;\n  Z_TaskScope *tracked_prev;\n  Z_AsyncExecutor *tracker;\n  bool tracked;\n");
     output.append("};\n");
     output.append("struct Z_TaskControl {\n");
     output.append("  size_t refcount;\n  Z_TaskScope *scope;\n  Z_TaskScopeJob *job;\n");
@@ -28567,7 +29879,9 @@ function appendTypeDefinitions(
     output.append("  Z_AsyncTask task;\n  Z_AsyncInvocation child;\n");
     output.append("  Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *);\n  void (*call)(void *);\n  void *context;\n  void (*release)(void *);\n");
     output.append("  Z_TaskScope *scope;\n  Z_TaskControl *control;\n");
-    output.append("  Z_TaskScopeJob *scope_next;\n  Z_TaskScopeJob *external_next;\n");
+    // The list links, `pins`, and `retired` change only under the scope's lock.
+    output.append("  Z_TaskScopeJob *scope_next;\n  Z_TaskScopeJob *scope_prev;\n  Z_TaskScopeJob *external_next;\n");
+    output.append("  size_t pins;\n  bool retired;\n");
     output.append("  uint8_t state;\n};\n\n");
     output.append("static void Z_TaskScope_deinit(Z_TaskScope **scope);\n");
     output.append("static void z_stage1_task_scope_wake_joiners(Z_TaskScope *scope);\n");
@@ -28592,7 +29906,7 @@ function appendTypeDefinitions(
   for (const aggregate of program.structs) {
     if (channelIdentityKind(aggregate.name) != "Closed") continue;
     const id = channelPayloadIdentity(aggregate.name);
-    output.append(channelHandleDefinitions(id));
+    output.append(channelHandleDefinitions(id, programUsesOneshotChannel(program, id)));
   }
   for (const mutexName of mutexNames) {
     output.append("typedef struct Z_");
@@ -28852,6 +30166,7 @@ function appendTypeDefinitions(
   for (const declaration of program.functionTypes) {
     try appendFunctionTypeHelpers(inout output, program, declaration);
   }
+  try appendFunctionValueAdapters(inout output, program, false);
   for (const declaration of program.maps) {
     const keyType = try cType(declaration.keyType);
     const valueType = try cType(declaration.valueType);
@@ -29351,20 +30666,23 @@ function appendMapRuntime(
   }
 }
 
-// The shared value (class, Weak, function value, or sending channel
-// endpoint) an `__z_Option_` enum holds, or "" for any other enum.
-function optionSharedPayloadName(in declaration: LoweredEnum): String {
+// The function that retains the shared value (class, Objective-C reference,
+// Weak, function value, or sending channel endpoint) an `__z_Option_` enum
+// holds, or "" for any other enum.
+function optionSharedPayloadRetain(in declaration: LoweredEnum): String {
   if (!stringStartsWith(declaration.name, "__z_Option_")) return "";
   for (const variant of declaration.variants) {
     if (variant.name != "some") continue;
     match (in variant.payload) {
       some(type) => {
+        // An Objective-C payload is held by a manual reference.
+        if (type.kind == LoweredTypeKind.foreignObjCType) return "z_stage1_objc_owned_copy";
         if (type.kind == LoweredTypeKind.classType
           || type.kind == LoweredTypeKind.weakType
-          || type.kind == LoweredTypeKind.functionType) return copy type.name;
+          || type.kind == LoweredTypeKind.functionType) return `Z_${type.name}_retain`;
         if (type.kind == LoweredTypeKind.channelEndpointType) {
           const kind = channelIdentityKind(type.name);
-          if (channelKindRetains(kind)) return copy type.name;
+          if (channelKindRetains(kind)) return `Z_${type.name}_retain`;
         }
       }
       none => {}
@@ -29861,19 +31179,6 @@ function programUsesStandardCall(
       ) return true;
     }
   }
-  for (const aggregate of program.structs) {
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        for (const expression of deinitializer.expressions) {
-          if (
-            expression.kind == LoweredExpressionKind.localValue
-            && expression.value == name
-          ) return true;
-        }
-      }
-      none => {}
-    }
-  }
   return false;
 }
 
@@ -30160,6 +31465,9 @@ function appendSystemStandardRuntime(
     program,
     "fs.createDirectories"
   );
+  const usesList = programUsesStandardCall(program, "fs.list");
+  const usesDelete = programUsesStandardCall(program, "fs.delete");
+  const usesDeleteTree = programUsesStandardCall(program, "fs.deleteTree");
   const usesRealPath = programUsesStandardCall(program, "fs.realPath");
   const usesProcessArgs = programUsesStandardCall(program, "process.args");
   const usesProcessExecutablePath = programUsesStandardCall(
@@ -30383,7 +31691,7 @@ function appendSystemStandardRuntime(
     output.append("#endif\n");
     output.append("}\n\n");
   }
-  if (usesCreateDirectories) {
+  if (usesCreateDirectories || usesDeleteTree) {
     output.append("static __attribute__((unused)) bool z_stage1_fs_is_path_separator(char value) {\n");
     output.append("#if defined(_WIN32)\n");
     output.append("  return value == '/' || value == '\\\\';\n");
@@ -30391,6 +31699,8 @@ function appendSystemStandardRuntime(
     output.append("  return value == '/';\n");
     output.append("#endif\n");
     output.append("}\n\n");
+  }
+  if (usesCreateDirectories) {
     output.append("static __attribute__((unused)) int z_stage1_fs_create_one_directory(const char *path) {\n");
     output.append("  if (path == NULL || path[0] == '\\0') return 0;\n");
     output.append("#if defined(_WIN32)\n");
@@ -30451,6 +31761,361 @@ function appendSystemStandardRuntime(
     output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
     output.append("}\n\n");
   }
+  if (usesList || usesDelete || usesDeleteTree) {
+    output.append(`#if defined(_WIN32)
+// Windows failures as errno codes, so every system reports the same messages.
+static __attribute__((unused)) int z_stage1_fs_windows_error(void) {
+  switch (GetLastError()) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: return ENOENT;
+    case ERROR_ACCESS_DENIED: return EACCES;
+    case ERROR_SHARING_VIOLATION: return EBUSY;
+    case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
+    case ERROR_DIRECTORY: return ENOTDIR;
+    case ERROR_INVALID_NAME: return EINVAL;
+    default: return EIO;
+  }
+}
+
+// The absolute path in UTF-16 without trailing separators, or NULL for an empty path.
+static __attribute__((unused)) wchar_t *z_stage1_fs_full_path(const Z_String *path) {
+  const int units = path->length > 0 ? MultiByteToWideChar(CP_UTF8, 0, path->data, (int)path->length, NULL, 0) : 0;
+  wchar_t *wide = (__typeof__(wide))malloc(((size_t)units + 1) * sizeof(wchar_t));
+  if (wide == NULL) abort();
+  if (units > 0) (void)MultiByteToWideChar(CP_UTF8, 0, path->data, (int)path->length, wide, units);
+  wide[units] = L'\\0';
+  const DWORD capacity = GetFullPathNameW(wide, 0, NULL, NULL);
+  wchar_t *full = NULL;
+  if (capacity > 0) {
+    full = (__typeof__(full))malloc((size_t)capacity * sizeof(wchar_t));
+    if (full == NULL) abort();
+    size_t length = GetFullPathNameW(wide, capacity, full, NULL);
+    while (length > 0 && full[length - 1] == L'\\\\') length -= 1;
+    full[length] = L'\\0';
+  }
+  free(wide);
+  return full;
+}
+
+static __attribute__((unused)) wchar_t *z_stage1_fs_join(const wchar_t *left, const wchar_t *right) {
+  const size_t left_length = wcslen(left);
+  const size_t right_length = wcslen(right);
+  wchar_t *joined = (__typeof__(joined))malloc((left_length + right_length + 1) * sizeof(wchar_t));
+  if (joined == NULL) abort();
+  memcpy(joined, left, left_length * sizeof(wchar_t));
+  memcpy(joined + left_length, right, (right_length + 1) * sizeof(wchar_t));
+  return joined;
+}
+
+// Replaces a full path with its \\\\?\\ form, which Windows does not limit to 260 characters.
+static __attribute__((unused)) wchar_t *z_stage1_fs_long_path(wchar_t *full) {
+  if (full == NULL) return NULL;
+  const bool share = full[0] == L'\\\\' && full[1] == L'\\\\';
+  if (share && (full[2] == L'?' || full[2] == L'.')) return full;
+  wchar_t *path = share ? z_stage1_fs_join(L"\\\\\\\\?\\\\UNC", full + 1) : z_stage1_fs_join(L"\\\\\\\\?\\\\", full);
+  free(full);
+  return path;
+}
+
+static __attribute__((unused)) bool z_stage1_fs_is_dot_entry(const wchar_t *name) {
+  return wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0;
+}
+#endif
+
+`);
+  }
+  if (usesList || usesDeleteTree) {
+    output.append(`// Appends the name of each entry and a null byte to names; returns an errno code.
+#if defined(_WIN32)
+static __attribute__((unused)) int z_stage1_fs_read_names(const wchar_t *directory, Z_String *names) {
+  wchar_t *pattern = z_stage1_fs_join(directory, L"\\\\*");
+  WIN32_FIND_DATAW entry;
+  HANDLE search = FindFirstFileW(pattern, &entry);
+  int code = search == INVALID_HANDLE_VALUE ? z_stage1_fs_windows_error() : 0;
+  // An empty drive has no entries at all, not even .; a missing directory is ERROR_PATH_NOT_FOUND.
+  if (code != 0 && GetLastError() == ERROR_FILE_NOT_FOUND) code = 0;
+  free(pattern);
+  if (search == INVALID_HANDLE_VALUE) return code;
+  do {
+    if (z_stage1_fs_is_dot_entry(entry.cFileName)) continue;
+    char name[MAX_PATH * 3];
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry.cFileName, -1, name, (int)sizeof(name), NULL, NULL);
+    if (length <= 0) code = EILSEQ;
+    else z_string_append_bytes(names, name, (size_t)length);
+  } while (code == 0 && FindNextFileW(search, &entry));
+  if (code == 0 && GetLastError() != ERROR_NO_MORE_FILES) code = z_stage1_fs_windows_error();
+  (void)FindClose(search);
+  return code;
+}
+#else
+static __attribute__((unused)) int z_stage1_fs_read_names(DIR *directory, Z_String *names) {
+  for (;;) {
+    errno = 0;
+    const struct dirent *entry = readdir(directory);
+    // A directory removed while it is read has no entries left.
+    if (entry == NULL) return errno == ENOENT ? 0 : errno;
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+    z_string_append_bytes(names, entry->d_name, strlen(entry->d_name) + 1);
+  }
+}
+#endif
+
+`);
+  }
+  if (usesList) {
+    output.append(`static __attribute__((unused)) int z_stage1_fs_compare_names(const void *left, const void *right) {
+  return strcmp(((const Z_String *)left)->data, ((const Z_String *)right)->data);
+}
+
+static __attribute__((unused)) Z___z_Result___z_Array_String_String z_stage1_fs_list(const Z_String *path) {
+  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) {
+    return (Z___z_Result___z_Array_String_String){ .tag = Z___z_Result___z_Array_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring("path contains an embedded null byte") } };
+  }
+  Z_String names = { NULL, 0, 0 };
+#if defined(_WIN32)
+  wchar_t *native_path = z_stage1_fs_long_path(z_stage1_fs_full_path(path));
+  int code = native_path != NULL ? z_stage1_fs_read_names(native_path, &names) : ENOENT;
+  free(native_path);
+#else
+  DIR *directory = opendir(path->data != NULL ? path->data : "");
+  int code = directory != NULL ? z_stage1_fs_read_names(directory, &names) : errno;
+  if (directory != NULL) (void)closedir(directory);
+#endif
+  if (code == 0 && names.length > 0 && !z_stage1_string_is_valid_utf8(names.data, names.length)) code = EILSEQ;
+  if (code != 0) {
+    Z_String_deinit(&names);
+    return (Z___z_Result___z_Array_String_String){ .tag = Z___z_Result___z_Array_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(code == EILSEQ ? "directory contains a name that is not valid UTF-8" : strerror(code)) } };
+  }
+  Z___z_Array_String result = { NULL, 0, 0 };
+  for (size_t index = 0; index < names.length; index += 1) result.length += names.data[index] == '\\0' ? 1 : 0;
+  if (result.length > 0) {
+    result.capacity = result.length;
+    result.data = (__typeof__(result.data))calloc(result.capacity, sizeof(Z_String));
+    if (result.data == NULL) abort();
+    Z_String *items = (Z_String *)result.data;
+    const char *name = names.data;
+    for (size_t index = 0; index < result.length; index += 1) {
+      items[index] = z_stage1_string_from_cstring(name);
+      name += items[index].length + 1;
+    }
+    qsort(items, result.length, sizeof(Z_String), z_stage1_fs_compare_names);
+  }
+  Z_String_deinit(&names);
+  return (Z___z_Result___z_Array_String_String){ .tag = Z___z_Result___z_Array_String_StringTag_success, .payload = { .success = result } };
+}
+
+`);
+  }
+  if (usesDelete || usesDeleteTree) {
+    output.append(`#if defined(_WIN32)
+// Deletes path and, down to levels below it, what it contains. A link or
+// other reparse point is removed itself and never entered.
+// shortcut: works by path, so a directory that another process swaps for a link just before it is read is followed; walk by handle if that matters.
+static __attribute__((unused)) int z_stage1_fs_delete_path(const wchar_t *path, DWORD attributes, unsigned levels) {
+  if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return DeleteFileW(path) ? 0 : z_stage1_fs_windows_error();
+  if (levels > 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+    wchar_t *prefix = z_stage1_fs_join(path, L"\\\\");
+    wchar_t *pattern = z_stage1_fs_join(prefix, L"*");
+    WIN32_FIND_DATAW entry;
+    HANDLE search = FindFirstFileW(pattern, &entry);
+    int code = search == INVALID_HANDLE_VALUE ? z_stage1_fs_windows_error() : 0;
+    if (search != INVALID_HANDLE_VALUE) {
+      do {
+        if (z_stage1_fs_is_dot_entry(entry.cFileName)) continue;
+        wchar_t *child = z_stage1_fs_join(prefix, entry.cFileName);
+        code = z_stage1_fs_delete_path(child, entry.dwFileAttributes, levels - 1);
+        free(child);
+        if (code == ENOENT) code = 0;
+      } while (code == 0 && FindNextFileW(search, &entry));
+      if (code == 0 && GetLastError() != ERROR_NO_MORE_FILES) code = z_stage1_fs_windows_error();
+      (void)FindClose(search);
+    }
+    free(pattern);
+    free(prefix);
+    if (code != 0) return code;
+  }
+  return RemoveDirectoryW(path) ? 0 : z_stage1_fs_windows_error();
+}
+
+// Deletes what a full path names, and frees the path.
+static __attribute__((unused)) int z_stage1_fs_delete_full_path(wchar_t *full, unsigned levels) {
+  wchar_t *path = z_stage1_fs_long_path(full);
+  if (path == NULL) return ENOENT;
+  const DWORD attributes = GetFileAttributesW(path);
+  const int code = attributes == INVALID_FILE_ATTRIBUTES ? z_stage1_fs_windows_error() : z_stage1_fs_delete_path(path, attributes, levels);
+  free(path);
+  return code;
+}
+#else
+// A copy without trailing separators: link/ would name the link's target.
+static __attribute__((unused)) char *z_stage1_fs_trimmed_path(const Z_String *path) {
+  size_t length = path->length;
+  while (length > 1 && path->data[length - 1] == '/') length -= 1;
+  char *trimmed = strndup(path->data != NULL ? path->data : "", length);
+  if (trimmed == NULL) abort();
+  return trimmed;
+}
+#endif
+
+`);
+  }
+  if (usesDelete) {
+    output.append(`static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete(const Z_String *path) {
+  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) {
+    return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring("path contains an embedded null byte") } };
+  }
+#if defined(_WIN32)
+  const int code = z_stage1_fs_delete_full_path(z_stage1_fs_full_path(path), 0);
+#else
+  char *native_path = z_stage1_fs_trimmed_path(path);
+  const int code = remove(native_path) == 0 ? 0 : errno;
+  free(native_path);
+#endif
+  if (code != 0 && code != ENOENT && code != ENOTDIR) {
+    return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(code)) } };
+  }
+  return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_success, .payload = { .success = code == 0 } };
+}
+
+`);
+  }
+  if (usesDeleteTree) {
+    output.append(`// Whether the last name in a path is . or .., which rmdir refuses only after the contents are gone.
+static __attribute__((unused)) bool z_stage1_fs_ends_in_dots(const Z_String *path) {
+  size_t end = path->length;
+  while (end > 0 && z_stage1_fs_is_path_separator(path->data[end - 1])) end -= 1;
+  size_t start = end;
+  while (start > 0 && !z_stage1_fs_is_path_separator(path->data[start - 1])) start -= 1;
+#if defined(_WIN32)
+  // Windows drops trailing dots and spaces, so "..." and " " name the directory before them too.
+  for (size_t index = start; index < end; index += 1) {
+    if (path->data[index] != '.' && path->data[index] != ' ') return false;
+  }
+  return end > start;
+#else
+  return (end - start == 1 || (end - start == 2 && path->data[start] == '.')) && path->data[end - 1] == '.';
+#endif
+}
+
+// Whether a directory is the root of a filesystem, however its path was
+// spelled: 1, 0, or -1 with an error. Deletes nothing, so it can be tested
+// alone. Not inlined, to keep its buffers out of the recursion's stack frames.
+#if defined(_WIN32)
+static __attribute__((unused, noinline)) int z_stage1_fs_is_root(const wchar_t *full) {
+  const size_t length = wcslen(full);
+  if (length > 0 && full[length - 1] == L':') return 1;
+  wchar_t *volume = (__typeof__(volume))malloc((length + MAX_PATH) * sizeof(wchar_t));
+  if (volume == NULL) abort();
+  int root = -1;
+  if (GetVolumePathNameW(full, volume, (DWORD)(length + MAX_PATH))) {
+    size_t volume_length = wcslen(volume);
+    while (volume_length > 0 && volume[volume_length - 1] == L'\\\\') volume_length -= 1;
+    root = volume_length >= length ? 1 : 0;
+  }
+  free(volume);
+  return root;
+}
+#else
+static __attribute__((unused, noinline)) int z_stage1_fs_is_root(int directory) {
+  struct stat here;
+  struct stat above;
+  if (fstat(directory, &here) != 0 || fstatat(directory, "..", &above, 0) != 0) return -1;
+  // / is its own parent; any other root is mounted inside another filesystem.
+  if (here.st_ino == above.st_ino || here.st_dev != above.st_dev) return 1;
+#if defined(__APPLE__)
+  // macOS gives its system and data volumes one device number, but not one filesystem id.
+  struct statfs volume;
+  struct statfs volume_above;
+  const int parent = openat(directory, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parent < 0) return -1;
+  const bool known = fstatfs(directory, &volume) == 0 && fstatfs(parent, &volume_above) == 0;
+  (void)close(parent);
+  if (!known) return -1;
+  if (memcmp(&volume.f_fsid, &volume_above.f_fsid, sizeof(volume.f_fsid)) != 0) return 1;
+#endif
+  return 0;
+}
+
+// Deletes the entry name of an open directory and, down to levels below
+// it, what it contains. Every step is relative to an open directory and
+// refuses a link, so nothing another process swaps in leads out of the tree.
+// Returns an errno code: ENOENT when nothing was there, EXDEV for the root of
+// a filesystem, before anything in it is deleted.
+// shortcut: keeps one descriptor open per level, so a tree deeper than levels or than the process may open files fails; climb back through a checked .. if that matters.
+static __attribute__((unused)) int z_stage1_fs_delete_entry(int parent, const char *name, unsigned levels) {
+  struct stat entry;
+  if (fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) != 0) return errno;
+  if (!S_ISDIR(entry.st_mode)) return unlinkat(parent, name, 0) == 0 ? 0 : errno;
+  if (levels > 0) {
+    const int descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (descriptor < 0) return errno;
+    const int root = z_stage1_fs_is_root(descriptor);
+    DIR *directory = root == 0 ? fdopendir(descriptor) : NULL;
+    if (directory == NULL) {
+      const int failure = root > 0 ? EXDEV : errno;
+      (void)close(descriptor);
+      return failure;
+    }
+    // Names are read before any is deleted: deleting can make readdir skip entries.
+    Z_String names = { NULL, 0, 0 };
+    int code = z_stage1_fs_read_names(directory, &names);
+    for (size_t next = 0; code == 0 && next < names.length; next += strlen(names.data + next) + 1) {
+      code = z_stage1_fs_delete_entry(descriptor, names.data + next, levels - 1);
+      // Another process removed it first.
+      if (code == ENOENT) code = 0;
+    }
+    Z_String_deinit(&names);
+    (void)closedir(directory);
+    if (code != 0) return code;
+  }
+  return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? 0 : errno;
+}
+#endif
+
+static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tree(const Z_String *path) {
+  const char *refusal = NULL;
+  int code = 0;
+  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) {
+    refusal = "path contains an embedded null byte";
+  } else if (path->length == 0) {
+    refusal = "path cannot be empty";
+  } else if (z_stage1_fs_ends_in_dots(path)) {
+    refusal = "path cannot end in . or ..";
+  } else {
+#if defined(_WIN32)
+    wchar_t *full = z_stage1_fs_full_path(path);
+    const int root = full != NULL ? z_stage1_fs_is_root(full) : 0;
+    if (root == 0) {
+      code = z_stage1_fs_delete_full_path(full, 512);
+    } else {
+      code = root > 0 ? EXDEV : z_stage1_fs_windows_error();
+      free(full);
+    }
+#else
+    char *native_path = z_stage1_fs_trimmed_path(path);
+    char *slash = strrchr(native_path, '/');
+    const char *above = slash == NULL ? "." : slash == native_path ? "/" : native_path;
+    const char *name = slash == NULL ? native_path : slash[1] == '\\0' ? "." : slash + 1;
+    if (slash != NULL) *slash = '\\0';
+    const int parent = open(above, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent >= 0) {
+      code = z_stage1_fs_delete_entry(parent, name, 512);
+      (void)close(parent);
+    } else {
+      code = errno == ENOTDIR ? ENOENT : errno;
+    }
+    free(native_path);
+#endif
+    if (code == EXDEV) refusal = "cannot delete the root of a filesystem";
+  }
+  if (refusal != NULL || (code != 0 && code != ENOENT)) {
+    return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(refusal != NULL ? refusal : strerror(code)) } };
+  }
+  return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_success, .payload = { .success = code == 0 } };
+}
+
+`);
+  }
   if (usesRealPath) {
     output.append("static __attribute__((unused)) Z___z_Result_String_String z_stage1_fs_real_path(const Z_String *path) {\n");
     output.append("  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) {\n");
@@ -30491,22 +32156,22 @@ function appendSystemStandardRuntime(
     output.append("#if defined(_WIN32)\n");
     output.append("  DWORD capacity = 256;\n");
     output.append("  wchar_t *wide = NULL;\n");
-    output.append("  DWORD length = 0;\n");
+    output.append("  DWORD wide_length = 0;\n");
     output.append("  for (;;) {\n");
     output.append("    wide = (__typeof__(wide))malloc((size_t)capacity * sizeof(wchar_t));\n");
     output.append("    if (wide == NULL) abort();\n");
-    output.append("    length = GetModuleFileNameW(NULL, wide, capacity);\n");
-    output.append("    if (length == 0) { free(wide); return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"could not locate the current executable\") } }; }\n");
-    output.append("    if (length < capacity) break;\n");
+    output.append("    wide_length = GetModuleFileNameW(NULL, wide, capacity);\n");
+    output.append("    if (wide_length == 0) { free(wide); return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"could not locate the current executable\") } }; }\n");
+    output.append("    if (wide_length < capacity) break;\n");
     output.append("    free(wide); wide = NULL;\n");
     output.append("    if (capacity > UINT32_MAX / 2) abort();\n");
     output.append("    capacity *= 2;\n");
     output.append("  }\n");
-    output.append("  const int utf8_length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)length, NULL, 0, NULL, NULL);\n");
+    output.append("  const int utf8_length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)wide_length, NULL, 0, NULL, NULL);\n");
     output.append("  if (utf8_length <= 0) { free(wide); return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"the current executable path is not valid UTF-8\") } }; }\n");
     output.append("  resolved = (__typeof__(resolved))malloc((size_t)utf8_length + 1);\n");
     output.append("  if (resolved == NULL) abort();\n");
-    output.append("  (void)WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)length, resolved, utf8_length, NULL, NULL);\n");
+    output.append("  (void)WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)wide_length, resolved, utf8_length, NULL, NULL);\n");
     output.append("  resolved[utf8_length] = '\\0';\n");
     output.append("  free(wide);\n");
     output.append("#elif defined(__APPLE__)\n");
@@ -30621,6 +32286,40 @@ function appendSystemStandardRuntime(
   }
   if (usesConsoleDebug) {
     output.append("static __attribute__((unused)) void z_stage1_console_debug(const Z_String *value) { z_stage1_console_emit(value, stderr, true); }\n\n");
+  }
+  // Reads take what one OS read returns, so a pipe never waits for a full
+  // buffer. Windows streams are switched to binary so bytes pass unchanged.
+  if (programUsesStandardCall(program, "io.stdin.read")) {
+    output.append("static __attribute__((unused)) Z___z_Result_usize_String z_stage1_io_stdin_read(Z___z_Array_u8 *buffer) {\n");
+    output.append("  const size_t capacity = buffer != NULL ? buffer->length : 0;\n");
+    output.append("  if (capacity == 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = 0 } };\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)_setmode(_fileno(stdin), _O_BINARY);\n");
+    output.append("  const int count = _read(_fileno(stdin), buffer->data, capacity > 0x7fffffff ? 0x7fffffffu : (unsigned int)capacity);\n");
+    output.append("#else\n");
+    output.append("  ssize_t count;\n");
+    output.append("  do { count = read(STDIN_FILENO, buffer->data, capacity); } while (count < 0 && errno == EINTR);\n");
+    output.append("#endif\n");
+    output.append("  if (count < 0) return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_usize_String){ .tag = Z___z_Result_usize_StringTag_success, .payload = { .success = (size_t)count } };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.write")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_write(const Z___z_Array_u8 *bytes) {\n");
+    output.append("  const size_t length = bytes != NULL ? bytes->length : 0;\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)fflush(stdout);\n");
+    output.append("  (void)_setmode(_fileno(stdout), _O_BINARY);\n");
+    output.append("#endif\n");
+    output.append("  if (length > 0 && fwrite(bytes->data, 1, length, stdout) != length) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "io.stdout.flush")) {
+    output.append("static __attribute__((unused)) Z___z_Result_void_String z_stage1_io_stdout_flush(void) {\n");
+    output.append("  if (fflush(stdout) != 0) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
+    output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
+    output.append("}\n\n");
   }
   if (usesSleep) {
     output.append("static __attribute__((unused)) void z_stage1_sleep(size_t milliseconds) {\n#if defined(_WIN32)\n  while (milliseconds > UINT32_MAX) { Sleep(UINT32_MAX); milliseconds -= UINT32_MAX; }\n  Sleep((DWORD)milliseconds);\n#else\n  struct timespec remaining = { .tv_sec = (time_t)(milliseconds / 1000), .tv_nsec = (long)((milliseconds % 1000) * 1000000) };\n  while (nanosleep(&remaining, &remaining) == -1) { if (errno != EINTR) abort(); }\n#endif\n}\n\n");
@@ -31303,15 +33002,20 @@ function appendObjCProtocolAdapter(
 
 // One objc.bind call: an adapter per distinct owner, each property set to
 // its owner's adapter, and the binding that retains the object and adapters.
-function appendObjCBinding(inout output: TextBuffer, in binding: LoweredObjCBinding): void {
+function appendObjCBindingSignature(inout output: TextBuffer, in binding: LoweredObjCBinding): void {
   output.append(`static ZObjCBinding *${binding.helperName}(${binding.objectNativeType} *object`);
   let owner: usize = 0;
   while (owner < binding.ownerTypes.length) {
     output.append(`, Z_${binding.ownerTypes[owner]} *owner${owner}`);
     owner = owner + 1;
   }
-  output.append(") {\n");
-  owner = 0;
+  output.append(")");
+}
+
+function appendObjCBinding(inout output: TextBuffer, in binding: LoweredObjCBinding): void {
+  appendObjCBindingSignature(inout output, binding);
+  output.append(" {\n");
+  let owner: usize = 0;
   while (owner < binding.adapterNames.length) {
     const adapter = view binding.adapterNames[owner];
     output.append(`  ${adapter} *adapter${owner} = [[${adapter} alloc] initWithOwner:owner${owner}];\n`);
@@ -31332,7 +33036,7 @@ function appendObjCBinding(inout output: TextBuffer, in binding: LoweredObjCBind
   output.append("]];\n}\n\n");
 }
 
-function appendObjCAdapterFactory(
+function appendObjCAdapterFactorySignature(
   inout output: TextBuffer,
   in factory: LoweredObjCAdapterFactory
 ): void {
@@ -31342,7 +33046,15 @@ function appendObjCAdapterFactory(
   output.append(factory.helperName);
   output.append("(Z_");
   output.append(factory.ownerType);
-  output.append(" *owner) {\n  return [[");
+  output.append(" *owner)");
+}
+
+function appendObjCAdapterFactory(
+  inout output: TextBuffer,
+  in factory: LoweredObjCAdapterFactory
+): void {
+  appendObjCAdapterFactorySignature(inout output, factory);
+  output.append(" {\n  return [[");
   output.append(factory.adapterName);
   output.append(" alloc] initWithOwner:owner];\n}\n\n");
 }
@@ -31352,6 +33064,32 @@ function containsUsize(in values: Array<usize>, candidate: usize): boolean {
     if (value == candidate) return true;
   }
   return false;
+}
+
+function appendObjCRegistrationSignature(
+  inout output: TextBuffer,
+  in registration: LoweredObjCRegistration
+): void {
+  output.append("static ZObjCRegistration *");
+  output.append(registration.helperName);
+  output.append("(");
+  output.append(registration.receiverNativeType);
+  output.append(" *object");
+  let addIndex: usize = 0;
+  while (addIndex < registration.addParameterNativeTypes.length) {
+    output.append(", ");
+    if (addIndex == registration.handlerParameter) {
+      output.append("Z_");
+      output.append(registration.ownerType);
+      output.append(" *owner");
+    } else {
+      output.append(registration.addParameterNativeTypes[addIndex]);
+      output.append(" argument_");
+      output.append(`${addIndex}`);
+    }
+    addIndex = addIndex + 1;
+  }
+  output.append(")");
 }
 
 function appendObjCRegistration(
@@ -31459,26 +33197,9 @@ function appendObjCRegistration(
     registration.removeSelector,
     removeArguments
   );
-  output.append(";\n}\n@end\n\nstatic ZObjCRegistration *");
-  output.append(registration.helperName);
-  output.append("(");
-  output.append(registration.receiverNativeType);
-  output.append(" *object");
-  addIndex = 0;
-  while (addIndex < registration.addParameterNativeTypes.length) {
-    output.append(", ");
-    if (addIndex == registration.handlerParameter) {
-      output.append("Z_");
-      output.append(registration.ownerType);
-      output.append(" *owner");
-    } else {
-      output.append(registration.addParameterNativeTypes[addIndex]);
-      output.append(" argument_");
-      output.append(`${addIndex}`);
-    }
-    addIndex = addIndex + 1;
-  }
-  output.append(") {\n  return [[");
+  output.append(";\n}\n@end\n\n");
+  appendObjCRegistrationSignature(inout output, registration);
+  output.append(" {\n  return [[");
   output.append(className);
   output.append(" alloc] initWithObject:object owner:owner");
   addIndex = 0;
@@ -31553,21 +33274,32 @@ function programUsesObjectiveCAsyncCompletion(
   return false;
 }
 
-// A main-executor hop: an awaited child started on another executor.
+// Executors on a stack list the scopes made on them only where a scope can
+// be given work: without hops nothing schedules, and an empty scope never
+// reaches its executor.
+function programTracksExecutorScopes(in program: LoweredProgram): boolean {
+  return programUsesTaskScope(program) && programUsesExecutorHop(program);
+}
+
+// A main-executor hop: an awaited child started on another executor, or work
+// scheduled on thread.main that a scope off main may poll.
 function programUsesExecutorHop(in program: LoweredProgram): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (expression.placedExecutor.byteLength > 0) return true;
+      if (expression.kind == LoweredExpressionKind.taskScopeSchedule) return true;
     }
   }
-  return false;
+  // A host loop that drives main needs the main executor to exist.
+  return programUsesStandardCall(program, "thread.drainMain")
+    || programUsesStandardCall(program, "thread.mainWakeDescriptor");
 }
 
 // Completions that arrive from another thread: Objective-C callbacks, worker
-// joins, and hopped children.
+// joins, hopped children, and channel receives.
 function programUsesAsyncExternalCompletion(in program: LoweredProgram): boolean {
   return programUsesObjectiveCAsyncCompletion(program) || programUsesAsyncThreadAwait(program)
-    || programUsesExecutorHop(program);
+    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "");
 }
 
 function programUsesAsyncThreadAwait(
@@ -31710,6 +33442,10 @@ function emitLoweredC(
     program,
     "fs.createDirectories"
   );
+  const usesList = programUsesStandardCall(program, "fs.list");
+  const usesDelete = programUsesStandardCall(program, "fs.delete");
+  const usesDeleteTree = programUsesStandardCall(program, "fs.deleteTree");
+  const usesListOrDelete = usesList || usesDelete || usesDeleteTree;
   const usesRealPath = programUsesStandardCall(program, "fs.realPath");
   const usesProcessRun = programUsesStandardCall(program, "process.run");
   const usesProcessExecutablePath = programUsesStandardCall(
@@ -31761,8 +33497,13 @@ function emitLoweredC(
       ) usesObjectiveCDataBorrow = true;
     }
   }
+  const usesStandardStreams =
+    programUsesStandardCall(program, "io.stdin.read")
+    || programUsesStandardCall(program, "io.stdout.write")
+    || programUsesStandardCall(program, "io.stdout.flush");
   let usesCStringConversion =
-    usesLock
+    usesStandardStreams
+    || usesLock
     || usesReadBytes
     || usesReadText
     || usesWriteText
@@ -31771,6 +33512,7 @@ function emitLoweredC(
     || usesExists
     || usesIsDirectory
     || usesCreateDirectories
+    || usesListOrDelete
     || usesRealPath
     || usesProcessArguments
     || usesProcessRun
@@ -31787,12 +33529,14 @@ function emitLoweredC(
   if (
     usesRealPath
     || usesCreateDirectories
+    || usesListOrDelete
     || usesProcessExecutablePath
     || usesSleep
     || usesMainDelay
     || programUsesDerivedJson(program)
   ) {
-    output.append("#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    // Defining _POSIX_C_SOURCE turns off glibc's default set, which declares realpath.
+    output.append("#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#if !defined(_DEFAULT_SOURCE)\n#define _DEFAULT_SOURCE 1\n#endif\n#endif\n");
   }
   output.append("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
   if (programUsesCxxMoves(program)) {
@@ -31831,6 +33575,7 @@ function emitLoweredC(
     || usesWriteBytes
     || usesReplace
     || usesCreateDirectories
+    || usesListOrDelete
     || usesRealPath
     || usesProcessExecutablePath
     || usesProcessRun
@@ -31863,14 +33608,22 @@ function emitLoweredC(
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n");
   }
   if (usesTaskScope || usesObjectiveCAsyncCompletion || programUsesAsyncThreadAwait(program)
-    || programUsesExecutorHop(program)) {
+    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "")) {
     output.append("#if defined(__APPLE__)\n#include <dispatch/dispatch.h>\n#endif\n");
   }
   if (usesSleep || usesMainDelay) {
     output.append("#include <time.h>\n");
   }
+  if (programWaitsInMainRunLoop(program)) {
+    // The object file asks the linker for CoreFoundation, so a hand-linked
+    // program or a static library's consumer needs no framework flag.
+    output.append("#if defined(__APPLE__)\n#include <CoreFoundation/CoreFoundation.h>\n#include <pthread.h>\n__asm__(\".linker_option \\\"-framework\\\", \\\"CoreFoundation\\\"\");\n#endif\n");
+  }
   if (usesReplace) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#endif\n");
+  }
+  if (usesListOrDelete) {
+    output.append("#if defined(_WIN32)\n#include <windows.h>\n#else\n#include <dirent.h>\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif\n#if defined(__APPLE__)\n#include <sys/param.h>\n#include <sys/mount.h>\n#endif\n");
   }
   if (usesProcessExecutablePath) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#elif defined(__APPLE__)\n#include <mach-o/dyld.h>\n#endif\n");
@@ -31880,6 +33633,9 @@ function emitLoweredC(
   }
   if (usesCreateDirectories) {
     output.append("#if defined(_WIN32)\n#include <direct.h>\n#endif\n");
+  }
+  if (usesStandardStreams) {
+    output.append("#include <errno.h>\n#if defined(_WIN32)\n#include <fcntl.h>\n#include <io.h>\n#else\n#include <unistd.h>\n#endif\n");
   }
   output.append("\n");
   if (usesTaskScope) appendAsyncNativeEntrySupport(inout output);
@@ -32516,6 +34272,17 @@ function emitLoweredC(
     output.append("  ");
     output.append(resource.releaseName);
     output.append("(*self);\n}\n\n");
+    if (resource.retainName.byteLength == 0) continue;
+    // A shared handle: a copy takes a reference, and a borrowed result takes
+    // one with the type's sink (a floating reference becomes Z's own).
+    let acquireName = resource.sinkName.copyBytes(0, resource.sinkName.byteLength);
+    if (acquireName.byteLength == 0) {
+      acquireName = resource.retainName.copyBytes(0, resource.retainName.byteLength);
+    }
+    output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_retain(${resource.storageName} value) {\n`);
+    output.append(`  if (value != NULL) (void)${resource.retainName}(value);\n  return value;\n}\n\n`);
+    output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_acquire(${resource.storageName} value) {\n`);
+    output.append(`  if (value != NULL) (void)${acquireName}(value);\n  return value;\n}\n\n`);
   }
   for (const declaration of program.fixedArrays) {
     if (!loweredTypeNeedsDeinit(program, declaration.elementType)) continue;
@@ -32534,6 +34301,25 @@ function emitLoweredC(
       output.append(" *self);\n");
     }
   }
+  // Generic classes can be emitted before an ordinary ARC class stored in one
+  // of their fields, and trait values drop class implementors. Declare every
+  // ARC lifecycle helper before any constructor, finalizer or trait runtime
+  // body so aggregate order never becomes C declaration order.
+  for (const aggregate of program.structs) {
+    if (!aggregate.referenceType) continue;
+    output.append("static inline __attribute__((unused)) Z_");
+    output.append(aggregate.name);
+    output.append(" *Z_");
+    output.append(aggregate.name);
+    output.append("_retain(const Z_");
+    output.append(aggregate.name);
+    output.append(" *borrowed);\n");
+    output.append("static __attribute__((unused)) void Z_");
+    output.append(aggregate.name);
+    output.append("_release(Z_");
+    output.append(aggregate.name);
+    output.append(" *self);\n");
+  }
   for (const declaration of program.enums) {
     if (declaration.needsDeinit) {
       output.append("static __attribute__((unused)) void Z_");
@@ -32542,8 +34328,8 @@ function emitLoweredC(
       output.append(declaration.name);
       output.append(" *self);\n");
     }
-    const sharedPayload = optionSharedPayloadName(declaration);
-    if (sharedPayload.byteLength > 0) {
+    const sharedPayloadRetain = optionSharedPayloadRetain(declaration);
+    if (sharedPayloadRetain.byteLength > 0) {
       output.append(`static inline __attribute__((unused)) Z_${declaration.name} Z_${declaration.name}_retain(Z_${declaration.name} value);\n`);
     }
   }
@@ -32630,6 +34416,8 @@ function emitLoweredC(
   // in the generated translation unit. Make every Z callable visible first
   // so constructor bodies can use the same direct calls as ordinary code.
   for (const declaration of program.functions) {
+    // A class's constructor and deinit are emitted with the class, from structs.
+    if (declaration.classBody) continue;
     if (declaration.nativeObjCClass.byteLength > 0 && declaration.compilerIntrinsic != "objcZMethod") continue;
     try appendFunctionSignature(
       inout output,
@@ -32639,14 +34427,36 @@ function emitLoweredC(
     output.append(";\n");
   }
   if (program.functions.length > 0) output.append("\n");
+  // Constructor bodies can also call objc.adapt, objc.bind, and objc.register
+  // helpers, which are defined after the protocol adapters they allocate.
+  if (program.objectiveCRegistrations.length > 0) output.append("@class ZObjCRegistration;\n");
+  if (program.objectiveCBindings.length > 0) output.append("@class ZObjCBinding;\n");
+  for (const factory of program.objectiveCAdapterFactories) {
+    appendObjCAdapterFactorySignature(inout output, factory);
+    output.append(";\n");
+  }
+  for (const registration of program.objectiveCRegistrations) {
+    appendObjCRegistrationSignature(inout output, registration);
+    output.append(";\n");
+  }
+  for (const binding of program.objectiveCBindings) {
+    appendObjCBindingSignature(inout output, binding);
+    output.append(";\n");
+  }
   // Initializers contain callable values too, but are emitted in
   // the class runtime before ordinary function bodies and callable helpers.
   try appendCallableEnvironmentTypes(inout output, program);
   try appendCallableValuePrototypes(inout output, program);
+  // So may their workers: a class's deinit and constructor spawn them too.
+  try appendThreadSpawnPrototypes(inout output, program);
   try appendMutexWithLockHelpers(inout output, program, true);
+  try appendObjCBlockArgumentHelpers(inout output, program, true);
+  try appendObjCAutoreleasePoolPrototypes(inout output, program);
   try appendChannelRuntime(inout output, program, true);
-  try appendClassAndOnceRuntime(inout output, program);
+  // A deinit, emitted in the class runtime, may box, check or call a trait value.
   try appendTraitRuntime(inout output, program);
+  try appendClassAndOnceRuntime(inout output, program);
+  try appendCopyHelperBodies(inout output, program);
   for (const declaration of program.slices) {
     const elementType = try cType(declaration.elementType);
     const objectiveCElements = declaration.elementType.kind
@@ -33086,17 +34896,17 @@ function emitLoweredC(
   try appendMapRuntime(inout output, program);
   try appendSetRuntime(inout output, program);
   try appendFormatRuntime(inout output, program);
-  try appendClassConstructors(inout output, program);
   appendAsyncCallableRuntime(inout output, program);
   appendTaskScopeRuntime(inout output, program);
+  try appendFunctionValueAdapters(inout output, program, true);
+  // A constructor may retain or make a TaskScope field.
+  try appendClassConstructors(inout output, program);
   // Callable bodies can pass another closure to a native Objective-C block
   // parameter. Emit these adapters before every body that can reference them.
-  try appendObjCBlockArgumentHelpers(inout output, program);
-  try appendThreadSpawnPrototypes(inout output, program);
+  try appendObjCBlockArgumentHelpers(inout output, program, false);
   try appendTaskScopeScheduleHelpers(inout output, program);
   try appendAsyncMethodAwaitStartPrototypes(inout output, program);
   appendGeneratorHandleHelpers(inout output, program);
-  try appendPlacedBlockPrototypes(inout output, program);
   try appendYieldFrameHelpers(inout output, program);
   try appendGeneratorHelpers(inout output, program);
   try appendCallableHelpers(inout output, program);
@@ -33288,10 +35098,10 @@ function emitLoweredC(
   }
   for (const declaration of program.enums) {
     // An Option of a shared value is shared like that value: retain its payload.
-    const sharedPayload = optionSharedPayloadName(declaration);
-    if (sharedPayload.byteLength > 0) {
+    const sharedPayloadRetain = optionSharedPayloadRetain(declaration);
+    if (sharedPayloadRetain.byteLength > 0) {
       output.append(`static inline __attribute__((unused)) Z_${declaration.name} Z_${declaration.name}_retain(Z_${declaration.name} value) {\n`);
-      output.append(`  if (value.tag == Z_${declaration.name}Tag_some) value.payload.some = Z_${sharedPayload}_retain(value.payload.some);\n  return value;\n}\n\n`);
+      output.append(`  if (value.tag == Z_${declaration.name}Tag_some) value.payload.some = ${sharedPayloadRetain}(value.payload.some);\n  return value;\n}\n\n`);
     }
   }
   for (const declaration of program.enums) {
@@ -33398,7 +35208,7 @@ function emitLoweredC(
     }
   }
   for (const declaration of program.functions) {
-    if (declaration.nativeObjCClass.byteLength > 0) continue;
+    if (declaration.classBody || declaration.nativeObjCClass.byteLength > 0) continue;
     try appendFunction(
       inout output,
       program,

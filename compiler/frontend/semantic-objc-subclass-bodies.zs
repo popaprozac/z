@@ -231,60 +231,57 @@ export function inspectNativeSubclassBodies(
   in module: ParsedModule, in aggregate: AggregateDeclaration, initializerOffset: usize
 ): Array<NativeSuperclassCallSite> throws ModuleResolveError {
   let calls = Array<NativeSuperclassCallSite>();
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => {
-      // Match the first storage tier's straight-line initialization prefix.
-      let pending = Array<String>();
-      for (const field of aggregate.fields) { pending.push(copy field.name); }
-      let next: usize = 1;
-      while (pending.length > 0 && next < initializer.body.roots.length) {
-        const statement = view initializer.body.nodes[initializer.body.roots[next]];
-        let initialized = "";
-        if (statement.kind == StatementKind.assignmentStatement) {
-          match (in statement.expression) {
-            some(expression) => match (in expression.tree) {
-              some(tree) => {
-                const target = view tree.nodes[tree.root];
-                if (target.kind == ExpressionKind.memberExpression && target.children.length == 1) {
-                  const receiver = view tree.nodes[target.children[0]];
-                  if (receiver.kind == ExpressionKind.identifierExpression && receiver.value == "this") initialized = copy target.value;
-                }
+  for (const initializer of aggregate.constructors) {
+    // Match the first storage tier's straight-line initialization prefix.
+    let pending = Array<String>();
+    for (const field of aggregate.fields) { pending.push(copy field.name); }
+    let next: usize = 1;
+    while (pending.length > 0 && next < initializer.body.roots.length) {
+      const statement = view initializer.body.nodes[initializer.body.roots[next]];
+      let initialized = "";
+      if (statement.kind == StatementKind.assignmentStatement) {
+        match (in statement.expression) {
+          some(expression) => match (in expression.tree) {
+            some(tree) => {
+              const target = view tree.nodes[tree.root];
+              if (target.kind == ExpressionKind.memberExpression && target.children.length == 1) {
+                const receiver = view tree.nodes[target.children[0]];
+                if (receiver.kind == ExpressionKind.identifierExpression && receiver.value == "this") initialized = copy target.value;
               }
-              none => {}
             }
             none => {}
           }
-        }
-        let remaining = Array<String>();
-        let found = false;
-        for (const name of pending) {
-          if (name == initialized) found = true;
-          else remaining.push(copy name);
-        }
-        if (!found) throw bodyError(module,
-          "initialize every native stored field directly after super.init before other receiver use or control flow", statement.line, statement.column);
-        const initializationContext = BodyContext({ constructorBody: true,
-          insideClosure: false, beforeInitialization: true, initializerOffset });
-        match (in statement.secondExpression) {
-          some(expression) => try visitSyntax(module, initializer.body, expression,
-            initializationContext, inout calls);
           none => {}
         }
-        pending = move remaining;
-        next = next + 1;
       }
-      if (pending.length > 0) throw bodyError(module,
-        "native stored fields are not initialized", initializer.line, initializer.column);
-      try checkParameters(module, initializer.parameters);
-      const context = BodyContext({
-        constructorBody: true, insideClosure: false, beforeInitialization: false,
-        initializerOffset,
-      });
-      for (const root of initializer.body.roots) {
-        try visitStatement(module, initializer.body, root, context, inout calls);
+      let remaining = Array<String>();
+      let found = false;
+      for (const name of pending) {
+        if (name == initialized) found = true;
+        else remaining.push(copy name);
       }
+      if (!found) throw bodyError(module,
+        "initialize every native stored field directly after super.init before other receiver use or control flow", statement.line, statement.column);
+      const initializationContext = BodyContext({ constructorBody: true,
+        insideClosure: false, beforeInitialization: true, initializerOffset });
+      match (in statement.secondExpression) {
+        some(expression) => try visitSyntax(module, initializer.body, expression,
+          initializationContext, inout calls);
+        none => {}
+      }
+      pending = move remaining;
+      next = next + 1;
     }
-    none => {}
+    if (pending.length > 0) throw bodyError(module,
+      "native stored fields are not initialized", initializer.line, initializer.column);
+    try checkParameters(module, initializer.parameters);
+    const context = BodyContext({
+      constructorBody: true, insideClosure: false, beforeInitialization: false,
+      initializerOffset,
+    });
+    for (const root of initializer.body.roots) {
+      try visitStatement(module, initializer.body, root, context, inout calls);
+    }
   }
   for (const method of aggregate.methods) {
     try checkParameters(module, method.parameters);

@@ -20,8 +20,10 @@ hostToolchainTest("preserves Objective-C protocol identity across imported names
 import first from "objc-optional-overrides.h";
 import second from "objc-optional-overrides.h";
 import { thread } from "std/thread";
-function value(in sender: first.ZDropInfo): i32 on thread.main { return sender.value; }
-function forward(in sender: second.ZDropInfo): i32 on thread.main {
+@thread(main)
+function value(in sender: first.ZDropInfo): i32 { return sender.value; }
+@thread(main)
+function forward(in sender: second.ZDropInfo): i32 {
   if (sender.value == 0) return 0;
   return value(in sender);
 }
@@ -114,7 +116,8 @@ hostToolchainTest("checks optional inherited Objective-C callbacks without promi
     const sdkSource = `import WebKit from "WebKit/WebKit.h";
 import objc from "std/objc";
 import { thread } from "std/thread";
-class DropView extends WebKit.WKWebView on thread.main {
+@thread(main)
+class DropView extends WebKit.WKWebView {
   constructor(frame: WebKit.CGRect, configuration: WebKit.WKWebViewConfiguration) {
     super.initWithFrame(frame, configuration: configuration);
   }
@@ -127,7 +130,8 @@ class DropView extends WebKit.WKWebView on thread.main {
     return match (in inherited) { some(accepted) => accepted; none => false; };
   }
 }
-function main(): i32 on thread.main { return 0; }`;
+@thread(main)
+function main(): i32 { return 0; }`;
     const sdkFile = resolve(temporary, "webview.zs");
     const sdkWire = resolve(temporary, "webview.zfdcl");
     const sdkContract = resolve(temporary, "webview.zd");

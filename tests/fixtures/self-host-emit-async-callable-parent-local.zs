@@ -2,7 +2,7 @@ import { scheduler } from "std/async";
 import { thread } from "std/thread";
 
 type AsyncAction =
-  async (value: i32) => void on thread.any;
+  @thread(any) async (value: i32) => void;
 
 async function main(): i32 {
   const baseline = 42;
