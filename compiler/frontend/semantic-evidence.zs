@@ -201,7 +201,9 @@ export function callableSymbolLocation(
   calleeIndex: usize,
   in bindings: Array<NativeValueBinding>
 ): Option<ModuleSymbolLocation> {
-  if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression) {
+  // `in eight` names the function too, read as a value to lend.
+  if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression
+    || tree.nodes[calleeIndex].kind == ExpressionKind.argumentBindingExpression) {
     return callableIdentifierLocation(modules, moduleIndex, tree.nodes[calleeIndex].value);
   }
   if (

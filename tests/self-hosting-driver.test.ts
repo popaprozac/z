@@ -4112,6 +4112,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // address of a fresh reference).
     ["native-lent-function-values",
       "4 4 4\n44 44\n44 88 88 44\n32 76 44\n44 44\n12\n120\n"],
+    // A function's own name passed to an `in` parameter is a value the caller
+    // holds for the call (native emitted the bare name, or C that took the
+    // address of a fresh value).
+    ["native-named-function-borrow", "8 7 7 42\n8 8\n8 7\n8 15 8\n8 8\n8\n"],
     // A closure's function-typed parameter passed on to a named function is
     // that local, not a module function (native stopped with an internal error).
     ["native-closure-parameter-function-values", "7 7! 7 7 7 5 9 8 7 1\n"],
@@ -4599,6 +4603,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "try requires an enclosing throwing function"],
     ["async function size(in text: String = \"four\"): usize { return text.byteLength; }\nasync function main(): i32 {\n  const n = await size();\n  return 0;\n}",
       "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; pass parameter 1 of size"],
+    // A function's own name, or one that cannot fail lent where one that may is
+    // expected, is a fresh value too (native emitted C that did not compile).
+    ["function eight(): i32 { return 8; }\nasync function lent(in run: () => i32): i32 { return run(); }\nasync function main(): i32 {\n  return await lent(eight);\n}",
+      "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; bind this function value to a const"],
+    ["enum Problem { bad }\nasync function lent(in run: () => i32 throws Problem): i32 { return 0; }\nasync function main(): i32 {\n  const run: () => i32 = () => 8;\n  return await lent(run);\n}",
+      "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; bind this function value to a const"],
     // A bare object literal needs an expected type that is one value struct
     // without a constructor, and is checked as that struct's construction.
     ["struct Options { animate: boolean = false; }\nfunction main(): i32 {\n  const options = { animate: true };\n  return 0;\n}",
