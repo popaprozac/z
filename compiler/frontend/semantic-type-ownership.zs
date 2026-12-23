@@ -776,6 +776,8 @@ function typeHasCleanupInner(
         || generic.base == "Map"
         || generic.base == "Set"
         || generic.base == "Task"
+        || generic.base == "Generator"
+        || generic.base == "AsyncGenerator"
         || generic.base == "OnceLifetime"
         || generic.base == "Weak"
         || generic.base == "Mutex"

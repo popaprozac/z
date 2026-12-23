@@ -15081,9 +15081,9 @@ function appendGeneratorHandleHelpers(inout output: TextBuffer, in program: Lowe
   for (const handle of handles) {
     const step = generatorStepName(handle);
     if (asyncGeneratorHandle(handle)) {
-      output.append(`static inline __attribute__((unused)) Z_AsyncInvocation Z_${handle}_start_next(Z_${handle} *self, Z_AsyncExecutor *executor) {\n  if (self->context == NULL) abort();\n  return ((Z_AsyncInvocation (*)(void *, Z_AsyncExecutor *))self->start_next)(self->context, executor);\n}\n`);
+      output.append(`static inline __attribute__((unused)) Z_AsyncInvocation Z_${handle}_start_next(Z_${handle} const *self, Z_AsyncExecutor *executor) {\n  if (self->context == NULL) abort();\n  return ((Z_AsyncInvocation (*)(void *, Z_AsyncExecutor *))self->start_next)(self->context, executor);\n}\n`);
     } else {
-      output.append(`static inline __attribute__((unused)) Z_${step} Z_${handle}_next(Z_${handle} *self) {\n  if (self->context == NULL) abort();\n  return ((Z_${step} (*)(void *))self->advance)(self->context);\n}\n`);
+      output.append(`static inline __attribute__((unused)) Z_${step} Z_${handle}_next(Z_${handle} const *self) {\n  if (self->context == NULL) abort();\n  return ((Z_${step} (*)(void *))self->advance)(self->context);\n}\n`);
     }
     output.append(`static inline __attribute__((unused)) void Z_${handle}_deinit(Z_${handle} *self) {\n  if (self->context == NULL) return;\n  self->destroy(self->context);\n  self->context = NULL;\n}\n\n`);
   }

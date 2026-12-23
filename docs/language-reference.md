@@ -3637,11 +3637,11 @@ for (const identifier of identifiers) {
 The function call returns a cold, move-only `Generator<i32>`; its body starts
 when `.next()` or `for...of` first advances it. `.next()` returns `Option<T>`,
 and `Generator<T>` satisfies `Iterator<T>` when passed to generic iterator
-algorithms.
-Stored generators deliberately hide cursor mutation, so a `const` handle uses
-plain `of identifiers` rather than the `inout` required by a user-defined value
-iterator. Exhaustion, `return;`, and early handle destruction clean every live
-suspended local exactly once.
+algorithms. Stored generators deliberately hide cursor mutation, so a `const`
+handle uses plain `of identifiers` rather than the `inout` required by a
+user-defined value iterator. A function that borrows one with `in` steps it the
+same way and leaves it with its owner. Exhaustion, `return;`, and early handle
+destruction clean every live suspended local exactly once.
 
 A yielded value that owns storage is transferred to the loop: the `for...of`
 binding owns it for one pass and releases it when the pass ends, including on
