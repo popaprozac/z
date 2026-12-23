@@ -20414,7 +20414,8 @@ function appendTaskScopeRuntime(
     output.append("#if defined(__APPLE__)\n  if (executor == NULL && scope->executor->host_wake != NULL) {\n    scope->executor->host_wake->owner = scope;\n    scope->executor->host_wake->retain_owner = z_stage1_task_scope_retain_owner;\n    scope->executor->host_wake->release_owner = z_stage1_task_scope_release_owner;\n  }\n#endif\n");
   }
   output.append("#if defined(_WIN32)\n  InitializeCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_init(&scope->mutex, NULL) != 0) abort();\n#endif\n  return scope;\n}\n\n");
-  output.append("static void z_stage1_task_scope_job_cancel(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->control != NULL) job->control->cancellation_requested = true;\n  if (job->child.task != NULL) z_stage1_async_request_cancel(job->child.task);\n}\n\n");
+  // requestCancel reads the control's flag under the lock, on any thread.
+  output.append("static void z_stage1_task_scope_job_cancel(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->control != NULL) {\n    z_stage1_task_scope_lock(job->scope);\n    job->control->cancellation_requested = true;\n    z_stage1_task_scope_unlock(job->scope);\n  }\n  if (job->child.task != NULL) z_stage1_async_request_cancel(job->child.task);\n}\n\n");
   output.append("static void z_stage1_task_scope_release_callable(Z_TaskScopeJob *job) {\n  void (*release)(void *) = job->release;\n  void *context = job->context;\n  job->start = NULL;\n  job->call = NULL;\n  job->context = NULL;\n  job->release = NULL;\n  if (release != NULL) release(context);\n}\n\n");
   output.append("static void z_stage1_task_scope_job_finish(Z_TaskScopeJob *job) {\n  job->task.completed = true;\n  Z_TaskScope *scope = job->scope;\n");
   // A job's run on main has no scope: it reports through its hop.
@@ -20422,7 +20423,13 @@ function appendTaskScopeRuntime(
   output.append("  Z_TaskControl *control = job->control;\n  z_stage1_task_scope_lock(scope);\n  if (scope->pending == 0) abort();\n  scope->pending -= 1;\n  if (control != NULL) control->job = NULL;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_wake_joiners(scope);\n}\n\n");
   // Nothing reads a finished job, so it is freed here unless another thread
   // pins it. Its control holds the scope's memory, so that goes last.
-  output.append("static void z_stage1_task_scope_job_retire(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  Z_TaskScope *scope = job->scope;\n  Z_TaskControl *control = job->control;\n  job->control = NULL;\n  z_stage1_task_scope_lock(scope);\n  job->retired = true;\n  const bool unlinked = z_stage1_task_scope_unlink_retired(scope, job);\n  z_stage1_task_scope_unlock(scope);\n  if (unlinked) free(job);\n  Z_TaskControl_release(control);\n}\n\n");
+  output.append("static void z_stage1_task_scope_job_retire(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  Z_TaskScope *scope = job->scope;\n  Z_TaskControl *control = job->control;\n  job->control = NULL;\n");
+  if (usesHop) {
+    // As a hop child does before its waiter is woken: run what other threads
+    // queued for this job, and let them queue nothing more.
+    output.append("  z_stage1_async_external_lock(scope->executor);\n  Z_AsyncTask *cancelled = scope->executor->cancellations;\n  scope->executor->cancellations = NULL;\n  task->cross_wake_sent = true;\n  z_stage1_async_external_unlock(scope->executor);\n  z_stage1_async_run_cancellations(scope->executor, cancelled);\n");
+  }
+  output.append("  z_stage1_task_scope_lock(scope);\n  job->retired = true;\n  const bool unlinked = z_stage1_task_scope_unlink_retired(scope, job);\n  z_stage1_task_scope_unlock(scope);\n  if (unlinked) free(job);\n  Z_TaskControl_release(control);\n}\n\n");
   if (usesHop) {
     // A job's work is placed on thread.main. Polled off main, it runs there
     // as a second job without a scope, awaited through a hop, so the job and
@@ -20452,17 +20459,34 @@ function appendTaskScopeRuntime(
     // Posting under the scope's lock: a join that finds no unposted job finds
     // it posted, so the main executor waits for it instead of giving up.
     output.append("static void z_stage1_task_scope_post_external(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  Z_TaskScopeJob *job = scope->external_head;\n  scope->external_head = NULL;\n  scope->external_tail = NULL;\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->external_next;\n    job->external_next = NULL;\n    z_stage1_async_post(scope->executor, &job->task);\n    job = next;\n  }\n  z_stage1_task_scope_unlock(scope);\n}\n\n");
+    // A job and its frame belong to the thread running the scope's executor:
+    // a task's executor is bound to the thread that made the scope, main's
+    // to main. An embedded executor runs wherever its scope is driven, so
+    // only its own polls are sure to be on it.
+    output.append("static bool z_stage1_task_scope_runs_here(Z_TaskScope *scope) {\n  if (z_stage1_current_executor == scope->executor) return true;\n  if (scope->executor == z_stage1_main_executor) return z_stage1_async_is_main_thread();\n  if (scope->executor == &scope->local_executor) return false;\n#if defined(_WIN32)\n  return GetCurrentThreadId() == scope->thread;\n#else\n  return pthread_equal(pthread_self(), scope->thread) != 0;\n#endif\n}\n\n");
   }
   output.append("static void z_stage1_task_scope_schedule_perform(Z_TaskScope *scope) {\n  if (z_stage1_current_executor != NULL && scope->executor == z_stage1_current_executor) {\n    z_stage1_task_scope_drain_external(scope);\n    return;\n  }\n");
   if (usesHop) {
     // Main-executor work runs only on main, and never inside a main poll.
     output.append("  if (scope->executor == z_stage1_main_executor) {\n    if (!z_stage1_async_is_main_thread()) z_stage1_task_scope_post_external(scope);\n    else if (z_stage1_main_executor_polls != 0) z_stage1_task_scope_drain_external(scope);\n    else z_stage1_task_scope_perform(scope);\n    return;\n  }\n");
+    // A task's executor is run in place only on its own thread, as on a
+    // re-entry from native code; another thread posts the new jobs for that
+    // thread to take.
+    output.append("  if (scope->executor != &scope->local_executor) {\n    if (z_stage1_task_scope_runs_here(scope)) z_stage1_task_scope_perform(scope);\n    else z_stage1_task_scope_post_external(scope);\n    return;\n  }\n");
   }
   output.append("#if defined(__APPLE__)\n  if (pthread_main_np() != 0) z_stage1_task_scope_perform(scope);\n  else dispatch_async_f(dispatch_get_main_queue(), z_stage1_task_scope_retain_ref(scope), z_stage1_task_scope_dispatch_perform);\n#else\n  z_stage1_task_scope_perform(scope);\n#endif\n}\n\n");
   output.append("static Z_TaskControl *z_stage1_task_scope_spawn_job(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void (*call)(void *), void *context, void (*release)(void *)) {\n  if (scope == NULL || (start == NULL) == (call == NULL)) abort();\n  Z_TaskControl *control = z_stage1_task_control_new(true);\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)calloc(1, sizeof(*job));\n  if (job == NULL) abort();\n  job->task.poll = z_stage1_task_scope_job_poll;\n  job->task.request_cancel = z_stage1_task_scope_job_cancel;\n  job->task.retire = z_stage1_task_scope_job_retire;\n  job->task.executor = scope->executor;\n  job->start = start;\n  job->call = call;\n  job->context = context;\n  job->release = release;\n  job->scope = scope;\n  z_stage1_task_scope_lock(scope);\n  if (scope->closing) {\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_release_callable(job);\n    free(job);\n    control->accepted = false;\n    return control;\n  }\n  control->scope = z_stage1_task_scope_retain_ref(scope);\n  control->job = job;\n  job->control = Z_TaskControl_retain(control);\n  job->scope_next = scope->jobs;\n  if (scope->jobs != NULL) scope->jobs->scope_prev = job;\n  scope->jobs = job;\n  if (scope->external_tail == NULL) scope->external_head = job;\n  else scope->external_tail->external_next = job;\n  scope->external_tail = job;\n  scope->pending += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_schedule_perform(scope);\n  return control;\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn_async(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, start, NULL, context, release);\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn(Z_TaskScope *scope, void (*call)(void *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, NULL, call, context, release);\n}\n\n");
-  output.append("static void z_stage1_task_scope_cancel_job(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n  (void)scope;\n  z_stage1_async_request_cancel(&job->task);\n}\n\n");
+  // Elsewhere, a cancellation is queued for the executor to run. An executor
+  // runs each job it is given until the job retires, which marks it under
+  // the scope's lock, so a job not yet retired under that lock still has its
+  // executor (a worker's lives on its stack). The executor's lock nests
+  // inside the scope's, as in post_external.
+  output.append("static void z_stage1_task_scope_cancel_job(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n");
+  if (usesHop) output.append("  if (!z_stage1_task_scope_runs_here(scope)) {\n    z_stage1_task_scope_lock(scope);\n    if (!job->retired) z_stage1_async_cancel_from_thread(scope->executor, &job->task);\n    z_stage1_task_scope_unlock(scope);\n    return;\n  }\n");
+  else output.append("  (void)scope;\n");
+  output.append("  z_stage1_async_request_cancel(&job->task);\n}\n\n");
   // No lock is held across a cancel, which may reach this scope again: each
   // job is pinned while it is cancelled, and stays listed, so its successor
   // is still listed when the walk steps to it.
