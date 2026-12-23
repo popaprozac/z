@@ -629,6 +629,107 @@ int main(void) {
   assert.equal(output.match(/after cancel/g)?.length, 2);
 }, 240_000);
 
+test("frees each TaskScope job as it finishes, though nothing joins the scope", () => {
+  execute(`#define main z_fixture_main\n${emitScopeJoin()}\n#undef main
+static int finished, released;
+static void test_poll(Z_AsyncTask *task) { ++finished; task->completed = true; }
+static void test_destroy(Z_AsyncTask *task) { if (!task->completed) abort(); free(task); }
+static void test_release(void *context) { if (context != &released) abort(); ++released; }
+static Z_AsyncInvocation test_start(void *context, Z_AsyncExecutor *executor) {
+  if (context != &released) abort();
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = test_poll; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = test_destroy };
+}
+// Submitted from inside the scope's executor, a job waits in its queue.
+static Z_TaskControl *submit(Z_TaskScope *scope, Z_AsyncExecutor *executor) {
+  z_stage1_current_executor = executor;
+  Z_TaskControl *control = z_stage1_task_scope_spawn_async(scope, test_start, &released, test_release);
+  z_stage1_current_executor = NULL;
+  return control;
+}
+int main(void) {
+  Z_AsyncExecutor executor = {0};
+  Z_TaskScope *scope = z_stage1_task_scope_new(&executor);
+  // One control kept past its job's end; the others dropped before theirs.
+  Z_TaskControl *held = submit(scope, &executor);
+  for (int i = 0; i < 1000; ++i) Z_TaskControl_release(submit(scope, &executor));
+  if (scope->pending != 1001 || scope->jobs == NULL) return 1;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (finished != 1001 || released != 1001 || scope->pending != 0 || scope->closing || scope->jobs != NULL) return 2;
+  if (held->job != NULL || z_stage1_task_control_request_cancel(held) || held->cancellation_requested) return 3;
+  // A job another thread pins as it retires stays listed until that pin goes.
+  Z_TaskControl *pinned = submit(scope, &executor);
+  Z_TaskScopeJob *job = pinned->job;
+  z_stage1_task_scope_lock(scope);
+  job->pins += 1;
+  z_stage1_task_scope_unlock(scope);
+  while (z_stage1_async_run_one(&executor)) {}
+  if (scope->pending != 0 || scope->jobs != job || job->scope_next != NULL || !job->retired) return 4;
+  z_stage1_task_scope_unpin(scope, job);
+  if (scope->jobs != NULL) return 5;
+  Z_TaskControl_release(pinned);
+  Z_TaskControl_release(held);
+  if (scope->refcount != 1) return 6;
+  Z_TaskScope_release(scope);
+  return 0;
+}`);
+}, 240_000);
+
+test("cancels TaskScope jobs from another thread through their executor's queue", () => {
+  execute(`#define main z_fixture_main\n${emitOwnedScope()}\n#undef main
+#include <pthread.h>
+static int unwound;
+// A child that finishes only once it is cancelled.
+static void parked_poll(Z_AsyncTask *task) {
+  if (!task->cancellation_requested) return;
+  ++unwound;
+  task->cancelled = true;
+  task->completed = true;
+}
+static void parked_cancel(Z_AsyncTask *task) { if (!task->queued) z_stage1_async_enqueue(task->executor, task); }
+static void parked_destroy(Z_AsyncTask *task) { if (!task->completed) abort(); free(task); }
+static Z_AsyncInvocation parked_start(void *context, Z_AsyncExecutor *executor) {
+  (void)context;
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = parked_poll; task->request_cancel = parked_cancel; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = parked_destroy };
+}
+static void *cancel_control(void *control) { return z_stage1_task_control_request_cancel(control) ? control : NULL; }
+static void *drop_scope(void *scope) { Z_TaskScope_release(scope); return NULL; }
+static void *on_thread(void *(*body)(void *), void *argument) {
+  pthread_t thread;
+  void *result;
+  if (pthread_create(&thread, NULL, body, argument) != 0 || pthread_join(thread, &result) != 0) abort();
+  return result;
+}
+int main(void) {
+  z_stage1_async_main_executor_start();
+  Z_AsyncExecutor *executor = z_stage1_main_executor;
+  // Made on main outside a task, the scope runs on main's executor.
+  Z_TaskScope *scope = z_stage1_task_scope_new(NULL);
+  Z_TaskControl *first = z_stage1_task_scope_spawn_async(scope, parked_start, NULL, NULL);
+  Z_TaskControl *second = z_stage1_task_scope_spawn_async(scope, parked_start, NULL, NULL);
+  while (z_stage1_async_run_one(executor)) {}
+  if (scope->executor != executor || scope->pending != 2) return 1;
+  // Another thread's request waits in main's queue: the job is main's.
+  Z_TaskScopeJob *job = first->job;
+  if (on_thread(cancel_control, first) != first || !first->cancellation_requested) return 2;
+  if (executor->cancellations != &job->task || !job->task.cancel_queued || job->task.cancellation_requested) return 3;
+  while (z_stage1_async_run_one(executor)) {}
+  if (unwound != 1 || scope->pending != 1 || first->job != NULL || executor->cancellations != NULL) return 4;
+  // So does the cancellation of a scope dropped on another thread.
+  job = second->job;
+  on_thread(drop_scope, scope);
+  if (executor->cancellations != &job->task || job->task.cancellation_requested) return 5;
+  while (z_stage1_async_run_one(executor)) {}
+  if (unwound != 2 || scope->pending != 0 || scope->jobs != NULL || !second->cancellation_requested) return 6;
+  Z_TaskControl_release(first);
+  Z_TaskControl_release(second);
+  return 0;
+}`);
+}, 240_000);
+
 test("composes early awaited returns with an owned awaited-local continuation", () => {
   const expected = "released before\nreleased later\nreleased before\n".repeat(4);
   execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
