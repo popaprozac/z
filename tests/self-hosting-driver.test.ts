@@ -9962,6 +9962,7 @@ test("frees finished TaskScope operations and cancels them from other threads na
   const fixtures = [
     ["native-taskscope-finished-jobs", "accepted true\ncancel after the end false\nrequested false\n"],
     ["native-taskscope-cross-thread-cancel", "requested 50\nqueued 100, unwound 4\n"],
+    ["native-taskscope-worker-scope", "requested 200, every started one unwound true\n"],
   ] as const;
   for (const [name, expected] of fixtures) {
     const program = resolve(project, `${name}.zs`);

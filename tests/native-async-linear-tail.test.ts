@@ -730,6 +730,75 @@ int main(void) {
 }`);
 }, 240_000);
 
+test("leaves a task's TaskScope executor to its own thread, and alone once its jobs retire", () => {
+  execute(`#define main z_fixture_main\n${emitOwnedScope()}\n#undef main
+#include <pthread.h>
+static int unwound;
+// A child that finishes only once it is cancelled.
+static void parked_poll(Z_AsyncTask *task) {
+  if (!task->cancellation_requested) return;
+  ++unwound;
+  task->cancelled = true;
+  task->completed = true;
+}
+static void parked_cancel(Z_AsyncTask *task) { if (!task->queued) z_stage1_async_enqueue(task->executor, task); }
+static void parked_destroy(Z_AsyncTask *task) { if (!task->completed) abort(); free(task); }
+static Z_AsyncInvocation parked_start(void *context, Z_AsyncExecutor *executor) {
+  (void)context;
+  Z_AsyncTask *task = calloc(1, sizeof(*task));
+  task->poll = parked_poll; task->request_cancel = parked_cancel; task->executor = executor;
+  return (Z_AsyncInvocation){ .task = task, .destroy = parked_destroy };
+}
+static void *schedule_parked(void *scope) { return z_stage1_task_scope_spawn_async(scope, parked_start, NULL, NULL); }
+static void *cancel_control(void *control) { return z_stage1_task_control_request_cancel(control) ? control : NULL; }
+// What requestCancel and a scope's drop do once they have pinned a job.
+static void *forward_cancel(void *job) { z_stage1_task_scope_cancel_job(((Z_TaskScopeJob *)job)->scope, job); return NULL; }
+static void *on_thread(void *(*body)(void *), void *argument) {
+  pthread_t thread;
+  void *result;
+  if (pthread_create(&thread, NULL, body, argument) != 0 || pthread_join(thread, &result) != 0) abort();
+  return result;
+}
+int main(void) {
+  z_stage1_async_main_executor_start();
+  // An executor a task drives on this thread, as a worker drives its own.
+  Z_AsyncExecutor executor = {0};
+  z_stage1_async_executor_init_external(&executor);
+  Z_TaskScope *scope = z_stage1_task_scope_new(&executor);
+  // Work another thread schedules waits in the executor's queue for this thread.
+  Z_TaskControl *control = on_thread(schedule_parked, scope);
+  Z_TaskScopeJob *job = control->job;
+  if (executor.posted_head != &job->task || executor.head != NULL || scope->refcount != 2) return 1;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (scope->pending != 1 || job->child.task == NULL || executor.posted_head != NULL) return 2;
+  // So does its request to cancel.
+  if (on_thread(cancel_control, control) != control) return 3;
+  if (executor.cancellations != &job->task || job->task.cancellation_requested || scope->refcount != 2) return 4;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (unwound != 1 || scope->pending != 0 || scope->jobs != NULL || executor.cancellations != NULL) return 5;
+  // A job another thread has pinned to cancel finishes, and this thread is
+  // done with its executor before that thread forwards the request.
+  Z_TaskControl *late = on_thread(schedule_parked, scope);
+  while (z_stage1_async_run_one(&executor)) {}
+  job = late->job;
+  z_stage1_task_scope_lock(scope);
+  job->pins += 1;
+  z_stage1_task_scope_unlock(scope);
+  if (!z_stage1_task_control_request_cancel(late)) return 6;
+  while (z_stage1_async_run_one(&executor)) {}
+  if (unwound != 2 || !job->retired || scope->jobs != job) return 7;
+  z_stage1_async_executor_destroy_external(&executor);
+  on_thread(forward_cancel, job);
+  z_stage1_task_scope_unpin(scope, job);
+  if (scope->jobs != NULL) return 8;
+  Z_TaskControl_release(control);
+  Z_TaskControl_release(late);
+  if (scope->refcount != 1) return 9;
+  Z_TaskScope_release(scope);
+  return 0;
+}`);
+}, 240_000);
+
 test("composes early awaited returns with an owned awaited-local continuation", () => {
   const expected = "released before\nreleased later\nreleased before\n".repeat(4);
   execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
