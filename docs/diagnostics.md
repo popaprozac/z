@@ -76,7 +76,7 @@ Currently structured codes include:
 | `Z0501` | invalid standard-module path, import shape, or export |
 | `Z0601` | circular Z source-module import |
 | `Z0602` | missing Z module or exported declaration |
-| `Z0603` | duplicate source-module export or binding, or overloads that can't be told apart |
+| `Z0603` | duplicate source-module export or binding, or overloaded functions, methods, or constructors that can't be told apart |
 | `Z0604` | invalid module-level constant declaration, type, or initializer |
 | `Z0610` | public C ABI name collides with the generated target runtime contract |
 | `Z0611` | configured C-ABI library runtime initializer has an invalid ownership or effect shape |
@@ -90,7 +90,7 @@ Currently structured codes include:
 | `Z0711` | main-isolated function, method, field, or type used where code is not known to run on `thread.main`, or a hop to `thread.main` outside an async function |
 | `Z0801` | malformed, unmatched, or conflicting foreign API contract metadata |
 | `Z0802` | native declaration is unavailable for the explicit project deployment target |
-| `Z0803` | no unique best overload exists for a call, or no member of an overloaded function read as a value has the function type it needs |
+| `Z0803` | no unique best overload exists for a call or construction, or no member of an overloaded function or static method read as a value has the function type it needs |
 | `Z0804` | native declaration is deprecated for the explicit project deployment target |
 | `Z0805` | a typed native status result is called without `try` or `attempt` |
 | `Z0810` | Objective-C protocol adaptation or protocol-property binding is invalid |

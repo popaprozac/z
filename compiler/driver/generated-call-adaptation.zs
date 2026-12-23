@@ -4,7 +4,6 @@ import {
   Declaration,
   DeclarationKind,
   AggregateDeclaration,
-  ConstructorDeclaration,
   DeinitDeclaration,
   ExpressionKind,
   ExpressionNode,
@@ -307,30 +306,22 @@ function adaptProgramCall(
       aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
       fieldIndex = fieldIndex + 1;
     }
-    let adaptedConstructor = Option<ConstructorDeclaration>.none;
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let copied = copy initializer;
-        let body = copy copied.body;
-        const initializerFound = try adaptStatements(
-          inout body,
-          offset,
-          argument,
-          replacementMethod,
-          adapterName,
-          adapterIdentifierOffset,
-          adapterCallOffset,
-          replacementPackageIdentity
-        );
-        found = found + initializerFound;
-        copied.body = body;
-        adaptedConstructor = Option.some(copied);
-      }
-      none => {}
-    }
-    match (adaptedConstructor) {
-      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
-      none => {}
+    let constructorIndex: usize = 0;
+    while (constructorIndex < aggregate.constructors.length) {
+      let body = copy aggregate.constructors[constructorIndex].body;
+      const initializerFound = try adaptStatements(
+        inout body,
+        offset,
+        argument,
+        replacementMethod,
+        adapterName,
+        adapterIdentifierOffset,
+        adapterCallOffset,
+        replacementPackageIdentity
+      );
+      found = found + initializerFound;
+      aggregate.constructors[constructorIndex].body = body;
+      constructorIndex = constructorIndex + 1;
     }
     let methodIndex: usize = 0;
     while (methodIndex < aggregate.methods.length) {

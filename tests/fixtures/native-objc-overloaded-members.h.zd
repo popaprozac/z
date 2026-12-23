@@ -1,0 +1,16 @@
+declare module "native-objc-overloaded-members.h" {
+  export function ZOverloadControl.registerNumberTarget(target: _, selector: _): _ {
+    callback selector {
+      target target;
+      type @thread(main) (value: i32) => i32;
+      invoked repeatedly;
+    }
+  }
+  export function ZOverloadControl.registerObjectTarget(target: _, selector: _): _ {
+    callback selector {
+      target target;
+      type @thread(main) (in object: ZOverloadControl) => i32;
+      invoked repeatedly;
+    }
+  }
+}

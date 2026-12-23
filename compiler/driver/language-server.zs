@@ -16,6 +16,8 @@ import { normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
 import { functionSymbolIndexAt, moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
+import { staticMethodValueAt } from "../frontend/semantic-evidence.zs";
+import { declaredMethodName } from "../frontend/semantic-overloads.zs";
 import {
   ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleResolveNote, ModuleSymbol, ModuleSymbolKind,
 } from "../frontend/semantic-model.zs";
@@ -863,13 +865,16 @@ function symbolAnswer(in cache: SourceCache, in graph: ModuleGraph, in target: S
   return declarationAnswer(cache, path, symbol.line, symbol.column, symbol.name, false);
 }
 
-// A field, method or variant of a type declared in a module.
+// A field, method or variant of a type declared in a module. `chosen` ends
+// with the emitted name of the overload a use reached, and is empty when none
+// is known: the first declaration of the name answers then.
 function memberAnswer(
   in cache: SourceCache,
   in project: NativeProject,
   moduleIndex: usize,
   in typeName: String,
-  in memberName: String
+  in memberName: String,
+  in chosen: String
 ): Option<Answer> {
   const path = copy project.graph.modules[moduleIndex].path;
   const program = view project.modules[moduleIndex].program;
@@ -882,6 +887,8 @@ function memberAnswer(
     }
     for (const method of aggregate.methods) {
       if (method.name == memberName) {
+        const emitted = declaredMethodName(project.graph.modules[moduleIndex], typeName, method);
+        if (method.overloaded && chosen.byteLength > 0 && !chosen.endsWith(emitted)) continue;
         return Option.some(declarationAnswer(cache, path, method.line, method.column, memberName, false));
       }
     }
@@ -911,12 +918,13 @@ function typeMemberAnswer(
   in project: NativeProject,
   moduleIndex: usize,
   in typeName: String,
-  in memberName: String
+  in memberName: String,
+  in chosen: String
 ): Option<Answer> {
   match (declaredSymbol(project.graph, moduleIndex, typeName)) {
     some(target) => {
       const declared = symbolAt(project.graph, target);
-      return memberAnswer(cache, project, target.moduleIndex, declared.name, memberName);
+      return memberAnswer(cache, project, target.moduleIndex, declared.name, memberName, chosen);
     }
     none => return Option<Answer>.none;
   }
@@ -1089,7 +1097,7 @@ function callAnswer(
         some(target) => {
           const declared = symbolAt(graph, target);
           if (declared.name == word.text) return symbolAnswer(cache, graph, target);
-          match (memberAnswer(cache, project, target.moduleIndex, declared.name, word.text)) {
+          match (memberAnswer(cache, project, target.moduleIndex, declared.name, word.text, resolution.targetName)) {
             some(answer) => return answer;
             none => {}
           }
@@ -1154,26 +1162,27 @@ function declaredHereAnswer(in cache: SourceCache, in project: NativeProject, mo
   for (const aggregate of program.aggregates) {
     for (const field of aggregate.fields) {
       if (field.name == word.text && field.line == word.line && field.column <= word.column) {
-        return memberAnswer(cache, project, moduleIndex, aggregate.name, word.text);
+        return memberAnswer(cache, project, moduleIndex, aggregate.name, word.text, "");
       }
     }
     for (const method of aggregate.methods) {
       if (method.name == word.text && method.line == word.line && method.column <= word.column) {
-        return memberAnswer(cache, project, moduleIndex, aggregate.name, word.text);
+        const declared = declaredMethodName(graph.modules[moduleIndex], aggregate.name, method);
+        return memberAnswer(cache, project, moduleIndex, aggregate.name, word.text, declared);
       }
     }
   }
   for (const declaredTrait of program.traits) {
     for (const method of declaredTrait.methods) {
       if (method.name == word.text && method.line == word.line && method.column <= word.column) {
-        return memberAnswer(cache, project, moduleIndex, declaredTrait.name, word.text);
+        return memberAnswer(cache, project, moduleIndex, declaredTrait.name, word.text, "");
       }
     }
   }
   for (const declaration of program.enums) {
     for (const variant of declaration.variants) {
       if (variant.name == word.text && variant.line == word.line && variant.column <= word.column) {
-        return memberAnswer(cache, project, moduleIndex, declaration.name, word.text);
+        return memberAnswer(cache, project, moduleIndex, declaration.name, word.text, "");
       }
     }
   }
@@ -1192,11 +1201,8 @@ function enclosingFunctionStart(in project: NativeProject, moduleIndex: usize, o
     for (const method of aggregate.methods) {
       if (method.offset <= offset && method.offset > start) start = method.offset;
     }
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        if (initializer.offset <= offset && initializer.offset > start) start = initializer.offset;
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset <= offset && initializer.offset > start) start = initializer.offset;
     }
   }
   return start;
@@ -1220,11 +1226,8 @@ function parameterAnswer(in project: NativeProject, moduleIndex: usize, in word:
     for (const method of aggregate.methods) {
       if (method.offset == start) parameters = copy method.parameters;
     }
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        if (initializer.offset == start) parameters = copy initializer.parameters;
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset == start) parameters = copy initializer.parameters;
     }
   }
   for (const parameter of parameters) {
@@ -1264,6 +1267,10 @@ function memberAccessAnswer(
 ): Option<Answer> {
   const graph = view project.graph;
   const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  const chosen = match (staticMethodValueAt(evidence, word.offset)) {
+    some(value) => copy value.name;
+    none => "";
+  };
   let ownerType = "";
   match (evidence.expressionResolutionIndices.get(receiver.offset)) {
     some(found) => {
@@ -1273,7 +1280,7 @@ function memberAccessAnswer(
         if (identity.targetModuleIndex >= graph.modules.length) continue;
         if (identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length) continue;
         const typeSymbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
-        match (memberAnswer(cache, project, identity.targetModuleIndex, typeSymbol.name, word.text)) {
+        match (memberAnswer(cache, project, identity.targetModuleIndex, typeSymbol.name, word.text, chosen)) {
           some(answer) => return Option.some(answer);
           none => {}
         }
@@ -1291,7 +1298,7 @@ function memberAccessAnswer(
   }
   if (ownerType.byteLength > 0) {
     const owner = namedType(ownerType);
-    match (typeMemberAnswer(cache, project, moduleIndex, owner, word.text)) {
+    match (typeMemberAnswer(cache, project, moduleIndex, owner, word.text, chosen)) {
       some(answer) => return Option.some(answer);
       none => {}
     }
@@ -1311,7 +1318,7 @@ function memberAccessAnswer(
   if (receiverSymbol >= graph.modules[moduleIndex].symbols.length) return Option<Answer>.none;
   const symbol = view graph.modules[moduleIndex].symbols[receiverSymbol];
   if (symbol.kind != ModuleSymbolKind.namespaceSymbol) {
-    return typeMemberAnswer(cache, project, moduleIndex, receiver.text, word.text);
+    return typeMemberAnswer(cache, project, moduleIndex, receiver.text, word.text, chosen);
   }
   match (in symbol.targetModule) {
     some(target) => {
@@ -2469,11 +2476,8 @@ function enclosingTypeName(in project: NativeProject, moduleIndex: usize, offset
     for (const method of aggregate.methods) {
       if (method.offset == start) return copy aggregate.name;
     }
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        if (initializer.offset == start) return copy aggregate.name;
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset == start) return copy aggregate.name;
     }
   }
   return "";
@@ -2840,12 +2844,9 @@ function classifyDeclarations(inout table: TokenTable, in project: NativeProject
       classifyDeclared(inout table, method.line, method.column, method.name, TOKEN_METHOD, DECLARATION);
       classifyParts(inout table, method.parameters, method.typeParameters);
     }
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        const noTypeParameters = Array<TypeParameter>();
-        classifyParts(inout table, initializer.parameters, noTypeParameters);
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      const noTypeParameters = Array<TypeParameter>();
+      classifyParts(inout table, initializer.parameters, noTypeParameters);
     }
   }
   for (const declaredTrait of program.traits) {

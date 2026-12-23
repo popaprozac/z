@@ -1,9 +1,9 @@
 import { ParsedModule } from "./module-symbols.zs";
 import { ExpressionKind, ExpressionTree } from "./parser.zs";
-import { ModuleMethodSignature, ModuleResolveError, ModuleResolveErrorKind, ModuleSemanticEvidence, ModuleObjCSelectorResolution, ResolvedModule, codedModuleResolutionError } from "./semantic-model.zs";
+import { ModuleFunctionSignature, ModuleMethodSignature, ModuleResolveError, ModuleResolveErrorKind, ModuleSemanticEvidence, ModuleObjCSelectorResolution, ResolvedModule, codedModuleResolutionError } from "./semantic-model.zs";
 import { stringStartsWith } from "./semantic-type-shapes.zs";
 import { NativeValueBinding, valueBindingType, valueBindingClassAlias } from "./semantic-flow-state.zs";
-import { NativeMethodCallShape, callableMethodCallShape, activeOwnerMatchesMethod, typeExpressionName } from "./semantic-member-lookups.zs";
+import { NativeMethodCallShape, callableMethodCallShape, activeOwnerMatchesMethod, overloadedMethodShapes, typeExpressionName } from "./semantic-member-lookups.zs";
 import { typeSymbolLocation, equivalentTypes } from "./semantic-type-identities.zs";
 import { nativeObjCSubclassBase } from "./semantic-objc-subclasses.zs";
 import { expressionStorageRootName } from "./semantic-expression-ownership.zs";
@@ -18,6 +18,21 @@ function sameType(in modules: Array<ResolvedModule>, moduleIndex: usize, in left
   // Compare native identity, preserving nullability and source-subclass identity,
   // rather than requiring both names to occupy the same module symbol slot.
   return equivalentTypes(modules, moduleIndex, leftSource, rightSource);
+}
+
+// Whether a method has the exact signature a selector registration calls.
+function matchesCallback(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in method: NativeMethodCallShape, in callback: ModuleFunctionSignature
+): boolean {
+  if (method.signature.parameterTypes.length != callback.parameterTypes.length
+    || !sameType(modules, moduleIndex, method.signature.returnType, callback.returnType)) return false;
+  let parameter: usize = 0;
+  while (parameter < callback.parameterTypes.length) {
+    if (!sameType(modules, moduleIndex, method.signature.parameterTypes[parameter], callback.parameterTypes[parameter])
+      || method.signature.parameterModes[parameter] != callback.parameterModes[parameter]) return false;
+    parameter = parameter + 1;
+  }
+  return true;
 }
 
 // Only an inline declaration reference gets evidence. Ordinary SEL values and
@@ -81,21 +96,23 @@ export function prepareObjCSelectorReferences(
       none => {}
     }
     if (!declared) throw selectorError(module, tree, index, "objc.selector requires an explicitly declared native subclass method with an as selector");
-    const selected = match (callableMethodCallShape(modules, moduleIndex, bindings, ownerType, reference.value, false, callback.signature.parameterTypes.length, Array<String>())) {
+    let found = callableMethodCallShape(modules, moduleIndex, bindings, ownerType, reference.value, false, callback.signature.parameterTypes.length, Array<String>());
+    // Of an overload set, the member with the callback's signature.
+    const overloads = overloadedMethodShapes(modules, moduleIndex, ownerType, reference.value, false);
+    if (overloads.length > 0) found = Option<NativeMethodCallShape>.none;
+    for (const member of overloads) {
+      if (member.objectiveCSelector.byteLength > 0 && matchesCallback(modules, moduleIndex, member, callback.signature)) {
+        found = Option.some(copy member);
+      }
+    }
+    const selected = match (found) {
       some(value) => value;
       none => throw selectorError(module, tree, index, "objc.selector method does not match the registration callback signature");
     };
     if (selected.visibility == "private" && !activeOwnerMatchesMethod(modules, moduleIndex, bindings, selected)) throw selectorError(module, tree, index, "selector method is private to its type");
     if (selected.visibility == "internal" && (modules[moduleIndex].packageIdentity.byteLength == 0 || modules[moduleIndex].packageIdentity != modules[selected.ownerModuleIndex].packageIdentity)) throw selectorError(module, tree, index, "selector method is internal to its package");
     try requireNativeAvailability(module, selected.objectiveCAvailability, selected.objectiveCSelector, reference.line, reference.column);
-    let matches = sameType(modules, moduleIndex, selected.signature.returnType, callback.signature.returnType);
-    let parameter: usize = 0;
-    while (parameter < callback.signature.parameterTypes.length) {
-      if (!sameType(modules, moduleIndex, selected.signature.parameterTypes[parameter], callback.signature.parameterTypes[parameter])
-        || selected.signature.parameterModes[parameter] != callback.signature.parameterModes[parameter]) matches = false;
-      parameter = parameter + 1;
-    }
-    if (!matches) throw selectorError(module, tree, index, "objc.selector method does not match the registration callback signature");
+    if (!matchesCallback(modules, moduleIndex, selected, callback.signature)) throw selectorError(module, tree, index, "objc.selector method does not match the registration callback signature");
     if (valueBindingType(bindings, "__z_native_executor_context") != "thread.main") throw selectorError(module, tree, index, "native selector registration requires thread.main");
     evidence.objectiveCSelectors.push(ModuleObjCSelectorResolution({ offset: call.offset, line: call.line, column: call.column,
       targetOffset: tree.nodes[arguments[callback.targetParameter]].offset, ownerType, selector: copy selected.objectiveCSelector }));

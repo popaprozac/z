@@ -18,6 +18,7 @@ import {
   ModuleObjCRegistrationResolution,
   ModuleObjCAdapterResolution,
   ModuleSemanticEvidence,
+  ModuleStaticMethodValue,
   ModuleSymbol,
   ModuleSymbolKind,
   ModuleTypeIdentity,
@@ -241,6 +242,17 @@ export function callableSymbolLocation(
     return namespaceFunctionLocation(modules, moduleIndex, namespace, memberName);
   }
   return Option<ModuleSymbolLocation>.none;
+}
+
+// The static method the name at `offset` reads as a value.
+export function staticMethodValueAt(
+  in evidence: ModuleSemanticEvidence,
+  offset: usize
+): Option<ModuleStaticMethodValue> {
+  for (const value of evidence.staticMethodValues) {
+    if (value.offset == offset) return Option.some(copy value);
+  }
+  return Option<ModuleStaticMethodValue>.none;
 }
 
 // A function name as lowering spells it: `plain`, or `util.plain` through a

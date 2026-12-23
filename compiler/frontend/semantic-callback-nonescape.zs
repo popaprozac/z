@@ -244,7 +244,7 @@ export function inferCallbackNonescape(
             let methods = copy signature.methods;
             let index: usize = 0;
             while (index < methods.length) {
-              if (methods[index].name == method.name) {
+              if (methods[index].offset == method.offset) {
                 methods[index].signature.nonEscapingParameters = copy proven;
               }
               index = index + 1;

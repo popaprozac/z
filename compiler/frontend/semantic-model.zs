@@ -171,6 +171,14 @@ export struct ModuleStructLiteralResolution {
   entryTypes: Array<String>;
 }
 
+// A static method read as a value, `Type.m`, by the offset of its name: its
+// place among the type's methods, and its emitted name.
+export struct ModuleStaticMethodValue {
+  offset: usize;
+  methodIndex: usize;
+  name: String;
+}
+
 export struct ModuleSemanticEvidence {
   callResolutions: Array<ModuleCallResolution>;
   // Derived lookup state; callResolutions remains the protocol truth.
@@ -188,6 +196,12 @@ export struct ModuleSemanticEvidence {
   // this module's `Type.method` methods that implement one of any module's.
   traitAsyncDispatches: Array<String> = Array<String>();
   traitDispatchedMethods: Array<String> = Array<String>();
+  // Each overload-set member of this module's types that satisfies a trait's
+  // requirement, as `Type.m__O_...`: a trait value's vtable calls it.
+  overloadedTraitMethods: Array<String> = Array<String>();
+  // Each `for` loop over an iterator whose `next` is a member of an overload
+  // set, by the loop's offset.
+  overloadedIteratorSteps: Set<usize> = Set<usize>();
   // Each checked `build.<fact>` and `target.<fact>` read, by the offset of its
   // `build` or `target` name, and whether any `if comptime` was checked: they
   // are folded away before lowering (comptime.zs).
@@ -206,13 +220,15 @@ export struct ModuleSemanticEvidence {
   // it, as a plain copy where the instance's type is copyable.
   typeParameterMoves: Set<usize> = Set<usize>();
   // Each call to an overload set in a generic body, by call offset: the
-  // symbol index, in the set's module, of the member the body's own check
-  // chose. Every instance of the body calls that member.
+  // member the body's own check chose, as the symbol index in the set's
+  // module or, for a type's set, the index among its methods or its
+  // constructors. Every instance of the body calls that member.
   genericOverloadChoices: Map<usize, usize> = Map<usize, usize>();
   // Each name of an overload set read as a function value, by offset: the
   // symbol index, in the set's module, of the member whose function type is
   // the expected type. Lowering names that member.
   overloadValueChoices: Map<usize, usize> = Map<usize, usize>();
+  staticMethodValues: Array<ModuleStaticMethodValue> = Array<ModuleStaticMethodValue>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   // Derived lookup state; expressionResolutions remains the protocol truth.
@@ -565,6 +581,12 @@ export struct ModuleMethodSignature {
   visibility: String;
   receiverMode: String;
   signature: ModuleFunctionSignature;
+  // `overload function`: one member of the type's set of this name.
+  overloaded: boolean = false;
+  // Where Z source declares it; zero for a foreign method.
+  offset: usize = 0;
+  line: usize = 0;
+  column: usize = 0;
   objectiveCImplementationSelector: String = "";
   objectiveCSelector: String = "";
   objectiveCNativeReturnType: String = "";
@@ -613,8 +635,11 @@ export readonly class ModuleTypeSignature {
   customDeinit: boolean;
   deinitThreadAny: boolean;
   customConstructor: boolean;
+  // The first constructor. The C bridge to Stage 0 reads both by these names.
   constructorVisibility: String;
   constructorSignature: Option<ModuleFunctionSignature>;
+  // Each named "constructor"; several only as an overload set.
+  constructors: Array<ModuleMethodSignature>;
   foreignKind: String;
   foreignLayout: String;
   foreignNativeName: String;
@@ -658,6 +683,7 @@ export function moduleTypeSignatureWithMethods(
     customConstructor: signature.customConstructor,
     constructorVisibility: copy signature.constructorVisibility,
     constructorSignature: copy signature.constructorSignature,
+    constructors: copy signature.constructors,
     foreignKind: copy signature.foreignKind,
     foreignLayout: copy signature.foreignLayout,
     foreignNativeName: copy signature.foreignNativeName,
@@ -696,6 +722,9 @@ export struct ModuleFunctionSignature {
   parameterNames: Array<String> = Array<String>();
   // How many trailing parameters declare a default a call may omit.
   defaultedParameters: usize = 0;
+  // On a signature being called: the emitted name of the overload-set member
+  // it is, `m__O_...` or `Type.m__O_...`; empty for any other callee.
+  overloadMember: String = "";
   // A C variadic function accepts promoted scalar or text arguments after these.
   variadic: boolean = false;
   // A foreign view result borrows from this parameter when present.

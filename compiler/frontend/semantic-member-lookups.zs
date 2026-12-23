@@ -15,6 +15,7 @@ import {
   isNullableTypeName,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
+import { overloadMethodName } from "./semantic-overloads.zs";
 import { substituteGenericType } from "./semantic-type-ownership.zs";
 import {
   ModuleFunctionSignature,
@@ -24,6 +25,7 @@ import {
   ModuleObjCSelectorCallbackSignature,
   ModuleSymbolKind,
   ModuleTypeParameterConstraint,
+  ModuleTypeSignature,
   ResolvedModule,
 } from "./semantic-model.zs";
 import {
@@ -120,6 +122,12 @@ export struct NativeMethodCallShape {
   ownerName: String;
   ownerModuleIndex: usize;
   ownerSymbolIndex: usize;
+  // The method's place among its type's, its emitted name when it is a member
+  // of an overload set, and its declaration's position.
+  methodIndex: usize = 0;
+  overloadMember: String = "";
+  line: usize = 0;
+  column: usize = 0;
   staticMethod: boolean;
   visibility: String;
   receiverMode: String;
@@ -809,6 +817,167 @@ export function rebaseModuleFunctionSignature(
   });
 }
 
+// One method of a type as a call reads it: its types named from `moduleIndex`.
+function methodShapeAt(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in location: ModuleSymbolLocation,
+  in typeSignature: ModuleTypeSignature,
+  methodIndex: usize,
+  in ownerArguments: Array<String>
+): NativeMethodCallShape {
+  const method = view typeSignature.methods[methodIndex];
+  let ownerTypeParameters = Array<String>();
+  for (const parameter of typeSignature.typeParameters) {
+    ownerTypeParameters.push(parameter.copyBytes(0, parameter.byteLength));
+  }
+  let ownerTypeParameterConstraints = Array<ModuleTypeParameterConstraint>();
+  for (const constraint of typeSignature.typeParameterConstraints) {
+    ownerTypeParameterConstraints.push(ModuleTypeParameterConstraint({
+      parameter: constraint.parameter.copyBytes(0, constraint.parameter.byteLength),
+      traitName: rebaseTypeName(
+        modules,
+        location.moduleIndex,
+        moduleIndex,
+        constraint.traitName
+      ),
+    }));
+  }
+  let candidateOwnerArguments = Array<String>();
+  for (const argument of ownerArguments) {
+    candidateOwnerArguments.push(argument.copyBytes(
+      0,
+      argument.byteLength
+    ));
+  }
+  let nativeParameterTypes = Array<String>();
+  for (const typeName of method.objectiveCParameterNativeTypes) {
+    nativeParameterTypes.push(typeName.copyBytes(
+      0,
+      typeName.byteLength
+    ));
+  }
+  let nativeParameterProtocols =
+    Array<ModuleObjCParameterProtocolSignature>();
+  for (const protocol of method.objectiveCParameterProtocols) {
+    nativeParameterProtocols.push(
+      ModuleObjCParameterProtocolSignature({
+        parameterIndex: protocol.parameterIndex,
+        protocolName: rebaseTypeName(
+          modules,
+          location.moduleIndex,
+          moduleIndex,
+          protocol.protocolName
+        ),
+      })
+    );
+  }
+  let selectorCallbacks = copy method.objectiveCSelectorCallbacks;
+  let selectorIndex: usize = 0;
+  while (selectorIndex < selectorCallbacks.length) {
+    selectorCallbacks[selectorIndex].signature = rebaseModuleFunctionSignature(modules, location.moduleIndex, moduleIndex, method.objectiveCSelectorCallbacks[selectorIndex].signature);
+    selectorIndex = selectorIndex + 1;
+  }
+  return NativeMethodCallShape({
+    name: method.name.copyBytes(0, method.name.byteLength),
+    ownerName: modules[location.moduleIndex].symbols[location.symbolIndex].name.copyBytes(
+      0,
+      modules[location.moduleIndex].symbols[location.symbolIndex].name.byteLength
+    ),
+    ownerModuleIndex: location.moduleIndex,
+    ownerSymbolIndex: location.symbolIndex,
+    methodIndex,
+    overloadMember: method.overloaded ? overloadMethodName(method) : "",
+    line: method.line,
+    column: method.column,
+    staticMethod: method.staticMethod,
+    visibility: method.visibility.copyBytes(0, method.visibility.byteLength),
+    receiverMode: method.receiverMode.copyBytes(0, method.receiverMode.byteLength),
+    ownerTypeParameters,
+    ownerTypeArguments: candidateOwnerArguments,
+    ownerTypeParameterConstraints,
+    signature: rebaseModuleFunctionSignature(
+      modules,
+      location.moduleIndex,
+      moduleIndex,
+      method.signature
+    ),
+    objectiveCSelector: method.objectiveCSelector.copyBytes(
+      0,
+      method.objectiveCSelector.byteLength
+    ),
+    objectiveCReturnsInstanceType:
+      method.objectiveCReturnsInstanceType,
+    objectiveCNativeReturnType: method.objectiveCNativeReturnType.copyBytes(
+      0,
+      method.objectiveCNativeReturnType.byteLength
+    ),
+    objectiveCParameterNativeTypes: nativeParameterTypes,
+    objectiveCParameterProtocols: nativeParameterProtocols,
+    objectiveCSelectorCallbacks: selectorCallbacks,
+    objectiveCConsumesSelf: method.objectiveCConsumesSelf,
+    objectiveCConsumedParameters: copy method.objectiveCConsumedParameters,
+    objectiveCVariadic: method.objectiveCVariadic,
+    objectiveCAvailability: copy method.objectiveCAvailability,
+    objectiveCAsyncCallbackParameter:
+      method.objectiveCAsyncCallbackParameter,
+    objectiveCAsyncResultParameter:
+      method.objectiveCAsyncResultParameter,
+    objectiveCAsyncErrorParameter:
+      method.objectiveCAsyncErrorParameter,
+    cppNativeName: method.cppNativeName.copyBytes(0, method.cppNativeName.byteLength),
+  });
+}
+
+// The members of the overload set a method call names, in declaration order;
+// none when the name is not one.
+export function overloadedMethodShapes(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in ownerType: String,
+  in methodName: String,
+  staticMethod: boolean
+): Array<NativeMethodCallShape> {
+  return namedMethodShapes(modules, moduleIndex, ownerType, methodName, staticMethod, true);
+}
+
+// Every static, or every instance, method of one name, in declaration order.
+export function namedMethodShapes(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in ownerType: String,
+  in methodName: String,
+  staticMethod: boolean,
+  overloadedOnly: boolean
+): Array<NativeMethodCallShape> {
+  let members = Array<NativeMethodCallShape>();
+  let ownerArguments = Array<String>();
+  match (genericTypeShape(ownerType)) {
+    some(generic) => ownerArguments = copy generic.arguments;
+    none => {}
+  }
+  match (memberTypeSymbolLocation(modules, moduleIndex, ownerType)) {
+    some(location) => {
+      match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+        some(typeSignature) => {
+          let methodIndex: usize = 0;
+          while (methodIndex < typeSignature.methods.length) {
+            const method = view typeSignature.methods[methodIndex];
+            if ((method.overloaded || !overloadedOnly) && method.name == methodName
+              && method.staticMethod == staticMethod) {
+              members.push(methodShapeAt(modules, moduleIndex, location, typeSignature, methodIndex, ownerArguments));
+            }
+            methodIndex = methodIndex + 1;
+          }
+        }
+        none => {}
+      }
+    }
+    none => {}
+  }
+  return members;
+}
+
 export function methodCallShape(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -843,7 +1012,10 @@ export function methodCallShapeWithOptional(
         some(typeSignature) => {
           let matched = Option<NativeMethodCallShape>.none;
           let matchCount: usize = 0;
+          let methodIndex: usize = 0;
           for (const method of typeSignature.methods) {
+            const candidate = methodIndex;
+            methodIndex = methodIndex + 1;
             if (!includeOptional && !method.objectiveCRequired && method.objectiveCImplementationSelector.byteLength == 0) continue;
             if (method.name != methodName || method.staticMethod != staticMethod) continue;
             if (
@@ -858,103 +1030,7 @@ export function methodCallShapeWithOptional(
               method.cppOverloaded
               && method.signature.parameterTypes.length != argumentCount
             ) continue;
-            let ownerTypeParameters = Array<String>();
-            for (const parameter of typeSignature.typeParameters) {
-              ownerTypeParameters.push(parameter.copyBytes(0, parameter.byteLength));
-            }
-            let ownerTypeParameterConstraints = Array<ModuleTypeParameterConstraint>();
-            for (const constraint of typeSignature.typeParameterConstraints) {
-              ownerTypeParameterConstraints.push(ModuleTypeParameterConstraint({
-                parameter: constraint.parameter.copyBytes(0, constraint.parameter.byteLength),
-                traitName: rebaseTypeName(
-                  modules,
-                  location.moduleIndex,
-                  moduleIndex,
-                  constraint.traitName
-                ),
-              }));
-            }
-            let candidateOwnerArguments = Array<String>();
-            for (const argument of ownerArguments) {
-              candidateOwnerArguments.push(argument.copyBytes(
-                0,
-                argument.byteLength
-              ));
-            }
-            let nativeParameterTypes = Array<String>();
-            for (const typeName of method.objectiveCParameterNativeTypes) {
-              nativeParameterTypes.push(typeName.copyBytes(
-                0,
-                typeName.byteLength
-              ));
-            }
-            let nativeParameterProtocols =
-              Array<ModuleObjCParameterProtocolSignature>();
-            for (const protocol of method.objectiveCParameterProtocols) {
-              nativeParameterProtocols.push(
-                ModuleObjCParameterProtocolSignature({
-                  parameterIndex: protocol.parameterIndex,
-                  protocolName: rebaseTypeName(
-                    modules,
-                    location.moduleIndex,
-                    moduleIndex,
-                    protocol.protocolName
-                  ),
-                })
-              );
-            }
-            let selectorCallbacks = copy method.objectiveCSelectorCallbacks;
-            let selectorIndex: usize = 0;
-            while (selectorIndex < selectorCallbacks.length) {
-              selectorCallbacks[selectorIndex].signature = rebaseModuleFunctionSignature(modules, location.moduleIndex, moduleIndex, method.objectiveCSelectorCallbacks[selectorIndex].signature);
-              selectorIndex = selectorIndex + 1;
-            }
-            const shape = NativeMethodCallShape({
-              name: method.name.copyBytes(0, method.name.byteLength),
-              ownerName: modules[location.moduleIndex].symbols[location.symbolIndex].name.copyBytes(
-                0,
-                modules[location.moduleIndex].symbols[location.symbolIndex].name.byteLength
-              ),
-              ownerModuleIndex: location.moduleIndex,
-              ownerSymbolIndex: location.symbolIndex,
-              staticMethod: method.staticMethod,
-              visibility: method.visibility.copyBytes(0, method.visibility.byteLength),
-              receiverMode: method.receiverMode.copyBytes(0, method.receiverMode.byteLength),
-              ownerTypeParameters,
-              ownerTypeArguments: candidateOwnerArguments,
-              ownerTypeParameterConstraints,
-              signature: rebaseModuleFunctionSignature(
-                modules,
-                location.moduleIndex,
-                moduleIndex,
-                method.signature
-              ),
-              objectiveCSelector: method.objectiveCSelector.copyBytes(
-                0,
-                method.objectiveCSelector.byteLength
-              ),
-              objectiveCReturnsInstanceType:
-                method.objectiveCReturnsInstanceType,
-              objectiveCNativeReturnType: method.objectiveCNativeReturnType.copyBytes(
-                0,
-                method.objectiveCNativeReturnType.byteLength
-              ),
-              objectiveCParameterNativeTypes: nativeParameterTypes,
-              objectiveCParameterProtocols: nativeParameterProtocols,
-              objectiveCSelectorCallbacks: selectorCallbacks,
-              objectiveCConsumesSelf: method.objectiveCConsumesSelf,
-              objectiveCConsumedParameters: copy method.objectiveCConsumedParameters,
-              objectiveCVariadic: method.objectiveCVariadic,
-              objectiveCAvailability: copy method.objectiveCAvailability,
-              objectiveCAsyncCallbackParameter:
-                method.objectiveCAsyncCallbackParameter,
-              objectiveCAsyncResultParameter:
-                method.objectiveCAsyncResultParameter,
-              objectiveCAsyncErrorParameter:
-                method.objectiveCAsyncErrorParameter,
-              cppNativeName: method.cppNativeName.copyBytes(0, method.cppNativeName.byteLength),
-            });
-            matched = Option<NativeMethodCallShape>.some(move shape);
+            matched = Option.some(methodShapeAt(modules, moduleIndex, location, typeSignature, candidate, ownerArguments));
             matchCount = matchCount + 1;
           }
           if (matchCount == 1) return matched;

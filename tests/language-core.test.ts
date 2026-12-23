@@ -5094,7 +5094,8 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.match("task fetch()", new RegExp(taskPattern?.match ?? "$^"));
   assert.match("using (in value)", new RegExp(usingPattern?.match ?? "$^"));
   assert.doesNotMatch("const using = operation;", new RegExp(usingPattern?.match ?? "$^"));
-  for (const declaration of ["export overload function describe(value: i32)", "overload async function load()", "internal overload inline function f()", "overload cold function fail()"]) {
+  for (const declaration of ["export overload function describe(value: i32)", "overload async function load()", "internal overload inline function f()", "overload cold function fail()",
+    "private overload static function make()", "overload constructor(value: i32)"]) {
     assert.match(declaration, overloadPattern, declaration);
   }
   for (const name of ["const overload = 3;", "overload(value);", "function overload(value: i32)"]) {

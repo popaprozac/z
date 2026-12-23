@@ -30,6 +30,8 @@ import {
 } from "./semantic-type-shapes.zs";
 import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { channelTypeKind, programUsesChannels } from "./channel-shapes.zs";
+import { declaredMethodName } from "./semantic-overloads.zs";
+import { staticMethodValueAt } from "./semantic-evidence.zs";
 import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
@@ -3294,7 +3296,7 @@ function localIsAssigned(in body: StatementArena, in name: String): boolean {
 }
 
 // A function value with no environment, written where it is used: a named
-// function or a closure that captures nothing.
+// function, a static method, or a closure that captures nothing.
 function expressionIsEnvironmentFreeFunction(
   in graph: ModuleGraph, moduleIndex: usize, in body: StatementArena,
   in parameters: Array<Parameter>, in tree: ExpressionTree, index: usize, throughLocals: boolean
@@ -3305,6 +3307,12 @@ function expressionIsEnvironmentFreeFunction(
   }
   if (tree.nodes[node].kind == ExpressionKind.closureExpression) {
     return closureCapturesNothing(graph, moduleIndex, tree.nodes[node].offset);
+  }
+  if (tree.nodes[node].kind == ExpressionKind.memberExpression) {
+    return match (staticMethodValueAt(graph.modules[moduleIndex].semanticEvidence, tree.nodes[node].offset)) {
+      some(_) => true;
+      none => false;
+    };
   }
   if (tree.nodes[node].kind != ExpressionKind.identifierExpression) return false;
   const name = view tree.nodes[node].value;
@@ -4806,7 +4814,7 @@ function validateNativeFunction(
   // the vtable starts.
   let traitDispatched = false;
   if (owner.byteLength > 0 && declaration.asynchronous && moduleIndex < graph.modules.length) {
-    const ownedName = `${owner}.${declaration.name}`;
+    const ownedName = `${owner}.${declaredMethodName(graph.modules[moduleIndex], owner, declaration)}`;
     for (const dispatched of graph.modules[moduleIndex].semanticEvidence.traitDispatchedMethods) {
       if (dispatched == ownedName) traitDispatched = true;
     }
@@ -5164,69 +5172,66 @@ function validateNativeAggregate(
   for (const plan of graph.modules[moduleIndex].semanticEvidence.objectiveCSubclasses) {
     if (plan.sourceName == aggregate.name) nativeSubclass = true;
   }
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => {
-      if (aggregate.kind != DeclarationKind.classDeclaration) {
-        throw loweringBoundary(
-          path,
-          "Z1000",
-          `constructor for struct "${aggregate.name}" is not executable in the native compiler yet`,
-          initializer.line,
-          initializer.column,
-          11
-        );
-      }
-      // A native subclass is built by its Objective-C initializer, which
-      // has no failure path yet.
-      match (in initializer.errorType) {
-        some(_) => {
-          if (nativeSubclass) {
-            throw loweringBoundary(
-              path,
-              "Z1000",
-              `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
-              initializer.line,
-              initializer.column,
-              11
-            );
-          }
-        }
-        none => {}
-      }
-      // A closure's `return` leaves the closure, not the constructor.
-      const closureOwned = closureOwnedStatements(initializer.body);
-      let statementIndex: usize = 0;
-      for (const statement of initializer.body.nodes) {
-        // Native subclass validation walks lexical scopes and rejects returns
-        // from the initializer itself, while allowing nested closure returns.
-        if (nativeSubclass) break;
-        const owned = closureOwned[statementIndex];
-        statementIndex = statementIndex + 1;
-        if (owned || statement.kind != StatementKind.returnStatement) continue;
-        throw loweringBoundary(
-          path,
-          "Z1000",
-          `explicit return from constructor for class "${aggregate.name}" is not executable in the first native constructor tier`,
-          statement.line,
-          statement.column,
-          6
-        );
-      }
-      try validateNativeBody(
+  for (const initializer of aggregate.constructors) {
+    if (aggregate.kind != DeclarationKind.classDeclaration) {
+      throw loweringBoundary(
         path,
-        moduleIndex,
-        modules,
-        graph,
-        initializer.body,
-        false,
-        false,
-        typeParameters,
-        initializer.offset,
-        initializer.parameters,
-        false
+        "Z1000",
+        `constructor for struct "${aggregate.name}" is not executable in the native compiler yet`,
+        initializer.line,
+        initializer.column,
+        11
       );
     }
-    none => {}
+    // A native subclass is built by its Objective-C initializer, which
+    // has no failure path yet.
+    match (in initializer.errorType) {
+      some(_) => {
+        if (nativeSubclass) {
+          throw loweringBoundary(
+            path,
+            "Z1000",
+            `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
+            initializer.line,
+            initializer.column,
+            11
+          );
+        }
+      }
+      none => {}
+    }
+    // A closure's `return` leaves the closure, not the constructor.
+    const closureOwned = closureOwnedStatements(initializer.body);
+    let statementIndex: usize = 0;
+    for (const statement of initializer.body.nodes) {
+      // Native subclass validation walks lexical scopes and rejects returns
+      // from the initializer itself, while allowing nested closure returns.
+      if (nativeSubclass) break;
+      const owned = closureOwned[statementIndex];
+      statementIndex = statementIndex + 1;
+      if (owned || statement.kind != StatementKind.returnStatement) continue;
+      throw loweringBoundary(
+        path,
+        "Z1000",
+        `explicit return from constructor for class "${aggregate.name}" is not executable in the first native constructor tier`,
+        statement.line,
+        statement.column,
+        6
+      );
+    }
+    try validateNativeBody(
+      path,
+      moduleIndex,
+      modules,
+      graph,
+      initializer.body,
+      false,
+      false,
+      typeParameters,
+      initializer.offset,
+      initializer.parameters,
+      false
+    );
   }
   for (const field of aggregate.fields) {
     try validateNativeType(path, field.type);

@@ -1,13 +1,15 @@
-// Overload sets of free functions: the rules that keep a set's members apart,
-// the emitted name each member takes, and the ranking a call's selector uses.
-// The selector's trial checks run in module-resolver.zs; everything here
-// compares types only, so other callables (C++ imports, methods) can share it.
+// Overload sets of functions, methods, static methods, and constructors: the
+// rules that keep a set's members apart, the emitted name each member takes,
+// and the ranking a call's selector uses. The selector's trial checks run in
+// module-resolver.zs; everything here compares types only.
 
 import { TextBuffer } from "std/text";
-import { ParsedModule, functionSymbolIndexAt } from "./module-symbols.zs";
+import { ParsedModule, functionSymbolIndexAt, moduleSymbolIndex } from "./module-symbols.zs";
+import { FunctionDeclaration } from "./parser.zs";
 import {
   ModuleFunctionSignature,
   ModuleGraph,
+  ModuleMethodSignature,
   ModuleResolveError,
   ModuleResolveErrorKind,
   ModuleResolveNote,
@@ -166,6 +168,30 @@ function overloadSpelling(in signature: ModuleFunctionSignature): String {
   return output.finish();
 }
 
+function memberName(in name: String, in spelling: String): String {
+  let output = TextBuffer();
+  output.append(name);
+  output.append("__O_");
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    const byte = spelling.byteAt(index);
+    output.appendAscii(hexDigit(byte >> 4));
+    output.appendAscii(hexDigit(byte & 15));
+    index = index + 1;
+  }
+  return output.finish();
+}
+
+// The source name of a function from the one lowering uses, for a message.
+export function overloadSourceName(in name: String): String {
+  let index: usize = 0;
+  while (index + 4 < name.byteLength) {
+    if (name.copyBytes(index, index + 4) == "__O_") return name.copyBytes(0, index);
+    index = index + 1;
+  }
+  return copy name;
+}
+
 // The name lowering and C emission use for a function: a member of an
 // overload set adds `__O_` and the hex of its parameter spelling; any other
 // function keeps its name.
@@ -174,20 +200,26 @@ export function overloadMemberName(in symbol: ModuleSymbol): String {
   return match (in symbol.functionSignature) {
     some(signature) => {
       const spelling = overloadSpelling(signature);
-      let output = TextBuffer();
-      output.append(symbol.name);
-      output.append("__O_");
-      let index: usize = 0;
-      while (index < spelling.byteLength) {
-        const byte = spelling.byteAt(index);
-        output.appendAscii(hexDigit(byte >> 4));
-        output.appendAscii(hexDigit(byte & 15));
-        index = index + 1;
-      }
-      select output.finish();
+      select memberName(symbol.name, spelling);
     }
     none => copy symbol.name;
   };
+}
+
+// The same for a method or constructor. A static method may share both its
+// name and its parameter types with an instance method, and both emit as
+// functions named after the type, so a static one's spelling says so.
+export function overloadMethodName(in method: ModuleMethodSignature): String {
+  if (!method.overloaded) return copy method.name;
+  let spelling = overloadSpelling(method.signature);
+  if (method.staticMethod && method.name != "constructor") spelling = `static${spelling}`;
+  return memberName(method.name, spelling);
+}
+
+// The emitted name of the overload of `next` an iterator loop calls: the one
+// that takes no arguments.
+export function iteratorStepMemberName(): String {
+  return memberName("next", "()");
 }
 
 // `name(a: A, inout b: B)`, as a member reads in a diagnostic.
@@ -271,6 +303,71 @@ function membersCollision(
   return Option<usize>.none;
 }
 
+// Reports the later of two members of `name` that some call could not tell apart.
+function requireDistinctMembers(
+  in path: String,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String,
+  in earlier: ModuleFunctionSignature,
+  earlierLine: usize,
+  earlierColumn: usize,
+  in later: ModuleFunctionSignature,
+  laterLine: usize,
+  laterColumn: usize
+): void throws ModuleResolveError {
+  const count = match (membersCollision(modules, moduleIndex, earlier, later)) {
+    some(shared) => shared;
+    none => return;
+  };
+  const shared = joinedPrefix(later.parameterTypes, count);
+  let error = codedModuleResolutionError(
+    ModuleResolveErrorKind.duplicateBinding,
+    "Z0603",
+    path,
+    `overloads of ${name} can't be told apart: both take (${shared})`,
+    laterLine,
+    laterColumn,
+    1
+  );
+  error.notes.push(ModuleResolveNote({
+    path: copy path,
+    line: earlierLine,
+    column: earlierColumn,
+    length: 1,
+    message: `the other overload, ${overloadDisplay(name, earlier)}`,
+  }));
+  error.help = "overloads must differ in parameter count or in a parameter type; passing modes, return types, and effects do not count";
+  throw error;
+}
+
+// A type's methods, or its constructors: static and instance methods of one
+// name are separate sets, as a call names one or the other.
+function requireDistinctTypeMembers(
+  in path: String,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in owner: String,
+  in members: Array<ModuleMethodSignature>
+): void throws ModuleResolveError {
+  let later: usize = 0;
+  while (later < members.length) {
+    const laterMember = view members[later];
+    let earlier: usize = 0;
+    while (earlier < later) {
+      const earlierMember = view members[earlier];
+      if (laterMember.overloaded && earlierMember.overloaded && laterMember.name == earlierMember.name
+        && laterMember.staticMethod == earlierMember.staticMethod) {
+        const name = `${owner}.${laterMember.name}`;
+        try requireDistinctMembers(path, modules, moduleIndex, name, earlierMember.signature, earlierMember.line,
+          earlierMember.column, laterMember.signature, laterMember.line, laterMember.column);
+      }
+      earlier = earlier + 1;
+    }
+    later = later + 1;
+  }
+}
+
 // Every overload set in every module: its members can be told apart, and
 // members published to C, which has no overloading, carry their own names.
 export function validateOverloadSets(
@@ -287,6 +384,17 @@ export function validateOverloadSets(
     let index: usize = 0;
     while (index < symbols.length) {
       if (symbols[index].kind == ModuleSymbolKind.functionSymbol && symbols[index].overloaded) members.push(index);
+      if (symbols[index].kind == ModuleSymbolKind.structSymbol || symbols[index].kind == ModuleSymbolKind.classSymbol) {
+        match (in symbols[index].typeSignature) {
+          some(signature) => {
+            try requireDistinctTypeMembers(parsed[moduleIndex].path, modules, moduleIndex, symbols[index].name,
+              signature.methods);
+            try requireDistinctTypeMembers(parsed[moduleIndex].path, modules, moduleIndex, symbols[index].name,
+              signature.constructors);
+          }
+          none => {}
+        }
+      }
       index = index + 1;
     }
     let laterPosition: usize = 0;
@@ -299,31 +407,9 @@ export function validateOverloadSets(
         if (symbols[earlier].name == symbols[later].name) {
           match (in symbols[earlier].functionSignature) {
             some(earlierSignature) => match (in laterSignature) {
-              some(laterMember) => match (membersCollision(modules, moduleIndex, earlierSignature, laterMember)) {
-                some(count) => {
-                  const name = view symbols[later].name;
-                  const shared = joinedPrefix(laterMember.parameterTypes, count);
-                  let error = codedModuleResolutionError(
-                    ModuleResolveErrorKind.duplicateBinding,
-                    "Z0603",
-                    parsed[moduleIndex].path,
-                    `overloads of ${name} can't be told apart: both take (${shared})`,
-                    symbols[later].line,
-                    symbols[later].column,
-                    1
-                  );
-                  error.notes.push(ModuleResolveNote({
-                    path: copy parsed[moduleIndex].path,
-                    line: symbols[earlier].line,
-                    column: symbols[earlier].column,
-                    length: 1,
-                    message: `the other overload, ${overloadDisplay(name, earlierSignature)}`,
-                  }));
-                  error.help = "overloads must differ in parameter count or in a parameter type; passing modes, return types, and effects do not count";
-                  throw error;
-                }
-                none => {}
-              }
+              some(laterMember) => try requireDistinctMembers(parsed[moduleIndex].path, modules, moduleIndex,
+                symbols[later].name, earlierSignature, symbols[earlier].line, symbols[earlier].column, laterMember,
+                symbols[later].line, symbols[later].column);
               none => {}
             }
             none => {}
@@ -370,21 +456,58 @@ function requireDistinctCExportNames(in module: ParsedModule): void throws Modul
   }
 }
 
-// Whether any module declares an `overload function`.
+// Whether any module declares an overload set.
 export function programsDeclareOverloads(in parsed: Array<ParsedModule>): boolean {
   for (const module of parsed) {
     for (const declaration of module.program.functions) {
       if (declaration.overloaded) return true;
     }
+    for (const aggregate of module.program.aggregates) {
+      for (const method of aggregate.methods) {
+        if (method.overloaded) return true;
+      }
+      for (const declared of aggregate.constructors) {
+        if (declared.overloaded) return true;
+      }
+    }
   }
   return false;
 }
 
+// The emitted name of the member declared at `offset`, or "" when it is not
+// one of an overload set.
+function memberNameAt(in members: Array<ModuleMethodSignature>, offset: usize): String {
+  for (const member of members) {
+    if (member.overloaded && member.offset == offset) return overloadMethodName(member);
+  }
+  return "";
+}
+
+// The emitted name of a method declared on `owner`: its own unless it is a
+// member of an overload set.
+export function declaredMethodName(
+  in module: ResolvedModule,
+  in owner: String,
+  in method: FunctionDeclaration
+): String {
+  const typeIndex = moduleSymbolIndex(module, owner);
+  if (method.overloaded && typeIndex < module.symbols.length) {
+    match (in module.symbols[typeIndex].typeSignature) {
+      some(signature) => {
+        const name = memberNameAt(signature.methods, method.offset);
+        if (name.byteLength > 0) return name;
+      }
+      none => {}
+    }
+  }
+  return copy method.name;
+}
+
 // Lowering and C emission find a function by its name, and a checked call to
 // a member of an overload set already names the member by its emitted name
-// (overloadMemberName). Before lowering, each member's declaration takes that
-// name too. A C export without its own `@abi(c, name:)` keeps the Z name as
-// its C symbol.
+// (overloadMemberName, overloadMethodName). Before lowering, each member's
+// declaration takes that name too. A C export without its own
+// `@abi(c, name:)` keeps the Z name as its C symbol.
 export function nameOverloadDeclarations(inout parsed: Array<ParsedModule>, in graph: ModuleGraph): void {
   let moduleIndex: usize = 0;
   while (moduleIndex < graph.modules.length && moduleIndex < parsed.length) {
@@ -412,6 +535,37 @@ export function nameOverloadDeclarations(inout parsed: Array<ParsedModule>, in g
         }
       }
       functionIndex = functionIndex + 1;
+    }
+    let aggregateIndex: usize = 0;
+    while (aggregateIndex < program.aggregates.length) {
+      const typeIndex = moduleSymbolIndex(graph.modules[moduleIndex], program.aggregates[aggregateIndex].name);
+      if (typeIndex < graph.modules[moduleIndex].symbols.length) {
+        match (in graph.modules[moduleIndex].symbols[typeIndex].typeSignature) {
+          some(signature) => {
+            let methodIndex: usize = 0;
+            while (methodIndex < program.aggregates[aggregateIndex].methods.length) {
+              const name = memberNameAt(signature.methods, program.aggregates[aggregateIndex].methods[methodIndex].offset);
+              if (name.byteLength > 0) {
+                program.aggregates[aggregateIndex].methods[methodIndex].name = copy name;
+                renamed = true;
+              }
+              methodIndex = methodIndex + 1;
+            }
+            let constructorIndex: usize = 0;
+            while (constructorIndex < program.aggregates[aggregateIndex].constructors.length) {
+              const name = memberNameAt(signature.constructors,
+                program.aggregates[aggregateIndex].constructors[constructorIndex].offset);
+              if (name.byteLength > 0) {
+                program.aggregates[aggregateIndex].constructors[constructorIndex].name = copy name;
+                renamed = true;
+              }
+              constructorIndex = constructorIndex + 1;
+            }
+          }
+          none => {}
+        }
+      }
+      aggregateIndex = aggregateIndex + 1;
     }
     if (renamed) parsed[moduleIndex].program = program;
     moduleIndex = moduleIndex + 1;
