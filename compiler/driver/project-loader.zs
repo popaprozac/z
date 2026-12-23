@@ -31,6 +31,7 @@ import { NativeForeignModuleContract } from "../frontend/semantic-foreign.zs";
 import { diagnosticMessage } from "./diagnostics.zs";
 import {
   cachedParse,
+  evictForeignCaches,
   keepParse,
   loadForeignModuleContract,
   readSourceText,
@@ -320,7 +321,13 @@ export function loadProject(
   release: boolean
 ): NativeProject throws String {
   let cache = SourceCache({});
-  return try loadCachedProject(entryPath, generatedPath, release, inout cache);
+  const loaded = attempt loadCachedProject(entryPath, generatedPath, release, inout cache);
+  // Not in loadCachedProject, which `z lsp` checks with on every edit.
+  evictForeignCaches(inout cache);
+  return match (loaded) {
+    success(project) => project;
+    failure(message) => throw message;
+  };
 }
 
 // As loadProject, reading through `cache` and keeping what it can reuse.
@@ -532,6 +539,7 @@ export function loadProjectDeclarations(
     true,
     inout errors
   );
+  evictForeignCaches(inout cache);
   const graphOutcome = attempt resolveModuleDeclarations(
     modules,
     canonicalEntry,

@@ -59,8 +59,10 @@ export function compilerHostArchitecture(): String {
 // answers its stamp: "<modification time in ns> <size> <inode>", or "" when
 // it cannot be read. Operation 3 removes the file, or an empty directory.
 // Operation 4 creates a directory from the path as a mkdtemp template and
-// answers its name, or "". The prelude already includes <sys/stat.h> for
-// fs.isDirectory and <unistd.h> for process.run.
+// answers its name, or "". Operation 5 answers "older" when the path was
+// modified at least `byte` hours ago. The prelude already includes
+// <sys/stat.h> for fs.isDirectory, <unistd.h> for process.run and
+// <windows.h> for fs.lock, but not <time.h>.
 // shortcut: raw C cannot take a String, so the path arrives one byte at a
 // time, as in pkg-config.zs; pass it whole once the driver no longer builds
 // with Stage 0.
@@ -89,6 +91,20 @@ function compilerFileStep(operation: i32, byte: u8): cstring {
   if (operation == 3) {
     remove(path);
     return "";
+  }
+  if (operation == 5) {
+    struct stat dated;
+    if (stat(path, &dated) != 0) return "";
+#if defined(_WIN32)
+    FILETIME time;
+    GetSystemTimeAsFileTime(&time);
+    const long long now = (long long)((((unsigned long long)time.dwHighDateTime << 32)
+      | time.dwLowDateTime) / 10000000ULL) - 11644473600LL;
+#else
+    extern time_t time(time_t *);
+    const long long now = (long long)time(NULL);
+#endif
+    return now - (long long)dated.st_mtime >= byte * 3600LL ? "older" : "";
   }
 #if defined(_WIN32)
   return "";
@@ -129,6 +145,13 @@ export function compilerFileStamp(in path: String): String {
 export function compilerRemoveFile(in path: String): void {
   compilerFilePath(path);
   compilerFileStep(3, 0);
+}
+
+// Whether a file or directory was modified at least `hours` ago; false when
+// that cannot be read.
+export function compilerFileOlderThan(in path: String, hours: u8): boolean {
+  compilerFilePath(path);
+  return String.from(compilerFileStep(5, hours)) == "older";
 }
 
 // Creates a directory no other process has, named `prefix` and six more

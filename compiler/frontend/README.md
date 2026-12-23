@@ -539,7 +539,7 @@ contract, so unchanged checks reuse the declaration stream while transitive
 header changes regenerate it. Missing contracts/adapters and contracts that
 require unsupported unions, richer records, or facts fail at the source import. Exact
 status-literal range checks,
-richer declaration facts, foreign-cache locking, and eviction remain;
+richer declaration facts and foreign-cache locking remain;
 raw decoding alone is never a trusted foreign import.
 Swift targets, broader target selection, custom profiles, polished
 diagnostics, fixed-array-to-Slice lowering, general console formatting, and
