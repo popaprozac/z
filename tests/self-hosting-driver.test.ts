@@ -1757,6 +1757,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(iteratorPlacesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "this 6 left 0\ncaptured 2\ncaptured 1\nsaid 1\nsaid 2\ncount 5\nb2\nb1\nc2\nc1\nc0\n"
     + "c 1\nc 2\nd 1\nd 2\nd 3\nfirst1\nsecond0\n");
+  // What a function and a closure may do with a generator they own or borrow.
+  // Stage 0 cannot step a borrowed one.
+  const generatorMovesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generator-moves.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(generatorMovesRun.status, 0, generatorMovesRun.stderr);
+  assert.equal(generatorMovesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "temporary 1\ngiven 1\ngiven 2\nnamed 1\nrenamed 1\nrenamed 2\nheld 1\nheld 2\nreturned 1\nreturned 2\n"
+    + "captured 1\ncaptured 2\ncaptured none\nborrowed 1\nborrowed 2\nborrowed 3\nno more\n");
   // What a closure that runs twice may do with a value it captured. Stage 0
   // has no closure inside an Option.
   const lentCapturesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-lent-captures.zs")], {
