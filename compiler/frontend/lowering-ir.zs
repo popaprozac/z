@@ -43114,8 +43114,23 @@ function appendLoweredProgramBody(
       }
       none => {}
     }
+    let typedMethodIndex: usize = 0;
     for (const method of aggregate.methods) {
+      const methodPosition = typedMethodIndex;
+      typedMethodIndex = typedMethodIndex + 1;
       if (method.typeParameters.length > 0) continue;
+      // The instance's own check settles what the method's body calls, such
+      // as `await this.load()`, which starts through that callable's type.
+      if (
+        useIndex < structInstances.length
+        && structInstances[useIndex].checked
+        && methodPosition < structInstances[useIndex].methods.length
+      ) {
+        try collectInstanceFunctionTypes(program, methodImportedTypes, method,
+          structInstances[useIndex].methods[methodPosition], structInstances[useIndex].inferredTypes,
+          inout functionTypes);
+        continue;
+      }
       try collectFunctionDeclarationTypes(
         program,
         methodImportedTypes,

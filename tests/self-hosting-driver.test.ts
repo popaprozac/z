@@ -1815,6 +1815,37 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "ran by runner", "ran by runner", "released box 19", "",
     ].join("\n"));
   }
+  // An async method of a generic class awaits another of the class's own
+  // async methods, or a generic async function, at the instance's types (once
+  // an internal compiler error): by `try`, `attempt`, a plain await, and
+  // `task`, here and in an imported class, beside the non-generic twin.
+  // Stage 0 prints the same; each String instance's values are released once
+  // under the sanitizers.
+  const selfAwaitSource = resolve(projectRoot, "tests/fixtures/native-generic-async-method-self-await/main.zs");
+  const selfAwaitOutput = [
+    "ok 3", "failed 1", "ok 3", "failed 2", "check 0 3", "ok 3", "failed 4", "ok 3", "failed -5", "look 3",
+    "ok text", "failed 1", "ok text", "failed 2", "check 0 3", "ok text", "failed 4", "ok text", "failed -5",
+    "look text", "ok 7", "failed 8", "ok 9", "failed 9", "",
+  ].join("\n");
+  const selfAwaitStage0 = spawnSync(process.execPath, [cli, "run", selfAwaitSource], { encoding: "utf8", timeout: 120_000 });
+  assert.equal(selfAwaitStage0.status, 0, selfAwaitStage0.stderr);
+  assert.equal(selfAwaitStage0.stdout, selfAwaitOutput);
+  const selfAwaitProgram = resolve(directory, "generic-async-method-self-await");
+  const selfAwaitBuild = spawnSync(driver, ["build", selfAwaitSource, selfAwaitProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(selfAwaitBuild.status, 0, selfAwaitBuild.stderr);
+  const sanitizedSelfAwait = resolve(directory, "generic-async-method-self-await-sanitized");
+  const sanitizedSelfAwaitBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${selfAwaitProgram}.c`, "-o", sanitizedSelfAwait,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedSelfAwaitBuild.status, 0, sanitizedSelfAwaitBuild.stderr);
+  for (const program of [selfAwaitProgram, sanitizedSelfAwait]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, selfAwaitOutput);
+  }
   // A block-bodied async closure in a local with a written type: uses of the
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.
