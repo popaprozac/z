@@ -5,12 +5,13 @@ import { compilerHostArchitecture, compilerHostPlatform } from "./host-platform.
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
 import { prepareCheckedModules } from "../frontend/lowering-ir.zs";
-import { parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
+import { addIterationModule, parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
 import {
   importedModulePath,
   directoryName,
   isLocalModuleHeader,
   isStandardModuleHeader,
+  iterationModuleSource,
   normalizedModulePath,
   sourceStandardModuleRelativePath,
 } from "../frontend/module-paths.zs";
@@ -314,6 +315,14 @@ function loadModule(
   }
 }
 
+// Once every file is loaded: the one module that has none.
+function loadIterationModule(inout modules: Array<ParsedModule>): void throws String {
+  match (attempt addIterationModule(inout modules)) {
+    success => {}
+    failure(error) => throw diagnosticMessage(error, iterationModuleSource);
+  }
+}
+
 // `release` is the build mode `build.release` and `if comptime` see; `z check`,
 // `z test`, and `z emit` load in debug mode.
 export function loadProject(
@@ -367,6 +376,7 @@ export function loadCachedProject(
     false,
     inout declarationErrors
   );
+  try loadIterationModule(inout modules);
 
   const baseGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
     modules,
@@ -412,6 +422,7 @@ export function loadCachedProject(
         inout declarationErrors
       );
     }
+    try loadIterationModule(inout modules);
     try requireSingleAdapterExports(modules, config);
     const adaptedGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
       modules,
@@ -538,6 +549,7 @@ export function loadProjectDeclarations(
     true,
     inout errors
   );
+  try loadIterationModule(inout modules);
   evictForeignCaches(inout cache);
   const graphOutcome = attempt resolveModuleDeclarations(
     modules,

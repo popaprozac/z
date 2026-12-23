@@ -3591,7 +3591,24 @@ iterator may keep a `const` identity while lending its mutable receiver.
 Temporary iterators already have unique compiler-owned storage, so their loop
 syntax omits `inout`. Each `some` payload becomes an owned immutable loop
 binding and receives normal end-of-iteration cleanup. The stored iterator
-survives the loop.
+survives the loop. Each pass steps the iterator its place holds then, so a body
+that assigns a new one there continues with the new one.
+
+`Iterator<T>` is an ordinary trait, so it bounds a type parameter. The body
+steps the iterator as it would any stored one:
+
+```z
+function sum<I: Iterator<i32>>(inout source: I): i32 {
+  let total = 0;
+  for (const value of inout source) {
+    total = total + value;
+  }
+  return total;
+}
+
+let countdown = Countdown({ current: 3 });
+const total = sum(inout countdown); // 6
+```
 
 Built-in arrays, slices, maps, and sets keep the borrowed collection semantics
 described above and reject `of inout`. Consuming iteration, mutable element
@@ -4439,6 +4456,22 @@ borrow by default. `move` creates an owned capture when a closure must escape:
 ```z
 const deferred: () => i32 = move () => resource.value;
 ```
+
+A `move` closure owns its captures, but lends them to its body, which can run
+again. Passing a captured value on, returning it, or capturing it in another
+`move` closure is an error where that would move it; `copy` gives each run its
+own:
+
+```z
+function announce(name: String): () => void {
+  // move () => keep(name)            // error: cannot move captured value "name"
+  return move (): void => keep(copy name);
+}
+```
+
+A closure passed directly to `thread.spawn`, to `Mutex.withLock`, or, when it is
+async, to `TaskScope.schedule` runs once, so its body may give its captures
+away.
 
 A borrowed capture observes the original binding rather than a creation-time
 snapshot, regardless of whether the closure has an expression or block body:

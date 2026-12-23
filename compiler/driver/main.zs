@@ -22,6 +22,7 @@ import {
 } from "../frontend/foreign-contracts.zs";
 import {
   directoryName,
+  iterationModulePath,
   normalizedModulePath,
 } from "../frontend/module-paths.zs";
 import {
@@ -1168,6 +1169,8 @@ function runCacheMetadata(
     }
   }
   for (const module of project.modules) {
+    // Built into the compiler, which the key already names.
+    if (module.path == iterationModulePath) continue;
     try appendFileCacheEvidence(
       inout output,
       inout inputs,

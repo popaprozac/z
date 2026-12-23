@@ -149,6 +149,7 @@ import {
   copyValueBindings,
   closeArenaViewBindings,
   expressionViewOrigin,
+  lentCaptureBindingName,
   liveViewBindingForOwner,
   liveViewBindingForStoragePath,
   activeTaskLoanConflict,
@@ -208,6 +209,7 @@ import {
 import {
   consumeOwnedExpressionNode,
   consumeOwnedExpressionSyntax,
+  lentCaptureMoveError,
   expressionStorageRootName,
   expressionIsTemporaryMemberPath,
   identifierLookupName,
@@ -242,6 +244,7 @@ import {
   hasKnownAggregate,
   isForeignUnionType,
   isActiveTypeParameter,
+  boundIteratorElementType,
   typeMentionsActiveTypeParameter,
   isKnownMatchVariant,
   matchShape,
@@ -273,8 +276,8 @@ import {
   transparentTypeLocation,
   transparentTypeName,
   typeSatisfiesTrait,
+  generatorIteratorElement,
   iteratorElementType,
-  iteratorNextConformance,
   inferredTypeSymbolLocation,
   isUnresolvedExternalType,
   objcProtocolChain,
@@ -1483,6 +1486,12 @@ function closureCaptureNames(
 
 function threadBodyClosureBindingName(offset: usize): String {
   return `__z_native_thread_body_closure_${offset}`;
+}
+
+// Marks a closure its destination runs exactly once, whose body may give away
+// the values it captured.
+function runOnceClosureBindingName(offset: usize): String {
+  return `__z_native_run_once_closure_${offset}`;
 }
 
 function closureCaptureModeBindingName(in capture: String): String {
@@ -8038,6 +8047,14 @@ function instanceTypeArguments(in parameters: Array<String>, in arguments: Array
   return bound;
 }
 
+// Whether the body being checked is one instance of a generic one.
+function checksInstance(in bindings: Array<NativeValueBinding>): boolean {
+  for (const binding of bindings) {
+    if (stringStartsWith(binding.name, typeArgumentBinding)) return true;
+  }
+  return false;
+}
+
 // The call resolution of this module's own check, when it went to a trait: a
 // call on a type parameter, which that trait bounds.
 function boundTraitCall(in modules: Array<ResolvedModule>, moduleIndex: usize, callOffset: usize): Option<ModuleCallResolution> {
@@ -13725,6 +13742,8 @@ function inferExpressionNodeKind(
     const threadBody = valueBindingType(bindings, threadBodyMarker) == "true"
       || valueBindingType(bindings, "__z_native_thread_body") == "true" ? "true" : "";
     addValueBinding(inout closureBindings, "__z_native_thread_body", threadBody);
+    const runOnceMarker = runOnceClosureBindingName(node.offset);
+    const runsOnce = valueBindingType(bindings, runOnceMarker) == "true";
     const objectiveCCallbackExecutor = valueBindingType(
       bindings, `__z_native_objc_callback_executor_${node.offset}`
     );
@@ -13882,6 +13901,10 @@ function inferExpressionNodeKind(
           && typeMovesOnOwnedUse(modules, moduleIndex, captureType)
         ) {
           if (valueBindingIsBorrowed(bindings, capture)) {
+            const lentCapture = lentCaptureBindingName(capture);
+            if (valueBindingType(bindings, lentCapture) == "true") {
+              throw lentCaptureMoveError(module, modules, moduleIndex, capture, captureType, node.line, node.column);
+            }
             throw resolutionError(
               ModuleResolveErrorKind.typeMismatch,
               module.path,
@@ -13891,6 +13914,11 @@ function inferExpressionNodeKind(
             );
           }
           markValueBindingMoved(inout bindings, capture, node.line, node.column, 1);
+          if (!runsOnce) {
+            borrowClosureBindingInPlace(inout closureBindings, capture);
+            const lentCapture = lentCaptureBindingName(capture);
+            addValueBinding(inout closureBindings, lentCapture, "true");
+          }
         }
       } else {
         let visiting = Array<String>();
@@ -15579,6 +15607,8 @@ function inferExpressionNodeKind(
             if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
             const bodyMarker = threadBodyClosureBindingName(tree.nodes[argument].offset);
             addValueBinding(inout workerBindings, bodyMarker, "true");
+            const runOnceMarker = runOnceClosureBindingName(tree.nodes[argument].offset);
+            addValueBinding(inout workerBindings, runOnceMarker, "true");
           }
           try inferUnclassifiedCallArguments(
             module,
@@ -16313,6 +16343,12 @@ function inferExpressionNodeKind(
               "__z_native_closure_executor_context",
               "thread.main"
             );
+            // An async operation's frame takes its captures; a synchronous
+            // one stays an ordinary closure, as in Stage 0.
+            if (asyncOperation) {
+              const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
+              addValueBinding(inout taskScopeBindings, runOnceMarker, "true");
+            }
             const closureType = try inferExpressionNodeTypeExpected(
               module,
               modules,
@@ -16933,6 +16969,8 @@ function inferExpressionNodeKind(
                 "__z_native_closure_executor_context",
                 inheritedExecutorContext
               );
+              const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
+              addValueBinding(inout withLockBindings, runOnceMarker, "true");
               const closureType = try inferExpressionNodeTypeExpected(
                 module,
                 modules,
@@ -20161,7 +20199,8 @@ function requireStoredCollection(
 // `next(inout this): Option<T>` until `none`. Returns T, or "" for any other
 // iterable. The rules are Stage 0's: stored iterator storage is stepped only
 // through an explicit `inout`, a value iterator must be in `let` storage (a
-// class's state is behind its handle), and a temporary is not `inout`.
+// class's state is behind its handle), and a temporary is not `inout`. In a
+// generic body the iterator may be a type parameter that `Iterator<T>` bounds.
 function iteratorLoopElementType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -20172,7 +20211,13 @@ function iteratorLoopElementType(
   in bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
-  const element = iteratorElementType(modules, moduleIndex, iterableType);
+  let element = iteratorElementType(modules, moduleIndex, iterableType);
+  if (element.byteLength == 0) element = boundIteratorElementType(modules, moduleIndex, bindings, iterableType);
+  // The body wrote `inout` for the bound, and in this instance a generator
+  // meets it.
+  if (element.byteLength == 0 && arena.nodes[index].mutableBinding && checksInstance(bindings)) {
+    element = generatorIteratorElement(iterableType);
+  }
   match (in arena.nodes[index].expression) {
     some(iterable) => match (in iterable.tree) {
       some(tree) => {
@@ -20185,15 +20230,6 @@ function iteratorLoopElementType(
           }
           try requireStoredCollection(module, tree, tree.root, iterableType);
           return "";
-        }
-        const conformance = iteratorNextConformance(modules, moduleIndex, iterableType, element);
-        if (conformance == "missing") {
-          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-            `"${iterableType}" does not implement Iterator<${element}>.next`, line, column);
-        }
-        if (conformance == "mismatch") {
-          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-            `method ${iterableType}.next does not match trait requirement Iterator<${element}>.next`, line, column);
         }
         const steps = overloadedMethodShapes(modules, moduleIndex, iterableType, "next", false);
         for (const method of steps) {
