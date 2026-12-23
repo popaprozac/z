@@ -183,6 +183,36 @@ async function failedWorker(): void {
   }
 }
 
+function check(code: i32): i32 throws WorkError {
+  if (code != 0) throw WorkError({ code });
+  return code;
+}
+
+// A failure returned as a value is not a failed worker: it waits.
+@thread(main)
+async function returnedFailure(): void {
+  const { sender, receiver } = Channel<TaskScope>.bounded(1);
+  const worker = thread.spawn(async move (): Result<i32, WorkError> => {
+    const tasks = make();
+    finish(tasks);
+    match (attempt await sender.send(move tasks)) {
+      success => {}
+      failure(_) => return attempt check(0);
+    }
+    return attempt check(7);
+  });
+  const returned = await worker;
+  match (await receiver.receive()) {
+    some(tasks) => {
+      match (returned) {
+        success(_) => console.log("returned: worker succeeded");
+        failure(error) => console.log(`returned: code ${error.code}, ran ${tally(0, 0)}, accepted after ${accepted(tasks)}`);
+      }
+    }
+    none => console.log("returned: no scope");
+  }
+}
+
 @thread(main)
 async function main(): i32 {
   await helperScope();
@@ -190,5 +220,6 @@ async function main(): i32 {
   await appScope();
   await cancelledWorker();
   await failedWorker();
+  await returnedFailure();
   return 0;
 }

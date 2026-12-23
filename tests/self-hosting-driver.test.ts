@@ -10332,7 +10332,8 @@ test("closes the TaskScopes a worker made when the worker ends natively", () => 
   const fixtures = [
     ["native-taskscope-worker-ends", "helper: handed 1, ran 1, accepted after false\n"
       + "holder: handed 1, ran 2, accepted after false\nclass: handed 1, ran 3, accepted after false\n"
-      + "cancelled: unwound 1, accepted after false\nfailed: code 7, unwound 2, accepted after false\n"],
+      + "cancelled: unwound 1, accepted after false\nfailed: code 7, unwound 2, accepted after false\n"
+      + "returned: code 7, ran 4, accepted after false\n"],
     ["native-taskscope-worker-ends-race", "handed 1, every accepted operation ran or unwound true\n"],
   ] as const;
   for (const [name, expected] of fixtures) {

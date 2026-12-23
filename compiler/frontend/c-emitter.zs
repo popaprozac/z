@@ -16030,12 +16030,16 @@ function appendBlockingExecutor(inout output: TextBuffer, in program: LoweredPro
 
 // The scopes made on a blocking wait's own executor close as a worker's do,
 // cancelled if the awaited call failed; `result` holds what it returned.
+// shortcut: a lowered function type does not say whether it throws, so a
+// callable's wait takes a returned failure for a thrown one; give the type an
+// error field when that matters.
 function appendBlockingExecutorEnd(
-  inout output: TextBuffer, in program: LoweredProgram, in indent: String, in resultType: LoweredType
+  inout output: TextBuffer, in program: LoweredProgram, in indent: String, in resultType: LoweredType,
+  mayThrow: boolean
 ): void {
   if (programUsesExecutorHop(program)) {
     if (programTracksExecutorScopes(program)) {
-      let failed = resultFailureTest(resultType, "result");
+      let failed = mayThrow ? resultFailureTest(resultType, "result") : "";
       if (failed.byteLength == 0) failed = "false";
       output.append(`${indent}while (executor == &executor_storage && z_stage1_task_scope_close_next(executor, ${failed})) {}\n`);
     }
@@ -16079,7 +16083,7 @@ function appendYieldFrameDriver(
     appendInvocationResultTake(inout output, program, declaration.returnType, resultType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType);
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType, declaration.throwsError);
   if (declaration.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
 }
@@ -16126,7 +16130,7 @@ function appendPersistentAsyncParentDriver(
   if (resultNeedsDeinit) output.append("frame->live_result = false;\n  ");
   appendPersistentAsyncParentName(inout output, declaration);
   output.append("_destroy(frame);\n");
-  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType);
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType, declaration.throwsError);
   output.append("  return result;\n}\n\n");
 }
 
@@ -20652,7 +20656,7 @@ function appendAsyncCallableAwaitHelpers(
       }
       output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n");
       output.append("  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n");
-      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType);
+      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -21031,7 +21035,7 @@ function appendAsyncObjectiveCMethodAwaitHelper(
     } else appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType);
+  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     output.append("  return result;\n");
   }
@@ -22879,7 +22883,7 @@ function appendAsyncMethodAwaitHelpers(
         expressionIndex
       );
       output.append("_destroy(frame);\n");
-      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType);
+      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -22994,7 +22998,7 @@ function appendTraitAsyncAwaitHelpers(
     appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType);
+  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
   if (!asyncMethodAwaitStartsChild(program, owner, expressionIndex)) return;
@@ -26593,7 +26597,7 @@ function appendThreadFrameBody(
     output.append("  if (!cancelled && invocation.take_result != NULL) invocation.take_result(invocation.task, NULL);\n");
   }
   output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n");
-  const failed = resultFailureTest(resultType, "result");
+  const failed = functionThrows(program, spawn.workerFrameName) ? resultFailureTest(resultType, "result") : "";
   appendWorkerScopesClose(inout output, program, spawn.value, failed);
   output.append("  if (executor.head != NULL || executor.tail != NULL) abort();\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "NULL");
@@ -26615,7 +26619,16 @@ function appendWorkerScopesClose(
   output.append(`Z_${taskName}_is_cancellation_requested(_z_stage1_task_storage))) {}\n`);
 }
 
+function functionThrows(in program: LoweredProgram, in name: String): boolean {
+  for (const target of program.functions) {
+    if (target.name == name) return target.throwsError;
+  }
+  return false;
+}
+
 // A function that throws returns a Result, whose failure is what it threw.
+// One that returns a Result as its value has not failed: ask only where the
+// function throws.
 function resultFailureTest(in type: LoweredType, in value: String): String {
   if (type.kind != LoweredTypeKind.enumType || !stringStartsWith(type.name, "__z_Result_")) return "";
   return `${value}.tag == Z_${type.name}Tag_failure`;
@@ -33108,8 +33121,6 @@ function programUsesObjectiveCAsyncCompletion(
   return false;
 }
 
-// A main-executor hop: an awaited child started on another executor, or work
-// scheduled on thread.main that a scope off main may poll.
 // Executors on a stack list the scopes made on them only where a scope can
 // be given work: without hops nothing schedules, and an empty scope never
 // reaches its executor.
@@ -33117,6 +33128,8 @@ function programTracksExecutorScopes(in program: LoweredProgram): boolean {
   return programUsesTaskScope(program) && programUsesExecutorHop(program);
 }
 
+// A main-executor hop: an awaited child started on another executor, or work
+// scheduled on thread.main that a scope off main may poll.
 function programUsesExecutorHop(in program: LoweredProgram): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
