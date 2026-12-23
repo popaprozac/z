@@ -8673,6 +8673,27 @@ function callIsExecutorPlaced(in tree: ExpressionTree, callIndex: usize): boolea
   return false;
 }
 
+// Whether a function value that cannot fail stands where one that may is
+// expected, which makes a new value of it: an adapter, not the stored one.
+function functionGainsThrows(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in expected: String,
+  in actual: String
+): boolean {
+  const expectedName = transparentTypeName(modules, moduleIndex, expected);
+  const actualName = transparentTypeName(modules, moduleIndex, actual);
+  match (nativeFunctionSignature(expectedName)) {
+    some(expectedSignature) => match (nativeFunctionSignature(actualName)) {
+      some(actualSignature) => return expectedSignature.errorType.byteLength > 0
+        && actualSignature.errorType.byteLength == 0;
+      none => {}
+    }
+    none => {}
+  }
+  return false;
+}
+
 function requireAsyncBorrowStorage(
   in module: ParsedModule,
   in tree: ExpressionTree,
@@ -9318,6 +9339,14 @@ function inferSignatureCallType(
         inout bindings,
         inout evidence
       );
+      if (suspends && mode == "in" && (evidence.functionValueReads.has(tree.nodes[inferredNode].offset)
+        || functionGainsThrows(modules, moduleIndex, signature.parameterTypes[argumentIndex], argumentType))) {
+        throw codedModuleResolutionError(
+          ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+          "an async immutable borrow requires named storage in this task-frame tier; bind this function value to a const of the parameter's type first",
+          tree.nodes[nodeIndex].line, tree.nodes[nodeIndex].column, 1
+        );
+      }
       if (suspends && access == "in" && projectedFieldCount(tree, nodeIndex) > 0) {
         try requireAsyncFieldBorrowPath(module, modules, moduleIndex, tree, callIndex, nodeIndex, bindings);
       }

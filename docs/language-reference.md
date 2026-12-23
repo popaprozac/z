@@ -1630,6 +1630,9 @@ cleanup:
 const size = measure(Options({ title: "Import", tags: Array<String>("json") }));
 ```
 
+So does a function passed by its own name, as in `call(eight)`. In the native
+compiler an async call needs a function value bound to a `const` first (`Z0704`).
+
 The temporary is destroyed exactly once after the call, including when the call
 throws. An operand that `&&`, `||`, or `?:` skips creates no temporary. This
 applies to function, method, and constructor calls and to calls through

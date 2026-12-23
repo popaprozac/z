@@ -8924,6 +8924,22 @@ function referenceIdentityOperandLabels(
   );
 }
 
+// `eight` or `util.eight` read as a value, `in` written out or not: a name, but
+// of no stored place.
+function expressionNamesFunction(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.argumentReferenceExpression && tree.nodes[index].children.length == 1) {
+    return expressionNamesFunction(evidence, tree, tree.nodes[index].children[0]);
+  }
+  return (kind == ExpressionKind.identifierExpression || kind == ExpressionKind.argumentBindingExpression
+    || kind == ExpressionKind.memberExpression)
+    && evidence.functionValueReads.has(tree.nodes[index].offset);
+}
+
 // A borrowed argument that names a stored callable lends that storage. Lowered
 // for its expected type it takes a reference, for an owner to keep, and that
 // fresh value has no address to lend.
@@ -9029,6 +9045,12 @@ function lendTemporaryArgument(
     const adapterType = copy output[value].value;
     return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
       adapterType, Array<usize>(value), Array<String>());
+  }
+  // A named function's value captures nothing, so there is nothing to destroy.
+  if (output[value].kind == LoweredExpressionKind.directFunctionValue
+    && output[value].namedFunctionReference && output[value].labels.length > 0) {
+    const functionType = copy output[value].labels[0];
+    return lendCleanupFreeTemporary(functionType, value, inout output);
   }
   // A trait value made for the call is held, and dropped, by the caller.
   if (output[value].kind == LoweredExpressionKind.traitValue && output[value].labels.length == 3
@@ -21337,6 +21359,8 @@ function lowerExpressionNode(
         && parameterModes[argument - 1] != "value"
         && !contextualNone
         && !widenedPlace
+        // A foreign call's argument plan makes a callback's value itself.
+        && (foreignTarget.byteLength > 0 || !expressionNamesFunction(evidence, tree, argumentInput))
         && expressionBorrowsStoredReference(tree, argumentInput);
       if (parameterTypes.length >= argument && !borrowedPlace) value = try lowerExpressionExpected(
         program,
@@ -23108,9 +23132,11 @@ function lowerExpressionExpected(
   // named function keeps its own callable helper, which the emitter makes
   // return the function's result as success. The checker says which names
   // are functions: a closure's parameter is a local lowering cannot type.
-  const namedFunction = (tree.nodes[index].kind == ExpressionKind.identifierExpression
-    || tree.nodes[index].kind == ExpressionKind.memberExpression)
-    && evidence.functionValueReads.has(tree.nodes[index].offset);
+  const namedFunction = expressionNamesFunction(evidence, tree, index);
+  if (namedFunction && tree.nodes[index].kind == ExpressionKind.argumentReferenceExpression) {
+    return try lowerExpressionExpected(program, importedTypes, evidence, tree,
+      tree.nodes[index].children[0], expectedTypeName, inout output);
+  }
   if (
     expectedCallableIdentity.byteLength > 0
     && !namedFunction
@@ -23150,7 +23176,9 @@ function lowerExpressionExpected(
       );
     }
     // Named as written, `util.plain` too; the call-target rewrite resolves it.
-    const spelled = typeExpressionName(tree, index);
+    const spelled = tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
+      ? copy tree.nodes[index].value
+      : typeExpressionName(tree, index);
     const callable = pushExpression(
       inout output,
       LoweredExpressionKind.directFunctionValue,
