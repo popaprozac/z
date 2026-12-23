@@ -1,4 +1,6 @@
-import { chmodSync, copyFileSync, cpSync, lstatSync, realpathSync, symlinkSync } from "node:fs";
+import {
+  chmodSync, closeSync, constants, copyFileSync, cpSync, lstatSync, openSync, realpathSync, renameSync, symlinkSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import {
   assert,
@@ -8410,7 +8412,7 @@ function machineCacheFixture(name: string) {
   const adapter = resolve(bin, "z-foreign-adapter");
   writeFileSync(
     adapter,
-    `#!/bin/sh\nprintf 'launch\\n' >> ${JSON.stringify(launchLog)}\n`
+    `#!/bin/sh\nprintf '%s\\n' "$3" >> ${JSON.stringify(launchLog)}\n`
       + `if [ -d ${JSON.stringify(barrier)} ]; then : > ${JSON.stringify(barrier)}/$$; n=0; `
       + `while [ "$(ls ${JSON.stringify(barrier)} | wc -l)" -lt 2 ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; fi\n`
       + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
@@ -8425,9 +8427,13 @@ function machineCacheFixture(name: string) {
   const past = new Date("2001-01-01T00:00:00Z");
   const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
   settle(adapter, ...["machine.h", "machine-types.h", "other.h"].map((file) => resolve(sdk, file)));
-  const project = (projectName: string, body = "native.machine_value()", header = "machine.h") => {
+  const project = (projectName: string, body = "native.machine_value()", header = "machine.h", headerText?: string) => {
     const projectDirectory = resolve(root, projectName);
     mkdirSync(projectDirectory, { recursive: true });
+    if (headerText !== undefined) {
+      writeFileSync(resolve(sdk, header), headerText);
+      settle(resolve(sdk, header));
+    }
     writeFileSync(
       resolve(projectDirectory, "main.zs"),
       `import native from "${header}";\nfunction main(): i32 { return ${body}; }\n`,
@@ -8439,41 +8445,73 @@ function machineCacheFixture(name: string) {
     return projectDirectory;
   };
   const environment: Record<string, string | undefined> = { ...process.env, Z_CACHE_DIR: machine };
-  const launches = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n").length : 0;
+  // Where each launch was told to write.
+  const outputs = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n") : [];
+  const launches = () => outputs().length;
   const runCheck = (projectDirectory: string, expectedLaunches: number, env = environment) => {
     const result = spawnSync(localDriver, ["check", resolve(projectDirectory, "main.zs")], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(launches(), expectedLaunches);
   };
-  // Every name in a cache directory but the eviction marker, so leftover
-  // staging directories show.
+  // Every name in a cache directory but the eviction marker and the adapters'
+  // hashes, so leftover staging directories show.
   const entries = (cache = machine) => {
     const foreign = resolve(cache, "foreign");
-    return existsSync(foreign) ? readdirSync(foreign).filter((name) => name !== ".evicted").sort() : [];
+    return existsSync(foreign)
+      ? readdirSync(foreign).filter((name) => name !== ".evicted" && !name.endsWith(".adapter")).sort()
+      : [];
   };
   const entryFiles = (cache = machine) => {
     const names = entries(cache);
     assert.equal(names.length, 1, names.join(" "));
     return readdirSync(resolve(cache, "foreign", names[0]!)).sort();
   };
-  return { root, sdk, machine, barrier, localDriver, adapter, environment, project, settle, launches, runCheck, entries, entryFiles };
+  const checkAsync = (source: string) => new Promise<{ status: number | null; stderr: string }>((done) => {
+    const child = spawn(localDriver, ["check", source], { env: environment });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (status) => done({ status, stderr }));
+  });
+  return { root, sdk, machine, barrier, localDriver, adapter, environment, project, settle, outputs, launches, runCheck, checkAsync, entries, entryFiles };
 }
 
 const machineEntryFiles = ["contract.zfdcl", "contract.zfdcl.deps", "contract.zfdcl.meta", "contract.zfdcl.stamp"];
+// What a project that reads a machine-wide entry in place keeps, and one with
+// an artifact of its own.
+const recordSuffixes = [".deps", ".entry", ".stamp"];
+const artifactSuffixes = ["", ".deps", ".meta", ".stamp"];
+const projectArtifacts = (project: string) => {
+  const names = readdirSync(resolve(project, ".z-cache/foreign")).filter((name) => name !== ".evicted" && name !== "shared");
+  const identities = [...new Set(names.map((name) => name.slice(0, 22)))];
+  return identities.map((identity) => ({
+    path: resolve(project, ".z-cache/foreign", identity),
+    suffixes: names.filter((name) => name.startsWith(identity)).map((name) => name.slice(22)).sort(),
+  }));
+};
+const projectSuffixes = (project: string) => projectArtifacts(project).map(({ suffixes }) => suffixes);
+// A file's stamp, as the driver takes it.
+const fileStamp = (path: string) => {
+  const info = statSync(path, { bigint: true });
+  return `${info.mtimeNs} ${info.size} ${info.ino}`;
+};
 
 test("shares a foreign-header contract between projects through the machine-wide cache", () => {
   const f = machineCacheFixture("machine-cache");
   const { sdk, machine, environment, project, settle, runCheck, entries, entryFiles } = f;
 
   // A cold check publishes an entry; a project elsewhere then starts no
-  // adapter and keeps its own copy.
-  runCheck(project("a"), 1);
+  // adapter. Both read the entry in place and keep no copy, the adapter's own
+  // included.
+  const a = project("a");
+  runCheck(a, 1);
   assert.deepEqual(entryFiles(), machineEntryFiles);
   const b = project("b");
   runCheck(b, 1);
-  const bNames = readdirSync(resolve(b, ".z-cache/foreign"));
-  assert.equal(bNames.filter((name) => name.endsWith(".zfdcl")).length, 1);
-  assert.deepEqual(bNames.filter((name) => name.startsWith(".")), []);
+  for (const reader of [a, b]) {
+    runCheck(reader, 1);
+    assert.deepEqual(projectSuffixes(reader), [recordSuffixes]);
+    assert.equal(existsSync(resolve(reader, ".z-cache/foreign/shared")), false);
+  }
 
   // A header in the importing module's directory that the SDK's include
   // would find first is seen, and that import, having read the project,
@@ -8482,6 +8520,9 @@ test("shares a foreign-header contract between projects through the machine-wide
   writeFileSync(resolve(shadowed, "machine-types.h"), "#define MACHINE_INT int\nint machine_shadow(void);\n");
   settle(resolve(shadowed, "machine-types.h"));
   runCheck(shadowed, 2);
+  assert.deepEqual(projectSuffixes(shadowed), [artifactSuffixes]);
+  assert.equal(readdirSync(resolve(shadowed, ".z-cache/foreign/shared")).length, 1);
+  runCheck(shadowed, 2);
   const local = project("local", "native.local_value()", "./local.h");
   writeFileSync(resolve(local, "local.h"), "int local_value(void);\n");
   settle(resolve(local, "local.h"));
@@ -8489,7 +8530,7 @@ test("shares a foreign-header contract between projects through the machine-wide
   assert.equal(entries().length, 1);
 
   // A recorded input that changes makes the entry stale: the next cold
-  // check replaces it, and projects that copied it take the new one.
+  // check replaces it, and projects that read it take the new one.
   writeFileSync(resolve(sdk, "machine-types.h"), "#define MACHINE_INT int\nint machine_extra(void);\n");
   settle(resolve(sdk, "machine-types.h"));
   runCheck(project("edited", "native.machine_extra()"), 4);
@@ -8515,9 +8556,216 @@ test("shares a foreign-header contract between projects through the machine-wide
   assert.deepEqual(entryFiles(homeCache), machineEntryFiles);
   runCheck(project("home-two"), 7, homeEnvironment);
 
-  // The cache can be deleted at any time; a project's copy still serves it.
+  // The cache can be deleted at any time, at the cost of one adapter run for
+  // each entry: other projects read the new one.
   rmSync(machine, { recursive: true });
-  runCheck(b, 7);
+  runCheck(b, 8);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  runCheck(resolve(f.root, "after-edit"), 8);
+
+  // `off` makes the project its own artifact, which serves it from then on.
+  runCheck(b, 9, off);
+  assert.deepEqual(projectSuffixes(b), [artifactSuffixes]);
+  runCheck(b, 9);
+}, 300_000);
+
+test("loads a machine-wide entry again when another run replaced it", () => {
+  const f = machineCacheFixture("machine-cache-replaced-entry");
+  const header = resolve(f.sdk, "machine-types.h");
+  const original = readFileSync(header, "utf8");
+  const a = f.project("a");
+  f.runCheck(a, 1);
+  writeFileSync(header, "#define MACHINE_INT int\nint machine_extra(void);\n");
+  f.settle(header);
+  f.runCheck(f.project("edited", "native.machine_extra()"), 2);
+  // The project's record is current again, but its entry holds the edit.
+  writeFileSync(header, original);
+  f.settle(header);
+  f.runCheck(a, 3);
+  f.runCheck(f.project("restored"), 3);
+}, 300_000);
+
+test("keeps what the machine-wide cache refused in the project, with the adapter's copy", () => {
+  const f = machineCacheFixture("machine-cache-refused");
+  const project = f.project("refused", "other() + native.machine_shadow()");
+  // The SDK's header includes this one.
+  writeFileSync(resolve(project, "machine-types.h"), "#define MACHINE_INT int\nint machine_shadow(void);\n");
+  f.settle(resolve(project, "machine-types.h"));
+  const main = resolve(project, "main.zs");
+  writeFileSync(main, `import { other } from "./other.zs";\n${readFileSync(main, "utf8")}`);
+  writeFileSync(
+    resolve(project, "other.zs"),
+    'import native from "machine.h";\nexport function other(): i32 { return native.machine_value(); }\n',
+  );
+  f.runCheck(project, 2);
+  assert.deepEqual(f.entries(), []);
+  assert.deepEqual(projectSuffixes(project), [artifactSuffixes, artifactSuffixes]);
+  assert.equal(readdirSync(resolve(project, ".z-cache/foreign/shared")).length, 1);
+  // The second import runs where the first one's copy is.
+  assert.deepEqual(
+    f.outputs().map((path) => path.startsWith(realpathSync(project))),
+    [false, true],
+  );
+  f.runCheck(project, 2);
+}, 300_000);
+
+test("runs and builds a project whose foreign contract is read in place", () => {
+  const f = machineCacheFixture("machine-cache-run");
+  f.runCheck(f.project("publisher", "native.MACHINE_ANSWER", "answer.h", "#define MACHINE_ANSWER 7\n"), 1);
+  const project = f.project("runner", "native.MACHINE_ANSWER", "answer.h");
+  const run = () => {
+    const result = spawnSync(f.localDriver, ["run", resolve(project, "main.zs")], { encoding: "utf8", env: f.environment });
+    assert.equal(result.stderr, "");
+    return result;
+  };
+  // The program cache reads the inputs the project records for the entry.
+  const first = run();
+  assert.equal(first.status, 7);
+  assert.match(first.stdout, /compiled 1 Z modules/);
+  assert.match(run().stdout, /cache hit/);
+  assert.equal(f.launches(), 1);
+  assert.deepEqual(projectSuffixes(project), [recordSuffixes]);
+  writeFileSync(resolve(f.sdk, "answer.h"), "#define MACHINE_ANSWER 18\n");
+  f.settle(resolve(f.sdk, "answer.h"));
+  assert.equal(run().status, 18);
+  assert.equal(f.launches(), 2);
+}, 300_000);
+
+test("reads a machine-wide entry by the adapter's contents, wherever it is", () => {
+  const f = machineCacheFixture("machine-cache-adapter");
+  const a = f.project("a");
+  f.runCheck(a, 1);
+  const [entry] = f.entries();
+  const contents = readFileSync(f.adapter, "utf8");
+  const adapterRecords = () => readdirSync(resolve(f.machine, "foreign")).filter((name) => name.endsWith(".adapter")).sort();
+  const [ownRecord] = adapterRecords();
+  const removeMarkers = () => rmSync(resolve(f.machine, "foreign/.evicted"), { force: true });
+
+  // A warm run does not read the adapter: it still works with one that
+  // nobody may read.
+  chmodSync(f.adapter, 0o111);
+  f.runCheck(a, 1);
+  chmodSync(f.adapter, 0o755);
+
+  // The same bytes built again, or installed beside another driver.
+  const rebuild = (path: string, text: string) => {
+    rmSync(path, { force: true });
+    writeFileSync(path, text);
+    chmodSync(path, 0o755);
+    f.settle(path);
+  };
+  rebuild(f.adapter, contents);
+  f.runCheck(a, 1);
+  f.runCheck(f.project("rebuilt"), 1);
+  const otherBin = resolve(f.root, "other-bin");
+  cpSync(resolve(f.root, "bin"), otherBin, { recursive: true });
+  const otherAdapter = resolve(otherBin, "z-foreign-adapter");
+  f.settle(otherAdapter);
+  const otherCheck = (project: string, launches: number) => {
+    const result = spawnSync(resolve(otherBin, "z"), ["check", resolve(project, "main.zs")], { encoding: "utf8", env: f.environment });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(f.launches(), launches);
+  };
+  otherCheck(f.project("other-driver"), 1);
+  otherCheck(a, 1);
+  assert.deepEqual(f.entries(), [entry]);
+  assert.equal(adapterRecords().length, 2);
+
+  // Other bytes make another entry, and each installed adapter's stays.
+  rebuild(otherAdapter, `${contents}# another build\n`);
+  removeMarkers();
+  otherCheck(a, 2);
+  const [other] = f.entries().filter((name) => name !== entry);
+  assert.deepEqual(f.entries(), [entry, other].sort());
+  removeMarkers();
+  f.runCheck(f.project("second-header", "native.other_value()", "other.h"), 3);
+  assert.equal(f.entries().length, 3);
+  f.runCheck(a, 3);
+
+  // Once that one is gone, so are its entries and its hash.
+  rmSync(otherBin, { recursive: true });
+  removeMarkers();
+  writeFileSync(resolve(f.sdk, "third.h"), "int third_value(void);\n");
+  f.settle(resolve(f.sdk, "third.h"));
+  f.runCheck(f.project("third-header", "native.third_value()", "third.h"), 4);
+  assert.ok(f.entries().includes(entry!));
+  assert.ok(!f.entries().includes(other!));
+  assert.equal(f.entries().length, 3);
+  assert.deepEqual(adapterRecords(), [ownRecord]);
+
+  // A project whose entry was evicted publishes it again.
+  rebuild(f.adapter, `${contents}# a newer build\n`);
+  removeMarkers();
+  f.runCheck(f.project("newer"), 5);
+  assert.equal(f.entries().length, 1);
+  rebuild(f.adapter, contents);
+  f.runCheck(a, 6);
+  f.runCheck(f.project("older"), 6);
+}, 300_000);
+
+test("publishes nothing from an adapter replaced while it runs", () => {
+  const f = machineCacheFixture("machine-cache-replaced");
+  const contents = readFileSync(f.adapter, "utf8");
+  // This adapter puts another in its place, with an old time, and goes on.
+  const next = resolve(f.root, "next-adapter");
+  writeFileSync(next, contents);
+  chmodSync(next, 0o755);
+  f.settle(next);
+  const replacing = contents.replace("\nexec ", `\nif [ -f ${JSON.stringify(next)} ]; then mv ${JSON.stringify(next)} ${JSON.stringify(f.adapter)}; fi\nexec `);
+  assert.notEqual(replacing, contents);
+  writeFileSync(f.adapter, replacing);
+  f.settle(f.adapter);
+  const project = f.project("replaced");
+  f.runCheck(project, 1);
+  assert.deepEqual(f.entries(), []);
+  f.runCheck(project, 2);
+  assert.equal(f.entries().length, 1);
+}, 300_000);
+
+// Checks `project` while `directory`, which holds the `metadata` of the
+// artifact it reads, goes between the check finding the artifact current and
+// reading it: opening a named pipe waits until its other end is opened.
+const checkWhileRemoved = async (
+  f: ReturnType<typeof machineCacheFixture>,
+  project: string,
+  directory: string,
+  metadata: string,
+  env = f.environment,
+) => {
+  rmSync(resolve(directory, metadata));
+  assert.equal(spawnSync("mkfifo", [resolve(directory, metadata)]).status, 0);
+  const child = spawn(f.localDriver, ["check", resolve(project, "main.zs")], { env });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const closed = new Promise<number | null>((done) => child.on("close", done));
+  await new Promise((done) => setTimeout(done, 1_500));
+  assert.equal(child.exitCode, null, "the check never read the metadata");
+  const aside = resolve(f.root, "aside");
+  renameSync(directory, aside);
+  // Fails, should the check not be waiting, instead of waiting itself.
+  closeSync(openSync(resolve(aside, metadata), constants.O_WRONLY | constants.O_NONBLOCK));
+  assert.equal(await closed, 0, stderr);
+};
+
+test("loads a machine-wide entry again when it goes before it is read", async () => {
+  const f = machineCacheFixture("vanished-entry");
+  const project = f.project("reader");
+  f.runCheck(project, 1);
+  await checkWhileRemoved(f, project, resolve(f.machine, "foreign", f.entries()[0]!), "contract.zfdcl.meta");
+  assert.equal(f.launches(), 2);
+  assert.deepEqual(f.entryFiles(), machineEntryFiles);
+  f.runCheck(project, 2);
+}, 300_000);
+
+test("loads a project's own artifact again when it goes before it is read", async () => {
+  const f = machineCacheFixture("vanished-artifact");
+  const off = { ...f.environment, Z_CACHE_DIR: "off" };
+  const project = f.project("own");
+  f.runCheck(project, 1, off);
+  const metadata = `${basename(projectArtifacts(project)[0]!.path)}.meta`;
+  await checkWhileRemoved(f, project, resolve(project, ".z-cache/foreign"), metadata, off);
+  assert.equal(f.launches(), 2);
+  f.runCheck(project, 2, off);
 }, 300_000);
 
 test("shares a declared foreign-header contract between projects whose .zd text matches", () => {
@@ -8550,8 +8798,8 @@ test("shares a declared foreign-header contract between projects whose .zd text 
   assert.ok(projectDependencies(b).includes(realpathSync(resolve(b, "machine.h.zd"))));
   runCheck(b, 1);
 
-  // Other text is another entry, and editing a project's `.zd` leaves its
-  // copy.
+  // Other text is another entry, and editing a project's `.zd` leaves the one
+  // it read.
   writeFileSync(resolve(b, "machine.h.zd"), `${contract}\n`);
   settle(resolve(b, "machine.h.zd"));
   runCheck(b, 2);
@@ -8562,21 +8810,26 @@ test("shares a declared foreign-header contract between projects whose .zd text 
 
 test("publishes one machine-wide entry when cold checks race", async () => {
   const f = machineCacheFixture("machine-cache-race");
-  const { localDriver, environment, project, runCheck, entryFiles } = f;
-  const checkAsync = (projectDirectory: string) => new Promise<{ status: number | null; stderr: string }>((done) => {
-    const child = spawn(localDriver, ["check", resolve(projectDirectory, "main.zs")], { env: environment });
-    let stderr = "";
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("close", (status) => done({ status, stderr }));
-  });
+  const { project, runCheck, checkAsync, entryFiles } = f;
+  const checkBoth = async (first: string, second: string) => {
+    mkdirSync(f.barrier);
+    const results = await Promise.all([first, second].map((directory) => checkAsync(resolve(directory, "main.zs"))));
+    for (const result of results) assert.equal(result.status, 0, result.stderr);
+    rmSync(f.barrier, { recursive: true });
+    assert.deepEqual(entryFiles(), machineEntryFiles);
+  };
   // Both adapters run at once, so both checks publish.
-  mkdirSync(f.barrier);
-  const results = await Promise.all([checkAsync(project("first")), checkAsync(project("second"))]);
-  for (const result of results) assert.equal(result.status, 0, result.stderr);
+  await checkBoth(project("first"), project("second"));
   assert.equal(f.launches(), 2);
-  rmSync(f.barrier, { recursive: true });
-  assert.deepEqual(entryFiles(), machineEntryFiles);
   runCheck(project("third"), 2);
+
+  // As do two checks of one project, whose record they both write.
+  rmSync(f.machine, { recursive: true });
+  const shared = project("shared");
+  await checkBoth(shared, shared);
+  assert.equal(f.launches(), 4);
+  assert.deepEqual(projectSuffixes(shared), [recordSuffixes]);
+  runCheck(shared, 4);
 }, 300_000);
 
 const hexName = (label: string, digits: number) => createHash("sha256").update(label).digest("hex").slice(0, digits);
@@ -8596,8 +8849,9 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   const a = project("a");
   runCheck(a, 1);
   const [rebuilt] = entries();
-  const earlier = new Date("2000-01-01T00:00:00Z");
-  utimesSync(f.adapter, earlier, earlier);
+  const oldAdapter = fileStamp(f.adapter);
+  writeFileSync(f.adapter, `${readFileSync(f.adapter, "utf8")}# another build\n`);
+  settle(f.adapter);
   const other = project("other", "native.other_value()", "other.h");
   runCheck(other, 2);
   const [current] = entries().filter((name) => name !== rebuilt);
@@ -8611,32 +8865,48 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
     writeFileSync(stampPath(name), text);
     return name;
   };
-  const temporary = (name: string, file: string, old = true) => {
+  const temporary = (name: string, file: string, old = true, copy?: string) => {
     mkdirSync(resolve(foreign, name));
     writeFileSync(resolve(foreign, name, file), "");
+    if (copy) {
+      mkdirSync(resolve(foreign, name, "shared"));
+      writeFileSync(resolve(foreign, name, copy), "");
+    }
     if (old) settle(resolve(foreign, name));
     return name;
   };
+  // The first format had the adapter's file stamp in place of its hash.
+  const firstFormat = (text: string, adapterStamp: string) => {
+    const older = text.replace("zfdcl-stamp-v2 ", "zfdcl-stamp-v1 ")
+      .replace(/\nadapter [0-9a-f]{64}\n/, `\n${adapterStamp} ${realpathSync(f.adapter)}\n`);
+    assert.ok(older.includes(adapterStamp));
+    return older;
+  };
   const evicted = [
     rebuilt!,
+    plant(hexName("first format, other adapter", 64), firstFormat(stamp, oldAdapter)),
+    plant(hexName("first format, missing header", 64), firstFormat(missing, fileStamp(f.adapter))),
     plant(hexName("missing header", 64), missing),
     plant(hexName("other clang", 64), stamp.replace(/\tclang=\d+/, "\tclang=1")),
     temporary(".staged-abcDEF", "contract.zfdcl"),
     temporary(".stale-abc123", "contract.zfdcl.stamp"),
+    temporary(".staged-killed", "contract.zfdcl.123.deps.make", true, `shared/${hexName("killed", 64)}.json`),
   ];
   const kept = [
     current!,
+    plant(hexName("first format", 64), firstFormat(stamp, fileStamp(f.adapter))),
     // The user can select that developer directory again.
     plant(hexName("other xcode-select", 64), stamp.replace(/\txcode-select=[^\n]*/, "\txcode-select=1 2 3")),
     // Stamps this compiler cannot parse.
-    plant(hexName("later format", 64), missing.replace("zfdcl-stamp-v1 ", "zfdcl-stamp-v2 ")),
-    plant(hexName("other line", 64), missing.replace(/\n[^\n]*z-foreign-adapter\n/, "\nunknown\n")),
+    plant(hexName("later format", 64), missing.replace("zfdcl-stamp-v2 ", "zfdcl-stamp-v3 ")),
+    plant(hexName("other line", 64), missing.replace(/\nadapter [0-9a-f]{64}\n/, "\nunknown\n")),
     plant(hexName("empty", 64), ""),
     // Names and contents the cache does not write.
     plant(hexName("short name", 63), missing),
     plant(`${hexName("suffixed name", 64)}.bak`, missing),
     plant(hexName("extra file", 64), missing),
     temporary(".staged-notes1", "notes.txt"),
+    temporary(".staged-notes2", "contract.zfdcl", true, "shared/notes.txt"),
     temporary(".staged-abcdefg", "contract.zfdcl"),
     temporary(".staged-newest", "contract.zfdcl", false),
     "notes.txt",
@@ -8718,10 +8988,18 @@ test("evicts a project's stale artifacts and the adapter copies no artifact name
     writeFileSync(copy, "{}");
     return [...files.map((suffix) => `${artifact}${suffix}`), ...(text === undefined ? [] : [`${artifact}.stamp`]), copy];
   };
+  // What an interrupted run was putting in place.
+  const interrupted = (name: string, file: string, old = true) => {
+    mkdirSync(resolve(foreign, name));
+    writeFileSync(resolve(foreign, name, file), "");
+    if (old) f.settle(resolve(foreign, name));
+    return resolve(foreign, name);
+  };
   const evicted = [
     ...plant("no stamp", undefined),
     ...plant("missing header", missing),
     ...plant("interrupted", undefined, [".deps"]),
+    interrupted(".staged-abcDEF", "contract.zfdcl.entry"),
   ];
   const running = plant("adapter running", undefined);
   const started = running[0]! + ".started";
@@ -8733,8 +9011,10 @@ test("evicts a project's stale artifacts and the adapter copies no artifact name
     ...running,
     started,
     // Stamps this compiler cannot parse.
-    ...plant("later format", missing.replace("zfdcl-stamp-v1 ", "zfdcl-stamp-v2 ")),
+    ...plant("later format", missing.replace("zfdcl-stamp-v2 ", "zfdcl-stamp-v3 ")),
     ...plant("empty", ""),
+    interrupted(".staged-newest", "contract.zfdcl.entry", false),
+    interrupted(".staged-notes1", "notes.txt"),
   ];
   // Names the cache does not write.
   for (const path of [
@@ -8766,6 +9046,51 @@ test("evicts a project's stale artifacts and the adapter copies no artifact name
   assert.ok(existsSync(resolve(shared, `${readFileSync(resolve(foreign, `${own}.meta`), "utf8").trim()}.json`)));
 }, 300_000);
 
+test("evicts a project's copies of machine-wide entries", () => {
+  const f = machineCacheFixture("project-copy-eviction");
+  const project = f.project("copies");
+  const main = readFileSync(resolve(project, "main.zs"), "utf8");
+  writeFileSync(resolve(project, "second.zs"), main);
+  f.runCheck(project, 1);
+  const [entry] = f.entries();
+  const [record] = projectArtifacts(project);
+  const foreign = resolve(project, ".z-cache/foreign");
+  const contract = resolve(f.machine, "foreign", entry!, "contract.zfdcl");
+  // A project's own artifact is stamped with the adapter's file stamp.
+  const stamp = readFileSync(`${record!.path}.stamp`, "utf8")
+    .replace(/\nadapter [0-9a-f]{64}\n/, `\n${fileStamp(f.adapter)} ${realpathSync(f.adapter)}\n`);
+  assert.match(stamp, /^zfdcl-stamp-v2 /);
+  mkdirSync(resolve(foreign, "shared"));
+  const plant = (label: string, key: string, old = true, version = "v2") => {
+    const artifact = resolve(foreign, `${hexName(label, 16)}.zfdcl`);
+    copyFileSync(contract, artifact);
+    copyFileSync(`${record!.path}.deps`, `${artifact}.deps`);
+    writeFileSync(`${artifact}.meta`, `${key}\n`);
+    writeFileSync(`${artifact}.stamp`, stamp.replace("zfdcl-stamp-v2 ", `zfdcl-stamp-${version} `));
+    writeFileSync(resolve(foreign, "shared", `${key}.json`), "{}");
+    if (old) f.settle(`${artifact}.deps`);
+    return artifactSuffixes.map((suffix) => `${artifact}${suffix}`);
+  };
+  const key = readFileSync(`${contract}.meta`, "utf8").trim();
+  const copied = [...plant("copy", key), ...plant("copy with the first stamp format", key, true, "v1")];
+  const recent = plant("recent copy", hexName("recent", 64), false);
+  // No entry holds this one, so it still saves the adapter work.
+  const other = plant("another contract", hexName("another", 64));
+  const evict = (launches: number, source: string, header: string) => {
+    f.settle(resolve(foreign, ".evicted"));
+    writeFileSync(resolve(project, "main.zs"), `import native from "${header}";\nfunction main(): i32 { return ${source}; }\n`);
+    f.runCheck(project, launches);
+  };
+  evict(2, "native.other_value()", "other.h");
+  assert.deepEqual(copied.filter((path) => existsSync(path)), []);
+  assert.equal(existsSync(resolve(foreign, "shared", `${key}.json`)), false);
+  for (const path of [...recent, ...other]) assert.ok(existsSync(path), path);
+  // The record of the entry stays, and still serves its module.
+  writeFileSync(resolve(project, "main.zs"), main);
+  f.runCheck(project, 2);
+  assert.deepEqual(readdirSync(foreign).filter((name) => name.startsWith(basename(record!.path))).length, 3);
+}, 300_000);
+
 test("evicts from both header caches in runs that race", async () => {
   const f = machineCacheFixture("cache-eviction-race");
   const project = f.project("racing");
@@ -8776,31 +9101,25 @@ test("evicts from both header caches in runs that race", async () => {
   const machineForeign = resolve(f.machine, "foreign");
   const projectForeign = resolve(project, ".z-cache/foreign");
   const [current] = f.entries();
-  const own = readdirSync(projectForeign).find((name) => name.endsWith(".zfdcl"))!;
   for (let index = 0; index < 50; index += 1) {
     const entry = resolve(machineForeign, hexName(`${index}`, 64));
     cpSync(resolve(machineForeign, current!), entry, { recursive: true });
     const stamp = resolve(entry, "contract.zfdcl.stamp");
     writeFileSync(stamp, readFileSync(stamp, "utf8").replace(resolve(f.sdk, "machine.h"), resolve(f.sdk, "gone.h")));
     const artifact = resolve(projectForeign, `${hexName(`${index}`, 16)}.zfdcl`);
-    for (const suffix of ["", ".deps", ".meta"]) copyFileSync(resolve(projectForeign, `${own}${suffix}`), `${artifact}${suffix}`);
+    for (const suffix of ["", ".deps", ".meta"]) copyFileSync(resolve(machineForeign, current!, `contract.zfdcl${suffix}`), `${artifact}${suffix}`);
     f.settle(`${artifact}.deps`);
   }
   // Makes every run start the adapter, then publish and evict at once.
   writeFileSync(resolve(f.sdk, "machine-types.h"), "#define MACHINE_INT int\nint machine_extra(void);\n");
   f.settle(resolve(f.sdk, "machine-types.h"), resolve(machineForeign, ".evicted"), resolve(projectForeign, ".evicted"));
   mkdirSync(f.barrier);
-  const results = await Promise.all(sources.map((source) => new Promise<{ status: number | null; stderr: string }>((done) => {
-    const child = spawn(f.localDriver, ["check", source], { env: f.environment });
-    let stderr = "";
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("close", (status) => done({ status, stderr }));
-  })));
+  const results = await Promise.all(sources.map(f.checkAsync));
   for (const result of results) assert.equal(result.status, 0, result.stderr);
   rmSync(f.barrier, { recursive: true });
-  // One whole entry and each source's artifact are left, and still current.
+  // One whole entry and each source's record of it are left, still current.
   assert.deepEqual(f.entryFiles(), machineEntryFiles);
-  assert.equal(readdirSync(projectForeign).filter((name) => name.endsWith(".zfdcl")).length, sources.length);
+  assert.deepEqual(projectSuffixes(project), sources.map(() => recordSuffixes));
   const launches = f.launches();
   assert.ok(launches >= 3, `${launches}`);
   f.runCheck(project, launches);
