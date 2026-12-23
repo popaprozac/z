@@ -16016,7 +16016,9 @@ function appendYieldFrameHelpers(
 // executor and returns the C expression that names it.
 function appendBlockingExecutor(inout output: TextBuffer, in program: LoweredProgram, in indent: String): String {
   if (programUsesExecutorHop(program)) {
-    output.append(`${indent}Z_AsyncExecutor executor_storage = {};\n${indent}Z_AsyncExecutor *executor = z_stage1_async_blocking_executor(&executor_storage);\n`);
+    output.append(`${indent}Z_AsyncExecutor executor_storage = {};\n`);
+    if (programTracksExecutorScopes(program)) output.append(`${indent}executor_storage.tracks_scopes = true;\n`);
+    output.append(`${indent}Z_AsyncExecutor *executor = z_stage1_async_blocking_executor(&executor_storage);\n`);
     return "executor";
   }
   output.append(`${indent}Z_AsyncExecutor executor = {};\n`);
@@ -16026,8 +16028,21 @@ function appendBlockingExecutor(inout output: TextBuffer, in program: LoweredPro
   return "&executor";
 }
 
-function appendBlockingExecutorEnd(inout output: TextBuffer, in program: LoweredProgram, in indent: String): void {
+// The scopes made on a blocking wait's own executor close as a worker's do,
+// cancelled if the awaited call failed; `result` holds what it returned.
+// shortcut: a lowered function type does not say whether it throws, so a
+// callable's wait takes a returned failure for a thrown one; give the type an
+// error field when that matters.
+function appendBlockingExecutorEnd(
+  inout output: TextBuffer, in program: LoweredProgram, in indent: String, in resultType: LoweredType,
+  mayThrow: boolean
+): void {
   if (programUsesExecutorHop(program)) {
+    if (programTracksExecutorScopes(program)) {
+      let failed = mayThrow ? resultFailureTest(resultType, "result") : "";
+      if (failed.byteLength == 0) failed = "false";
+      output.append(`${indent}while (executor == &executor_storage && z_stage1_task_scope_close_next(executor, ${failed})) {}\n`);
+    }
     output.append(`${indent}z_stage1_async_blocking_executor_end(executor, &executor_storage);\n`);
   } else if (programUsesAsyncExternalCompletion(program)) {
     output.append(`${indent}z_stage1_async_executor_destroy_external(&executor);\n`);
@@ -16068,7 +16083,7 @@ function appendYieldFrameDriver(
     appendInvocationResultTake(inout output, program, declaration.returnType, resultType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ");
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType, declaration.throwsError);
   if (declaration.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
 }
@@ -16115,7 +16130,7 @@ function appendPersistentAsyncParentDriver(
   if (resultNeedsDeinit) output.append("frame->live_result = false;\n  ");
   appendPersistentAsyncParentName(inout output, declaration);
   output.append("_destroy(frame);\n");
-  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ");
+  if (!onMain) appendBlockingExecutorEnd(inout output, program, "  ", declaration.returnType, declaration.throwsError);
   output.append("  return result;\n}\n\n");
 }
 
@@ -20431,6 +20446,12 @@ function appendTaskScopeRuntime(
   const usesHop = programUsesExecutorHop(program);
   output.append("static void z_stage1_task_scope_lock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  EnterCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_lock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
   output.append("static void z_stage1_task_scope_unlock(Z_TaskScope *scope) {\n#if defined(_WIN32)\n  LeaveCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_unlock(&scope->mutex) != 0) abort();\n#endif\n}\n\n");
+  if (usesHop) {
+    // Only the executor's own close, which holds a reference, or the last
+    // release takes a scope off its list, so the two never race, and the
+    // executor, which waits for its list to empty, is still there.
+    output.append("static void z_stage1_task_scope_untrack(Z_TaskScope *scope) {\n  Z_AsyncExecutor *executor = scope->tracker;\n  if (executor == NULL) return;\n  z_stage1_async_external_lock(executor);\n  if (scope->tracked_prev != NULL) scope->tracked_prev->tracked_next = scope->tracked_next;\n  else executor->scopes = scope->tracked_next;\n  if (scope->tracked_next != NULL) scope->tracked_next->tracked_prev = scope->tracked_prev;\n  else executor->scopes_tail = scope->tracked_prev;\n  scope->tracked_next = NULL;\n  scope->tracked_prev = NULL;\n  scope->tracker = NULL;\n  z_stage1_async_external_unlock(executor);\n}\n\n");
+  }
   // A borrowed handle is const; retain takes it as a class retain does.
   output.append("static __attribute__((unused)) Z_TaskScope *Z_TaskScope_retain(const Z_TaskScope *borrowed) {\n  Z_TaskScope *scope = (Z_TaskScope *)borrowed;\n  if (scope != NULL) __atomic_add_fetch(&scope->owners, 1, __ATOMIC_RELAXED);\n  return scope;\n}\n\n");
   output.append("static Z_TaskScope *z_stage1_task_scope_retain_ref(Z_TaskScope *scope) {\n  __atomic_add_fetch(&scope->refcount, 1, __ATOMIC_RELAXED);\n  return scope;\n}\n\n");
@@ -20447,6 +20468,9 @@ function appendTaskScopeRuntime(
   // A listed job's control, and every pinner, hold a reference: the last one
   // finds the list empty.
   output.append("static void z_stage1_task_scope_release_ref(Z_TaskScope *scope) {\n  if (__atomic_fetch_sub(&scope->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  if (scope->pending != 0 || scope->external_head != NULL || scope->jobs != NULL) abort();\n");
+  // Its executor may be closing it meanwhile: it cannot take a reference
+  // from zero, so it waits for this to take the scope off.
+  if (usesHop) output.append("  if (scope->tracked) z_stage1_task_scope_untrack(scope);\n");
   if (usesExternalCompletion) {
     output.append("  if (scope->executor == &scope->local_executor) z_stage1_async_executor_destroy_external(scope->executor);\n");
   }
@@ -20472,7 +20496,11 @@ function appendTaskScopeRuntime(
     // A host wake that runs the embedded executor holds the scope meanwhile.
     output.append("#if defined(__APPLE__)\n  if (executor == NULL && scope->executor->host_wake != NULL) {\n    scope->executor->host_wake->owner = scope;\n    scope->executor->host_wake->retain_owner = z_stage1_task_scope_retain_owner;\n    scope->executor->host_wake->release_owner = z_stage1_task_scope_release_owner;\n  }\n#endif\n");
   }
-  output.append("#if defined(_WIN32)\n  InitializeCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_init(&scope->mutex, NULL) != 0) abort();\n#endif\n  return scope;\n}\n\n");
+  output.append("#if defined(_WIN32)\n  InitializeCriticalSection(&scope->mutex);\n#else\n  if (pthread_mutex_init(&scope->mutex, NULL) != 0) abort();\n#endif\n");
+  // The list holds no reference: a scope leaves it when it is freed. No
+  // other thread has the scope yet.
+  if (usesHop) output.append("  if (executor != NULL && executor->tracks_scopes) {\n    scope->tracked = true;\n    scope->tracker = executor;\n    z_stage1_async_external_lock(executor);\n    scope->tracked_prev = executor->scopes_tail;\n    if (executor->scopes_tail != NULL) executor->scopes_tail->tracked_next = scope;\n    else executor->scopes = scope;\n    executor->scopes_tail = scope;\n    z_stage1_async_external_unlock(executor);\n  }\n");
+  output.append("  return scope;\n}\n\n");
   // requestCancel reads the control's flag under the lock, on any thread.
   output.append("static void z_stage1_task_scope_job_cancel(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  if (job->control != NULL) {\n    z_stage1_task_scope_lock(job->scope);\n    job->control->cancellation_requested = true;\n    z_stage1_task_scope_unlock(job->scope);\n  }\n  if (job->child.task != NULL) z_stage1_async_request_cancel(job->child.task);\n}\n\n");
   output.append("static void z_stage1_task_scope_release_callable(Z_TaskScopeJob *job) {\n  void (*release)(void *) = job->release;\n  void *context = job->context;\n  job->start = NULL;\n  job->call = NULL;\n  job->context = NULL;\n  job->release = NULL;\n  if (release != NULL) release(context);\n}\n\n");
@@ -20563,6 +20591,20 @@ function appendTaskScopeRuntime(
   // dropped by its own work: cancel it without waiting, as a job does.
   if (usesHop) output.append("\n    && !(scope->outside_task && scope->executor == z_stage1_main_executor && z_stage1_main_executor_polls != 0)");
   output.append(") {\n    z_stage1_task_scope_join(scope, true);\n    return;\n  }\n  z_stage1_task_scope_begin_join(scope, true);\n  z_stage1_task_scope_schedule_perform(scope);\n}\n\n");
+  if (!usesHop) return;
+  // Before an executor on a stack goes, each scope still made on it closes,
+  // and its accepted jobs run to their end or are cancelled. A job may make
+  // another scope meanwhile, so the caller repeats this, one step of the
+  // executor at a time, until it returns false. Oldest first: a scope made by
+  // a job stays open until that job is done. A scope is unlisted only once it
+  // is closed and empty, and from then on nothing it does reaches this
+  // executor.
+  output.append("static __attribute__((unused)) bool z_stage1_task_scope_close_next(Z_AsyncExecutor *executor, bool cancel) {\n  z_stage1_async_external_lock(executor);\n  Z_TaskScope *scope = executor->scopes;\n");
+  // A scope with no references left is being freed on another thread, which
+  // unlists it under this lock: let that thread run, then look again.
+  output.append("  while (scope != NULL) {\n    size_t count = __atomic_load_n(&scope->refcount, __ATOMIC_RELAXED);\n    while (count != 0 && !__atomic_compare_exchange_n(&scope->refcount, &count, count + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}\n    if (count != 0) break;\n    z_stage1_async_external_unlock(executor);\n#if defined(_WIN32)\n    SwitchToThread();\n#else\n    sched_yield();\n#endif\n    z_stage1_async_external_lock(executor);\n    scope = executor->scopes;\n  }\n  z_stage1_async_external_unlock(executor);\n  if (scope == NULL) return false;\n");
+  output.append("  z_stage1_task_scope_lock(scope);\n  const bool walk = cancel && !scope->cancelling;\n  scope->closing = true;\n  if (cancel) scope->cancelling = true;\n  z_stage1_task_scope_unlock(scope);\n  if (walk) z_stage1_task_scope_cancel_jobs(scope);\n  z_stage1_task_scope_drain_external(scope);\n  z_stage1_task_scope_lock(scope);\n  const bool settled = scope->pending == 0;\n  z_stage1_task_scope_unlock(scope);\n");
+  output.append("  if (settled) z_stage1_task_scope_untrack(scope);\n  else if (!z_stage1_async_drive_one(executor)) abort();\n  z_stage1_task_scope_release_ref(scope);\n  return true;\n}\n\n");
 }
 
 function appendAsyncCallableAwaitHelpers(
@@ -20651,7 +20693,7 @@ function appendAsyncCallableAwaitHelpers(
       }
       output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n");
       output.append("  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n");
-      appendBlockingExecutorEnd(inout output, program, "  ");
+      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -21030,7 +21072,7 @@ function appendAsyncObjectiveCMethodAwaitHelper(
     } else appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  appendBlockingExecutorEnd(inout output, program, "  ");
+  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
     output.append("  return result;\n");
   }
@@ -22878,7 +22920,7 @@ function appendAsyncMethodAwaitHelpers(
         expressionIndex
       );
       output.append("_destroy(frame);\n");
-      appendBlockingExecutorEnd(inout output, program, "  ");
+      appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -22993,7 +23035,7 @@ function appendTraitAsyncAwaitHelpers(
     appendInvocationResultTake(inout output, program, functionType.returnType, returnType);
   } else output.append("  invocation.take_result(invocation.task, NULL);\n");
   output.append("  invocation.destroy(invocation.task);\n");
-  appendBlockingExecutorEnd(inout output, program, "  ");
+  appendBlockingExecutorEnd(inout output, program, "  ", functionType.returnType, true);
   if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
   output.append("}\n\n");
   if (!asyncMethodAwaitStartsChild(program, owner, expressionIndex)) return;
@@ -26550,6 +26592,7 @@ function appendThreadFrameBody(
 ): void throws String {
   const external = programUsesAsyncExternalCompletion(program);
   output.append("  Z_AsyncExecutor executor = {};\n");
+  if (programTracksExecutorScopes(program)) output.append("  executor.tracks_scopes = true;\n");
   if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "&executor");
   output.append("  Z_AsyncInvocation invocation = _z_stage1_yield_");
@@ -26590,11 +26633,42 @@ function appendThreadFrameBody(
   } else {
     output.append("  if (!cancelled && invocation.take_result != NULL) invocation.take_result(invocation.task, NULL);\n");
   }
-  output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n  if (executor.head != NULL || executor.tail != NULL) abort();\n");
+  output.append("  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n");
+  const failed = functionThrows(program, spawn.workerFrameName) ? resultFailureTest(resultType, "result") : "";
+  appendWorkerScopesClose(inout output, program, spawn.value, failed);
+  output.append("  if (executor.head != NULL || executor.tail != NULL) abort();\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "NULL");
   if (external) output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
   output.append("  if (cancelled) _z_stage1_task_storage->continuation_cancelled = true;\n");
   if (resultType.kind != LoweredTypeKind.voidType) output.append("  return result;\n");
+}
+
+// Before a worker's executor goes, the scopes made on it close. Their jobs
+// are waited for, or cancelled once the worker is cancelled, even while it
+// waits, or has failed. Its executor is still registered, so a cancellation
+// request wakes that wait.
+function appendWorkerScopesClose(
+  inout output: TextBuffer, in program: LoweredProgram, in taskName: String, in failed: String
+): void {
+  if (!programTracksExecutorScopes(program)) return;
+  output.append("  while (z_stage1_task_scope_close_next(&executor, cancelled || ");
+  if (failed.byteLength > 0) output.append(`${failed} || `);
+  output.append(`Z_${taskName}_is_cancellation_requested(_z_stage1_task_storage))) {}\n`);
+}
+
+function functionThrows(in program: LoweredProgram, in name: String): boolean {
+  for (const target of program.functions) {
+    if (target.name == name) return target.throwsError;
+  }
+  return false;
+}
+
+// A function that throws returns a Result, whose failure is what it threw.
+// One that returns a Result as its value has not failed: ask only where the
+// function throws.
+function resultFailureTest(in type: LoweredType, in value: String): String {
+  if (type.kind != LoweredTypeKind.enumType || !stringStartsWith(type.name, "__z_Result_")) return "";
+  return `${value}.tag == Z_${type.name}Tag_failure`;
 }
 
 // While an async worker drives its private executor, waking its task storage
@@ -26617,6 +26691,7 @@ function appendThreadYieldAwaitBody(
   const awaited = view declaration.expressions[awaitedIndex];
   const external = programUsesAsyncExternalCompletion(program);
   output.append("  Z_AsyncExecutor executor = {};\n");
+  if (programTracksExecutorScopes(program)) output.append("  executor.tracks_scopes = true;\n");
   if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "&executor");
   output.append(`  Z_AsyncInvocation invocation = Z_${awaited.value}_start(`);
@@ -26638,7 +26713,10 @@ function appendThreadYieldAwaitBody(
   }
   output.append("  if (!cancelled) {\n    if (invocation.failed != NULL && invocation.failed(invocation.task)) abort();\n    if (invocation.take_result != NULL) invocation.take_result(invocation.task, ");
   output.append(resultType.kind == LoweredTypeKind.voidType ? "NULL" : "&result");
-  output.append(");\n  }\n  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n  if (executor.head != NULL || executor.tail != NULL) abort();\n");
+  output.append(");\n  }\n  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n");
+  // A failure here has already aborted.
+  appendWorkerScopesClose(inout output, program, spawn.value, "");
+  output.append("  if (executor.head != NULL || executor.tail != NULL) abort();\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "NULL");
   if (external) output.append("  z_stage1_async_executor_destroy_external(&executor);\n");
   output.append("  if (cancelled) _z_stage1_task_storage->continuation_cancelled = true;\n");
@@ -29695,6 +29773,9 @@ function appendTypeDefinitions(
       if (usesExecutorHop) output.append("  Z_AsyncTask *posted_head;\n  Z_AsyncTask *posted_tail;\n  Z_AsyncTask *cancellations;\n");
       output.append("#if defined(_WIN32)\n  CRITICAL_SECTION external_mutex;\n  CONDITION_VARIABLE external_condition;\n#else\n  pthread_mutex_t external_mutex;\n  pthread_cond_t external_condition;\n#endif\n");
     }
+    // An executor on a worker's or a blocking wait's stack lists the scopes
+    // made on it, to close them before it goes.
+    if (usesTaskScope && usesExecutorHop) output.append("  bool tracks_scopes;\n  struct Z_TaskScope *scopes;\n  struct Z_TaskScope *scopes_tail;\n");
     output.append("};\n");
     output.append("typedef struct Z_AsyncInvocation {\n");
     output.append("  Z_AsyncTask *task;\n");
@@ -29736,6 +29817,11 @@ function appendTypeDefinitions(
     // `jobs` lists the jobs not yet retired, and retired ones another thread
     // still pins: a finished job's memory goes with it, not with the scope.
     output.append("  Z_TaskScopeJob *jobs;\n  Z_TaskScopeJob *external_head;\n  Z_TaskScopeJob *external_tail;\n");
+    // A scope made on a listing executor stays on its list until it is freed
+    // or that executor closes it. The links change under that executor's
+    // external lock. `tracker` names it while listed, and `tracked` never
+    // changes.
+    if (usesExecutorHop) output.append("  Z_TaskScope *tracked_next;\n  Z_TaskScope *tracked_prev;\n  Z_AsyncExecutor *tracker;\n  bool tracked;\n");
     output.append("};\n");
     output.append("struct Z_TaskControl {\n");
     output.append("  size_t refcount;\n  Z_TaskScope *scope;\n  Z_TaskScopeJob *job;\n");
@@ -33138,6 +33224,13 @@ function programUsesObjectiveCAsyncCompletion(
     }
   }
   return false;
+}
+
+// Executors on a stack list the scopes made on them only where a scope can
+// be given work: without hops nothing schedules, and an empty scope never
+// reaches its executor.
+function programTracksExecutorScopes(in program: LoweredProgram): boolean {
+  return programUsesTaskScope(program) && programUsesExecutorHop(program);
 }
 
 // A main-executor hop: an awaited child started on another executor, or work
