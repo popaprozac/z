@@ -7828,6 +7828,21 @@ function appendExpression(
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.list"
+    ) output.append("z_stage1_fs_list");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.delete"
+    ) output.append("z_stage1_fs_delete");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.deleteTree"
+    ) output.append("z_stage1_fs_delete_tree");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "fs.realPath"
     ) output.append("z_stage1_fs_real_path");
     else if (
@@ -31147,6 +31162,9 @@ function appendSystemStandardRuntime(
     program,
     "fs.createDirectories"
   );
+  const usesList = programUsesStandardCall(program, "fs.list");
+  const usesDelete = programUsesStandardCall(program, "fs.delete");
+  const usesDeleteTree = programUsesStandardCall(program, "fs.deleteTree");
   const usesRealPath = programUsesStandardCall(program, "fs.realPath");
   const usesProcessArgs = programUsesStandardCall(program, "process.args");
   const usesProcessExecutablePath = programUsesStandardCall(
@@ -31370,7 +31388,7 @@ function appendSystemStandardRuntime(
     output.append("#endif\n");
     output.append("}\n\n");
   }
-  if (usesCreateDirectories) {
+  if (usesCreateDirectories || usesDeleteTree) {
     output.append("static __attribute__((unused)) bool z_stage1_fs_is_path_separator(char value) {\n");
     output.append("#if defined(_WIN32)\n");
     output.append("  return value == '/' || value == '\\\\';\n");
@@ -31378,6 +31396,8 @@ function appendSystemStandardRuntime(
     output.append("  return value == '/';\n");
     output.append("#endif\n");
     output.append("}\n\n");
+  }
+  if (usesCreateDirectories) {
     output.append("static __attribute__((unused)) int z_stage1_fs_create_one_directory(const char *path) {\n");
     output.append("  if (path == NULL || path[0] == '\\0') return 0;\n");
     output.append("#if defined(_WIN32)\n");
@@ -31437,6 +31457,361 @@ function appendSystemStandardRuntime(
     output.append("  }\n");
     output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
     output.append("}\n\n");
+  }
+  if (usesList || usesDelete || usesDeleteTree) {
+    output.append(`#if defined(_WIN32)
+// Windows failures as errno codes, so every system reports the same messages.
+static __attribute__((unused)) int z_stage1_fs_windows_error(void) {
+  switch (GetLastError()) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: return ENOENT;
+    case ERROR_ACCESS_DENIED: return EACCES;
+    case ERROR_SHARING_VIOLATION: return EBUSY;
+    case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
+    case ERROR_DIRECTORY: return ENOTDIR;
+    case ERROR_INVALID_NAME: return EINVAL;
+    default: return EIO;
+  }
+}
+
+// The absolute path in UTF-16 without trailing separators, or NULL for an empty path.
+static __attribute__((unused)) wchar_t *z_stage1_fs_full_path(const Z_String *path) {
+  const int units = path->length > 0 ? MultiByteToWideChar(CP_UTF8, 0, path->data, (int)path->length, NULL, 0) : 0;
+  wchar_t *wide = (__typeof__(wide))malloc(((size_t)units + 1) * sizeof(wchar_t));
+  if (wide == NULL) abort();
+  if (units > 0) (void)MultiByteToWideChar(CP_UTF8, 0, path->data, (int)path->length, wide, units);
+  wide[units] = L'\\0';
+  const DWORD capacity = GetFullPathNameW(wide, 0, NULL, NULL);
+  wchar_t *full = NULL;
+  if (capacity > 0) {
+    full = (__typeof__(full))malloc((size_t)capacity * sizeof(wchar_t));
+    if (full == NULL) abort();
+    size_t length = GetFullPathNameW(wide, capacity, full, NULL);
+    while (length > 0 && full[length - 1] == L'\\\\') length -= 1;
+    full[length] = L'\\0';
+  }
+  free(wide);
+  return full;
+}
+
+static __attribute__((unused)) wchar_t *z_stage1_fs_join(const wchar_t *left, const wchar_t *right) {
+  const size_t left_length = wcslen(left);
+  const size_t right_length = wcslen(right);
+  wchar_t *joined = (__typeof__(joined))malloc((left_length + right_length + 1) * sizeof(wchar_t));
+  if (joined == NULL) abort();
+  memcpy(joined, left, left_length * sizeof(wchar_t));
+  memcpy(joined + left_length, right, (right_length + 1) * sizeof(wchar_t));
+  return joined;
+}
+
+// Replaces a full path with its \\\\?\\ form, which Windows does not limit to 260 characters.
+static __attribute__((unused)) wchar_t *z_stage1_fs_long_path(wchar_t *full) {
+  if (full == NULL) return NULL;
+  const bool share = full[0] == L'\\\\' && full[1] == L'\\\\';
+  if (share && (full[2] == L'?' || full[2] == L'.')) return full;
+  wchar_t *path = share ? z_stage1_fs_join(L"\\\\\\\\?\\\\UNC", full + 1) : z_stage1_fs_join(L"\\\\\\\\?\\\\", full);
+  free(full);
+  return path;
+}
+
+static __attribute__((unused)) bool z_stage1_fs_is_dot_entry(const wchar_t *name) {
+  return wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0;
+}
+#endif
+
+`);
+  }
+  if (usesList || usesDeleteTree) {
+    output.append(`// Appends the name of each entry and a null byte to names; returns an errno code.
+#if defined(_WIN32)
+static __attribute__((unused)) int z_stage1_fs_read_names(const wchar_t *directory, Z_String *names) {
+  wchar_t *pattern = z_stage1_fs_join(directory, L"\\\\*");
+  WIN32_FIND_DATAW entry;
+  HANDLE search = FindFirstFileW(pattern, &entry);
+  int code = search == INVALID_HANDLE_VALUE ? z_stage1_fs_windows_error() : 0;
+  // An empty drive has no entries at all, not even .; a missing directory is ERROR_PATH_NOT_FOUND.
+  if (code != 0 && GetLastError() == ERROR_FILE_NOT_FOUND) code = 0;
+  free(pattern);
+  if (search == INVALID_HANDLE_VALUE) return code;
+  do {
+    if (z_stage1_fs_is_dot_entry(entry.cFileName)) continue;
+    char name[MAX_PATH * 3];
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry.cFileName, -1, name, (int)sizeof(name), NULL, NULL);
+    if (length <= 0) code = EILSEQ;
+    else z_string_append_bytes(names, name, (size_t)length);
+  } while (code == 0 && FindNextFileW(search, &entry));
+  if (code == 0 && GetLastError() != ERROR_NO_MORE_FILES) code = z_stage1_fs_windows_error();
+  (void)FindClose(search);
+  return code;
+}
+#else
+static __attribute__((unused)) int z_stage1_fs_read_names(DIR *directory, Z_String *names) {
+  for (;;) {
+    errno = 0;
+    const struct dirent *entry = readdir(directory);
+    // A directory removed while it is read has no entries left.
+    if (entry == NULL) return errno == ENOENT ? 0 : errno;
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+    z_string_append_bytes(names, entry->d_name, strlen(entry->d_name) + 1);
+  }
+}
+#endif
+
+`);
+  }
+  if (usesList) {
+    output.append(`static __attribute__((unused)) int z_stage1_fs_compare_names(const void *left, const void *right) {
+  return strcmp(((const Z_String *)left)->data, ((const Z_String *)right)->data);
+}
+
+static __attribute__((unused)) Z___z_Result___z_Array_String_String z_stage1_fs_list(const Z_String *path) {
+  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) {
+    return (Z___z_Result___z_Array_String_String){ .tag = Z___z_Result___z_Array_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring("path contains an embedded null byte") } };
+  }
+  Z_String names = { NULL, 0, 0 };
+#if defined(_WIN32)
+  wchar_t *native_path = z_stage1_fs_long_path(z_stage1_fs_full_path(path));
+  int code = native_path != NULL ? z_stage1_fs_read_names(native_path, &names) : ENOENT;
+  free(native_path);
+#else
+  DIR *directory = opendir(path->data != NULL ? path->data : "");
+  int code = directory != NULL ? z_stage1_fs_read_names(directory, &names) : errno;
+  if (directory != NULL) (void)closedir(directory);
+#endif
+  if (code == 0 && names.length > 0 && !z_stage1_string_is_valid_utf8(names.data, names.length)) code = EILSEQ;
+  if (code != 0) {
+    Z_String_deinit(&names);
+    return (Z___z_Result___z_Array_String_String){ .tag = Z___z_Result___z_Array_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(code == EILSEQ ? "directory contains a name that is not valid UTF-8" : strerror(code)) } };
+  }
+  Z___z_Array_String result = { NULL, 0, 0 };
+  for (size_t index = 0; index < names.length; index += 1) result.length += names.data[index] == '\\0' ? 1 : 0;
+  if (result.length > 0) {
+    result.capacity = result.length;
+    result.data = (__typeof__(result.data))calloc(result.capacity, sizeof(Z_String));
+    if (result.data == NULL) abort();
+    Z_String *items = (Z_String *)result.data;
+    const char *name = names.data;
+    for (size_t index = 0; index < result.length; index += 1) {
+      items[index] = z_stage1_string_from_cstring(name);
+      name += items[index].length + 1;
+    }
+    qsort(items, result.length, sizeof(Z_String), z_stage1_fs_compare_names);
+  }
+  Z_String_deinit(&names);
+  return (Z___z_Result___z_Array_String_String){ .tag = Z___z_Result___z_Array_String_StringTag_success, .payload = { .success = result } };
+}
+
+`);
+  }
+  if (usesDelete || usesDeleteTree) {
+    output.append(`#if defined(_WIN32)
+// Deletes path and, down to levels below it, what it contains. A link or
+// other reparse point is removed itself and never entered.
+// shortcut: works by path, so a directory that another process swaps for a link just before it is read is followed; walk by handle if that matters.
+static __attribute__((unused)) int z_stage1_fs_delete_path(const wchar_t *path, DWORD attributes, unsigned levels) {
+  if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return DeleteFileW(path) ? 0 : z_stage1_fs_windows_error();
+  if (levels > 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+    wchar_t *prefix = z_stage1_fs_join(path, L"\\\\");
+    wchar_t *pattern = z_stage1_fs_join(prefix, L"*");
+    WIN32_FIND_DATAW entry;
+    HANDLE search = FindFirstFileW(pattern, &entry);
+    int code = search == INVALID_HANDLE_VALUE ? z_stage1_fs_windows_error() : 0;
+    if (search != INVALID_HANDLE_VALUE) {
+      do {
+        if (z_stage1_fs_is_dot_entry(entry.cFileName)) continue;
+        wchar_t *child = z_stage1_fs_join(prefix, entry.cFileName);
+        code = z_stage1_fs_delete_path(child, entry.dwFileAttributes, levels - 1);
+        free(child);
+        if (code == ENOENT) code = 0;
+      } while (code == 0 && FindNextFileW(search, &entry));
+      if (code == 0 && GetLastError() != ERROR_NO_MORE_FILES) code = z_stage1_fs_windows_error();
+      (void)FindClose(search);
+    }
+    free(pattern);
+    free(prefix);
+    if (code != 0) return code;
+  }
+  return RemoveDirectoryW(path) ? 0 : z_stage1_fs_windows_error();
+}
+
+// Deletes what a full path names, and frees the path.
+static __attribute__((unused)) int z_stage1_fs_delete_full_path(wchar_t *full, unsigned levels) {
+  wchar_t *path = z_stage1_fs_long_path(full);
+  if (path == NULL) return ENOENT;
+  const DWORD attributes = GetFileAttributesW(path);
+  const int code = attributes == INVALID_FILE_ATTRIBUTES ? z_stage1_fs_windows_error() : z_stage1_fs_delete_path(path, attributes, levels);
+  free(path);
+  return code;
+}
+#else
+// A copy without trailing separators: link/ would name the link's target.
+static __attribute__((unused)) char *z_stage1_fs_trimmed_path(const Z_String *path) {
+  size_t length = path->length;
+  while (length > 1 && path->data[length - 1] == '/') length -= 1;
+  char *trimmed = strndup(path->data != NULL ? path->data : "", length);
+  if (trimmed == NULL) abort();
+  return trimmed;
+}
+#endif
+
+`);
+  }
+  if (usesDelete) {
+    output.append(`static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete(const Z_String *path) {
+  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) {
+    return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring("path contains an embedded null byte") } };
+  }
+#if defined(_WIN32)
+  const int code = z_stage1_fs_delete_full_path(z_stage1_fs_full_path(path), 0);
+#else
+  char *native_path = z_stage1_fs_trimmed_path(path);
+  const int code = remove(native_path) == 0 ? 0 : errno;
+  free(native_path);
+#endif
+  if (code != 0 && code != ENOENT && code != ENOTDIR) {
+    return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(code)) } };
+  }
+  return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_success, .payload = { .success = code == 0 } };
+}
+
+`);
+  }
+  if (usesDeleteTree) {
+    output.append(`// Whether the last name in a path is . or .., which rmdir refuses only after the contents are gone.
+static __attribute__((unused)) bool z_stage1_fs_ends_in_dots(const Z_String *path) {
+  size_t end = path->length;
+  while (end > 0 && z_stage1_fs_is_path_separator(path->data[end - 1])) end -= 1;
+  size_t start = end;
+  while (start > 0 && !z_stage1_fs_is_path_separator(path->data[start - 1])) start -= 1;
+#if defined(_WIN32)
+  // Windows drops trailing dots and spaces, so "..." and " " name the directory before them too.
+  for (size_t index = start; index < end; index += 1) {
+    if (path->data[index] != '.' && path->data[index] != ' ') return false;
+  }
+  return end > start;
+#else
+  return (end - start == 1 || (end - start == 2 && path->data[start] == '.')) && path->data[end - 1] == '.';
+#endif
+}
+
+// Whether a directory is the root of a filesystem, however its path was
+// spelled: 1, 0, or -1 with an error. Deletes nothing, so it can be tested
+// alone. Not inlined, to keep its buffers out of the recursion's stack frames.
+#if defined(_WIN32)
+static __attribute__((unused, noinline)) int z_stage1_fs_is_root(const wchar_t *full) {
+  const size_t length = wcslen(full);
+  if (length > 0 && full[length - 1] == L':') return 1;
+  wchar_t *volume = (__typeof__(volume))malloc((length + MAX_PATH) * sizeof(wchar_t));
+  if (volume == NULL) abort();
+  int root = -1;
+  if (GetVolumePathNameW(full, volume, (DWORD)(length + MAX_PATH))) {
+    size_t volume_length = wcslen(volume);
+    while (volume_length > 0 && volume[volume_length - 1] == L'\\\\') volume_length -= 1;
+    root = volume_length >= length ? 1 : 0;
+  }
+  free(volume);
+  return root;
+}
+#else
+static __attribute__((unused, noinline)) int z_stage1_fs_is_root(int directory) {
+  struct stat here;
+  struct stat above;
+  if (fstat(directory, &here) != 0 || fstatat(directory, "..", &above, 0) != 0) return -1;
+  // / is its own parent; any other root is mounted inside another filesystem.
+  if (here.st_ino == above.st_ino || here.st_dev != above.st_dev) return 1;
+#if defined(__APPLE__)
+  // macOS gives its system and data volumes one device number, but not one filesystem id.
+  struct statfs volume;
+  struct statfs volume_above;
+  const int parent = openat(directory, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parent < 0) return -1;
+  const bool known = fstatfs(directory, &volume) == 0 && fstatfs(parent, &volume_above) == 0;
+  (void)close(parent);
+  if (!known) return -1;
+  if (memcmp(&volume.f_fsid, &volume_above.f_fsid, sizeof(volume.f_fsid)) != 0) return 1;
+#endif
+  return 0;
+}
+
+// Deletes the entry name of an open directory and, down to levels below
+// it, what it contains. Every step is relative to an open directory and
+// refuses a link, so nothing another process swaps in leads out of the tree.
+// Returns an errno code: ENOENT when nothing was there, EXDEV for the root of
+// a filesystem, before anything in it is deleted.
+// shortcut: keeps one descriptor open per level, so a tree deeper than levels or than the process may open files fails; climb back through a checked .. if that matters.
+static __attribute__((unused)) int z_stage1_fs_delete_entry(int parent, const char *name, unsigned levels) {
+  struct stat entry;
+  if (fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) != 0) return errno;
+  if (!S_ISDIR(entry.st_mode)) return unlinkat(parent, name, 0) == 0 ? 0 : errno;
+  if (levels > 0) {
+    const int descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (descriptor < 0) return errno;
+    const int root = z_stage1_fs_is_root(descriptor);
+    DIR *directory = root == 0 ? fdopendir(descriptor) : NULL;
+    if (directory == NULL) {
+      const int failure = root > 0 ? EXDEV : errno;
+      (void)close(descriptor);
+      return failure;
+    }
+    // Names are read before any is deleted: deleting can make readdir skip entries.
+    Z_String names = { NULL, 0, 0 };
+    int code = z_stage1_fs_read_names(directory, &names);
+    for (size_t next = 0; code == 0 && next < names.length; next += strlen(names.data + next) + 1) {
+      code = z_stage1_fs_delete_entry(descriptor, names.data + next, levels - 1);
+      // Another process removed it first.
+      if (code == ENOENT) code = 0;
+    }
+    Z_String_deinit(&names);
+    (void)closedir(directory);
+    if (code != 0) return code;
+  }
+  return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? 0 : errno;
+}
+#endif
+
+static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tree(const Z_String *path) {
+  const char *refusal = NULL;
+  int code = 0;
+  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) {
+    refusal = "path contains an embedded null byte";
+  } else if (path->length == 0) {
+    refusal = "path cannot be empty";
+  } else if (z_stage1_fs_ends_in_dots(path)) {
+    refusal = "path cannot end in . or ..";
+  } else {
+#if defined(_WIN32)
+    wchar_t *full = z_stage1_fs_full_path(path);
+    const int root = full != NULL ? z_stage1_fs_is_root(full) : 0;
+    if (root == 0) {
+      code = z_stage1_fs_delete_full_path(full, 512);
+    } else {
+      code = root > 0 ? EXDEV : z_stage1_fs_windows_error();
+      free(full);
+    }
+#else
+    char *native_path = z_stage1_fs_trimmed_path(path);
+    char *slash = strrchr(native_path, '/');
+    const char *above = slash == NULL ? "." : slash == native_path ? "/" : native_path;
+    const char *name = slash == NULL ? native_path : slash[1] == '\\0' ? "." : slash + 1;
+    if (slash != NULL) *slash = '\\0';
+    const int parent = open(above, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent >= 0) {
+      code = z_stage1_fs_delete_entry(parent, name, 512);
+      (void)close(parent);
+    } else {
+      code = errno == ENOTDIR ? ENOENT : errno;
+    }
+    free(native_path);
+#endif
+    if (code == EXDEV) refusal = "cannot delete the root of a filesystem";
+  }
+  if (refusal != NULL || (code != 0 && code != ENOENT)) {
+    return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(refusal != NULL ? refusal : strerror(code)) } };
+  }
+  return (Z___z_Result_boolean_String){ .tag = Z___z_Result_boolean_StringTag_success, .payload = { .success = code == 0 } };
+}
+
+`);
   }
   if (usesRealPath) {
     output.append("static __attribute__((unused)) Z___z_Result_String_String z_stage1_fs_real_path(const Z_String *path) {\n");
@@ -32757,6 +33132,10 @@ function emitLoweredC(
     program,
     "fs.createDirectories"
   );
+  const usesList = programUsesStandardCall(program, "fs.list");
+  const usesDelete = programUsesStandardCall(program, "fs.delete");
+  const usesDeleteTree = programUsesStandardCall(program, "fs.deleteTree");
+  const usesListOrDelete = usesList || usesDelete || usesDeleteTree;
   const usesRealPath = programUsesStandardCall(program, "fs.realPath");
   const usesProcessRun = programUsesStandardCall(program, "process.run");
   const usesProcessExecutablePath = programUsesStandardCall(
@@ -32823,6 +33202,7 @@ function emitLoweredC(
     || usesExists
     || usesIsDirectory
     || usesCreateDirectories
+    || usesListOrDelete
     || usesRealPath
     || usesProcessArguments
     || usesProcessRun
@@ -32839,6 +33219,7 @@ function emitLoweredC(
   if (
     usesRealPath
     || usesCreateDirectories
+    || usesListOrDelete
     || usesProcessExecutablePath
     || usesSleep
     || usesMainDelay
@@ -32884,6 +33265,7 @@ function emitLoweredC(
     || usesWriteBytes
     || usesReplace
     || usesCreateDirectories
+    || usesListOrDelete
     || usesRealPath
     || usesProcessExecutablePath
     || usesProcessRun
@@ -32929,6 +33311,9 @@ function emitLoweredC(
   }
   if (usesReplace) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#endif\n");
+  }
+  if (usesListOrDelete) {
+    output.append("#if defined(_WIN32)\n#include <windows.h>\n#else\n#include <dirent.h>\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif\n#if defined(__APPLE__)\n#include <sys/param.h>\n#include <sys/mount.h>\n#endif\n");
   }
   if (usesProcessExecutablePath) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#elif defined(__APPLE__)\n#include <mach-o/dyld.h>\n#endif\n");

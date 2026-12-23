@@ -223,6 +223,45 @@ function fsCall(in memberName: String): Option<NativeStandardCallShape> {
       ),
     }));
   }
+  if (memberName == "list") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    return Option.some(NativeStandardCallShape({
+      name: "fs.list",
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "Array<String>",
+        "String"
+      ),
+    }));
+  }
+  if (memberName == "delete") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    return Option.some(NativeStandardCallShape({
+      name: "fs.delete",
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "boolean",
+        "String"
+      ),
+    }));
+  }
+  if (memberName == "deleteTree") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    return Option.some(NativeStandardCallShape({
+      name: "fs.deleteTree",
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "boolean",
+        "String"
+      ),
+    }));
+  }
   if (memberName == "realPath") {
     parameterModes.push("in");
     parameterTypes.push("String");
