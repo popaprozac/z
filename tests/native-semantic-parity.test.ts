@@ -1360,6 +1360,20 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
       [`${countdown}
         function main(): i32 { const found = for (const v of Countdown({ current: 5 })) { if (v == 2) { select v; } } else { select 0; }; return found - 2; }`,
         /error\[Z1000\]: a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop/],
+      // Where a loop cannot find the one iterator again at each pass.
+      [`${countdown}
+        function main(): i32 { let items = Array<Countdown>(Countdown({ current: 2 })); for (const v of inout items[0]) { return v; } return 0; }`,
+        /error\[Z1000\]: a for loop over an iterator inside a collection element is not executable in the native compiler yet; step it with next\(\)/],
+      [`import { Generator } from "std/iteration";
+        function steps(): Generator<i32> { yield 1; }
+        function main(): i32 { let items = Array<Generator<i32>>(); items.push(steps()); for (const v of items[0]) { return v; } return 0; }`,
+        /error\[Z1000\]: a for loop over an iterator inside a collection element is not executable in the native compiler yet; step it with next\(\)/],
+      [`import { Generator } from "std/iteration";
+        function steps(): Generator<i32> { yield 1; }
+        class Holder { made: Generator<i32>; }
+        function hold(): Holder { return new Holder({ made: steps() }); }
+        function main(): i32 { for (const v of hold().made) { return v; } return 0; }`,
+        /error\[Z1000\]: a for loop over a field of a temporary iterator owner is not executable in the native compiler yet; bind the owner first/],
       // Stage 0 has this rule too, in these words.
       [`import { delay } from "std/time";
         ${countdown}

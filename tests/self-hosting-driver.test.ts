@@ -1745,6 +1745,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(iteratorBoundsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "first 4 2 10 7 1\nsum 6 10 20 14 9\nspent 0 0 -1\nup to 9 6 20\njoin [again][again] [one][two]\n"
     + "count 5\ndoubled 12 12\necho 20\necho 20\n");
+  // Loops step an iterator where it is stored. Stage 0 has no class that
+  // holds a generator.
+  const iteratorPlacesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-iterator-places.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(iteratorPlacesRun.status, 0, iteratorPlacesRun.stderr);
+  assert.equal(iteratorPlacesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "this 6 left 0\ncaptured 2\ncaptured 1\nsaid 1\nsaid 2\ncount 5\nb2\nb1\nc2\nc1\nc0\n"
+    + "c 1\nc 2\nd 1\nd 2\nd 3\nfirst1\nsecond0\n");
   // A generic trait instance's requirement takes a closure no code builds:
   // its layout named that function type undeclared. Stage 0 has no generic
   // trait values.

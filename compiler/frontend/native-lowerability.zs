@@ -3687,6 +3687,30 @@ function validateIteratorLoop(
   return true;
 }
 
+// A loop finds the iterator it steps again at each pass. An index would then
+// be read again too, and a field of a temporary would be a new one.
+function validateSteppedPlace(
+  in path: String,
+  in tree: ExpressionTree,
+  line: usize,
+  column: usize
+): void throws ModuleResolveError {
+  let place = tree.root;
+  while (tree.nodes[place].kind == ExpressionKind.memberExpression && tree.nodes[place].children.length == 1) {
+    place = tree.nodes[place].children[0];
+  }
+  if (tree.nodes[place].kind == ExpressionKind.indexExpression) {
+    throw loweringBoundary(path, "Z1000",
+      "a for loop over an iterator inside a collection element is not executable in the native compiler yet; step it with next()",
+      line, column, 3);
+  }
+  if (place != tree.root && tree.nodes[place].kind != ExpressionKind.identifierExpression) {
+    throw loweringBoundary(path, "Z1000",
+      "a for loop over a field of a temporary iterator owner is not executable in the native compiler yet; bind the owner first",
+      line, column, 3);
+  }
+}
+
 function validateNativeBody(
   in path: String,
   moduleIndex: usize,
@@ -3913,6 +3937,9 @@ function validateNativeBody(
               tree,
               root
             );
+            if (stepped || stringStartsWith(iterableType, "Generator<")) {
+              try validateSteppedPlace(path, tree, statement.line, statement.column);
+            }
             if (
               iterableType.byteLength > 0
               && !stepped

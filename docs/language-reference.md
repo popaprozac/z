@@ -3591,7 +3591,8 @@ iterator may keep a `const` identity while lending its mutable receiver.
 Temporary iterators already have unique compiler-owned storage, so their loop
 syntax omits `inout`. Each `some` payload becomes an owned immutable loop
 binding and receives normal end-of-iteration cleanup. The stored iterator
-survives the loop.
+survives the loop. Each pass steps the iterator its place holds then, so a body
+that assigns a new one there continues with the new one.
 
 `Iterator<T>` is an ordinary trait, so it bounds a type parameter. The body
 steps the iterator as it would any stored one:

@@ -7932,7 +7932,8 @@ function planMatchCleanup(
 export function loopStepsStoredIterator(in expressions: Array<LoweredExpression>, index: usize): boolean {
   const kind = expressions[index].kind;
   return kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
-    || kind == LoweredExpressionKind.fieldValue;
+    || kind == LoweredExpressionKind.fieldValue || kind == LoweredExpressionKind.receiverValue
+    || kind == LoweredExpressionKind.closureCaptureValue;
 }
 
 // The C local that holds a generator a `for` loop made for itself.
