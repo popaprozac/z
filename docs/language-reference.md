@@ -5149,10 +5149,11 @@ atomically. A main-isolated Z class, or natively a `@thread(main)` function
 value, may instead cross opaquely: the worker can use it only in an awaited
 hop, or natively through its `@thread(any)` members,
 and its transferred retain is released on main. A capturing closure
-must spell `move`. Copy and shareable ARC captures
-remain valid in the parent; moved unique owners do not. `Array`, owned `String`,
-mutable `TextBuffer`, and supported aggregates containing them use the
-consuming path and may return ownership through `await`. Other mutable classes,
+must spell `move`. Copy and shareable ARC captures, `@thread(any)` function
+values included, remain valid in the parent; moved unique owners do not.
+`Array`, owned `String`, mutable `TextBuffer`, and supported aggregates
+containing them use the consuming path and may return ownership through
+`await`. Other mutable classes,
 borrows, views, raw native references, `Arena`, unannotated custom `deinit`, and
 cross-thread `Weak<T>` remain rejected. Results follow the same rules.
 
