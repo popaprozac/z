@@ -9,6 +9,7 @@ import {
   rebaseTypeName,
   transparentTypeName,
   typeSymbolLocation,
+  iteratorTraitElement,
 } from "./semantic-type-identities.zs";
 import {
   genericTypeShape,
@@ -1198,6 +1199,22 @@ function typeParameterConstraintTraits(
     index = index + 1;
   }
   return constraints;
+}
+
+// The T of the `Iterator<T>` that bounds a type parameter of the body being
+// checked, or "" for any other type.
+export function boundIteratorElementType(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in typeName: String
+): String {
+  const constraints = typeParameterConstraintTraits(bindings, typeName);
+  for (const constraint of constraints) {
+    const element = iteratorTraitElement(modules, moduleIndex, constraint);
+    if (element.byteLength > 0) return element;
+  }
+  return "";
 }
 
 // Whether `typeName` names a type parameter of the body being checked: a

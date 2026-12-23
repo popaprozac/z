@@ -11,6 +11,7 @@ import {
 import {
   importedModulePath,
   isLocalModuleHeader,
+  iterationModulePath,
   sourceStandardModulePathMatches,
 } from "./module-paths.zs";
 import {
@@ -343,7 +344,10 @@ export function buildModuleSymbols(
                 symbolTarget = Option.some(origin.moduleIndex);
                 originName = copy origin.name;
               }
-              none => {}
+              // `Generator` and `AsyncGenerator` have no declaration.
+              none => {
+                if (modules[index].path == iterationModulePath) symbolTarget = Option<usize>.none;
+              }
             }
           }
           none => {}

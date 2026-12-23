@@ -10,6 +10,8 @@ import {
 import {
   isLocalModuleHeader,
   isStandardModuleHeader,
+  iterationModulePath,
+  iterationModuleSource,
   normalizedModulePath,
 } from "./module-paths.zs";
 import {
@@ -117,6 +119,28 @@ export function validateParsedModule(
   try validateModuleBindings(module);
 }
 
+// Adds the built-in module that declares `Iterator` to a program that imports
+// the trait, once.
+export function addIterationModule(inout modules: Array<ParsedModule>): void throws ModuleResolveError {
+  let imported = false;
+  for (const module of modules) {
+    if (module.path == iterationModulePath) return;
+    for (const declaration of module.program.imports) {
+      if (declaration.header != "std/iteration") continue;
+      for (const binding of declaration.bindings) {
+        if (binding.importedName == "Iterator") imported = true;
+      }
+    }
+  }
+  if (!imported) return;
+  const module = try parseModule(ModuleSource({
+    path: copy iterationModulePath,
+    source: copy iterationModuleSource,
+    packageSpecifiers: Array<String>(),
+  }));
+  modules.push(module);
+}
+
 export function parseModuleSources(
   in sources: Array<ModuleSource>
 ): ParsedModuleBatch throws ModuleResolveError {
@@ -125,6 +149,7 @@ export function parseModuleSources(
     const module = try parseModule(source);
     parsed.push(module);
   }
+  try addIterationModule(inout parsed);
   let arena = Arena();
   const storedModules = arena.create(move parsed);
   return ParsedModuleBatch({
@@ -283,6 +308,10 @@ function resolveDependency(
   // The module exists, so it stays a dependency even when a name it is asked
   // for is not exported.
   dependencies.push(dependency);
+  if (modules[dependency].path == iterationModulePath) {
+    try validateIntrinsicStandardImport(module, declaration);
+    return;
+  }
   if (declaration.selective) {
     for (const binding of declaration.bindings) {
       // A re-export publishes the name, so only a public export qualifies.

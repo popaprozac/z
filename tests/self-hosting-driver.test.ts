@@ -1736,6 +1736,24 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   });
   assert.equal(functionValueRun.status, 0, functionValueRun.stderr);
   assert.equal(functionValueRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "last 4\n12\nhi!!\n11\nok failed no input\n");
+  // `Iterator<T>` as a bound: structs, classes, generic types, and generators
+  // passed to one generic function, stepped by loops and by `next`.
+  const iteratorBoundsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-iterator-bounds.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(iteratorBoundsRun.status, 0, iteratorBoundsRun.stderr);
+  assert.equal(iteratorBoundsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "first 4 2 10 7 1\nsum 6 10 20 14 9\nspent 0 0 -1\nup to 9 6 20\njoin [again][again] [one][two]\n"
+    + "count 5\ndoubled 12 12\necho 20\necho 20\n");
+  // Loops step an iterator where it is stored. Stage 0 has no class that
+  // holds a generator.
+  const iteratorPlacesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-iterator-places.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(iteratorPlacesRun.status, 0, iteratorPlacesRun.stderr);
+  assert.equal(iteratorPlacesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "this 6 left 0\ncaptured 2\ncaptured 1\nsaid 1\nsaid 2\ncount 5\nb2\nb1\nc2\nc1\nc0\n"
+    + "c 1\nc 2\nd 1\nd 2\nd 3\nfirst1\nsecond0\n");
   // What a closure that runs twice may do with a value it captured. Stage 0
   // has no closure inside an Option.
   const lentCapturesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-lent-captures.zs")], {
@@ -13695,6 +13713,24 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
     // A `.zd` hovers with the signature the header gave its declaration.
     server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
     assert.equal(await hover(contractUri, contract, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+
+    // `Iterator` is declared in a module the compiler has built in: it hovers
+    // as any trait, and there is no file to open.
+    const stepsPath = resolve(project, "steps.zs");
+    const stepsUri = `file://${stepsPath}`;
+    const steps = [
+      'import { Iterator } from "std/iteration";',
+      "export struct Nothing implements Iterator<i32> {",
+      "  count: i32;",
+      "  function next(inout this): Option<i32> { return Option.none; }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(stepsPath, steps);
+    server.notify("textDocument/didOpen", { textDocument: { uri: stepsUri, languageId: "z", version: 1, text: steps } });
+    assert.deepEqual(await server.diagnosticsFor(stepsUri), []);
+    assert.equal(await hover(stepsUri, steps, "Iterator", 2), "```z\nexport trait Iterator<T>\n```");
+    assert.equal(await definition(stepsUri, steps, "Iterator", 2), null);
 
     // Unsaved text is what is checked, in the open file and in its imports.
     const edited = main.replace("const local", "let local");
