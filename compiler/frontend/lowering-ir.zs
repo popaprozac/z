@@ -1191,6 +1191,16 @@ function safeForeignHandleName(in name: String): String {
   return output.finish();
 }
 
+// A handle's C name follows its type identity, not the import that reached it:
+// an Array or Option of one C type is then one C type in the output as well.
+function foreignHandleStorageName(in signature: ModuleTypeSignature): String {
+  const nativeName = signature.foreignCanonicalNativeName.byteLength > 0
+    ? copy signature.foreignCanonicalNativeName : copy signature.foreignNativeName;
+  if (signature.foreignResourceRelease.byteLength == 0) return safeForeignHandleName(nativeName);
+  const owned = `${nativeName}_${signature.foreignResourceRelease}_${signature.foreignResourceShare}_${signature.foreignResourceSink}`;
+  return safeForeignHandleName(owned);
+}
+
 struct LoweredImportedType {
   localName: String;
   targetName: String;
@@ -40484,7 +40494,7 @@ function importedTypesForModule(
           ) {
             types.push(LoweredImportedType({
               localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: safeForeignHandleName(symbol.name),
+              targetName: foreignHandleStorageName(signature),
               nativeTypeName: signature.foreignNativeName.copyBytes(
                 0,
                 signature.foreignNativeName.byteLength
