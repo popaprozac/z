@@ -118,7 +118,7 @@ import { validateSpecializedExpressions } from "./semantic-specialization-expres
 import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
-import { blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -26687,31 +26687,6 @@ function liftedOperationName(closureOffset: usize): String {
 
 function liftedClosureName(closureOffset: usize): String {
   return `__z_closure_${closureOffset}`;
-}
-
-// An async closure whose body runs as a lifted frame the closure awaits: a
-// block, or an expression body that propagates with `try`, which runs as
-// `{ return <body>; }`. `try await f()` alone passes f's Result on in place.
-function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: usize): boolean {
-  const node = view tree.nodes[closure];
-  if (node.labels.length < 4 || node.labels[3] != "async") return false;
-  if (node.labels[2] == "block") return true;
-  if (node.labels[2] != "expression") return false;
-  const body = closureExpressionBody(tree, closure);
-  if (body >= tree.nodes.length || !expressionTreeContainsTry(tree, body)) return false;
-  const tried = view tree.nodes[body];
-  return !(tried.kind == ExpressionKind.tryExpression && tried.children.length == 1
-    && tree.nodes[tried.children[0]].kind == ExpressionKind.awaitExpression
-    && !expressionTreeContainsTry(tree, tried.children[0]));
-}
-
-// An expression-bodied closure's body: its child after the parameters.
-function closureExpressionBody(in tree: ExpressionTree, closure: usize): usize {
-  let body = tree.nodes.length;
-  for (const child of tree.nodes[closure].children) {
-    if (tree.nodes[child].kind != ExpressionKind.closureParameterExpression) body = child;
-  }
-  return body;
 }
 
 // A lifted operation or closure body: no source call names it.

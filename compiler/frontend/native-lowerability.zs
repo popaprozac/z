@@ -19,7 +19,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -4594,6 +4594,59 @@ function refuseRepeatedAsyncBlockNamesIn(
   }
 }
 
+// An async closure that runs as a frame of its own is lifted only when the
+// general frame holds its body, and never in generic code, so one it cannot
+// hold is refused as a suspending function's body is. A worker block keeps
+// its own tier.
+function refuseUnframedAsyncClosures(
+  in path: String, in program: Program, in body: StatementArena, generic: boolean
+): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    try refuseUnframedAsyncClosuresIn(path, program, body, statement.expression, generic);
+    try refuseUnframedAsyncClosuresIn(path, program, body, statement.secondExpression, generic);
+  }
+}
+
+function refuseUnframedAsyncClosuresIn(
+  in path: String,
+  in program: Program,
+  in body: StatementArena,
+  in syntax: Option<ExpressionSyntax>,
+  generic: boolean
+): void throws ModuleResolveError {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let workers = Array<usize>();
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          const worker = threadSpawnBlockClosure(tree, index);
+          if (worker < tree.nodes.length) workers.push(worker);
+          index = index + 1;
+        }
+        let closure: usize = 0;
+        while (closure < tree.nodes.length) {
+          const node = view tree.nodes[closure];
+          closure = closure + 1;
+          if (node.kind != ExpressionKind.closureExpression || !asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
+          let worker = false;
+          for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
+          if (worker) continue;
+          if (generic) throw loweringBoundary(path, "Z0700",
+            "a suspending async closure in generic code is not executable in the native compiler yet",
+            node.line, node.column, 5);
+          if (asyncClosureFrameHoldsBody(program, body, tree, closure - 1)) continue;
+          throw loweringBoundary(path, "Z0700",
+            "suspending async closure is not executable in the native compiler yet",
+            node.line, node.column, 5);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
 // The first local the statements declare twice; a nested closure's
 // statements are its own.
 function repeatedBlockLocalName(
@@ -5067,6 +5120,9 @@ function validateNativeFunction(
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
   // Generic code lowers only when used, so these refuse in plain code only.
   try refuseRepeatedAsyncBlockNames(path, declaration.body, typeParameters.length > 0);
+  if (parsedModule < modules.length) {
+    try refuseUnframedAsyncClosures(path, modules[parsedModule].program, declaration.body, typeParameters.length > 0);
+  }
   if (!asynchronous) {
     let yields = false;
     for (const root of declaration.body.roots) {
