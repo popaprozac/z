@@ -3938,6 +3938,20 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ].join("\n"));
   const goodImportsCheck = spawnSync(driver, ["check", goodImports], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(goodImportsCheck.status, 0, goodImportsCheck.stderr);
+  // The facade's console is std/console's, under any local name.
+  const facade = resolve(directory, "standard-facade.zs");
+  writeFileSync(facade, [
+    'import { console as logging } from "std";',
+    "function main(): i32 {",
+    '  logging.log("facade");',
+    "  logging.log(`${4 + 3}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const facadeRun = spawnSync(driver, ["run", facade], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(facadeRun.status, 0, facadeRun.stderr);
+  assert.equal(facadeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "facade\n7\n");
   // Re-exports (native only): `export { name as alias } from "module";`
   // passes another module's declaration through as itself, by selective
   // import, namespace, chain, and package entry, and binds nothing where it
@@ -5810,6 +5824,18 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     externalInternalCheck.stderr,
     /packageAnswer.*internal to its package/,
   );
+  // Through a namespace, a call or a read says the same at the member.
+  for (const [line, column, name] of [
+    ["function main(): i32 { return internals.packageAnswer().value; }", 41, "packageAnswer"],
+    ["function main(): i32 { return internals.PACKAGE_BONUS; }", 41, "PACKAGE_BONUS"],
+  ] as const) {
+    writeFileSync(resolve(internalApplication, "main.zs"), `import internals from "framework/internals";\n${line}\n`);
+    const namespacedInternalCheck = spawnSync(driver, ["check", internalApplication], { encoding: "utf8" });
+    assert.equal(namespacedInternalCheck.status, 1, namespacedInternalCheck.stderr);
+    assert.ok(namespacedInternalCheck.stderr.includes(
+      `main.zs:2:${column}: error: declaration ${name} is internal to its package`,
+    ), namespacedInternalCheck.stderr);
+  }
 }, 300_000);
 
 test("validates generated dispatch and foreign declaration streams through the standalone native driver", () => {
@@ -11715,7 +11741,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     "int 1 text assigned int 3 text returned int 2 text field text set int 4/8",
     "float/3 text x text fed int 7 int 7",
     "plain 1 plain 2 emit int 3 emit int 2 emit text r plain 4 emit int 5 emit text h emit int 6 emit text f",
-    "6 14 private text d plain 6 local 7 local 8",
+    "6 14 private text d plain 6 local 7 local 8 9 3",
     "101",
     "",
   ].join("\n"));
@@ -11895,6 +11921,8 @@ test("checks and runs overloaded functions through the standalone native driver"
         "help: call it in a closure, as in (message) => console.log(message)"],
       ['import console from "std/console";', "const f = console.log;", ":3:21", "console.log",
         "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import { console } from "std";', "const f = console.log;", ":3:21", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
       ['import fs from "std/fs";', "const f = fs.readText;", ":3:16", "fs.readText",
         "help: call it in a closure, as in (value) => try fs.readText(value)"],
       ['import process from "std/process";', "const f = process.args;", ":3:21", "process.args",
@@ -11907,6 +11935,18 @@ test("checks and runs overloaded functions through the standalone native driver"
       [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`,
         [`${position}: error[Z0501]: ${spelled} is provided by the compiler and can't be used as a function value`,
           ...(help ? [help] : [])]]),
+    // `thread` and `scheduler` have only their own members, and no value
+    // holds the executor `thread.main`.
+    ...([
+      ['import { thread } from "std/thread";', "const e = thread.main;",
+        ":3:20: error[Z0501]: thread.main is an executor and can only be named where it places work, as in scope.schedule(thread.main, ...)"],
+      ['import { thread } from "std/thread";', "const f = thread.nothing;", ':3:20: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.nothing();", ':3:10: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.main();", ':3:10: error: thread has no method "main"'],
+      ['import { scheduler } from "std/async";', "const r = scheduler.run;", ':3:23: error: scheduler has no method "run"'],
+      ['import { scheduler } from "std/async";', "scheduler.run();", ':3:13: error: scheduler has no method "run"'],
+    ] as const).map(([header, line, error]): [string, string[]] =>
+      [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`, [error]]),
     // A module cannot add a member to an imported set or see a private one.
     ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
       [":1:10: error[Z0603]: duplicate module binding show"]],

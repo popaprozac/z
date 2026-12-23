@@ -111,7 +111,7 @@ import {
   collectionHasCapacity,
   throwingGeneratorHandleType,
 } from "./semantic-intrinsics.zs";
-import { NativeStandardCallShape, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
+import { NativeStandardCallShape, namespaceHeader, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
 import {
   substituteConstructorDeclaration,
   substituteDeinitDeclaration,
@@ -620,7 +620,8 @@ function expressionNodeClassAliasIdentity(
             modules,
             moduleIndex,
             tree,
-            receiver
+            receiver,
+            bindings
           )) {
             some(location) => match (genericTypeShape(
               modules[location.moduleIndex].symbols[location.symbolIndex].valueType
@@ -5992,7 +5993,8 @@ function inferStandardCallType(
 // A call or read through a namespace import names something its module
 // exports to this one: a symbol of a Z module, or one of the calls the
 // compiler provides for fs, process, embed, math, console, and io, which a
-// read cannot take as a function value.
+// read cannot take as a function value. `thread` and `scheduler` name only
+// their own members.
 function requireNamespaceMember(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6006,36 +6008,61 @@ function requireNamespaceMember(
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return;
   const symbol = view modules[moduleIndex].symbols[symbolIndex];
-  if (symbol.kind != ModuleSymbolKind.namespaceSymbol || symbol.foreignHeader.byteLength > 0) return;
-  match (in symbol.targetModule) {
-    some(target) => {
-      const memberIndex = moduleSymbolIndex(modules[target], memberName);
-      // An overload set is visible when any of its members is.
-      let candidate = memberIndex;
-      if (memberIndex < modules[target].symbols.length && modules[target].symbols[memberIndex].overloaded) {
-        candidate = 0;
-      }
-      while (candidate < modules[target].symbols.length) {
-        const member = view modules[target].symbols[candidate];
-        if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
-        if (!modules[target].symbols[memberIndex].overloaded) break;
-        candidate = candidate + 1;
-      }
-      if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
-      throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
-        `module "${namespaceName}" has no export "${memberName}"`,
-        tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
-    }
-    none => {}
+  if (symbol.foreignHeader.byteLength > 0) return;
+  if (importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    if (memberName == "spawn" || memberName == "drainMain" || memberName == "mainWakeDescriptor"
+      || (read && memberName == "main")) return;
+    throw genericCallError(module, tree, calleeIndex, `thread has no method "${memberName}"`);
   }
+  if (importedStandardType(module, namespaceName, "std/async", "scheduler")) {
+    if (memberName == "yield") return;
+    throw genericCallError(module, tree, calleeIndex, `scheduler has no method "${memberName}"`);
+  }
+  if (symbol.kind == ModuleSymbolKind.namespaceSymbol) {
+    match (in symbol.targetModule) {
+      some(target) => {
+        const memberIndex = moduleSymbolIndex(modules[target], memberName);
+        // An overload set is visible when any of its members is.
+        let candidate = memberIndex;
+        if (memberIndex < modules[target].symbols.length && modules[target].symbols[memberIndex].overloaded) {
+          candidate = 0;
+        }
+        let packageOnly = false;
+        while (candidate < modules[target].symbols.length) {
+          const member = view modules[target].symbols[candidate];
+          if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
+          if (member.name == memberName && member.packageVisible) packageOnly = true;
+          if (!modules[target].symbols[memberIndex].overloaded) break;
+          candidate = candidate + 1;
+        }
+        if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
+        // Worded as a selective import of it is.
+        if (packageOnly) throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "", module.path,
+          `declaration ${memberName} is internal to its package`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+        throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
+          `module "${namespaceName}" has no export "${memberName}"`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+      }
+      none => {}
+    }
+  }
+  const header = namespaceHeader(module.program, namespaceName);
   let standardModule = "";
-  if (symbol.importedName == "std/fs") standardModule = "fs";
-  if (symbol.importedName == "std/process") standardModule = "process";
-  if (symbol.importedName == "std/embed") standardModule = "embed";
-  if (symbol.importedName == "std/math") standardModule = "math";
-  if (symbol.importedName == "std/console") standardModule = "console";
-  if (symbol.importedName == "std/io") standardModule = "io";
+  if (header == "std/fs") standardModule = "fs";
+  if (header == "std/process") standardModule = "process";
+  if (header == "std/embed") standardModule = "embed";
+  if (header == "std/math") standardModule = "math";
+  if (header == "std/console") standardModule = "console";
+  if (header == "std/io") standardModule = "io";
   if (standardModule.byteLength == 0) return;
+  // The streams are not values: `io.stdout` is only a call's receiver.
+  if (read && standardModule == "io" && (memberName == "stdin" || memberName == "stdout")) {
+    const example = memberName == "stdin" ? "read(inout buffer)" : "write(bytes)";
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.${memberName} can only be used to call its methods, as in ${namespaceName}.${memberName}.${example}`,
+      tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+  }
   // One f64 argument fits every name these modules have.
   match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
     some(call) => {
@@ -6118,6 +6145,12 @@ function requireNamespaceValueRead(
   const schedulerCall = memberName == "yield" && importedStandardType(module, namespaceName, "std/async", "scheduler");
   if (objcCall || threadCall || schedulerCall) {
     throw providedCallValueError(module, tree, index, `${namespaceName}.${memberName}`, "");
+  }
+  // No value holds an executor: `thread.main` is named where it places work.
+  if (memberName == "main" && importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.main is an executor and can only be named where it places work, as in scope.schedule(${namespaceName}.main, ...)`,
+      tree.nodes[index].line, tree.nodes[index].column, memberName.byteLength);
   }
 }
 
@@ -10623,7 +10656,7 @@ function inferExpressionNodeKind(
       }
       return bindingType;
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(
@@ -11565,7 +11598,7 @@ function inferExpressionNodeKind(
       evidence.targetFactReads.push(tree.nodes[children[0]].offset);
       return "boolean";
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(

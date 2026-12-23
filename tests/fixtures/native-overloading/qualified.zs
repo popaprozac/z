@@ -18,14 +18,14 @@ function attempted(f: (code: i32) => String throws String): String {
   };
 }
 
-struct Shadow { plain: (code: i32) => String; }
+struct Shadow { plain: (code: i32) => String; limit: i32; }
 
 // A local that shadows the namespace is read and called as itself.
 function shadowed(): String {
-  const kit = Shadow({ plain: (code) => `local ${code}` });
+  const kit = Shadow({ plain: (code) => `local ${code}`, limit: 9 });
   const read = kit.plain;
   const called = kit.plain(8);
-  return `${read(7)} ${called}`;
+  return `${read(7)} ${called} ${kit.limit}`;
 }
 
 export function runQualified(): void {
@@ -49,7 +49,7 @@ export function runQualified(): void {
   const flagged = kit.flagText;
   const displayed: (value: String) => String = kit.display;
   const widened = attempted(kit.plain);
-  console.log(`${doubled(3)} ${scaled(2, 7)} ${flagged(false)} ${displayed("d")} ${widened} ${shadowed()}`);
+  console.log(`${doubled(3)} ${scaled(2, 7)} ${flagged(false)} ${displayed("d")} ${widened} ${shadowed()} ${kit.limit}`);
 }
 
 // A `@thread(main)` function is a value only where code runs on thread.main.
