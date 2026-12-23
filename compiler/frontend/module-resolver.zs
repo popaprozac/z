@@ -15750,6 +15750,25 @@ function inferExpressionNodeKind(
               node.line,
               node.column
             );
+            // The executor is named where it places work, and thread.main
+            // is the only one, as in Stage 0: no value holds an executor.
+            const executorIndex = argumentNodes[0];
+            let mainExecutor = tree.nodes[executorIndex].kind == ExpressionKind.memberExpression
+              && tree.nodes[executorIndex].value == "main" && tree.nodes[executorIndex].children.length == 1
+              && tree.nodes[tree.nodes[executorIndex].children[0]].kind == ExpressionKind.identifierExpression;
+            if (mainExecutor) {
+              const executorNamespace = identifierLookupName(tree.nodes[tree.nodes[executorIndex].children[0]].value);
+              const shadowing = valueBindingType(bindings, executorNamespace);
+              mainExecutor = shadowing.byteLength == 0
+                && importedStandardType(module, executorNamespace, "std/thread", "thread");
+            }
+            if (!mainExecutor) {
+              let length = tree.nodes[executorIndex].value.byteLength;
+              if (length == 0) length = 1;
+              throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0710", module.path,
+                "TaskScope.schedule currently requires thread.main",
+                tree.nodes[executorIndex].line, tree.nodes[executorIndex].column, length);
+            }
             const closureIndex = argumentNodes[1];
             // The scope's executor runs a synchronous operation as one job
             // and an async one as a child frame.
