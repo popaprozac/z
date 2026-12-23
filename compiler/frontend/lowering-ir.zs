@@ -8924,6 +8924,21 @@ function referenceIdentityOperandLabels(
   );
 }
 
+// A borrowed argument that names a stored callable lends that storage. Lowered
+// for its expected type it takes a reference, for an owner to keep, and that
+// fresh value has no address to lend.
+function lendStoredCallable(
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  in mode: String,
+  value: usize,
+  in output: Array<LoweredExpression>
+): usize {
+  if (mode == "value" || !expressionBorrowsStoredReference(tree, argumentInput)
+    || output[value].kind != LoweredExpressionKind.retainValue) return value;
+  return output[value].children[0];
+}
+
 // An `in` argument with no addressable storage of its own: a template, an
 // Array, a cleanup-bearing struct literal, a closure, or a fresh weak handle.
 // The caller holds it in a hidden owner for the call and destroys it after,
@@ -14062,6 +14077,9 @@ function lowerAsyncMethodTailCall(
         inout output
       );
     }
+    if (parameterModes.length >= argument) {
+      value = lendStoredCallable(tree, argumentInput, parameterModes[argument - 1], value, output);
+    }
     if (
       parameterModes.length >= argument
       && parameterModes[argument - 1] == "value"
@@ -14459,6 +14477,7 @@ function lowerDirectAsyncFunctionCall(
       resolution.parameterTypes[argument],
       inout output
     );
+    value = lendStoredCallable(tree, argumentInput, resolution.parameterModes[argument], value, output);
     // A stored Array passed where a Slice is expected is borrowed as one.
     const sliceTypeName = resolvedLocalTypeAlias(program, resolution.parameterTypes[argument]);
     value = try lowerSliceArgument(program, importedTypes, evidence, tree,
@@ -15622,6 +15641,7 @@ function lowerExpressionNode(
           parameterTypes[argument],
           inout output
         );
+        value = lendStoredCallable(tree, argumentInput, parameterModes[argument], value, output);
         if (parameterModes[argument] == "value") {
           value = try wrapOwnedStorage(
             program,
@@ -16421,6 +16441,7 @@ function lowerExpressionNode(
         signature.parameterTypes[argument],
         inout output
       );
+      value = lendStoredCallable(tree, argumentInput, signature.parameterModes[argument], value, output);
       if (signature.parameterModes[argument] == "value") {
         value = try wrapOwnedStorage(
           program,
@@ -16679,6 +16700,7 @@ function lowerExpressionNode(
                 signature.parameterTypes[argument],
                 inout output
               );
+              value = lendStoredCallable(tree, argumentInput, signature.parameterModes[argument], value, output);
               if (signature.parameterModes[argument] == "value") {
                 value = try wrapOwnedStorage(
                   program,
@@ -20961,6 +20983,9 @@ function lowerExpressionNode(
           argumentInput,
           inout output
         );
+        if (parameterModes.length >= argument) {
+          value = lendStoredCallable(tree, argumentInput, parameterModes[argument - 1], value, output);
+        }
         if (parameterTypes.length >= argument) {
           const expectedTypeName = resolvedLocalTypeAlias(program, parameterTypes[argument - 1]);
           value = try lowerSliceArgument(program, importedTypes, evidence, tree,

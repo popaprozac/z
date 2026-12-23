@@ -4014,6 +4014,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["native-generic-closure-executor", "2 2 2 3 10 4\n"],
     // A closure lent to a proven non-escaping callback runs on its caller's executor.
     ["native-callback-executor", "3 6 12 4\n"],
+    // A stored function value passed to a borrowed parameter is lent in place by
+    // async functions and methods, methods, constructors, static methods, and
+    // stored async closures, as by a function (native emitted C that took the
+    // address of a fresh reference).
+    ["native-lent-function-values",
+      "4 4 4\n44 44\n44 88 88 44\n32 76 44\n44 44\n12\n120\n"],
     // A closure's function-typed parameter passed on to a named function is
     // that local, not a module function (native stopped with an internal error).
     ["native-closure-parameter-function-values", "7 7! 7 7 7 5 9 8 7 1\n"],
