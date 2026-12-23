@@ -10047,6 +10047,39 @@ test("runs work a worker's scope schedules on thread.main on main natively", () 
   }
 }, 300_000);
 
+test("frees finished TaskScope operations and cancels them from other threads natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "scope-finished-jobs-project");
+  mkdirSync(project, { recursive: true });
+  const fixtures = [
+    ["native-taskscope-finished-jobs", "accepted true\ncancel after the end false\nrequested false\n"],
+    ["native-taskscope-cross-thread-cancel", "requested 50\nqueued 100, unwound 4\n"],
+    ["native-taskscope-worker-scope", "requested 200, every started one unwound true\n"],
+  ] as const;
+  for (const [name, expected] of fixtures) {
+    const program = resolve(project, `${name}.zs`);
+    writeFileSync(program, readFileSync(resolve(projectRoot, `tests/fixtures/${name}.zs`), "utf8"));
+    const binary = resolve(project, name);
+    const build = spawnSync(driver, ["build", program, binary], { encoding: "utf8" });
+    assert.equal(build.status, 0, build.stderr);
+    // The address sanitizer reports a job touched after it was freed.
+    const sanitized = `${binary}-sanitized`;
+    const sanitizedBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${binary}.c`,
+      "-o", sanitized, ...(process.platform === "darwin" ? ["-framework", "CoreFoundation"] : ["-pthread"]),
+    ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+    // Repeated runs catch a lost cross-thread cancel, which hangs.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      for (const executable of [binary, sanitized]) {
+        const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+        assert.equal(run.status, 0, run.stderr || String(run.signal));
+        assert.equal(run.stdout, expected);
+      }
+    }
+  }
+}, 300_000);
+
 test("carries a main-isolated class through a worker opaquely natively", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "main-identity-crossing-project");
