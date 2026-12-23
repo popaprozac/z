@@ -788,6 +788,9 @@ function statementIsFirstTierTailAwait(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // A `try` among the operands can fail before the await; the general
+        // frame runs it and propagates its failure.
+        if (expressionHoldsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         return tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -798,6 +801,16 @@ function statementIsFirstTierTailAwait(
     }
     none => return false;
   }
+}
+
+// Whether a `try` sits in the expression, outside its closures.
+function expressionHoldsTry(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.tryExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (expressionHoldsTry(tree, child)) return true;
+  }
+  return false;
 }
 
 function functionUsesFirstTierTailAwait(
@@ -1395,6 +1408,8 @@ function statementIsFirstTierAwaitLocal(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // As for a tail await, a `try` among the operands needs the frame.
+        if (expressionHoldsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         select tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -4350,39 +4365,28 @@ function validateHoistedAwaitResults(
 }
 
 // A `try await` inside a larger expression runs ahead of its statement, as a
-// prelude, before the statement's other awaits and tasks and after its
+// prelude, in source order with the statement's awaits but after its
 // value-producing scopes. Suspensions are awaited in source order, so one
-// that would run out of order is refused.
+// written before such a scope is refused.
 function validateNestedTryAwaitOrder(in path: String, in tree: ExpressionTree): void throws ModuleResolveError {
   let tries = Array<usize>();
-  let others = Array<usize>();
   let scopes = Array<usize>();
-  collectExpressionSuspensions(tree, tree.root, inout tries, inout others, inout scopes);
+  collectTryAwaitsAndScopes(tree, tree.root, inout tries, inout scopes);
   for (const attempted of tries) {
-    const offset = tree.nodes[attempted].offset;
-    let message = "";
-    for (const other of others) {
-      if (tree.nodes[other].offset < offset) {
-        message = "a `try await` after another suspension in the same expression is not executable in the native compiler yet; bind the earlier value to a const first";
-      }
-    }
     for (const valueScope of scopes) {
-      if (tree.nodes[valueScope].offset > offset) {
-        message = "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first";
+      if (tree.nodes[valueScope].offset > tree.nodes[attempted].offset) {
+        throw loweringBoundary(path, "Z0700",
+          "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first",
+          tree.nodes[attempted].line, tree.nodes[attempted].column, 3);
       }
-    }
-    if (message.byteLength > 0) {
-      throw loweringBoundary(path, "Z0700", message, tree.nodes[attempted].line, tree.nodes[attempted].column, 3);
     }
   }
 }
 
-// The `try await`s, other awaits and tasks, and value-producing scopes of an
-// expression, outside its closures. An awaited call's arguments do not
-// suspend.
-function collectExpressionSuspensions(
-  in tree: ExpressionTree, index: usize, inout tries: Array<usize>, inout others: Array<usize>,
-  inout scopes: Array<usize>
+// The `try await`s and value-producing scopes of an expression, outside its
+// closures.
+function collectTryAwaitsAndScopes(
+  in tree: ExpressionTree, index: usize, inout tries: Array<usize>, inout scopes: Array<usize>
 ): void {
   const node = view tree.nodes[index];
   if (node.kind == ExpressionKind.closureExpression) return;
@@ -4395,15 +4399,8 @@ function collectExpressionSuspensions(
     scopes.push(index);
     return;
   }
-  // A placed block `main` runs where it is: a synchronous helper call.
-  if (node.kind == ExpressionKind.executorPlacementExpression && node.value == "inline") return;
-  if (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression
-    || node.kind == ExpressionKind.executorPlacementExpression || node.kind == ExpressionKind.executorOnExpression) {
-    others.push(index);
-    return;
-  }
   for (const child of node.children) {
-    collectExpressionSuspensions(tree, child, inout tries, inout others, inout scopes);
+    collectTryAwaitsAndScopes(tree, child, inout tries, inout scopes);
   }
 }
 

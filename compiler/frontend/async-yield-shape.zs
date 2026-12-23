@@ -1279,13 +1279,18 @@ function frameExpressionIsSynchronous(in tree: ExpressionTree, index: usize): bo
   return true;
 }
 
-// The same, with each match value inside the expression taken as the
-// temporary its prelude fills (lowering's appendNestedMatchPreludes). The
-// statement's check admits the arms (frameMatchValueArmsAreSupported).
+// The same, with each match value or synchronous `try` inside the
+// expression taken as the temporary its prelude fills (lowering's
+// appendNestedMatchPreludes and appendNestedTryPreludeTree). The statement's
+// check admits the arms (frameMatchValueArmsAreSupported).
 function frameExpressionIsSynchronousAroundMatches(in tree: ExpressionTree, index: usize): boolean {
   const kind = tree.nodes[index].kind;
   if (kind == ExpressionKind.matchExpression && index != tree.root) {
     return tree.nodes[index].children.length > 0
+      && frameExpressionIsSynchronousAroundMatches(tree, tree.nodes[index].children[0]);
+  }
+  if (kind == ExpressionKind.tryExpression && index != tree.root) {
+    return tree.nodes[index].children.length == 1
       && frameExpressionIsSynchronousAroundMatches(tree, tree.nodes[index].children[0]);
   }
   if (kind == ExpressionKind.executorPlacementExpression && tree.nodes[index].value == "inline") return true;
@@ -1396,6 +1401,11 @@ export function frameExpressionHoistsAwaits(in tree: ExpressionTree, index: usiz
     && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.awaitExpression) {
     return frameAwaitOperandIsSupported(tree, node.children[0]);
+  }
+  // A synchronous `try` runs ahead as a prelude too, after the statement's
+  // awaits, and propagates as a statement's `try` does.
+  if (node.kind == ExpressionKind.tryExpression && node.children.length == 1) {
+    return frameExpressionHoistsAwaits(tree, node.children[0]);
   }
   if (node.kind == ExpressionKind.spawnExpression || node.kind == ExpressionKind.tryExpression
     || node.kind == ExpressionKind.attemptExpression

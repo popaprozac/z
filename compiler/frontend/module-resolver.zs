@@ -10148,15 +10148,16 @@ function inferExpressionNodeType(
 ): String throws ModuleResolveError {
   const inferred = try inferExpressionNodeKind(module, modules, moduleIndex, arena, tree, index,
     inout bindings, inout evidence);
-  // Lowering may run an operand written before a match value ahead of it,
-  // into a temporary of the operand's type.
-  let holdsInnerMatch = false;
+  // Lowering may run an operand written before a match value or a nested
+  // `try` ahead of it, into a temporary of the operand's type.
+  let holdsInnerPrelude = false;
   let other: usize = 0;
   while (other < tree.nodes.length) {
-    if (other != tree.root && tree.nodes[other].kind == ExpressionKind.matchExpression) holdsInnerMatch = true;
+    if (other != tree.root && (tree.nodes[other].kind == ExpressionKind.matchExpression
+      || tree.nodes[other].kind == ExpressionKind.tryExpression)) holdsInnerPrelude = true;
     other = other + 1;
   }
-  if (holdsInnerMatch && inferred.byteLength > 0 && !stringStartsWith(inferred, "__z_")) {
+  if (holdsInnerPrelude && inferred.byteLength > 0 && !stringStartsWith(inferred, "__z_")) {
     recordValueResolutionAt(modules, moduleIndex, operandTypeKey(tree.nodes[tree.root].offset, index),
       tree.nodes[index].line, tree.nodes[index].column, inferred, inout evidence);
   }

@@ -8936,6 +8936,7 @@ function lendTemporaryArgument(
   value: usize,
   inout output: Array<LoweredExpression>
 ): usize throws String {
+  if (heldByPreludeLocal(output, value)) return value;
   if (tree.nodes[argumentInput].kind == ExpressionKind.templateExpression) {
     return pushExpression(
       inout output, LoweredExpressionKind.borrowedTemporary,
@@ -9110,6 +9111,7 @@ function lendReturnedText(
   inout output: Array<LoweredExpression>
 ): usize {
   if (tree.nodes[argumentInput].kind != ExpressionKind.callExpression) return value;
+  if (heldByPreludeLocal(output, value)) return value;
   if (output[value].kind == LoweredExpressionKind.borrowedTemporary
     || output[value].kind == LoweredExpressionKind.cstringProjection) return value;
   return pushExpression(
@@ -17080,7 +17082,7 @@ function lowerExpressionNode(
         );
         // A control a call made lives to the end of the statement, as a
         // class temporary does, and is released after.
-        if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression) {
+        if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression && !heldByPreludeLocal(output, receiver)) {
           receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
             "TaskControl", Array<usize>(receiver), Array<String>("class"));
         }
@@ -21807,7 +21809,7 @@ function lowerExpressionNode(
     );
     // An Array a call or an await made is held for the statement.
     if (receiverType.kind == LoweredTypeKind.arrayType && !receiverView
-      && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+      && !heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
         || makesAwaitedValue(tree, receiverInput))) {
       receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
         receiverType.name, Array<usize>(receiver), Array<String>());
@@ -21901,7 +21903,7 @@ function lowerExpressionNode(
             inout output
           );
           // A control a call made lives to the end of the statement.
-          if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression) {
+          if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression && !heldByPreludeLocal(output, receiver)) {
             receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
               "TaskControl", Array<usize>(receiver), Array<String>("class"));
           }
@@ -22021,7 +22023,7 @@ function lowerExpressionNode(
             );
             // An Array a call or an await made is held for the statement.
             if (receiverType.kind == LoweredTypeKind.arrayType && !receiverView
-              && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+              && !heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
                 || makesAwaitedValue(tree, receiverInput))) {
               receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
                 receiverType.name, Array<usize>(receiver), Array<String>());
@@ -22053,7 +22055,7 @@ function lowerExpressionNode(
               inout output
             );
             // So is a Map or Set.
-            if (!receiverView && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+            if (!receiverView && !heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
               || makesAwaitedValue(tree, receiverInput))) {
               receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
                 receiverType.name, Array<usize>(receiver), Array<String>("discarded"));
@@ -22257,8 +22259,8 @@ function lowerExpressionNode(
     );
     // A class a call or `new` made lives to the end of the statement: a
     // hidden owner holds it and releases it after, as a lent argument is.
-    if (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
-      || tree.nodes[receiverInput].kind == ExpressionKind.newExpression) {
+    if (!heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
+      || tree.nodes[receiverInput].kind == ExpressionKind.newExpression)) {
       match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
         some(receiverTypeName) => {
           match (attempt lowerModuleTypeName(program, importedTypes, receiverTypeName)) {
@@ -25988,6 +25990,7 @@ function unownedTextIsFresh(
   in output: Array<LoweredExpression>
 ): boolean {
   if (output[value].kind == LoweredExpressionKind.borrowedTemporary) return false;
+  if (heldByPreludeLocal(output, value)) return false;
   if (tree.nodes[input].kind != ExpressionKind.conditionalExpression) return true;
   if (output[value].kind != LoweredExpressionKind.conditionalValue
     || output[value].children.length != 3) return false;
@@ -29233,6 +29236,9 @@ function statementIsFirstTierTailAwait(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // A `try` among the operands can fail before the await; the general
+        // frame runs it and propagates its failure.
+        if (expressionTreeContainsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         return tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -29887,6 +29893,8 @@ function statementIsFirstTierAwaitLocal(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // As for a tail await, a `try` among the operands needs the frame.
+        if (expressionTreeContainsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         select tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -30476,7 +30484,8 @@ function appendNestedConditionalBranch(
   if (expressionTreeContainsMatchValue(tree, branchInput)) {
     const branchSource = try statementHoldingTree(arena, tree);
     try appendMatchPreludesUnder(program, importedTypes, evidence, arena, ownerName, context, branchSource,
-      tree, branchInput, tree.nodes.length, inout expressions, inout statements, inout branchRoots);
+      tree, branchInput, tree.nodes.length, tree.nodes.length, inout expressions, inout statements,
+      inout branchRoots);
   }
   const expectedTypeName = loweredTypeIdentity(destinationType);
   let branchValue = try lowerExpressionExpected(
@@ -30726,7 +30735,44 @@ function appendNestedTryPreludeTree(
         some(declaration) => declaration;
         none => throw "native nested try lowering requires an enclosing throwing function";
   };
-  for (const nestedTry of nested) {
+  // The preludes keep the statement's evaluation order: its suspensions
+  // first, in source order, then its synchronous parts left to right.
+  let steps = Array<usize>();
+  let stepTops = Array<usize>();
+  let start = root;
+  if (suspendedOperand(tree, root) < tree.nodes.length) start = suspendedOperand(tree, root);
+  orderNestedTrySteps(tree, start, nested, inout steps, inout stepTops);
+  for (const site of nested) {
+    if (indexListHas(steps, site)) continue;
+    steps.push(site);
+    stepTops.push(root);
+  }
+  // Awaits after the last site stay in the statement, which runs them next.
+  let stepCount = steps.length;
+  while (stepCount > 0 && !indexListHas(nested, steps[stepCount - 1])) {
+    stepCount = stepCount - 1;
+  }
+  let stepIndex: usize = 0;
+  while (stepIndex < stepCount) {
+    const nestedTry = steps[stepIndex];
+    const top = stepTops[stepIndex];
+    stepIndex = stepIndex + 1;
+    if (!indexListHas(nested, nestedTry)) {
+      try appendSpilledOperand(program, importedTypes, evidence, arena, ownerName, tree, nestedTry,
+        inout expressions, inout statements, inout roots);
+      continue;
+    }
+    // A synchronous site runs after the match values and operands written
+    // before it.
+    if (suspendedOperand(tree, nestedTry) >= tree.nodes.length) {
+      if (expressionTreeContainsMatchValue(tree, top)) {
+        const source = try statementHoldingTree(arena, tree);
+        try appendMatchPreludesUnder(program, importedTypes, evidence, arena, ownerName, context, source,
+          tree, top, tree.nodes.length, nestedTry, inout expressions, inout statements, inout roots);
+      }
+      try appendOperandsBefore(program, importedTypes, evidence, arena, ownerName, tree, top, nestedTry,
+        inout expressions, inout statements, inout roots);
+    }
     if (
       tree.nodes[nestedTry].kind
         == ExpressionKind.conditionalExpression
@@ -30876,6 +30922,77 @@ function appendNestedTryPreludeTree(
           matchBindingNeedsCleanup: false,
         }));
     roots.push(local);
+  }
+}
+
+function indexListHas(in values: Array<usize>, value: usize): boolean {
+  for (const candidate of values) {
+    if (candidate == value) return true;
+  }
+  return false;
+}
+
+// For an await, or a `try` or `attempt` of one, the node its operands are
+// evaluated under; otherwise the tree length.
+function suspendedOperand(in tree: ExpressionTree, index: usize): usize {
+  const kind = tree.nodes[index].kind;
+  let awaited = index;
+  if ((kind == ExpressionKind.tryExpression || kind == ExpressionKind.attemptExpression)
+    && tree.nodes[index].children.length == 1) awaited = tree.nodes[index].children[0];
+  if (tree.nodes[awaited].kind != ExpressionKind.awaitExpression
+    || tree.nodes[awaited].children.length != 1) return tree.nodes.length;
+  return tree.nodes[awaited].children[0];
+}
+
+// The suspensions under `index` that run ahead of its statement, outermost
+// ones in source order. A closure's run elsewhere, a lazy branch's only when
+// chosen, and a scope runs as a prelude of its own.
+function collectStatementSuspensions(in tree: ExpressionTree, index: usize, inout output: Array<usize>): void {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.closureExpression || kind == ExpressionKind.asyncScopeExpression
+    || kind == ExpressionKind.spawnExpression) return;
+  if (suspendedOperand(tree, index) < tree.nodes.length) {
+    output.push(index);
+    return;
+  }
+  const lazy = kind == ExpressionKind.conditionalExpression || kind == ExpressionKind.matchExpression
+    || kind == ExpressionKind.ifExpression
+    || (kind == ExpressionKind.binaryExpression && (tree.nodes[index].value == "&&" || tree.nodes[index].value == "||"));
+  let position: usize = 0;
+  for (const child of tree.nodes[index].children) {
+    if (!lazy || position == 0) collectStatementSuspensions(tree, child, inout output);
+    position = position + 1;
+  }
+}
+
+// The order the nested `try` sites under `top` run in, with the suspensions
+// they follow. As in Stage 0, an expression's suspensions run first, in
+// source order, each after the sites its own operands hold; its other sites
+// follow, left to right. `tops` holds the expression each site's earlier
+// operands are spilled from.
+function orderNestedTrySteps(
+  in tree: ExpressionTree,
+  top: usize,
+  in sites: Array<usize>,
+  inout steps: Array<usize>,
+  inout tops: Array<usize>
+): void {
+  let suspensions = Array<usize>();
+  collectStatementSuspensions(tree, top, inout suspensions);
+  for (const suspension of suspensions) {
+    orderNestedTrySteps(tree, suspendedOperand(tree, suspension), sites, inout steps, inout tops);
+    steps.push(suspension);
+    tops.push(top);
+  }
+  for (const site of sites) {
+    if (!expressionTreeContainsNode(tree, top, site) || indexListHas(steps, site)) continue;
+    let inSuspension = false;
+    for (const suspension of suspensions) {
+      if (expressionTreeContainsNode(tree, suspension, site)) inSuspension = true;
+    }
+    if (inSuspension) continue;
+    steps.push(site);
+    tops.push(top);
   }
 }
 
@@ -31078,28 +31195,31 @@ function lowerStatement(
   );
 }
 
-// A match value anywhere in an expression runs as a prelude of its statement
-// (appendNestedMatchPreludes). To keep evaluation left to right, an operand
-// written before it runs first, into a temporary of this name.
+// A match value or a `try` anywhere in an expression runs as a prelude of its
+// statement (appendNestedMatchPreludes, appendNestedTryPreludeTree). To keep
+// evaluation left to right, an operand written before it runs first, into a
+// temporary of this name.
 function spilledOperandName(in tree: ExpressionTree, index: usize): String {
   return `_z_stage1_spill_${tree.nodes[index].offset}_${index}`;
 }
 
 // The temporary a spilled operand left its value in, or the output length.
-// Only a tree that holds a match value inside it can have spilled operands.
+// Only a tree that holds a match value or a `try` inside it can have spilled
+// operands.
 function spilledOperandValue(
   in tree: ExpressionTree,
   index: usize,
   in output: Array<LoweredExpression>
 ): usize {
-  // Nothing is written before a match that is the whole expression.
-  let holdsMatch = false;
+  // Nothing is written before a match or `try` that is the whole expression.
+  let holdsPrelude = false;
   let node: usize = 0;
   while (node < tree.nodes.length) {
-    if (node != tree.root && tree.nodes[node].kind == ExpressionKind.matchExpression) holdsMatch = true;
+    if (node != tree.root && (tree.nodes[node].kind == ExpressionKind.matchExpression
+      || tree.nodes[node].kind == ExpressionKind.tryExpression)) holdsPrelude = true;
     node = node + 1;
   }
-  if (!holdsMatch) return output.length;
+  if (!holdsPrelude) return output.length;
   const bindingName = spilledOperandName(tree, index);
   let candidate = output.length;
   while (candidate > 0) {
@@ -31109,6 +31229,15 @@ function spilledOperandValue(
       && expressionHasLabel(output[candidate], "nested-try-binding")) return candidate;
   }
   return output.length;
+}
+
+// A value a prelude local holds: an operand run ahead of a later match or
+// `try`, or a normalized fallible or conditional value. The local owns it
+// and destroys it at scope end, so the statement must not hold it again.
+function heldByPreludeLocal(in output: Array<LoweredExpression>, value: usize): boolean {
+  return output[value].kind == LoweredExpressionKind.localValue
+    && (expressionHasLabel(output[value], "nested-try-binding")
+      || expressionHasLabel(output[value], "nested-conditional-binding"));
 }
 
 // The statement one of whose expressions is this tree: the one a prelude
@@ -31201,8 +31330,9 @@ function expressionNamesStorage(in tree: ExpressionTree, index: usize): boolean 
   return tree.nodes[place].kind == ExpressionKind.identifierExpression;
 }
 
-// Runs one operand ahead of a hoisted match, when leaving it in place could
-// let the match run first: anything that computes a value, and a number,
+// Runs one operand ahead of a hoisted match or `try`, when leaving it in
+// place could let that run first: anything that computes a value (an await
+// among them), and a number,
 // boolean, or plain enum read from storage that an arm could change. A
 // literal, a marked argument, and owned or aggregate storage (which the call
 // borrows or moves, and the checker keeps an arm from changing meanwhile)
@@ -31257,7 +31387,7 @@ function appendSpilledOperand(
   if (typeName.byteLength == 0 || typeName == "void" || stringStartsWith(typeName, "view ")
     || stringStartsWith(typeName, "__z_native_")) {
     if (namesStorage) return;
-    throw `native lowering cannot run the operand at ${tree.nodes[operand].line}:${tree.nodes[operand].column} ahead of a later match value; bind it with const first`;
+    throw `native lowering cannot run the operand at ${tree.nodes[operand].line}:${tree.nodes[operand].column} ahead of a later match value or try; bind it with const first`;
   }
   const type = try lowerModuleTypeName(program, importedTypes, typeName);
   if (namesStorage) {
@@ -31365,7 +31495,7 @@ function appendNestedMatchPreludes(
     some(tree) => {
       const direct = rootIsDirect ? tree.root : tree.nodes.length;
       try appendMatchPreludesUnder(program, importedTypes, evidence, arena, ownerName, context, index,
-        tree, tree.root, direct, inout expressions, inout statements, inout roots);
+        tree, tree.root, direct, tree.nodes.length, inout expressions, inout statements, inout roots);
     }
     none => {}
   }
@@ -31384,6 +31514,7 @@ function appendMatchPreludesUnder(
   in tree: ExpressionTree,
   top: usize,
   direct: usize,
+  before: usize,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>,
   inout roots: Array<usize>
@@ -31391,6 +31522,13 @@ function appendMatchPreludesUnder(
   let sites = Array<usize>();
   collectNestedMatchValues(tree, top, direct, inout sites);
   for (const site of sites) {
+    // Given a `before` node, only the match values evaluated ahead of it:
+    // written before it, or inside it.
+    if (before < tree.nodes.length) {
+      if (expressionTreeContainsNode(tree, site, before)) continue;
+      if (tree.nodes[site].offset > tree.nodes[before].offset
+        && !expressionTreeContainsNode(tree, before, site)) continue;
+    }
     const unit = tree.nodes[site].kind != ExpressionKind.matchExpression;
     let bindingName = `_z_stage1_nested_match_${tree.nodes[site].offset}`;
     if (unit) {
