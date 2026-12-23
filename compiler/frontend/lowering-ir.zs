@@ -5,7 +5,14 @@
 // construction is no longer a call-shaped syntax node. Cleanup plans will join
 // this representation when ownership-bearing aggregates land.
 
-import { nameOverloadDeclarations, overloadMemberName, programsDeclareOverloads } from "./semantic-overloads.zs";
+import {
+  nameOverloadDeclarations,
+  overloadMemberName,
+  overloadMethodName,
+  overloadSourceName,
+  iteratorStepMemberName,
+  programsDeclareOverloads,
+} from "./semantic-overloads.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
 import { isContextualNumericLiteral, isContextualNumericOperand } from "./semantic-expression-types.zs";
@@ -62,6 +69,7 @@ import {
   ModuleObjCSubclassPlan,
   ModuleClosureScope,
   ModuleSemanticEvidence,
+  ModuleStaticMethodValue,
   ModuleSymbolKind,
   ModuleTypeIdentity,
   ModuleTypeSignature,
@@ -100,7 +108,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey, staticMethodValueAt } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -199,7 +207,8 @@ export struct LoweredStruct {
   threadShareable: boolean;
   workerDestructible: boolean;
   needsDeinit: boolean;
-  initializer: Option<LoweredFunction>;
+  // More than one only for an overload set.
+  constructors: Array<LoweredFunction>;
   deinitializer: Option<LoweredFunction>;
   // The type's name as source spells it (`Pair<i32>`), for written values.
   displayName: String = "";
@@ -692,6 +701,8 @@ struct LoweredClosureCapture {
 export struct LoweredFunction {
   // A copy of a class's constructor or deinit (see LoweredProgram.functions).
   classBody: boolean = false;
+  // A member of an overload set that satisfies a trait's requirement.
+  overloadedTraitMethod: boolean = false;
   nativeObjCClass: String = "";
   nativeObjCEntry: Option<ModuleObjCSubclassEntry> = Option<ModuleObjCSubclassEntry>.none;
   name: String;
@@ -1354,6 +1365,11 @@ function appendModuleEvidence(
       if (existing == dispatched) present = true;
     }
     if (!present) instance.traitDispatchedMethods.push(copy dispatched);
+  }
+  for (const member of module.overloadedTraitMethods) {
+    if (!containsString(instance.overloadedTraitMethods, member)) {
+      instance.overloadedTraitMethods.push(copy member);
+    }
   }
 }
 
@@ -2324,7 +2340,8 @@ function appendCallDeclarationTypeIdentities(
       }
       const methodName = qualifiedTypeMember(resolution.targetName);
       for (const method of owner.methods) {
-        if (method.name != methodName) continue;
+        const declaredName = overloadMethodName(method);
+        if (declaredName != methodName) continue;
         for (const parameter of method.signature.typeParameters) {
           typeParameters.push(parameter.copyBytes(0, parameter.byteLength));
         }
@@ -3182,7 +3199,7 @@ function collectGenericMethodUseForSignature(
   let methodIndex: usize = signature.methods.length;
   let candidateIndex: usize = 0;
   while (candidateIndex < signature.methods.length) {
-    const target = `${ownerName}.${signature.methods[candidateIndex].name}`;
+    const target = `${ownerName}.${overloadMethodName(signature.methods[candidateIndex])}`;
     if (resolution.targetName == target) {
       methodIndex = candidateIndex;
       break;
@@ -3241,11 +3258,12 @@ function collectGenericMethodUseForSignature(
     } else methodArguments.push(move argument);
     argumentIndex = argumentIndex + 1;
   }
+  const methodName = overloadMethodName(method);
   if (containsGenericMethodUse(
     uses,
     resolution.targetModuleIndex,
     resolution.targetSymbolIndex,
-    method.name,
+    methodName,
     allArgumentIdentities
   )) return;
   uses.push(LoweredGenericMethodUse({
@@ -3253,7 +3271,7 @@ function collectGenericMethodUseForSignature(
     ownerModuleIndex: resolution.targetModuleIndex,
     ownerSymbolIndex: resolution.targetSymbolIndex,
     ownerName: ownerName.copyBytes(0, ownerName.byteLength),
-    methodName: method.name.copyBytes(0, method.name.byteLength),
+    methodName: copy methodName,
     ownerTypeArguments: move ownerArguments,
     methodTypeParameters: copyStrings(method.signature.typeParameters),
     methodTypeArguments: move methodArguments,
@@ -3372,9 +3390,8 @@ function aggregateInstanceBodyContains(
   for (const method of aggregate.methods) {
     if (method.typeParameters.length == 0 && bodyContainsCallResolution(method.body, resolution)) return true;
   }
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => if (bodyContainsCallResolution(initializer.body, resolution)) return true;
-    none => {}
+  for (const initializer of aggregate.constructors) {
+    if (bodyContainsCallResolution(initializer.body, resolution)) return true;
   }
   match (in aggregate.deinitializer) {
     some(deinitializer) => if (bodyContainsCallResolution(deinitializer.body, resolution)) return true;
@@ -6547,15 +6564,12 @@ function throwingFunctionResult(
     }
   }
   // A class constructor that throws gives the object or the error.
-  if (stringEndsWithBytes(ownerName, ".constructor")) {
-    for (const aggregate of program.aggregates) {
-      if (ownerName != `${aggregate.name}.constructor`) continue;
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => match (in initializer.errorType) {
-          some(errorType) => return try intrinsicResultDeclaration(program, importedTypes,
-            `Result<${aggregate.name}, ${errorType.name}>`);
-          none => return Option<LoweredEnum>.none;
-        }
+  for (const aggregate of program.aggregates) {
+    for (const initializer of aggregate.constructors) {
+      if (ownerName != semanticMethodOwnerName(aggregate.name, initializer.name)) continue;
+      match (in initializer.errorType) {
+        some(errorType) => return try intrinsicResultDeclaration(program, importedTypes,
+          `Result<${aggregate.name}, ${errorType.name}>`);
         none => return Option<LoweredEnum>.none;
       }
     }
@@ -9437,9 +9451,8 @@ function appendClassBodiesForPasses(
 ): usize {
   const first = functions.length;
   for (const aggregate of structs) {
-    match (in aggregate.initializer) {
-      some(body) => functions.push(copy body);
-      none => {}
+    for (const body of aggregate.constructors) {
+      functions.push(copy body);
     }
     match (in aggregate.deinitializer) {
       some(body) => functions.push(copy body);
@@ -9463,12 +9476,14 @@ function restoreClassBodiesAfterPasses(
       none => {}
     }
     if (deinitializer) structs[structIndex].deinitializer = functions.pop();
-    let initializer = false;
-    match (in structs[structIndex].initializer) {
-      some(_) => initializer = true;
-      none => {}
+    let constructorIndex = structs[structIndex].constructors.length;
+    while (constructorIndex > 0) {
+      constructorIndex = constructorIndex - 1;
+      match (functions.pop()) {
+        some(body) => structs[structIndex].constructors[constructorIndex] = move body;
+        none => {}
+      }
     }
-    if (initializer) structs[structIndex].initializer = functions.pop();
   }
   if (functions.length != first) throw "native lowering lost track of class bodies";
 }
@@ -9782,6 +9797,24 @@ function resolvedCallTarget(
     0,
     resolution.targetName.byteLength
   ));
+}
+
+// The name of the method or constructor a checked call chose: the emitted
+// name of an overload set's member, else the name the source wrote.
+function resolvedMemberName(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  in sourceName: String
+): String {
+  match (resolvedCallTarget(evidence, tree, index)) {
+    some(target) => {
+      const member = qualifiedTypeMember(target);
+      if (stringStartsWith(member, `${sourceName}__O_`)) return member;
+    }
+    none => {}
+  }
+  return copy sourceName;
 }
 
 function preserveCallTargetIdentity(
@@ -11542,6 +11575,16 @@ function ownerReceiverAggregate(in ownerName: String, in aggregate: AggregateDec
   return false;
 }
 
+// The constructor `ownerName` names, or the constructor count.
+function ownerConstructor(in ownerName: String, in aggregate: AggregateDeclaration): usize {
+  let index: usize = 0;
+  while (index < aggregate.constructors.length) {
+    if (ownerName == semanticMethodOwnerName(aggregate.name, aggregate.constructors[index].name)) return index;
+    index = index + 1;
+  }
+  return index;
+}
+
 // A closure captures `this` as a parameter with the owning method's receiver
 // mode: its storage is mutable only under `inout this`.
 function ownerReceiverCapture(
@@ -11552,7 +11595,7 @@ function ownerReceiverCapture(
 ): LoweredClosureCapture throws String {
   for (const aggregate of program.aggregates) {
     // A constructor initializes its `this`.
-    if (ownerName == `${aggregate.name}.constructor`) {
+    if (ownerConstructor(ownerName, aggregate) < aggregate.constructors.length) {
       const type = try lowerModuleTypeName(program, importedTypes, aggregate.name);
       return LoweredClosureCapture({
         name: "this", owned: moduleTypeNeedsCleanup(program, importedTypes, type),
@@ -12054,11 +12097,8 @@ function enclosingDeclarationOffset(in program: Program, useOffset: usize, lifte
     ) ownerOffset = declaration.offset;
   }
   for (const aggregate of program.aggregates) {
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => if (initializer.offset <= useOffset && initializer.offset >= ownerOffset) {
-        ownerOffset = initializer.offset;
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset <= useOffset && initializer.offset >= ownerOffset) ownerOffset = initializer.offset;
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => if (deinitializer.offset <= useOffset && deinitializer.offset >= ownerOffset) {
@@ -12116,13 +12156,11 @@ function annotatedBindingTypeInOwner(
     return;
   }
   for (const aggregate of program.aggregates) {
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => if (initializer.offset == ownerOffset) {
-        annotatedBindingTypeInArena(initializer.body, evidence, name, useOffset, heldOnly,
-          inout resolved, inout resolvedOffset);
-        return;
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset != ownerOffset) continue;
+      annotatedBindingTypeInArena(initializer.body, evidence, name, useOffset, heldOnly,
+        inout resolved, inout resolvedOffset);
+      return;
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => if (deinitializer.offset == ownerOffset) {
@@ -12564,18 +12602,13 @@ function namedValueTypeName(
     let methodType = "";
     for (const aggregate of program.aggregates) {
       // A method's or constructor's receiver is a parameter named `this`.
-      if (name == "this" && (ownerName == `${aggregate.name}.constructor`
+      const constructorIndex = ownerConstructor(ownerName, aggregate);
+      const ownsConstructor = constructorIndex < aggregate.constructors.length;
+      if (name == "this" && (ownsConstructor
         || ownerReceiverAggregate(ownerName, aggregate))) return Option.some(copy aggregate.name);
-      if (ownerName == `${aggregate.name}.constructor`) {
-        match (in aggregate.constructorDeclaration) {
-          some(initializer) => for (const parameter of initializer.parameters) {
-            if (parameter.name != name) continue;
-            return Option.some(parameter.type.name.copyBytes(
-              0,
-              parameter.type.name.byteLength
-            ));
-          }
-          none => {}
+      if (ownsConstructor) {
+        for (const parameter of aggregate.constructors[constructorIndex].parameters) {
+          if (parameter.name == name) return Option.some(copy parameter.type.name);
         }
       }
       for (const method of aggregate.methods) {
@@ -12624,29 +12657,26 @@ function namedValueTypeName(
       }
     }
     for (const aggregate of program.aggregates) {
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          if (
-            initializer.offset <= useOffset
-            && (
-              !scopedOwnerFound
-              || initializer.offset >= scopedOwnerOffset
-            )
-          ) {
-            scopedOwnerFound = true;
-            scopedOwnerOffset = initializer.offset;
-            scopedParameterType = name == "this" ? copy aggregate.name : "";
-            for (const parameter of initializer.parameters) {
-              if (parameter.name == name) {
-                scopedParameterType = parameter.type.name.copyBytes(
-                  0,
-                  parameter.type.name.byteLength
-                );
-              }
+      for (const initializer of aggregate.constructors) {
+        if (
+          initializer.offset <= useOffset
+          && (
+            !scopedOwnerFound
+            || initializer.offset >= scopedOwnerOffset
+          )
+        ) {
+          scopedOwnerFound = true;
+          scopedOwnerOffset = initializer.offset;
+          scopedParameterType = name == "this" ? copy aggregate.name : "";
+          for (const parameter of initializer.parameters) {
+            if (parameter.name == name) {
+              scopedParameterType = parameter.type.name.copyBytes(
+                0,
+                parameter.type.name.byteLength
+              );
             }
           }
         }
-        none => {}
       }
       for (const method of aggregate.methods) {
         if (
@@ -14132,7 +14162,8 @@ function lowerAsyncMethodTailCall(
       : "value");
     argument = argument + 1;
   }
-  const target = userMethodTarget(receiverType.name, sourceMethodName, genericMethodSuffix);
+  const methodName = resolvedMemberName(evidence, tree, index, sourceMethodName);
+  const target = userMethodTarget(receiverType.name, methodName, genericMethodSuffix);
   return pushExpression(
     inout output,
     LoweredExpressionKind.methodCall,
@@ -14460,7 +14491,8 @@ function lowerDirectAsyncFunctionCall(
       some(ownerType) => {
         const callee = tree.nodes[taskInput].children[0];
         const methodSuffix = try resolvedGenericMethodSuffix(program, importedTypes, evidence, tree, taskInput);
-        target = userMethodTarget(ownerType.name, tree.nodes[callee].value, methodSuffix);
+        const methodName = resolvedMemberName(evidence, tree, taskInput, tree.nodes[callee].value);
+        target = userMethodTarget(ownerType.name, methodName, methodSuffix);
       }
       none => throw "native static async method lowering lost its owner type";
     }
@@ -15693,6 +15725,9 @@ function lowerExpressionNode(
         ));
         argument = argument + 1;
       }
+      // A member of an overload set is named after its argument modes.
+      const memberName = resolvedMemberName(evidence, tree, index, "constructor");
+      if (memberName != "constructor") labels.push(memberName);
       return pushExpression(
         inout output,
         nativeSubclass ? LoweredExpressionKind.nativeObjCConstruction : LoweredExpressionKind.classValue,
@@ -20561,6 +20596,7 @@ function lowerExpressionNode(
       tree,
       index
     );
+    const methodName = resolvedMemberName(evidence, tree, index, sourceMethodName);
     const staticMethodOwner = try resolvedStaticMethodOwnerType(
       program,
       importedTypes,
@@ -20576,7 +20612,7 @@ function lowerExpressionNode(
           && ownerType.kind != LoweredTypeKind.foreignObjCType
         ) throw "native static-method lowering requires a concrete struct or class owner";
         if (ownerType.kind != LoweredTypeKind.foreignObjCType) {
-          const target = userMethodTarget(ownerType.name, sourceMethodName, genericMethodSuffix);
+          const target = userMethodTarget(ownerType.name, methodName, genericMethodSuffix);
           staticMethodTarget = move target;
         }
       }
@@ -20915,7 +20951,7 @@ function lowerExpressionNode(
         for (const imported of importedTypes) {
           if (!imported.nativeObjCSubclass || imported.nativeTypeName != receiverType.name) continue;
           for (const helper of imported.nativeObjCZMethods) {
-            if (helper.sourceName == sourceMethodName
+            if (helper.sourceName == methodName
               && (helper.receiverMode == receiverMode
                 || (receiverMode.byteLength == 0 && helper.receiverMode == "in"))) checkedHelper = true;
           }
@@ -21114,7 +21150,7 @@ function lowerExpressionNode(
         labels.push(move argumentMode);
         argument = argument + 1;
       }
-      const target = userMethodTarget(receiverType.name, sourceMethodName, genericMethodSuffix);
+      const target = userMethodTarget(receiverType.name, methodName, genericMethodSuffix);
       return pushExpression(
         inout output,
         LoweredExpressionKind.methodCall,
@@ -21612,7 +21648,8 @@ function lowerExpressionNode(
           let callbackChildren = Array<usize>();
           const callbackInput = tree.nodes[index].children[nativeArgument.source + 1];
           if (nativeArgument.kind == "callbackDirect"
-            && tree.nodes[callbackInput].kind == ExpressionKind.identifierExpression) {
+            && (tree.nodes[callbackInput].kind == ExpressionKind.identifierExpression
+              || expressionNamesFunction(evidence, tree, callbackInput))) {
             // A function named where the callback goes is a function value of
             // the callback's type, as it is when bound to a `const` first.
             callbackChildren.push(try lowerExpressionExpected(program, importedTypes, evidence, tree,
@@ -23197,9 +23234,20 @@ function lowerExpressionExpected(
       );
     }
     // Named as written, `util.plain` too; the call-target rewrite resolves it.
-    const spelled = tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
+    // A static method's own function is named here, after its type.
+    let spelled = tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
       ? copy tree.nodes[index].value
       : typeExpressionName(tree, index);
+    let staticMethod = false;
+    match (staticMethodValueAt(evidence, tree.nodes[index].offset)) {
+      some(value) => {
+        const ownerName = typeExpressionName(tree, tree.nodes[index].children[0]);
+        const ownerType = try lowerModuleTypeName(program, importedTypes, ownerName);
+        spelled = userMethodTarget(ownerType.name, value.name, "");
+        staticMethod = true;
+      }
+      none => {}
+    }
     const callable = pushExpression(
       inout output,
       LoweredExpressionKind.directFunctionValue,
@@ -23209,7 +23257,7 @@ function lowerExpressionExpected(
     );
     output[callable].namedFunctionReference = true;
     // A name of an overload set reads the member the checker chose by offset.
-    if (evidence.overloadValueChoices.has(tree.nodes[index].offset)) {
+    if (staticMethod || evidence.overloadValueChoices.has(tree.nodes[index].offset)) {
       output[callable].callTargetOffset = tree.nodes[index].offset + 1;
     }
     return callable;
@@ -26235,15 +26283,11 @@ function threadCaptureBindingOffset(
   // A method's or constructor's parameter is identified by its declaration,
   // and its receiver `this` by the method or constructor itself.
   for (const aggregate of program.aggregates) {
-    if (ownerName == `${aggregate.name}.constructor`) {
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          if (name == "this") return initializer.offset;
-          for (const parameter of initializer.parameters) {
-            if (parameter.name == name) return parameter.offset;
-          }
-        }
-        none => {}
+    const constructorIndex = ownerConstructor(ownerName, aggregate);
+    if (constructorIndex < aggregate.constructors.length) {
+      if (name == "this") return aggregate.constructors[constructorIndex].offset;
+      for (const parameter of aggregate.constructors[constructorIndex].parameters) {
+        if (parameter.name == name) return parameter.offset;
       }
     }
     for (const method of aggregate.methods) {
@@ -35104,7 +35148,10 @@ function lowerStatementCore(
               evidence.expressionResolutions[stepped].typeName);
             labels.push("iterator");
             labels.push(copy stepType.name);
-            labels.push(userMethodTarget(iterableType.name, "next", ""));
+            const stepMethod = evidence.overloadedIteratorSteps.has(arena.nodes[index].offset)
+              ? iteratorStepMemberName()
+              : "next";
+            labels.push(userMethodTarget(iterableType.name, stepMethod, ""));
             // As for a generator loop: the binding owns what `next` gave.
             match (in type) {
               some(elementType) => {
@@ -37183,6 +37230,8 @@ function lowerFunction(
     && returnType.kind == LoweredTypeKind.structType;
   if (asyncSuspension == "yield-frame") markFrameTaskJoins(inout expressions, statements);
   return LoweredFunction({
+    overloadedTraitMethod: receiverName.byteLength > 0
+      && containsString(evidence.overloadedTraitMethods, semanticOwnerName),
     name: declaration.name.copyBytes(0, declaration.name.byteLength),
     testName: declaration.testName.copyBytes(0, declaration.testName.byteLength),
     sourcePath: sourcePath.copyBytes(0, sourcePath.byteLength),
@@ -37337,7 +37386,7 @@ function lowerConstructor(
     }));
   }
 
-  const ownerName = `${sourceOwnerName}.constructor`;
+  const ownerName = semanticMethodOwnerName(sourceOwnerName, declaration.name);
   let expressions = Array<LoweredExpression>();
   let statements = Array<LoweredStatement>();
   let sourceRoots = Array<usize>();
@@ -37518,7 +37567,7 @@ function lowerConstructor(
   rewriteParameterValues(parameters, inout expressions);
 
   return LoweredFunction({
-    name: `Z_${emittedOwnerName}___constructor`,
+    name: `Z_${emittedOwnerName}___${declaration.name}`,
     testName: "",
     sourcePath: sourcePath.copyBytes(0, sourcePath.byteLength),
     nativeCExportName: "",
@@ -37993,17 +38042,14 @@ function rewriteCheckedCallTargets(
   }
   let structIndex: usize = 0;
   while (structIndex < structs.length) {
-    let initializer = Option<LoweredFunction>.none;
-    match (in structs[structIndex].initializer) {
-      some(body) => {
-        let resolved = Array<LoweredFunction>(copy body);
-        try rewriteCheckedFunctionCallTargets(parsed, graph, collisionNames,
-          sourceModules, inout resolved, 0);
-        initializer = resolved.pop();
-      }
-      none => {}
+    let constructors = copy structs[structIndex].constructors;
+    let constructorIndex: usize = 0;
+    while (constructorIndex < constructors.length) {
+      try rewriteCheckedFunctionCallTargets(parsed, graph, collisionNames,
+        sourceModules, inout constructors, constructorIndex);
+      constructorIndex = constructorIndex + 1;
     }
-    structs[structIndex].initializer = move initializer;
+    structs[structIndex].constructors = move constructors;
     let deinitializer = Option<LoweredFunction>.none;
     match (in structs[structIndex].deinitializer) {
       some(body) => {
@@ -38035,13 +38081,24 @@ function rewriteCheckedFunctionCallTargets(
         some(value) => value;
         none => throw "native named callable lost its source module";
       };
+      const nameOffset = functions[functionIndex].expressions[expressionIndex].callTargetOffset;
+      // Lowering named a static method's function already.
+      const staticMethod = nameOffset == 0
+        ? Option<ModuleStaticMethodValue>.none
+        : staticMethodValueAt(graph.modules[owner].semanticEvidence, nameOffset - 1);
+      match (in staticMethod) {
+        some(_) => {
+          expressionIndex = expressionIndex + 1;
+          continue;
+        }
+        none => {}
+      }
       const location = match (callableNameLocation(graph.modules, owner,
         functions[functionIndex].expressions[expressionIndex].value)) {
         some(value) => value;
         none => throw "native named callable lost its checked declaration";
       };
       let symbolIndex = location.symbolIndex;
-      const nameOffset = functions[functionIndex].expressions[expressionIndex].callTargetOffset;
       if (graph.modules[location.moduleIndex].symbols[symbolIndex].overloaded) {
         if (nameOffset == 0) throw "native overloaded function value lost its checked member";
         const chosen = graph.modules[owner].semanticEvidence.overloadValueChoices.get(nameOffset - 1);
@@ -38191,7 +38248,7 @@ function collectIntrinsicTypeName(
       optionalField: false, borrowedView: false, defaultTarget: "" }));
     structs.push(LoweredStruct({ name: "__z_std_text_Utf8Error", nativeCName: "", fields: move fields,
       referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
-      needsDeinit: false, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
+      needsDeinit: false, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
     return;
   }
   match (nativeFunctionSignature(name)) {
@@ -38369,7 +38426,7 @@ function collectIntrinsicTypeName(
             optionalField: false, borrowedView: false, defaultTarget: "" }));
           structs.push(LoweredStruct({ name: copy closedType.name, nativeCName: "", fields: move closedFields,
             referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
-            needsDeinit: true, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
+            needsDeinit: true, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
           let endpointFields = Array<LoweredField>();
           endpointFields.push(LoweredField({ name: "sender", type: intrinsicChannelType("Sender", valueType),
             optionalField: false, borrowedView: false, defaultTarget: "" }));
@@ -38378,7 +38435,7 @@ function collectIntrinsicTypeName(
           const pairType = intrinsicChannelType("Endpoints", valueType);
           structs.push(LoweredStruct({ name: copy pairType.name, nativeCName: "", fields: move endpointFields,
             referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
-            needsDeinit: true, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
+            needsDeinit: true, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
           const optionName = `Option<${generic.arguments[0]}>`;
           const resultName = `Result<void, ChannelClosed<${generic.arguments[0]}>>`;
           try collectIntrinsicTypeName(program, importedTypes, optionName,
@@ -38397,7 +38454,7 @@ function collectIntrinsicTypeName(
             optionalField: false, borrowedView: false, defaultTarget: "" }));
           structs.push(LoweredStruct({ name: copy oneshotType.name, nativeCName: "", fields: move oneshotFields,
             referenceType: false, executorBound: false, threadShareable: false, workerDestructible: true,
-            needsDeinit: true, initializer: Option<LoweredFunction>.none, deinitializer: Option<LoweredFunction>.none }));
+            needsDeinit: true, constructors: Array<LoweredFunction>(), deinitializer: Option<LoweredFunction>.none }));
         }
       }
       if ((generic.base == "Generator" || generic.base == "AsyncGenerator")
@@ -39292,7 +39349,7 @@ function appendConcreteGenericStructs(
       threadShareable: importedTypes[slot].threadShareable,
       workerDestructible: importedTypes[slot].workerDestructible,
       needsDeinit: importedTypes[slot].needsDeinit,
-      initializer: Option<LoweredFunction>.none,
+      constructors: Array<LoweredFunction>(),
       deinitializer: Option<LoweredFunction>.none,
       displayName: concreteGenericTypeName(use.ownerName, use.typeArguments),
     }));
@@ -42262,8 +42319,8 @@ function collectProgramFunctionTypes(
         inout functionTypes
       );
     }
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => for (const parameter of initializer.parameters) {
+    for (const initializer of aggregate.constructors) {
+      for (const parameter of initializer.parameters) {
         try collectProgramFunctionTypeName(
           program,
           importedTypes,
@@ -42272,7 +42329,6 @@ function collectProgramFunctionTypes(
           inout functionTypes
         );
       }
-      none => {}
     }
     for (const method of aggregate.methods) {
       if (method.typeParameters.length > 0) continue;
@@ -42703,12 +42759,9 @@ function appendLoweredProgram(
       try collectLiftedOperations(program, liftingTypes, evidence, method, methodOwner, inout lifted);
     }
     // A constructor spawns workers as any synchronous function does.
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        const constructorOwner = semanticMethodOwnerName(aggregate.name, "constructor");
-        try collectLiftedWorkers(program, liftingTypes, evidence, initializer.body, constructorOwner, inout lifted);
-      }
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      const constructorOwner = semanticMethodOwnerName(aggregate.name, initializer.name);
+      try collectLiftedWorkers(program, liftingTypes, evidence, initializer.body, constructorOwner, inout lifted);
     }
   }
   // Outside `main`, placed work hops to the main executor: the function may
@@ -43059,24 +43112,21 @@ function appendLoweredProgramBody(
         defaultTarget,
       }));
     }
-    let initializer = Option<LoweredFunction>.none;
+    let constructors = Array<LoweredFunction>();
     if (aggregate.kind == DeclarationKind.classDeclaration) {
-      match (in aggregate.constructorDeclaration) {
-        some(source) => {
-          let loweredInitializer = try lowerConstructor(
-            program,
-            importedTypes,
-            evidence,
-            sourcePath,
-            aggregate.name,
-            emittedName,
-            source
-          );
-          rewriteModuleCallTargets(program, nativeCExportNames,
-            moduleIndex, entryIndex, inout loweredInitializer);
-          initializer = Option.some(move loweredInitializer);
-        }
-        none => {}
+      for (const source of aggregate.constructors) {
+        let loweredInitializer = try lowerConstructor(
+          program,
+          importedTypes,
+          evidence,
+          sourcePath,
+          aggregate.name,
+          emittedName,
+          source
+        );
+        rewriteModuleCallTargets(program, nativeCExportNames,
+          moduleIndex, entryIndex, inout loweredInitializer);
+        constructors.push(move loweredInitializer);
       }
     }
     let deinitializer = Option<LoweredFunction>.none;
@@ -43145,7 +43195,7 @@ function appendLoweredProgramBody(
       threadShareable,
       workerDestructible,
       needsDeinit,
-      initializer,
+      constructors,
       deinitializer,
       displayName: copy aggregate.name,
     }));
@@ -43265,11 +43315,7 @@ function appendLoweredProgramBody(
       some(_) => hasDeinitializer = true;
       none => {}
     }
-    let hasInitializer = false;
-    match (in aggregate.constructorDeclaration) {
-      some(_) => hasInitializer = true;
-      none => {}
-    }
+    const hasInitializer = aggregate.constructors.length > 0;
     if (
       aggregate.methods.length == 0
       && !hasDefaults
@@ -43293,8 +43339,8 @@ function appendLoweredProgramBody(
     // instance's T, is collected after the module's table was built; cleanup
     // planning needs it there to see that the Result owns its payload.
     appendIntrinsicEnumImportedTypes(enums, registeredResultEnums, inout methodImportedTypes);
-    match (in aggregate.constructorDeclaration) {
-      some(source) => for (const parameter of source.parameters) {
+    for (const source of aggregate.constructors) {
+      for (const parameter of source.parameters) {
         try collectProgramFunctionTypeName(
           program,
           methodImportedTypes,
@@ -43303,7 +43349,6 @@ function appendLoweredProgramBody(
           inout functionTypes
         );
       }
-      none => {}
     }
     let typedMethodIndex: usize = 0;
     for (const method of aggregate.methods) {
@@ -43330,26 +43375,12 @@ function appendLoweredProgramBody(
         inout functionTypes
       );
     }
-    match (in aggregate.constructorDeclaration) {
-      some(source) => {
-        for (const parameter of source.parameters) {
-          try collectIntrinsicTypeName(
-            program,
-            methodImportedTypes,
-            parameter.type.name,
-            inout fixedArrays,
-            inout arrays,
-            inout slices,
-            inout maps,
-            inout sets,
-            inout enums,
-            inout structs
-          );
-        }
-        try collectArenaIntrinsicEnums(
+    for (const source of aggregate.constructors) {
+      for (const parameter of source.parameters) {
+        try collectIntrinsicTypeName(
           program,
           methodImportedTypes,
-          source.body,
+          parameter.type.name,
           inout fixedArrays,
           inout arrays,
           inout slices,
@@ -43358,41 +43389,50 @@ function appendLoweredProgramBody(
           inout enums,
           inout structs
         );
-        let loweredInitializer = try lowerInstanceConstructor(
-          program,
-          methodImportedTypes,
-          structInstances,
-          useIndex,
-          evidence,
-          sourcePath,
-          aggregate.name,
-          use.emittedName,
-          source
-        );
-        rewriteModuleCallTargets(
-          program,
-          nativeCExportNames,
-          moduleIndex,
-          entryIndex,
-          inout loweredInitializer
-        );
-        let structIndex: usize = 0;
-        let installed = false;
-        while (structIndex < structs.length) {
-          if (structs[structIndex].name == use.emittedName) {
-            structs[structIndex].initializer = Option.some(
-              move loweredInitializer
-            );
-            installed = true;
-            break;
-          }
-          structIndex = structIndex + 1;
-        }
-        if (!installed) {
-          throw `native generic constructor lowering lost ${use.sourceName}`;
-        }
       }
-      none => {}
+      try collectArenaIntrinsicEnums(
+        program,
+        methodImportedTypes,
+        source.body,
+        inout fixedArrays,
+        inout arrays,
+        inout slices,
+        inout maps,
+        inout sets,
+        inout enums,
+        inout structs
+      );
+      let loweredInitializer = try lowerInstanceConstructor(
+        program,
+        methodImportedTypes,
+        structInstances,
+        useIndex,
+        evidence,
+        sourcePath,
+        aggregate.name,
+        use.emittedName,
+        source
+      );
+      rewriteModuleCallTargets(
+        program,
+        nativeCExportNames,
+        moduleIndex,
+        entryIndex,
+        inout loweredInitializer
+      );
+      let structIndex: usize = 0;
+      let installed = false;
+      while (structIndex < structs.length) {
+        if (structs[structIndex].name == use.emittedName) {
+          structs[structIndex].constructors.push(move loweredInitializer);
+          installed = true;
+          break;
+        }
+        structIndex = structIndex + 1;
+      }
+      if (!installed) {
+        throw `native generic constructor lowering lost ${use.sourceName}`;
+      }
     }
     match (in aggregate.deinitializer) {
       some(source) => {
@@ -43599,21 +43639,17 @@ function appendLoweredProgramBody(
       some(plan) => {
         emittedName = copy plan.nativeName;
         receiverKind = LoweredTypeKind.foreignObjCType;
-        match (in aggregate.constructorDeclaration) {
-          some(source) => {
-            let body = try lowerConstructor(program, importedTypes, evidence,
-              sourcePath, aggregate.name, emittedName, source);
-            body.name = `${emittedName}___initializer`;
-            body.receiverType = Option.some(LoweredType({kind: LoweredTypeKind.foreignObjCType, name: copy emittedName}));
-            body.nativeObjCClass = copy emittedName;
-            body.nativeObjCEntry = Option.some(copy plan.initializer);
-            body.compilerIntrinsic = "objcInitializer";
-            rewriteModuleCallTargets(program, nativeCExportNames,
-              moduleIndex, entryIndex, inout body);
-            functions.push(move body);
-          }
-          none => throw "native subclass lowering lost its constructor";
-        }
+        if (aggregate.constructors.length != 1) throw "native subclass lowering lost its constructor";
+        let constructed = try lowerConstructor(program, importedTypes, evidence,
+          sourcePath, aggregate.name, emittedName, aggregate.constructors[0]);
+        constructed.name = `${emittedName}___initializer`;
+        constructed.receiverType = Option.some(LoweredType({kind: LoweredTypeKind.foreignObjCType, name: copy emittedName}));
+        constructed.nativeObjCClass = copy emittedName;
+        constructed.nativeObjCEntry = Option.some(copy plan.initializer);
+        constructed.compilerIntrinsic = "objcInitializer";
+        rewriteModuleCallTargets(program, nativeCExportNames,
+          moduleIndex, entryIndex, inout constructed);
+        functions.push(move constructed);
         match (in aggregate.deinitializer) {
           some(source) => {
             let body = try lowerDeinitializer(program, importedTypes, evidence, sourcePath, aggregate.name, source.body);
@@ -44430,13 +44466,10 @@ function lowerProgramUnchecked(
 // every pass over functions and structs, so they match what is emitted.
 function appendClassBodyCopies(in structs: Array<LoweredStruct>, inout functions: Array<LoweredFunction>): void {
   for (const aggregate of structs) {
-    match (in aggregate.initializer) {
-      some(body) => {
-        let copied = copy body;
-        copied.classBody = true;
-        functions.push(move copied);
-      }
-      none => {}
+    for (const body of aggregate.constructors) {
+      let copied = copy body;
+      copied.classBody = true;
+      functions.push(move copied);
     }
     match (in aggregate.deinitializer) {
       some(body) => {
@@ -44544,20 +44577,12 @@ function fillProgramDefaultArguments(
       aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
       fieldIndex = fieldIndex + 1;
     }
-    let initializerFilled = Option<ConstructorDeclaration>.none;
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let filled = copy initializer;
-        let body = copy filled.body;
-        fillArenaDefaultArguments(inout body, entries, calls);
-        filled.body = body;
-        initializerFilled = Option.some(filled);
-      }
-      none => {}
-    }
-    match (initializerFilled) {
-      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
-      none => {}
+    let constructorIndex: usize = 0;
+    while (constructorIndex < aggregate.constructors.length) {
+      let body = copy aggregate.constructors[constructorIndex].body;
+      fillArenaDefaultArguments(inout body, entries, calls);
+      aggregate.constructors[constructorIndex].body = body;
+      constructorIndex = constructorIndex + 1;
     }
     let methodIndex: usize = 0;
     while (methodIndex < aggregate.methods.length) {
@@ -44895,12 +44920,9 @@ function closeGenericBodyStructDemands(
         const methodLast = bodyLastOffset(method.body);
         if (methodLast > last) last = methodLast;
       }
-      match (in aggregate.constructorDeclaration) {
-        some(declaration) => {
-          const constructorLast = bodyLastOffset(declaration.body);
-          if (constructorLast > last) last = constructorLast;
-        }
-        none => {}
+      for (const declaration of aggregate.constructors) {
+        const constructorLast = bodyLastOffset(declaration.body);
+        if (constructorLast > last) last = constructorLast;
       }
       match (in aggregate.deinitializer) {
         some(declaration) => {
@@ -44944,9 +44966,10 @@ function genericDemandError(
   in arguments: Array<String>
 ): ModuleResolveError {
   let message = TextBuffer();
+  const sourceName = overloadSourceName(callableName);
   message.append(error.message);
   message.append(" (in specialization ");
-  message.append(callableName);
+  message.append(sourceName);
   message.append("<");
   let index: usize = 0;
   while (index < parameters.length && index < arguments.length) {
@@ -45051,9 +45074,8 @@ function derivedJsonStructProblem(
   const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
   for (const aggregate of parsed[location.moduleIndex].program.aggregates) {
     if (aggregate.name != symbol.name) continue;
-    match (in aggregate.constructorDeclaration) {
-      some(_) => return `cannot derive JSON for "${display}" because it defines a constructor`;
-      none => {}
+    if (aggregate.constructors.length > 0) {
+      return `cannot derive JSON for "${display}" because it defines a constructor`;
     }
     match (in aggregate.deinitializer) {
       some(_) => return `cannot derive JSON for "${display}" because it defines deinit`;
@@ -45159,16 +45181,13 @@ function validateGenericDemandExpressions(
         use.ownerModuleIndex, aggregate, ownerType, use.typeParameters, ownerArguments);
       match (lifecycle) {
         success(lifecycleEvidence) => {
-          match (in aggregate.constructorDeclaration) {
-            some(initializer) => {
-              const copies = attempt requireNativeInstanceCopies(parsed[use.ownerModuleIndex].path, graph,
-                use.ownerModuleIndex, initializer.body, lifecycleEvidence);
-              match (copies) {
-                success => {}
-                failure(error) => throw genericDemandError(error, aggregate.name, use.typeParameters, use.typeArguments);
-              }
+          for (const initializer of aggregate.constructors) {
+            const copies = attempt requireNativeInstanceCopies(parsed[use.ownerModuleIndex].path, graph,
+              use.ownerModuleIndex, initializer.body, lifecycleEvidence);
+            match (copies) {
+              success => {}
+              failure(error) => throw genericDemandError(error, aggregate.name, use.typeParameters, use.typeArguments);
             }
-            none => {}
           }
           match (in aggregate.deinitializer) {
             some(deinitializer) => {

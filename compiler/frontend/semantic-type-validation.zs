@@ -1258,6 +1258,67 @@ function methodMatchesRequirement(
   return true;
 }
 
+// What an `implements` entry binds its trait's type parameters to.
+function traitSubstitutions(in traitSignature: ModuleTypeSignature, in implemented: String): Array<NativeValueBinding> {
+  let substitutions = Array<NativeValueBinding>();
+  match (genericTypeShape(implemented)) {
+    some(shape) => {
+      let index: usize = 0;
+      while (index < traitSignature.typeParameters.length && index < shape.arguments.length) {
+        addValueBinding(inout substitutions, traitSignature.typeParameters[index], shape.arguments[index]);
+        index = index + 1;
+      }
+    }
+    none => {}
+  }
+  return substitutions;
+}
+
+// The methods of a type that satisfy the requirement `name` of a trait it
+// implements, as places among its methods. `traitKey` is the trait's
+// `module:symbol`. Conformance has checked a single method's signature; of an
+// overload set, the member with the identical signature satisfies it.
+export function traitRequirementMethods(
+  in modules: Array<ResolvedModule>,
+  ownerModuleIndex: usize,
+  ownerSymbolIndex: usize,
+  in traitKey: String,
+  in name: String
+): Array<usize> {
+  let satisfying = Array<usize>();
+  match (in modules[ownerModuleIndex].symbols[ownerSymbolIndex].typeSignature) {
+    some(owner) => {
+      for (const implemented of owner.implementedTraits) {
+        match (typeSymbolLocation(modules, ownerModuleIndex, implemented)) {
+          some(location) => {
+            if (`${location.moduleIndex}:${location.symbolIndex}` != traitKey) continue;
+            match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+              some(traitSignature) => {
+                const substitutions = traitSubstitutions(traitSignature, implemented);
+                for (const requirement of traitSignature.methods) {
+                  if (requirement.staticMethod || requirement.name != name) continue;
+                  let index: usize = 0;
+                  while (index < owner.methods.length) {
+                    const method = view owner.methods[index];
+                    if (!method.staticMethod && method.name == name && (!method.overloaded
+                      || methodMatchesRequirement(modules, ownerModuleIndex, location.moduleIndex, method,
+                        requirement, substitutions))) satisfying.push(index);
+                    index = index + 1;
+                  }
+                }
+              }
+              none => {}
+            }
+          }
+          none => {}
+        }
+      }
+    }
+    none => {}
+  }
+  return satisfying;
+}
+
 // Each requirement of an implemented Z trait must be an instance method with
 // the same signature: a trait value calls through these methods, so a gap
 // would be a missing method at run time. An implementation may be less
@@ -1287,17 +1348,7 @@ function validateTraitConformance(
     location.symbolIndex
   ].typeSignature) {
     some(signature) => {
-      let substitutions = Array<NativeValueBinding>();
-      match (genericTypeShape(implemented.name)) {
-        some(shape) => {
-          let parameterIndex: usize = 0;
-          while (parameterIndex < signature.typeParameters.length && parameterIndex < shape.arguments.length) {
-            addValueBinding(inout substitutions, signature.typeParameters[parameterIndex], shape.arguments[parameterIndex]);
-            parameterIndex = parameterIndex + 1;
-          }
-        }
-        none => {}
-      }
+      const substitutions = traitSubstitutions(signature, implemented.name);
       // An Objective-C protocol's requirements include those of the
       // protocols it extends; a Z trait is its own chain.
       const chain = objcProtocolChain(modules, location);
@@ -1307,8 +1358,16 @@ function validateTraitConformance(
             for (const requirement of declaringSignature.methods) {
               if (requirement.staticMethod) continue;
               let found = false;
+              // Of an overload set, one member has to match.
+              let matched = false;
+              let setLine: usize = 0;
+              let setColumn: usize = 0;
               for (const method of declaration.methods) {
                 if (method.staticMethod || method.name != requirement.name) continue;
+                // Objective-C dispatches by selector, so a member of a set
+                // answers only the one it names.
+                if (method.overloaded && !zTrait && method.objectiveCSelector.byteLength > 0
+                  && method.objectiveCSelector != requirement.objectiveCSelector) continue;
                 found = true;
                 let matches = method.executorAffinity.byteLength == 0
                   || requirement.signature.executorAffinity.byteLength > 0;
@@ -1316,13 +1375,21 @@ function validateTraitConformance(
                   match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
                     some(owner) => {
                       for (const actual of owner.methods) {
-                        if (actual.staticMethod || actual.name != method.name) continue;
+                        if (actual.offset != method.offset) continue;
                         if (!methodMatchesRequirement(modules, moduleIndex, location.moduleIndex,
                           actual, requirement, substitutions)) matches = false;
                       }
                     }
                     none => {}
                   }
+                }
+                if (method.overloaded) {
+                  if (matches && (zTrait || method.objectiveCSelector.byteLength > 0)) matched = true;
+                  if (setLine == 0) {
+                    setLine = method.line;
+                    setColumn = method.column;
+                  }
+                  continue;
                 }
                 if (!matches) throw validationError(
                   ModuleResolveErrorKind.typeMismatch,
@@ -1331,6 +1398,12 @@ function validateTraitConformance(
                   method.line,
                   method.column
                 );
+              }
+              if (setLine > 0 && !matched) {
+                const problem = zTrait
+                  ? `no overload of ${declaration.name}.${requirement.name} matches trait requirement ${traitName}.${requirement.name}`
+                  : `Objective-C cannot tell which overload of ${declaration.name}.${requirement.name} answers "${requirement.objectiveCSelector}"; add \`as "${requirement.objectiveCSelector}"\` to the one that does`;
+                throw validationError(ModuleResolveErrorKind.typeMismatch, module.path, problem, setLine, setColumn);
               }
               if (!found && zTrait) {
                 const kindName = declaration.kind == DeclarationKind.classDeclaration ? "class" : "struct";
@@ -1574,15 +1647,8 @@ function validateAggregateTypes(
       }
     }
   }
-  match (in declaration.constructorDeclaration) {
-    some(initializer) => try validateConstructorTypes(
-      module,
-      modules,
-      moduleIndex,
-      bindings,
-      initializer
-    );
-    none => {}
+  for (const initializer of declaration.constructors) {
+    try validateConstructorTypes(module, modules, moduleIndex, bindings, initializer);
   }
   for (const method of declaration.methods) {
     // A borrowed struct receiver cannot stay live in a suspended task frame

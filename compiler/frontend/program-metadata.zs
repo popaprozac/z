@@ -12,12 +12,14 @@ import {
   ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleGraph,
+  ModuleMethodSignature,
   ModuleResolveError,
   ModuleStructLiteralResolution,
   ModuleSymbol,
   ModuleTypeSignature,
 } from "./semantic-model.zs";
 import { ParsedModule, moduleSymbolKindName } from "./module-symbols.zs";
+import { overloadMethodName } from "./semantic-overloads.zs";
 import { threadAttributedTypeSpelling } from "./semantic-type-shapes.zs";
 
 function appendHexByte(inout output: TextBuffer, byte: u8): void {
@@ -229,6 +231,7 @@ function appendTypeSignature(
     appendQuoted(inout output, method.receiverMode);
     output.append(",\"signature\":");
     appendFunctionSignature(inout output, method.signature);
+    appendMemberLocation(inout output, method);
     output.append("}");
     emittedMethods = emittedMethods + 1;
   }
@@ -250,20 +253,64 @@ function appendTypeSignature(
   output.append(",\"customConstructor\":");
   appendBoolean(inout output, signature.customConstructor);
   output.append(",\"constructorVisibility\":");
-  appendQuoted(inout output, signature.constructorVisibility);
-  output.append(",\"constructorSignature\":");
-  if (signature.constructorVisibility != "public") {
-    output.append("null");
+  if (signature.constructors.length == 0) {
+    output.append("\"public\",\"constructorSignature\":null");
   } else {
-    match (in signature.constructorSignature) {
-      some(constructorSignature) => appendFunctionSignature(
-        inout output,
-        constructorSignature
-      );
-      none => output.append("null");
+    appendConstructor(inout output, signature.constructors[0]);
+  }
+  // Every constructor, when a class declares an overload set of them.
+  if (signature.constructors.length > 0 && signature.constructors[0].overloaded) {
+    output.append(",\"constructors\":[");
+    let first = true;
+    for (const declared of signature.constructors) {
+      output.append(first ? "{\"constructorVisibility\":" : ",{\"constructorVisibility\":");
+      first = false;
+      appendConstructor(inout output, declared);
+      appendMemberLocation(inout output, declared);
+      output.append("}");
     }
+    output.append("]");
   }
   output.append("}");
+}
+
+function appendConstructor(inout output: TextBuffer, in declared: ModuleMethodSignature): void {
+  appendQuoted(inout output, declared.visibility);
+  output.append(",\"constructorSignature\":");
+  if (declared.visibility == "public") appendFunctionSignature(inout output, declared.signature);
+  else output.append("null");
+}
+
+// Members of an overload set share a name; the position tells them apart.
+function appendMemberLocation(inout output: TextBuffer, in member: ModuleMethodSignature): void {
+  if (!member.overloaded) return;
+  output.append(`,"overloaded":true,"location":{"offset":${member.offset},"line":${member.line},"column":${member.column}}`);
+}
+
+// The method or constructor a checked call names, when its type declares it.
+function resolvedMember(in symbol: ModuleSymbol, in resolution: ModuleCallResolution): Option<ModuleMethodSignature> {
+  match (in symbol.typeSignature) {
+    some(signature) => {
+      if (resolution.kind == "constructor") {
+        return memberNamed(signature.constructors, symbol.name, resolution.targetName);
+      }
+      return memberNamed(signature.methods, symbol.name, resolution.targetName);
+    }
+    none => {}
+  }
+  return Option<ModuleMethodSignature>.none;
+}
+
+function memberNamed(
+  in members: Array<ModuleMethodSignature>,
+  in owner: String,
+  in targetName: String
+): Option<ModuleMethodSignature> {
+  for (const member of members) {
+    const name = overloadMethodName(member);
+    if (targetName == name || targetName == `${owner}.${name}`) return Option.some(copy member);
+  }
+  return Option<ModuleMethodSignature>.none;
 }
 
 function appendSymbol(inout output: TextBuffer, in symbol: ModuleSymbol): void {
@@ -296,27 +343,13 @@ function resolutionTargetsPublicMember(
   in symbol: ModuleSymbol,
   in resolution: ModuleCallResolution
 ): boolean {
-  if (resolution.kind == "constructor") {
-    return match (in symbol.typeSignature) {
-      some(signature) => signature.constructorVisibility == "public";
-      none => false;
-    };
-  }
-  if (resolution.kind != "method" && resolution.kind != "staticMethod") {
+  if (resolution.kind != "constructor" && resolution.kind != "method" && resolution.kind != "staticMethod") {
     return true;
   }
-  match (in symbol.typeSignature) {
-    some(signature) => {
-      for (const method of signature.methods) {
-        if (
-          resolution.targetName == method.name
-          || resolution.targetName == `${symbol.name}.${method.name}`
-        ) return method.visibility == "public";
-      }
-    }
-    none => {}
-  }
-  return true;
+  return match (resolvedMember(symbol, resolution)) {
+    some(member) => member.visibility == "public";
+    none => resolution.kind != "constructor";
+  };
 }
 
 // A call argument, or a struct literal field when `name` is set: literal
@@ -594,17 +627,11 @@ function callArgumentsInProgram(
         none => {}
       }
     }
-    match (in aggregate.constructorDeclaration) {
-      some(constructorDeclaration) => match (
-        callArgumentsInStatements(
-          constructorDeclaration.body,
-          site
-        )
-      ) {
+    for (const initializer of aggregate.constructors) {
+      match (callArgumentsInStatements(initializer.body, site)) {
         some(arguments) => return Option.some(arguments);
         none => {}
       }
-      none => {}
     }
     for (const method of aggregate.methods) {
       match (callArgumentsInParameters(method.parameters, site)) {
@@ -658,9 +685,21 @@ function appendCall(
   // A call to a member of an overload set is checked under the member's
   // emitted name; metadata names it as declared, and gives the declaration's
   // offset to tell the members apart.
-  const calledName = targetSymbol.overloaded ? copy targetSymbol.name : copy resolution.targetName;
+  let calledName = targetSymbol.overloaded ? copy targetSymbol.name : copy resolution.targetName;
+  let calledOffset = targetSymbol.offset;
+  let overloaded = targetSymbol.overloaded;
+  if (resolution.kind == "constructor" || resolution.kind == "method" || resolution.kind == "staticMethod") {
+    match (resolvedMember(targetSymbol, resolution)) {
+      some(member) => if (member.overloaded) {
+        overloaded = true;
+        calledName = `${targetSymbol.name}.${member.name}`;
+        calledOffset = member.offset;
+      }
+      none => {}
+    }
+  }
   appendQuoted(inout output, calledName);
-  if (targetSymbol.overloaded) output.append(`,"offset":${targetSymbol.offset}`);
+  if (overloaded) output.append(`,"offset":${calledOffset}`);
   output.append("},\"asynchronous\":");
   appendBoolean(inout output, resolution.asynchronous);
   output.append(",\"receiverMode\":");
@@ -971,14 +1010,8 @@ function localSpreadSources(
     spreadSourcesInBody(declaration.parameters, declaration.body, literals, inout found);
   }
   for (const aggregate of program.aggregates) {
-    match (in aggregate.constructorDeclaration) {
-      some(constructorDeclaration) => spreadSourcesInBody(
-        constructorDeclaration.parameters,
-        constructorDeclaration.body,
-        literals,
-        inout found
-      );
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      spreadSourcesInBody(initializer.parameters, initializer.body, literals, inout found);
     }
     for (const method of aggregate.methods) {
       spreadSourcesInBody(method.parameters, method.body, literals, inout found);

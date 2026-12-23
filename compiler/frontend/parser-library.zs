@@ -70,10 +70,7 @@ function stage1SymbolHasTypeSignature(in symbol: ModuleSymbol): boolean {
 
 function stage1TypeHasConstructorSignature(in symbol: ModuleSymbol): boolean {
   match (in symbol.typeSignature) {
-    some(signature) => return match (in signature.constructorSignature) {
-      some(_) => true;
-      none => false;
-    };
+    some(signature) => return signature.constructors.length > 0;
     none => return false;
   }
 }

@@ -851,7 +851,7 @@
         "match": "\\boverride(?=\\s+(?:function|async|static)\\b)"
       }, {
         "name": "storage.modifier.overload.z",
-        "match": "\\boverload(?=\\s+(?:function|async|inline|cold)\\b)"
+        "match": "\\boverload(?=\\s+(?:function|constructor|override|static|async|inline|cold)\\b)"
       }, {
         "name": "storage.modifier.placement.z",
         "match": "\\b(?:inline|cold)(?=\\s+function\\b)"

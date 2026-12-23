@@ -1143,7 +1143,9 @@ export function iteratorNextConformance(
           && !method.signature.asynchronous && method.signature.errorType.byteLength == 0
           && method.signature.typeParameters.length == 0
           && method.signature.returnType == `Option<${element}>`;
-        status = matches ? "" : "mismatch";
+        // Of an overload set, one member has to match.
+        if (matches) return "";
+        status = "mismatch";
       }
       select status;
     }

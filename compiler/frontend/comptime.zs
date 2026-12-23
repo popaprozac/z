@@ -2,7 +2,6 @@ import { Set } from "std/collections";
 import {
   AggregateDeclaration,
   ArrayBinding,
-  ConstructorDeclaration,
   Declaration,
   DeinitDeclaration,
   EnumDeclaration,
@@ -362,20 +361,12 @@ function foldProgram(
       aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
       fieldIndex = fieldIndex + 1;
     }
-    let constructorFolded = Option<ConstructorDeclaration>.none;
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let folded = copy initializer;
-        let body = copy folded.body;
-        foldArena(inout body, fold, modules, graph);
-        folded.body = body;
-        constructorFolded = Option.some(folded);
-      }
-      none => {}
-    }
-    match (constructorFolded) {
-      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
-      none => {}
+    let constructorIndex: usize = 0;
+    while (constructorIndex < aggregate.constructors.length) {
+      let body = copy aggregate.constructors[constructorIndex].body;
+      foldArena(inout body, fold, modules, graph);
+      aggregate.constructors[constructorIndex].body = body;
+      constructorIndex = constructorIndex + 1;
     }
     let methodIndex: usize = 0;
     while (methodIndex < aggregate.methods.length) {
@@ -786,18 +777,12 @@ export function pruneTargetBranches(
       aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
       fieldIndex = fieldIndex + 1;
     }
-    let constructorPruned = Option<ConstructorDeclaration>.none;
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let pruned = copy initializer;
-        try pruneArena(inout pruned.body, facts, path, platform, architecture);
-        constructorPruned = Option.some(pruned);
-      }
-      none => {}
-    }
-    match (constructorPruned) {
-      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
-      none => {}
+    let constructorIndex: usize = 0;
+    while (constructorIndex < aggregate.constructors.length) {
+      let body = copy aggregate.constructors[constructorIndex].body;
+      try pruneArena(inout body, facts, path, platform, architecture);
+      aggregate.constructors[constructorIndex].body = body;
+      constructorIndex = constructorIndex + 1;
     }
     let methodIndex: usize = 0;
     while (methodIndex < aggregate.methods.length) {

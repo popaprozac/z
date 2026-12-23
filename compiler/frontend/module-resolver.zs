@@ -22,6 +22,7 @@ import { isStandardModuleHeader } from "./module-paths.zs";
 import {
   ParsedModule,
   ParsedModuleBatch,
+  functionSymbolIndexAt,
   moduleSymbolIndex,
   moduleBindingName as bindingName,
   reexportSymbolIndex,
@@ -32,7 +33,11 @@ import {
   validateModuleNames,
 } from "./semantic-names.zs";
 import { nativeInitializerSelector, optionalSuperclassWrapper } from "./semantic-objc-subclass-bodies.zs";
-import { methodCallShapeWithOptional } from "./semantic-member-lookups.zs";
+import {
+  methodCallShapeWithOptional,
+  namedMethodShapes,
+  overloadedMethodShapes,
+} from "./semantic-member-lookups.zs";
 import {
   buildFactKnown,
   compileTimeNamespaceMember,
@@ -86,13 +91,16 @@ import {
   recordForeignCallFacts,
   recordObjCCallFacts,
   recordCallResolution,
+  staticMethodValueAt,
   symbolVisibleToModule,
 } from "./semantic-evidence.zs";
 import {
+  declaredMethodName,
   overloadArgumentRank,
   overloadBoundsSuperset,
   overloadDisplay,
   overloadMemberName,
+  overloadMethodName,
   overloadMoreSpecialized,
   validateOverloadSets,
 } from "./semantic-overloads.zs";
@@ -296,6 +304,7 @@ import {
   fixedArrayShape,
 } from "./semantic-type-shapes.zs";
 import {
+  traitRequirementMethods,
   typeHasMainExecutorLifecycle,
   validateModuleTypes,
 } from "./semantic-type-validation.zs";
@@ -336,6 +345,7 @@ import {
   ModuleForeignUnionMatchVariant,
   ModuleGraph,
   ModuleMatchSubjectType,
+  ModuleMethodSignature,
   ModuleOptionalAccessType,
   ModuleClosureCaptures,
   ModuleClosureScope,
@@ -350,6 +360,7 @@ import {
   ModuleResolveNote,
   ModuleSemanticEvidence,
   ModuleSource,
+  ModuleStaticMethodValue,
   ModuleStructLiteralResolution,
   ModuleSymbol,
   ModuleSymbolKind,
@@ -979,9 +990,8 @@ function expressionClassAliasIsContained(
           some(location) => match (
             in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature
           ) {
-            some(signature) => match (in signature.constructorSignature) {
-              some(_) => return false;
-              none => {}
+            some(signature) => {
+              if (signature.constructors.length > 0) return false;
             }
             none => {}
           }
@@ -5000,9 +5010,10 @@ function appendObjCProtocolAdapterPlan(
                     || (
                       method.objectiveCImplementationSelector.byteLength == 0
                       && method.name == requirement.name
+                      && !method.overloaded
                     )
                   )
-                ) targetName = method.name.copyBytes(0, method.name.byteLength);
+                ) targetName = overloadMethodName(method);
               }
             }
             none => {}
@@ -5965,7 +5976,7 @@ function declaredCallableTypeParameterCount(
   match (in symbol.typeSignature) {
     some(owner) => {
       for (const method of owner.methods) {
-        const target = `${symbol.name}.${method.name}`;
+        const target = `${symbol.name}.${overloadMethodName(method)}`;
         if (target == functionName) return method.signature.typeParameters.length;
       }
     }
@@ -6859,7 +6870,15 @@ function requireOpaqueThreadSpawnCapture(
           if (field.executorAffinity == "thread.any") openMembers.push(copy field.name);
         }
         for (const method of signature.methods) {
-          if (method.signature.threadContract == "thread.any" && !method.staticMethod) openMembers.push(copy method.name);
+          if (method.signature.threadContract != "thread.any" || method.staticMethod) continue;
+          // A type bound to the main thread checks the overload a call chooses;
+          // one bound only through a field leaves each of them to the name.
+          let open = true;
+          for (const other of signature.methods) {
+            if (signature.executorAffinity.byteLength == 0 && other.name == method.name && !other.staticMethod
+              && other.signature.threadContract != "thread.any") open = false;
+          }
+          if (open) openMembers.push(copy method.name);
         }
         select signature.executorAffinity.byteLength > 0;
       }
@@ -7434,12 +7453,25 @@ function inferCxxConstructorCall(
   return callType;
 }
 
-// A call through a function symbol: local, imported, or foreign (with C++
-// overload selection). None when the callee names no callable symbol.
+// One member a call may choose: a function, or a method or constructor of a
+// type. `symbolIndex` is the function's or the type's symbol.
+struct OverloadMember {
+  moduleIndex: usize;
+  symbolIndex: usize;
+  line: usize;
+  column: usize;
+  // As a note shows it.
+  display: String;
+  // Its types are named from the calling module.
+  callable: ModuleFunctionSignature;
+  substitutions: Array<NativeValueBinding>;
+}
+
 // One member of an overload set that accepts a call: how well each argument
 // matches it, and what the tie-breaks read.
 struct OverloadCandidate {
-  symbolIndex: usize;
+  // Its place among the members considered.
+  member: usize;
   ranks: Array<usize>;
   parameterTypes: Array<String>;
   generic: boolean;
@@ -7491,7 +7523,8 @@ function overloadArgumentText(in tree: ExpressionTree, index: usize): String {
 // tie-break that tells them apart prefers it.
 function overloadCandidateBeats(
   in modules: Array<ResolvedModule>,
-  owner: usize,
+  moduleIndex: usize,
+  in members: Array<OverloadMember>,
   in first: OverloadCandidate,
   in second: OverloadCandidate,
   argumentCount: usize
@@ -7507,18 +7540,12 @@ function overloadCandidateBeats(
   if (!first.generic && second.generic) return true;
   if (first.generic && !second.generic) return false;
   if (first.generic && second.generic) {
-    const firstSignature = match (in modules[owner].symbols[first.symbolIndex].functionSignature) {
-      some(signature) => copy signature;
-      none => return false;
-    };
-    const secondSignature = match (in modules[owner].symbols[second.symbolIndex].functionSignature) {
-      some(signature) => copy signature;
-      none => return false;
-    };
-    if (overloadMoreSpecialized(modules, owner, firstSignature, secondSignature, argumentCount)) return true;
-    if (overloadMoreSpecialized(modules, owner, secondSignature, firstSignature, argumentCount)) return false;
-    if (overloadBoundsSuperset(modules, owner, firstSignature, secondSignature)) return true;
-    if (overloadBoundsSuperset(modules, owner, secondSignature, firstSignature)) return false;
+    const firstSignature = view members[first.member].callable;
+    const secondSignature = view members[second.member].callable;
+    if (overloadMoreSpecialized(modules, moduleIndex, firstSignature, secondSignature, argumentCount)) return true;
+    if (overloadMoreSpecialized(modules, moduleIndex, secondSignature, firstSignature, argumentCount)) return false;
+    if (overloadBoundsSuperset(modules, moduleIndex, firstSignature, secondSignature)) return true;
+    if (overloadBoundsSuperset(modules, moduleIndex, secondSignature, firstSignature)) return false;
   }
   return !first.usesDefaults && second.usesDefaults;
 }
@@ -7526,23 +7553,20 @@ function overloadCandidateBeats(
 function overloadNote(
   in modules: Array<ResolvedModule>,
   owner: usize,
-  symbolIndex: usize,
+  line: usize,
+  column: usize,
   in message: String
 ): ModuleResolveNote {
   return ModuleResolveNote({
     path: copy modules[owner].path,
-    line: modules[owner].symbols[symbolIndex].line,
-    column: modules[owner].symbols[symbolIndex].column,
+    line,
+    column,
     length: 1,
     message: copy message,
   });
 }
 
-// A Z overload set (`overload function`): the members visible here whose
-// trial check accepts the call as written, less any whose result does not fit
-// the expected type, ranked argument by argument. The member that beats every
-// other is chosen; otherwise the call is Z0803, with a note for each member
-// considered.
+// The member of a free function's overload set that a call chooses.
 function selectFunctionOverload(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -7557,7 +7581,7 @@ function selectFunctionOverload(
 ): ModuleSymbolLocation throws ModuleResolveError {
   const owner = found.moduleIndex;
   const name = copy modules[owner].symbols[found.symbolIndex].name;
-  let members = Array<usize>();
+  let members = Array<OverloadMember>();
   let symbolIndex: usize = 0;
   while (symbolIndex < modules[owner].symbols.length) {
     const symbol = view modules[owner].symbols[symbolIndex];
@@ -7566,7 +7590,20 @@ function selectFunctionOverload(
       && symbol.overloaded
       && symbol.name == name
       && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
-    ) members.push(symbolIndex);
+    ) {
+      match (in symbol.functionSignature) {
+        some(declared) => members.push(OverloadMember({
+          moduleIndex: owner,
+          symbolIndex,
+          line: symbol.line,
+          column: symbol.column,
+          display: overloadDisplay(name, declared),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, declared),
+          substitutions: Array<NativeValueBinding>(),
+        }));
+        none => {}
+      }
+    }
     symbolIndex = symbolIndex + 1;
   }
   if (members.length < 2) return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: found.symbolIndex });
@@ -7578,11 +7615,43 @@ function selectFunctionOverload(
     some(member) => return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: member });
     none => {}
   }
-  const line = tree.nodes[calleeIndex].line;
-  const column = tree.nodes[calleeIndex].column;
   const spelled = tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression
     ? copy tree.nodes[calleeIndex].value
     : copy name;
+  const chosen = try selectOverloadMember(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+    argumentNodes, bindings, "function", name, spelled, spelled, members);
+  return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: members[chosen].symbolIndex });
+}
+
+// The member of an overload set a call chooses, as its place in `members`:
+// those whose trial check accepts the call as written, less any whose result
+// does not fit the expected type, ranked argument by argument. The member that
+// beats every other is chosen; otherwise the call is Z0803, with a note for
+// each member considered. Functions, methods, and constructors share it.
+// `name` is the set's, `spelled` the call's own word for it, and `written`
+// what comes before the call's arguments.
+function selectOverloadMember(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in argumentNodes: Array<usize>,
+  in bindings: Array<NativeValueBinding>,
+  in callKind: String,
+  in name: String,
+  in spelled: String,
+  in written: String,
+  in members: Array<OverloadMember>
+): usize throws ModuleResolveError {
+  const line = tree.nodes[calleeIndex].line;
+  const column = tree.nodes[calleeIndex].column;
+  // The word the error underlines: a member's own name, or `new`.
+  let named = spelled.byteLength;
+  if (callKind == "constructor") named = 3;
+  else if (callKind != "function") named = tree.nodes[calleeIndex].value.byteLength;
   let literals = Array<String>();
   let argumentTypes = Array<String>();
   for (const node of argumentNodes) {
@@ -7620,70 +7689,72 @@ function selectFunctionOverload(
   // value, the error is the argument's, not the choice's.
   let failed = Array<ModuleResolveError>();
   let sameFailure = true;
+  let position: usize = 0;
   for (const member of members) {
-    match (in modules[owner].symbols[member].functionSignature) {
-      some(declared) => {
-        const display = overloadDisplay(name, declared);
-        const callable = rebaseModuleFunctionSignature(modules, owner, moduleIndex, declared);
-        let trialBindings = copyValueBindings(bindings);
-        addValueBinding(inout trialBindings, overloadTrialBinding, "true");
-        let trialEvidence = emptySemanticEvidence();
-        const outcome = attempt inferSignatureCallType(
-          module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
-          argumentNodes, inout trialBindings, "", "", name, callable,
-          Array<NativeValueBinding>(), owner, member, "function", inout trialEvidence
-        );
-        match (outcome) {
-          success(_) => {
-            let parameterTypes = Array<String>();
-            let returnType = "";
-            for (const resolution of trialEvidence.callResolutions) {
-              if (resolution.offset != tree.nodes[callIndex].offset || resolution.targetSymbolIndex != member) continue;
-              parameterTypes = copy resolution.parameterTypes;
-              returnType = copy resolution.returnType;
-            }
-            let fits = true;
-            if (expected.byteLength > 0 && returnType.byteLength > 0 && !stringStartsWith(expected, "__z_native_")) {
-              match (attempt requireExpressionType(module, modules, moduleIndex, tree, callIndex, expected, returnType)) {
-                success => {}
-                failure(_) => fits = false;
-              }
-            }
-            if (!fits) {
-              const returned = sourceTypeDisplayName(modules, moduleIndex, returnType);
-              const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
-              notes.push(overloadNote(modules, owner, member, `${display} returns ${returned}, but ${wanted} is expected here`));
-            } else {
-              let ranks = Array<usize>();
-              let argument: usize = 0;
-              while (argument < argumentNodes.length) {
-                const parameterType = argument < parameterTypes.length ? copy parameterTypes[argument] : "";
-                ranks.push(overloadArgumentRank(modules, moduleIndex, literals[argument], argumentTypes[argument],
-                  parameterType));
-                argument = argument + 1;
-              }
-              candidates.push(OverloadCandidate({
-                symbolIndex: member,
-                ranks,
-                parameterTypes,
-                generic: declared.typeParameters.length > 0,
-                usesDefaults: argumentNodes.length < declared.parameterTypes.length,
-              }));
-              notes.push(overloadNote(modules, owner, member, display));
-            }
-          }
-          failure(error) => {
-            notes.push(overloadNote(modules, owner, member, `${display}: ${error.message}`));
-            if (failed.length > 0 && (failed[0].message != error.message || failed[0].line != error.line
-              || failed[0].column != error.column)) {
-              sameFailure = false;
-            }
-            failed.push(copy error);
+    const display = view member.display;
+    const owner = member.moduleIndex;
+    let trialBindings = copyValueBindings(bindings);
+    addValueBinding(inout trialBindings, overloadTrialBinding, "true");
+    let trialEvidence = emptySemanticEvidence();
+    const outcome = attempt inferSignatureCallType(
+      module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+      argumentNodes, inout trialBindings, "", "", name, member.callable,
+      member.substitutions, owner, member.symbolIndex, callKind, inout trialEvidence
+    );
+    match (outcome) {
+      success(_) => {
+        let parameterTypes = Array<String>();
+        let returnType = "";
+        for (const resolution of trialEvidence.callResolutions) {
+          if (resolution.offset != tree.nodes[callIndex].offset
+            || resolution.targetSymbolIndex != member.symbolIndex) continue;
+          parameterTypes = copy resolution.parameterTypes;
+          returnType = copy resolution.returnType;
+        }
+        // `value?.m()` gives the member's result as an Option.
+        if (tree.nodes[calleeIndex].optionalAccess && returnType.byteLength > 0) {
+          returnType = liftOptionalAccess(tree, callIndex, returnType, inout trialEvidence);
+        }
+        let fits = true;
+        if (expected.byteLength > 0 && returnType.byteLength > 0 && !stringStartsWith(expected, "__z_native_")) {
+          match (attempt requireExpressionType(module, modules, moduleIndex, tree, callIndex, expected, returnType)) {
+            success => {}
+            failure(_) => fits = false;
           }
         }
+        if (!fits) {
+          const returned = sourceTypeDisplayName(modules, moduleIndex, returnType);
+          const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
+          notes.push(overloadNote(modules, owner, member.line, member.column, `${display} returns ${returned}, but ${wanted} is expected here`));
+        } else {
+          let ranks = Array<usize>();
+          let argument: usize = 0;
+          while (argument < argumentNodes.length) {
+            const parameterType = argument < parameterTypes.length ? copy parameterTypes[argument] : "";
+            ranks.push(overloadArgumentRank(modules, moduleIndex, literals[argument], argumentTypes[argument],
+              parameterType));
+            argument = argument + 1;
+          }
+          candidates.push(OverloadCandidate({
+            member: position,
+            ranks,
+            parameterTypes,
+            generic: member.callable.typeParameters.length > 0,
+            usesDefaults: argumentNodes.length < member.callable.parameterTypes.length,
+          }));
+          notes.push(overloadNote(modules, owner, member.line, member.column, display));
+        }
       }
-      none => {}
+      failure(error) => {
+        notes.push(overloadNote(modules, owner, member.line, member.column, `${display}: ${error.message}`));
+        if (failed.length > 0 && (failed[0].message != error.message || failed[0].line != error.line
+          || failed[0].column != error.column)) {
+          sameFailure = false;
+        }
+        failed.push(copy error);
+      }
     }
+    position = position + 1;
   }
   if (candidates.length == 0 && sameFailure && failed.length == members.length) throw copy failed[0];
   if (candidates.length == 0) {
@@ -7701,7 +7772,7 @@ function selectFunctionOverload(
     }
     const accepted = shown.finish();
     let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-      `no overload of "${spelled}" accepts (${accepted})`, line, column, spelled.byteLength);
+      `no overload of "${spelled}" accepts (${accepted})`, line, column, named);
     error.notes = move notes;
     throw error;
   }
@@ -7712,7 +7783,8 @@ function selectFunctionOverload(
     let second: usize = 0;
     while (second < candidates.length) {
       if (second != first
-        && !overloadCandidateBeats(modules, owner, candidates[first], candidates[second], argumentNodes.length)) {
+        && !overloadCandidateBeats(modules, moduleIndex, members, candidates[first], candidates[second],
+          argumentNodes.length)) {
         beatsAll = false;
       }
       second = second + 1;
@@ -7720,9 +7792,7 @@ function selectFunctionOverload(
     if (beatsAll) chosen = first;
     first = first + 1;
   }
-  if (chosen < candidates.length) {
-    return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: candidates[chosen].symbolIndex });
-  }
+  if (chosen < candidates.length) return candidates[chosen].member;
   // Ambiguous: the members no other member beats.
   let tied = Array<usize>();
   first = 0;
@@ -7731,7 +7801,8 @@ function selectFunctionOverload(
     let second: usize = 0;
     while (second < candidates.length) {
       if (second != first
-        && overloadCandidateBeats(modules, owner, candidates[second], candidates[first], argumentNodes.length)) {
+        && overloadCandidateBeats(modules, moduleIndex, members, candidates[second], candidates[first],
+          argumentNodes.length)) {
         beaten = true;
       }
       second = second + 1;
@@ -7740,15 +7811,10 @@ function selectFunctionOverload(
     first = first + 1;
   }
   let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-    `call to "${spelled}" is ambiguous`, line, column, spelled.byteLength);
+    `call to "${spelled}" is ambiguous`, line, column, named);
   for (const index of tied) {
-    match (in modules[owner].symbols[candidates[index].symbolIndex].functionSignature) {
-      some(signature) => {
-        const display = overloadDisplay(name, signature);
-        error.notes.push(overloadNote(modules, owner, candidates[index].symbolIndex, display));
-      }
-      none => {}
-    }
+    const member = view members[candidates[index].member];
+    error.notes.push(overloadNote(modules, member.moduleIndex, member.line, member.column, member.display));
   }
   // The first argument the tied members take as different types.
   let differing = argumentNodes.length;
@@ -7776,7 +7842,7 @@ function selectFunctionOverload(
       const typeName = sourceTypeDisplayName(modules, moduleIndex, candidates[tied[0]].parameterTypes[differing]);
       const text = overloadArgumentText(tree, argumentNodes[differing]);
       error.help = argumentNodes.length == 1
-        ? `give the argument a type, for example ${spelled}(${typeName}(${text}))`
+        ? `give the argument a type, for example ${written}(${typeName}(${text}))`
         : `give argument ${differing + 1} a type, for example ${typeName}(${text})`;
     } else {
       error.help = `convert argument ${differing + 1} to the parameter type of the overload you mean`;
@@ -7785,11 +7851,30 @@ function selectFunctionOverload(
   throw error;
 }
 
-// A bare name of a Z overload set read as a value: the one non-generic member
-// visible here whose function type is the expected type. Nothing converts and
-// nothing is ranked. Without an expected type, or with no such member, it is
-// Z0803, with a note for each member.
-function selectOverloadValue(
+// A member of an overload set as a note about a function value shows it: the
+// whole function type decides, so the note has all of it.
+function overloadValueDisplay(
+  in modules: Array<ResolvedModule>,
+  owner: usize,
+  in name: String,
+  in signature: ModuleFunctionSignature
+): String {
+  let display = overloadDisplay(name, signature);
+  const returned = sourceTypeDisplayName(modules, owner, signature.returnType);
+  display = `${display}: ${returned}`;
+  if (signature.errorType.byteLength > 0) {
+    const thrown = sourceTypeDisplayName(modules, owner, signature.errorType);
+    display = `${display} throws ${thrown}`;
+  }
+  if (signature.asynchronous) display = `async ${display}`;
+  if (signature.executorAffinity == "thread.main" || signature.threadContract == "thread.main") {
+    display = `@thread(main) ${display}`;
+  }
+  return display;
+}
+
+// The function an overload set's name reads as a value.
+function selectFunctionValue(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -7808,12 +7893,7 @@ function selectOverloadValue(
     some(member) => return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: member });
     none => {}
   }
-  const expected = contextualExpectedType(bindings, tree, index);
-  const typed = expected.byteLength > 0
-    && (!stringStartsWith(expected, "__z_native_") || stringStartsWith(expected, "__z_native_function:"));
-  let members: usize = 0;
-  let matches = Array<usize>();
-  let notes = Array<ModuleResolveNote>();
+  let members = Array<OverloadMember>();
   let symbolIndex: usize = 0;
   while (symbolIndex < modules[owner].symbols.length) {
     const symbol = view modules[owner].symbols[symbolIndex];
@@ -7824,43 +7904,61 @@ function selectOverloadValue(
       && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
     ) {
       match (in symbol.functionSignature) {
-        some(signature) => {
-          members = members + 1;
-          // The whole function type decides, so the note shows all of it.
-          let display = overloadDisplay(name, signature);
-          const returned = sourceTypeDisplayName(modules, owner, signature.returnType);
-          display = `${display}: ${returned}`;
-          if (signature.errorType.byteLength > 0) {
-            const thrown = sourceTypeDisplayName(modules, owner, signature.errorType);
-            display = `${display} throws ${thrown}`;
-          }
-          if (signature.asynchronous) display = `async ${display}`;
-          if (signature.executorAffinity == "thread.main" || signature.threadContract == "thread.main") {
-            display = `@thread(main) ${display}`;
-          }
-          notes.push(overloadNote(modules, owner, symbolIndex, display));
-          // Z has no generic function values.
-          if (typed && signature.typeParameters.length == 0) {
-            match (callableSymbolTypeName(modules, moduleIndex,
-              ModuleSymbolLocation({ moduleIndex: owner, symbolIndex }))) {
-              some(memberType) => {
-                if (equivalentTypes(modules, moduleIndex, expected, memberType)) matches.push(symbolIndex);
-              }
-              none => {}
-            }
-          }
-        }
+        some(signature) => members.push(OverloadMember({
+          moduleIndex: owner,
+          symbolIndex,
+          line: symbol.line,
+          column: symbol.column,
+          display: overloadValueDisplay(modules, owner, name, signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature),
+          substitutions: Array<NativeValueBinding>(),
+        }));
         none => {}
       }
     }
     symbolIndex = symbolIndex + 1;
   }
-  if (matches.length == 1) return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: matches[0] });
+  const chosen = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, spelled, members);
+  return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: members[chosen].symbolIndex });
+}
+
+// The name of a Z overload set read as a value: the one non-generic member
+// whose function type is the expected type, as its place in `members`.
+// Nothing converts and nothing is ranked. Without an expected type, or with
+// no such member, it is Z0803, with a note for each member. Functions and
+// static methods share it.
+function selectOverloadValue(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in spelled: String,
+  in members: Array<OverloadMember>
+): usize throws ModuleResolveError {
+  const expected = contextualExpectedType(bindings, tree, index);
+  const typed = expected.byteLength > 0
+    && (!stringStartsWith(expected, "__z_native_") || stringStartsWith(expected, "__z_native_function:"));
+  let matches = Array<usize>();
+  let notes = Array<ModuleResolveNote>();
+  let position: usize = 0;
+  while (position < members.length) {
+    const member = view members[position];
+    notes.push(overloadNote(modules, member.moduleIndex, member.line, member.column, member.display));
+    // Z has no generic function values.
+    if (typed && member.callable.typeParameters.length == 0) {
+      const memberType = functionValueTypeName(member.callable);
+      if (equivalentTypes(modules, moduleIndex, expected, memberType)) matches.push(position);
+    }
+    position = position + 1;
+  }
+  if (matches.length == 1) return matches[0];
   const line = tree.nodes[index].line;
   const column = tree.nodes[index].column;
   // Members can't share a parameter list, so two never match one type; the
   // guard reports it as untyped.
-  let message = `"${spelled}" has ${members} overloads; give the value a function type`;
+  let message = `"${spelled}" has ${members.length} overloads; give the value a function type`;
   if (typed && matches.length == 0) {
     const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
     message = `no overload of "${spelled}" has type ${wanted}`;
@@ -7874,6 +7972,259 @@ function selectOverloadValue(
   throw error;
 }
 
+function methodVisible(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in method: NativeMethodCallShape
+): boolean {
+  if (method.visibility == "private") return activeOwnerMatchesMethod(modules, moduleIndex, bindings, method);
+  if (method.visibility != "internal") return true;
+  const ownerPackage = view modules[method.ownerModuleIndex].packageIdentity;
+  const synthetic = view tree.nodes[calleeIndex].syntheticPackageIdentity;
+  if (synthetic.byteLength > 0) return synthetic == ownerPackage;
+  return modules[moduleIndex].packageIdentity.byteLength > 0 && modules[moduleIndex].packageIdentity == ownerPackage;
+}
+
+function requireVisibleMethod(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in method: NativeMethodCallShape
+): void throws ModuleResolveError {
+  if (methodVisible(modules, moduleIndex, tree, calleeIndex, bindings, method)) return;
+  const reason = method.visibility == "private"
+    ? `private to type "${method.ownerName}"`
+    : "internal to its package";
+  throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `method "${method.name}" is ${reason}`, tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column);
+}
+
+function methodOwnerSubstitutions(in method: NativeMethodCallShape): Array<NativeValueBinding> {
+  let substitutions = Array<NativeValueBinding>();
+  let index: usize = 0;
+  while (index < method.ownerTypeParameters.length && index < method.ownerTypeArguments.length) {
+    addValueBinding(inout substitutions, method.ownerTypeParameters[index], method.ownerTypeArguments[index]);
+    index = index + 1;
+  }
+  return substitutions;
+}
+
+function methodExecutorAffinity(in modules: Array<ResolvedModule>, in method: NativeMethodCallShape): String {
+  // An `@thread(any)` method opts out of its type's thread.
+  if (method.signature.executorAffinity.byteLength > 0 || method.signature.threadContract == "thread.any") {
+    return copy method.signature.executorAffinity;
+  }
+  return aggregateExecutorAffinity(modules, method.ownerModuleIndex, method.ownerSymbolIndex);
+}
+
+// The trait, as `module:symbol`, that this module's own check resolved the
+// call at `callOffset` to; "" for any other call.
+function boundTraitKey(in modules: Array<ResolvedModule>, moduleIndex: usize, callOffset: usize): String {
+  const evidence = view modules[moduleIndex].semanticEvidence;
+  const recorded = evidence.callResolutionIndices.get(callOffset);
+  const index = match (in recorded) {
+    some(found) => found;
+    none => return "";
+  };
+  const targetModule = evidence.callResolutions[index].targetModuleIndex;
+  const targetSymbol = evidence.callResolutions[index].targetSymbolIndex;
+  if (targetModule >= modules.length || targetSymbol >= modules[targetModule].symbols.length
+    || modules[targetModule].symbols[targetSymbol].kind != ModuleSymbolKind.traitSymbol) return "";
+  return `${targetModule}:${targetSymbol}`;
+}
+
+// The member of a type's overload set, given as `methods`, that a call
+// chooses, as its place there. The sets of static and instance methods are
+// separate: the callee says which one it names.
+function selectMethodOverload(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in methods: Array<NativeMethodCallShape>
+): usize throws ModuleResolveError {
+  const callOffset = tree.nodes[callIndex].offset;
+  // A generic body's own check chose this call's member; its instances call
+  // the same one.
+  const recorded = modules[moduleIndex].semanticEvidence.genericOverloadChoices.get(callOffset);
+  match (in recorded) {
+    some(member) => {
+      let position: usize = 0;
+      while (position < methods.length) {
+        if (methods[position].methodIndex == member) return position;
+        position = position + 1;
+      }
+    }
+    none => {}
+  }
+  // The body's own check resolved a call on a type parameter to the trait that
+  // bounds it; an instance calls the member that satisfies that trait.
+  const traitKey = boundTraitKey(modules, moduleIndex, callOffset);
+  let satisfying = Array<usize>();
+  if (traitKey.byteLength > 0) {
+    satisfying = traitRequirementMethods(modules, methods[0].ownerModuleIndex, methods[0].ownerSymbolIndex,
+      traitKey, methods[0].name);
+  }
+  let considered = Array<usize>();
+  let position: usize = 0;
+  while (position < methods.length) {
+    let candidate = false;
+    if (traitKey.byteLength > 0) {
+      for (const methodIndex of satisfying) {
+        if (methodIndex == methods[position].methodIndex) candidate = true;
+      }
+    } else candidate = methodVisible(modules, moduleIndex, tree, calleeIndex, bindings, methods[position]);
+    if (candidate) considered.push(position);
+    position = position + 1;
+  }
+  // With none visible, the call reports the first as it would a single method.
+  if (considered.length == 0) return 0;
+  if (considered.length == 1) return considered[0];
+  const name = `${methods[0].ownerName}.${methods[0].name}`;
+  let members = Array<OverloadMember>();
+  for (const place of considered) {
+    const method = view methods[place];
+    let callable = methodCallableSignature(method);
+    callable.executorAffinity = methodExecutorAffinity(modules, method);
+    match (in modules[method.ownerModuleIndex].symbols[method.ownerSymbolIndex].typeSignature) {
+      some(owner) => members.push(OverloadMember({
+        moduleIndex: method.ownerModuleIndex,
+        symbolIndex: method.ownerSymbolIndex,
+        line: method.line,
+        column: method.column,
+        display: overloadDisplay(name, owner.methods[method.methodIndex].signature),
+        callable,
+        substitutions: methodOwnerSubstitutions(method),
+      }));
+      none => {}
+    }
+  }
+  const argumentNodes = callArgumentNodes(tree.nodes[callIndex].children);
+  const callKind = methods[0].staticMethod ? "staticMethod" : "method";
+  const chosen = try selectOverloadMember(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+    argumentNodes, bindings, callKind, name, name, methods[0].name, members);
+  return considered[chosen];
+}
+
+// Whether code here may build a value with this constructor.
+function constructorVisible(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in location: ModuleSymbolLocation,
+  in className: String,
+  in declared: ModuleMethodSignature
+): boolean {
+  if (declared.visibility == "private") {
+    const activeOwner = valueBindingType(bindings, "__z_native_owner_type");
+    return activeOwner.byteLength > 0 && equivalentTypes(modules, moduleIndex, activeOwner, className);
+  }
+  if (declared.visibility != "internal") return true;
+  return modules[moduleIndex].packageIdentity.byteLength > 0
+    && modules[moduleIndex].packageIdentity == modules[location.moduleIndex].packageIdentity;
+}
+
+// A constructor as `new className(...)` calls it. `className`'s type
+// arguments bind the class's type parameters; without them, the call infers
+// each.
+function constructorCallable(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in location: ModuleSymbolLocation,
+  in typeSignature: ModuleTypeSignature,
+  in className: String,
+  in declared: ModuleFunctionSignature,
+  inout substitutions: Array<NativeValueBinding>
+): ModuleFunctionSignature {
+  let callable = rebaseModuleFunctionSignature(modules, location.moduleIndex, moduleIndex, declared);
+  for (const constraint of typeSignature.typeParameterConstraints) {
+    callable.typeParameterConstraints.push(ModuleTypeParameterConstraint({
+      parameter: copy constraint.parameter,
+      traitName: rebaseTypeName(modules, location.moduleIndex, moduleIndex, constraint.traitName),
+    }));
+  }
+  match (genericTypeShape(className)) {
+    some(generic) => {
+      let index: usize = 0;
+      while (index < typeSignature.typeParameters.length && index < generic.arguments.length) {
+        addValueBinding(inout substitutions, typeSignature.typeParameters[index], generic.arguments[index]);
+        index = index + 1;
+      }
+      callable.returnType = copy className;
+    }
+    none => {
+      for (const parameter of typeSignature.typeParameters) {
+        callable.typeParameters.push(copy parameter);
+      }
+      callable.returnType = parameterizedTypeName(className, typeSignature.typeParameters);
+    }
+  }
+  return callable;
+}
+
+// The constructor `new C(...)` calls, as its place among the class's.
+function selectConstructor(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in location: ModuleSymbolLocation,
+  in typeSignature: ModuleTypeSignature
+): usize throws ModuleResolveError {
+  // A generic body's own check chose this call's constructor.
+  const recorded = modules[moduleIndex].semanticEvidence.genericOverloadChoices.get(tree.nodes[callIndex].offset);
+  match (in recorded) {
+    some(member) => return member;
+    none => {}
+  }
+  const className = view tree.nodes[callIndex].value;
+  const name = `${modules[location.moduleIndex].symbols[location.symbolIndex].name}.constructor`;
+  let visible = Array<usize>();
+  let members = Array<OverloadMember>();
+  let index: usize = 0;
+  while (index < typeSignature.constructors.length) {
+    const declared = view typeSignature.constructors[index];
+    if (constructorVisible(modules, moduleIndex, bindings, location, className, declared)) {
+      visible.push(index);
+      let substitutions = Array<NativeValueBinding>();
+      const callable = constructorCallable(modules, moduleIndex, location, typeSignature, className,
+        declared.signature, inout substitutions);
+      members.push(OverloadMember({
+        moduleIndex: location.moduleIndex,
+        symbolIndex: location.symbolIndex,
+        line: declared.line,
+        column: declared.column,
+        display: overloadDisplay(name, declared.signature),
+        callable,
+        substitutions,
+      }));
+    }
+    index = index + 1;
+  }
+  // With none visible, the call reports the first as it would a single one.
+  if (visible.length == 0) return 0;
+  if (visible.length == 1) return visible[0];
+  const written = `new ${className}`;
+  const chosen = try selectOverloadMember(module, modules, moduleIndex, arena, tree, callIndex, callIndex,
+    tree.nodes[callIndex].children, bindings, "constructor", name, name, written, members);
+  return visible[chosen];
+}
+
+// A call through a function symbol: local, imported, or foreign (with C++
+// overload selection). None when the callee names no callable symbol.
 function inferCallableSymbolCall(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -7948,12 +8299,16 @@ function inferCallableSymbolCall(
             }
           }
           const substitutions = Array<NativeValueBinding>();
-          const callableSignature = rebaseModuleFunctionSignature(
+          let callableSignature = rebaseModuleFunctionSignature(
             modules,
             location.moduleIndex,
             moduleIndex,
             signature
           );
+          if (modules[location.moduleIndex].symbols[location.symbolIndex].overloaded) {
+            callableSignature.overloadMember = overloadMemberName(
+              modules[location.moduleIndex].symbols[location.symbolIndex]);
+          }
           const argumentNodes = callArgumentNodes(children);
           const callType = try inferSignatureCallType(
             module,
@@ -7982,21 +8337,6 @@ function inferCallableSymbolCall(
               modules[location.moduleIndex].symbols[location.symbolIndex],
               inout evidence
             );
-          }
-          // A call to a member of an overload set names the member by its
-          // emitted name, which lowering and generic instances follow.
-          if (modules[location.moduleIndex].symbols[location.symbolIndex].overloaded) {
-            const memberName = overloadMemberName(modules[location.moduleIndex].symbols[location.symbolIndex]);
-            let resolutionIndex: usize = 0;
-            while (resolutionIndex < evidence.callResolutions.length) {
-              if (
-                evidence.callResolutions[resolutionIndex].offset == tree.nodes[index].offset
-                && evidence.callResolutions[resolutionIndex].kind == "function"
-                && evidence.callResolutions[resolutionIndex].targetModuleIndex == location.moduleIndex
-                && evidence.callResolutions[resolutionIndex].targetSymbolIndex == location.symbolIndex
-              ) evidence.callResolutions[resolutionIndex].targetName = copy memberName;
-              resolutionIndex = resolutionIndex + 1;
-            }
           }
           return Option.some(callType);
         }
@@ -9749,9 +10089,12 @@ function inferSignatureCallType(
       none => {}
     }
   }
+  // A call to a member of an overload set names the member by its emitted
+  // name, which lowering and generic instances follow.
+  const targetName = signature.overloadMember.byteLength > 0 ? copy signature.overloadMember : copy functionName;
   if (omitsDefaults) {
     try recordDefaultArguments(module, modules, tree, callIndex, targetModuleIndex, targetSymbolIndex,
-      callKind, functionName, signature, argumentCount, substitutions, inout evidence);
+      callKind, functionName, targetName, signature, argumentCount, substitutions, inout evidence);
   }
   if (callKind == "value") evidence.valueCalls.add(tree.nodes[callIndex].offset);
   if (callKind != "value") {
@@ -9760,7 +10103,7 @@ function inferSignatureCallType(
       targetModuleIndex,
       targetSymbolIndex,
       callKind,
-      functionName,
+      targetName,
       signature.typeParameters.length
     );
     recordCallResolution(
@@ -9769,7 +10112,7 @@ function inferSignatureCallType(
       targetModuleIndex,
       targetSymbolIndex,
       callKind,
-      functionName,
+      targetName,
       signature,
       callableTypeParameterCount,
       substitutions,
@@ -9809,6 +10152,7 @@ function recordDefaultArguments(
   targetSymbolIndex: usize,
   in callKind: String,
   in functionName: String,
+  in targetName: String,
   in signature: ModuleFunctionSignature,
   argumentCount: usize,
   in substitutions: Array<NativeValueBinding>,
@@ -9832,11 +10176,11 @@ function recordDefaultArguments(
     ownerName = copy declared;
     let dot: usize = 0;
     let index: usize = 0;
-    while (index < functionName.byteLength) {
-      if (functionName.byteAt(index) == 46) dot = index + 1;
+    while (index < targetName.byteLength) {
+      if (targetName.byteAt(index) == 46) dot = index + 1;
       index = index + 1;
     }
-    name = functionName.copyBytes(dot, functionName.byteLength);
+    name = targetName.copyBytes(dot, targetName.byteLength);
   }
   let helpers = Array<String>();
   let types = Array<String>();
@@ -9987,6 +10331,15 @@ function isIntegerConstructionSource(
   return false;
 }
 
+// A callable's function type when it is read as a value.
+function functionValueTypeName(in callable: ModuleFunctionSignature): String {
+  if (callable.executorAffinity != "thread.main") return nativeFunctionTypeName(callable);
+  let value = copy callable;
+  value.threadContract = "thread.main";
+  value.executorAffinity = "";
+  return nativeFunctionTypeName(value);
+}
+
 // The function type of a module function read as a value, named from
 // `moduleIndex`.
 function callableSymbolTypeName(
@@ -9998,17 +10351,13 @@ function callableSymbolTypeName(
     location.symbolIndex
   ].functionSignature) {
     some(signature) => {
-      let callableSignature = rebaseModuleFunctionSignature(
+      const callableSignature = rebaseModuleFunctionSignature(
         modules,
         location.moduleIndex,
         moduleIndex,
         signature
       );
-      if (callableSignature.executorAffinity == "thread.main") {
-        callableSignature.threadContract = "thread.main";
-        callableSignature.executorAffinity = "";
-      }
-      return Option.some(nativeFunctionTypeName(callableSignature));
+      return Option.some(functionValueTypeName(callableSignature));
     }
     none => {}
   }
@@ -10033,28 +10382,12 @@ function inferFunctionValueType(
     some(found) => {
       let location = ModuleSymbolLocation({ moduleIndex: found.moduleIndex, symbolIndex: found.symbolIndex });
       if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
-        location = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, found, spelled);
+        location = try selectFunctionValue(module, modules, moduleIndex, tree, index, bindings, found, spelled);
         evidence.overloadValueChoices.set(offset, location.symbolIndex);
       }
       match (callableSymbolTypeName(modules, moduleIndex, location)) {
         some(callableType) => {
-          match (nativeFunctionSignature(callableType)) {
-            some(signature) => {
-              const requiredExecutor = signature.threadContract
-                == "thread.main"
-                ? "thread.main"
-                : "";
-              try requireMainExecutorContext(
-                module,
-                tree,
-                index,
-                bindings,
-                requiredExecutor,
-                `function value "${spelled}"`
-              );
-            }
-            none => {}
-          }
+          try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType);
           evidence.functionValueReads.add(offset);
           return Option.some(move callableType);
         }
@@ -10064,6 +10397,134 @@ function inferFunctionValueType(
     none => {}
   }
   return Option<String>.none;
+}
+
+// A `@thread(main)` function is read as a value only where it could be called.
+function requireFunctionValueContext(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in spelled: String,
+  in callableType: String
+): void throws ModuleResolveError {
+  match (nativeFunctionSignature(callableType)) {
+    some(signature) => {
+      const requiredExecutor = signature.threadContract == "thread.main" ? "thread.main" : "";
+      try requireMainExecutorContext(module, tree, index, bindings, requiredExecutor, `function value "${spelled}"`);
+    }
+    none => {}
+  }
+}
+
+// `Type.m` read as a value: a static method's function type, with an overload
+// set's member chosen by the expected type. "" when the name before the dot is
+// not a struct or class written in Z.
+function inferStaticMethodValueType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const typeName = typeExpressionName(tree, tree.nodes[index].children[0]);
+  if (typeName.byteLength == 0) return "";
+  const location = match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(found) => found;
+    none => return "";
+  };
+  const owner = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  if (owner.kind != ModuleSymbolKind.structSymbol && owner.kind != ModuleSymbolKind.classSymbol) return "";
+  let declared = Array<ModuleMethodSignature>();
+  let genericOwner = false;
+  let nativeSubclass = false;
+  match (in owner.typeSignature) {
+    some(signature) => {
+      nativeSubclass = signature.foreignKind == "objcSubclass";
+      if (!nativeSubclass && (owner.foreignHeader.byteLength > 0 || signature.foreignKind.byteLength > 0)) return "";
+      declared = copy signature.methods;
+      genericOwner = signature.typeParameters.length > 0;
+    }
+    none => return "";
+  }
+  const name = identifierLookupName(tree.nodes[index].value);
+  const spelled = `${typeName}.${name}`;
+  const line = tree.nodes[index].line;
+  const column = tree.nodes[index].column;
+  const offset = tree.nodes[index].offset;
+  const methods = namedMethodShapes(modules, moduleIndex, typeName, name, true, false);
+  if (methods.length == 0) {
+    const instanceMethods = namedMethodShapes(modules, moduleIndex, typeName, name, false, false);
+    // Its Objective-C superclass may have the member.
+    if (nativeSubclass && instanceMethods.length == 0) return "";
+    let error = resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+      `type ${typeName} has no static member ${name}`, line, column);
+    if (instanceMethods.length > 0) {
+      error.help = `${name} is an instance method; a closure can call it on a value`;
+    }
+    throw error;
+  }
+  // A generic body's own check chose this value's member; an instance of the
+  // body reads the same one.
+  let recorded = declared.length;
+  match (staticMethodValueAt(modules[moduleIndex].semanticEvidence, offset)) {
+    some(value) => recorded = value.methodIndex;
+    none => {}
+  }
+  let places = Array<usize>();
+  let members = Array<OverloadMember>();
+  let position: usize = 0;
+  while (position < methods.length) {
+    const method = view methods[position];
+    if (methodVisible(modules, moduleIndex, tree, index, bindings, method)
+      && (recorded >= declared.length || recorded == method.methodIndex)) {
+      let callable = copy method.signature;
+      callable.executorAffinity = methodExecutorAffinity(modules, method);
+      let shown = copy declared[method.methodIndex].signature;
+      shown.executorAffinity = copy callable.executorAffinity;
+      places.push(position);
+      members.push(OverloadMember({
+        moduleIndex: location.moduleIndex,
+        symbolIndex: location.symbolIndex,
+        line: method.line,
+        column: method.column,
+        display: overloadValueDisplay(modules, location.moduleIndex, `${owner.name}.${name}`, shown),
+        callable,
+        substitutions: Array<NativeValueBinding>(),
+      }));
+    }
+    position = position + 1;
+  }
+  if (members.length == 0) try requireVisibleMethod(module, modules, moduleIndex, tree, index, bindings, methods[0]);
+  // Z has no generic function values, and nothing here says which instance.
+  if (genericOwner
+    || (members.length == 1 && members[0].callable.typeParameters.length > 0)) {
+    const kind = genericOwner ? "a static method of a generic type" : "a generic static method";
+    let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${kind} cannot be read as a function value`, line, column);
+    const base = match (genericTypeShape(typeName)) {
+      some(generic) => copy generic.base;
+      none => copy typeName;
+    };
+    error.help = `a closure can call it, as in (value) => ${base}.${name}(value)`;
+    throw error;
+  }
+  let chosen: usize = 0;
+  if (members.length > 1) {
+    chosen = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, spelled, members);
+  }
+  const callableType = functionValueTypeName(members[chosen].callable);
+  try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType);
+  const method = view methods[places[chosen]];
+  evidence.functionValueReads.add(offset);
+  evidence.staticMethodValues.push(ModuleStaticMethodValue({
+    offset,
+    methodIndex: method.methodIndex,
+    name: method.overloadMember.byteLength > 0 ? copy method.overloadMember : copy name,
+  }));
+  return callableType;
 }
 
 function effectiveCollectionMethodSignature(
@@ -11300,162 +11761,74 @@ function inferExpressionNodeKind(
           in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature
         ) {
           some(typeSignature) => {
-            match (in typeSignature.constructorSignature) {
-              some(signature) => {
-                if (typeSignature.constructorVisibility == "private") {
-                  const activeOwner = valueBindingType(
-                    bindings,
-                    "__z_native_owner_type"
-                  );
-                  if (
-                    activeOwner.byteLength == 0
-                    || !equivalentTypes(
-                      modules,
-                      moduleIndex,
-                      activeOwner,
-                      value
-                    )
-                  ) {
-                    throw resolutionError(
-                      ModuleResolveErrorKind.unknownMember,
-                      module.path,
-                      `constructor for class "${value}" is private`,
-                      node.line,
-                      node.column
-                    );
-                  }
-                }
-                if (
-                  typeSignature.constructorVisibility == "internal"
-                  && (
-                    modules[moduleIndex].packageIdentity.byteLength == 0
-                    || modules[moduleIndex].packageIdentity
-                      != modules[location.moduleIndex].packageIdentity
-                  )
-                ) {
-                  const className = modules[location.moduleIndex].symbols[
-                    location.symbolIndex
-                  ].name.copyBytes(
-                    0,
-                    modules[location.moduleIndex].symbols[
-                      location.symbolIndex
-                    ].name.byteLength
-                  );
-                  throw resolutionError(
-                    ModuleResolveErrorKind.unknownMember,
-                    module.path,
-                    `constructor for class "${className}" is internal to its package`,
-                    node.line,
-                    node.column
-                  );
-                }
-                let substitutions = Array<NativeValueBinding>();
-                let callableSignature = rebaseModuleFunctionSignature(
-                  modules,
-                  location.moduleIndex,
-                  moduleIndex,
-                  signature
-                );
-                for (const constraint of typeSignature.typeParameterConstraints) {
-                  callableSignature.typeParameterConstraints.push(ModuleTypeParameterConstraint({
-                    parameter: constraint.parameter.copyBytes(0, constraint.parameter.byteLength),
-                    traitName: rebaseTypeName(
-                      modules,
-                      location.moduleIndex,
-                      moduleIndex,
-                      constraint.traitName
-                    ),
-                  }));
-                }
-                match (genericTypeShape(value)) {
-                  some(generic) => {
-                    let typeIndex: usize = 0;
-                    while (
-                      typeIndex < typeSignature.typeParameters.length
-                      && typeIndex < generic.arguments.length
-                    ) {
-                      addValueBinding(
-                        inout substitutions,
-                        typeSignature.typeParameters[typeIndex],
-                        generic.arguments[typeIndex]
-                      );
-                      typeIndex = typeIndex + 1;
-                    }
-                    callableSignature.returnType = value.copyBytes(0, value.byteLength);
-                  }
-                  none => {
-                    let typeIndex: usize = 0;
-                    while (typeIndex < typeSignature.typeParameters.length) {
-                      callableSignature.typeParameters.push(
-                        typeSignature.typeParameters[typeIndex].copyBytes(
-                          0,
-                          typeSignature.typeParameters[typeIndex].byteLength
-                        )
-                      );
-                      typeIndex = typeIndex + 1;
-                    }
-                    callableSignature.returnType = parameterizedTypeName(
-                      value,
-                      typeSignature.typeParameters
-                    );
-                  }
-                }
-                const targetName = modules[location.moduleIndex].symbols[
-                  location.symbolIndex
-                ].name.copyBytes(
-                  0,
-                  modules[location.moduleIndex].symbols[
-                    location.symbolIndex
-                  ].name.byteLength
-                );
-                return try inferSignatureCallType(
-                  module,
-                  modules,
-                  moduleIndex,
-                  arena,
-                  tree,
-                  index,
-                  index,
-                  children,
-                  inout bindings,
-                  "",
-                  "",
-                  `${targetName}.constructor`,
-                  callableSignature,
-                  substitutions,
-                  location.moduleIndex,
-                  location.symbolIndex,
-                  "constructor",
-                  inout evidence
-                );
+            if (typeSignature.constructors.length > 0) {
+              const declaredIn = ModuleSymbolLocation({
+                moduleIndex: location.moduleIndex, symbolIndex: location.symbolIndex,
+              });
+              const chosen = try selectConstructor(module, modules, moduleIndex, arena, tree, index, bindings,
+                declaredIn, typeSignature);
+              const constructed = view typeSignature.constructors[chosen];
+              if (constructed.overloaded && bindingsInGenericBody(bindings)) {
+                evidence.genericOverloadChoices.set(node.offset, chosen);
               }
-              none => {
-                if (
-                  children.length != 1
-                  || tree.nodes[children[0]].kind != ExpressionKind.objectExpression
-                ) {
-                  throw resolutionError(
-                    ModuleResolveErrorKind.typeMismatch,
-                    module.path,
-                    "synthesized class initialization requires one object literal",
-                    node.line,
-                    node.column
-                  );
-                }
-                const contextual = try inferContextualObjectExpressionNode(
-                  module,
-                  modules,
-                  moduleIndex,
-                  arena,
-                  tree,
-                  children[0],
-                  value,
-                  inout bindings,
-                  inout evidence
-                );
-                if (contextual.byteLength > 0) return contextual;
+              const className = copy modules[location.moduleIndex].symbols[location.symbolIndex].name;
+              if (!constructorVisible(modules, moduleIndex, bindings, declaredIn, value, constructed)) {
+                const problem = constructed.visibility == "private"
+                  ? `constructor for class "${value}" is private`
+                  : `constructor for class "${className}" is internal to its package`;
+                throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path, problem, node.line, node.column);
               }
+              let substitutions = Array<NativeValueBinding>();
+              let callableSignature = constructorCallable(modules, moduleIndex, declaredIn, typeSignature, value,
+                constructed.signature, inout substitutions);
+              if (constructed.overloaded) {
+                callableSignature.overloadMember = `${className}.${overloadMethodName(constructed)}`;
+              }
+              return try inferSignatureCallType(
+                module,
+                modules,
+                moduleIndex,
+                arena,
+                tree,
+                index,
+                index,
+                children,
+                inout bindings,
+                "",
+                "",
+                `${className}.constructor`,
+                callableSignature,
+                substitutions,
+                location.moduleIndex,
+                location.symbolIndex,
+                "constructor",
+                inout evidence
+              );
             }
+            if (
+              children.length != 1
+              || tree.nodes[children[0]].kind != ExpressionKind.objectExpression
+            ) {
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                "synthesized class initialization requires one object literal",
+                node.line,
+                node.column
+              );
+            }
+            const contextual = try inferContextualObjectExpressionNode(
+              module,
+              modules,
+              moduleIndex,
+              arena,
+              tree,
+              children[0],
+              value,
+              inout bindings,
+              inout evidence
+            );
+            if (contextual.byteLength > 0) return contextual;
           }
           none => {}
         }
@@ -11841,6 +12214,9 @@ function inferExpressionNodeKind(
           );
         }
       }
+      const staticMethod = try inferStaticMethodValueType(module, modules, moduleIndex, tree, index, bindings,
+        inout evidence);
+      if (staticMethod.byteLength > 0) return staticMethod;
       try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
       try requireBareVariantContext(module, modules, moduleIndex, tree, index, memberName, bindings);
       return "";
@@ -17188,7 +17564,7 @@ function inferExpressionNodeKind(
           && tree.nodes[receiverIndex].value == "super"
           && valueBindingType(bindings, "__z_optional_objc_super_offset") == `${tree.nodes[index].offset}`
           && optionalSuperclassWrapper(module, tree, index) < tree.nodes.length;
-        const selectedMethod = optionalSuper
+        let selectedMethod = optionalSuper
           ? methodCallShapeWithOptional(modules, moduleIndex, ownerType, methodName, staticMethod, children.length - 1, tree.nodes[index].labels, true)
           : callableMethodCallShape(
           modules,
@@ -17200,6 +17576,15 @@ function inferExpressionNodeKind(
           children.length - 1,
           tree.nodes[index].labels
         );
+        const overloadedMethods = overloadedMethodShapes(modules, moduleIndex, ownerType, methodName, staticMethod);
+        if (overloadedMethods.length > 0) {
+          const chosen = try selectMethodOverload(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+            bindings, overloadedMethods);
+          if (bindingsInGenericBody(bindings)) {
+            evidence.genericOverloadChoices.set(tree.nodes[index].offset, overloadedMethods[chosen].methodIndex);
+          }
+          selectedMethod = Option.some(copy overloadedMethods[chosen]);
+        }
         match (selectedMethod) {
           some(method) => {
             const selector = view method.objectiveCSelector;
@@ -17214,44 +17599,7 @@ function inferExpressionNodeKind(
                   tree.nodes[index].line, tree.nodes[index].column, 1);
               }
             }
-            if (
-              method.visibility == "private"
-              && !activeOwnerMatchesMethod(modules, moduleIndex, bindings, method)
-            ) {
-              throw resolutionError(
-                ModuleResolveErrorKind.unknownMember,
-                module.path,
-                `method "${method.name}" is private to type "${method.ownerName}"`,
-                tree.nodes[calleeIndex].line,
-                tree.nodes[calleeIndex].column
-              );
-            }
-            if (
-              method.visibility == "internal"
-              && (
-                (
-                  tree.nodes[calleeIndex].syntheticPackageIdentity.byteLength > 0
-                  && tree.nodes[calleeIndex].syntheticPackageIdentity
-                    != modules[method.ownerModuleIndex].packageIdentity
-                )
-                || (
-                  tree.nodes[calleeIndex].syntheticPackageIdentity.byteLength == 0
-                  && (
-                    modules[moduleIndex].packageIdentity.byteLength == 0
-                    || modules[moduleIndex].packageIdentity
-                      != modules[method.ownerModuleIndex].packageIdentity
-                  )
-                )
-              )
-            ) {
-              throw resolutionError(
-                ModuleResolveErrorKind.unknownMember,
-                module.path,
-                `method "${method.name}" is internal to its package`,
-                tree.nodes[calleeIndex].line,
-                tree.nodes[calleeIndex].column
-              );
-            }
+            try requireVisibleMethod(module, modules, moduleIndex, tree, calleeIndex, bindings, method);
             if (
               !method.staticMethod
               && method.ownerTypeParameters.length != method.ownerTypeArguments.length
@@ -17380,29 +17728,8 @@ function inferExpressionNodeKind(
                 tree.nodes[receiverIndex].column
               );
             }
-            let substitutions = Array<NativeValueBinding>();
-            let ownerIndex: usize = 0;
-            while (ownerIndex < method.ownerTypeParameters.length) {
-              if (ownerIndex >= method.ownerTypeArguments.length) break;
-              addValueBinding(
-                inout substitutions,
-                method.ownerTypeParameters[ownerIndex],
-                method.ownerTypeArguments[ownerIndex]
-              );
-              ownerIndex = ownerIndex + 1;
-            }
-            let requiredAffinity = method.signature.executorAffinity.copyBytes(
-              0,
-              method.signature.executorAffinity.byteLength
-            );
-            // An `@thread(any)` method opts out of its type's thread.
-            if (requiredAffinity.byteLength == 0 && method.signature.threadContract != "thread.any") {
-              requiredAffinity = aggregateExecutorAffinity(
-                modules,
-                method.ownerModuleIndex,
-                method.ownerSymbolIndex
-              );
-            }
+            const substitutions = methodOwnerSubstitutions(method);
+            const requiredAffinity = methodExecutorAffinity(modules, method);
             try requireMainExecutor(
               module,
               tree,
@@ -17413,6 +17740,9 @@ function inferExpressionNodeKind(
               true
             );
             let callableSignature = methodCallableSignature(method);
+            if (method.overloadMember.byteLength > 0) {
+              callableSignature.overloadMember = `${method.ownerName}.${method.overloadMember}`;
+            }
             const argumentNodes = callArgumentNodes(children);
             // A block parameter the header declares `_Nullable` takes the
             // literal `null`. A function type has no null, so that argument
@@ -19794,6 +20124,12 @@ function iteratorLoopElementType(
           throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
             `method ${iterableType}.next does not match trait requirement Iterator<${element}>.next`, line, column);
         }
+        const steps = overloadedMethodShapes(modules, moduleIndex, iterableType, "next", false);
+        for (const method of steps) {
+          if (method.signature.parameterTypes.length == 0 && method.signature.typeParameters.length == 0) {
+            evidence.overloadedIteratorSteps.add(arena.nodes[index].offset);
+          }
+        }
         const stored = expressionStorageRootName(tree, tree.root);
         if (stored.byteLength == 0) {
           if (arena.nodes[index].mutableBinding) {
@@ -20609,13 +20945,10 @@ export function checkGenericAggregateInstance(
   in arguments: Array<String>
 ): ModuleSemanticEvidence throws ModuleResolveError {
   let evidence = emptySemanticEvidence();
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => {
-      const instance = substituteConstructorDeclaration(initializer, parameters, arguments);
-      try inferAggregateConstructor(module, modules, moduleIndex, aggregate, instance, ownerType,
-        Array<TypeParameter>(), inout evidence);
-    }
-    none => {}
+  for (const initializer of aggregate.constructors) {
+    const instance = substituteConstructorDeclaration(initializer, parameters, arguments);
+    try inferAggregateConstructor(module, modules, moduleIndex, aggregate, instance, ownerType,
+      Array<TypeParameter>(), inout evidence);
   }
   match (in aggregate.deinitializer) {
     some(deinitializer) => {
@@ -21128,7 +21461,9 @@ function requireOptimizationMarkRules(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `a raw native body cannot be ${mark}; it has no Z body to place`, line, column);
   }
-  if (mark != "inline") return;
+  // An overload-set member may call another by the name they share
+  // (rejectInlineMemberSelfCall).
+  if (mark != "inline" || declaration.overloaded) return;
   for (const statement of declaration.body.nodes) {
     try rejectInlineSelfCall(module, declaration, method, statement.expression);
     try rejectInlineSelfCall(module, declaration, method, statement.secondExpression);
@@ -21169,9 +21504,32 @@ function rejectInlineSelfCall(
   }
 }
 
+// The same rule for a member of an overload set, whose own calls, from
+// `firstCall` on, say which member they chose.
+function rejectInlineMemberSelfCall(
+  in module: ParsedModule,
+  moduleIndex: usize,
+  in declaration: FunctionDeclaration,
+  in targetName: String,
+  in evidence: ModuleSemanticEvidence,
+  firstCall: usize
+): void throws ModuleResolveError {
+  if (declaration.optimization != "inline" || !declaration.overloaded) return;
+  let index = firstCall;
+  while (index < evidence.callResolutions.length) {
+    const call = view evidence.callResolutions[index];
+    if (call.targetModuleIndex == moduleIndex && call.targetName == targetName) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `inline function "${declaration.name}" cannot call itself`, call.line, call.column);
+    }
+    index = index + 1;
+  }
+}
+
 // Stage 0's rule: a struct or class names each field and method once, a
 // trait each method, and an enum each variant. Without it, member lookup
-// finds two candidates and reports the member as missing.
+// finds two candidates and reports the member as missing. The members of an
+// overload set share a name, and so do its constructors.
 function rejectDuplicateMembers(in module: ParsedModule): void throws ModuleResolveError {
   for (const aggregate of module.program.aggregates) {
     const kindName = aggregate.kind == DeclarationKind.classDeclaration ? "class" : "struct";
@@ -21183,12 +21541,34 @@ function rejectDuplicateMembers(in module: ParsedModule): void throws ModuleReso
       }
       names.push(copy field.name);
     }
+    let methodIndex: usize = 0;
     for (const method of aggregate.methods) {
       for (const name of names) {
         if (name == method.name) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
           `duplicate member "${method.name}" in ${kindName} "${aggregate.name}"`, method.line, method.column);
       }
-      names.push(copy method.name);
+      let earlier: usize = 0;
+      while (earlier < methodIndex) {
+        const other = view aggregate.methods[earlier];
+        earlier = earlier + 1;
+        if (other.name != method.name || (other.overloaded && method.overloaded)) continue;
+        let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `duplicate member "${method.name}" in ${kindName} "${aggregate.name}"`, method.line, method.column);
+        error.help = "mark each with `overload` to declare several methods with one name";
+        throw error;
+      }
+      methodIndex = methodIndex + 1;
+    }
+    let constructorIndex: usize = 1;
+    while (constructorIndex < aggregate.constructors.length) {
+      const initializer = view aggregate.constructors[constructorIndex];
+      if (!initializer.overloaded || !aggregate.constructors[0].overloaded) {
+        let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `${aggregate.name} cannot declare more than one constructor`, initializer.line, initializer.column);
+        error.help = "mark each with `overload` to declare several constructors";
+        throw error;
+      }
+      constructorIndex = constructorIndex + 1;
     }
   }
   for (const declaration of module.program.traits) {
@@ -21231,9 +21611,8 @@ function validateExpressionTypesAndLocals(
         }
       }
       // A field other code cannot name has to be set by code the class owns.
-      match (in aggregate.constructorDeclaration) {
-        some(_) => {}
-        none => for (const field of aggregate.fields) {
+      if (aggregate.constructors.length == 0) {
+        for (const field of aggregate.fields) {
           if (field.visibility == Visibility.publicVisibility) continue;
           const visibility = field.visibility == Visibility.privateVisibility ? "private" : "internal";
           throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
@@ -21263,9 +21642,8 @@ function validateExpressionTypesAndLocals(
     try inferParameterDefaults(module, modules, moduleIndex, declaration, "", noTypeParameters, inout evidence);
   }
   for (const aggregate of module.program.aggregates) {
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => try rejectParameterDefaults(module, initializer.parameters, "a constructor");
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      try rejectParameterDefaults(module, initializer.parameters, "a constructor");
     }
     for (const method of aggregate.methods) {
       try inferParameterDefaults(module, modules, moduleIndex, method, aggregate.executorAffinity,
@@ -21279,6 +21657,7 @@ function validateExpressionTypesAndLocals(
   }
   for (const declaration of module.program.functions) {
     try requireOptimizationMarkRules(module, declaration, false);
+    const firstCall = evidence.callResolutions.length;
     try inferFunctionExpressions(
       module,
       modules,
@@ -21289,6 +21668,11 @@ function validateExpressionTypesAndLocals(
       noTypeParameters,
       inout evidence
     );
+    const symbolIndex = functionSymbolIndexAt(modules[moduleIndex], declaration.name, declaration.offset);
+    if (symbolIndex < modules[moduleIndex].symbols.length) {
+      const memberName = overloadMemberName(modules[moduleIndex].symbols[symbolIndex]);
+      try rejectInlineMemberSelfCall(module, moduleIndex, declaration, memberName, evidence, firstCall);
+    }
     try requireDispatchLoopRules(module, modules, moduleIndex, declaration, evidence);
   }
   for (const aggregate of module.program.aggregates) {
@@ -21300,13 +21684,13 @@ function validateExpressionTypesAndLocals(
       try inferFieldDefault(module, modules, moduleIndex, defaultAffinity, aggregate.typeParameters,
         field, inout evidence);
     }
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
+    for (const initializer of aggregate.constructors) {
+      try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
         aggregate.name, aggregate.typeParameters, inout evidence);
-      none => {}
     }
     for (const method of aggregate.methods) {
       try requireOptimizationMarkRules(module, method, true);
+      const firstCall = evidence.callResolutions.length;
       try inferFunctionExpressions(
         module,
         modules,
@@ -21317,6 +21701,8 @@ function validateExpressionTypesAndLocals(
         aggregate.typeParameters,
         inout evidence
       );
+      const memberName = `${aggregate.name}.${declaredMethodName(modules[moduleIndex], aggregate.name, method)}`;
+      try rejectInlineMemberSelfCall(module, moduleIndex, method, memberName, evidence, firstCall);
       try requireDispatchLoopRules(module, modules, moduleIndex, method, evidence);
     }
     match (in aggregate.deinitializer) {
@@ -21345,37 +21731,34 @@ export function validateNativeObjCSubclassBodyTypes(
       validatedTypes = true;
     }
     try resolveAggregateNames(module, modules[moduleIndex].symbols, aggregate);
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let bindings = functionValueBindings(initializer.parameters);
-        addValueBinding(inout bindings, "__z_native_function_name", "constructor");
-        addValueBinding(inout bindings, "__z_native_return_type", "void");
-        addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
-        addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
-        addValueBinding(inout bindings, "__z_native_objc_subclass_base", base);
-        addBorrowedValueBinding(inout bindings, "this", aggregate.name, true);
-        let fieldIndex: usize = 0;
-        while (fieldIndex < aggregate.fields.length && fieldIndex + 1 < initializer.body.roots.length) {
-          const assignment = view initializer.body.nodes[initializer.body.roots[fieldIndex + 1]];
-          addValueBinding(inout bindings, `__z_native_field_init_${assignment.offset}`, "true");
-          fieldIndex = fieldIndex + 1;
-        }
-        addBorrowedValueBinding(inout bindings, "super", base, false);
-        const alias = localClassAliasIdentity(initializer.offset);
-        setValueBindingClassAlias(inout bindings, "this", alias);
-        setValueBindingClassAlias(inout bindings, "super", alias);
-        const first = view initializer.body.nodes[initializer.body.roots[0]];
-        match (in first.expression) {
-          some(expression) => match (in expression.tree) {
-            some(tree) => addValueBinding(inout bindings, "__z_native_objc_initializer_offset", `${tree.nodes[tree.root].offset}`);
-            none => {}
-          }
+    for (const initializer of aggregate.constructors) {
+      let bindings = functionValueBindings(initializer.parameters);
+      addValueBinding(inout bindings, "__z_native_function_name", "constructor");
+      addValueBinding(inout bindings, "__z_native_return_type", "void");
+      addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
+      addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
+      addValueBinding(inout bindings, "__z_native_objc_subclass_base", base);
+      addBorrowedValueBinding(inout bindings, "this", aggregate.name, true);
+      let fieldIndex: usize = 0;
+      while (fieldIndex < aggregate.fields.length && fieldIndex + 1 < initializer.body.roots.length) {
+        const assignment = view initializer.body.nodes[initializer.body.roots[fieldIndex + 1]];
+        addValueBinding(inout bindings, `__z_native_field_init_${assignment.offset}`, "true");
+        fieldIndex = fieldIndex + 1;
+      }
+      addBorrowedValueBinding(inout bindings, "super", base, false);
+      const alias = localClassAliasIdentity(initializer.offset);
+      setValueBindingClassAlias(inout bindings, "this", alias);
+      setValueBindingClassAlias(inout bindings, "super", alias);
+      const first = view initializer.body.nodes[initializer.body.roots[0]];
+      match (in first.expression) {
+        some(expression) => match (in expression.tree) {
+          some(tree) => addValueBinding(inout bindings, "__z_native_objc_initializer_offset", `${tree.nodes[tree.root].offset}`);
           none => {}
         }
-        try inferStatementSequence(module, modules, moduleIndex, initializer.body,
-          initializer.body.roots, inout bindings, inout evidence, "void");
+        none => {}
       }
-      none => {}
+      try inferStatementSequence(module, modules, moduleIndex, initializer.body,
+        initializer.body.roots, inout bindings, inout evidence, "void");
     }
     for (const method of aggregate.methods) {
       try inferFunctionExpressions(module, modules, moduleIndex, method,
@@ -21495,9 +21878,8 @@ function validateNativeCLayouts(
       if (aggregate.implementedTraits.length > 0) {
         throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot implement traits in the first ABI tier", aggregate.line, aggregate.column);
       }
-      match (in aggregate.constructorDeclaration) {
-        some(_) => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot declare a constructor in the first ABI tier", aggregate.line, aggregate.column);
-        none => {}
+      if (aggregate.constructors.length > 0) {
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot declare a constructor in the first ABI tier", aggregate.line, aggregate.column);
       }
       match (in aggregate.deinitializer) {
         some(_) => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot declare `deinit`", aggregate.line, aggregate.column);
@@ -21759,29 +22141,36 @@ export function resolveParsedModules(
   );
 }
 
-// A requirement awaited through a trait value in any module marks each method
-// that implements it, in its own module: those methods run in their general
-// frames, which the vtable starts.
-function markTraitDispatchedMethods(in parsed: Array<ParsedModule>, inout modules: Array<ResolvedModule>): void {
+// Marks, in its own module, each overload-set member that satisfies a trait's
+// requirement, which a trait value's vtable then calls. A requirement awaited
+// through a trait value in any module also marks each method that implements
+// it: those methods run in their general frames, which the vtable starts.
+function markTraitMethods(in parsed: Array<ParsedModule>, inout modules: Array<ResolvedModule>): void {
   let dispatches = Array<String>();
   for (const module of modules) {
     for (const dispatch of module.semanticEvidence.traitAsyncDispatches) {
       dispatches.push(copy dispatch);
     }
   }
-  if (dispatches.length == 0) return;
   let moduleIndex: usize = 0;
   while (moduleIndex < parsed.length && moduleIndex < modules.length) {
     let methods = Array<String>();
+    let members = Array<String>();
     for (const aggregate of parsed[moduleIndex].program.aggregates) {
       for (const method of aggregate.methods) {
-        if (!method.asynchronous || method.staticMethod) continue;
+        if (method.staticMethod || (!method.overloaded && (!method.asynchronous || dispatches.length == 0))) continue;
+        const ownedName = `${aggregate.name}.${declaredMethodName(modules[moduleIndex], aggregate.name, method)}`;
         for (const implemented of aggregate.implementedTraits) {
           match (typeSymbolLocation(modules, moduleIndex, implemented.name)) {
             some(location) => {
-              const key = `${location.moduleIndex}:${location.symbolIndex}:${method.name}`;
+              const traitKey = `${location.moduleIndex}:${location.symbolIndex}`;
+              if (method.overloaded) {
+                if (!memberSatisfiesTrait(modules, moduleIndex, aggregate.name, method, traitKey)) continue;
+                members.push(copy ownedName);
+              }
+              const key = `${traitKey}:${method.name}`;
               for (const dispatch of dispatches) {
-                if (dispatch == key) methods.push(`${aggregate.name}.${method.name}`);
+                if (method.asynchronous && dispatch == key) methods.push(copy ownedName);
               }
             }
             none => {}
@@ -21790,8 +22179,31 @@ function markTraitDispatchedMethods(in parsed: Array<ParsedModule>, inout module
       }
     }
     modules[moduleIndex].semanticEvidence.traitDispatchedMethods = move methods;
+    modules[moduleIndex].semanticEvidence.overloadedTraitMethods = move members;
     moduleIndex = moduleIndex + 1;
   }
+}
+
+function memberSatisfiesTrait(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in ownerName: String,
+  in method: FunctionDeclaration,
+  in traitKey: String
+): boolean {
+  const ownerIndex = moduleSymbolIndex(modules[moduleIndex], ownerName);
+  if (ownerIndex >= modules[moduleIndex].symbols.length) return false;
+  const satisfying = traitRequirementMethods(modules, moduleIndex, ownerIndex, traitKey, method.name);
+  return match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
+    some(owner) => {
+      let found = false;
+      for (const index of satisfying) {
+        if (owner.methods[index].offset == method.offset) found = true;
+      }
+      select found;
+    }
+    none => false;
+  };
 }
 
 export function resolveParsedModulesWithForeignContracts(
@@ -21828,7 +22240,7 @@ export function resolveParsedModulesWithForeignContracts(
     modules[index].semanticEvidence = try validateExpressionTypesAndLocals(parsed[index], modules, index);
     index = index + 1;
   }
-  markTraitDispatchedMethods(parsed, inout modules);
+  markTraitMethods(parsed, inout modules);
 
   try validateNativeObjCSubclassRawAccess(parsed, modules);
   const dependencyOrder = try resolveModuleOrder(parsed, modules, entry);

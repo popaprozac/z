@@ -256,7 +256,7 @@ export struct FunctionDeclaration {
   asynchronous: boolean;
   staticMethod: boolean;
   overrideMethod: boolean = false;
-  // `overload function`: one member of the module's set of this name.
+  // `overload function`: one member of its module's or type's set of this name.
   overloaded: boolean = false;
   // `inline` (inlined into every caller) or `cold` (kept out of line, placed
   // apart, optimized for size), with the mark's position for diagnostics.
@@ -305,6 +305,10 @@ export struct FieldDeclaration {
 }
 
 export struct ConstructorDeclaration {
+  // Lowering gives a member of an overload set its emitted name here.
+  name: String = "constructor";
+  // `overload constructor`: one member of the class's set.
+  overloaded: boolean = false;
   visibility: Visibility;
   parameters: Array<Parameter>;
   errorType: Option<TypeReference>;
@@ -333,7 +337,8 @@ export struct AggregateDeclaration {
   executorAffinity: String;
   implementedTraits: Array<TypeReference>;
   fields: Array<FieldDeclaration>;
-  constructorDeclaration: Option<ConstructorDeclaration>;
+  // More than one only when each is marked `overload`.
+  constructors: Array<ConstructorDeclaration>;
   methods: Array<FunctionDeclaration>;
   deinitializer: Option<DeinitDeclaration>;
   offset: usize;
@@ -619,9 +624,17 @@ function misplacedOverloadMarkAt(in tokens: Array<Token>, index: usize): boolean
     || next == TokenKind.constKeyword;
 }
 
-function rejectMemberOverloadMark(in tokens: Array<Token>, current: usize): void throws ParserError {
-  if (overloadMarkAt(tokens, current)) throw fail(tokens[current],
-    "`overload` applies to module functions; methods, static methods, and constructors cannot be overloaded");
+// `overload` follows a member's visibility and comes before every other word.
+function rejectEarlyOverloadMark(in tokens: Array<Token>, current: usize): void throws ParserError {
+  if (current + 1 >= tokens.length || tokens[current].kind != TokenKind.identifier
+    || tokens[current].text != "overload") return;
+  const next = tokens[current + 1].kind;
+  if (next != TokenKind.publicKeyword && next != TokenKind.internalKeyword && next != TokenKind.privateKeyword) return;
+  throw fail(tokens[current], `\`overload\` must come after \`${tokens[current + 1].text}\``);
+}
+
+function rejectLateOverloadMark(in tokens: Array<Token>, current: usize, in earlier: String): void throws ParserError {
+  if (overloadMarkAt(tokens, current)) throw fail(tokens[current], `\`overload\` must come before \`${earlier}\``);
 }
 
 // `@thread(main)` or `@thread(any)` before a declaration or a function type.
@@ -3822,13 +3835,13 @@ function parseAggregateDeclaration(
 
   let fields = Array<FieldDeclaration>();
   let methods = Array<FunctionDeclaration>();
-  let initializer = Option<ConstructorDeclaration>.none;
+  let constructors = Array<ConstructorDeclaration>();
   let deinitializer = Option<DeinitDeclaration>.none;
-  let hasConstructor = false;
   let hasDeinitializer = false;
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
     const memberAttributes = try parseAttributes(tokens, inout current);
     try rejectNonThreadAttributes(memberAttributes, "a class, struct, or trait member");
+    try rejectEarlyOverloadMark(tokens, current);
     let visibility = Visibility.publicVisibility;
     let visibilitySpecified = false;
     let visibilityText = "";
@@ -3847,14 +3860,14 @@ function parseAggregateDeclaration(
       visibilitySpecified = true;
       visibilityText = "private";
     }
-    try rejectMemberOverloadMark(tokens, current);
+    const overloadMark = takeOverloadMark(tokens, inout current);
+    const overloaded = overloadMark.text.byteLength > 0;
     if (tokens[current].kind == TokenKind.constructorKeyword) {
       try rejectThreadAttribute(memberAttributes.thread, "a constructor; the type's attribute decides where it runs");
       try rejectCondition(memberAttributes, "a constructor; choose platform code inside it with `if comptime`");
-      if (hasConstructor) throw fail(tokens[current], `${name.text} cannot declare more than one constructor`);
-      const parsed = try parseConstructor(tokens, inout current, name.text, visibility);
-      initializer = Option.some(parsed);
-      hasConstructor = true;
+      let parsed = try parseConstructor(tokens, inout current, name.text, visibility);
+      parsed.overloaded = overloaded;
+      constructors.push(parsed);
       continue;
     }
     if (tokens[current].kind == TokenKind.deinitKeyword) {
@@ -3896,9 +3909,9 @@ function parseAggregateDeclaration(
       current = current + 1;
       isOverride = true;
     }
-    try rejectMemberOverloadMark(tokens, current);
+    if (isOverride) try rejectLateOverloadMark(tokens, current, "override");
     const isStatic = takeIf(tokens, inout current, TokenKind.staticKeyword);
-    try rejectMemberOverloadMark(tokens, current);
+    if (isStatic) try rejectLateOverloadMark(tokens, current, "static");
     const optimization = try takeOptimizationMark(tokens, inout current);
     const asynchronous = takeIf(tokens, inout current, TokenKind.asyncKeyword);
     if (tokens[current].kind == TokenKind.functionKeyword) {
@@ -3907,6 +3920,7 @@ function parseAggregateDeclaration(
       applyFunctionThread(inout method, memberAttributes.thread, false);
       method.condition = copy memberAttributes.conditionExpression;
       method.overrideMethod = isOverride;
+      method.overloaded = overloaded;
       applyOptimizationMark(inout method, optimization);
       methods.push(method);
       continue;
@@ -3999,7 +4013,7 @@ function parseAggregateDeclaration(
     executorAffinity: "",
     implementedTraits,
     fields,
-    constructorDeclaration: initializer,
+    constructors,
     methods,
     deinitializer,
     offset: start.offset,
@@ -4980,31 +4994,28 @@ export function aggregateShapeText(in declaration: AggregateDeclaration): String
     }
     output.append(";");
   }
-  match (in declaration.constructorDeclaration) {
-    some(initializer) => {
-      output.append(" ");
-      output.append(visibilityName(initializer.visibility));
-      output.append("constructor(");
-      let firstParameter = true;
-      for (const parameter of initializer.parameters) {
-        if (!firstParameter) output.append(", ");
-        firstParameter = false;
-        output.append(parameterModeName(parameter.mode));
-        output.append(parameter.name);
-        output.append(": ");
-        output.append(parameter.type.name);
-      }
-      output.append(")");
-      match (in initializer.errorType) {
-        some(error) => {
-          output.append(" throws ");
-          output.append(error.name);
-        }
-        none => {}
-      }
-      output.append(";");
+  for (const initializer of declaration.constructors) {
+    output.append(" ");
+    output.append(visibilityName(initializer.visibility));
+    output.append("constructor(");
+    let firstParameter = true;
+    for (const parameter of initializer.parameters) {
+      if (!firstParameter) output.append(", ");
+      firstParameter = false;
+      output.append(parameterModeName(parameter.mode));
+      output.append(parameter.name);
+      output.append(": ");
+      output.append(parameter.type.name);
     }
-    none => {}
+    output.append(")");
+    match (in initializer.errorType) {
+      some(error) => {
+        output.append(" throws ");
+        output.append(error.name);
+      }
+      none => {}
+    }
+    output.append(";");
   }
   for (const method of declaration.methods) {
     output.append(" ");

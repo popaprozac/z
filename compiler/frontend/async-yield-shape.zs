@@ -2,7 +2,7 @@
 // This is an implementation boundary, not a second set of ownership rules.
 import {
   ExpressionKind, ExpressionNode, ExpressionTree, FunctionDeclaration, ObjectBinding, ParameterMode, Program,
-  ConstructorDeclaration, ExpressionSyntax, Statement, StatementArena, StatementKind, TypeReference,
+  ExpressionSyntax, Statement, StatementArena, StatementKind, TypeReference,
 } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import { ModuleClosureCaptures } from "./semantic-model.zs";
@@ -853,22 +853,14 @@ export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
         }
         methodIndex = methodIndex + 1;
       }
-      let blocked = Option<ConstructorDeclaration>.none;
-      match (in modules[moduleIndex].program.aggregates[index].constructorDeclaration) {
-        some(initializer) => {
-          if (arenaHasPlacingWorker(initializer.body, threadNames)) {
-            let replaced = copy initializer;
-            let body = copy replaced.body;
-            blockPlacingWorkerExpressions(inout body, threadNames);
-            replaced.body = body;
-            blocked = Option.some(replaced);
-          }
+      let constructorIndex: usize = 0;
+      while (constructorIndex < modules[moduleIndex].program.aggregates[index].constructors.length) {
+        if (arenaHasPlacingWorker(modules[moduleIndex].program.aggregates[index].constructors[constructorIndex].body, threadNames)) {
+          let body = copy modules[moduleIndex].program.aggregates[index].constructors[constructorIndex].body;
+          blockPlacingWorkerExpressions(inout body, threadNames);
+          modules[moduleIndex].program.aggregates[index].constructors[constructorIndex].body = body;
         }
-        none => {}
-      }
-      match (blocked) {
-        some(initializer) => modules[moduleIndex].program.aggregates[index].constructorDeclaration = Option.some(initializer);
-        none => {}
+        constructorIndex = constructorIndex + 1;
       }
       index = index + 1;
     }

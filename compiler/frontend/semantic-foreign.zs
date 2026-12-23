@@ -561,6 +561,7 @@ function objcInterfaceTypeSignature(
     customDeinit: true,
     customConstructor: false,
     constructorSignature: Option<ModuleFunctionSignature>.none,
+    constructors: Array<ModuleMethodSignature>(),
     foreignKind: "objcInterface",
     foreignLayout: "reference",
     foreignNativeName: interface_.nativeName.copyBytes(
@@ -637,6 +638,7 @@ function objcProtocolTypeSignature(
     customDeinit: false,
     customConstructor: false,
     constructorSignature: Option<ModuleFunctionSignature>.none,
+    constructors: Array<ModuleMethodSignature>(),
     foreignKind: "objcProtocol",
     foreignLayout: "protocol",
     foreignNativeName: protocol.nativeName.copyBytes(
@@ -1327,6 +1329,7 @@ function foreignTypeSignature(
     customDeinit: type.resourceRelease.byteLength > 0,
     customConstructor: type.resourceRelease.byteLength > 0,
     constructorSignature: Option<ModuleFunctionSignature>.none,
+    constructors: Array<ModuleMethodSignature>(),
     foreignKind: type.layout == "union"
       ? "union"
       : type.viewOnly

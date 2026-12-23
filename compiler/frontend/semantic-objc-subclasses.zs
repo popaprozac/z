@@ -381,36 +381,38 @@ function firstSuperclassCall(
   in module: ParsedModule, in aggregate: AggregateDeclaration
 ): ExpressionTree throws ModuleResolveError {
   const message = "a native subclass constructor must begin with exactly one `super.init...(...)` call";
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => {
-      if (initializer.body.roots.length > 0) {
-        const first = view initializer.body.nodes[initializer.body.roots[0]];
-        if (first.kind == StatementKind.expressionStatement) {
-          match (in first.expression) {
-            some(expression) => match (in expression.tree) {
-              some(tree) => {
-                const call = view tree.nodes[tree.root];
-                if (call.kind == ExpressionKind.callExpression && call.children.length > 0) {
-                  const callee = view tree.nodes[call.children[0]];
-                  if (callee.kind == ExpressionKind.memberExpression && callee.children.length == 1) {
-                    const receiver = view tree.nodes[callee.children[0]];
-                    if (receiver.kind == ExpressionKind.identifierExpression && receiver.value == "super") return copy tree;
-                  }
+  // Its one Objective-C initializer builds every instance.
+  if (aggregate.constructors.length > 1) throw subclassError(module,
+    "a class that extends an Objective-C class declares one constructor; it cannot be overloaded",
+    aggregate.constructors[1].line, aggregate.constructors[1].column);
+  for (const initializer of aggregate.constructors) {
+    if (initializer.body.roots.length > 0) {
+      const first = view initializer.body.nodes[initializer.body.roots[0]];
+      if (first.kind == StatementKind.expressionStatement) {
+        match (in first.expression) {
+          some(expression) => match (in expression.tree) {
+            some(tree) => {
+              const call = view tree.nodes[tree.root];
+              if (call.kind == ExpressionKind.callExpression && call.children.length > 0) {
+                const callee = view tree.nodes[call.children[0]];
+                if (callee.kind == ExpressionKind.memberExpression && callee.children.length == 1) {
+                  const receiver = view tree.nodes[callee.children[0]];
+                  if (receiver.kind == ExpressionKind.identifierExpression && receiver.value == "super") return copy tree;
                 }
               }
-              none => {}
             }
             none => {}
           }
+          none => {}
         }
-        throw subclassError(module, message, first.line, first.column);
       }
-      throw subclassError(module, message, initializer.line, initializer.column);
+      throw subclassError(module, message, first.line, first.column);
     }
-    none => throw subclassError(module,
-      "a native subclass requires an explicit constructor and superclass initializer",
-      aggregate.line, aggregate.column);
+    throw subclassError(module, message, initializer.line, initializer.column);
   }
+  throw subclassError(module,
+    "a native subclass requires an explicit constructor and superclass initializer",
+    aggregate.line, aggregate.column);
 }
 
 function validateSuperclassCallContract(
@@ -494,23 +496,20 @@ function validateNativeObjCSubclassDeclaration(
     "native subclass protocol and trait conformance is not supported in the first tier",
     aggregate.line, aggregate.column);
   const initializer = try firstSuperclassCall(module, aggregate);
-  match (in aggregate.constructorDeclaration) {
-    some(declaration) => {
-      match (in declaration.errorType) {
-        some(_) => throw subclassError(module,
-          "fallible native subclass construction is not supported in the first tier", declaration.line, declaration.column);
-        none => {}
-      }
-      for (const parameter of declaration.parameters) {
-        const objectABI = nativeObjCStoredObjectABI(modules, moduleIndex, parameter.type.name);
-        if (parameter.mode != ParameterMode.value
-          || (!plainNativeValue(modules, moduleIndex, parameter.type.name)
-            && objectABI.byteLength == 0)) throw subclassError(module,
-          "native subclass constructor parameters must be scalar, plain native value, or imported Objective-C reference values",
-          parameter.line, parameter.column);
-      }
+  for (const declaration of aggregate.constructors) {
+    match (in declaration.errorType) {
+      some(_) => throw subclassError(module,
+        "fallible native subclass construction is not supported in the first tier", declaration.line, declaration.column);
+      none => {}
     }
-    none => {}
+    for (const parameter of declaration.parameters) {
+      const objectABI = nativeObjCStoredObjectABI(modules, moduleIndex, parameter.type.name);
+      if (parameter.mode != ParameterMode.value
+        || (!plainNativeValue(modules, moduleIndex, parameter.type.name)
+          && objectABI.byteLength == 0)) throw subclassError(module,
+        "native subclass constructor parameters must be scalar, plain native value, or imported Objective-C reference values",
+        parameter.line, parameter.column);
+    }
   }
   let selectors = Array<String>();
   for (const method of aggregate.methods) {
@@ -664,6 +663,10 @@ export function prepareNativeObjCSubclassTypes(
           inherited = true;
           let method = copy native;
           method.name = copy sourceMethods[methodIndex].name;
+          method.overloaded = sourceMethods[methodIndex].overloaded;
+          method.offset = sourceMethods[methodIndex].offset;
+          method.line = sourceMethods[methodIndex].line;
+          method.column = sourceMethods[methodIndex].column;
           method.receiverMode = copy sourceMethods[methodIndex].receiverMode;
           method.signature = copy sourceMethods[methodIndex].signature;
           method.objectiveCImplementationSelector = copy selector;
@@ -678,7 +681,7 @@ export function prepareNativeObjCSubclassTypes(
           method.objectiveCNativeResultType = copy method.signature.returnType;
           method.objectiveCParameterNativeTypes = Array<String>();
           for (const sourceMethod of aggregate.methods) {
-            if (sourceMethod.name != method.name) continue;
+            if (sourceMethod.offset != method.offset) continue;
             for (const parameter of sourceMethod.parameters) {
               method.objectiveCParameterNativeTypes.push(try newEntryABI(module, modules, moduleIndex,
                 parameter.type.name, false, parameter.line, parameter.column));
@@ -704,6 +707,7 @@ export function prepareNativeObjCSubclassTypes(
         customConstructor: signature.customConstructor,
         constructorVisibility: copy signature.constructorVisibility,
         constructorSignature: copy signature.constructorSignature,
+        constructors: copy signature.constructors,
         foreignKind: "objcSubclass",
         foreignLayout: "reference",
         foreignNativeName: `ZNative_${moduleIndex}_${aggregate.name}`,

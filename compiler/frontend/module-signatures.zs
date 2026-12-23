@@ -979,6 +979,10 @@ export function programTypeSignature(
           visibility: visibilityName(method.visibility),
           receiverMode: receiverModeName(method.receiverMode),
           signature: functionDeclarationSignature(program, method),
+          overloaded: method.overloaded,
+          offset: method.offset,
+          line: method.line,
+          column: method.column,
           objectiveCImplementationSelector: method.objectiveCSelector.copyBytes(
             0,
             method.objectiveCSelector.byteLength
@@ -994,19 +998,31 @@ export function programTypeSignature(
         }
         none => {}
       }
-      let customConstructor = false;
+      // A native subclass's one constructor is its Objective-C initializer,
+      // which has no set to join.
+      const nativeSubclass = match (in aggregate.nativeBase) {
+        some(_) => true;
+        none => false;
+      };
       let constructorVisibility = "public";
       let constructorSignature = Option<ModuleFunctionSignature>.none;
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          customConstructor = true;
+      let constructors = Array<ModuleMethodSignature>();
+      for (const initializer of aggregate.constructors) {
+        if (constructors.length == 0) {
           constructorVisibility = visibilityName(initializer.visibility);
-          constructorSignature = Option.some(constructorDeclarationSignature(
-            aggregate.name,
-            initializer
-          ));
+          constructorSignature = Option.some(constructorDeclarationSignature(aggregate.name, initializer));
         }
-        none => {}
+        constructors.push(ModuleMethodSignature({
+          name: "constructor",
+          staticMethod: true,
+          visibility: visibilityName(initializer.visibility),
+          receiverMode: "",
+          signature: constructorDeclarationSignature(aggregate.name, initializer),
+          overloaded: initializer.overloaded && !nativeSubclass,
+          offset: initializer.offset,
+          line: initializer.line,
+          column: initializer.column,
+        }));
       }
       return Option.some(new ModuleTypeSignature({
         nativeCName: aggregate.nativeCLayout
@@ -1022,9 +1038,10 @@ export function programTypeSignature(
         variants: Array<ModuleVariantSignature>(),
         customDeinit,
         deinitThreadAny,
-        customConstructor,
+        customConstructor: constructors.length > 0,
         constructorVisibility,
         constructorSignature,
+        constructors,
         foreignKind: "",
         foreignLayout: "",
         foreignNativeName: "",
@@ -1088,6 +1105,7 @@ export function programTypeSignature(
         customDeinit: false,
         customConstructor: false,
         constructorSignature: Option<ModuleFunctionSignature>.none,
+        constructors: Array<ModuleMethodSignature>(),
         foreignKind: "",
         foreignLayout: "",
         foreignNativeName: "",
@@ -1150,6 +1168,7 @@ export function programTypeSignature(
         customDeinit: false,
         customConstructor: false,
         constructorSignature: Option<ModuleFunctionSignature>.none,
+        constructors: Array<ModuleMethodSignature>(),
         foreignKind: "",
         foreignLayout: "",
         foreignNativeName: "",

@@ -543,9 +543,8 @@ export function resolveAggregateNames(
   for (const field of declaration.fields) {
     try resolveOptionalExpression(module, symbols, field.defaultStatements, field.defaultValue, noBindings);
   }
-  match (in declaration.constructorDeclaration) {
-    some(initializer) => try resolveConstructorNames(module, symbols, initializer, nativeSubclass);
-    none => {}
+  for (const initializer of declaration.constructors) {
+    try resolveConstructorNames(module, symbols, initializer, nativeSubclass);
   }
   for (const method of declaration.methods) {
     try resolveFunctionNames(module, symbols, method, true, nativeSubclass);
