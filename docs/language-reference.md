@@ -5044,7 +5044,11 @@ its `accepted` property is `false` if close has won the submission race. The
 explicit form is `new TaskScope()`, followed by
 direct `await scope.close()` or `await scope.cancel()` when an earlier boundary
 is useful. Its owning async function otherwise closes it on return and cancels
-it on throw. In the native compiler, dropping the last reference to a scope
+it on throw. In the native compiler, a scope made in a worker in any other way,
+such as by a helper function or in a class field, closes when the worker ends:
+the worker waits for its accepted operations, or cancels them if the worker
+was cancelled or failed, and a later `schedule` is not accepted. In the native
+compiler, dropping the last reference to a scope
 that was not closed, such as one held in a class field, cancels it: every
 accepted operation is cancelled, and the thread that dropped it waits for them
 to finish. Dropped by one of its own operations or from another thread, the
