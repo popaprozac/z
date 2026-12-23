@@ -7927,6 +7927,14 @@ function planMatchCleanup(
   }
 }
 
+// Whether a loop steps its iterator where it is stored. Any other one is a
+// temporary that the loop owns.
+export function loopStepsStoredIterator(in expressions: Array<LoweredExpression>, index: usize): boolean {
+  const kind = expressions[index].kind;
+  return kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
+    || kind == LoweredExpressionKind.fieldValue;
+}
+
 // The C local that holds a generator a `for` loop made for itself.
 export function generatorLoopTemporaryName(statement: usize): String {
   return `_z_stage1_generator_${statement}_owned`;
@@ -8293,10 +8301,7 @@ function planCleanupStatement(
     ) {
       match (in statements[loweredIndex].expression) {
         some(iterable) => {
-          const made = expressions[iterable].kind != LoweredExpressionKind.localValue
-            && expressions[iterable].kind != LoweredExpressionKind.parameterValue
-            && expressions[iterable].kind != LoweredExpressionKind.fieldValue;
-          if (made) passLive.push(LoweredCleanup({
+          if (!loopStepsStoredIterator(expressions, iterable)) passLive.push(LoweredCleanup({
             name: generatorLoopTemporaryName(loweredIndex),
             type: LoweredType({
               kind: LoweredTypeKind.generatorType,
@@ -35032,11 +35037,12 @@ function lowerStatementCore(
             importedTypes,
             typeName
           );
-          // A struct that implements Iterator<T>: the checker left the
-          // type of its `next` under the loop's step key.
+          // A type that implements Iterator<T>: the checker left the type of
+          // its `next` under the loop's step key. A generator reached through
+          // an Iterator<T> bound has one too, and steps as any generator.
           const stepped = evidenceResolutionAt(evidence, iteratorStepKey(arena.nodes[index].offset));
           const steps = stepped < evidence.expressionResolutions.length
-            && iterableType.kind == LoweredTypeKind.structType;
+            && (iterableType.kind == LoweredTypeKind.structType || iterableType.kind == LoweredTypeKind.classType);
           if (
             !steps
             && iterableType.kind != LoweredTypeKind.arrayType
@@ -35159,6 +35165,7 @@ function lowerStatementCore(
               }
               none => {}
             }
+            if (iterableType.kind == LoweredTypeKind.classType) labels.push("class");
           }
           // A Set keeps its elements densely, in insertion order.
           if (iterableType.kind == LoweredTypeKind.setType) labels.push("set");

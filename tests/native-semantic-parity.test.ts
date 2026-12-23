@@ -1314,13 +1314,49 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
           return Option.some(${value});
         }
       }`;
-    const cases: [string, RegExp][] = [
-      [`${implementor("class Counter", "i32", "", "this.left")}
+    // A class is stepped through its handle, and a generic type as the
+    // instance it is.
+    const runs = [
+      `${implementor("class Counter", "i32", "", "this.left")}
         function main(): i32 { const c = new Counter({ left: 3 }); let t = 0; for (const v of inout c) { t = t + v; } return t - 3; }`,
-        /error\[Z1000\]: a for loop over "Counter" is not executable in the native compiler yet: only a struct that implements Iterator<T> is/],
-      [`${implementor("struct Repeat<T>", "T", "value: T;", "this.value")}
+      `${implementor("struct Repeat<T>", "T", "value: T;", "this.value")}
         function main(): i32 { let t = 0; for (const v of Repeat<i32>({ value: 7, left: 3 })) { t = t + v; } return t - 21; }`,
-        /error\[Z1000\]: iteration over "Repeat<i32>" is not executable in the native compiler yet/],
+    ];
+    for (const source of runs) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 0, `${source}: ${emitted.stderr}`);
+      execute(emitted.stdout, "");
+    }
+    // A bound is met by what declares the trait at the same element type.
+    const bounded = (declarations: string, argument: string) => `import { Generator, Iterator } from "std/iteration";
+      struct Countdown implements Iterator<i32> {
+        current: i32;
+        function next(inout this): Option<i32> { return Option.none; }
+      }
+      struct Plain { current: i32; function next(inout this): Option<i32> { return Option.none; } }
+      ${declarations}
+      function sum<I: Iterator<i32>>(inout source: I): i32 { let t = 0; for (const v of inout source) { t = t + v; } return t; }
+      function main(): i32 { let source = ${argument}; return sum(inout source); }`;
+    const cases: [string, RegExp][] = [
+      [bounded("", "Plain({ current: 1 })"), /Plain does not satisfy Iterator<i32> for I in "sum"/],
+      [bounded("function names(): Generator<String> { yield \"a\"; }", "names()"),
+        /Generator<String> does not satisfy Iterator<i32> for I in "sum"/],
+      [bounded("function steps(): Generator<i32, i32> { yield 1; return 2; }", "steps()"),
+        /Generator<i32, i32> does not satisfy Iterator<i32> for I in "sum"/],
+      // The trait's requirement is checked where the type declares it.
+      [bounded("struct Empty implements Iterator<i32> { current: i32; }", "Countdown({ current: 1 })"),
+        /struct "Empty" does not implement Iterator<i32>\.next/],
+      [bounded("struct Wrong implements Iterator<i32> { current: i32; function next(inout this): i32 { return 1; } }", "Countdown({ current: 1 })"),
+        /method Wrong\.next does not match trait requirement Iterator\.next/],
+      // The module's import shape and names are what they were.
+      [`import { Iterator, Stream } from "std/iteration"; function main(): i32 { return 0; }`,
+        /std\/iteration has no export "Stream"; it exports `Iterator`, `Generator`, and `AsyncGenerator`/],
+      // A type parameter may stand for a type that owns storage.
+      [`${countdown}
+        function drain<I: Iterator<i32>>(make: () => I): i32 { let t = 0; for (const v of make()) { t = t + v; } return t; }
+        function main(): i32 { return drain(() => Countdown({ current: 0 })); }`,
+        /error\[Z1000\]: a for loop over a temporary Iterator<T> that owns storage is not executable in the native compiler yet/],
       [`${countdown}
         function main(): i32 { const found = for (const v of Countdown({ current: 5 })) { if (v == 2) { select v; } } else { select 0; }; return found - 2; }`,
         /error\[Z1000\]: a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop/],

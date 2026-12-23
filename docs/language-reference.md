@@ -3593,6 +3593,22 @@ syntax omits `inout`. Each `some` payload becomes an owned immutable loop
 binding and receives normal end-of-iteration cleanup. The stored iterator
 survives the loop.
 
+`Iterator<T>` is an ordinary trait, so it bounds a type parameter. The body
+steps the iterator as it would any stored one:
+
+```z
+function sum<I: Iterator<i32>>(inout source: I): i32 {
+  let total = 0;
+  for (const value of inout source) {
+    total = total + value;
+  }
+  return total;
+}
+
+let countdown = Countdown({ current: 3 });
+const total = sum(inout countdown); // 6
+```
+
 Built-in arrays, slices, maps, and sets keep the borrowed collection semantics
 described above and reject `of inout`. Consuming iteration, mutable element
 access, cleanup-bearing object-pattern extraction, move-only foreign iterator

@@ -12,7 +12,7 @@ import { TextBuffer } from "std/text";
 import { parseForeignContracts } from "../frontend/foreign-contracts.zs";
 import { Token, TokenKind, keywordKind, tokenize } from "../frontend/lexer.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
-import { normalizedModulePath } from "../frontend/module-paths.zs";
+import { iterationModulePath, iterationModuleSource, normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
 import { functionSymbolIndexAt, moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
@@ -809,6 +809,7 @@ function declaredSymbol(in graph: ModuleGraph, moduleIndex: usize, in name: Stri
 }
 
 function sourceOf(in cache: SourceCache, in path: String): String {
+  if (path == iterationModulePath) return copy iterationModuleSource;
   return match (attempt readSourceText(cache, path)) {
     success(text) => text;
     failure(_) => "";
@@ -841,7 +842,10 @@ function declarationAnswer(in cache: SourceCache, in path: String, line: usize, 
   const text = sourceOf(cache, path);
   return Answer({
     markdown: declarationMarkdown(text, line, column, stopAtValue),
-    definition: Option.some(nameSite(text, path, line, column, name)),
+    // The built-in module has no file to open.
+    definition: path == iterationModulePath
+      ? Option<SourceSite>.none
+      : Option.some(nameSite(text, path, line, column, name)),
   });
 }
 

@@ -31,7 +31,7 @@ import {
 import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { channelTypeKind, programUsesChannels } from "./channel-shapes.zs";
 import { declaredMethodName } from "./semantic-overloads.zs";
-import { staticMethodValueAt } from "./semantic-evidence.zs";
+import { expressionResolutionIndex, iteratorStepKey, staticMethodValueAt } from "./semantic-evidence.zs";
 import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
@@ -2819,7 +2819,11 @@ function validateNativeExpressionTree(
       const steppedElement = steppedType.byteLength > 0
         ? iteratorElementType(graph.modules, moduleIndex, steppedType)
         : "";
-      if (steppedElement.byteLength > 0) {
+      let stepsIterator = steppedElement.byteLength > 0;
+      for (const parameter of typeParameters) {
+        if (parameter == steppedType) stepsIterator = true;
+      }
+      if (stepsIterator) {
         throw loweringBoundary(path, "Z1000",
           "a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop",
           node.line, node.column, 3);
@@ -3616,10 +3620,11 @@ function repeatedFrameLocalName(in body: StatementArena, in parameters: Array<Pa
   return "";
 }
 
-// A `for` loop over a struct that implements `Iterator<T>` steps it with
-// `next` until `none`. Returns whether the statement is such a loop. The
-// tier native runs: a synchronous function, a value iterator, and elements
-// the binding can own.
+// A `for` loop over a type that implements `Iterator<T>`, or a type parameter
+// it bounds, steps the iterator with `next` until `none`. Returns whether the
+// statement is such a loop: the checker left the type `next` gives, `Option<T>`,
+// under the loop's step key. The tier native runs: a synchronous function, and
+// elements the binding can own.
 function validateIteratorLoop(
   in path: String,
   in graph: ModuleGraph,
@@ -3645,9 +3650,13 @@ function validateIteratorLoop(
     }
     none => {}
   }
-  if (iterableType.byteLength == 0) return false;
-  const element = iteratorElementType(graph.modules, moduleIndex, iterableType);
-  if (element.byteLength == 0) return false;
+  const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  const step = expressionResolutionIndex(evidence, iteratorStepKey(body.nodes[index].offset));
+  if (step >= evidence.expressionResolutions.length) return false;
+  const element = match (genericTypeShape(evidence.expressionResolutions[step].typeName)) {
+    some(option) => copy option.arguments[0];
+    none => return false;
+  };
   const line = body.nodes[index].line;
   const column = body.nodes[index].column;
   // Stage 0 has the same rule, in these words.
@@ -3656,16 +3665,9 @@ function validateIteratorLoop(
       "persistent async for...of currently requires Array, fixed array, Slice, Map, or Set storage",
       line, column, 3);
   }
-  const valueIterator = match (typeSymbolLocation(graph.modules, moduleIndex, iterableType)) {
-    some(location) => graph.modules[location.moduleIndex].symbols[location.symbolIndex].kind
-      == ModuleSymbolKind.structSymbol;
-    none => false;
-  };
-  if (!valueIterator) {
-    throw loweringBoundary(path, "Z1000",
-      `a for loop over "${iterableType}" is not executable in the native compiler yet: only a struct that implements Iterator<T> is; step it with next()`,
-      line, column, 3);
-  }
+  // What a type parameter stands for may own storage.
+  const declaredElement = iteratorElementType(graph.modules, moduleIndex, iterableType);
+  const typeParameter = declaredElement.byteLength == 0;
   if (body.nodes[index].objectBindings.length > 0 || body.nodes[index].arrayBindings.length > 0) {
     throw loweringBoundary(path, "Z1000",
       "destructuring for bindings over an Iterator<T> are not executable in the native compiler yet",
@@ -3677,7 +3679,7 @@ function validateIteratorLoop(
       line, column, 3);
   }
   const iteratorVisiting = Array<String>();
-  if (temporary && typeHasCleanup(graph.modules, moduleIndex, iterableType, iteratorVisiting)) {
+  if (temporary && (typeParameter || typeHasCleanup(graph.modules, moduleIndex, iterableType, iteratorVisiting))) {
     throw loweringBoundary(path, "Z1000",
       "a for loop over a temporary Iterator<T> that owns storage is not executable in the native compiler yet; bind it with `let` and iterate it `inout`",
       line, column, 3);
@@ -3924,7 +3926,7 @@ function validateNativeBody(
               throw loweringBoundary(
                 path,
                 "Z1000",
-                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Slice, Map, Set, Generator, and a struct that implements Iterator<T> are supported`,
+                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Slice, Map, Set, Generator, and a type that implements Iterator<T> are supported`,
                 statement.line,
                 statement.column,
                 3

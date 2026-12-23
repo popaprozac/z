@@ -1,7 +1,7 @@
 // C-family text emission from the typed native lowering IR.
 
 import { TextBuffer } from "std/text";
-import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
+import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, loopStepsStoredIterator,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
@@ -10803,8 +10803,7 @@ function appendStatement(
     return;
   }
   if (declaration.statements[index].kind == LoweredStatementKind.forStatement
-    && (declaration.statements[index].labels.length == 4
-      || (declaration.statements[index].labels.length == 5 && declaration.statements[index].labels[4] == "owned"))
+    && declaration.statements[index].labels.length >= 4
     && declaration.statements[index].labels[1] == "iterator") {
     try appendIteratorForStatement(inout output, declaration, index, depth);
     return;
@@ -11044,8 +11043,9 @@ function appendSteppedLoopPass(
   appendCleanups(inout output, statement.cleanups, depth);
 }
 
-// `for (const x of generator)`: step it until it reports none. A named
-// generator advances in place; a fresh one belongs to the loop.
+// `for (const x of generator)`: step it until it reports none. A stored
+// generator advances in place, found again at each pass, as the body may
+// replace what holds it; a fresh one belongs to the loop.
 function appendGeneratorForStatement(
   inout output: TextBuffer, in declaration: LoweredFunction, index: usize, depth: usize
 ): void throws String {
@@ -11057,29 +11057,24 @@ function appendGeneratorForStatement(
     some(value) => value;
     none => throw "native C emission received a generator loop without its generator";
   };
-  const kind = declaration.expressions[iterable].kind;
-  const place = kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
-    || kind == LoweredExpressionKind.fieldValue;
+  const place = loopStepsStoredIterator(declaration.expressions, iterable);
   const generator = `_z_stage1_generator_${index}`;
   const made = generatorLoopTemporaryName(index);
   appendIndent(inout output, depth);
   output.append("{\n");
   appendIndent(inout output, depth + 1);
-  if (place) {
-    output.append(`Z_${handle} *${generator} = `);
-    try appendAddressOf(inout output, declaration, iterable);
-    output.append(";\n");
-  } else {
+  if (!place) {
     output.append(`Z_${handle} ${made} = `);
     try appendExpression(inout output, declaration, iterable);
-    output.append(`;\n`);
+    output.append(";\n");
     appendIndent(inout output, depth + 1);
-    output.append(`Z_${handle} *${generator} = &${made};\n`);
   }
-  appendIndent(inout output, depth + 1);
   output.append("for (;;) {\n");
   appendIndent(inout output, depth + 2);
-  output.append(`Z_${step} ${generator}_step = Z_${handle}_next(${generator});\n`);
+  output.append(`Z_${step} ${generator}_step = Z_${handle}_next(`);
+  if (place) try appendAddressOf(inout output, declaration, iterable);
+  else output.append(`&${made}`);
+  output.append(");\n");
   appendIndent(inout output, depth + 2);
   output.append(`if (${generator}_step.tag != Z_${step}Tag_some) break;\n`);
   try appendSteppedLoopPass(inout output, declaration, index, `${generator}_step`, depth + 2);
@@ -11095,11 +11090,12 @@ function appendGeneratorForStatement(
   output.append("}\n");
 }
 
-// `for (const value of inout iterator)` over a struct that implements
+// `for (const value of inout iterator)` over a type that implements
 // Iterator<T>: each pass calls its `next`, and the loop ends on `none`. A
-// stored iterator is stepped where it is; a temporary one lives in the
-// loop's own block. Labels: the struct, "iterator", the Option `next` gives,
-// and the C name of `next`.
+// stored iterator is stepped in place, found again at each pass, as the body
+// may replace what holds it; a temporary struct lives in the loop's own block.
+// Labels: the type, "iterator", the Option `next` gives, the C name of `next`,
+// and "class" for one.
 function appendIteratorForStatement(
   inout output: TextBuffer, in declaration: LoweredFunction, index: usize, depth: usize
 ): void throws String {
@@ -11112,28 +11108,24 @@ function appendIteratorForStatement(
     some(value) => value;
     none => throw "native C emission received an iterator loop without its iterator";
   };
-  const kind = declaration.expressions[iterable].kind;
-  const place = kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
-    || kind == LoweredExpressionKind.fieldValue;
+  const place = loopStepsStoredIterator(declaration.expressions, iterable);
   const iterator = `_z_stage1_iterator_${index}`;
   appendIndent(inout output, depth);
   output.append("{\n");
   appendIndent(inout output, depth + 1);
-  if (place) {
-    output.append(`Z_${owner} *${iterator} = `);
-    try appendAddressOf(inout output, declaration, iterable);
-    output.append(";\n");
-  } else {
+  if (!place) {
     output.append(`Z_${owner} ${iterator}_owned = `);
     try appendExpression(inout output, declaration, iterable);
     output.append(";\n");
     appendIndent(inout output, depth + 1);
-    output.append(`Z_${owner} *${iterator} = &${iterator}_owned;\n`);
   }
-  appendIndent(inout output, depth + 1);
   output.append("for (;;) {\n");
   appendIndent(inout output, depth + 2);
-  output.append(`Z_${step} ${iterator}_step = ${next}(${iterator});\n`);
+  output.append(`Z_${step} ${iterator}_step = ${next}(`);
+  if (!place) output.append(`&${iterator}_owned`);
+  else if (labelsContain(statement.labels, "class")) try appendExpression(inout output, declaration, iterable);
+  else try appendAddressOf(inout output, declaration, iterable);
+  output.append(");\n");
   appendIndent(inout output, depth + 2);
   output.append(`if (${iterator}_step.tag != Z_${step}Tag_some) break;\n`);
   try appendSteppedLoopPass(inout output, declaration, index, `${iterator}_step`, depth + 2);
