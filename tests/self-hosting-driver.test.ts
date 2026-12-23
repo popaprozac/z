@@ -11788,6 +11788,7 @@ test("checks and runs overloaded functions through the standalone native driver"
     "plain generic Box<T> Array<T> T Pair<T, T> Pair<A, B>",
     "T: Shape T Shape & Named generic",
     "hi! yo!yo! code 7 one two String",
+    "value value option compute",
     "46 bad input id 7 name z 3 2 int host text host",
     "int 3 text x float/2 float/4 array of 1 private",
     "5 7 value i32 value i32 shape 9 any",
@@ -11900,6 +11901,10 @@ test("checks and runs overloaded functions through the standalone native driver"
       + "function main(): i32 {\n  const s: String = make(3);\n  return 0;\n}",
       [':4:21: error[Z0803]: no overload of "make" accepts (integer literal)',
         ":1:10: note: make(x: i32) returns i32, but String is expected here"]],
+    // A bare Option.none gives no member a T.
+    ["overload function make<T>(value: T): i32 { return 0; }\noverload function make<T>(compute: () => T): i32 { return 1; }\n"
+      + "function main(): i32 {\n  return make(Option.none);\n}",
+      [':4:10: error: cannot infer type parameter "T" for "make"; specify explicit type arguments']],
     ["overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
       + "function main(): i32 {\n  return each((x) => 1);\n}",
       [':4:10: error[Z0803]: call to "each" is ambiguous', "help: annotate the closure's parameter types"]],
@@ -12093,6 +12098,88 @@ test("checks and runs overloaded functions through the standalone native driver"
   } finally {
     server.kill();
   }
+}, 300_000);
+
+test("types a bare Option.none from its expected Option through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  // Written, through an alias, or a type parameter bound to an Option, by a
+  // type argument, the result, or a later argument.
+  const fits = resolve(directory, "bare-option-none.zs");
+  writeFileSync(fits, [
+    'import console from "std/console";',
+    "type MaybeText = Option<String>;",
+    "struct Holder { value: Option<i32>; label: Option<String> = Option.none; }",
+    "struct Box<T> { value: T; }",
+    "function show(value: Option<i32>): String {",
+    '  return match (value) { some(v) => `${v}`; none => "none"; };',
+    "}",
+    "function label(value: Option<String>): String {",
+    '  return match (value) { some(t) => t; none => "none"; };',
+    "}",
+    "function wrap<T>(value: T): T { return value; }",
+    "function pair<T>(first: T, second: T): T { return second; }",
+    "function absent<T>(): Option<T> { return Option.none; }",
+    "function absentText(): MaybeText { return Option.none; }",
+    "function peek(in value: Option<i32>): i32 {",
+    "  return match (in value) { some(v) => v; none => -1; };",
+    "}",
+    "function main(): i32 {",
+    "  const local: Option<i32> = Option.none;",
+    "  const aliased: MaybeText = Option.none;",
+    "  const explicit = wrap<Option<i32>>(Option.none);",
+    "  const inferred: Option<i32> = wrap(Option.none);",
+    "  const later = pair(Option.none, Option.some(1));",
+    "  const generic: Option<i32> = absent();",
+    "  const nested: Option<Option<i32>> = Option.some(Option.none);",
+    "  const holder = Holder({ value: Option.none });",
+    "  const boxed = Box<Option<i32>>({ value: Option.none });",
+    "  const make: () => Option<i32> = () => Option.none;",
+    '  const inner = match (nested) { some(value) => show(value); none => "missing"; };',
+    "  console.log(`${show(local)} ${label(aliased)} ${show(explicit)} ${show(inferred)} ${show(later)} ${show(generic)} "
+      + "${inner} ${show(holder.value)} ${show(boxed.value)} ${show(make())} ${peek(Option.none)} ${label(absentText())}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const program = resolve(directory, "bare-option-none");
+  const build = spawnSync(driver, ["build", fits, program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "none none none none 1 none none none none none -1 none\n");
+
+  // Anywhere else it is a mismatch at the expression, as `Option<i32>.none`
+  // is; with nothing to give it a type, a check error, not C that fails.
+  const take = "function take(value: i32): i32 { return value; }";
+  const errors: [string, string][] = [
+    [`${take}\nfunction main(): i32 { return take(Option.none); }`, ":2:43: error: expected i32, found Option"],
+    ["function main(): i32 {\n  const count: i32 = Option.none;\n  return count;\n}", ":2:29: error: expected i32, found Option"],
+    ["function main(): i32 {\n  const compute: () => i32 = Option.none;\n  return compute();\n}",
+      ":2:37: error: expected () => i32, found Option"],
+    ["function give(): i32 { return Option.none; }\nfunction main(): i32 { return give(); }",
+      ":1:38: error: expected i32, found Option"],
+    ["struct Holder { compute: () => i32; }\nfunction main(): i32 {\n  const holder = Holder({ compute: Option.none });\n"
+      + "  return holder.compute();\n}", ":3:43: error: expected () => i32, found Option"],
+    ["function main(): i32 {\n  let count: i32 = 0;\n  count = Option.none;\n  return count;\n}",
+      ":3:18: error: expected i32, found Option"],
+    ["function main(): i32 {\n  let values = Array<i32>();\n  values.push(Option.none);\n  return 0;\n}",
+      ":3:22: error: expected i32, found Option"],
+    // In generic code a type parameter is opaque.
+    ["function give<T>(): T { return Option.none; }\nfunction main(): i32 { return give<i32>(); }",
+      ":1:39: error: expected T, found Option"],
+    [`${take}\nfunction main(): i32 { return take(Result.success); }`, ":2:43: error: expected i32, found Result"],
+    ["function main(): i32 {\n  const empty = Option.none;\n  return 0;\n}",
+      ":2:24: error: Option.none requires a contextual Option<T> type; give the local a type or write Option<T>.none"],
+    ["function keep<T>(value: T): i32 { return 0; }\nfunction main(): i32 { return keep(Option.none); }",
+      ':2:31: error: cannot infer type parameter "T" for "keep"; specify explicit type arguments'],
+  ];
+  errors.forEach(([source, expected], position) => {
+    const path = resolve(directory, `bare-option-none-error-${position}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = spawnSync(driver, ["check", path], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${path}${expected}`), `${path}${expected}\n${check.stderr}`);
+  });
 }, 300_000);
 
 test("reads `on` as an ordinary name natively", () => {
