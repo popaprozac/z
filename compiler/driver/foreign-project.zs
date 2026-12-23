@@ -1,6 +1,6 @@
 import fs from "std/fs";
 import process from "std/process";
-import { Map } from "std/collections";
+import { Map, Set } from "std/collections";
 import { TextBuffer } from "std/text";
 import {
   decodeRawForeignDeclarations,
@@ -28,6 +28,7 @@ import {
 } from "./diagnostics.zs";
 import {
   compilerEnvironment,
+  compilerFileOlderThan,
   compilerFileStamp,
   compilerHostArchitecture,
   compilerHostPlatform,
@@ -64,6 +65,7 @@ export struct CachedParse {
 // are unchanged. `fileStamps` holds each foreign dependency's stamp for one
 // load, at its path's index, so header imports that share system headers
 // stat them once; `toolchainStamp` is taken once per load as well.
+// `adapterProject` is the project a load ran the adapter for, else "".
 export struct SourceCache {
   overlay: Array<OverlayText> = Array<OverlayText>();
   foreignContracts: Array<CachedContract> = Array<CachedContract>();
@@ -73,6 +75,7 @@ export struct SourceCache {
   fileStampIndices: Map<String, usize> = Map<String, usize>();
   fileStamps: Array<String> = Array<String>();
   toolchainStamp: String = "";
+  adapterProject: String = "";
 }
 
 export function setOverlay(inout cache: SourceCache, in path: String, in text: String): void {
@@ -738,6 +741,19 @@ function removeStaged(in staged: String): void {
   compilerRemoveFile(staged);
 }
 
+// Removes a directory of the machine cache under another name, so no run
+// finds an entry with only some of its files.
+function removeMachineEntry(in root: String, in entry: String): void {
+  const aside = compilerTemporaryDirectory(`${root}/.stale-`);
+  if (aside.byteLength == 0) return;
+  const moved = attempt fs.replace(entry, aside);
+  match (moved) {
+    success => {}
+    failure(_) => {}
+  }
+  removeStaged(aside);
+}
+
 function writeStaged(
   in staged: String,
   in dependencies: String,
@@ -881,7 +897,6 @@ function reuseMachineEntry(
 // entry records the other inputs, stamped since the adapter `started`, and is
 // staged whole, then renamed into place: one another run put there first
 // stays while it is current, and a stale one makes way.
-// shortcut: entries are never evicted, so those for a toolchain or adapter no longer in use stay until the directory is deleted, which is safe at any time; evict by last use if the cache grows large enough to matter.
 function publishMachineEntry(
   inout cache: SourceCache,
   in entry: String,
@@ -917,22 +932,224 @@ function publishMachineEntry(
     failure(_) => {}
   }
   if (!artifactIsCurrent(`${entry}/contract.zfdcl`, stamp)) {
-    const aside = compilerTemporaryDirectory(`${root}/.stale-`);
-    if (aside.byteLength > 0) {
-      const moved = attempt fs.replace(entry, aside);
-      match (moved) {
-        success => {}
-        failure(_) => {}
+    removeMachineEntry(root, entry);
+    const replaced = attempt fs.replace(staged, entry);
+    match (replaced) {
+      success => return;
+      failure(_) => {}
+    }
+  }
+  removeStaged(staged);
+}
+
+// Whether `name` is `digits` lowercase hexadecimal digits, then `suffix`.
+function isHexName(in name: String, digits: usize, in suffix: String): boolean {
+  if (name.byteLength != digits + suffix.byteLength || !name.endsWith(suffix)) return false;
+  let index: usize = 0;
+  while (index < digits) {
+    const byte = name.byteAt(index);
+    if (!((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102))) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
+// Whether `name` is one compilerTemporaryDirectory makes in the machine cache.
+function isTemporaryName(in name: String): boolean {
+  return (
+    (name.startsWith(".staged-") && name.byteLength == 14)
+    || (name.startsWith(".stale-") && name.byteLength == 13)
+  );
+}
+
+function listedNames(in directory: String): Array<String> {
+  const listed = attempt fs.list(directory);
+  return match (listed) {
+    success(names) => names;
+    failure(_) => Array<String>();
+  };
+}
+
+// Whether a directory holds nothing but files stageArtifact writes.
+function holdsOnlyArtifact(in directory: String): boolean {
+  const listed = attempt fs.list(directory);
+  const names = match (listed) {
+    success(found) => found;
+    failure(_) => return false;
+  };
+  for (const name of names) {
+    if (
+      name != "contract.zfdcl"
+      && name != "contract.zfdcl.deps"
+      && name != "contract.zfdcl.meta"
+      && name != "contract.zfdcl.stamp"
+    ) return false;
+  }
+  return true;
+}
+
+// The `clang` a stamp's toolchain line ends with, as a stamp and a path or
+// "none", or "" when the line has none.
+function recordedClang(in line: String): String {
+  let end = line.byteLength;
+  let index = line.byteLength;
+  while (index > 0) {
+    index = index - 1;
+    if (line.byteAt(index) != 9) continue;
+    const field = line.copyBytes(index + 1, end);
+    if (field.startsWith("clang=")) return field.copyBytes(6, field.byteLength);
+    if (!field.startsWith("xcode-select=")) return "";
+    end = index;
+  }
+  return "";
+}
+
+// Where the path starts in "<file stamp> <absolute path>", or 0 when `line`
+// is something else.
+function stampedPathStart(in line: String): usize {
+  let spaces: usize = 0;
+  let index: usize = 0;
+  while (index < line.byteLength && spaces < 3) {
+    const byte = line.byteAt(index);
+    if (byte == 32) {
+      spaces = spaces + 1;
+    } else if ((byte < 48 || byte > 57) && (byte != 45 || index != 0)) {
+      return 0;
+    }
+    index = index + 1;
+  }
+  const path = line.copyBytes(index, line.byteLength);
+  return isAbsolutePath(path) ? index : 0;
+}
+
+// Whether the artifact stamp at `path` records a file that is gone or has
+// another stamp now, so that no run can match it again. A stamp this compiler
+// cannot parse may be another version's, and is not stale. Neither is one
+// only `xcode-select` sets apart: the user can select that directory again.
+function stampIsStale(inout cache: SourceCache, in path: String): boolean {
+  const stored = attempt fs.readText(path);
+  const stamp = match (stored) {
+    success(text) => text;
+    failure(_) => return false;
+  };
+  if (!stamp.startsWith("zfdcl-stamp-v1 ")) return false;
+  let number: usize = 0;
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index < stamp.byteLength) {
+    if (stamp.byteAt(index) != 10) {
+      index = index + 1;
+      continue;
+    }
+    // The lines producerStamp writes, then one for each recorded input.
+    let line = stamp.copyBytes(start, index);
+    if (number == 1) line = recordedClang(line);
+    const namesFile = number > 2 || (number == 1 && line != "none") || (number == 2 && !line.startsWith("bare "));
+    if (namesFile) {
+      const pathStart = stampedPathStart(line);
+      if (pathStart == 0) return false;
+      const recorded = line.copyBytes(0, pathStart - 1);
+      const input = line.copyBytes(pathStart, line.byteLength);
+      // The file may have changed since this load stamped it, and another run
+      // recorded its new stamp, so look again before calling this one stale.
+      if (fileStamp(inout cache, input) != recorded && compilerFileStamp(input) != recorded) return true;
+    }
+    number = number + 1;
+    index = index + 1;
+    start = index;
+  }
+  return false;
+}
+
+// Whether a cache directory was last evicted from over a day ago. Marks it
+// first, so other runs leave it alone meanwhile, and answers false when it
+// cannot, so that a cache nobody can write to is not read on every run.
+function claimEviction(in directory: String): boolean {
+  if (!fs.isDirectory(directory)) return false;
+  const marker = `${directory}/.evicted`;
+  if (fs.exists(marker) && !compilerFileOlderThan(marker, 24)) return false;
+  const written = attempt writeMarker(marker);
+  return match (written) {
+    success => true;
+    failure(_) => false;
+  };
+}
+
+// Removes the machine entries no run can match again, and what interrupted
+// runs left behind.
+function evictMachineCache(inout cache: SourceCache, in root: String): void {
+  if (!claimEviction(root)) return;
+  const names = listedNames(root);
+  for (const name of names) {
+    const path = `${root}/${name}`;
+    const evictable = isTemporaryName(name)
+      ? compilerFileOlderThan(path, 1)
+      : isHexName(name, 64, "") && stampIsStale(inout cache, `${path}/contract.zfdcl.stamp`);
+    if (evictable && holdsOnlyArtifact(path)) removeMachineEntry(root, path);
+  }
+}
+
+// Removes the project artifacts that have no stamp or one no run can match
+// again, then the adapter's `shared` copies no artifact left names.
+function evictProjectCache(inout cache: SourceCache, in directory: String): void {
+  if (!claimEviction(directory)) return;
+  // Windows stamps nothing, so no artifact there can be told to be stale.
+  const stamped = compilerHostPlatform() != "windows";
+  let sharedNames = Set<String>();
+  const names = listedNames(directory);
+  for (const name of names) {
+    // The adapter writes `.deps` first, so an unfinished artifact has one, and
+    // it sorts before the `.meta` read below.
+    if (stamped && isHexName(name, 16, ".zfdcl.deps")) {
+      const artifactPath = `${directory}/${name.copyBytes(0, 22)}`;
+      const stamp = `${artifactPath}.stamp`;
+      const started = `${artifactPath}.started`;
+      if (
+        (!fs.exists(stamp) || stampIsStale(inout cache, stamp))
+        // Another run may be producing it, and stamps it last.
+        && compilerFileOlderThan(`${artifactPath}.deps`, 1)
+        && (!fs.exists(started) || compilerFileOlderThan(started, 1))
+      ) {
+        // Without its stamp, the artifact is not current; without its
+        // metadata, the adapter writes it again.
+        compilerRemoveFile(stamp);
+        compilerRemoveFile(`${artifactPath}.meta`);
+        compilerRemoveFile(artifactPath);
+        compilerRemoveFile(`${artifactPath}.stamp.pending`);
+        compilerRemoveFile(started);
+        compilerRemoveFile(`${artifactPath}.deps`);
       }
-      const replaced = attempt fs.replace(staged, entry);
-      removeStaged(aside);
-      match (replaced) {
-        success => return;
+    } else if (isHexName(name, 16, ".zfdcl.meta")) {
+      const metadata = attempt fs.readText(`${directory}/${name}`);
+      match (metadata) {
+        success(key) => {
+          if (isHexName(key, 64, "\n")) sharedNames.add(`${key.copyBytes(0, 64)}.json`);
+        }
         failure(_) => {}
       }
     }
   }
-  removeStaged(staged);
+  const shared = `${directory}/shared`;
+  const copies = listedNames(shared);
+  for (const name of copies) {
+    if (!isHexName(name, 64, ".json") || sharedNames.has(name)) continue;
+    // The adapter reads a missing copy as a miss.
+    const deleted = attempt fs.delete(`${shared}/${name}`);
+    match (deleted) {
+      success(_) => {}
+      failure(_) => {}
+    }
+  }
+}
+
+// Evicts from the project's and the machine-wide cache, at most once a day
+// each, after a load that ran the adapter. What cannot be removed stays.
+export function evictForeignCaches(inout cache: SourceCache): void {
+  if (cache.adapterProject.byteLength == 0) return;
+  const directory = normalizedModulePath(`${cache.adapterProject}/.z-cache/foreign`);
+  evictProjectCache(inout cache, directory);
+  const machineRoot = machineCacheDirectory();
+  if (machineRoot.byteLength > 0) evictMachineCache(inout cache, machineRoot);
 }
 
 function runForeignAdapter(
@@ -1090,7 +1307,9 @@ export function loadForeignModuleContract(
     );
     compilerRemoveFile(marker);
     match (ran) {
-      success => {}
+      success => {
+        cache.adapterProject = copy config.directory;
+      }
       failure(message) => throw message;
     }
     stamp = "";
