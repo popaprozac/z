@@ -23361,9 +23361,11 @@ function lowerExpressionExpected(
         ) throw "native stored async closure suspension currently requires one direct async call";
         // Each call owns its by-value parameters, as a block body's call does
         // (completeNativeClosureBlocks): one the body does not move on is
-        // destroyed after it, behind a live flag the body's moves clear.
+        // destroyed after it, behind a live flag the body's moves clear. An
+        // async body that runs at once does the same; a suspending one keeps
+        // its parameters in its frame, which destroys them.
         let parameterFlags = Array<LoweredLiveFlag>();
-        if (!closureAsynchronous) {
+        if (!closureAsynchronous || asyncSuspension.byteLength == 0) {
           let owned: usize = 0;
           while (owned < parameterNames.length) {
             if (signature.parameterModes[owned] == "value") {
