@@ -1754,6 +1754,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(iteratorPlacesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "this 6 left 0\ncaptured 2\ncaptured 1\nsaid 1\nsaid 2\ncount 5\nb2\nb1\nc2\nc1\nc0\n"
     + "c 1\nc 2\nd 1\nd 2\nd 3\nfirst1\nsecond0\n");
+  // What a closure that runs twice may do with a value it captured. Stage 0
+  // has no closure inside an Option.
+  const lentCapturesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-lent-captures.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(lentCapturesRun.status, 0, lentCapturesRun.stderr);
+  assert.equal(lentCapturesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "match Ada 1\ndone\n".repeat(2) + "inner Bob 2\nkept Bob 2\n".repeat(2) + "waited Cleo 3\nkept Cleo 3\n".repeat(2));
   // A generic trait instance's requirement takes a closure no code builds:
   // its layout named that function type undeclared. Stage 0 has no generic
   // trait values.
@@ -3450,7 +3458,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(nestedBlockRun.status, 0, nestedBlockRun.stderr);
   assert.equal(nestedBlockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
-    "direct 7", "ordered 7 7", "param 8", "deep 9", "blocky 10", "try 7", "shadow parameter", "owned 7 owned 7",
+    "direct 7", "ordered 7 7", "param 8", "deep 9", "blocky 10", "try 7", "shadow parameter", "owned 7 7 owned 7 7",
     "borrowing 7", "",
   ].join("\n"));
   // A class field holds a TaskScope; work scheduled from main may capture a

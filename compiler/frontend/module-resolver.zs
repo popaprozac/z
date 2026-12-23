@@ -149,6 +149,7 @@ import {
   copyValueBindings,
   closeArenaViewBindings,
   expressionViewOrigin,
+  lentCaptureBindingName,
   liveViewBindingForOwner,
   liveViewBindingForStoragePath,
   activeTaskLoanConflict,
@@ -208,6 +209,7 @@ import {
 import {
   consumeOwnedExpressionNode,
   consumeOwnedExpressionSyntax,
+  lentCaptureMoveError,
   expressionStorageRootName,
   expressionIsTemporaryMemberPath,
   identifierLookupName,
@@ -1484,6 +1486,12 @@ function closureCaptureNames(
 
 function threadBodyClosureBindingName(offset: usize): String {
   return `__z_native_thread_body_closure_${offset}`;
+}
+
+// Marks a closure its destination runs exactly once, whose body may give away
+// the values it captured.
+function runOnceClosureBindingName(offset: usize): String {
+  return `__z_native_run_once_closure_${offset}`;
 }
 
 function closureCaptureModeBindingName(in capture: String): String {
@@ -13734,6 +13742,8 @@ function inferExpressionNodeKind(
     const threadBody = valueBindingType(bindings, threadBodyMarker) == "true"
       || valueBindingType(bindings, "__z_native_thread_body") == "true" ? "true" : "";
     addValueBinding(inout closureBindings, "__z_native_thread_body", threadBody);
+    const runOnceMarker = runOnceClosureBindingName(node.offset);
+    const runsOnce = valueBindingType(bindings, runOnceMarker) == "true";
     const objectiveCCallbackExecutor = valueBindingType(
       bindings, `__z_native_objc_callback_executor_${node.offset}`
     );
@@ -13891,6 +13901,10 @@ function inferExpressionNodeKind(
           && typeMovesOnOwnedUse(modules, moduleIndex, captureType)
         ) {
           if (valueBindingIsBorrowed(bindings, capture)) {
+            const lentCapture = lentCaptureBindingName(capture);
+            if (valueBindingType(bindings, lentCapture) == "true") {
+              throw lentCaptureMoveError(module, modules, moduleIndex, capture, captureType, node.line, node.column);
+            }
             throw resolutionError(
               ModuleResolveErrorKind.typeMismatch,
               module.path,
@@ -13900,6 +13914,11 @@ function inferExpressionNodeKind(
             );
           }
           markValueBindingMoved(inout bindings, capture, node.line, node.column, 1);
+          if (!runsOnce) {
+            borrowClosureBindingInPlace(inout closureBindings, capture);
+            const lentCapture = lentCaptureBindingName(capture);
+            addValueBinding(inout closureBindings, lentCapture, "true");
+          }
         }
       } else {
         let visiting = Array<String>();
@@ -15588,6 +15607,8 @@ function inferExpressionNodeKind(
             if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
             const bodyMarker = threadBodyClosureBindingName(tree.nodes[argument].offset);
             addValueBinding(inout workerBindings, bodyMarker, "true");
+            const runOnceMarker = runOnceClosureBindingName(tree.nodes[argument].offset);
+            addValueBinding(inout workerBindings, runOnceMarker, "true");
           }
           try inferUnclassifiedCallArguments(
             module,
@@ -16322,6 +16343,12 @@ function inferExpressionNodeKind(
               "__z_native_closure_executor_context",
               "thread.main"
             );
+            // An async operation's frame takes its captures; a synchronous
+            // one stays an ordinary closure, as in Stage 0.
+            if (asyncOperation) {
+              const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
+              addValueBinding(inout taskScopeBindings, runOnceMarker, "true");
+            }
             const closureType = try inferExpressionNodeTypeExpected(
               module,
               modules,
@@ -16942,6 +16969,8 @@ function inferExpressionNodeKind(
                 "__z_native_closure_executor_context",
                 inheritedExecutorContext
               );
+              const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
+              addValueBinding(inout withLockBindings, runOnceMarker, "true");
               const closureType = try inferExpressionNodeTypeExpected(
                 module,
                 modules,

@@ -982,6 +982,23 @@ for (const [name, source, rejection] of [
       return 0;
     }
   `, /cannot move borrowed|cannot transfer ownership of "text" while it is borrowed/],
+  ...([
+    ["cannot pass its capture on", "(): () => void", "move (): void => keep(text)"],
+    ["cannot return its capture", "(): () => String", "move (): String => text"],
+    ["cannot bind its capture", "(): () => void", "move (): void => { const mine = text; }"],
+    ["cannot store its capture", "(): () => void", "move (): void => { const note = Note({ text }); }"],
+    ["cannot give its capture to another closure", "(): () => void", "move (): void => { const inner: () => usize = move (): usize => text.byteLength; }"],
+    ["cannot pass its capture on after a wait", "(): async () => void", "async move (): void => { await delay(1); keep(text); }"],
+  ] as const).map(([use, signature, closure]) => [`a closure that can run again ${use}`, `
+    import { delay } from "std/time";
+    struct Note { text: String; }
+    function keep(text: String): void {}
+    function make${signature} {
+      const text = "owned source";
+      return ${closure};
+    }
+    function main(): i32 { return 0; }
+  `, /cannot move borrowed|cannot move captured value "text" out of a closure that can run again/] as const),
   ["borrowed class capture cannot gain mutable instance access", `
     class Counter {
       count: i32;

@@ -7,6 +7,7 @@ import {
   arenaBundleMoveIsAllowed,
   arenaStoreMoveIsAllowed,
   expressionCopiesObjectiveCString,
+  lentCaptureBindingName,
   liveViewBindingForOwner,
   markValueBindingMoved,
   taskLoansAreLive,
@@ -252,6 +253,25 @@ export function requireOwnedClosureEnvironment(
   }
 }
 
+// A closure that can run again gives away a value it captured.
+export function lentCaptureMoveError(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in capture: String,
+  in typeName: String,
+  line: usize,
+  column: usize
+): ModuleResolveError {
+  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0203", module.path,
+    `cannot move captured value "${capture}" out of a closure that can run again`, line, column, capture.byteLength);
+  let visiting = Array<String>();
+  if (typeSupportsExplicitCopy(modules, moduleIndex, typeName, visiting)) {
+    error.help = "copy it here, so each run has its own copy";
+  }
+  return error;
+}
+
 export function consumeOwnedExpressionNode(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -400,6 +420,11 @@ export function consumeOwnedExpressionNode(
       && arenaStoreMoveIsAllowed(bindings, tree.nodes[index].offset)
     )
   ) {
+    const lentCapture = lentCaptureBindingName(root);
+    if (valueBindingType(bindings, lentCapture) == "true") {
+      throw lentCaptureMoveError(module, modules, moduleIndex, root, typeName,
+        tree.nodes[index].line, tree.nodes[index].column);
+    }
     let message = `cannot move borrowed parameter "${root}"`;
     if (valueBindingIsMatchBorrowed(bindings, root)) {
       message = `cannot move borrowed match binding "${root}"`;

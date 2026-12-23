@@ -102,11 +102,15 @@ function main(): i32 {
   const shadowedText = readShadowed();
   console.log(shadowedText);
 
-  // An owned String forwarded through a builder that runs twice.
-  const twice = move (): Label => Label({ read: move (): String => {
-    const copied = copy name;
-    return `${copied} ${count.n}`;
-  } });
+  // A builder that runs twice gives each inner closure its own String, built
+  // at run time so that freeing one of them twice would show.
+  const stamped = `${name} ${count.n}`;
+  const twice = move (): Label => {
+    const own = copy stamped;
+    return Label({ read: move (): String => {
+      return `${own} ${count.n}`;
+    } });
+  };
   const a = twice();
   const b = twice();
   const readA = a.read;
