@@ -13,7 +13,8 @@ async function serve(message: Message, fail: boolean): i32 throws Failure {
   return 42;
 }
 
-async function startup(state: Option<Readiness>, fail: boolean): i32 throws Failure on thread.main {
+@thread(main)
+async function startup(state: Option<Readiness>, fail: boolean): i32 throws Failure {
   return match (state) {
     some(value) => match (value) {
       primary(message) => try await serve(move message, fail);
@@ -28,7 +29,8 @@ function status(result: Result<i32, Failure>): i32 {
   return match (result) { success(value) => value; failure(error) => -1; };
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const first = attempt await startup(Option<Readiness>.some(Readiness.primary(Message({ text: "first" }))), false);
   const second = attempt await startup(Option<Readiness>.some(Readiness.primary(Message({ text: "second" }))), true);
   const forwarded = attempt await startup(Option<Readiness>.some(Readiness.forwarded), false);

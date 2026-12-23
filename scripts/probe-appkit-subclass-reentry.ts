@@ -23,7 +23,7 @@ const source = asynchronous ? fixture
   .replace("function main()", "async function main()")
   .replace('import console from "std/console";', 'import console from "std/console";\nimport { delay } from "std/time";')
   .replace('console.log("before native operation");', 'const resumed = await resumeProbe();\n  console.log("before native operation");')
-  .concat('\nasync function resumeProbe(): i32 on thread.main { await delay(1); return 0; }\n')
+  .concat('\n@thread(main)\nasync function resumeProbe(): i32 { await delay(1); return 0; }\n')
   : fixture;
 const directory = mkdtempSync(resolve(tmpdir(), "z-appkit-reentry-"));
 const native = process.argv.includes("--native");

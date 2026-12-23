@@ -244,7 +244,7 @@ test("separates project validation from explicit source-file checking", () => {
 
   const staticFile = invoke(["check", entry]);
   assert.equal(staticFile.status, 0, staticFile.stderr);
-  writeFileSync(entry, "export c function answer(): i32 { return 42; }\n");
+  writeFileSync(entry, "@abi(c)\nexport function answer(): i32 { return 42; }\n");
   const exported = invoke(["check"], directory);
   assert.equal(exported.status, 0, exported.stderr);
 });
@@ -255,7 +255,8 @@ test("rejects implicit host argv access from library targets", () => {
   writeFileSync(entry, `
     import process from "std/process";
 
-    export c function argumentCount(): usize {
+    @abi(c)
+    export function argumentCount(): usize {
       const arguments = process.args();
       return arguments.length;
     }
@@ -370,7 +371,7 @@ test("builds static projects, rejects project run, and keeps explicit file run a
   const directory = mkdtempSync("/tmp/z-project-static-");
   const library = resolve(directory, "library.zs");
   const executable = resolve(directory, "probe.zs");
-  writeFileSync(library, "export c function answer(): i32 { return 42; }\n");
+  writeFileSync(library, "@abi(c)\nexport function answer(): i32 { return 42; }\n");
   writeFileSync(executable, "function main(): i32 { return 0; }\n");
   writeManifest(directory, {
     kind: "static-library",
@@ -404,7 +405,7 @@ test("builds a shared library and runs a handwritten C consumer", () => {
   const library = resolve(directory, "library.zs");
   writeFileSync(
     library,
-    "export c function z_shared_answer(): i32 { return 42; }\n",
+    "@abi(c)\nexport function z_shared_answer(): i32 { return 42; }\n",
   );
   writeManifest(directory, {
     kind: "shared-library",

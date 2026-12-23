@@ -16,6 +16,7 @@
     "test:objc-subclasses": "bun scripts/test-tiers.ts run objc-subclasses",
     "test:swift-interop": "bun scripts/test-tiers.ts run swift-interop",
     "test:self-hosting": "bun scripts/test-tiers.ts run self-hosting",
+    "test:native-execution": "bun scripts/test-tiers.ts run native-execution",
     "test:async": "bun scripts/test-tiers.ts run async"
   }
 }

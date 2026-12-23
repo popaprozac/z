@@ -9,6 +9,7 @@ import { normalizeForeignContracts } from "./foreign-contracts.ts";
 import { parseForeignDeclarationContracts, type ForeignValueContract } from "./foreign-declarations.ts";
 import {
   callbackParameterSpellings,
+  callbackReturnSpelling,
   normalizeCallbackContextType,
   splitCParameters,
 } from "./foreign-type-spelling.ts";
@@ -17,7 +18,7 @@ import { sliceTypeName } from "./array-types.ts";
 import { deploymentTargetFlags, type DeploymentTarget } from "./project.ts";
 import { collectIntegerMacroConstants } from "./foreign-macros.ts";
 import { encodeForeignFunctionDeclarationStream } from "./foreign-declaration-protocol.ts";
-import { runWithBufferedStdoutOrSpill } from "./process-output.ts";
+import { emptyClangInput, runWithBufferedStdoutOrSpill } from "./process-output.ts";
 import type {
   ForeignCallbackType,
   ForeignCallbackTypedef,
@@ -259,6 +260,7 @@ export function resolveForeignFunctionDeclarationStream(
   projectIncludeDirectories: readonly string[] = [],
   deploymentTarget: DeploymentTarget | null = null,
   producerIdentity = "",
+  defines: readonly string[] = [],
 ): string {
   const resolved = resolveImportedHeaders(
     [declaration],
@@ -268,6 +270,7 @@ export function resolveForeignFunctionDeclarationStream(
     {},
     {},
     producerIdentity,
+    defines,
   ).get(declaration.moduleName);
   if (!resolved) {
     throw new Error(
@@ -313,7 +316,7 @@ function parseClangDependencies(
   }
   if (current.length > 0) tokens.push(current);
   return [...new Set(tokens.flatMap((path) => {
-    if (path === "/dev/null") return [];
+    if (path === emptyClangInput) return [];
     const candidates = path.startsWith("/")
       ? [path]
       : [
@@ -331,6 +334,7 @@ export function fingerprintForeignFunctionDeclarations(
   projectIncludeDirectories: readonly string[] = [],
   deploymentTarget: DeploymentTarget | null = null,
   dependencyOutputPath?: string,
+  defines: readonly string[] = [],
 ): ForeignDeclarationFingerprint {
   const sourceDirectory = resolve(dirname(fileName));
   const declarationDirectory = resolve(dirname(declaration.location.fileName ?? fileName));
@@ -363,6 +367,7 @@ export function fingerprintForeignFunctionDeclarations(
     ...(cPlusPlus ? ["-std=c++20"] : []),
     ...(objectiveC ? ["-fobjc-arc"] : []),
     ...deploymentTargetFlags(deploymentTarget),
+    ...defines.map((define) => `-D${define}`),
     ...includeDirectories.flatMap((directory) => ["-I", directory]),
     // Clang looks up -include in its working directory before -I: name the
     // resolved header, and search an SDK header from the importing module.
@@ -373,7 +378,7 @@ export function fingerprintForeignFunctionDeclarations(
     // Macro-only edits and Clang's predefined toolchain macros also affect
     // declaration evidence, even when no declaration expands those macros.
     "-dD",
-    "/dev/null",
+    emptyClangInput,
   ];
   const command = objectiveC ? "xcrun" : "clang";
   const fingerprintArguments = objectiveC
@@ -445,6 +450,7 @@ function resolveImportedHeaders(
   projectApiNotes: Readonly<Record<string, ApiNotes>> = {},
   declarationOverrides: Readonly<Record<string, { readonly source: string; readonly fileName: string }>> = {},
   producerIdentity = "",
+  defines: readonly string[] = [],
 ): ReadonlyMap<string, {
   readonly declaration: ImportDeclaration;
   readonly header: ImportedHeader;
@@ -476,7 +482,7 @@ function resolveImportedHeaders(
       declarationOverride ? `${declarationOverride.fileName}:${declarationOverride.source}` : ""
     }`;
     const targetKey = deploymentTarget ? `${deploymentTarget.platform}:${deploymentTarget.minimumVersion}` : "host-default";
-    const cacheKey = `${declarationIncludeDirectories.join("\0")}\0${declaration.header}\0${headerFreshness}\0${notesFreshness}\0${framework ?? language}\0${targetKey}\0${producerIdentity}`;
+    const cacheKey = `${declarationIncludeDirectories.join("\0")}\0${declaration.header}\0${headerFreshness}\0${notesFreshness}\0${framework ?? language}\0${targetKey}\0${defines.join("\0")}\0${producerIdentity}`;
     let cachedHeader = headerCache.get(cacheKey);
     if (!cachedHeader) {
       const namespace = `__z_foreign_cache_${createHash("sha256")
@@ -493,6 +499,7 @@ function resolveImportedHeaders(
         deploymentTarget,
         generatedNotes,
         declarationOverride,
+        defines,
       );
       cachedHeader = {
         namespace,
@@ -526,6 +533,7 @@ function readHeader(
   deploymentTarget: DeploymentTarget | null,
   generatedNotes: ApiNotes | null,
   declarationOverride: { readonly source: string; readonly fileName: string } | null,
+  defines: readonly string[] = [],
 ): ImportedHeader {
   const clangLanguage = objectiveC ? cPlusPlus ? "objective-c++" : "objective-c" : cPlusPlus ? "c++" : "c";
   const swiftCxxNamespace = cPlusPlus ? swiftCompatibilityNamespace(declaration.header) : null;
@@ -536,6 +544,7 @@ function readHeader(
     ...(cPlusPlus ? ["-std=c++20"] : []),
     ...(objectiveC ? ["-fobjc-arc"] : []),
     ...deploymentTargetFlags(deploymentTarget),
+    ...defines.map((define) => `-D${define}`),
     ...includeDirectories.flatMap((directory) => ["-I", directory]),
     // Clang looks up -include in its working directory before -I: search an
     // SDK header from the importing module (local headers are named resolved).
@@ -546,7 +555,7 @@ function readHeader(
     "-include", existsSync(localHeader) ? localHeader : declaration.header,
     "-Xclang", "-ast-dump=json",
     "-fsyntax-only",
-    "/dev/null",
+    emptyClangInput,
   ];
   const clangCommand = objectiveC ? "xcrun" : "clang";
   const clangCommandArguments = objectiveC ? ["clang", ...clangArguments] : clangArguments;
@@ -600,7 +609,7 @@ function readHeader(
     : null;
   const valueContracts = new Map(
     (declarationContracts?.types ?? [])
-      .filter((contract) => contract.copy || contract.move || contract.deinit)
+      .filter((contract) => !contract.share && (contract.copy || contract.move || contract.deinit))
       .map((contract) => [contract.name, contract]),
   );
   const imported = collectNamedTypes(root, declaration.moduleName, cPlusPlus, swiftCxxNamespace, valueContracts, fileName);
@@ -645,6 +654,27 @@ function readHeader(
     if (!target || !/^(?:const\s+)?struct\s+\w+\s*\*$/.test(target)) return undefined;
     return match![2] ? `${target}*` : target;
   };
+  // Parameters keep their written typedef names, which name handles; the
+  // native compiler also needs what each one resolves to, such as gpointer to
+  // void *, GMainContext * to struct _GMainContext *, or each parameter of a
+  // callback signature.
+  const resolvedTypedefSpelling = (spelling: string): string => {
+    let current = spelling.trim();
+    for (let depth = 0; depth < 16; depth += 1) {
+      const match = /^((?:(?:const|volatile)\s+)*)(\w+)(\s*(?:\*\s*(?:const\s*)?)*)$/.exec(current);
+      const target = match ? explicitMacroCastTypes.get(match[2]!) : undefined;
+      if (!match || target === undefined) return current;
+      current = `${match[1]}${target}${match[3]}`.trim();
+    }
+    return current;
+  };
+  const resolvedCallbackSpelling = (spelling: string): string | undefined => {
+    const returnType = callbackReturnSpelling(spelling);
+    const parameters = callbackParameterSpellings(spelling);
+    if (returnType === null || parameters === null) return undefined;
+    const resolved = parameters.map(resolvedTypedefSpelling);
+    return `${resolvedTypedefSpelling(returnType)} (*)(${resolved.length > 0 ? resolved.join(", ") : "void"})`;
+  };
   const functionDeclarations = new Map<string, ForeignFunctionDeclaration>();
   visitWithNamespaces(root, (node, namespaces) => {
     if (node.kind !== "FunctionDecl" || !node.name || !node.type?.qualType) return;
@@ -656,9 +686,13 @@ function readHeader(
       const canonicalNativeName = child.type!.desugaredQualType
         ? qualifyNativeTypeSpelling(child.type!.desugaredQualType, namespaces, imported.byCName)
         : typedefHandleCanonical(child.type!.qualType!);
+      const written = canonicalNativeName ?? nativeName;
+      const resolved = resolvedCallbackSpelling(written) ?? resolvedTypedefSpelling(written);
       return {
         name: child.name ?? null,
-        type: { nativeName, canonicalNativeName },
+        type: resolved === nativeName
+          ? { nativeName, canonicalNativeName }
+          : { nativeName, canonicalNativeName, resolvedNativeName: resolved },
       };
     });
     const cSignature = node.type.qualType;
@@ -1459,6 +1493,38 @@ function collectNamedTypes(
       });
     }
   }
+  // A typedef spelling keeps its scalar or enum alias; otherwise Clang's builtin type maps.
+  const constantTypeName = (qualType: string, desugaredQualType = qualType): string | null => {
+    const named = resolvePotentialNamedType(qualType, [], namedTypes);
+    const typeName = named?.kind === "scalar" || named?.kind === "enum"
+      ? named.typeName
+      : mapBuiltinType(desugaredQualType);
+    return typeName === "void" || typeName === "boolean" ? null : typeName;
+  };
+  // Members of enums with no typedef, such as Carbon's `enum { kVK_ANSI_J = 0x26 }`,
+  // take the type Clang gives each one. Only file-scope enums and, in C, enums
+  // nested in records belong to the header's API; function-local ones do not.
+  // C++ gives each member its enum's type, which has no Z name, so none map there.
+  const addFileScopeEnumMembers = (scope: ClangNode): void => {
+    for (const child of scope.inner ?? []) {
+      if (child.kind === "RecordDecl") addFileScopeEnumMembers(child);
+      if (child.kind !== "EnumDecl") continue;
+      for (const constant of child.inner ?? []) {
+        if (constant.kind !== "EnumConstantDecl" || !constant.name || !constant.type?.qualType) continue;
+        if (constants.has(constant.name)) continue;
+        const typeName = constantTypeName(constant.type.qualType, constant.type.desugaredQualType);
+        if (!typeName) continue;
+        constants.set(constant.name, {
+          name: constant.name,
+          cName: constant.name,
+          typeName,
+          sourceKind: "enum",
+          metadata: foreignDeclarationMetadata(constant),
+        });
+      }
+    }
+  };
+  addFileScopeEnumMembers(root);
   // Header-defined scalar constants such as AppKit's
   // `static const NSModalResponse NSModalResponseOK` are values, not enum
   // cases or preprocessor macros. They are nevertheless safe, typed native
@@ -1474,13 +1540,8 @@ function collectNamedTypes(
       || !node.type?.qualType
       || !/^const\b/.test(node.type.qualType.trim())
     ) return;
-    const named = resolvePotentialNamedType(node.type.qualType, [], namedTypes);
-    const typeName = named?.kind === "scalar"
-      ? named.typeName
-      : named?.kind === "enum"
-        ? named.typeName
-        : mapBuiltinType(node.type.desugaredQualType ?? node.type.qualType);
-    if (!typeName || typeName === "void" || typeName === "boolean") return;
+    const typeName = constantTypeName(node.type.qualType, node.type.desugaredQualType);
+    if (!typeName) return;
     constants.set(node.name, {
       name: node.name,
       cName: node.name,
@@ -2815,7 +2876,10 @@ let cachedTargetWidths: { long: number; pointer: number } | null = null;
 
 function targetIntegerWidths(): { long: number; pointer: number } {
   if (cachedTargetWidths) return cachedTargetWidths;
-  const result = spawnSync("clang", ["-dM", "-E", "-x", "c", "/dev/null"], { encoding: "utf8" });
+  const result = spawnSync("clang", ["-dM", "-E", "-x", "c", emptyClangInput], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   const longMatch = result.status === 0 ? /^#define __SIZEOF_LONG__ (\d+)$/m.exec(result.stdout) : null;
   const pointerMatch = result.status === 0 ? /^#define __SIZEOF_POINTER__ (\d+)$/m.exec(result.stdout) : null;
   const fallbackPointer = process.arch.includes("64") ? 8 : 4;

@@ -1,0 +1,644 @@
+import fs from "std/fs";
+import process from "std/process";
+import { Set } from "std/collections";
+import { compilerHostArchitecture, compilerHostPlatform } from "./host-platform.zs";
+import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
+import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
+import { prepareCheckedModules } from "../frontend/lowering-ir.zs";
+import { addIterationModule, parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
+import {
+  importedModulePath,
+  directoryName,
+  isLocalModuleHeader,
+  isStandardModuleHeader,
+  iterationModuleSource,
+  normalizedModulePath,
+  sourceStandardModuleRelativePath,
+} from "../frontend/module-paths.zs";
+import {
+  resolveModuleDeclarations,
+  resolveParsedModulesWithForeignContracts,
+} from "../frontend/module-resolver.zs";
+import { ParsedModule } from "../frontend/module-symbols.zs";
+import {
+  ModuleGraph,
+  ModuleResolveError,
+  ModuleResolveErrorKind,
+  ModuleSource,
+  codedModuleResolutionError,
+  moduleResolutionError,
+} from "../frontend/semantic-model.zs";
+import { NativeForeignModuleContract } from "../frontend/semantic-foreign.zs";
+import { diagnosticMessage } from "./diagnostics.zs";
+import {
+  cachedParse,
+  evictForeignCaches,
+  forgetStamps,
+  keepParse,
+  loadForeignModuleContract,
+  readSourceText,
+  SourceCache,
+} from "./foreign-project.zs";
+import { applyGeneratedCallAdapters, requireSingleAdapterExports } from "./generated-call-adaptation.zs";
+import {
+  applyGeneratedBuildOverlay,
+  loadProjectConfig,
+  NativeProjectConfig,
+} from "./project-manifest.zs";
+
+export struct NativeProject {
+  entryPath: String;
+  config: NativeProjectConfig;
+  modules: Array<ParsedModule>;
+  foreignModules: Array<NativeForeignModuleContract>;
+  graph: ModuleGraph;
+}
+
+// A project's declarations, its bodies unchecked, with each declaration error
+// found in place of stopping at the first.
+export struct NativeProjectDeclarations {
+  modules: Array<ParsedModule>;
+  graph: ModuleGraph;
+  errors: Array<ModuleResolveError>;
+}
+
+function sourceStandardModulePath(in header: String): Option<String> {
+  const relative = match (sourceStandardModuleRelativePath(header)) {
+    some(relative) => relative;
+    none => return Option<String>.none;
+  };
+  const executablePath = match (attempt process.executablePath()) {
+    success(path) => path;
+    failure(_) => return Option<String>.none;
+  };
+  const executableDirectory = directoryName(executablePath);
+  let roots = Array<String>();
+  roots.push(normalizedModulePath(`${executableDirectory}/stdlib`));
+  roots.push(normalizedModulePath(`${executableDirectory}/../stdlib`));
+  for (const root of roots) {
+    const candidate = normalizedModulePath(`${root}/${relative}`);
+    if (fs.exists(candidate) && !fs.isDirectory(candidate)) {
+      return Option.some(candidate);
+    }
+  }
+  return Option<String>.none;
+}
+
+function sourcePackageModulePath(
+  in config: NativeProjectConfig,
+  in header: String
+): Option<String> {
+  for (const sourceImport of config.sourceImports) {
+    if (sourceImport.specifier == header) return Option.some(copy sourceImport.path);
+  }
+  return Option<String>.none;
+}
+
+function sourcePackageRootForHeader(
+  in config: NativeProjectConfig,
+  in header: String
+): Option<String> {
+  for (const sourceImport of config.sourceImports) {
+    let rootSpecifier = true;
+    let index: usize = 0;
+    while (index < sourceImport.specifier.byteLength) {
+      if (sourceImport.specifier.byteAt(index) == 47) rootSpecifier = false;
+      index = index + 1;
+    }
+    if (!rootSpecifier) continue;
+    const prefix = `${sourceImport.specifier}/`;
+    if (
+      header.byteLength > prefix.byteLength
+      && header.copyBytes(0, prefix.byteLength) == prefix
+    ) return Option.some(copy sourceImport.specifier);
+  }
+  return Option<String>.none;
+}
+
+function sourcePackageIdentity(
+  in config: NativeProjectConfig,
+  in path: String
+): String {
+  for (const generated of config.generatedModulePackages) {
+    if (generated.path == path) return copy generated.packageIdentity;
+  }
+  let selected = "";
+  let selectedLength: usize = 0;
+  for (const identity of config.packageIdentities) {
+    const prefix = `${identity.rootDirectory}/`;
+    const inside = (
+      path == identity.rootDirectory
+      || (
+        path.byteLength > prefix.byteLength
+        && path.copyBytes(0, prefix.byteLength) == prefix
+      )
+    );
+    if (!inside || identity.rootDirectory.byteLength <= selectedLength) continue;
+    selected = copy identity.id;
+    selectedLength = identity.rootDirectory.byteLength;
+  }
+  return selected;
+}
+
+function loadModule(
+  in path: String,
+  in config: NativeProjectConfig,
+  inout loaded: Set<String>,
+  inout loadedForeign: Set<String>,
+  inout modules: Array<ParsedModule>,
+  inout foreignModules: Array<NativeForeignModuleContract>,
+  inout sharedForeignContractKeys: Array<String>,
+  inout sharedForeignContracts: Array<NativeForeignContractSet>,
+  inout cache: SourceCache,
+  collectErrors: boolean,
+  inout declarationErrors: Array<ModuleResolveError>
+): void throws String {
+  const normalized = normalizedModulePath(path);
+  const canonical = try fs.realPath(normalized);
+  if (loaded.has(canonical)) return;
+  loaded.add(copy canonical);
+
+  const source = try readSourceText(cache, canonical);
+  let packageSpecifiers = Array<String>();
+  for (const sourceImport of config.sourceImports) {
+    if (sourceImport.path == canonical) {
+      packageSpecifiers.push(copy sourceImport.specifier);
+    }
+  }
+  const targetPlatform = match (in config.platform) {
+    some(value) => copy value;
+    none => compilerHostPlatform();
+  };
+  const targetMinimumVersion = match (in config.minimumVersion) {
+    some(value) => copy value;
+    none => "";
+  };
+  const moduleSource = ModuleSource({
+    path: copy canonical,
+    source,
+    packageIdentity: sourcePackageIdentity(config, canonical),
+    targetPlatform,
+    targetArchitecture: compilerHostArchitecture(),
+    targetMinimumVersion,
+    packageSpecifiers,
+  });
+  // A parse `z lsp` kept for this exact input is reused; a new one is kept.
+  let reused = false;
+  const parsed = match (cachedParse(cache, moduleSource)) {
+    some(kept) => {
+      reused = true;
+      select kept;
+    }
+    none => {
+      const parsedOutcome = attempt parseModuleSyntax(moduleSource);
+      select match (parsedOutcome) {
+        success(fresh) => fresh;
+        failure(error) => throw diagnosticMessage(error, moduleSource.source);
+      };
+    }
+  };
+  // With `collectErrors`, a parsed module whose declarations clash is kept
+  // and its error recorded.
+  if (!reused) {
+    match (attempt validateParsedModule(parsed)) {
+      success => {
+        if (cache.keepsParses) keepParse(inout cache, moduleSource, parsed);
+      }
+      failure(error) => {
+        if (!collectErrors) throw diagnosticMessage(error, moduleSource.source);
+        declarationErrors.push(error);
+      }
+    }
+  }
+
+  let dependencies = Array<String>();
+  // A re-export names a Z source module; the module graph reports one that
+  // names a standard module.
+  for (const declaration of parsed.program.reexports) {
+    if (isLocalModuleHeader(declaration.header)) {
+      dependencies.push(importedModulePath(canonical, declaration.header));
+      continue;
+    }
+    if (isStandardModuleHeader(declaration.header)) {
+      match (sourceStandardModulePath(declaration.header)) {
+        some(path) => dependencies.push(path);
+        none => {}
+      }
+      continue;
+    }
+    match (sourcePackageModulePath(config, declaration.header)) {
+      some(path) => {
+        dependencies.push(path);
+        continue;
+      }
+      none => {}
+    }
+    match (sourcePackageRootForHeader(config, declaration.header)) {
+      some(packageRoot) => {
+        const subpath = declaration.header.copyBytes(
+          packageRoot.byteLength + 1,
+          declaration.header.byteLength
+        );
+        throw `${canonical}:${declaration.line}:${declaration.column}: package "${packageRoot}" does not export subpath "./${subpath}"`;
+      }
+      none => {}
+    }
+    throw `${canonical}:${declaration.line}:${declaration.column}: error: re-exports name a Z source module; ${declaration.header} is not one`;
+  }
+  for (const declaration of parsed.program.imports) {
+    if (isLocalModuleHeader(declaration.header)) {
+      dependencies.push(importedModulePath(canonical, declaration.header));
+      continue;
+    }
+    if (isStandardModuleHeader(declaration.header)) {
+      match (sourceStandardModulePath(declaration.header)) {
+        some(path) => dependencies.push(path);
+        none => {}
+      }
+      continue;
+    }
+    match (sourcePackageModulePath(config, declaration.header)) {
+      some(path) => {
+        dependencies.push(path);
+        continue;
+      }
+      none => {}
+    }
+    match (sourcePackageRootForHeader(config, declaration.header)) {
+      some(packageRoot) => {
+        const subpath = declaration.header.copyBytes(
+          packageRoot.byteLength + 1,
+          declaration.header.byteLength
+        );
+        throw `${canonical}:${declaration.line}:${declaration.column}: package "${packageRoot}" does not export subpath "./${subpath}"`;
+      }
+      none => {}
+    }
+    const header = copy declaration.header;
+    const line = declaration.line;
+    const column = declaration.column;
+    const foreignKey = `${canonical}\n${header}`;
+    if (!loadedForeign.has(foreignKey)) {
+      loadedForeign.add(copy foreignKey);
+      // Keyed like the graph: parsed.path is normalized, while realPath
+      // answers with backslashes on Windows.
+      const foreignModule = try loadForeignModuleContract(
+        parsed.path,
+        moduleSource.source,
+        declaration.moduleName,
+        header,
+        line,
+        column,
+        config,
+        inout sharedForeignContractKeys,
+        inout sharedForeignContracts,
+        inout cache
+      );
+      foreignModules.push(foreignModule);
+    }
+  }
+  modules.push(parsed);
+  for (const dependency of dependencies) {
+    try loadModule(
+      dependency,
+      config,
+      inout loaded,
+      inout loadedForeign,
+      inout modules,
+      inout foreignModules,
+      inout sharedForeignContractKeys,
+      inout sharedForeignContracts,
+      inout cache,
+      collectErrors,
+      inout declarationErrors
+    );
+  }
+}
+
+// Once every file is loaded: the one module that has none.
+function loadIterationModule(inout modules: Array<ParsedModule>): void throws String {
+  match (attempt addIterationModule(inout modules)) {
+    success => {}
+    failure(error) => throw diagnosticMessage(error, iterationModuleSource);
+  }
+}
+
+// `release` is the build mode `build.release` and `if comptime` see; `z check`,
+// `z test`, and `z emit` load in debug mode.
+export function loadProject(
+  in entryPath: String,
+  in generatedPath: Option<String>,
+  release: boolean
+): NativeProject throws String {
+  let cache = SourceCache({});
+  const loaded = attempt loadCachedProject(entryPath, generatedPath, release, inout cache);
+  // Not in loadCachedProject, which `z lsp` checks with on every edit.
+  evictForeignCaches(inout cache);
+  return match (loaded) {
+    success(project) => project;
+    failure(message) => throw message;
+  };
+}
+
+// As loadProject, reading through `cache` and keeping what it can reuse.
+export function loadCachedProject(
+  in entryPath: String,
+  in generatedPath: Option<String>,
+  release: boolean,
+  inout cache: SourceCache
+): NativeProject throws String {
+  forgetStamps(inout cache);
+  cache.unsharedEntries = Set<String>();
+  const normalizedEntry = normalizedModulePath(entryPath);
+  const canonicalEntry = try fs.realPath(normalizedEntry);
+  let config = try loadProjectConfig(canonicalEntry);
+  match (in generatedPath) {
+    some(path) => try applyGeneratedBuildOverlay(inout config, path);
+    none => {}
+  }
+  let loaded = Set<String>();
+  let loadedForeign = Set<String>();
+  let modules = Array<ParsedModule>();
+  let foreignModules = Array<NativeForeignModuleContract>();
+  let sharedForeignContractKeys = Array<String>();
+  let sharedForeignContracts = Array<NativeForeignContractSet>();
+  let declarationErrors = Array<ModuleResolveError>();
+  try loadModule(
+    canonicalEntry,
+    config,
+    inout loaded,
+    inout loadedForeign,
+    inout modules,
+    inout foreignModules,
+    inout sharedForeignContractKeys,
+    inout sharedForeignContracts,
+    inout cache,
+    false,
+    inout declarationErrors
+  );
+  try loadIterationModule(inout modules);
+
+  const baseGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
+    modules,
+    canonicalEntry,
+    foreignModules
+  );
+  let graph = match (baseGraphOutcome) {
+    success(graph) => graph;
+    failure(error) => {
+      const sourceOutcome = attempt readSourceText(cache, error.path);
+      const message = match (sourceOutcome) {
+        success(source) => diagnosticMessage(error, source);
+        failure(_) => `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
+      };
+      throw message;
+    }
+  };
+  if (config.generatedCallAdapters.length > 0) {
+    let generatedPaths = Array<String>();
+    {
+      // Adapter discovery needs the first checked graph, but rebuilding the
+      // adapted graph does not. Release its SDK-sized semantic tables before
+      // constructing their replacement instead of keeping both graphs alive.
+      const initialGraph = move graph;
+      generatedPaths = try applyGeneratedCallAdapters(
+        inout modules,
+        initialGraph,
+        config
+      );
+    }
+    for (const adapterModulePath of generatedPaths) {
+      try loadModule(
+        adapterModulePath,
+        config,
+        inout loaded,
+        inout loadedForeign,
+        inout modules,
+        inout foreignModules,
+        inout sharedForeignContractKeys,
+        inout sharedForeignContracts,
+        inout cache,
+        false,
+        inout declarationErrors
+      );
+    }
+    try loadIterationModule(inout modules);
+    try requireSingleAdapterExports(modules, config);
+    const adaptedGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
+      modules,
+      canonicalEntry,
+      foreignModules
+    );
+    const adaptedGraph = match (adaptedGraphOutcome) {
+      success(adapted) => adapted;
+      failure(error) => {
+        const sourceOutcome = attempt readSourceText(cache, error.path);
+        const message = match (sourceOutcome) {
+          success(source) => diagnosticMessage(error, source);
+          failure(_) => `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
+        };
+        throw message;
+      }
+    };
+    graph = adaptedGraph;
+  }
+  const preparedOutcome = attempt prepareCheckedModules(inout modules, graph, release);
+  match (preparedOutcome) {
+    success => {}
+    failure(error) => {
+      const sourceOutcome = attempt readSourceText(cache, error.path);
+      const message = match (sourceOutcome) {
+        success(source) => diagnosticMessage(error, source);
+        failure(_) => `${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`;
+      };
+      throw message;
+    }
+  }
+  // A framework header links its framework, as in Stage 0, so a single-file
+  // program importing <AppKit/AppKit.h> needs no manifest entry.
+  for (const foreignModule of foreignModules) {
+    if (foreignModule.contracts.framework.byteLength == 0) continue;
+    let listed = false;
+    for (const existing of config.linkFrameworks) {
+      if (existing == foreignModule.contracts.framework) listed = true;
+    }
+    if (!listed) config.linkFrameworks.push(copy foreignModule.contracts.framework);
+  }
+  // Threads that place work on main may run under the Darwin main run loop:
+  // Stage 0 links CoreFoundation for such a program, so its headers may use
+  // the run loop without a manifest entry.
+  const frameworkPlatform = match (in config.platform) {
+    some(value) => copy value;
+    none => compilerHostPlatform();
+  };
+  if (frameworkPlatform == "macos") {
+    let runLoopProgram = false;
+    for (const module of modules) {
+      if (programPlacesWorkFromThreads(module.program)) runLoopProgram = true;
+    }
+    let listed = false;
+    for (const existing of config.linkFrameworks) {
+      if (existing == "CoreFoundation") listed = true;
+    }
+    if (runLoopProgram && !listed) config.linkFrameworks.push("CoreFoundation");
+  }
+  // Foreign imports are resolved relative to their declaring source module.
+  // The emitted translation unit lives elsewhere, so final compilation needs
+  // those same directories, including generated modules and a nested entry.
+  // Add them only after import resolution; this is an effective build setting,
+  // not a change to which headers the foreign importer is allowed to discover.
+  let includeDirectories = Set<String>();
+  includeDirectories.add(copy config.directory);
+  for (const directory of config.includeDirectories) {
+    includeDirectories.add(copy directory);
+  }
+  const entryDirectory = directoryName(canonicalEntry);
+  if (!includeDirectories.has(entryDirectory)) {
+    includeDirectories.add(copy entryDirectory);
+    config.includeDirectories.push(copy entryDirectory);
+  }
+  for (const moduleIndex of graph.dependencyOrder) {
+    const directory = directoryName(graph.modules[moduleIndex].path);
+    if (!includeDirectories.has(directory)) {
+      includeDirectories.add(copy directory);
+      config.includeDirectories.push(copy directory);
+    }
+  }
+  return NativeProject({
+    entryPath: canonicalEntry,
+    config,
+    modules,
+    foreignModules,
+    graph,
+  });
+}
+
+// As loadProject, resolving declarations only: no body is checked or prepared
+// for lowering, and generated call adapters, which need checked bodies, are
+// not applied. A lexer or parser error, or a module or foreign import that
+// cannot be loaded, still throws.
+export function loadProjectDeclarations(
+  in entryPath: String,
+  in generatedPath: Option<String>
+): NativeProjectDeclarations throws String {
+  let cache = SourceCache({});
+  const normalizedEntry = normalizedModulePath(entryPath);
+  const canonicalEntry = try fs.realPath(normalizedEntry);
+  let config = try loadProjectConfig(canonicalEntry);
+  match (in generatedPath) {
+    some(path) => try applyGeneratedBuildOverlay(inout config, path);
+    none => {}
+  }
+  let loaded = Set<String>();
+  let loadedForeign = Set<String>();
+  let modules = Array<ParsedModule>();
+  let foreignModules = Array<NativeForeignModuleContract>();
+  let sharedForeignContractKeys = Array<String>();
+  let sharedForeignContracts = Array<NativeForeignContractSet>();
+  let errors = Array<ModuleResolveError>();
+  try loadModule(
+    canonicalEntry,
+    config,
+    inout loaded,
+    inout loadedForeign,
+    inout modules,
+    inout foreignModules,
+    inout sharedForeignContractKeys,
+    inout sharedForeignContracts,
+    inout cache,
+    true,
+    inout errors
+  );
+  try loadIterationModule(inout modules);
+  evictForeignCaches(inout cache);
+  const graphOutcome = attempt resolveModuleDeclarations(
+    modules,
+    canonicalEntry,
+    foreignModules,
+    inout errors
+  );
+  const graph = match (graphOutcome) {
+    success(graph) => graph;
+    failure(error) => throw `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
+  };
+  match (executableEntryError(modules, graph.entry, false)) {
+    some(error) => errors.push(error);
+    none => {}
+  }
+  return NativeProjectDeclarations({ modules, graph, errors });
+}
+
+// `main`, where an entry declares one, has the signature a program needs; with
+// `required`, the entry must declare it.
+export function validateExecutableEntry(
+  in project: NativeProject,
+  required: boolean
+): void throws String {
+  match (executableEntryError(project.modules, project.graph.entry, required)) {
+    some(error) => {
+      const label = error.code.byteLength > 0 ? `error[${error.code}]: ` : "";
+      throw `${error.path}:${error.line}:${error.column}: ${label}${error.message}`;
+    }
+    none => {}
+  }
+}
+
+function executableEntryError(
+  in modules: Array<ParsedModule>,
+  entry: usize,
+  required: boolean
+): Option<ModuleResolveError> {
+  const path = view modules[entry].path;
+  for (const declaration of modules[entry].program.functions) {
+    if (declaration.name != "main") continue;
+    // The entry point is found by name, so it has one declaration.
+    if (declaration.overloaded) {
+      return Option.some(codedModuleResolutionError(
+        ModuleResolveErrorKind.typeMismatch,
+        "Z0603",
+        path,
+        "main names an overloaded function",
+        declaration.line,
+        declaration.column,
+        1
+      ));
+    }
+    if (
+      declaration.parameters.length != 0
+      || declaration.returnType.name != "i32"
+    ) {
+      return Option.some(moduleResolutionError(
+        ModuleResolveErrorKind.typeMismatch,
+        path,
+        "`main` must have signature `function main(): i32`",
+        declaration.line,
+        declaration.column
+      ));
+    }
+    match (in declaration.errorType) {
+      some(_) => {
+        if (!declaration.asynchronous) {
+          return Option.some(moduleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            path,
+            "`main` cannot throw in the bootstrap runtime",
+            declaration.line,
+            declaration.column
+          ));
+        }
+      }
+      none => {}
+    }
+    return Option<ModuleResolveError>.none;
+  }
+  if (required) {
+    return Option.some(moduleResolutionError(
+      ModuleResolveErrorKind.missingExport,
+      path,
+      "program must declare `function main(): i32`",
+      1,
+      1
+    ));
+  }
+  return Option<ModuleResolveError>.none;
+}

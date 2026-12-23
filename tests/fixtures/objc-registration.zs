@@ -12,7 +12,8 @@ class RegistrationHandler implements native.ZRegistrationHandler {
   }
 }
 
-class RegistrationRoot on thread.main {
+@thread(main)
+class RegistrationRoot {
   owner: native.ZRegistrationOwner;
   registration: objc.Registration;
 
@@ -21,7 +22,8 @@ class RegistrationRoot on thread.main {
   }
 }
 
-function createRegistrationRoot(): RegistrationRoot on thread.main {
+@thread(main)
+function createRegistrationRoot(): RegistrationRoot {
   const owner = native.ZRegistrationOwner.alloc().init();
   const handler = new RegistrationHandler({});
   const registration = objc.register({

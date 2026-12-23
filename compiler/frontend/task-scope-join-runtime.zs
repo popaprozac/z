@@ -30,12 +30,8 @@ static void z_stage1_task_scope_begin_join(Z_TaskScope *scope, bool cancel) {
   scope->closing = true;
   if (cancel) scope->cancelling = true;
   z_stage1_task_scope_unlock(scope);
-  // Admission is now closed. Job completion/destruction, like joining, runs
-  // on main; do not hold the admission mutex while forwarding cancellation.
-  if (cancel) {
-    for (Z_TaskScopeJob *job = scope->jobs; job != NULL; job = job->scope_next)
-      z_stage1_async_request_cancel(&job->task);
-  }
+  // Admission is now closed; the walk pins each job it cancels.
+  if (cancel) z_stage1_task_scope_cancel_jobs(scope);
 }
 
 static void z_stage1_task_scope_join_cancel(Z_AsyncTask *task) {
@@ -64,7 +60,6 @@ static void z_stage1_task_scope_join_poll(Z_AsyncTask *task) {
   }
   z_stage1_task_scope_unlock(scope);
   if (!complete) return;
-  z_stage1_task_scope_discard_jobs(scope);
   task->cancelled = task->cancellation_requested;
   task->completed = true;
 }
@@ -83,7 +78,7 @@ static void z_stage1_task_scope_join_destroy(Z_AsyncTask *task) {
   }
   z_stage1_async_remove_queued(task);
   if (join->waiting) abort();
-  Z_TaskScope_release(join->scope);
+  z_stage1_task_scope_release_ref(join->scope);
   free(join);
 }
 
@@ -96,7 +91,7 @@ static __attribute__((unused)) Z_AsyncInvocation z_stage1_task_scope_join_start(
   join->task.poll = z_stage1_task_scope_join_poll;
   join->task.request_cancel = z_stage1_task_scope_join_cancel;
   join->task.executor = executor;
-  join->scope = Z_TaskScope_retain(scope);
+  join->scope = z_stage1_task_scope_retain_ref(scope);
   join->cancel = cancel;
   // The await itself closes admission and forwards cancellation: operations
   // already queued ahead of this join task must observe it before they run.

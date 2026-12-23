@@ -39,6 +39,10 @@ export type ContractParameter = {
   readonly fixedValueLocation: SourceLocation | null;
   readonly explicitType: "cstring" | "clong" | null;
   readonly literal: string | null;
+  // Native only: a string argument that chooses this declaration of the
+  // function, and a handle type for a `void *` parameter.
+  readonly textLiteral: string | null;
+  readonly handleType: string | null;
 };
 
 export type ContractStatusValue = {
@@ -183,6 +187,9 @@ export type ForeignValueContract = {
   readonly moveLocation: SourceLocation | null;
   readonly deinitLocation: SourceLocation | null;
   readonly deinitFunction: string | null;
+  // A reference-counted handle: `share retain;` and `sink retainFloating;`.
+  readonly share: string | null;
+  readonly sink: string | null;
   readonly thread: ForeignThreadContract;
   readonly threadLocations: ForeignThreadContractLocations;
   readonly executorAffinity: "main" | null;
@@ -392,6 +399,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
     const nullOnly = at("null");
     let explicitType: "cstring" | "clong" | null = null;
     let literal: string | null = null;
+    let textLiteral: string | null = null;
+    let handleType: string | null = null;
     let type: { readonly nullable: boolean; readonly location: SourceLocation };
     if (nullOnly) {
       type = { nullable: true, location: take().location };
@@ -399,6 +408,20 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       const token = take();
       explicitType = token.text as "cstring" | "clong";
       type = { nullable: false, location: token.location };
+    } else if (peek().kind === "string") {
+      const token = take();
+      textLiteral = token.text;
+      type = { nullable: false, location: token.location };
+    } else if (mode === "in" && !at("_")) {
+      const token = expectNativeName("a handle type name");
+      handleType = token.text;
+      let nullable = false;
+      if (at("|")) {
+        take();
+        expectText("null");
+        nullable = true;
+      }
+      type = { nullable, location: token.location };
     } else if (!at("_")) {
       const token = expectNativeName("`_`, a supported C ABI type, or a header constant");
       literal = token.text;
@@ -452,6 +475,12 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
     if (literal && mode !== "value") {
       fail(name, "a native literal discriminant cannot declare in, inout, out, or move");
     }
+    if (textLiteral !== null && mode !== "value") {
+      fail(name, "a string-literal parameter cannot declare in, inout, out, or move");
+    }
+    if ((textLiteral !== null || handleType) && (release || fixed || nullOnly)) {
+      fail(name, "a string-literal or handle-typed parameter cannot also declare null, fixed, or deinit");
+    }
     if (explicitType && mode !== "value" && mode !== "in") {
       fail(name, "an explicit variadic parameter supports value or in access");
     }
@@ -472,6 +501,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       fixedValueLocation,
       explicitType,
       literal,
+      textLiteral,
+      handleType,
     };
   };
   const emptyThreadContract = (): {
@@ -514,6 +545,22 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       locations: { location: start.location, transfer, share, deinit },
     };
   };
+  // `@thread(main)` above `export type` or `export function`, or in front of a
+  // selector callback's function type.
+  const parseThreadAttribute = (): {
+    readonly affinity: "main";
+    readonly location: SourceLocation;
+  } | null => {
+    if (!at("@")) return null;
+    const attribute = take();
+    expectText("thread");
+    expectText("(");
+    const executor = expectIdentifier("`main` in `@thread(...)`");
+    if (executor.text !== "main") fail(executor, "a native declaration can only be marked `@thread(main)`");
+    expectText(")");
+    return { affinity: "main", location: attribute.location };
+  };
+  // The `on thread.main` suffix, still accepted after the name or result.
   const parseExecutorAffinity = (): {
     readonly affinity: "main";
     readonly location: SourceLocation;
@@ -619,6 +666,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       expectText(";");
       continue;
     }
+    const attributeAffinity = parseThreadAttribute();
     expectText("export");
     if (at("type")) {
       const start = take();
@@ -626,7 +674,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       const name = parsedName.name;
       if (typeNames.has(name)) fail(start, `duplicate declaration contract for foreign type ${JSON.stringify(name)}`);
       typeNames.add(name);
-      const executorAffinity = parseExecutorAffinity();
+      const executorAffinity = attributeAffinity ?? parseExecutorAffinity();
       if (at(";")) {
         if (!executorAffinity) fail(peek(), "an affinity-only foreign type declaration requires `on thread.main`");
         take();
@@ -642,6 +690,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
           moveLocation: null,
           deinitLocation: null,
           deinitFunction: null,
+          share: null,
+          sink: null,
           thread: emptyThread.thread,
           threadLocations: emptyThread.locations,
           executorAffinity: executorAffinity.affinity,
@@ -656,6 +706,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       let moveLocation: SourceLocation | null = null;
       let deinitLocation: SourceLocation | null = null;
       let deinitFunction: string | null = null;
+      let share: string | null = null;
+      let sink: string | null = null;
       let threadContract = emptyThreadContract();
       let discriminant: ForeignUnionDiscriminantContract | null = null;
       const fieldProjections: ForeignFieldProjectionContract[] = [];
@@ -703,9 +755,20 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
           threadContract = parseThreadContract(`foreign type ${JSON.stringify(name)}`);
           continue;
         }
+        if (at("share") || at("sink")) {
+          const fact = take();
+          if ((fact.text === "share" ? share : sink) !== null) {
+            fail(fact, `foreign type ${JSON.stringify(name)} cannot declare ${fact.text} more than once`);
+          }
+          const function_ = parseQualifiedName().name;
+          if (fact.text === "share") share = function_;
+          else sink = function_;
+          expectText(";");
+          continue;
+        }
         const capability = take();
         if (!["copy", "move", "deinit"].includes(capability.text)) {
-          fail(capability, `expected "copy", "move", "deinit", "thread", "project", or "discriminant" in foreign type contract, found ${JSON.stringify(capability.text)}`);
+          fail(capability, `expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found ${JSON.stringify(capability.text)}`);
         }
         if (capability.text === "copy") {
           if (copyLocation) fail(capability, `foreign type ${JSON.stringify(name)} cannot declare copy more than once`);
@@ -721,6 +784,18 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         expectText(";");
       }
       expectText("}");
+      if (share !== null || sink !== null) {
+        // A shared handle copies by taking a reference and is released by its
+        // named deinit; it is a pointer identity, not a value with C layout.
+        if (share === null) fail(start, `foreign type ${JSON.stringify(name)} declares sink without share`);
+        if (!deinitFunction) fail(start, `shared foreign type ${JSON.stringify(name)} must name its release with \`deinit\``);
+        if (copyLocation || moveLocation) {
+          fail(start, `shared foreign type ${JSON.stringify(name)} copies by share and cannot also declare copy or move`);
+        }
+        if (threadContract.locations.location || discriminant || fieldProjections.length > 0) {
+          fail(start, `shared foreign type ${JSON.stringify(name)} accepts only share, sink, deinit, and \`on thread.main\``);
+        }
+      }
       const hasLifecycle = Boolean(copyLocation || moveLocation || deinitLocation || threadContract.locations.location);
       if (discriminant && hasLifecycle) {
         throw new DiagnosticError(
@@ -733,7 +808,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
       if (hasLifecycle && !deinitLocation) {
         fail(start, `foreign value type ${JSON.stringify(name)} must declare deterministic deinit`);
       }
-      if (hasLifecycle && !copyLocation && !moveLocation) {
+      if (hasLifecycle && !copyLocation && !moveLocation && share === null) {
         fail(start, `foreign value type ${JSON.stringify(name)} must declare copy or move`);
       }
       if (!hasLifecycle && !executorAffinity && !discriminant && fieldProjections.length === 0) {
@@ -750,6 +825,8 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
         moveLocation,
         deinitLocation,
         deinitFunction,
+        share,
+        sink,
         thread: threadContract.thread,
         threadLocations: threadContract.locations,
         executorAffinity: executorAffinity?.affinity ?? null,
@@ -774,7 +851,7 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
     expectText(")");
     expectText(":");
     const returnType = parseReturnType();
-    const executorAffinity = parseExecutorAffinity();
+    const executorAffinity = attributeAffinity ?? parseExecutorAffinity();
     const returnNullable = returnType.nullable;
     const statusSuccessValues: (number | string)[] = [];
     const statusSuccessLocations: SourceLocation[] = [];
@@ -898,8 +975,13 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
             if (at("type")) {
               if (nativeType || signature) fail(callbackFact, `callback ${JSON.stringify(callback.text)} cannot declare more than one native type`);
               take();
-              if (at("(")) {
-                take();
+              const callbackAffinity = parseThreadAttribute();
+              if (callbackAffinity || at("(")) {
+                expectText("(");
+                // An Objective-C method's type states a SEL's erased signature;
+                // a C function's may also write `_` or `_ | null`, which the
+                // native compiler checks against the header.
+                const selector = name.includes(".");
                 const parameters: ForeignSelectorSignature["parameters"][number][] = [];
                 while (!at(")")) {
                   const location = peek().location;
@@ -910,18 +992,26 @@ export function parseForeignDeclarationContracts(source: string, fileName: strin
                   if (parameters.some((entry) => entry.name === parameter.text)) fail(parameter, `duplicate selector callback parameter ${JSON.stringify(parameter.text)}`);
                   expectText(":");
                   const type = expectIdentifier("an explicit selector callback type");
-                  if (type.text === "_") fail(type, "a selector callback type must be explicit because SEL erases its signature");
-                  parameters.push({ name: parameter.text, mode, typeName: type.text, location, typeLocation: type.location });
+                  if (selector && type.text === "_") fail(type, "a selector callback type must be explicit because SEL erases its signature");
+                  let typeName = type.text;
+                  if (!selector && at("|")) {
+                    take();
+                    expectText("null");
+                    typeName = `${typeName} | null`;
+                  }
+                  parameters.push({ name: parameter.text, mode, typeName, location, typeLocation: type.location });
                   if (!at(",")) break;
                   take();
                 }
                 expectText(")");
                 expectText("=>");
                 const result = expectIdentifier("an explicit selector callback return type");
-                expectText("on");
-                expectText("thread");
-                expectText(".");
-                expectText("main");
+                if (selector && !callbackAffinity) {
+                  expectText("on");
+                  expectText("thread");
+                  expectText(".");
+                  expectText("main");
+                }
                 signature = { parameters, returnType: result.text, returnLocation: result.location, location: callbackFact.location };
                 expectText(";");
                 continue;
@@ -1363,6 +1453,15 @@ function validateUnionDiscriminantContract(
   };
 }
 
+// The release of the shared handle type a C result names, as `GtkWidget *`
+// or a pointer typedef, or null when it names none.
+function sharedHandleRelease(types: readonly ForeignValueContract[], nativeName: string): string | null {
+  const spelling = nativeName.replace(/^const\s+/, "").trim();
+  const pointee = spelling.endsWith("*") ? spelling.slice(0, -1).trim() : spelling;
+  const shared = types.find((type) => type.share !== null && type.name === pointee);
+  return shared?.deinitFunction ?? null;
+}
+
 export function foreignDeclarationApiNotes(
   contracts: ForeignDeclarationContracts,
   declarations: ReadonlyMap<string, ForeignFunctionDeclaration>,
@@ -1489,7 +1588,12 @@ export function foreignDeclarationApiNotes(
       objcMethods[method.key] = objectiveCMethodApiNote(contract, method.method, namedTypes, interfaces, fileName);
       continue;
     }
-    const selectorContract = contract.callbacks.find((callback) => callback.target || callback.signature);
+    // A declaration chosen by a string argument, or one that types a
+    // `void *` parameter as a handle, is checked by the native compiler only.
+    if (contract.parameters.some((parameter) => parameter.textLiteral !== null || parameter.handleType)) continue;
+    // A C function's callback may carry a type line, which the native
+    // compiler checks against the header; only a SEL takes a target.
+    const selectorContract = contract.callbacks.find((callback) => callback.target);
     if (selectorContract) throw new DiagnosticError(fileName, selectorContract.location,
       "target and inline callback type facts require an Objective-C SEL method parameter", { code: "Z0801" });
     if (contract.asyncCallback) {
@@ -1697,6 +1801,7 @@ export function foreignDeclarationApiNotes(
           releaseIndex,
           {
             ...callback,
+            signature: null,
             parameter: callback.release,
             location: callback.releaseLocation!,
           },
@@ -1738,6 +1843,11 @@ export function foreignDeclarationApiNotes(
         ...(contract.returnSemanticType === "view-cstring" ? { ownership: "borrowed" as const, semanticType: "view-cstring" as const } : {}),
         ...(contract.release ? { ownership: "owned" as const, release: contract.release } : {}),
         ...(contract.resultOwnership ? { ownership: contract.resultOwnership } : {}),
+        // Z owns a shared handle either way: a borrowed one takes its own
+        // reference on arrival. The native compiler checks the facts.
+        ...(sharedHandleRelease(contracts.types, declaration.overloads[0]?.returnType.nativeName ?? "")
+          ? { ownership: "owned" as const, release: sharedHandleRelease(contracts.types, declaration.overloads[0]?.returnType.nativeName ?? "")! }
+          : {}),
         ...(contract.resultBorrowedFrom
           ? { borrowedFromParameter: contract.parameters.findIndex((parameter) => parameter.name === contract.resultBorrowedFrom) }
           : {}),
@@ -2724,11 +2834,42 @@ function inferCallbackContextPosition(
   contract: ForeignCallbackContract,
   fileName: string,
 ): number {
+  // A header that erases the callback type (GCallback) takes the type line's
+  // signature: the context is the parameter named as the context.
+  const erased = declaration.overloads.every((overload) => {
+    const type = overload.parameters[callbackIndex]?.type;
+    const spellings = type
+      ? callbackParameterSpellings(type.resolvedNativeName ?? type.canonicalNativeName ?? type.nativeName)
+      : null;
+    return spellings !== null && spellings.length === 0;
+  });
+  if (erased && contract.signature) {
+    const position = contract.signature.parameters.findIndex((parameter) => parameter.name === contract.context);
+    if (position < 0) {
+      throw new DiagnosticError(
+        fileName,
+        contract.signature.location,
+        `the callback type for ${JSON.stringify(contract.parameter)} must list its context ${JSON.stringify(contract.context)}`,
+        { code: "Z0801" },
+      );
+    }
+    return position;
+  }
+  if (erased && contract.parameter !== contract.release) {
+    throw new DiagnosticError(
+      fileName,
+      contract.location,
+      `callback ${JSON.stringify(contract.parameter)} on ${JSON.stringify(declaration.name)} erases its signature; state it with \`type (...) => ...;\` in the callback block`,
+      { code: "Z0801" },
+    );
+  }
   const positions = new Set<number>();
   for (const overload of declaration.overloads) {
     const type = overload.parameters[callbackIndex]?.type;
+    // The resolved signature finds a context spelled through a typedef such
+    // as GLib's gpointer.
     const spellings = type
-      ? callbackParameterSpellings(type.canonicalNativeName ?? type.nativeName)
+      ? callbackParameterSpellings(type.resolvedNativeName ?? type.canonicalNativeName ?? type.nativeName)
       : null;
     const candidates = spellings
       ?.map((spelling, index) => normalizeCallbackContextType(spelling) === "void *" ? index : -1)

@@ -202,21 +202,19 @@ backing storage or require you to write `copy` merely to preserve a named source
 
 ## Main-thread requirements enter the type system
 
-Imported Apple metadata and reviewed API notes can mark declarations
-`on thread.main`. A call from an unproven executor is rejected before native
-compilation.
+Imported Apple metadata and reviewed API notes can mark declarations as
+main-thread only. Such a declaration behaves like a `@thread(main)` Z function:
+an async caller on another thread reaches it with `await`, which hops to main,
+and a synchronous caller there is rejected before native compilation.
 
 ```z
-import { thread } from "std/thread";
-
 async function publish(in window: AppKit.NSWindow): void {
-  await on thread.main window.makeKeyAndOrderFront(null);
+  await window.makeKeyAndOrderFront(null); // runs on main
 }
 ```
 
-The placement is useful even when the function may be called from different
-executors: the call site proves where the native operation runs rather than
-depending on a convention in documentation.
+The declaration decides where the native operation runs, so the guarantee does
+not depend on a convention in documentation.
 
 ## Native subclasses (experimental)
 
@@ -267,7 +265,8 @@ A protocol adapter does not become an `NSWindow`. When native virtual dispatch
 is required, the first subclass tier creates a real native ARC object:
 
 ```z
-class SmoothWindow extends AppKit.NSWindow on thread.main {
+@thread(main)
+class SmoothWindow extends AppKit.NSWindow {
   constructor(frame: AppKit.NSRect) {
     super.initWithContentRect(
       frame,
@@ -494,7 +493,7 @@ arguments, captured or extracted `super`, and constructor returns hidden in
 expression blocks. A nested closure may still return to its own caller. The
 first native body-typing tier checks names, argument/result types, inherited
 properties, nominal base conversions, and receiver alias exclusivity using the
-ordinary checker. It also requires the imported `thread.main` capability.
+ordinary checker. The class must be marked `@thread(main)`, which needs no import.
 Native Objective-C references retain shared identity on ordinary assignment;
 explicit `move` does not apply to these references. Direct `this` capture is
 still outside the initial closure tier. A named alias can be retained in a typed
@@ -680,7 +679,8 @@ teardown.
 Optional adapter fields use ordinary Z `Option`:
 
 ```z
-class WindowResources on thread.main {
+@thread(main)
+class WindowResources {
   readonly handler: Option<objc.Adapter<WebKit.WKURLSchemeHandler>>;
 }
 
@@ -699,7 +699,7 @@ contain Objective-C objects or `id<Protocol>` remain outside the checked
 header-only function tier for now; prefer an imported Objective-C method or a
 reviewed declaration at that boundary.
 
-This first tier is conservatively `thread.main`-bound. It is distinct from
+This first tier is conservatively main-thread-bound. It is distinct from
 `objc.bind`, which owns adapters installed in zeroing weak properties, and from
 `objc.register`, which owns a checked add/remove lifetime.
 

@@ -176,8 +176,8 @@ async function main(): i32 {
 
 `task` starts a structured child task. Scopes join their children rather than
 silently abandoning them. Native OS-thread work is a separate operation through
-`thread.spawn`; executor placement such as `thread.main` does not imply creating
-a new thread.
+`thread.spawn`; marking a function `@thread(main)` chooses an existing thread
+and never creates one.
 
 ## Imports can cross the native boundary
 

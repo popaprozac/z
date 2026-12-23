@@ -5,15 +5,17 @@ import {
   previewApplication,
 } from "./state.zs";
 
+@thread(main)
 function updateAndInspect(
   inout updated: Application,
   in observed: Application
-): i32 on thread.main {
+): i32 {
   updated.increment();
   return observed.read();
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   let primary = currentApplication();
   const preview = previewApplication();
   return updateAndInspect(inout primary, preview);

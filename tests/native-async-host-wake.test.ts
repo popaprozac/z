@@ -13,7 +13,7 @@ test("wakes an idle native host loop after the first worker completion", () => {
         .replace('"./async-host-worker-wake.h"', JSON.stringify(resolve(projectRoot, "tests/fixtures/async-host-worker-wake.h")));
       const entry = resolve(directory, `${mode}.zs`);
       writeFileSync(entry, mode === "worker" ? fixture :
-        'import { delay } from "std/time";\nasync function pause(): void on thread.main { await delay(5); }\n'
+        'import { delay } from "std/time";\n@thread(main)\nasync function pause(): void { await delay(5); }\n'
           + fixture.replace("  const control =", "  const timer = updates.schedule(thread.main, async (): void => await pause());\n  const control ="));
       const compiler = process.env.Z_HOST_WAKE_COMPILER;
       const emitted = spawnSync(compiler ?? process.execPath, compiler ? ["emit", entry] : [cli, "self-host-emit", entry], {
@@ -113,8 +113,10 @@ test("services timer deadlines and external completions without false exhaustion
     const input = resolve(directory, "wait.zs");
     writeFileSync(input, `import { delay } from "std/time";
 import { thread } from "std/thread";
-async function waitForTimer(): void on thread.main { await delay(5); }
-async function main(): i32 on thread.main {
+@thread(main)
+async function waitForTimer(): void { await delay(5); }
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn((): i32 => 42);
   return await worker;
 }`);

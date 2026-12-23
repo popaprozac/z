@@ -341,6 +341,10 @@ export function generateC(
     lines.push(
       "#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)",
       "#define _POSIX_C_SOURCE 200809L",
+      // Defining _POSIX_C_SOURCE turns off glibc's default set, which declares realpath.
+      "#if !defined(_DEFAULT_SOURCE)",
+      "#define _DEFAULT_SOURCE 1",
+      "#endif",
       "#endif",
     );
   }
@@ -13588,16 +13592,16 @@ static void z_process_set_arguments(int argc, char **argv) {
 #if defined(_WIN32)
   DWORD capacity = 256;
   wchar_t *wide = NULL;
-  DWORD length = 0;
+  DWORD wide_length = 0;
   for (;;) {
     wide = (wchar_t *)malloc((size_t)capacity * sizeof(wchar_t));
     if (wide == NULL) abort();
-    length = GetModuleFileNameW(NULL, wide, capacity);
-    if (length == 0) {
+    wide_length = GetModuleFileNameW(NULL, wide, capacity);
+    if (wide_length == 0) {
       free(wide);
       return (${stringResult}){ .tag = ${stringFailure}, .data = { .failure = z_standard_error("could not locate the current executable") } };
     }
-    if (length < capacity) break;
+    if (wide_length < capacity) break;
     free(wide);
     wide = NULL;
     if (capacity > UINT32_MAX / 2) abort();
@@ -13607,7 +13611,7 @@ static void z_process_set_arguments(int argc, char **argv) {
     CP_UTF8,
     WC_ERR_INVALID_CHARS,
     wide,
-    (int)length,
+    (int)wide_length,
     NULL,
     0,
     NULL,
@@ -13623,7 +13627,7 @@ static void z_process_set_arguments(int argc, char **argv) {
     CP_UTF8,
     WC_ERR_INVALID_CHARS,
     wide,
-    (int)length,
+    (int)wide_length,
     resolved,
     utf8_length,
     NULL,

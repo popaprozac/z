@@ -1,4 +1,4 @@
-import { NativeValueBinding } from "./semantic-flow-state.zs";
+import { NativeValueBinding, valueBindingType } from "./semantic-flow-state.zs";
 import {
   identifierLookupName,
 } from "./semantic-expression-ownership.zs";
@@ -7,7 +7,7 @@ import {
   collectTypeIdentities,
 } from "./semantic-type-identities.zs";
 import { substituteGenericType } from "./semantic-type-ownership.zs";
-import { moduleSymbolIndex } from "./module-symbols.zs";
+import { moduleSymbolIndex, reexportSymbolIndex } from "./module-symbols.zs";
 import {
   ModuleBindingResolution,
   ModuleCallResolution,
@@ -18,6 +18,7 @@ import {
   ModuleObjCRegistrationResolution,
   ModuleObjCAdapterResolution,
   ModuleSemanticEvidence,
+  ModuleStaticMethodValue,
   ModuleSymbol,
   ModuleSymbolKind,
   ModuleTypeIdentity,
@@ -36,7 +37,7 @@ export function emptySemanticEvidence(): ModuleSemanticEvidence {
   });
 }
 
-function symbolVisibleToModule(
+export function symbolVisibleToModule(
   in modules: Array<ResolvedModule>,
   ownerModuleIndex: usize,
   requesterModuleIndex: usize,
@@ -58,18 +59,47 @@ function visibleFunctionLocation(
   const symbolIndex = moduleSymbolIndex(modules[ownerModuleIndex], name);
   if (
     symbolIndex < modules[ownerModuleIndex].symbols.length
-    && symbolVisibleToModule(
-      modules,
-      ownerModuleIndex,
-      requesterModuleIndex,
-      modules[ownerModuleIndex].symbols[symbolIndex]
-    )
     && modules[ownerModuleIndex].symbols[symbolIndex].kind
       == ModuleSymbolKind.functionSymbol
-  ) return Option.some(ModuleSymbolLocation({
-    moduleIndex: ownerModuleIndex,
-    symbolIndex,
-  }));
+  ) {
+    // Each member of an overload set keeps its own visibility: the name is
+    // visible when any member is, and the call chooses among those.
+    let candidate = symbolIndex;
+    if (modules[ownerModuleIndex].symbols[symbolIndex].overloaded) {
+      candidate = 0;
+      while (candidate < modules[ownerModuleIndex].symbols.length && !(
+        modules[ownerModuleIndex].symbols[candidate].overloaded
+        && modules[ownerModuleIndex].symbols[candidate].name == name
+        && symbolVisibleToModule(modules, ownerModuleIndex, requesterModuleIndex,
+          modules[ownerModuleIndex].symbols[candidate])
+      )) {
+        candidate = candidate + 1;
+      }
+    }
+    if (
+      candidate < modules[ownerModuleIndex].symbols.length
+      && symbolVisibleToModule(
+        modules,
+        ownerModuleIndex,
+        requesterModuleIndex,
+        modules[ownerModuleIndex].symbols[candidate]
+      )
+    ) return Option.some(ModuleSymbolLocation({
+      moduleIndex: ownerModuleIndex,
+      symbolIndex: candidate,
+    }));
+  }
+  // A re-export resolves where its chain ends (reexportSymbol).
+  const reexported = reexportSymbolIndex(modules[ownerModuleIndex], name);
+  if (reexported < modules[ownerModuleIndex].reexports.length) {
+    match (in modules[ownerModuleIndex].reexports[reexported].targetModule) {
+      some(origin) => {
+        const originName = copy modules[ownerModuleIndex].reexports[reexported].importedName;
+        if (origin != ownerModuleIndex) return visibleFunctionLocation(modules, origin, origin, originName);
+      }
+      none => {}
+    }
+  }
   return Option<ModuleSymbolLocation>.none;
 }
 
@@ -94,6 +124,17 @@ function visibleValueLocation(
     moduleIndex: ownerModuleIndex,
     symbolIndex,
   }));
+  // A re-export resolves where its chain ends (reexportSymbol).
+  const reexported = reexportSymbolIndex(modules[ownerModuleIndex], name);
+  if (reexported < modules[ownerModuleIndex].reexports.length) {
+    match (in modules[ownerModuleIndex].reexports[reexported].targetModule) {
+      some(origin) => {
+        const originName = copy modules[ownerModuleIndex].reexports[reexported].importedName;
+        if (origin != ownerModuleIndex) return visibleValueLocation(modules, origin, origin, originName);
+      }
+      none => {}
+    }
+  }
   return Option<ModuleSymbolLocation>.none;
 }
 
@@ -152,13 +193,18 @@ export function callableIdentifierLocation(
   return Option<ModuleSymbolLocation>.none;
 }
 
+// The function `calleeIndex` names, bare or through a namespace import. A
+// local in `bindings` that shadows the namespace keeps meaning the local.
 export function callableSymbolLocation(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  calleeIndex: usize
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>
 ): Option<ModuleSymbolLocation> {
-  if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression) {
+  // `in eight` names the function too, read as a value to lend.
+  if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression
+    || tree.nodes[calleeIndex].kind == ExpressionKind.argumentBindingExpression) {
     return callableIdentifierLocation(modules, moduleIndex, tree.nodes[calleeIndex].value);
   }
   if (
@@ -166,6 +212,16 @@ export function callableSymbolLocation(
     && tree.nodes[calleeIndex].children.length == 1
   ) {
     const receiverIndex = tree.nodes[calleeIndex].children[0];
+    let root = receiverIndex;
+    while (tree.nodes[root].kind == ExpressionKind.memberExpression && tree.nodes[root].children.length == 1) {
+      root = tree.nodes[root].children[0];
+    }
+    const rootName = identifierLookupName(tree.nodes[root].value);
+    const rootBinding = valueBindingType(bindings, rootName);
+    if (
+      tree.nodes[root].kind == ExpressionKind.identifierExpression
+      && rootBinding.byteLength > 0
+    ) return Option<ModuleSymbolLocation>.none;
     const member = tree.nodes[calleeIndex].value.copyBytes(
       0,
       tree.nodes[calleeIndex].value.byteLength
@@ -183,44 +239,83 @@ export function callableSymbolLocation(
       0,
       tree.nodes[receiverIndex].value.byteLength
     );
-    const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespace);
-    if (
-      symbolIndex < modules[moduleIndex].symbols.length
-      && modules[moduleIndex].symbols[symbolIndex].kind
-        == ModuleSymbolKind.namespaceSymbol
+    return namespaceFunctionLocation(modules, moduleIndex, namespace, memberName);
+  }
+  return Option<ModuleSymbolLocation>.none;
+}
+
+// The static method the name at `offset` reads as a value.
+export function staticMethodValueAt(
+  in evidence: ModuleSemanticEvidence,
+  offset: usize
+): Option<ModuleStaticMethodValue> {
+  for (const value of evidence.staticMethodValues) {
+    if (value.offset == offset) return Option.some(copy value);
+  }
+  return Option<ModuleStaticMethodValue>.none;
+}
+
+// A function name as lowering spells it: `plain`, or `util.plain` through a
+// namespace import.
+export function callableNameLocation(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in spelled: String
+): Option<ModuleSymbolLocation> {
+  let dot: usize = 0;
+  while (dot < spelled.byteLength && spelled.byteAt(dot) != 46) {
+    dot = dot + 1;
+  }
+  if (dot == spelled.byteLength) return callableIdentifierLocation(modules, moduleIndex, spelled);
+  const namespace = spelled.copyBytes(0, dot);
+  const member = spelled.copyBytes(dot + 1, spelled.byteLength);
+  const memberName = identifierLookupName(member);
+  return namespaceFunctionLocation(modules, moduleIndex, namespace, memberName);
+}
+
+function namespaceFunctionLocation(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in namespace: String,
+  in memberName: String
+): Option<ModuleSymbolLocation> {
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespace);
+  if (
+    symbolIndex < modules[moduleIndex].symbols.length
+    && modules[moduleIndex].symbols[symbolIndex].kind
+      == ModuleSymbolKind.namespaceSymbol
+  ) {
+    return match (
+      in modules[moduleIndex].symbols[symbolIndex].targetModule
     ) {
-      return match (
-        in modules[moduleIndex].symbols[symbolIndex].targetModule
-      ) {
-        some(target) => visibleFunctionLocation(
-          modules,
-          target,
-          moduleIndex,
-          memberName
+      some(target) => visibleFunctionLocation(
+        modules,
+        target,
+        moduleIndex,
+        memberName
+      );
+      none => {
+        const qualified = `${namespace}.${memberName}`;
+        const foreignIndex = moduleSymbolIndex(
+          modules[moduleIndex],
+          qualified
         );
-        none => {
-          const qualified = `${namespace}.${memberName}`;
-          const foreignIndex = moduleSymbolIndex(
-            modules[moduleIndex],
-            qualified
-          );
-          if (
-            foreignIndex < modules[moduleIndex].symbols.length
-            && modules[moduleIndex].symbols[foreignIndex].kind
-              == ModuleSymbolKind.importedSymbol
-          ) return match (
-            in modules[moduleIndex].symbols[foreignIndex].functionSignature
-          ) {
-            some(_) => Option<ModuleSymbolLocation>.some(ModuleSymbolLocation({
-              moduleIndex,
-              symbolIndex: foreignIndex,
-            }));
-            none => Option<ModuleSymbolLocation>.none;
-          };
-          return Option<ModuleSymbolLocation>.none;
-        }
-      };
-    }
+        if (
+          foreignIndex < modules[moduleIndex].symbols.length
+          && modules[moduleIndex].symbols[foreignIndex].kind
+            == ModuleSymbolKind.importedSymbol
+        ) return match (
+          in modules[moduleIndex].symbols[foreignIndex].functionSignature
+        ) {
+          some(_) => Option<ModuleSymbolLocation>.some(ModuleSymbolLocation({
+            moduleIndex,
+            symbolIndex: foreignIndex,
+          }));
+          none => Option<ModuleSymbolLocation>.none;
+        };
+        return Option<ModuleSymbolLocation>.none;
+      }
+    };
   }
   return Option<ModuleSymbolLocation>.none;
 }
@@ -282,14 +377,20 @@ function nestedForeignFunctionLocation(
   };
 }
 
+// The module-level value `index` names, bare or through a namespace import.
+// A local in `bindings` with that name, or the namespace's, keeps meaning the
+// local.
 export function foreignValueSymbolLocation(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  index: usize
+  index: usize,
+  in bindings: Array<NativeValueBinding>
 ): Option<ModuleSymbolLocation> {
   if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
     const name = identifierLookupName(tree.nodes[index].value);
+    const shadowing = valueBindingType(bindings, name);
+    if (shadowing.byteLength > 0) return Option<ModuleSymbolLocation>.none;
     const symbolIndex = moduleSymbolIndex(modules[moduleIndex], name);
     if (symbolIndex >= modules[moduleIndex].symbols.length) {
       return Option<ModuleSymbolLocation>.none;
@@ -328,6 +429,8 @@ export function foreignValueSymbolLocation(
       tree.nodes[receiver].kind != ExpressionKind.identifierExpression
     ) return Option<ModuleSymbolLocation>.none;
     const namespace = identifierLookupName(tree.nodes[receiver].value);
+    const shadowing = valueBindingType(bindings, namespace);
+    if (shadowing.byteLength > 0) return Option<ModuleSymbolLocation>.none;
     const member = identifierLookupName(tree.nodes[index].value);
     const namespaceIndex = moduleSymbolIndex(
       modules[moduleIndex],
@@ -394,9 +497,17 @@ export function recordCallResolution(
   in errorType: String,
   inout evidence: ModuleSemanticEvidence
 ): void {
+  // Lowering reads the type arguments by position: the receiver's first, then
+  // the callee's own as declared. Inference binds them in the order the
+  // expected result and the arguments settle them, which can differ.
   let typeParameters = Array<String>();
   let typeArguments = Array<String>();
   for (const substitution of substitutions) {
+    let own = false;
+    for (const typeParameter of signature.typeParameters) {
+      if (typeParameter == substitution.name) own = true;
+    }
+    if (own) continue;
     typeParameters.push(substitution.name.copyBytes(
       0,
       substitution.name.byteLength
@@ -405,6 +516,12 @@ export function recordCallResolution(
       0,
       substitution.typeName.byteLength
     ));
+  }
+  for (const typeParameter of signature.typeParameters) {
+    const typeArgument = valueBindingType(substitutions, typeParameter);
+    if (typeArgument.byteLength == 0) continue;
+    typeParameters.push(typeParameter.copyBytes(0, typeParameter.byteLength));
+    typeArguments.push(typeArgument);
   }
   let parameterModes = Array<String>();
   let parameterTypes = Array<String>();
@@ -442,6 +559,7 @@ export function recordCallResolution(
     foreignHeader: "",
     foreignSuccessValues: Array<String>(),
     foreignArguments: Array<ModuleForeignArgument>(),
+    foreignResultAcquire: signature.foreignResultAcquire,
   }));
   if (!evidence.callResolutionIndices.has(offset)) {
     evidence.callResolutionIndices.set(offset, resolutionIndex);
@@ -491,6 +609,7 @@ export function recordForeignCallFacts(
             value: argument.value.copyBytes(0, argument.value.byteLength),
             mode: argument.mode.copyBytes(0, argument.mode.byteLength),
             thread: argument.thread.copyBytes(0, argument.thread.byteLength),
+            adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
           })
         );
         if (
@@ -598,12 +717,13 @@ export function recordExpressionResolution(
 // with the scope (`async scope { ... } > 3`) starts at the scope's own
 // offset; no expression starts inside a keyword, so each keeps its record.
 // The key an operand's checked type is recorded under when its expression
-// holds a match value: lowering may run the operand ahead of that match, into
-// a temporary of this type. Expression nodes that start at the same source
-// offset share an offset key, so this one is made of the expression's start
-// and the node's index, above any source offset.
+// holds a match value or a nested `try`: lowering may run the operand ahead
+// of it, into a temporary of this type. Expression nodes that start at the
+// same source offset share an offset key, so this one is made of the
+// expression's start and the node's index, above any source offset and the
+// narrowed-read keys. It stays an exact integer for the Stage 0 bridge.
 export function operandTypeKey(expressionOffset: usize, node: usize): usize {
-  return 4611686018427387904 + expressionOffset * 65536 + node;
+  return 6755399441055744 + expressionOffset * 65536 + node;
 }
 
 // Where a `for` loop over an `Iterator<T>` records the type its `next`

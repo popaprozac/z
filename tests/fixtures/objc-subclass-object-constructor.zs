@@ -1,7 +1,8 @@
 import native from "./objc-subclass.h";
 import { thread } from "std/thread";
 
-class ObjectOwner extends native.ZSubclassFixture on thread.main {
+@thread(main)
+class ObjectOwner extends native.ZSubclassFixture {
   private resource: native.ZSubclassStoredResource;
   constructor(resource: native.ZSubclassStoredResource) {
     super.initWithValue(resource.storedValue);
@@ -10,7 +11,8 @@ class ObjectOwner extends native.ZSubclassFixture on thread.main {
   override function value(): i32 as "value" { return this.resource.value(); }
 }
 
-function makeOwner(): ObjectOwner on thread.main {
+@thread(main)
+function makeOwner(): ObjectOwner {
   const resource = native.z_subclass_stored_resource(42);
   const owner = new ObjectOwner(resource);
   // Construction retains an alias, never consumes the caller's reference.
@@ -18,14 +20,16 @@ function makeOwner(): ObjectOwner on thread.main {
   return owner;
 }
 
-function exercise(): i32 on thread.main {
+@thread(main)
+function exercise(): i32 {
   const owner = makeOwner();
   if (native.z_subclass_stored_live() != 1) return 1;
   if (owner.readVirtualValue() != 42) return 2;
   return 0;
 }
 
-function loopLifetimes(): i32 on thread.main {
+@thread(main)
+function loopLifetimes(): i32 {
   let index = 0;
   while (index < 3) {
     index = index + 1;
@@ -45,7 +49,8 @@ function loopLifetimes(): i32 on thread.main {
   return 0;
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const result = exercise();
   if (result != 0) return result;
   if (native.z_subclass_stored_live() != 0) return 3;

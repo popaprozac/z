@@ -9,6 +9,8 @@ export type SourceLocation = {
 
 export type Program = {
   readonly kind: "program";
+  /** The file uses a compiler attribute such as `@thread(main)`, whose thread names need no import. */
+  readonly threadAttributes?: boolean;
   readonly imports: ImportDeclaration[];
   readonly exports: ExportDeclaration[];
   /** Declarations exported only to modules in the same manifest-defined package. */
@@ -204,12 +206,16 @@ export type RawCapture = {
 export type ExecutorAffinity = {
   readonly executor: Expression;
   readonly onLocation: SourceLocation;
+  /** Written as `@thread(...)`, which names a built-in thread without an import. */
+  readonly attribute?: boolean;
 };
 
 export type CallableThreadContract = {
   readonly thread: "any";
   readonly capability: Expression;
   readonly onLocation: SourceLocation;
+  /** Written as `@thread(any)`, which names a built-in thread without an import. */
+  readonly attribute?: boolean;
 };
 
 export type TypeParameterConstraint = {
@@ -632,6 +638,19 @@ export type ExecutorPlacementExpression = {
   readonly call: CallExpression | null;
   readonly location: SourceLocation;
   readonly onLocation: SourceLocation;
+  // An `await f()` or `task f()` whose callee is marked `@thread(main)`: the
+  // checker made this placed call of it, so no `on thread.main` was written.
+  readonly implicit?: boolean;
+  // Such a hop of a synchronous callee: its arguments, which the caller
+  // evaluates before it hops. `call` passes each by its parameter `name`.
+  readonly hopArguments?: readonly HopArgument[];
+};
+
+export type HopArgument = {
+  readonly name: string;
+  readonly mode: "value" | "in" | "inout" | "out";
+  readonly type: string;
+  readonly expression: Expression;
 };
 
 export type ExecutorPlacementCapture = {

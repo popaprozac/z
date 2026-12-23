@@ -24,6 +24,7 @@ import {
   nativeFunctionSignature,
   nativeFunctionTypeName,
   nativeObjCObjectTypeName,
+  nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import { Map } from "std/collections";
@@ -45,6 +46,10 @@ export struct RawForeignContractParameter {
   release: String;
   line: usize;
   column: usize;
+  // A string argument that chooses this declaration of the function.
+  literal: String = "";
+  // A handle type for a `void *` parameter (`in instance: Button`).
+  handleType: String = "";
 }
 
 export struct RawForeignFunctionContract {
@@ -62,6 +67,8 @@ export struct RawForeignFunctionContract {
   resultBorrowedFrom: String;
   invalidates: Array<String>;
   resultRelease: String;
+  // `@thread(main)` above the function: it runs only on main.
+  executorAffinity: String = "";
   line: usize;
   column: usize;
 }
@@ -69,6 +76,11 @@ export struct RawForeignFunctionContract {
 export struct RawForeignCallbackContract {
   target: String = "";
   selectorSignature: Option<ModuleFunctionSignature> = Option<ModuleFunctionSignature>.none;
+  // A C callback's `type (...) => R;` line and its parameter names: it
+  // refines a header signature's handle nullability, or states the signature
+  // a header erases (`void (*)(void)`).
+  typeLine: Option<ModuleFunctionSignature> = Option<ModuleFunctionSignature>.none;
+  typeLineNames: Array<String> = Array<String>();
   parameter: String;
   context: String;
   release: String;
@@ -96,6 +108,11 @@ export struct RawForeignTypeContract {
   fieldProjections: Array<RawForeignFieldProjection>;
   line: usize;
   column: usize;
+  // A reference-counted handle (`share g_object_ref;`): the function that
+  // takes another reference, and the one that takes ownership of a floating
+  // reference (`sink g_object_ref_sink;`). Empty for every other type.
+  share: String = "";
+  sink: String = "";
 }
 
 export struct RawForeignFieldProjection {
@@ -124,6 +141,8 @@ export struct NativeForeignParameterContract {
   typeName: String;
   nullOnly: boolean;
   fixedValue: String;
+  // The string argument a call must pass to choose this declaration.
+  literal: String = "";
 }
 
 export struct NativeForeignFunctionContract {
@@ -142,6 +161,10 @@ export struct NativeForeignFunctionContract {
   // One member of a C++ overload set sharing `name`; calls select by arguments.
   overloaded: boolean = false;
   nativeSignature: String = "";
+  // A borrowed result of a shared handle type: Z takes its own reference.
+  resultAcquire: boolean = false;
+  // "thread.main" when the header or `.zd` contract says it runs only on main.
+  executorAffinity: String = "";
 }
 
 export struct NativeForeignCallbackContract {
@@ -152,6 +175,14 @@ export struct NativeForeignCallbackContract {
   lifetime: String;
   thread: String;
   cardinality: String;
+  // The C signature the generated adapter takes: the return spelling, then
+  // `;kind:spelling` per native parameter, where kind is `c` (the context),
+  // `v` (a value), `p` (a nullable handle), or `n` (a non-null handle).
+  adapter: String = "";
+  // A release callback's C signature when it takes more than the context,
+  // as GClosureNotify does: `void;c:spelling` then `;x:spelling` per
+  // parameter the release ignores. Empty for `void (*)(void *)`.
+  releaseAdapter: String = "";
 }
 
 export struct NativeForeignTypeContract {
@@ -177,6 +208,11 @@ export struct NativeForeignTypeContract {
   threadShare: boolean = false;
   threadDeinit: boolean = false;
   members: Array<NativeForeignCxxMemberContract> = Array<NativeForeignCxxMemberContract>();
+  // A shared handle (`share`, optionally `sink`): copies take a reference
+  // with resourceShare; a borrowed result takes one with resourceSink when
+  // declared, else resourceShare.
+  resourceShare: String = "";
+  resourceSink: String = "";
 }
 
 // One representable constructor, static method, or method overload.
@@ -395,19 +431,27 @@ function parseQualifiedName(
   return name;
 }
 
-function parseExecutorAffinity(
-  inout cursor: ForeignContractCursor
-): String throws String {
-  if (!atText(cursor, "on")) return "";
+// The `.zd` contract's affinity, else the header's (Clang `swift_attr("@UIActor")`
+// facts arrive as "main").
+function foreignAffinity(in declared: String, in header: Option<String>): String {
+  if (declared.byteLength > 0) return copy declared;
+  return match (in header) {
+    some(affinity) => affinity == "main" || affinity == "thread.main" ? "thread.main" : "";
+    none => "";
+  };
+}
+
+// `@thread(main)` above `export type` or `export function`, or in front of a
+// selector callback's function type: the native code runs only on main.
+function parseThreadAttribute(inout cursor: ForeignContractCursor): String throws String {
+  if (!atText(cursor, "@")) return "";
   cursor.index = cursor.index + 1;
-  const affinity = try parseQualifiedName(inout cursor);
-  if (affinity != "thread.main") {
-    throw contractError(
-      cursor,
-      `foreign declaration affinity must be "thread.main", found "${affinity}"`
-    );
-  }
-  return affinity;
+  try expectText(inout cursor, "thread");
+  try expectText(inout cursor, "(");
+  if (!atText(cursor, "main")) throw contractError(cursor, "a native declaration can only be marked `@thread(main)`");
+  cursor.index = cursor.index + 1;
+  try expectText(inout cursor, ")");
+  return "thread.main";
 }
 
 function parseInferredType(
@@ -477,10 +521,25 @@ function parseParameter(
   try expectText(inout cursor, ":");
   let nullOnly = false;
   let nullable = false;
+  let literal = "";
+  let handleType = "";
   if (atText(cursor, "null")) {
     nullOnly = true;
     nullable = true;
     cursor.index = cursor.index + 1;
+  } else if (cursor.tokens[cursor.index].kind == TokenKind.string) {
+    literal = cursor.tokens[cursor.index].text.copyBytes(
+      0,
+      cursor.tokens[cursor.index].text.byteLength
+    );
+    cursor.index = cursor.index + 1;
+  } else if (capability == "in" && !atText(cursor, "_")) {
+    handleType = try expectIdentifier(inout cursor, "`_` or a handle type name");
+    if (atText(cursor, "|")) {
+      cursor.index = cursor.index + 1;
+      try expectText(inout cursor, "null");
+      nullable = true;
+    }
   } else {
     nullable = try parseInferredType(inout cursor);
   }
@@ -533,6 +592,25 @@ function parseParameter(
       `null-only foreign parameter "${name}" cannot declare a capability`
     );
   }
+  if (literal.byteLength > 0 && capability != "value") {
+    throw contractErrorAt(
+      cursor,
+      line,
+      column,
+      `string-literal parameter "${name}" cannot declare in, inout, out, or move`
+    );
+  }
+  if (
+    (literal.byteLength > 0 || handleType.byteLength > 0)
+    && (fixedValue.byteLength > 0 || release.byteLength > 0)
+  ) {
+    throw contractErrorAt(
+      cursor,
+      line,
+      column,
+      `foreign parameter "${name}" cannot declare fixed or deinit with a string literal or handle type`
+    );
+  }
   if (nullOnly && release.byteLength > 0) {
     throw contractErrorAt(
       cursor,
@@ -568,6 +646,8 @@ function parseParameter(
     release,
     line,
     column,
+    literal,
+    handleType,
   });
 }
 
@@ -638,6 +718,7 @@ function findRawConstant(
 function parseSelectorCallbackSignature(
   inout cursor: ForeignContractCursor
 ): ModuleFunctionSignature throws String {
+  const affinity = try parseThreadAttribute(inout cursor);
   try expectText(inout cursor, "(");
   let names = Array<String>();
   let modes = Array<String>();
@@ -664,8 +745,9 @@ function parseSelectorCallbackSignature(
   try expectText(inout cursor, ")");
   try expectText(inout cursor, "=>");
   const returnType = try expectIdentifier(inout cursor, "an explicit selector callback return type");
-  const affinity = try parseExecutorAffinity(inout cursor);
-  if (affinity != "thread.main") throw contractError(cursor, "a selector callback requires on thread.main");
+  if (affinity != "thread.main") {
+    throw contractError(cursor, `a selector callback runs on main: write \`type @thread(main) (...) => ${returnType};\``);
+  }
   return ModuleFunctionSignature({
     asynchronous: false, executorAffinity: affinity, threadContract: "",
     typeParameters: Array<String>(), typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
@@ -675,9 +757,54 @@ function parseSelectorCallbackSignature(
   });
 }
 
+// A C callback's `type (in widget: _, data: _ | null) => void;`: each type
+// is `_`, `_ | null`, or a type name, optionally `| null`.
+function parseCCallbackTypeLine(
+  inout cursor: ForeignContractCursor,
+  inout names: Array<String>
+): ModuleFunctionSignature throws String {
+  try expectText(inout cursor, "(");
+  let modes = Array<String>();
+  let types = Array<String>();
+  while (!atText(cursor, ")")) {
+    let mode = "value";
+    if (atText(cursor, "in")) { cursor.index = cursor.index + 1; mode = "in"; }
+    else if (atText(cursor, "inout") || atText(cursor, "out") || atText(cursor, "move")) {
+      throw contractError(cursor, "C callback parameters take value or in capabilities only");
+    }
+    const name = try expectNativeName(inout cursor, "a callback parameter name");
+    for (const existing of names) {
+      if (existing == name) throw contractError(cursor, `duplicate callback parameter "${name}"`);
+    }
+    names.push(name);
+    try expectText(inout cursor, ":");
+    let typeName = try expectIdentifier(inout cursor, "a callback parameter type");
+    if (atText(cursor, "|")) {
+      cursor.index = cursor.index + 1;
+      try expectText(inout cursor, "null");
+      typeName = `${typeName} | null`;
+    }
+    modes.push(mode);
+    types.push(typeName);
+    if (!atText(cursor, ",")) break;
+    cursor.index = cursor.index + 1;
+  }
+  try expectText(inout cursor, ")");
+  try expectText(inout cursor, "=>");
+  const returnType = try expectIdentifier(inout cursor, "a callback return type");
+  return ModuleFunctionSignature({
+    asynchronous: false, executorAffinity: "", threadContract: "",
+    typeParameters: Array<String>(), typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
+    parameterModes: modes, parameterTypes: types,
+    viewParameter: Option<usize>.none, invalidatesParameters: Array<usize>(), invalidatesLifetimes: Array<String>(),
+    returnType, errorType: "",
+  });
+}
+
 function parseFunction(
   inout cursor: ForeignContractCursor,
-  in lifetimes: Array<String>
+  in lifetimes: Array<String>,
+  in executorAffinity: String
 ): RawForeignFunctionContract throws String {
   try expectText(inout cursor, "export");
   try expectText(inout cursor, "function");
@@ -864,6 +991,14 @@ function parseFunction(
           let cardinality = "";
           let target = "";
           let selectorSignature = Option<ModuleFunctionSignature>.none;
+          let typeLine = Option<ModuleFunctionSignature>.none;
+          let typeLineNames = Array<String>();
+          let methodContract = false;
+          let methodByte: usize = 0;
+          while (methodByte < name.byteLength) {
+            if (name.byteAt(methodByte) == 46) methodContract = true;
+            methodByte = methodByte + 1;
+          }
           while (!atText(cursor, "}")) {
             const callbackFact = cursor.tokens[cursor.index].text.copyBytes(
               0,
@@ -878,7 +1013,15 @@ function parseFunction(
                 some(_) => throw contractError(cursor, `callback "${callbackParameter}" cannot declare more than one native type`);
                 none => {}
               }
-              selectorSignature = Option.some(try parseSelectorCallbackSignature(inout cursor));
+              match (in typeLine) {
+                some(_) => throw contractError(cursor, `callback "${callbackParameter}" cannot declare more than one native type`);
+                none => {}
+              }
+              if (methodContract) {
+                selectorSignature = Option.some(try parseSelectorCallbackSignature(inout cursor));
+              } else {
+                typeLine = Option.some(try parseCCallbackTypeLine(inout cursor, inout typeLineNames));
+              }
             } else if (callbackFact == "context") {
               if (context.byteLength > 0) {
                 throw contractError(cursor, `callback "${callbackParameter}" cannot declare context more than once`);
@@ -918,7 +1061,7 @@ function parseFunction(
             throw contractError(cursor, `callback "${callbackParameter}" requires explicit invocation cardinality`);
           }
           callbacks.push(RawForeignCallbackContract({
-            target, selectorSignature,
+            target, selectorSignature, typeLine, typeLineNames,
             parameter: callbackParameter,
             context,
             release,
@@ -1159,6 +1302,7 @@ function parseFunction(
     resultBorrowedFrom,
     invalidates,
     resultRelease,
+    executorAffinity: copy executorAffinity,
     line,
     column,
   });
@@ -1307,7 +1451,8 @@ function parseUnionDiscriminant(
 }
 
 function parseType(
-  inout cursor: ForeignContractCursor
+  inout cursor: ForeignContractCursor,
+  in executorAffinity: String
 ): RawForeignTypeContract throws String {
   try expectText(inout cursor, "export");
   // Stage 0 reports a type contract's own errors at its `type` keyword.
@@ -1317,18 +1462,17 @@ function parseType(
   const line = cursor.tokens[cursor.index].line;
   const column = cursor.tokens[cursor.index].column;
   const name = try parseQualifiedName(inout cursor);
-  const executorAffinity = try parseExecutorAffinity(inout cursor);
   if (atText(cursor, ";")) {
     if (executorAffinity.byteLength == 0) {
       throw contractError(
         cursor,
-        "an affinity-only foreign type declaration requires `on thread.main`"
+        `an affinity-only foreign type declaration requires \`@thread(main)\` on the line above \`export type ${name};\``
       );
     }
     cursor.index = cursor.index + 1;
     return RawForeignTypeContract({
       name,
-      executorAffinity,
+      executorAffinity: copy executorAffinity,
       movable: false,
       release: "",
       discriminantMember: "",
@@ -1348,11 +1492,29 @@ function parseType(
   let threadShare = false;
   let threadDeinit = false;
   let release = "";
+  let share = "";
+  let sink = "";
   let discriminantMember = "";
   let variants = Array<RawForeignUnionVariant>();
   let fallback = "";
   let fieldProjections = Array<RawForeignFieldProjection>();
   while (!atText(cursor, "}")) {
+    if (atText(cursor, "share") || atText(cursor, "sink")) {
+      const sharing = atText(cursor, "share");
+      const fact = sharing ? "share" : "sink";
+      if ((sharing && share.byteLength > 0) || (!sharing && sink.byteLength > 0)) {
+        throw contractError(
+          cursor,
+          `foreign type "${name}" cannot declare ${fact} more than once`
+        );
+      }
+      cursor.index = cursor.index + 1;
+      const function_ = try parseQualifiedName(inout cursor);
+      if (sharing) share = function_;
+      else sink = function_;
+      try expectText(inout cursor, ";");
+      continue;
+    }
     if (atText(cursor, "project")) {
       cursor.index = cursor.index + 1;
       const projectionName = try expectIdentifier(
@@ -1434,7 +1596,7 @@ function parseType(
     if (fact != "copy" && fact != "move" && fact != "deinit") {
       throw contractError(
         cursor,
-        `expected "copy", "move", "deinit", "thread", "project", or "discriminant" in foreign type contract, found "${fact}"`
+        `expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found "${fact}"`
       );
     }
     let duplicate = false;
@@ -1460,6 +1622,57 @@ function parseType(
     try expectText(inout cursor, ";");
   }
   try expectText(inout cursor, "}");
+  if (share.byteLength > 0 || sink.byteLength > 0) {
+    // A shared handle copies by taking a reference and is released by its
+    // named deinit; it is a pointer identity, not a value with C layout.
+    if (share.byteLength == 0) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `foreign type "${name}" declares sink without share`
+      );
+    }
+    if (release.byteLength == 0) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `shared foreign type "${name}" must name its release with \`deinit\``
+      );
+    }
+    if (copyable || movable) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `shared foreign type "${name}" copies by share and cannot also declare copy or move`
+      );
+    }
+    if (threadDeclared || discriminantMember.byteLength > 0 || fieldProjections.length > 0) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `shared foreign type "${name}" accepts only share, sink, deinit, and \`@thread(main)\``
+      );
+    }
+    return RawForeignTypeContract({
+      name,
+      executorAffinity: copy executorAffinity,
+      movable: false,
+      release,
+      discriminantMember,
+      variants,
+      fallback,
+      fieldProjections,
+      line,
+      column,
+      deinitDeclared: true,
+      share,
+      sink,
+    });
+  }
   const hasLifecycle = copyable || movable || deinitDeclared || threadDeclared;
   if (discriminantMember.byteLength > 0 && hasLifecycle) {
     throw contractErrorAt(
@@ -1495,12 +1708,12 @@ function parseType(
       cursor,
       line,
       column,
-      `foreign type "${name}" must declare lifecycle facts, projections, a discriminant contract, or \`on thread.main\``
+      `foreign type "${name}" must declare lifecycle facts, projections, a discriminant contract, or \`@thread(main)\``
     );
   }
   return RawForeignTypeContract({
     name,
-    executorAffinity,
+    executorAffinity: copy executorAffinity,
     movable,
     release,
     discriminantMember,
@@ -1613,6 +1826,7 @@ export function parseForeignContracts(
       try expectText(inout cursor, ";");
       continue;
     }
+    const executorAffinity = try parseThreadAttribute(inout cursor);
     if (!atText(cursor, "export")) {
       throw contractError(
         cursor,
@@ -1626,10 +1840,10 @@ export function parseForeignContracts(
       );
     }
     if (cursor.tokens[cursor.index + 1].text == "type") {
-      const declaration = try parseType(inout cursor);
+      const declaration = try parseType(inout cursor, executorAffinity);
       types.push(declaration);
     } else if (cursor.tokens[cursor.index + 1].text == "function") {
-      const declaration = try parseFunction(inout cursor, lifetimes);
+      const declaration = try parseFunction(inout cursor, lifetimes, executorAffinity);
       functions.push(declaration);
     } else {
       throw contractError(
@@ -1855,6 +2069,7 @@ struct NativeCallbackShape {
   contextIndex: usize;
   nativeParameterCount: usize;
   returnType: String;
+  adapter: String = "";
 }
 
 function compactNativeType(in nativeType: String): String {
@@ -1875,81 +2090,673 @@ function compactNativeType(in nativeType: String): String {
   return output.finish();
 }
 
+function nativeIdentifierByte(byte: u8): boolean {
+  return (byte >= 48 && byte <= 57)
+    || (byte >= 65 && byte <= 90)
+    || (byte >= 97 && byte <= 122)
+    || byte == 95;
+}
+
+function trimmedNativeSpelling(in text: String, start: usize, end: usize): String {
+  let first = start;
+  let last = end;
+  while (first < last && (text.byteAt(first) == 32 || text.byteAt(first) == 9)) {
+    first = first + 1;
+  }
+  while (last > first && (text.byteAt(last - 1) == 32 || text.byteAt(last - 1) == 9)) {
+    last = last - 1;
+  }
+  return text.copyBytes(first, last);
+}
+
+// `R (*)(A, B)` as written: the return spelling, then each parameter's, split
+// at top-level commas. A literal `(void)` list has no parameters.
+function nativeCallbackSpellings(in nativeType: String): Option<Array<String>> {
+  let index: usize = 0;
+  while (index < nativeType.byteLength) {
+    if (nativeType.byteAt(index) != 40) {
+      index = index + 1;
+      continue;
+    }
+    let cursor = index + 1;
+    while (cursor < nativeType.byteLength && nativeType.byteAt(cursor) == 32) {
+      cursor = cursor + 1;
+    }
+    if (cursor >= nativeType.byteLength || nativeType.byteAt(cursor) != 42) {
+      index = index + 1;
+      continue;
+    }
+    cursor = cursor + 1;
+    while (cursor < nativeType.byteLength && nativeType.byteAt(cursor) == 32) {
+      cursor = cursor + 1;
+    }
+    if (cursor >= nativeType.byteLength || nativeType.byteAt(cursor) != 41) {
+      index = index + 1;
+      continue;
+    }
+    cursor = cursor + 1;
+    while (cursor < nativeType.byteLength && nativeType.byteAt(cursor) == 32) {
+      cursor = cursor + 1;
+    }
+    if (cursor >= nativeType.byteLength || nativeType.byteAt(cursor) != 40) {
+      index = index + 1;
+      continue;
+    }
+    let end = nativeType.byteLength;
+    while (end > cursor && nativeType.byteAt(end - 1) == 32) {
+      end = end - 1;
+    }
+    if (end <= cursor + 1 || nativeType.byteAt(end - 1) != 41) return Option<Array<String>>.none;
+    let spellings = Array<String>();
+    spellings.push(trimmedNativeSpelling(nativeType, 0, index));
+    let start = cursor + 1;
+    let depth: usize = 0;
+    let position = start;
+    while (position < end - 1) {
+      const byte = nativeType.byteAt(position);
+      if (byte == 40) depth = depth + 1;
+      else if (byte == 41 && depth > 0) depth = depth - 1;
+      else if (byte == 44 && depth == 0) {
+        spellings.push(trimmedNativeSpelling(nativeType, start, position));
+        start = position + 1;
+      }
+      position = position + 1;
+    }
+    const last = trimmedNativeSpelling(nativeType, start, end - 1);
+    if (spellings.length > 1 || (last.byteLength > 0 && last != "void")) spellings.push(last);
+    return Option.some(spellings);
+  }
+  return Option<Array<String>>.none;
+}
+
+// A spelling with its nullability and restrict qualifiers removed and its
+// spaces collapsed, for matching C types.
+function bareNativeSpelling(in spelling: String): String {
+  let output = TextBuffer();
+  let written: usize = 0;
+  let pendingSpace = false;
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    const byte = spelling.byteAt(index);
+    if (nativeIdentifierByte(byte)) {
+      let end = index;
+      while (end < spelling.byteLength && nativeIdentifierByte(spelling.byteAt(end))) {
+        end = end + 1;
+      }
+      const word = spelling.copyBytes(index, end);
+      if (
+        word != "_Nonnull"
+        && word != "_Nullable"
+        && word != "_Null_unspecified"
+        && word != "restrict"
+        && word != "__restrict"
+      ) {
+        if (pendingSpace && written > 0) output.appendAscii(32);
+        output.append(word);
+        written = written + 1;
+        pendingSpace = false;
+      }
+      index = end;
+      continue;
+    }
+    if (byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+      pendingSpace = true;
+      index = index + 1;
+      continue;
+    }
+    if (pendingSpace && written > 0) output.appendAscii(32);
+    output.appendAscii(byte);
+    written = written + 1;
+    pendingSpace = false;
+    index = index + 1;
+  }
+  return output.finish();
+}
+
+function nativeSpellingHasWord(in spelling: String, in word: String): boolean {
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    if (!nativeIdentifierByte(spelling.byteAt(index))) {
+      index = index + 1;
+      continue;
+    }
+    let end = index;
+    while (end < spelling.byteLength && nativeIdentifierByte(spelling.byteAt(end))) {
+      end = end + 1;
+    }
+    if (spelling.copyBytes(index, end) == word) return true;
+    index = end;
+  }
+  return false;
+}
+
+// The spellings of a callback parameter's signature: as written, which names
+// handles and is what the adapter declares, and with typedefs resolved, which
+// tells a pointer typedef such as gpointer apart from a scalar.
+struct NativeCallbackSignatures {
+  written: Array<String>;
+  resolved: Array<String>;
+}
+
+function nativeCallbackSignatures(
+  in nativeType: String,
+  in resolvedNativeType: String
+): Option<NativeCallbackSignatures> {
+  let written = Array<String>();
+  match (nativeCallbackSpellings(nativeType)) {
+    some(spellings) => written = move spellings;
+    none => return Option<NativeCallbackSignatures>.none;
+  }
+  let resolved = Array<String>();
+  match (nativeCallbackSpellings(resolvedNativeType)) {
+    some(spellings) => resolved = move spellings;
+    none => {}
+  }
+  if (resolved.length != written.length) {
+    resolved = Array<String>();
+    for (const spelling of written) {
+      resolved.push(copy spelling);
+    }
+  }
+  return Option.some(NativeCallbackSignatures({ written, resolved }));
+}
+
+// A single pointer to a struct or union, directly or through a typedef.
+function callbackPointerCandidate(in resolved: String): boolean {
+  const target = withoutLeadingConst(resolved);
+  if (pointerStarCount(target) != 1) return false;
+  return stringStartsWith(target, "struct ") || stringStartsWith(target, "union ");
+}
+
+// Whether a callback's pointer parameter points to a complete C record,
+// which Z imports as a value rather than an opaque handle.
+function callbackPointerToRecord(
+  in declarations: RawForeignModuleDeclarations,
+  in written: String,
+  in resolved: String
+): boolean {
+  const writtenTarget = withoutLeadingConst(written);
+  const pointee = attempt removeTrailingPointer(writtenTarget);
+  match (pointee) {
+    success(name) => {
+      match (foreignRecordTypeIndex(declarations, name)) {
+        some(_) => return true;
+        none => {}
+      }
+    }
+    failure(_) => {}
+  }
+  const resolvedTarget = withoutLeadingConst(resolved);
+  const resolvedPointee = attempt removeTrailingPointer(resolvedTarget);
+  match (resolvedPointee) {
+    success(name) => {
+      match (foreignRecordTypeIndex(declarations, name)) {
+        some(_) => return true;
+        none => {}
+      }
+    }
+    failure(_) => {}
+  }
+  return false;
+}
+
+function callbackRawResolvedType(in parameter: RawForeignParameter): String {
+  match (in parameter.resolvedNativeType) {
+    some(typeName) => return typeName.copyBytes(0, typeName.byteLength);
+    none => return callbackNativeType(parameter);
+  }
+}
+
+function registerCallbackHandleTypes(
+  in declarations: RawForeignModuleDeclarations,
+  in signatures: NativeCallbackSignatures,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  let position: usize = 1;
+  while (position < signatures.written.length) {
+    const written = bareNativeSpelling(signatures.written[position]);
+    const resolved = bareNativeSpelling(signatures.resolved[position]);
+    if (
+      callbackPointerCandidate(resolved)
+      && !callbackPointerToRecord(declarations, written, resolved)
+    ) {
+      const handleType = withoutLeadingConst(written);
+      const handleCanonical = withoutLeadingConst(resolved);
+      try appendBorrowedHandleType(handleType, handleCanonical, inout types);
+    }
+    position = position + 1;
+  }
+}
+
+// A pointer to an incomplete struct that a C callback receives names an
+// opaque handle, as a borrowed result does: register it so the closure
+// parameter and `in` readers share one Z type. A complete record stays a
+// value unless another contract already made it a handle.
+function collectCallbackHandleTypes(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  for (const contract of contracts.functions) {
+    if (contract.callbacks.length == 0) continue;
+    if (rawObjCMethodContractExists(declarations, contract)) continue;
+    const functionIndex = try findRawFunction(declarations, contract.name);
+    if (declarations.functions[functionIndex].overloadCount != 1) continue;
+    const overload = view declarations.overloads[
+      declarations.functions[functionIndex].overloadStart
+    ];
+    for (const callback of contract.callbacks) {
+      if (callback.context.byteLength == 0) continue;
+      const callbackIndex = try contractParameterIndex(contract.parameters, callback.parameter);
+      if (callbackIndex >= overload.parameterCount) continue;
+      const raw = view declarations.parameters[overload.parameterStart + callbackIndex];
+      const writtenType = callbackNativeType(raw);
+      const resolvedType = callbackRawResolvedType(raw);
+      match (nativeCallbackSignatures(writtenType, resolvedType)) {
+        some(signatures) => try registerCallbackHandleTypes(declarations, signatures, inout types);
+        none => {}
+      }
+    }
+  }
+}
+
+// A pointer to an incomplete struct that a function borrows (`in x: _`) names
+// an opaque handle even when no contract produces one, so the caller can pass
+// a handle it borrowed elsewhere, or `null` when the parameter is `_ | null`.
+function collectParameterHandleTypes(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  for (const contract of contracts.functions) {
+    if (rawObjCMethodContractExists(declarations, contract)) continue;
+    const functionIndex = try findRawFunction(declarations, contract.name);
+    if (declarations.functions[functionIndex].overloadCount != 1) continue;
+    const overload = view declarations.overloads[
+      declarations.functions[functionIndex].overloadStart
+    ];
+    let position: usize = 0;
+    for (const parameter of contract.parameters) {
+      const rawIndex = position;
+      position = position + 1;
+      if (parameter.capability != "in" || parameter.release.byteLength > 0) continue;
+      if (rawIndex >= overload.parameterCount) continue;
+      const raw = view declarations.parameters[overload.parameterStart + rawIndex];
+      const written = bareNativeSpelling(raw.nativeType);
+      const resolvedRaw = callbackRawResolvedType(raw);
+      const resolved = bareNativeSpelling(resolvedRaw);
+      if (
+        callbackPointerCandidate(resolved)
+        && !callbackPointerToRecord(declarations, written, resolved)
+      ) {
+        const handleType = withoutLeadingConst(written);
+        const handleCanonical = withoutLeadingConst(resolved);
+        try appendBorrowedHandleType(handleType, handleCanonical, inout types);
+      }
+    }
+  }
+}
+
+function literalParameterIndex(
+  in contract: NativeForeignFunctionContract
+): Option<usize> throws String {
+  let found = Option<usize>.none;
+  let index: usize = 0;
+  while (index < contract.parameters.length) {
+    if (contract.parameters[index].literal.byteLength > 0) {
+      match (found) {
+        some(_) => throw `a declaration of "${contract.name}" may choose itself by one string-literal parameter`;
+        none => found = Option.some(index);
+      }
+    }
+    index = index + 1;
+  }
+  return found;
+}
+
+// Declarations of one C function that a string argument chooses between,
+// such as a signal name: each names its literal at the same parameter, no
+// two name the same literal, and a call passes one of them.
+function markLiteralOverloads(
+  inout functions: Array<NativeForeignFunctionContract>
+): void throws String {
+  let index: usize = 0;
+  while (index < functions.length) {
+    const own = try literalParameterIndex(functions[index]);
+    let shared = false;
+    let other: usize = 0;
+    while (other < functions.length) {
+      if (other != index && functions[other].name == functions[index].name) {
+        shared = true;
+        const theirs = try literalParameterIndex(functions[other]);
+        match (own) {
+          some(position) => {
+            const same = match (theirs) {
+              some(theirPosition) => theirPosition == position;
+              none => false;
+            };
+            if (!same) {
+              throw `declarations of "${functions[index].name}" must choose by the same string-literal parameter`;
+            }
+            if (functions[other].parameters[position].literal == functions[index].parameters[position].literal) {
+              throw `two declarations of "${functions[index].name}" take "${functions[index].parameters[position].literal}" for "${functions[index].parameters[position].name}"`;
+            }
+          }
+          none => throw `declarations of "${functions[index].name}" share a name, so each needs a string-literal parameter that chooses it`;
+        }
+      }
+      other = other + 1;
+    }
+    match (own) {
+      some(_) => functions[index].overloaded = true;
+      none => {}
+    }
+    if (shared) functions[index].overloaded = true;
+    index = index + 1;
+  }
+}
+
+function handleTypeIndexByName(
+  in types: Array<NativeForeignTypeContract>,
+  in name: String
+): Option<usize> {
+  let index: usize = 0;
+  while (index < types.length) {
+    if (types[index].kind == "handle" && types[index].name == name) return Option.some(index);
+    index = index + 1;
+  }
+  return Option<usize>.none;
+}
+
+// A type line's C spelling for a scalar, enum, or scalar typedef.
+function typeLineNativeSpelling(
+  in declarations: RawForeignModuleDeclarations,
+  in typeName: String,
+  result: boolean
+): String throws String {
+  if (typeName == "cstring" && !result) return "const char *";
+  const spelling = attempt selectorCallbackABI(declarations, typeName, result);
+  match (spelling) {
+    success(value) => return value;
+    failure(_) => throw `callback type "${typeName}" is not a scalar, enum, text, or handle type this module's declarations use`;
+  }
+}
+
+// Applies a C callback's type line to its header signature. An erased header
+// (`void (*)(void)`, as GCallback) takes the line's signature: the parameter
+// named as the context is the `void *`, and every other type is named. A
+// header signature keeps its types; the line may only mark a handle `_`
+// (non-null, trapping on NULL) or `_ | null`.
+function typedCallbackSignatures(
+  in declarations: RawForeignModuleDeclarations,
+  in types: Array<NativeForeignTypeContract>,
+  in nativeType: String,
+  in signatures: NativeCallbackSignatures,
+  in line: ModuleFunctionSignature,
+  in names: Array<String>,
+  in contextName: String,
+  erased: boolean
+): NativeCallbackSignatures throws String {
+  let written = Array<String>();
+  let resolved = Array<String>();
+  if (erased) {
+    if (line.returnType == "_") {
+      throw `the callback type for "${nativeType}" must name its return type, because the header erases its signature`;
+    }
+    const returnSpelling = try typeLineNativeSpelling(declarations, line.returnType, true);
+    written.push(copy returnSpelling);
+    resolved.push(returnSpelling);
+    let contexts: usize = 0;
+    let index: usize = 0;
+    while (index < line.parameterTypes.length) {
+      const typeName = view line.parameterTypes[index];
+      const parameterName = view names[index];
+      if (parameterName == contextName) {
+        if (typeName != "_" || line.parameterModes[index] != "value") {
+          throw `callback context "${contextName}" is written \`${contextName}: _\` in the type line`;
+        }
+        written.push("void *");
+        resolved.push("void *");
+        contexts = contexts + 1;
+        index = index + 1;
+        continue;
+      }
+      if (typeName == "_" || typeName == "_ | null") {
+        throw `the callback type for "${nativeType}" must name the type of "${parameterName}", because the header erases its signature`;
+      }
+      const nullable = isNullableTypeName(typeName);
+      const base = nullable ? nullableTargetType(typeName) : typeName.copyBytes(0, typeName.byteLength);
+      match (handleTypeIndexByName(types, base)) {
+        some(handleIndex) => {
+          if (line.parameterModes[index] != "in") {
+            throw `callback parameter "${parameterName}" borrows a handle; write \`in ${parameterName}\``;
+          }
+          const handleNative = types[handleIndex].nativeName.copyBytes(0, types[handleIndex].nativeName.byteLength);
+          written.push(nullable ? handleNative.copyBytes(0, handleNative.byteLength) : `${handleNative} _Nonnull`);
+          resolved.push(types[handleIndex].canonicalNativeName.byteLength > 0
+            ? types[handleIndex].canonicalNativeName.copyBytes(0, types[handleIndex].canonicalNativeName.byteLength)
+            : handleNative);
+        }
+        none => {
+          if (nullable) throw `only a handle callback parameter can be \`| null\`, found "${typeName}"`;
+          if (line.parameterModes[index] != "value") {
+            throw `callback parameter "${parameterName}" takes a value; write it without \`in\``;
+          }
+          const spelling = try typeLineNativeSpelling(declarations, base, false);
+          written.push(copy spelling);
+          resolved.push(spelling);
+        }
+      }
+      index = index + 1;
+    }
+    if (contexts != 1) {
+      throw `the callback type for "${nativeType}" must list the context "${contextName}" once`;
+    }
+    return NativeCallbackSignatures({ written, resolved });
+  }
+  if (line.parameterTypes.length + 1 != signatures.written.length) {
+    throw `the callback type lists ${line.parameterTypes.length} parameters; the header's "${compactNativeType(nativeType)}" takes ${signatures.written.length - 1}`;
+  }
+  const headerReturn = bareNativeSpelling(signatures.resolved[0]);
+  if (line.returnType != "_" && !(line.returnType == "void" && compactNativeType(headerReturn) == "void")) {
+    throw `the callback type for "${nativeType}" returns \`_\`; its header states the return type`;
+  }
+  written.push(copy signatures.written[0]);
+  resolved.push(copy signatures.resolved[0]);
+  let index: usize = 0;
+  while (index < line.parameterTypes.length) {
+    const typeName = view line.parameterTypes[index];
+    const parameterName = view names[index];
+    if (typeName != "_" && typeName != "_ | null") {
+      throw `callback parameter "${parameterName}" is \`_\` or \`_ | null\`; its header states the type`;
+    }
+    const headerWritten = view signatures.written[index + 1];
+    const bare = bareNativeSpelling(headerWritten);
+    const headerResolved = bareNativeSpelling(signatures.resolved[index + 1]);
+    const handleType = withoutLeadingConst(bare);
+    const handleCanonical = withoutLeadingConst(headerResolved);
+    const handleName = handleSourceTypeName(types, handleType, handleCanonical, false);
+    const handle = callbackPointerCandidate(headerResolved) && handleName.byteLength > 0;
+    if (handle) {
+      if (line.parameterModes[index] != "in") {
+        throw `callback parameter "${parameterName}" borrows a handle; write \`in ${parameterName}\``;
+      }
+      written.push(typeName == "_" ? `${bare} _Nonnull` : bare.copyBytes(0, bare.byteLength));
+    } else {
+      if (typeName != "_") throw `only a handle callback parameter can be \`_ | null\`, found "${parameterName}"`;
+      if (line.parameterModes[index] != "value") {
+        throw `callback parameter "${parameterName}" takes a value; write it without \`in\``;
+      }
+      written.push(copy headerWritten);
+    }
+    resolved.push(copy signatures.resolved[index + 1]);
+    index = index + 1;
+  }
+  return NativeCallbackSignatures({ written, resolved });
+}
+
+// A callback's release takes its context as one `void *` and returns void.
+// Other parameters, such as GClosureNotify's GClosure *, are ignored; Z then
+// passes an adapter with the header's exact signature.
+function nativeReleaseAdapter(
+  in nativeType: String,
+  in resolvedNativeType: String,
+  in release: String
+): String throws String {
+  const shapeError = `native callback deinit "${release}" must return void and take one void * context`;
+  match (nativeCallbackSignatures(nativeType, resolvedNativeType)) {
+    some(signatures) => {
+      const returnSpelling = bareNativeSpelling(signatures.resolved[0]);
+      if (compactNativeType(returnSpelling) != "void") throw shapeError;
+      let adapter = TextBuffer();
+      adapter.append("void");
+      let contexts: usize = 0;
+      let position: usize = 1;
+      while (position < signatures.written.length) {
+        const written = bareNativeSpelling(signatures.written[position]);
+        const resolved = bareNativeSpelling(signatures.resolved[position]);
+        if (compactNativeType(resolved) == "void*") {
+          contexts = contexts + 1;
+          adapter.append(`;c:${written}`);
+        } else adapter.append(`;x:${written}`);
+        position = position + 1;
+      }
+      if (contexts != 1) throw shapeError;
+      if (signatures.written.length == 2) return "";
+      return adapter.finish();
+    }
+    none => {
+      throw shapeError;
+    }
+  }
+}
+
+// A C callback's Z signature. With a context (`requireContext`), the context
+// `void *` may sit at any position and is hidden from Z; a pointer to an
+// opaque handle arrives as a borrowed view, nullable unless Clang marks it
+// `_Nonnull`; enums keep their nominal Z type. A context-free callback takes
+// scalars and text only.
 function nativeCallbackShape(
   in declarations: RawForeignModuleDeclarations,
+  in types: Array<NativeForeignTypeContract>,
   in nativeType: String,
+  in resolvedNativeType: String,
   in thread: String,
-  requireContext: boolean
+  requireContext: boolean,
+  in typeLine: Option<ModuleFunctionSignature>,
+  in typeLineNames: Array<String>,
+  in contextName: String
 ): NativeCallbackShape throws String {
-  const compact = compactNativeType(nativeType);
-  let marker = compact.byteLength;
-  let index: usize = 0;
-  while (index + 3 < compact.byteLength) {
-    if (
-      compact.byteAt(index) == 40
-      && compact.byteAt(index + 1) == 42
-      && compact.byteAt(index + 2) == 41
-      && compact.byteAt(index + 3) == 40
-    ) {
-      marker = index;
-      break;
+  let signatures = match (nativeCallbackSignatures(nativeType, resolvedNativeType)) {
+    some(found) => found;
+    none => throw `native callback parameter must resolve to a C function pointer, found "${nativeType}"`;
+  };
+  const headerReturn = bareNativeSpelling(signatures.resolved[0]);
+  const erased = signatures.written.length == 1 && compactNativeType(headerReturn) == "void";
+  let erasedCast = "";
+  match (in typeLine) {
+    some(line) => {
+      if (!requireContext) throw `native callback "${nativeType}" takes a type line only with a context`;
+      signatures = try typedCallbackSignatures(declarations, types, nativeType, signatures, line, typeLineNames, contextName, erased);
+      if (erased) erasedCast = bareNativeSpelling(nativeType);
     }
-    index = index + 1;
+    none => {
+      if (requireContext && erased) {
+        throw `native callback "${compactNativeType(nativeType)}" erases its signature; state it with \`type (...) => ...;\` in the callback block`;
+      }
+    }
   }
-  if (
-    marker == compact.byteLength
-    || compact.byteLength < marker + 5
-    || compact.byteAt(compact.byteLength - 1) != 41
-  ) throw `native callback parameter must resolve to a C function pointer, found "${nativeType}"`;
-  const nativeReturn = compact.copyBytes(0, marker);
-  const returnType = try scalarTypeNameWithCanonical(
+  const nativeReturn = bareNativeSpelling(signatures.written[0]);
+  let returnType = "";
+  match (foreignEnumTypeIndex(declarations, nativeReturn)) {
+    some(typeIndex) => {
+      if (requireContext) returnType = declarations.types[typeIndex].qualifiedName.copyBytes(
+        0,
+        declarations.types[typeIndex].qualifiedName.byteLength
+      );
+    }
+    none => {}
+  }
+  const resolvedReturn = Option<String>.some(bareNativeSpelling(signatures.resolved[0]));
+  if (returnType.byteLength == 0) returnType = try scalarTypeNameWithCanonical(
     declarations,
     nativeReturn,
-    Option<String>.none
+    resolvedReturn
   );
+  let adapter = TextBuffer();
+  adapter.append(nativeReturn);
   let parameterTypes = Array<String>();
-  let contextIndex = compact.byteLength;
+  let contextIndex = signatures.written.length;
   let nativeParameterCount: usize = 0;
-  let start = marker + 4;
-  index = start;
-  while (index < compact.byteLength) {
-    if (compact.byteAt(index) == 44 || index + 1 == compact.byteLength) {
-      const end = index;
-      if (end <= start) {
-        throw `native callback parameter has an empty C argument in "${nativeType}"`;
-      }
-      const parameterType = compact.copyBytes(start, end);
-      if (parameterType == "void" && nativeParameterCount == 0) {
-        // A literal void parameter list carries no callback arguments.
-      } else if (parameterType == "void*" && requireContext) {
-        if (contextIndex != compact.byteLength) {
-          throw `native callback "${nativeType}" has more than one void context parameter`;
-        }
-        contextIndex = nativeParameterCount;
-      } else {
-        let zParameterType = "";
-        if (
-          parameterType == "constchar*"
-          || parameterType == "constsignedchar*"
-          || parameterType == "constunsignedchar*"
-        ) zParameterType = "cstring";
-        else zParameterType = try scalarTypeNameWithCanonical(
-          declarations,
-          parameterType,
-          Option<String>.none
-        );
-        parameterTypes.push(move zParameterType);
-      }
-      nativeParameterCount = nativeParameterCount + 1;
-      start = index + 1;
+  let position: usize = 1;
+  while (position < signatures.written.length) {
+    const writtenSpelling = view signatures.written[position];
+    if (writtenSpelling.byteLength == 0) {
+      throw `native callback parameter has an empty C argument in "${nativeType}"`;
     }
-    index = index + 1;
+    const written = bareNativeSpelling(writtenSpelling);
+    const resolved = bareNativeSpelling(signatures.resolved[position]);
+    const compactWritten = compactNativeType(written);
+    const compactResolved = compactNativeType(resolved);
+    if (requireContext && compactResolved == "void*") {
+      if (contextIndex != signatures.written.length) {
+        throw `native callback "${nativeType}" has more than one void context parameter`;
+      }
+      contextIndex = nativeParameterCount;
+      adapter.append(`;c:${written}`);
+      nativeParameterCount = nativeParameterCount + 1;
+      position = position + 1;
+      continue;
+    }
+    let zParameterType = "";
+    let kind = "v";
+    if (
+      compactWritten == "constchar*"
+      || compactWritten == "constsignedchar*"
+      || compactWritten == "constunsignedchar*"
+      || compactResolved == "constchar*"
+    ) zParameterType = "cstring";
+    if (zParameterType.byteLength == 0 && requireContext) {
+      match (foreignEnumTypeIndex(declarations, written)) {
+        some(typeIndex) => zParameterType = declarations.types[typeIndex].qualifiedName.copyBytes(
+          0,
+          declarations.types[typeIndex].qualifiedName.byteLength
+        );
+        none => {}
+      }
+    }
+    // A registered handle arrives as a view; a type line can name one whose
+    // spelling does not resolve to a struct pointer here.
+    if (zParameterType.byteLength == 0 && requireContext) {
+      const nonNull = nativeSpellingHasWord(writtenSpelling, "_Nonnull");
+      const handleType = withoutLeadingConst(written);
+      const handleCanonical = withoutLeadingConst(resolved);
+      const handle = handleSourceTypeName(types, handleType, handleCanonical, !nonNull);
+      if (handle.byteLength > 0) {
+        zParameterType = `view ${handle}`;
+        kind = nonNull ? "n" : "p";
+      } else if (callbackPointerCandidate(resolved) && callbackPointerToRecord(declarations, written, resolved)) {
+        throw `native callback "${nativeType}" passes "${written}", a pointer to a C record Z imports as a value; a callback receives a record pointer only when a contract makes the record a handle`;
+      }
+    }
+    if (zParameterType.byteLength == 0) {
+      const resolvedScalar = Option<String>.some(resolved.copyBytes(0, resolved.byteLength));
+      const scalar = attempt scalarTypeNameWithCanonical(declarations, written, resolvedScalar);
+      match (scalar) {
+        success(typeName) => zParameterType = move typeName;
+        failure(message) => {
+          if (!requireContext || pointerStarCount(resolved) == 0) throw message;
+          throw `native callback "${nativeType}" passes "${written}", which a Z callback cannot receive yet; a callback with a context takes scalars, enums, text, and pointers to opaque structs`;
+        }
+      }
+    }
+    adapter.append(`;${kind}:${written}`);
+    parameterTypes.push(move zParameterType);
+    nativeParameterCount = nativeParameterCount + 1;
+    position = position + 1;
   }
-  if (requireContext && contextIndex == compact.byteLength) {
+  if (requireContext && contextIndex == signatures.written.length) {
     throw `native callback "${nativeType}" requires one void context parameter`;
-  }
-  if (requireContext && contextIndex + 1 != nativeParameterCount) {
-    throw `the first native callback tier requires the void context parameter last`;
   }
   let modes = Array<String>();
   let modeIndex: usize = 0;
@@ -1971,11 +2778,18 @@ function nativeCallbackShape(
     returnType: returnType.copyBytes(0, returnType.byteLength),
     errorType: "",
   });
+  // An erased header type takes the adapter through a cast: `=spelling;`.
+  let adapterText = "";
+  if (requireContext) {
+    const finished = adapter.finish();
+    adapterText = erasedCast.byteLength > 0 ? `=${erasedCast};${finished}` : finished.copyBytes(0, finished.byteLength);
+  }
   return NativeCallbackShape({
     functionType: nativeFunctionTypeName(signature),
     contextIndex,
     nativeParameterCount,
     returnType,
+    adapter: adapterText,
   });
 }
 
@@ -2436,6 +3250,7 @@ function resourceContractIndex(
     if (
       contracts.types[index].discriminantMember.byteLength > 0
       || contracts.types[index].release.byteLength == 0
+      || contracts.types[index].share.byteLength > 0
     ) {
       index = index + 1;
       continue;
@@ -2571,6 +3386,8 @@ function validateValueLifecycleContracts(
 ): void throws String {
   for (const contract of contracts.types) {
     if (!contract.copyable && !contract.movable && !contract.deinitDeclared) continue;
+    // A shared handle is a pointer identity; collectSharedHandleTypes checks it.
+    if (contract.share.byteLength > 0) continue;
     let record = false;
     let value = false;
     for (const declaration of declarations.types) {
@@ -2602,6 +3419,7 @@ function validateResourceContracts(
     if (
       contracts.types[contractIndex].discriminantMember.byteLength > 0
       || contracts.types[contractIndex].release.byteLength == 0
+      || contracts.types[contractIndex].share.byteLength > 0
     ) {
       contractIndex = contractIndex + 1;
       continue;
@@ -2910,11 +3728,12 @@ function validateHandleRelease(
   in declarations: RawForeignModuleDeclarations,
   in nativeType: String,
   in canonicalNativeType: String,
-  in release: String
+  in release: String,
+  in role: String
 ): void throws String {
   const releaseIndex = try findRawFunction(declarations, release);
   if (declarations.functions[releaseIndex].overloadCount != 1) {
-    throw `native handle deinit "${release}" requires exactly one C overload`;
+    throw `native handle ${role} "${release}" requires exactly one C overload`;
   }
   const overload = view declarations.overloads[
     declarations.functions[releaseIndex].overloadStart
@@ -2925,7 +3744,7 @@ function validateHandleRelease(
   // consumed pointer identity without requiring a void return, so native
   // metadata must preserve the same contract.
   if (overload.parameterCount != 1) {
-    throw `native handle deinit "${release}" must take one pointer value`;
+    throw `native handle ${role} "${release}" must take one pointer value`;
   }
   const parameter = view declarations.parameters[overload.parameterStart];
   const parameterCanonical = optionalNativeType(parameter.canonicalNativeType);
@@ -2953,7 +3772,7 @@ function validateHandleRelease(
     matches = true;
   }
   if (!matches) {
-    throw `native handle deinit "${release}" consumes ${parameter.nativeType}, expected ${nativeType}`;
+    throw `native handle ${role} "${release}" consumes ${parameter.nativeType}, expected ${nativeType}`;
   }
 }
 
@@ -2977,7 +3796,7 @@ function appendOwnedHandleType(
     }
     none => {}
   }
-  try validateHandleRelease(declarations, nativeType, canonicalNativeType, release);
+  try validateHandleRelease(declarations, nativeType, canonicalNativeType, release, "deinit");
   let name = nativeType.copyBytes(0, nativeType.byteLength);
   if (typedefCanonical.byteLength == 0) name = try opaqueHandleName(nativeType);
   let replaceIndex = types.length;
@@ -3007,6 +3826,89 @@ function appendOwnedHandleType(
   else types.push(move handle);
 }
 
+// The C spelling that names a shared type's handle: `T *` for a struct type
+// `T`, or the typedef `T` itself when it is a pointer to a struct.
+function sharedHandleSpelling(
+  in name: String,
+  in nativeType: String,
+  in canonicalNativeType: String
+): boolean {
+  if (nativeType == `${name} *`) return true;
+  if (nativeType != name) return false;
+  const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
+  return typedefCanonical.byteLength > 0;
+}
+
+// `export type T { share retain; sink take; deinit release; }` makes `T *`
+// a reference-counted handle. Its C spelling comes from the header's
+// functions, which are the only way to produce or use one.
+function collectSharedHandleTypes(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  for (const contract of contracts.types) {
+    if (contract.share.byteLength == 0) continue;
+    let nativeType = "";
+    let canonicalNativeType = "";
+    for (const overload of declarations.overloads) {
+      const canonical = optionalNativeType(overload.returnCanonicalNativeType);
+      if (sharedHandleSpelling(contract.name, overload.returnNativeType, canonical)) {
+        nativeType = overload.returnNativeType.copyBytes(0, overload.returnNativeType.byteLength);
+        canonicalNativeType = canonical;
+        break;
+      }
+    }
+    if (nativeType.byteLength == 0) {
+      for (const parameter of declarations.parameters) {
+        const canonical = optionalNativeType(parameter.canonicalNativeType);
+        if (sharedHandleSpelling(contract.name, parameter.nativeType, canonical)) {
+          nativeType = parameter.nativeType.copyBytes(0, parameter.nativeType.byteLength);
+          canonicalNativeType = canonical;
+          break;
+        }
+      }
+    }
+    if (nativeType.byteLength == 0) {
+      throw `shared foreign type "${contract.name}" is not a pointer any function in the header takes or returns`;
+    }
+    match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+      some(_) => throw `shared foreign type "${contract.name}" is declared more than once`;
+      none => {}
+    }
+    try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.share, "share");
+    if (contract.sink.byteLength > 0) {
+      try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.sink, "sink");
+    }
+    try appendOwnedHandleType(declarations, nativeType, canonicalNativeType, contract.release, inout types);
+    match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+      some(index) => {
+        types[index].resourceShare = contract.share.copyBytes(0, contract.share.byteLength);
+        types[index].resourceSink = contract.sink.copyBytes(0, contract.sink.byteLength);
+        if (contract.executorAffinity.byteLength > 0) {
+          types[index].executorAffinity = contract.executorAffinity.copyBytes(
+            0,
+            contract.executorAffinity.byteLength
+          );
+        }
+      }
+      none => throw `native shared handle ${nativeType} was not recorded`;
+    }
+  }
+}
+
+function sharedHandleTypeIndex(
+  in types: Array<NativeForeignTypeContract>,
+  in nativeType: String,
+  in canonicalNativeType: String
+): Option<usize> {
+  match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+    some(index) => if (types[index].resourceShare.byteLength > 0) return Option.some(index);
+    none => {}
+  }
+  return Option<usize>.none;
+}
+
 function collectOwnedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
@@ -3023,6 +3925,10 @@ function collectOwnedHandleTypes(
     ];
     if (contract.resultRelease.byteLength > 0) {
       const returnCanonical = optionalNativeType(overload.returnCanonicalNativeType);
+      match (sharedHandleTypeIndex(types, overload.returnNativeType, returnCanonical)) {
+        some(index) => throw `foreign function "${contract.name}" returns shared ${types[index].name}, which its type releases; replace \`deinit ${contract.resultRelease};\` with \`owned;\` or \`borrowed;\``;
+        none => {}
+      }
       try appendOwnedHandleType(
         declarations,
         overload.returnNativeType,
@@ -3054,6 +3960,10 @@ function collectOwnedHandleTypes(
         let producedCanonical = "";
         if (rawCanonical.byteLength > 0) {
           producedCanonical = try removeTrailingPointer(rawCanonical);
+        }
+        match (sharedHandleTypeIndex(types, producedType, producedCanonical)) {
+          some(index) => throw `owned native handle output "${parameter.name}" of "${contract.name}" produces shared ${types[index].name}, which outputs cannot produce in this tier; return it instead`;
+          none => {}
         }
         try appendOwnedHandleType(
           declarations,
@@ -3132,6 +4042,13 @@ function collectBorrowedHandleTypes(
   }
 }
 
+function withoutLeadingConst(in nativeType: String): String {
+  if (stringStartsWith(nativeType, "const ")) {
+    return nativeType.copyBytes(6, nativeType.byteLength);
+  }
+  return nativeType.copyBytes(0, nativeType.byteLength);
+}
+
 function normalizedHandleParameter(
   in parameter: RawForeignContractParameter,
   in nativeType: String,
@@ -3149,12 +4066,28 @@ function normalizedHandleParameter(
       handleCanonicalType = try removeTrailingPointer(canonicalNativeType);
     }
   }
-  const typeName = handleSourceTypeName(
+  let typeName = handleSourceTypeName(
     types,
     handleNativeType,
     handleCanonicalType,
     parameter.nullable
   );
+  // A borrow may spell the handle `const T *`; C adds the qualifier when the
+  // handle's `T *` is passed.
+  if (
+    typeName.byteLength == 0
+    && parameter.capability == "in"
+    && parameter.release.byteLength == 0
+  ) {
+    const borrowedType = withoutLeadingConst(nativeType);
+    const borrowedCanonical = withoutLeadingConst(canonicalNativeType);
+    typeName = handleSourceTypeName(
+      types,
+      borrowedType,
+      borrowedCanonical,
+      parameter.nullable
+    );
+  }
   if (typeName.byteLength == 0) {
     return Option<NativeForeignParameterContract>.none;
   }
@@ -3772,7 +4705,7 @@ function normalizedSelectorCallbacks(
       const selectorIndex = try contractParameterIndex(contract.parameters, callback.parameter);
       const selector = view declarations.objectiveCParameters[method.parameterStart + selectorIndex];
       if (selector.nativeType != "SEL") throw `selector callback "${callback.parameter}" requires a native SEL parameter`;
-      if (callback.target.byteLength == 0 || !hasSignature) throw "a selector callback requires both target <parameter>; and an inline type (...) => ... on thread.main;";
+      if (callback.target.byteLength == 0 || !hasSignature) throw "a selector callback requires both target <parameter>; and an inline type @thread(main) (...) => ...;";
       if (callback.context.byteLength > 0 || callback.release.byteLength > 0 || callback.thread.byteLength > 0 || contract.asyncCallback.byteLength > 0) {
         throw "a selector callback cannot mix target/type with context, deinit, thread, or async projection facts; delivery is chosen by native registration";
       }
@@ -4011,6 +4944,12 @@ function normalizedObjCMethod(
       else executorAffinity = affinity.copyBytes(0, affinity.byteLength);
     }
     none => {}
+  }
+  // A `.zd` `@thread(main) export function Type.method(...): _;` marks a
+  // method the header leaves unannotated.
+  for (const contract of contracts.functions) {
+    if (contract.name == `${ownerType}.${method.baseName}` && contract.parameters.length == method.parameterCount
+      && contract.executorAffinity.byteLength > 0) executorAffinity = copy contract.executorAffinity;
   }
   return NativeForeignObjCMethodContract({
     selectorCallbacks,
@@ -4392,39 +5331,71 @@ export function normalizeForeignContracts(
   }
   try validateValueLifecycleContracts(contracts, declarations);
   try validateResourceContracts(contracts, declarations, types);
+  try collectSharedHandleTypes(contracts, declarations, inout types);
   try collectOwnedHandleTypes(contracts, declarations, inout types);
   try collectBorrowedHandleTypes(contracts, declarations, inout types);
+  try collectCallbackHandleTypes(contracts, declarations, inout types);
+  try collectParameterHandleTypes(contracts, declarations, inout types);
   try attachFieldProjectionContracts(contracts, declarations, inout types);
+  // Carbon alone has some 22,000 constants, so look their types up by name
+  // rather than scanning every type for each one. The first match wins.
+  let constantTypeIndices = Map<String, usize>();
+  let indexedType: usize = 0;
+  while (indexedType < declarations.types.length) {
+    if (
+      (
+        declarations.types[indexedType].kind == "enum"
+        || declarations.types[indexedType].kind == "scalar"
+      )
+      && !constantTypeIndices.has(declarations.types[indexedType].typeName)
+    ) {
+      constantTypeIndices.set(
+        copy declarations.types[indexedType].typeName,
+        indexedType
+      );
+    }
+    indexedType = indexedType + 1;
+  }
+  let constantInterfaceIndices = Map<String, usize>();
+  let indexedInterface: usize = 0;
+  while (indexedInterface < declarations.objectiveCInterfaces.length) {
+    if (
+      !constantInterfaceIndices.has(
+        declarations.objectiveCInterfaces[indexedInterface].typeName
+      )
+    ) {
+      constantInterfaceIndices.set(
+        copy declarations.objectiveCInterfaces[indexedInterface].typeName,
+        indexedInterface
+      );
+    }
+    indexedInterface = indexedInterface + 1;
+  }
   let constants = Array<NativeForeignConstantContract>();
   for (const declaration of declarations.constants) {
     let typeName = "";
-    let typeIndex: usize = 0;
-    while (typeIndex < declarations.types.length) {
-      if (
-        (
-          declarations.types[typeIndex].kind == "enum"
-          || declarations.types[typeIndex].kind == "scalar"
-        )
-        && declaration.typeName == declarations.types[typeIndex].typeName
-      ) {
-        typeName = declarations.types[typeIndex].qualifiedName.copyBytes(
+    const typeIndex = indexedForeignType(
+      constantTypeIndices,
+      declaration.typeName,
+      declarations.types.length
+    );
+    const interfaceIndex = indexedForeignType(
+      constantInterfaceIndices,
+      declaration.typeName,
+      declarations.objectiveCInterfaces.length
+    );
+    if (typeIndex < declarations.types.length) {
+      typeName = declarations.types[typeIndex].qualifiedName.copyBytes(
+        0,
+        declarations.types[typeIndex].qualifiedName.byteLength
+      );
+    } else if (interfaceIndex < declarations.objectiveCInterfaces.length) {
+      typeName = declarations.objectiveCInterfaces[interfaceIndex].exportName
+        .copyBytes(
           0,
-          declarations.types[typeIndex].qualifiedName.byteLength
+          declarations.objectiveCInterfaces[interfaceIndex].exportName
+            .byteLength
         );
-        break;
-      }
-      typeIndex = typeIndex + 1;
-    }
-    if (typeName.byteLength == 0) {
-      for (const interface_ of declarations.objectiveCInterfaces) {
-        if (declaration.typeName == interface_.typeName) {
-          typeName = interface_.exportName.copyBytes(
-            0,
-            interface_.exportName.byteLength
-          );
-          break;
-        }
-      }
     }
     if (typeName.byteLength == 0) {
       const scalar = attempt scalarTypeName(declaration.typeName);
@@ -4508,11 +5479,17 @@ export function normalizeForeignContracts(
         overload.parameterStart + callbackIndex
       ];
       const rawCallbackType = callbackNativeType(rawCallback);
+      const rawCallbackTypeResolved = callbackRawResolvedType(rawCallback);
       const callbackShape = try nativeCallbackShape(
         declarations,
+        types,
         rawCallbackType,
+        rawCallbackTypeResolved,
         callback.thread,
-        true
+        true,
+        callback.typeLine,
+        callback.typeLineNames,
+        callback.context
       );
       const rawContext = view declarations.parameters[
         overload.parameterStart + contextIndex
@@ -4522,24 +5499,19 @@ export function normalizeForeignContracts(
       if (compactContextType != "void*") {
         throw `native callback context "${callback.context}" must be void *, found ${rawContext.nativeType}`;
       }
+      let releaseAdapter = "";
       match (in releaseIndex) {
         some(index) => {
           const rawRelease = view declarations.parameters[
             overload.parameterStart + index
           ];
-          const rawReleaseType = callbackNativeType(rawRelease);
-          const releaseShape = try nativeCallbackShape(
-            declarations,
-            rawReleaseType,
-            "",
-            true
+          const releaseType = callbackNativeType(rawRelease);
+          const releaseResolved = callbackRawResolvedType(rawRelease);
+          releaseAdapter = try nativeReleaseAdapter(
+            releaseType,
+            releaseResolved,
+            callback.release
           );
-          if (
-            releaseShape.returnType != "void"
-            || releaseShape.nativeParameterCount != 1
-          ) {
-            throw `native callback deinit "${callback.release}" must have C shape void (*)(void *)`;
-          }
         }
         none => {}
       }
@@ -4559,6 +5531,8 @@ export function normalizeForeignContracts(
           0,
           callback.cardinality.byteLength
         ),
+        adapter: callbackShape.adapter.copyBytes(0, callbackShape.adapter.byteLength),
+        releaseAdapter,
       }));
     }
     let parameters = Array<NativeForeignParameterContract>();
@@ -4574,6 +5548,55 @@ export function normalizeForeignContracts(
           }
         }
         none => {}
+      }
+      const declared = view contract.parameters[parameterIndex];
+      if (declared.literal.byteLength > 0) {
+        const textType = attempt foreignValueTypeName(
+          declarations,
+          types,
+          declarations.parameters[rawParameterIndex].nativeType,
+          declarations.parameters[rawParameterIndex].canonicalNativeType
+        );
+        const text = match (textType) {
+          success(typeName) => typeName == "cstring";
+          failure(_) => false;
+        };
+        if (!text) {
+          throw `string-literal parameter "${declared.name}" requires C text, found ${declarations.parameters[rawParameterIndex].nativeType}`;
+        }
+        parameters.push(NativeForeignParameterContract({
+          name: declared.name.copyBytes(0, declared.name.byteLength),
+          capability: "value",
+          abiMode: "value",
+          typeName: "cstring",
+          nullOnly: false,
+          fixedValue: "",
+          literal: declared.literal.copyBytes(0, declared.literal.byteLength),
+        }));
+        parameterIndex = parameterIndex + 1;
+        continue;
+      }
+      if (declared.handleType.byteLength > 0) {
+        const rawInstance = view declarations.parameters[rawParameterIndex];
+        const resolvedInstance = callbackRawResolvedType(rawInstance);
+        if (compactNativeType(resolvedInstance) != "void*") {
+          throw `handle-typed parameter "${declared.name}" requires a C void * parameter, found ${rawInstance.nativeType}`;
+        }
+        const handleIndex = match (handleTypeIndexByName(types, declared.handleType)) {
+          some(index) => index;
+          none => throw `parameter type "${declared.handleType}" is not a handle type this module's declarations use`;
+        };
+        const handleName = types[handleIndex].name.copyBytes(0, types[handleIndex].name.byteLength);
+        parameters.push(NativeForeignParameterContract({
+          name: declared.name.copyBytes(0, declared.name.byteLength),
+          capability: "in",
+          abiMode: "inValue",
+          typeName: declared.nullable ? `${handleName} | null` : handleName,
+          nullOnly: false,
+          fixedValue: "",
+        }));
+        parameterIndex = parameterIndex + 1;
+        continue;
       }
       match (nativeCallbackIndexForParameter(callbacks, parameterIndex)) {
         some(callbackIndex) => {
@@ -4647,11 +5670,17 @@ export function normalizeForeignContracts(
         rawParameterIndex
       ];
       const rawDirectCallbackType = callbackNativeType(rawDirectCallback);
+      const rawDirectCallbackTypeResolved = callbackRawResolvedType(rawDirectCallback);
       const directCallback = attempt nativeCallbackShape(
         declarations,
+        types,
         rawDirectCallbackType,
+        rawDirectCallbackTypeResolved,
         "",
-        false
+        false,
+        Option<ModuleFunctionSignature>.none,
+        Array<String>(),
+        ""
       );
       match (directCallback) {
         success(shape) => {
@@ -4977,6 +6006,20 @@ export function normalizeForeignContracts(
     }
     let nativeReturnType = "";
     let borrowedHandleResult = false;
+    let sharedHandleResult = false;
+    let resultAcquire = false;
+    let returnsSharedHandle = false;
+    const sharedReturnCanonical = optionalNativeType(
+      declarations.overloads[overloadIndex].returnCanonicalNativeType
+    );
+    match (sharedHandleTypeIndex(
+      types,
+      declarations.overloads[overloadIndex].returnNativeType,
+      sharedReturnCanonical
+    )) {
+      some(_) => returnsSharedHandle = true;
+      none => {}
+    }
     let borrowedFromParameter = Option<usize>.none;
     let invalidatesParameters = Array<usize>();
     let invalidatesLifetimes = Array<String>();
@@ -5075,6 +6118,23 @@ export function normalizeForeignContracts(
         throw `native borrowed text producer "${contract.name}" cannot declare a deinitializer`;
       }
       nativeReturnType = "cstring";
+    } else if (returnsSharedHandle) {
+      // C cannot say whether a result carries a reference for the caller,
+      // so the declaration must: `owned;` adopts it, `borrowed;` takes one.
+      if (contract.resultOwnership.byteLength == 0) {
+        throw `native shared handle producer "${contract.name}" must declare owned or borrowed result ownership`;
+      }
+      if (contract.resultBorrowedFrom.byteLength > 0) {
+        throw `native shared handle producer "${contract.name}" takes its own reference and cannot borrow from "${contract.resultBorrowedFrom}"`;
+      }
+      nativeReturnType = handleSourceTypeName(
+        types,
+        declarations.overloads[overloadIndex].returnNativeType,
+        sharedReturnCanonical,
+        contract.returnNullable
+      );
+      sharedHandleResult = true;
+      resultAcquire = contract.resultOwnership == "borrowed";
     } else if (contract.resultRelease.byteLength > 0) {
       const returnCanonical = optionalNativeType(
         declarations.overloads[overloadIndex].returnCanonicalNativeType
@@ -5195,7 +6255,7 @@ export function normalizeForeignContracts(
       if (contract.returnNullable) returnType = `${returnType} | null`;
     } else if (borrowedHandleResult) {
       returnType = `view ${nativeReturnType}`;
-    } else if (contract.resultRelease.byteLength == 0) {
+    } else if (contract.resultRelease.byteLength == 0 && !sharedHandleResult) {
       let resourceRelease = "";
       match (normalizedForeignTypeIndex(types, nativeReturnType)) {
         some(typeIndex) => {
@@ -5233,8 +6293,11 @@ export function normalizeForeignContracts(
       borrowedFromParameter,
       invalidatesParameters,
       invalidatesLifetimes,
+      resultAcquire,
+      executorAffinity: foreignAffinity(contract.executorAffinity, declarations.overloads[overloadIndex].executorAffinity),
     }));
   }
+  try markLiteralOverloads(inout functions);
   for (const declaration of declarations.functions) {
     if (rawContractFunctionExists(contracts, declaration.qualifiedName)) continue;
     // A C++ overload set keeps every representable overload under one
@@ -5296,6 +6359,7 @@ export function normalizeForeignContracts(
           0,
           overload.nativeSignature.byteLength
         ),
+        executorAffinity: foreignAffinity("", overload.executorAffinity),
       }));
       failure(_) => {}
     }

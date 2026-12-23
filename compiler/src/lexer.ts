@@ -86,6 +86,7 @@ export type TokenKind =
   | "shiftLeft"
   | "shiftRight"
   | "tilde"
+  | "at"
   | "fatArrow"
   | "plus"
   | "minus"
@@ -161,7 +162,20 @@ export function lex(
   let offset = 0;
   let line = base.line;
   let column = base.column;
-  let rawHeaderState: "none" | "language" | "bodyOrUsing" | "boundary" = "none";
+  // `raw c {` and `raw c using (...) : T {` open a native body directly. After
+  // `@raw(c)`, the body is the first `{` after the function's signature.
+  type RawHeaderState =
+    | "none" | "language" | "bodyOrUsing" | "boundary"
+    | "attributeName" | "attributeOpen" | "attributeLanguage" | "attributeClose" | "signature";
+  let rawHeaderState: RawHeaderState = "none";
+  // The raw-header state after a punctuation token other than a raw body's `{`.
+  const rawHeaderAfterSymbol = (state: RawHeaderState, kind: TokenKind): RawHeaderState => {
+    if (state === "none") return kind === "at" ? "attributeName" : state;
+    if (state === "attributeOpen" && kind === "leftParen") return "attributeLanguage";
+    if (state === "attributeClose" && kind === "rightParen") return "signature";
+    if (state === "boundary" || state === "signature") return kind === "semicolon" ? "none" : state;
+    return "none";
+  };
 
   const location = (): SourceLocation => ({ offset: base.offset + offset, line, column, fileName });
   const peek = (distance = 0): string => source[offset + distance] ?? "\0";
@@ -319,6 +333,12 @@ export function lex(
         rawHeaderState = text === "c" || text === "cpp" || text === "objc" ? "bodyOrUsing" : "none";
       } else if (rawHeaderState === "bodyOrUsing") {
         rawHeaderState = text === "using" ? "boundary" : "none";
+      } else if (rawHeaderState === "attributeName") {
+        rawHeaderState = text === "raw" ? "attributeOpen" : "none";
+      } else if (rawHeaderState === "attributeLanguage") {
+        rawHeaderState = "attributeClose";
+      } else if (rawHeaderState === "attributeOpen" || rawHeaderState === "attributeClose") {
+        rawHeaderState = "none";
       }
       continue;
     }
@@ -439,6 +459,7 @@ export function lex(
       "|": "bitOr",
       "^": "bitXor",
       "~": "tilde",
+      "@": "at",
     };
     const pairedPunctuation: Record<string, TokenKind> = {
       "=>": "fatArrow",
@@ -457,14 +478,14 @@ export function lex(
       advance();
       advance();
       tokens.push({ kind: pairedKind, text: pair, location: start });
-      if (rawHeaderState === "language" || rawHeaderState === "bodyOrUsing") rawHeaderState = "none";
+      rawHeaderState = rawHeaderAfterSymbol(rawHeaderState, pairedKind);
       continue;
     }
     const kind = punctuation[character];
     if (kind) {
       if (
         kind === "leftBrace"
-        && (rawHeaderState === "bodyOrUsing" || rawHeaderState === "boundary")
+        && (rawHeaderState === "bodyOrUsing" || rawHeaderState === "boundary" || rawHeaderState === "signature")
       ) {
         advance();
         tokens.push({ kind: "leftBrace", text: "{", location: start });
@@ -530,13 +551,7 @@ export function lex(
       }
       advance();
       tokens.push({ kind, text: character, location: start });
-      if (
-        kind === "semicolon"
-        || rawHeaderState === "language"
-        || rawHeaderState === "bodyOrUsing"
-      ) {
-        rawHeaderState = "none";
-      }
+      rawHeaderState = rawHeaderAfterSymbol(rawHeaderState, kind);
       continue;
     }
 

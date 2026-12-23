@@ -12,7 +12,9 @@ struct ApplicationState {
 
 class Application {
   readonly state: Mutex<ApplicationState>;
-  published: i32 on thread.main;
+
+  @thread(main)
+  published: i32;
 
   function record(value: i32): void {
     this.state.withLock((inout state): void => {
@@ -26,7 +28,8 @@ class Application {
     );
   }
 
-  function publish(inout this, value: i32): void on thread.main {
+  @thread(main)
+  function publish(inout this, value: i32): void {
     this.published = value;
     console.log(`swift callback published ${value} on main`);
   }
@@ -34,9 +37,10 @@ class Application {
 
 const application = Once<Application>();
 
+@thread(main)
 function initializeApplication(
   value: Application
-): OnceLifetime<Application> on thread.main {
+): OnceLifetime<Application> {
   return application.initialize(move value);
 }
 
@@ -67,7 +71,13 @@ function observeSwiftCallback(updates: TaskScope): void {
   );
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function calculateOnMain(value: i32): i32 {
+  return await Swift.ZSwiftMainActorWorker.calculate(value);
+}
+
+@thread(main)
+async function main(): i32 {
   const applicationValue = new Application({
     state: Mutex(ApplicationState({ observed: 0 })),
     published: 0,
@@ -76,9 +86,7 @@ async function main(): i32 on thread.main {
 
   const value = await Swift.ZSwiftBackgroundWorker.calculate(40);
   const mainActorWork = thread.spawn(async (): i32 => {
-    return await on thread.main {
-      select await Swift.ZSwiftMainActorWorker.calculate(40);
-    };
+    return await calculateOnMain(40);
   });
   const mainActorValue = await mainActorWork;
   const checked = attempt await Swift.ZSwiftBackgroundWorker.calculateChecked(
@@ -103,13 +111,11 @@ async function main(): i32 on thread.main {
       select 0;
     }
   };
-  await on thread.main {
-    const label = AppKit.NSTextField.alloc().initWithFrame(
-      AppKit.NSMakeRect(0.0, 0.0, 240.0, 24.0)
-    );
-    label.sizeToFit();
-    console.log(value);
-  }
+  const label = AppKit.NSTextField.alloc().initWithFrame(
+    AppKit.NSMakeRect(0.0, 0.0, 240.0, 24.0)
+  );
+  label.sizeToFit();
+  console.log(value);
   const cancelled = task Swift.ZSwiftBackgroundWorker.calculateDelayed(1);
   await delay(1);
   await cancelled.cancel();

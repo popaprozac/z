@@ -5,6 +5,7 @@ import type {
   CallExpression,
   Expression,
   FunctionDeclaration,
+  HopArgument,
   Program,
   SourceLocation,
   Statement,
@@ -512,7 +513,9 @@ export function generateAsyncC(
   ): PlacementTarget => {
     const existing = placementTargets.get(expression.location.offset);
     if (existing) return existing;
-    const created = createPlacementTarget(expression, locals, types, fileName, fromNativeThread);
+    // An awaited hop's caller is not known to be on thread.main, so it may
+    // run on a worker and its arguments cross threads as a worker's would.
+    const created = createPlacementTarget(expression, locals, types, fileName, fromNativeThread || Boolean(expression.implicit));
     placementTargets.set(expression.location.offset, created);
     targets.push(created.target);
     functions.set(created.target.declaration.name, created.target);
@@ -1470,6 +1473,9 @@ function planFunction(
         ) {
           if (statement.initializer.kind === "spawn") {
             recordNestedAwaits(statement.initializer.expression, statement.initializer);
+          } else {
+            const before = awaitedOperand(statement.initializer);
+            if (before) recordNestedAwaits(before, statement.initializer);
           }
           const site = statement.initializer.kind === "spawn"
             ? spawnSite(
@@ -1515,9 +1521,8 @@ function planFunction(
         }
         const operation = awaitOperation(statement.initializer);
         if (operation) {
-          if (operation.expression.kind === "await") {
-            recordNestedAwaits(operation.expression.expression, operation.source);
-          }
+          const before = awaitedOperand(operation.expression);
+          if (before) recordNestedAwaits(before, operation.source);
           recordAwait(operation.mode, operation.expression);
         } else if (statement.initializer.kind === "try") {
           validateSynchronousTryCall(statement.initializer.expression, fileName, types);
@@ -1567,9 +1572,8 @@ function planFunction(
         }
         const operation = statement.expression ? awaitOperation(statement.expression) : null;
         if (operation) {
-          if (operation.expression.kind === "await") {
-            recordNestedAwaits(operation.expression.expression, operation.source);
-          }
+          const before = awaitedOperand(operation.expression);
+          if (before) recordNestedAwaits(before, operation.source);
           recordAwait(operation.mode, operation.expression);
         } else if (statement.expression?.kind === "matchExpression") {
           recordNestedAwaits(statement.expression);
@@ -1603,6 +1607,9 @@ function planFunction(
         ) {
           if (statement.expression.kind === "spawn") {
             recordNestedAwaits(statement.expression.expression, statement.expression);
+          } else {
+            const before = awaitedOperand(statement.expression);
+            if (before) recordNestedAwaits(before, statement.expression);
           }
           const site = statement.expression.kind === "spawn"
             ? spawnSite(
@@ -1640,9 +1647,8 @@ function planFunction(
         }
         const operation = awaitOperation(statement.expression);
         if (operation) {
-          if (operation.expression.kind === "await") {
-            recordNestedAwaits(operation.expression.expression, operation.source);
-          }
+          const before = awaitedOperand(operation.expression);
+          if (before) recordNestedAwaits(before, operation.source);
           recordAwait(operation.mode, operation.expression);
           continue;
         }
@@ -2252,7 +2258,12 @@ function createPlacementTarget(
           : "value" as const,
       type: { name: locals.get(capture.name)!, location: capture.location },
       location: capture.location,
-    })),
+    })).concat((expression.hopArguments ?? []).map((argument) => ({
+      name: argument.name,
+      mode: hopArgumentMode(argument, types, fileName, fromNativeThread),
+      type: { name: argument.type, location: argument.expression.location },
+      location: argument.expression.location,
+    }))),
     returnType: { name: successType, location: expression.returnType?.location ?? expression.location },
     errorType: expression.errorType,
     body,
@@ -2268,6 +2279,28 @@ function createPlacementTarget(
       location: declaredCaptures.get(capture.name)?.nameLocation ?? capture.location,
     })),
   };
+}
+
+// The parameter an awaited hop's argument crosses to thread.main in: the
+// access it was passed with, under the same transfer rule as a capture. A
+// main-isolated class crosses as the caller's borrowed reference.
+function hopArgumentMode(
+  argument: HopArgument,
+  types: AsyncTypeContext,
+  fileName: string,
+  fromNativeThread: boolean,
+): HopArgument["mode"] {
+  if (argument.mode !== "value") return argument.mode;
+  const kind = placementCaptureKind(argument.type, "move", types, fromNativeThread);
+  if (!kind) {
+    unsupported(
+      fileName,
+      argument.expression.location,
+      `an argument of type ${JSON.stringify(argument.type)} cannot cross to thread.main yet`,
+      "pass a plain value, String, owned Array or aggregate, or shareable class; or compute a transferable value from it first",
+    );
+  }
+  return kind === "executorBoundClass" ? "in" : "value";
 }
 
 function placementCall(
@@ -2305,8 +2338,8 @@ function placementCall(
         };
       }
       return identifier;
-    }),
-    argumentLabels: placement.captures.map(() => null),
+    }).concat((expression.hopArguments ?? []).map((argument) => argument.expression)),
+    argumentLabels: [...placement.captures, ...expression.hopArguments ?? []].map(() => null),
     location: expression.location,
   };
 }
@@ -2638,6 +2671,17 @@ function awaitOperation(expression: Expression): {
   return null;
 }
 
+// What an awaited operation evaluates before it starts, where its own nested
+// awaits suspend: an awaited call's operand, or an awaited hop's arguments.
+function awaitedOperand(expression: Extract<Expression, { kind: "await" | "executorPlacement" }>): Expression | null {
+  if (expression.kind === "await") return expression.expression;
+  if (!expression.implicit || !expression.call) return null;
+  return {
+    ...expression.call,
+    arguments: expression.hopArguments?.map((argument) => argument.expression) ?? expression.call.arguments,
+  };
+}
+
 function nestedAwaitResultType(site: AwaitSite): string {
   if (site.intrinsic === "cancel" || site.intrinsic === "scopeClose" || site.intrinsic === "scopeCancel") return "void";
   if (site.mode === "attempt") {
@@ -2657,7 +2701,8 @@ function collectNestedAwaitOperations(
   const walk = (candidate: Expression): void => {
     const operation = awaitOperation(candidate);
     if (operation) {
-      if (operation.expression.kind === "await") walk(operation.expression.expression);
+      const before = awaitedOperand(operation.expression);
+      if (before) walk(before);
       operations.push(operation);
       return;
     }
@@ -2994,6 +3039,8 @@ function generateRuntime(
       "  Z_NativeThreadHandle native_handle;",
       "  bool completion_queued;",
       "  bool thread_queued;",
+      "  bool remote_completion;",
+      "  bool remote_reported;",
       "  Z_AsyncTask *completion_next;",
       "  Z_AsyncTask *thread_next;",
     ] : []),
@@ -3237,6 +3284,24 @@ function generateRuntime(
       "  z_async_thread_unlock(executor);",
       "}",
       "",
+      // A child that ran on another executor comes back to the executor that
+      // started it, which wakes its waiter there; this is the last access to
+      // the child from the executor that ran it.
+      "static void z_async_report_remote_completion(Z_AsyncTask *task) {",
+      "  Z_AsyncExecutor *executor = task->completion_executor;",
+      "  z_async_thread_lock(executor);",
+      "  task->remote_reported = true;",
+      "  task->completion_queued = true;",
+      "  task->completion_next = executor->thread_completions;",
+      "  executor->thread_completions = task;",
+      "#if defined(_WIN32)",
+      "  WakeConditionVariable(&executor->thread_condition);",
+      "#else",
+      "  if (pthread_cond_signal(&executor->thread_condition) != 0) abort();",
+      "#endif",
+      "  z_async_thread_unlock(executor);",
+      "}",
+      "",
       "static __attribute__((unused)) void z_async_begin_external_completion(Z_AsyncTask *task) {",
       "  Z_AsyncExecutor *executor = task->executor;",
       "  task->external_completion = true;",
@@ -3425,6 +3490,12 @@ function generateRuntime(
       "  z_async_thread_unlock(executor);",
       "}",
       "",
+      "static __attribute__((unused)) void z_async_enqueue_remote(Z_AsyncExecutor *executor, Z_AsyncExecutor *current, Z_AsyncTask *task) {",
+      "  task->remote_completion = true;",
+      "  task->completion_executor = current;",
+      "  z_async_enqueue_from_thread(executor, task);",
+      "}",
+      "",
       "static __attribute__((unused)) void z_async_resume_from_thread(Z_AsyncTask *task) {",
       "  Z_AsyncExecutor *executor = task->executor;",
       "  z_async_thread_lock(executor);",
@@ -3606,7 +3677,10 @@ function generateRuntime(
       "    Z_AsyncTask *task = completed;",
       "    completed = task->completion_next;",
       "    task->completion_next = NULL;",
-      "    if (z_async_is_completed(task) && task->waiter != NULL) {",
+      // A foreign callback finished a child that another executor started.
+      "    if (task->remote_completion && task->completion_executor != executor) {",
+      "      z_async_report_remote_completion(task);",
+      "    } else if (z_async_is_completed(task) && task->waiter != NULL) {",
       "      Z_AsyncTask *waiter = task->waiter;",
       "      task->waiter = NULL;",
       "      waiter->suspended = false;",
@@ -3833,8 +3907,15 @@ function generateRuntime(
     "  task->next = NULL;",
     "  if (!z_async_is_completed(task)) task->poll(task);",
     "  if (z_async_is_completed(task)) {",
-    ...(usesThreads ? ["    z_async_drain_native_completions(executor);"] : []),
-    "    if (task->waiter != NULL) {",
+    ...(usesThreads ? [
+      "    z_async_drain_native_completions(executor);",
+      // A foreign callback's completion reaches the drain instead.
+      "    if (task->remote_completion) {",
+      "      if (!task->external_completion) z_async_report_remote_completion(task);",
+      "    } else if (task->waiter != NULL) {",
+    ] : [
+      "    if (task->waiter != NULL) {",
+    ]),
     "      Z_AsyncTask *waiter = task->waiter;",
     "      task->waiter = NULL;",
     "      waiter->suspended = false;",
@@ -4037,14 +4118,45 @@ function generateRuntime(
     "  z_async_enqueue(task->executor, task);",
     "}",
     "",
+    ...(usesMainPlacement ? [
+      // A frame other than a native thread's body runs on the executor that
+      // started it, which may be a worker's, so a call it places on
+      // thread.main crosses to the main executor unless it is already there.
+      "static Z_AsyncExecutor *z_async_main_executor = NULL;",
+      "",
+      "static __attribute__((unused)) void z_async_enqueue_on_main(Z_AsyncExecutor *current, Z_AsyncTask *task) {",
+      ...(usesThreads ? [
+        "  if (current != z_async_main_executor) {",
+        "    z_async_enqueue_remote(z_async_main_executor, current, task);",
+        "    return;",
+        "  }",
+      ] : []),
+      "  z_async_enqueue(current, task);",
+      "}",
+      "",
+      "static __attribute__((unused)) void z_async_cancel_on_main(Z_AsyncExecutor *current, Z_AsyncTask *task) {",
+      ...(usesThreads ? [
+        "  if (current != z_async_main_executor) {",
+        "    z_async_cancel_from_thread(z_async_main_executor, task);",
+        "    return;",
+        "  }",
+      ] : ["  (void)current;"]),
+      "  z_async_cancel(task);",
+      "}",
+      "",
+    ] : []),
     "static __attribute__((unused)) bool z_async_wait(Z_AsyncTask *parent, Z_AsyncTask *child) {",
     ...(usesThreads ? [
-      "  if (child->native_thread || child->external_completion) {",
-      "    Z_AsyncExecutor *executor = child->native_thread",
+      // A child that runs elsewhere is done here once its completion is
+      // reported to this executor, under the lock that report takes.
+      "  if (child->remote_completion || child->native_thread || child->external_completion) {",
+      "    Z_AsyncExecutor *executor = child->remote_completion || child->native_thread",
       "      ? child->completion_executor",
       "      : child->executor;",
       "    z_async_thread_lock(executor);",
-      "    const bool completed = __atomic_load_n(&child->completed, __ATOMIC_ACQUIRE);",
+      "    const bool completed = child->remote_completion",
+      "      ? child->remote_reported",
+      "      : __atomic_load_n(&child->completed, __ATOMIC_ACQUIRE);",
       "    if (completed) {",
       "      if (child->completion_queued) {",
       "        Z_AsyncTask **link = &executor->thread_completions;",
@@ -4155,6 +4267,7 @@ function generateRuntime(
       ...(usesThreads
         ? ["  Z_AsyncExecutor executor;", "  z_async_executor_init(&executor, true);"]
         : ["  Z_AsyncExecutor executor = { .main_executor = true, .head = NULL, .tail = NULL, .timers = NULL };"]),
+      ...(usesMainPlacement ? ["  z_async_main_executor = &executor;"] : []),
       ...(usesForeignRuntimeEntry ? [
         "  z_foreign_runtime_context = &executor;",
         `  z_foreign_runtime_enqueue = ${usesExecutorBoundReleases ? "z_async_enqueue_executor_bound_release" : "NULL"};`,
@@ -4896,24 +5009,20 @@ function emitFrameSliceConversion(
   return `(${cFrameType(conversion.targetType, plan.types)}){ .data = (${value}).data, .length = ${length} }`;
 }
 
+// A child placed on thread.main runs on the main executor. A native thread's
+// body reaches it across threads, even from a worker another worker spawned.
+// Any other frame runs on the executor that started it, which may be a
+// worker's, so the runtime checks where it is.
 function schedulePlacedChild(
   site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">,
   parent: Pick<AsyncFunctionPlan, "nativeThread">,
   child: string,
 ): string[] {
-  if ("placement" in site && site.placement && parent.nativeThread) {
-    return [`z_async_enqueue_from_thread(frame->task.completion_executor, &${child}->task);`];
-  }
-  return [`z_async_enqueue(frame->task.executor, &${child}->task);`];
+  return [scheduleChildTask(site, parent, `&${child}->task`)];
 }
 
-function childExecutor(
-  site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">,
-  parent: Pick<AsyncFunctionPlan, "nativeThread">,
-): string {
-  return "placement" in site && site.placement && parent.nativeThread
-    ? "frame->task.completion_executor"
-    : "frame->task.executor";
+function childExecutor(site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">): string {
+  return site.placement ? "z_async_main_executor" : "frame->task.executor";
 }
 
 function scheduleCallableChild(
@@ -4921,9 +5030,18 @@ function scheduleCallableChild(
   parent: Pick<AsyncFunctionPlan, "nativeThread">,
   child: string,
 ): string {
-  return site.placement && parent.nativeThread
-    ? `z_async_enqueue_from_thread(frame->task.completion_executor, ${child}.task);`
-    : `z_async_enqueue(frame->task.executor, ${child}.task);`;
+  return scheduleChildTask(site, parent, `${child}.task`);
+}
+
+function scheduleChildTask(
+  site: Pick<AwaitSite, "placement"> | Pick<SpawnSite, "placement">,
+  parent: Pick<AsyncFunctionPlan, "nativeThread">,
+  task: string,
+): string {
+  if (!site.placement) return `z_async_enqueue(frame->task.executor, ${task});`;
+  return parent.nativeThread
+    ? `z_async_enqueue_remote(z_async_main_executor, frame->task.executor, ${task});`
+    : `z_async_enqueue_on_main(frame->task.executor, ${task});`;
 }
 
 function cancelChild(
@@ -4931,9 +5049,10 @@ function cancelChild(
   parent: Pick<AsyncFunctionPlan, "nativeThread">,
   child: string,
 ): string {
-  return site?.placement && parent.nativeThread
-    ? `z_async_cancel_from_thread(frame->task.completion_executor, ${child});`
-    : `z_async_cancel(${child});`;
+  if (!site?.placement) return `z_async_cancel(${child});`;
+  return parent.nativeThread
+    ? `z_async_cancel_from_thread(z_async_main_executor, ${child});`
+    : `z_async_cancel_on_main(frame->task.executor, ${child});`;
 }
 
 function beginAwait(
@@ -4958,7 +5077,7 @@ function beginAwait(
     const child = `frame->child_${site.index}`;
     return [
       ...initializeAwaitBorrowTemporaries(site, parent, fileName),
-      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site, parent)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
+      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
       scheduleCallableChild(site, parent, child),
       `frame->state = ${nextState};`,
       "continue;",
@@ -4968,7 +5087,7 @@ function beginAwait(
   const arguments_ = emitAwaitArguments(site, parent, fileName);
   return [
     ...initializeAwaitBorrowTemporaries(site, parent, fileName),
-    `frame->child_${site.index} = ${target.startName}(${[childExecutor(site, parent), ...arguments_].join(", ")});`,
+    `frame->child_${site.index} = ${target.startName}(${[childExecutor(site), ...arguments_].join(", ")});`,
     ...schedulePlacedChild(site, parent, `frame->child_${site.index}`),
     `frame->state = ${nextState};`,
     "continue;",
@@ -4987,14 +5106,14 @@ function beginSpawn(
   if (site.callable) {
     const callable = emitFrameExpression(site.call.callee, parent, fileName);
     return [
-      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site, parent)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
+      `${child} = (${callable}).start((${callable}).context, ${childExecutor(site)}${arguments_.length ? `, ${arguments_.join(", ")}` : ""});`,
       ...(binding ? [`frame->${frameField(binding)} = ${child}.task;`] : []),
       scheduleCallableChild(site, parent, child),
     ];
   }
   const target = planByKey.get(targetKey(site.target))!;
   return [
-    `${child} = ${target.startName}(${[childExecutor(site, parent), ...arguments_].join(", ")});`,
+    `${child} = ${target.startName}(${[childExecutor(site), ...arguments_].join(", ")});`,
     ...(binding ? [`frame->${frameField(binding)} = &${child}->task;`] : []),
     site.nativeThread
       ? `z_async_start_native_thread(&${child}->task, ${site.asyncNativeThread ? "true" : "false"});`
@@ -6474,7 +6593,7 @@ function awaitCompletion(
   const child = `frame->child_${site.index}`;
   if (site.intrinsic === "cancel") {
     const lines = [
-      `z_async_cancel(&${child}->task);`,
+      cancelChild(site.spawn ?? site, parent, `&${child}->task`),
       `if (!z_async_wait(&frame->task, &${child}->task)) return;`,
       `z_async_destroy_${targetPart(site.target)}(${child});`,
       `free(${child});`,

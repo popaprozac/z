@@ -421,6 +421,10 @@ export type ForeignFunction = {
 export type ForeignTypeSpelling = {
   readonly nativeName: string;
   readonly canonicalNativeName?: string;
+  // The spelling with each typedef resolved, when that differs: a struct
+  // pointer for a handle typedef, or a function-pointer parameter's whole
+  // signature. The native compiler classifies handles and callbacks by it.
+  readonly resolvedNativeName?: string;
 };
 
 export type ForeignParameterDeclaration = {

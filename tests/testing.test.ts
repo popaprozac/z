@@ -426,3 +426,22 @@ test("the TextMate grammar distinguishes optional struct-field presence", () => 
   assert.match("icon?: Image;", new RegExp(optionalField.match));
   assert.equal(optionalField.captures["2"].name, "keyword.operator.optional.z");
 });
+
+test("the TextMate grammar keeps ordinary parameter types out of the .zd constant scope", () => {
+  const grammar = JSON.parse(readFileSync(
+    resolve(import.meta.dir, "../editors/vscode/syntaxes/z.tmLanguage.json"),
+    "utf8",
+  ));
+  const discriminant = grammar.repository.foreignDeclarations.patterns.find(
+    (pattern: { name?: string }) => pattern.name === "meta.declaration.parameter.literal-discriminant.z",
+  );
+  assert.ok(discriminant);
+  const pattern = new RegExp(discriminant.match);
+  // A `.zd` overload selected by one header constant.
+  assert.match("option: CURLOPT_URL,", pattern);
+  assert.match("option: Z_CALLBACK_WRITE)", pattern);
+  // The same grammar highlights `.zs` files, where these are parameter types.
+  for (const parameter of ["left: i32,", "title: String)", "value: T)", "in instance: ZSoButton,", "url: URL)"]) {
+    assert.doesNotMatch(parameter, pattern);
+  }
+});

@@ -6,6 +6,7 @@ import {
   ResolvedModule, codedModuleResolutionError,
 } from "./semantic-model.zs";
 import { typeSymbolLocation, transparentTypeName } from "./semantic-type-identities.zs";
+import { overloadMethodName } from "./semantic-overloads.zs";
 import { inspectNativeSubclassBodies } from "./semantic-objc-subclass-bodies.zs";
 import { nativeObjCSubclassInheritedMethods, nativeObjCStoredObjectABI, nativeObjCObjectType, nativeObjCStoredWeak } from "./semantic-objc-subclasses.zs";
 import { objcMethodLabelsMatch } from "./semantic-member-lookups.zs";
@@ -107,10 +108,8 @@ export function planNativeObjCSubclasses(
       "native subclass plan requires an imported superclass ABI, not a Z class record");
     const header = copy modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader;
     if (header.byteLength == 0) throw planError(module, "native subclass plan requires attached superclass header evidence");
-    const sourceConstructor = match (in aggregate.constructorDeclaration) {
-      some(value) => copy value;
-      none => throw planError(module, "native subclass plan requires a checked constructor");
-    };
+    if (aggregate.constructors.length != 1) throw planError(module, "native subclass plan requires a checked constructor");
+    const sourceConstructor = view aggregate.constructors[0];
     let parameterTypes = Array<String>();
     let parameterNames = Array<String>();
     let initializerSelector = sourceConstructor.parameters.length == 0 ? "initZGenerated" : "";
@@ -156,7 +155,7 @@ export function planNativeObjCSubclasses(
       methodIndex = methodIndex + 1;
       let found = false;
       for (const checked of signature.methods) {
-        if (checked.name != method.name) continue;
+        if (checked.offset != method.offset) continue;
         if (method.objectiveCSelector.byteLength == 0) {
           const receiverMode = method.receiverMode == ReceiverMode.inputOutput ? "inout" : "in";
           if (found || checked.objectiveCSelector.byteLength > 0
@@ -166,7 +165,7 @@ export function planNativeObjCSubclasses(
               `native Z-only method ${method.name} lost checked receiver evidence`);
           found = true;
           helpers.push(ModuleObjCSubclassHelper({ offset: method.offset,
-            sourceName: copy method.name, receiverMode }));
+            sourceName: overloadMethodName(checked), receiverMode }));
           continue;
         }
         if (found || checked.objectiveCSelector.byteLength == 0

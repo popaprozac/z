@@ -1,5 +1,5 @@
 import console from "std/console";
-import { compilerHostPlatform } from "./host-platform.zs";
+import { compilerHostPlatform, compilerHostUsesMinGW } from "./host-platform.zs";
 import { Set } from "std/collections";
 import fs from "std/fs";
 import process from "std/process";
@@ -10,33 +10,21 @@ import {
   emitModulesC,
   emitTestModulesC,
 } from "../frontend/c-emitter.zs";
-import { fillDefaultArguments, lowerModules } from "../frontend/lowering-ir.zs";
-import { foldCompileTimeBranches } from "../frontend/comptime.zs";
+import { lowerModules } from "../frontend/lowering-ir.zs";
 import { emitProgramMetadata } from "../frontend/program-metadata.zs";
-import { validateNativeLowerability } from "../frontend/native-lowerability.zs";
-import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
+import { ModuleResolveError } from "../frontend/semantic-model.zs";
 import {
   decodeRawForeignDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
 import {
-  NativeForeignContractSet,
   normalizeForeignContracts,
   parseForeignContracts,
 } from "../frontend/foreign-contracts.zs";
 import {
-  parseModule,
-} from "../frontend/module-graph.zs";
-import {
-  importedModulePath,
   directoryName,
-  isLocalModuleHeader,
-  isStandardModuleHeader,
+  iterationModulePath,
   normalizedModulePath,
-  sourceStandardModuleRelativePath,
 } from "../frontend/module-paths.zs";
-import {
-  resolveParsedModulesWithForeignContracts,
-} from "../frontend/module-resolver.zs";
 import {
   applyGeneratedBuildOverlay,
   appendProjectCompilerArguments,
@@ -45,32 +33,15 @@ import {
   loadProjectConfig,
   NativeProjectConfig,
 } from "./project-manifest.zs";
-import {
-  ModuleGraph,
-  ModuleSource,
-} from "../frontend/semantic-model.zs";
-import { ParsedModule } from "../frontend/module-symbols.zs";
-import { FunctionDeclaration, RawExpressionSource, appendRawExpressionSources } from "../frontend/parser.zs";
-import {
-  NativeForeignModuleContract,
-} from "../frontend/semantic-foreign.zs";
-import {
-  diagnosticMessage,
-  sourceDiagnostic,
-} from "./diagnostics.zs";
-import {
-  loadForeignModuleContract,
-} from "./foreign-project.zs";
+import { nativeCSpelling } from "../frontend/parser.zs";
 import { sha256 } from "./content-hash.zs";
-import { applyGeneratedCallAdapters } from "./generated-call-adaptation.zs";
-
-struct NativeProject {
-  entryPath: String;
-  config: NativeProjectConfig;
-  modules: Array<ParsedModule>;
-  foreignModules: Array<NativeForeignModuleContract>;
-  graph: ModuleGraph;
-}
+import { runLanguageServer } from "./language-server.zs";
+import {
+  loadProject,
+  loadProjectDeclarations,
+  NativeProject,
+  validateExecutableEntry,
+} from "./project-loader.zs";
 
 struct RunCacheMetadata {
   value: String;
@@ -160,388 +131,6 @@ function validateGeneratedProjectInput(
   }
 }
 
-function sourceStandardModulePath(in header: String): Option<String> {
-  const relative = match (sourceStandardModuleRelativePath(header)) {
-    some(relative) => relative;
-    none => return Option<String>.none;
-  };
-  const executablePath = match (attempt process.executablePath()) {
-    success(path) => path;
-    failure(_) => return Option<String>.none;
-  };
-  const executableDirectory = directoryName(executablePath);
-  let roots = Array<String>();
-  roots.push(normalizedModulePath(`${executableDirectory}/stdlib`));
-  roots.push(normalizedModulePath(`${executableDirectory}/../stdlib`));
-  for (const root of roots) {
-    const candidate = normalizedModulePath(`${root}/${relative}`);
-    if (fs.exists(candidate) && !fs.isDirectory(candidate)) {
-      return Option.some(candidate);
-    }
-  }
-  return Option<String>.none;
-}
-
-function sourcePackageModulePath(
-  in config: NativeProjectConfig,
-  in header: String
-): Option<String> {
-  for (const sourceImport of config.sourceImports) {
-    if (sourceImport.specifier == header) return Option.some(copy sourceImport.path);
-  }
-  return Option<String>.none;
-}
-
-function sourcePackageRootForHeader(
-  in config: NativeProjectConfig,
-  in header: String
-): Option<String> {
-  for (const sourceImport of config.sourceImports) {
-    let rootSpecifier = true;
-    let index: usize = 0;
-    while (index < sourceImport.specifier.byteLength) {
-      if (sourceImport.specifier.byteAt(index) == 47) rootSpecifier = false;
-      index = index + 1;
-    }
-    if (!rootSpecifier) continue;
-    const prefix = `${sourceImport.specifier}/`;
-    if (
-      header.byteLength > prefix.byteLength
-      && header.copyBytes(0, prefix.byteLength) == prefix
-    ) return Option.some(copy sourceImport.specifier);
-  }
-  return Option<String>.none;
-}
-
-function sourcePackageIdentity(
-  in config: NativeProjectConfig,
-  in path: String
-): String {
-  for (const generated of config.generatedModulePackages) {
-    if (generated.path == path) return copy generated.packageIdentity;
-  }
-  let selected = "";
-  let selectedLength: usize = 0;
-  for (const identity of config.packageIdentities) {
-    const prefix = `${identity.rootDirectory}/`;
-    const inside = (
-      path == identity.rootDirectory
-      || (
-        path.byteLength > prefix.byteLength
-        && path.copyBytes(0, prefix.byteLength) == prefix
-      )
-    );
-    if (!inside || identity.rootDirectory.byteLength <= selectedLength) continue;
-    selected = copy identity.id;
-    selectedLength = identity.rootDirectory.byteLength;
-  }
-  return selected;
-}
-
-function loadModule(
-  in path: String,
-  in config: NativeProjectConfig,
-  inout loaded: Set<String>,
-  inout loadedForeign: Set<String>,
-  inout modules: Array<ParsedModule>,
-  inout foreignModules: Array<NativeForeignModuleContract>,
-  inout sharedForeignContractKeys: Array<String>,
-  inout sharedForeignContracts: Array<NativeForeignContractSet>
-): void throws String {
-  const normalized = normalizedModulePath(path);
-  const canonical = try fs.realPath(normalized);
-  if (loaded.has(canonical)) return;
-  loaded.add(copy canonical);
-
-  const source = try fs.readText(canonical);
-  let packageSpecifiers = Array<String>();
-  for (const sourceImport of config.sourceImports) {
-    if (sourceImport.path == canonical) {
-      packageSpecifiers.push(copy sourceImport.specifier);
-    }
-  }
-  const targetPlatform = match (in config.platform) {
-    some(value) => copy value;
-    none => compilerHostPlatform();
-  };
-  const targetMinimumVersion = match (in config.minimumVersion) {
-    some(value) => copy value;
-    none => "";
-  };
-  const moduleSource = ModuleSource({
-    path: copy canonical,
-    source,
-    packageIdentity: sourcePackageIdentity(config, canonical),
-    targetPlatform,
-    targetMinimumVersion,
-    packageSpecifiers,
-  });
-  const parsedOutcome = attempt parseModule(moduleSource);
-  const parsed = match (parsedOutcome) {
-    success(parsed) => parsed;
-    failure(error) => throw diagnosticMessage(error, moduleSource.source);
-  };
-
-  let dependencies = Array<String>();
-  for (const declaration of parsed.program.imports) {
-    if (isLocalModuleHeader(declaration.header)) {
-      dependencies.push(importedModulePath(canonical, declaration.header));
-      continue;
-    }
-    if (isStandardModuleHeader(declaration.header)) {
-      match (sourceStandardModulePath(declaration.header)) {
-        some(path) => dependencies.push(path);
-        none => {}
-      }
-      continue;
-    }
-    match (sourcePackageModulePath(config, declaration.header)) {
-      some(path) => {
-        dependencies.push(path);
-        continue;
-      }
-      none => {}
-    }
-    match (sourcePackageRootForHeader(config, declaration.header)) {
-      some(packageRoot) => {
-        const subpath = declaration.header.copyBytes(
-          packageRoot.byteLength + 1,
-          declaration.header.byteLength
-        );
-        throw `${canonical}:${declaration.line}:${declaration.column}: package "${packageRoot}" does not export subpath "./${subpath}"`;
-      }
-      none => {}
-    }
-    const header = copy declaration.header;
-    const line = declaration.line;
-    const column = declaration.column;
-    const foreignKey = `${canonical}\n${header}`;
-    if (!loadedForeign.has(foreignKey)) {
-      loadedForeign.add(copy foreignKey);
-      const foreignModule = try loadForeignModuleContract(
-        canonical,
-        moduleSource.source,
-        declaration.moduleName,
-        header,
-        line,
-        column,
-        config,
-        inout sharedForeignContractKeys,
-        inout sharedForeignContracts
-      );
-      foreignModules.push(foreignModule);
-    }
-  }
-  modules.push(parsed);
-  for (const dependency of dependencies) {
-    try loadModule(
-      dependency,
-      config,
-      inout loaded,
-      inout loadedForeign,
-      inout modules,
-      inout foreignModules,
-      inout sharedForeignContractKeys,
-      inout sharedForeignContracts
-    );
-  }
-}
-
-// `release` is the build mode `build.release` and `if comptime` see; `z check`,
-// `z test`, and `z emit` load in debug mode.
-function loadProject(
-  in entryPath: String,
-  in generatedPath: Option<String>,
-  release: boolean
-): NativeProject throws String {
-  const normalizedEntry = normalizedModulePath(entryPath);
-  const canonicalEntry = try fs.realPath(normalizedEntry);
-  let config = try loadProjectConfig(canonicalEntry);
-  match (in generatedPath) {
-    some(path) => try applyGeneratedBuildOverlay(inout config, path);
-    none => {}
-  }
-  let loaded = Set<String>();
-  let loadedForeign = Set<String>();
-  let modules = Array<ParsedModule>();
-  let foreignModules = Array<NativeForeignModuleContract>();
-  let sharedForeignContractKeys = Array<String>();
-  let sharedForeignContracts = Array<NativeForeignContractSet>();
-  try loadModule(
-    canonicalEntry,
-    config,
-    inout loaded,
-    inout loadedForeign,
-    inout modules,
-    inout foreignModules,
-    inout sharedForeignContractKeys,
-    inout sharedForeignContracts
-  );
-
-  const baseGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
-    modules,
-    canonicalEntry,
-    foreignModules
-  );
-  let graph = match (baseGraphOutcome) {
-    success(graph) => graph;
-    failure(error) => {
-      const sourceOutcome = attempt fs.readText(error.path);
-      const message = match (sourceOutcome) {
-        success(source) => diagnosticMessage(error, source);
-        failure(_) => `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
-      };
-      throw message;
-    }
-  };
-  if (config.generatedCallAdapters.length > 0) {
-    let generatedPaths = Array<String>();
-    {
-      // Adapter discovery needs the first checked graph, but rebuilding the
-      // adapted graph does not. Release its SDK-sized semantic tables before
-      // constructing their replacement instead of keeping both graphs alive.
-      const initialGraph = move graph;
-      generatedPaths = try applyGeneratedCallAdapters(
-        inout modules,
-        initialGraph,
-        config
-      );
-    }
-    for (const adapterModulePath of generatedPaths) {
-      try loadModule(
-        adapterModulePath,
-        config,
-        inout loaded,
-        inout loadedForeign,
-        inout modules,
-        inout foreignModules,
-        inout sharedForeignContractKeys,
-        inout sharedForeignContracts
-      );
-    }
-    const adaptedGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
-      modules,
-      canonicalEntry,
-      foreignModules
-    );
-    const adaptedGraph = match (adaptedGraphOutcome) {
-      success(adapted) => adapted;
-      failure(error) => {
-        const sourceOutcome = attempt fs.readText(error.path);
-        const message = match (sourceOutcome) {
-          success(source) => diagnosticMessage(error, source);
-          failure(_) => `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
-        };
-        throw message;
-      }
-    };
-    graph = adaptedGraph;
-  }
-  // The build mode decides each `build.<fact>` and keeps only the live branch
-  // of each `if comptime`, so neither lowerability nor lowering sees the other.
-  foldCompileTimeBranches(inout modules, graph, release);
-  const lowerabilityOutcome = attempt validateNativeLowerability(modules, graph);
-  match (lowerabilityOutcome) {
-    success => {}
-    failure(error) => {
-      const sourceOutcome = attempt fs.readText(error.path);
-      const message = match (sourceOutcome) {
-        success(source) => diagnosticMessage(error, source);
-        failure(_) => `${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`;
-      };
-      throw message;
-    }
-  }
-  // A framework header links its framework, as in Stage 0, so a single-file
-  // program importing <AppKit/AppKit.h> needs no manifest entry.
-  for (const foreignModule of foreignModules) {
-    if (foreignModule.contracts.framework.byteLength == 0) continue;
-    let listed = false;
-    for (const existing of config.linkFrameworks) {
-      if (existing == foreignModule.contracts.framework) listed = true;
-    }
-    if (!listed) config.linkFrameworks.push(copy foreignModule.contracts.framework);
-  }
-  // Threads that place work on main may run under the Darwin main run loop:
-  // Stage 0 links CoreFoundation for such a program, so its headers may use
-  // the run loop without a manifest entry.
-  const frameworkPlatform = match (in config.platform) {
-    some(value) => copy value;
-    none => compilerHostPlatform();
-  };
-  if (frameworkPlatform == "macos") {
-    let runLoopProgram = false;
-    for (const module of modules) {
-      if (programPlacesWorkFromThreads(module.program)) runLoopProgram = true;
-    }
-    let listed = false;
-    for (const existing of config.linkFrameworks) {
-      if (existing == "CoreFoundation") listed = true;
-    }
-    if (runLoopProgram && !listed) config.linkFrameworks.push("CoreFoundation");
-  }
-  // Foreign imports are resolved relative to their declaring source module.
-  // The emitted translation unit lives elsewhere, so final compilation needs
-  // those same directories, including generated modules and a nested entry.
-  // Add them only after import resolution; this is an effective build setting,
-  // not a change to which headers the foreign importer is allowed to discover.
-  let includeDirectories = Set<String>();
-  includeDirectories.add(copy config.directory);
-  for (const directory of config.includeDirectories) {
-    includeDirectories.add(copy directory);
-  }
-  const entryDirectory = directoryName(canonicalEntry);
-  if (!includeDirectories.has(entryDirectory)) {
-    includeDirectories.add(copy entryDirectory);
-    config.includeDirectories.push(copy entryDirectory);
-  }
-  for (const moduleIndex of graph.dependencyOrder) {
-    const directory = directoryName(graph.modules[moduleIndex].path);
-    if (!includeDirectories.has(directory)) {
-      includeDirectories.add(copy directory);
-      config.includeDirectories.push(copy directory);
-    }
-  }
-  // Checked calls that leave off defaulted arguments get their defaults'
-  // calls in place, so lowering sees every argument.
-  fillDefaultArguments(inout modules, graph);
-  return NativeProject({
-    entryPath: canonicalEntry,
-    config,
-    modules,
-    foreignModules,
-    graph,
-  });
-}
-
-function validateExecutableEntry(
-  in project: NativeProject,
-  required: boolean
-): void throws String {
-  const entry = project.graph.entry;
-  for (const declaration of project.modules[entry].program.functions) {
-    if (declaration.name != "main") continue;
-    if (
-      declaration.parameters.length != 0
-      || declaration.returnType.name != "i32"
-    ) {
-      throw `${project.modules[entry].path}:${declaration.line}:${declaration.column}: \`main\` must have signature \`function main(): i32\``;
-    }
-    match (in declaration.errorType) {
-      some(_) => {
-        if (!declaration.asynchronous) {
-          throw `${project.modules[entry].path}:${declaration.line}:${declaration.column}: \`main\` cannot throw in the bootstrap runtime`;
-        }
-      }
-      none => {}
-    }
-    return;
-  }
-  if (required) {
-    throw `${project.modules[entry].path}:1:1: program must declare \`function main(): i32\``;
-  }
-}
-
 function emitProject(
   in project: NativeProject,
   requireMain: boolean
@@ -568,7 +157,7 @@ function checkProject(
       )
       && !hasNativeCExport(project)
     ) {
-      throw `a ${project.config.targetKind} project must declare at least one \`export c function\``;
+      throw `a ${project.config.targetKind} project must declare at least one \`@abi(c)\` function`;
     }
   }
   const checkedLowering = try lowerModules(project.modules, project.graph);
@@ -576,15 +165,25 @@ function checkProject(
   return 0;
 }
 
+// With `declarations`, bodies are not checked: calls and struct literals are
+// empty, and declaration errors are listed in the JSON instead of failing.
 function metadataProject(
   in entryPath: String,
-  in generatedPath: Option<String>
+  in generatedPath: Option<String>,
+  declarations: boolean
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
+  if (declarations) {
+    const project = try loadProjectDeclarations(input.entryPath, generatedPath);
+    const metadata = try emitProgramMetadata(project.modules, project.graph, project.errors);
+    console.write(metadata);
+    return 0;
+  }
   const project = try loadProject(input.entryPath, generatedPath, false);
   try validateExecutableEntry(project, false);
-  const metadata = try emitProgramMetadata(project.modules, project.graph);
+  const noErrors = Array<ModuleResolveError>();
+  const metadata = try emitProgramMetadata(project.modules, project.graph, noErrors);
   console.write(metadata);
   return 0;
 }
@@ -648,44 +247,30 @@ function emitProjectStandardOutput(
   return 0;
 }
 
-// A raw native body or expression in `language`, in any function, method,
-// or constructor, as Stage 0 collects them.
+// A raw native function in `language`, as Stage 0 collects them.
 function projectUsesRawLanguage(in project: NativeProject, in language: String): boolean {
   for (const module of project.modules) {
     for (const declaration of module.program.functions) {
-      if (functionUsesRawLanguage(declaration, language)) return true;
+      if (declaration.rawLanguage == language) return true;
     }
     for (const aggregate of module.program.aggregates) {
       for (const method of aggregate.methods) {
-        if (functionUsesRawLanguage(method, language)) return true;
-      }
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          let sources = Array<RawExpressionSource>();
-          appendRawExpressionSources(initializer.body, inout sources);
-          for (const raw of sources) {
-            if (raw.language == language) return true;
-          }
-        }
-        none => {}
+        if (method.rawLanguage == language) return true;
       }
     }
-  }
-  return false;
-}
-
-function functionUsesRawLanguage(in declaration: FunctionDeclaration, in language: String): boolean {
-  if (declaration.rawLanguage == language) return true;
-  let sources = Array<RawExpressionSource>();
-  appendRawExpressionSources(declaration.body, inout sources);
-  for (const raw of sources) {
-    if (raw.language == language) return true;
   }
   return false;
 }
 
 function projectUsesObjectiveC(in project: NativeProject): boolean {
   if (projectUsesRawLanguage(project, "objc")) return true;
+  // std/objc forms such as objc.pool emit Objective-C without any Objective-C
+  // header import, so the import alone selects the language, as in Stage 0.
+  for (const module of project.modules) {
+    for (const declaration of module.program.imports) {
+      if (declaration.header == "std/objc") return true;
+    }
+  }
   for (const module of project.graph.modules) {
     for (const resolution of module.semanticEvidence.callResolutions) {
       if (resolution.objectiveCSelector.byteLength > 0) return true;
@@ -747,6 +332,18 @@ function appendExtraCompilerArguments(
   }
 }
 
+// A Windows executable reserves 1 MB of main-thread stack unless it asks for
+// more; macOS and Linux give 8 MB. Every Z executable asks for the same 8 MB.
+function appendExecutableLinkArguments(inout arguments: Array<String>): void {
+  if (compilerHostPlatform() != "windows") return;
+  arguments.push(compilerHostUsesMinGW() ? "-Wl,--stack,8388608" : "-Wl,/STACK:8388608");
+}
+
+// Windows starts a program by its full name: it assumes no `.exe`.
+function hostExecutablePath(in path: String): String {
+  return compilerHostPlatform() == "windows" ? `${path}.exe` : copy path;
+}
+
 function compileEmittedProject(
   in project: NativeProject,
   in emitted: String,
@@ -774,6 +371,7 @@ function compileEmittedProject(
     inout compilerArguments
   );
   appendExtraCompilerArguments(extraFlags, inout compilerArguments);
+  appendExecutableLinkArguments(inout compilerArguments);
   compilerArguments.push("-o");
   compilerArguments.push(copy outputPath);
   const compiler = projectNativeCompiler(project);
@@ -818,7 +416,7 @@ function testProject(
   const emitted = try emitTestModulesC(project.modules, project.graph);
   const outputDirectory = `${project.config.directory}/.z-cache/test`;
   try fs.createDirectories(outputDirectory);
-  const outputPath = `${outputDirectory}/tests`;
+  const outputPath = hostExecutablePath(`${outputDirectory}/tests`);
   const compilationExitCode = try compileEmittedProject(
     project,
     emitted,
@@ -874,48 +472,45 @@ function validateEmbeddedRuntimeNames(
   const isMainThread = `${prefix}_runtime_is_main_thread`;
   for (const module of project.modules) {
     for (const declaration of module.program.functions) {
+      if (!declaration.nativeCExport) continue;
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
       if (
-        declaration.nativeCExport
-        && (
-          declaration.name == initialize
-          || declaration.name == shutdown
-          || declaration.name == status
-          || declaration.name == config
-          || declaration.name == enqueue
-          || declaration.name == isMainThread
-        )
+        cName == initialize
+        || cName == shutdown
+        || cName == status
+        || cName == config
+        || cName == enqueue
+        || cName == isMainThread
       ) {
-        throw `C export name "${declaration.name}" collides with the generated runtime contract for target "${targetName}"`;
+        throw `C export name "${cName}" collides with the generated runtime contract for target "${targetName}"`;
       }
     }
     for (const declaration of module.program.aggregates) {
+      if (!declaration.nativeCLayout) continue;
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
       if (
-        declaration.nativeCLayout
-        && (
-          declaration.name == initialize
-          || declaration.name == shutdown
-          || declaration.name == status
-          || declaration.name == config
-          || declaration.name == enqueue
-          || declaration.name == isMainThread
-        )
+        cName == initialize
+        || cName == shutdown
+        || cName == status
+        || cName == config
+        || cName == enqueue
+        || cName == isMainThread
       ) {
-        throw `public C type name "${declaration.name}" collides with the generated runtime contract for target "${targetName}"`;
+        throw `public C type name "${cName}" collides with the generated runtime contract for target "${targetName}"`;
       }
     }
     for (const declaration of module.program.enums) {
+      if (!declaration.nativeCLayout) continue;
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
       if (
-        declaration.nativeCLayout
-        && (
-          declaration.name == initialize
-          || declaration.name == shutdown
-          || declaration.name == status
-          || declaration.name == config
-          || declaration.name == enqueue
-          || declaration.name == isMainThread
-        )
+        cName == initialize
+        || cName == shutdown
+        || cName == status
+        || cName == config
+        || cName == enqueue
+        || cName == isMainThread
       ) {
-        throw `public C type name "${declaration.name}" collides with the generated runtime contract for target "${targetName}"`;
+        throw `public C type name "${cName}" collides with the generated runtime contract for target "${targetName}"`;
       }
     }
   }
@@ -930,6 +525,9 @@ function validateRuntimeInitializer(
     if (declaration.name != name) continue;
     const path = copy project.modules[entry].path;
     const prefix = `${path}:${declaration.line}:${declaration.column}: error:`;
+    if (declaration.overloaded) {
+      throw `${prefix} z.json target.runtime.initialize names an overloaded function, ${name}`;
+    }
     if (declaration.parameters.length != 0) {
       throw `${prefix} a runtime initializer cannot accept parameters in the first tier`;
     }
@@ -973,7 +571,7 @@ function buildStaticLibrary(
   in extraFlags: Array<String>
 ): i32 throws String {
   if (!hasNativeCExport(project)) {
-    throw "a static-library project must declare at least one `export c function`";
+    throw "a static-library project must declare at least one `@abi(c)` function";
   }
   const targetName = try requiredProjectTargetName(project);
   try validateEmbeddedRuntimeNames(project, targetName);
@@ -1006,7 +604,7 @@ function buildStaticLibrary(
   const sourceExtension = projectNativeSourceExtension(project);
   const cPath = `${cacheDirectory}/${targetName}${sourceExtension}`;
   const objectPath = `${cacheDirectory}/${targetName}.o`;
-  const libraryPath = `${outputDirectory}/lib${targetName}.a`;
+  const libraryPath = `${outputDirectory}/${staticLibraryFileName(project.config, targetName)}`;
   const headerPath = `${outputDirectory}/${targetName}.h`;
   try fs.writeText(cPath, emitted);
 
@@ -1038,7 +636,9 @@ function buildStaticLibrary(
   archiveArguments.push("rcs");
   archiveArguments.push(copy libraryPath);
   archiveArguments.push(copy objectPath);
-  const archiveExitCode = try process.run("ar", archiveArguments);
+  // llvm-mingw and MSVC toolchains ship llvm-ar, not ar.
+  const archiver = compilerHostPlatform() == "windows" ? "llvm-ar" : "ar";
+  const archiveExitCode = try process.run(archiver, archiveArguments);
   if (archiveExitCode != 0) return archiveExitCode;
   try fs.writeText(headerPath, header);
   console.log(`built ${libraryPath}`);
@@ -1046,33 +646,36 @@ function buildStaticLibrary(
   return 0;
 }
 
+// Artifacts follow the platform the manifest names, else the host's.
+function projectPlatform(in config: NativeProjectConfig): String {
+  return match (in config.platform) {
+    some(platform) => copy platform;
+    none => compilerHostPlatform();
+  };
+}
+
 function sharedLibraryExtension(
   in config: NativeProjectConfig
 ): String {
-  let extension = ".dylib";
-  match (in config.platform) {
-    some(platform) => {
-      if (platform == "windows") extension = ".dll";
-      else if (platform != "macos") extension = ".so";
-    }
-    // The fixed-point bootstrap is currently proven on macOS. The future
-    // std/target layer will make this host default intrinsic.
-    none => {}
-  }
-  return extension;
+  const platform = projectPlatform(config);
+  if (platform == "windows") return ".dll";
+  if (platform == "macos") return ".dylib";
+  return ".so";
 }
 
 function sharedLibraryPrefix(
   in config: NativeProjectConfig
 ): String {
-  let prefix = "lib";
-  match (in config.platform) {
-    some(platform) => {
-      if (platform == "windows") prefix = "";
-    }
-    none => {}
-  }
-  return prefix;
+  return projectPlatform(config) == "windows" ? "" : "lib";
+}
+
+function staticLibraryFileName(
+  in config: NativeProjectConfig,
+  in targetName: String
+): String {
+  return projectPlatform(config) == "windows"
+    ? `${targetName}.lib`
+    : `lib${targetName}.a`;
 }
 
 function buildSharedLibrary(
@@ -1081,7 +684,7 @@ function buildSharedLibrary(
   in extraFlags: Array<String>
 ): i32 throws String {
   if (!hasNativeCExport(project)) {
-    throw "a shared-library project must declare at least one `export c function`";
+    throw "a shared-library project must declare at least one `@abi(c)` function";
   }
   const targetName = try requiredProjectTargetName(project);
   try validateEmbeddedRuntimeNames(project, targetName);
@@ -1122,11 +725,16 @@ function buildSharedLibrary(
   let compilerArguments = Array<String>();
   appendProjectLanguageArguments(project, inout compilerArguments);
   compilerArguments.push("-shared");
-  compilerArguments.push("-fPIC");
-  compilerArguments.push("-fvisibility=hidden");
-  compilerArguments.push(
-    "-DZ_API=__attribute__((visibility(\"default\")))"
-  );
+  if (projectPlatform(project.config) == "windows") {
+    // A DLL exports what is marked dllexport; visibility does not apply.
+    compilerArguments.push("-DZ_API=__declspec(dllexport)");
+  } else {
+    compilerArguments.push("-fPIC");
+    compilerArguments.push("-fvisibility=hidden");
+    compilerArguments.push(
+      "-DZ_API=__attribute__((visibility(\"default\")))"
+    );
+  }
   if (release) {
     compilerArguments.push("-O2");
     compilerArguments.push("-DNDEBUG");
@@ -1142,6 +750,15 @@ function buildSharedLibrary(
     inout compilerArguments
   );
   appendExtraCompilerArguments(extraFlags, inout compilerArguments);
+  // A consumer links a DLL through its import library; MinGW and MSVC both
+  // find `<name>.lib` for `-l<name>`.
+  const windows = projectPlatform(project.config) == "windows";
+  const importLibraryPath = `${outputDirectory}/${targetName}.lib`;
+  if (windows) {
+    compilerArguments.push(compilerHostUsesMinGW()
+      ? `-Wl,--out-implib,${importLibraryPath}`
+      : `-Wl,/IMPLIB:${importLibraryPath}`);
+  }
   compilerArguments.push("-o");
   compilerArguments.push(copy libraryPath);
   const compiler = projectNativeCompiler(project);
@@ -1149,6 +766,7 @@ function buildSharedLibrary(
   if (compilationExitCode != 0) return compilationExitCode;
   try fs.writeText(headerPath, header);
   console.log(`built ${libraryPath}`);
+  if (windows) console.log(`built ${importLibraryPath}`);
   console.log(`generated ${headerPath}`);
   return 0;
 }
@@ -1169,8 +787,8 @@ function buildExecutableTarget(
   );
   try fs.createDirectories(outputDirectory);
   try fs.createDirectories(cacheDirectory);
-  const cachedOutputPath = `${cacheDirectory}/${targetName}`;
-  const outputPath = `${outputDirectory}/${targetName}`;
+  const cachedOutputPath = hostExecutablePath(`${cacheDirectory}/${targetName}`);
+  const outputPath = hostExecutablePath(`${outputDirectory}/${targetName}`);
   const exitCode = try compileEmittedProject(
     project,
     emitted,
@@ -1507,6 +1125,13 @@ function runCacheMetadata(
   for (const framework of project.config.linkFrameworks) {
     appendCacheField(inout output, "link-framework", framework);
   }
+  for (const define of project.config.defines) {
+    appendCacheField(inout output, "define", define);
+  }
+  for (const directory of project.config.runtimeSearchPaths) {
+    appendCacheField(inout output, "runtime-search-path", directory);
+  }
+  if (project.config.pthread) appendCacheField(inout output, "pthread", "1");
   match (in project.config.manifestPath) {
     some(path) => {
       try appendFileCacheEvidence(
@@ -1544,6 +1169,8 @@ function runCacheMetadata(
     }
   }
   for (const module of project.modules) {
+    // Built into the compiler, which the key already names.
+    if (module.path == iterationModulePath) continue;
     try appendFileCacheEvidence(
       inout output,
       inout inputs,
@@ -1589,17 +1216,22 @@ function buildArtifactsPresent(
 ): boolean {
   const outputDirectory = normalizedModulePath(`${config.directory}/build`);
   if (config.targetKind == "executable") {
-    return fs.exists(`${outputDirectory}/${targetName}`);
+    const executablePath = hostExecutablePath(`${outputDirectory}/${targetName}`);
+    return fs.exists(executablePath);
   }
   const headerPath = `${outputDirectory}/${targetName}.h`;
   if (!fs.exists(headerPath)) return false;
   if (config.targetKind == "static-library") {
-    return fs.exists(`${outputDirectory}/lib${targetName}.a`);
+    return fs.exists(`${outputDirectory}/${staticLibraryFileName(config, targetName)}`);
   }
   if (config.targetKind == "shared-library") {
     const prefix = sharedLibraryPrefix(config);
     const extension = sharedLibraryExtension(config);
-    return fs.exists(`${outputDirectory}/${prefix}${targetName}${extension}`);
+    const libraryPath = `${outputDirectory}/${prefix}${targetName}${extension}`;
+    if (!fs.exists(libraryPath)) return false;
+    if (projectPlatform(config) != "windows") return true;
+    const importLibraryPath = `${outputDirectory}/${targetName}.lib`;
+    return fs.exists(importLibraryPath);
   }
   return false;
 }
@@ -1807,7 +1439,7 @@ function runProject(
   }
   const outputDirectory = `${project.config.directory}/.z-cache/run`;
   try fs.createDirectories(outputDirectory);
-  const outputPath = `${outputDirectory}/program`;
+  const outputPath = hostExecutablePath(`${outputDirectory}/program`);
   const sourceExtension = projectNativeSourceExtension(project);
   const cPath = `${outputPath}${sourceExtension}`;
   const metadataPath = `${outputPath}.meta`;
@@ -1867,6 +1499,7 @@ function runProject(
 struct GeneratedInputArguments {
   inputPath: String;
   generatedPath: Option<String>;
+  declarations: boolean;
 }
 
 function parseGeneratedInputArguments(
@@ -1877,9 +1510,16 @@ function parseGeneratedInputArguments(
   let inputSeen = false;
   let generatedPath = Option<String>.none;
   let generatedSeen = false;
+  let declarations = false;
   let index: usize = 1;
   while (index < arguments.length) {
     const argument = copy arguments[index];
+    if (argument == "--declarations" && command == "metadata") {
+      if (declarations) throw "--declarations may be supplied only once";
+      declarations = true;
+      index = index + 1;
+      continue;
+    }
     if (argument == "--generated") {
       if (generatedSeen) throw "--generated may be supplied only once";
       if (index + 1 >= arguments.length) {
@@ -1902,7 +1542,7 @@ function parseGeneratedInputArguments(
     inputSeen = true;
     index = index + 1;
   }
-  return GeneratedInputArguments({ inputPath, generatedPath });
+  return GeneratedInputArguments({ inputPath, generatedPath, declarations });
 }
 
 function reportOutcome(outcome: Result<i32, String>): i32 {
@@ -1918,7 +1558,7 @@ function reportOutcome(outcome: Result<i32, String>): i32 {
 function main(): i32 {
   const arguments = process.args();
   if (arguments.length < 1) {
-    console.error("usage: z <version|check|test|emit|metadata|build|run|foreign-inspect|foreign-contract-inspect> [input] [output] [--release] [-- args]");
+    console.error("usage: z <version|check|test|emit|metadata|build|run|lsp|foreign-inspect|foreign-contract-inspect> [input] [output] [--release] [-- args]");
     return 2;
   }
 
@@ -1930,6 +1570,13 @@ function main(): i32 {
     }
     console.log("z 0.1.0-dev revision 2026-08-31.1 compiler-api 2");
     return 0;
+  }
+  if (command == "lsp") {
+    if (arguments.length != 1) {
+      console.error("usage: z lsp");
+      return 2;
+    }
+    return runLanguageServer();
   }
   if (command == "check") {
     const parsed = attempt parseGeneratedInputArguments(arguments, "check");
@@ -1972,7 +1619,8 @@ function main(): i32 {
     };
     const outcome = attempt metadataProject(
       options.inputPath,
-      options.generatedPath
+      options.generatedPath,
+      options.declarations
     );
     return reportOutcome(outcome);
   }

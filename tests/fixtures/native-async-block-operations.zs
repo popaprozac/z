@@ -1,5 +1,5 @@
 import console from "std/console";
-import { TaskControl, TaskScope } from "std/async";
+import { TaskControl, TaskScope, scheduler } from "std/async";
 import { thread } from "std/thread";
 import { delay } from "std/time";
 
@@ -8,6 +8,16 @@ import { delay } from "std/time";
 // more than once, keep locals, and join a worker. `await scope.close()` and
 // `await scope.cancel()` suspend the function until the scope's operations
 // have finished.
+
+// Set by an operation once it runs, so its caller can wait for that.
+@thread(main)
+class StartReport {
+  started: boolean;
+
+  constructor() {
+    this.started = false;
+  }
+}
 
 async function show(label: String, value: i32): void {
   await delay(1);
@@ -47,6 +57,18 @@ function submitLong(jobs: TaskScope): boolean {
   return control.accepted;
 }
 
+// Reports that it started, so its caller cancels it mid-sleep, not by timing.
+@thread(main)
+function submitStarted(jobs: TaskScope, report: StartReport): boolean {
+  const control = jobs.schedule(thread.main, async move (): void => {
+    console.log("long started");
+    report.started = true;
+    await delay(5000);
+    console.log("long should not finish");
+  });
+  return control.accepted;
+}
+
 // An expression-bodied operation moves an owned capture on to the call it awaits.
 function submitMoved(jobs: TaskScope, label: String, value: i32): boolean {
   const control = jobs.schedule(thread.main, async move (): void => await show(move label, value));
@@ -75,10 +97,13 @@ async function main(): i32 {
   await manual.cancel();
   console.log(`cancelled before start ${queued}`);
 
+  const report = new StartReport();
   const started = new TaskScope();
-  const running = submitLong(started);
-  await delay(1);
-  // Cancelled while it sleeps.
+  const running = submitStarted(started, report);
+  // Cancelled while it sleeps, once it reports that it started.
+  while (!report.started) {
+    await scheduler.yield();
+  }
   await started.cancel();
   console.log(`cancelled while running ${running}`);
 

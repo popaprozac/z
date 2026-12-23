@@ -11,12 +11,14 @@ function persist(in source: String): void throws WriteError {
   }
 }
 
-readonly class Writer on thread.main {
+@thread(main)
+readonly class Writer {
   constructor() {}
 
+  @thread(main)
   async function write(
     in source: String
-  ): void throws WriteError on thread.main {
+  ): void throws WriteError {
     const snapshot = copy source;
     const worker = thread.spawn(move (): void throws WriteError => {
       sleep(10);
@@ -30,7 +32,8 @@ readonly class Writer on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const writer = new Writer();
   const source = "native worker";
   const written = attempt await writer.write(in source);

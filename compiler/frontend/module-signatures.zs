@@ -5,6 +5,7 @@ import {
   ExpressionKind,
   ExpressionTree,
   FunctionDeclaration,
+  nativeCSpelling,
   ParameterMode,
   Program,
   ReceiverMode,
@@ -83,8 +84,9 @@ export function programFunctionSignature(
   if (declaration.kind != DeclarationKind.functionDeclaration) {
     return Option<ModuleFunctionSignature>.none;
   }
+  // Members of an overload set share a name; the offset names one of them.
   for (const functionDeclaration of program.functions) {
-    if (functionDeclaration.name != declaration.name) continue;
+    if (functionDeclaration.name != declaration.name || functionDeclaration.offset != declaration.offset) continue;
     return Option.some(functionDeclarationSignature(program, functionDeclaration));
   }
   return Option<ModuleFunctionSignature>.none;
@@ -107,10 +109,12 @@ function functionDeclarationSignature(
   }
   let parameterTypes = Array<String>();
   let parameterModes = Array<String>();
+  let parameterNames = Array<String>();
   let defaultedParameters: usize = 0;
   for (const parameter of declaration.parameters) {
     parameterModes.push(parameterModeName(parameter.mode));
     parameterTypes.push(parameter.type.name.copyBytes(0, parameter.type.name.byteLength));
+    parameterNames.push(copy parameter.name);
     match (in parameter.defaultValue) {
       some(_) => defaultedParameters = defaultedParameters + 1;
       none => defaultedParameters = 0;
@@ -137,6 +141,7 @@ function functionDeclarationSignature(
     typeParameterConstraints,
     parameterModes,
     parameterTypes,
+    parameterNames,
     defaultedParameters,
     viewParameter: Option<usize>.none,
     viewParameters: functionDeclarationViewParameters(program, declaration),
@@ -880,9 +885,11 @@ function constructorDeclarationSignature(
 ): ModuleFunctionSignature {
   let parameterTypes = Array<String>();
   let parameterModes = Array<String>();
+  let parameterNames = Array<String>();
   for (const parameter of declaration.parameters) {
     parameterModes.push(parameterModeName(parameter.mode));
     parameterTypes.push(parameter.type.name.copyBytes(0, parameter.type.name.byteLength));
+    parameterNames.push(copy parameter.name);
   }
   let errorType = "";
   match (in declaration.errorType) {
@@ -897,6 +904,7 @@ function constructorDeclarationSignature(
     typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
     parameterModes,
     parameterTypes,
+    parameterNames,
     viewParameter: Option<usize>.none,
     invalidatesParameters: Array<usize>(),
     invalidatesLifetimes: Array<String>(),
@@ -971,6 +979,10 @@ export function programTypeSignature(
           visibility: visibilityName(method.visibility),
           receiverMode: receiverModeName(method.receiverMode),
           signature: functionDeclarationSignature(program, method),
+          overloaded: method.overloaded,
+          offset: method.offset,
+          line: method.line,
+          column: method.column,
           objectiveCImplementationSelector: method.objectiveCSelector.copyBytes(
             0,
             method.objectiveCSelector.byteLength
@@ -986,23 +998,35 @@ export function programTypeSignature(
         }
         none => {}
       }
-      let customConstructor = false;
+      // A native subclass's one constructor is its Objective-C initializer,
+      // which has no set to join.
+      const nativeSubclass = match (in aggregate.nativeBase) {
+        some(_) => true;
+        none => false;
+      };
       let constructorVisibility = "public";
       let constructorSignature = Option<ModuleFunctionSignature>.none;
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => {
-          customConstructor = true;
+      let constructors = Array<ModuleMethodSignature>();
+      for (const initializer of aggregate.constructors) {
+        if (constructors.length == 0) {
           constructorVisibility = visibilityName(initializer.visibility);
-          constructorSignature = Option.some(constructorDeclarationSignature(
-            aggregate.name,
-            initializer
-          ));
+          constructorSignature = Option.some(constructorDeclarationSignature(aggregate.name, initializer));
         }
-        none => {}
+        constructors.push(ModuleMethodSignature({
+          name: "constructor",
+          staticMethod: true,
+          visibility: visibilityName(initializer.visibility),
+          receiverMode: "",
+          signature: constructorDeclarationSignature(aggregate.name, initializer),
+          overloaded: initializer.overloaded && !nativeSubclass,
+          offset: initializer.offset,
+          line: initializer.line,
+          column: initializer.column,
+        }));
       }
       return Option.some(new ModuleTypeSignature({
         nativeCName: aggregate.nativeCLayout
-          ? aggregate.name.copyBytes(0, aggregate.name.byteLength)
+          ? nativeCSpelling(aggregate.name, aggregate.nativeCName)
           : "",
         nativeCUnderlyingType: "",
         typeParameters,
@@ -1014,14 +1038,17 @@ export function programTypeSignature(
         variants: Array<ModuleVariantSignature>(),
         customDeinit,
         deinitThreadAny,
-        customConstructor,
+        customConstructor: constructors.length > 0,
         constructorVisibility,
         constructorSignature,
+        constructors,
         foreignKind: "",
         foreignLayout: "",
         foreignNativeName: "",
         foreignUnderlyingType: "",
         foreignResourceRelease: "",
+        foreignResourceShare: "",
+        foreignResourceSink: "",
         foreignCanonicalNativeName: "",
         foreignFlags: false,
         foreignDiscriminantMember: "",
@@ -1078,11 +1105,14 @@ export function programTypeSignature(
         customDeinit: false,
         customConstructor: false,
         constructorSignature: Option<ModuleFunctionSignature>.none,
+        constructors: Array<ModuleMethodSignature>(),
         foreignKind: "",
         foreignLayout: "",
         foreignNativeName: "",
         foreignUnderlyingType: "",
         foreignResourceRelease: "",
+        foreignResourceShare: "",
+        foreignResourceSink: "",
         deinitThreadAny: false,
         constructorVisibility: "public",
         foreignCanonicalNativeName: "",
@@ -1125,7 +1155,7 @@ export function programTypeSignature(
       }
       return Option.some(new ModuleTypeSignature({
         nativeCName: enumDeclaration.nativeCLayout
-          ? enumDeclaration.name.copyBytes(0, enumDeclaration.name.byteLength)
+          ? nativeCSpelling(enumDeclaration.name, enumDeclaration.nativeCName)
           : "",
         nativeCUnderlyingType,
         typeParameters: Array<String>(),
@@ -1138,11 +1168,14 @@ export function programTypeSignature(
         customDeinit: false,
         customConstructor: false,
         constructorSignature: Option<ModuleFunctionSignature>.none,
+        constructors: Array<ModuleMethodSignature>(),
         foreignKind: "",
         foreignLayout: "",
         foreignNativeName: "",
         foreignUnderlyingType: "",
         foreignResourceRelease: "",
+        foreignResourceShare: "",
+        foreignResourceSink: "",
         deinitThreadAny: false,
         constructorVisibility: "public",
         foreignCanonicalNativeName: "",

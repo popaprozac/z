@@ -9,7 +9,8 @@ import {
 import { Mutex } from "std/sync";
 import { currentRevision } from "./status.zs";
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const value = new Application({
     name: "Z desktop",
     state: Mutex(ApplicationState({ revision: 42 })),

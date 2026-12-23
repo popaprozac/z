@@ -3,7 +3,7 @@ import { TextBuffer } from "std/text";
 // The owner thread manages timers; external publishers share only the completion
 // queue and count under external_mutex. Wait on either source, never read that
 // queue unlocked or treat a spurious wake as executor exhaustion.
-export function asyncExecutorWaitRuntime(timers: boolean, hops: boolean): String {
+export function asyncExecutorWaitRuntime(timers: boolean, hops: boolean, runLoop: boolean): String {
   let output = TextBuffer();
   output.append(`
 static void z_stage1_async_init_condition(Z_AsyncExecutor *executor) {
@@ -40,6 +40,28 @@ static bool z_stage1_async_wait_for_work(Z_AsyncExecutor *executor) {
   if (hops) output.append(" && executor->posted_head == NULL && executor->cancellations == NULL");
   output.append(`) {
 `);
+  if (runLoop) {
+    // Counted before the unlock: a wake published after the check above
+    // then signals the run loop's source.
+    output.append(`
+#if defined(__APPLE__)
+    if (z_stage1_main_run_loop_waits_here()) {
+      double seconds = 1.0e10;
+`);
+    if (timers) output.append(`      if (executor->timers != NULL) {
+        const uint64_t now = z_stage1_async_now_ms();
+        const uint64_t deadline_ms = executor->timers->wake_at_ms;
+        seconds = deadline_ms > now ? (double)(deadline_ms - now) / 1000.0 : 0.0;
+      }
+`);
+    output.append(`      z_stage1_main_run_loop_enter();
+      z_stage1_async_external_unlock(executor);
+      z_stage1_main_run_loop_wait(seconds);
+      return true;
+    }
+#endif
+`);
+  }
   if (timers) {
     output.append(`
     if (executor->timers != NULL) {
@@ -94,4 +116,50 @@ static bool z_stage1_async_wait_for_work(Z_AsyncExecutor *executor) {
 
 `);
   return output.finish();
+}
+
+// On Apple, main waits for Z work inside its run loop in a program that
+// imports foreign code, so main-queue blocks, main-run-loop timers, and
+// delegates run meanwhile. Only outside every poll on main: nothing the loop
+// runs can then poll an executor while one of its frames is still executing.
+// A wake signals one source on the main run loop; the program still exits
+// when main returns, whatever main-queue work is left.
+export function mainRunLoopWaitRuntime(): String {
+  return `#if defined(__APPLE__)
+static __thread size_t z_stage1_async_poll_depth = 0;
+static CFRunLoopSourceRef z_stage1_main_run_loop_source = NULL;
+static size_t z_stage1_main_run_loop_waits = 0;
+static void z_stage1_main_run_loop_perform(void *info) { (void)info; }
+static __attribute__((unused)) bool z_stage1_main_run_loop_waits_here(void) {
+  return pthread_main_np() != 0 && z_stage1_async_poll_depth == 0;
+}
+// Before the waiter releases what guards its check.
+static __attribute__((unused)) void z_stage1_main_run_loop_enter(void) {
+  if (z_stage1_main_run_loop_source == NULL) {
+    CFRunLoopSourceContext context;
+    memset(&context, 0, sizeof(context));
+    context.perform = z_stage1_main_run_loop_perform;
+    z_stage1_main_run_loop_source = CFRunLoopSourceCreate(NULL, 0, &context);
+    if (z_stage1_main_run_loop_source == NULL) abort();
+    CFRunLoopAddSource(CFRunLoopGetMain(), z_stage1_main_run_loop_source, kCFRunLoopCommonModes);
+  }
+  __atomic_add_fetch(&z_stage1_main_run_loop_waits, 1, __ATOMIC_SEQ_CST);
+}
+static void z_stage1_main_run_loop_wake(void) {
+  CFRunLoopSourceSignal(z_stage1_main_run_loop_source);
+  CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+// From any thread, with the woken executor's lock held.
+static __attribute__((unused)) void z_stage1_main_run_loop_signal(void) {
+  if (__atomic_load_n(&z_stage1_main_run_loop_waits, __ATOMIC_SEQ_CST) != 0) z_stage1_main_run_loop_wake();
+}
+// Returns once the loop has handled a source (a wake, a main-queue block) or
+// the timeout has passed.
+static __attribute__((unused)) void z_stage1_main_run_loop_wait(double seconds) {
+  CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, true);
+  // A wait nested in a callback of an outer one may have taken its wake.
+  if (__atomic_sub_fetch(&z_stage1_main_run_loop_waits, 1, __ATOMIC_SEQ_CST) != 0) z_stage1_main_run_loop_wake();
+}
+#endif
+`;
 }

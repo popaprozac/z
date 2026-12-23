@@ -1,4 +1,6 @@
-import { chmodSync, copyFileSync, cpSync } from "node:fs";
+import {
+  chmodSync, closeSync, constants, copyFileSync, cpSync, lstatSync, openSync, realpathSync, renameSync, symlinkSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import {
   assert,
@@ -19,6 +21,8 @@ import {
   resolve,
   resolveForeignFunctionDeclarationStreams,
   rmSync,
+  semanticTokenModifiers,
+  semanticTokenTypes,
   spawn,
   spawnSync,
   statSync,
@@ -32,6 +36,8 @@ import type {
 } from "./support/bootstrap.ts";
 import { createHash } from "node:crypto";
 import { exerciseGeneratedAdapterLinking } from "./support/generated-adapter-linking.ts";
+import { sharedTemporaryDirectory } from "./support/temporary-directories.ts";
+import { attributeMisuse } from "./support/attribute-misuse.ts";
 
 test("decodes versioned raw foreign function declarations in native Z", () => {
   const declarations: ForeignModuleDeclarations = {
@@ -166,7 +172,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     cPlusPlus: false,
   };
   const encoded = encodeForeignFunctionDeclarationStream(declarations, 8);
-  assert.match(encoded, /^ZFDCL0000000000000010\nM/);
+  assert.match(encoded, /^ZFDCL0000000000000012\nM/);
   assert.equal(
     encodeForeignFunctionDeclarationStream({
       ...declarations,
@@ -294,7 +300,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [directory],
   ).get("native");
   assert.ok(objcStream);
-  assert.match(objcStream, /^ZFDCL0000000000000010\nM/);
+  assert.match(objcStream, /^ZFDCL0000000000000012\nM/);
   assert.match(objcStream, /\nQ/);
   assert.match(objcStream, /\nI/);
   assert.match(objcStream, /\nJ/);
@@ -358,7 +364,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     objcContractPath,
     [
       'declare module "objc-registration-wire.h" {',
-      "  export type ZPropertyOwner on thread.main;",
+      "  @thread(main)",
+      "  export type ZPropertyOwner;",
       "  export function ZRegistrationOwner.fetchValue(move completionHandler: _): _ {",
       "    callback completionHandler {",
       "      thread any;",
@@ -400,7 +407,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       "  }",
       "}",
       "",
-      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "@thread(main)",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration {",
       "  const handler = new Handler({});",
       "  const registration = objc.register({",
       '    add: owner.addHandler(handler, "zapp"),',
@@ -481,7 +489,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [
       'import native from "objc-registration-wire.h";',
       "",
-      "function main(): i32 on thread.main {",
+      "@thread(main)",
+      "function main(): i32 {",
       "  const owner = native.ZRegistrationOwner.sharedOwner();",
       '  owner.removeHandlerForName("zapp");',
       "  return 0;",
@@ -544,7 +553,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [
       'import native from "objc-registration-wire.h";',
       "",
-      "function main(): i32 on thread.main {",
+      "@thread(main)",
+      "function main(): i32 {",
       "  const first: native.ZRegistrationOwner | null = native.ZRegistrationOwner.maybeOwner();",
       "  const second: native.ZRegistrationOwner | null = native.ZRegistrationOwner.maybeOwner();",
       "  if (first == null || second == null) return 0;",
@@ -610,20 +620,23 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       'import native from "objc-registration-wire.h";',
       'import { thread } from "std/thread";',
       "",
-      "type OwnerOperation = async () => i32 on thread.main;",
+      "type OwnerOperation = @thread(main) async () => i32;",
       "",
-      "async function compareOwners(): i32 on thread.main {",
+      "@thread(main)",
+      "async function compareOwners(): i32 {",
       "  const owner = native.ZRegistrationOwner.sharedOwner();",
       "  const received = await owner.fetchOwner();",
       "  return owner.compareOwner(received);",
       "}",
       "",
-      "function ownerOperation(): OwnerOperation on thread.main {",
+      "@thread(main)",
+      "function ownerOperation(): OwnerOperation {",
       "  const operation: OwnerOperation = async () => await compareOwners();",
       "  return operation;",
       "}",
       "",
-      "async function main(): i32 on thread.main {",
+      "@thread(main)",
+      "async function main(): i32 {",
       "  const operation = ownerOperation();",
       "  return await operation();",
       "}",
@@ -704,7 +717,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       "class Handler {",
       "}",
       "",
-      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "@thread(main)",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration {",
       "  const handler = new Handler({});",
       "  const registration = objc.register({",
       '    add: owner.addHandler(handler, "zapp"),',
@@ -743,7 +757,8 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
       "class Handler implements native.ZRegistrationHandler {",
       "}",
       "",
-      "function register(in owner: native.ZRegistrationOwner): objc.Registration on thread.main {",
+      "@thread(main)",
+      "function register(in owner: native.ZRegistrationOwner): objc.Registration {",
       "  const handler = new Handler({});",
       "  const registration = objc.register({",
       '    add: owner.addHandler(handler, "zapp"),',
@@ -1112,7 +1127,7 @@ function standaloneDriver() {
 }
 function buildStandaloneDriver() {
   const driverSource = resolve(projectRoot, "compiler/driver/main.zs");
-  const directory = mkdtempSync("/tmp/z-self-host-native-compiler-");
+  const directory = sharedTemporaryDirectory("/tmp/z-self-host-native-compiler-");
   const driver = resolve(directory, "z-native");
   // Copy the bootstrap's z when it was built from these sources: its C is
   // Stage 0's emission, so it is the driver this would build. Only z, not its
@@ -1190,7 +1205,7 @@ test("builds a library and plain fixtures through the standalone native driver",
   // A shared root cannot erase an unrelated main-bound requirement in the library.
   const sharedRootEntry = resolve(sharedRootProject, "library.zs");
   writeFileSync(sharedRootEntry, readFileSync(sharedRootEntry, "utf8")
-    + "\nclass MainIdentity on thread.main { readonly value: i32; }\n");
+    + "\n@thread(main)\nclass MainIdentity { readonly value: i32; }\n");
   const mixedRootBuild = spawnSync(driver, ["build", sharedRootProject], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -1349,8 +1364,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "examples/language/control-flow/async-for-await.zs",
     "examples/language/control-flow/async-for-await-errors.zs",
     "tests/fixtures/native-async-generator-frames.zs",
-    // `on thread.main` placement from `main`: placed calls, awaits, tasks, and
-    // `using` blocks run where they are, as in Stage 0.
+    // Calls to `@thread(main)` functions from `main`: direct calls, awaits,
+    // and tasks run where they are, as in Stage 0.
     "examples/async/executor-placement.zs",
     "examples/async/appkit-main-result.zs",
     "tests/fixtures/native-main-placement.zs",
@@ -1363,25 +1378,26 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // executor: awaits, delays, spawned children, owned captures, typed
     // errors, and prompt cancellation of a sleeping worker.
     "tests/fixtures/native-async-worker-frames.zs",
-    // Outside `main`, `await on thread.main { ... }` hops: the block runs as
-    // its own frame on the main executor and is awaited across executors,
-    // with copied captures, typed errors, and cancellation routed to main.
+    // Outside `main`, `await` of a `@thread(main)` function hops: the call
+    // runs as its own frame on the main executor and is awaited across
+    // executors, with copied arguments, typed errors, and cancellation routed
+    // to main.
     "examples/async/thread-affine-worker.zs",
     "tests/fixtures/native-main-hops.zs",
-    // `await on thread.main f(...)` outside `main` hops too: synchronous,
-    // throwing, and main-affine looping callees, from main and a worker.
+    // Synchronous, throwing, and main-affine looping `@thread(main)` callees
+    // hop the same way, from main and a worker.
     "tests/fixtures/native-main-hop-calls.zs",
     "examples/async/thread-main-loop.zs",
-    // `task on thread.main ...` spawns a hopped child that its frame joins:
-    // from a synchronous worker body (lifted to a frame), an async worker, an
-    // ordinary async function, and `main` itself.
+    // `task` of a `@thread(main)` function spawns a hopped child that its
+    // frame joins: from a synchronous worker body (lifted to a frame), an
+    // async worker, an ordinary async function, and `main` itself.
     "examples/async/thread-main-placement.zs",
     "tests/fixtures/native-main-task-hops.zs",
     // A worker's placed child runs while `main` is inside the Darwin main
     // run loop: work posted to the main executor also wakes the main queue.
     "examples/async/darwin-main-run-loop.zs",
-    // A hopped block's `using (in|inout|move ...)` captures: the caller's
-    // storage is lent for the block, or the value moves to it.
+    // A hopped call's `in`, `inout`, and `move` arguments: the caller's
+    // storage is lent for the call, or the value moves to it.
     "tests/fixtures/native-main-hop-capabilities.zs",
     // A synchronous worker owns its captures: copies it may assign, and
     // moved Array, String, TextBuffer, and aggregate owners released once.
@@ -1417,6 +1433,10 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A consumer's own types inside an argument of another module's generic
     // aggregate (Cell<Array<Todo>>): the declaring module lays them out too.
     "tests/fixtures/native-generic-nested-argument-modules/main.zs",
+    // A consumer's own type given to another module's generic functions:
+    // one builds a third module's generic aggregate around it, the other
+    // takes it inside an Array. Neither module can name it.
+    "tests/fixtures/native-generic-forwarded-argument-modules/main.zs",
     // A Mutex passed on by value moves to the callee, which drops it; a
     // channel sender is shared, and the channel is released with its last
     // holder.
@@ -1490,6 +1510,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A constructor body that uses collection and formatting helpers and a
     // class declared after it.
     "tests/fixtures/native-constructor-helpers.zs",
+    // A `return` in a closure written in a constructor is the closure's.
+    "tests/fixtures/native-constructor-closures.zs",
     // Optional chaining: members and methods of stored, borrowed, and made
     // receivers, views of stored values, chains, and calls that throw.
     "tests/fixtures/native-optional-chaining.zs",
@@ -1527,6 +1549,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // owned parameters, or a typed error; `let` object destructuring.
     "tests/fixtures/native-async-yield-owned-values.zs",
     "tests/fixtures/async-owned-destructure.zs",
+    // A class held across a suspension, directly or in a Result, whatever
+    // its fields hold: the frame keeps only the counted reference.
+    "tests/fixtures/native-async-class-frame-fields.zs",
     // A value-producing `if` in an async function: awaited conditions and
     // branches, owned values, and one declared inside a loop or a branch.
     "tests/fixtures/native-async-value-if.zs",
@@ -1552,8 +1577,11 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // A OnceLifetime stored in a class and in a struct closes its cell when
     // the aggregate is destroyed.
     "tests/fixtures/once-lifetime-fields.zs",
-    // An expression-bodied void closure that propagates with `try` succeeds
-    // with no value.
+    // Two header imports reaching one C struct, nested struct, and enum see
+    // one type each.
+    "tests/fixtures/foreign-shared-header-identity/main.zs",
+    // An expression-bodied void closure that propagates with `try`, or that
+    // a throwing closure type takes without one, succeeds with no value.
     "tests/fixtures/native-void-throwing-expression-closure.zs",
     // A generic class method calling a function value whose result is a
     // generic struct instance: the call is not a struct literal.
@@ -1633,9 +1661,32 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // function type: the instance's layout used that type undeclared.
     "tests/fixtures/native-generic-function-fields/main.zs",
     "tests/fixtures/native-generic-function-fields/local.zs",
+    // A trait requirement or constructor parameter whose function type no
+    // code builds: its layout or signature named that type undeclared.
+    "tests/fixtures/native-signature-function-types/main.zs",
     // An imported struct's optional field of a generic instance the caller
     // never names, left out: its none was resolved again in the caller.
-    "tests/fixtures/native-imported-optional-generic-fields/main.zs",
+    "tests/fixtures/native-imported-optional-generic-fields/main.zs",    // A generic async function that suspends in the general frame with its
+    // type parameters' values: the template was refused for storage it
+    // cannot have until an instance names its types.
+    "tests/fixtures/native-generic-async-frames.zs",
+    // `await receiver.receive()`: buffered items, draining a closed channel,
+    // and receives on main that a worker's synchronous sends and close wake.
+    "tests/fixtures/native-async-channel-receive.zs",
+    "tests/fixtures/native-async-channel-thread-wake.zs",
+    // `await sender.send(x)` and `task sender.send(x)`: backpressure, owned
+    // messages, close and receiver drop returning the waiting messages,
+    // cancellation, and sends a worker's blocking receives wake.
+    "tests/fixtures/native-async-channel-send.zs",
+    "tests/fixtures/native-async-channel-send-thread.zs",
+    "examples/async/channels.zs",
+    // A nullable is non-null after an `if` whose null branch returns, or
+    // breaks or continues: alone, ending a block, or in both branches.
+    "tests/fixtures/native-narrow-after-loop-exit.zs",
+    // A conditional whose condition is a module constant, here or imported,
+    // in a template part, an argument, a return, and a field: a template
+    // part emitted the constant where it wanted the selected arm.
+    "tests/fixtures/native-module-const-conditionals/main.zs",
   ];
   for (const entry of parityRuns) {
     const path = resolve(projectRoot, entry);
@@ -1646,6 +1697,329 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     });
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
+  }
+  // A null branch that only sometimes breaks leaves the binding nullable.
+  const sometimesLeaves = resolve(directory, "narrow-sometimes-leaves.zs");
+  const loopExitSource = readFileSync(resolve(projectRoot, "tests/fixtures/native-narrow-after-loop-exit.zs"), "utf8");
+  assert.ok(loopExitSource.includes("    if (item == null) break;\n    total = total + item.length;"));
+  writeFileSync(sometimesLeaves, loopExitSource.replace("if (item == null) break;", "if (item == null) { if (index > 2) break; }"));
+  const stage0Sometimes = spawnSync(process.execPath, [cli, "check", sometimesLeaves], { encoding: "utf8", timeout: 60_000 });
+  const nativeSometimes = spawnSync(driver, ["check", sometimesLeaves], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  for (const [tier, result] of [["stage0", stage0Sometimes], ["native", nativeSometimes]] as const) {
+    assert.equal(result.status, 1, `${tier}: ${result.stderr}`);
+    assert.ok(result.stderr.includes(`${sometimesLeaves}:32:21: error`), `${tier}: ${result.stderr}`);
+  }
+  assert.ok(nativeSometimes.stderr.includes('cannot access a member through nullable receiver "Foundation.NSString | null"'),
+    nativeSometimes.stderr);
+  // An expression-bodied async closure in generic code awaits a generic async
+  // function at each instance's types (once an internal compiler error).
+  // Stage 0 has no synchronous TaskScope owner, so this runs natively only.
+  const genericClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-async-closure-await.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
+  assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "number\nstring\nclass\nmethod number\nmethod class\n");
+  // A throwing async function's `return await f()`, where f does not throw,
+  // suspends on f and returns its value as the success: awaited directly, as
+  // a stored callable, beside a branch that propagates, and as a method (once
+  // C that clang rejected). Stage 0 has no synchronous TaskScope owner.
+  const tailSuccessRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-tail-success.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(tailSuccessRun.status, 0, tailSuccessRun.stderr);
+  assert.equal(tailSuccessRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "found 1\nnone\nmissing 0\nfound 2\nlabel 3\n");
+  // An async frame awaits a function value held in a parameter or local,
+  // generic or not. Stage 0 refuses named async function values here.
+  const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(functionValueRun.status, 0, functionValueRun.stderr);
+  assert.equal(functionValueRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "last 4\n12\nhi!!\n11\nok failed no input\n");
+  // `Iterator<T>` as a bound: structs, classes, generic types, and generators
+  // passed to one generic function, stepped by loops and by `next`.
+  const iteratorBoundsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-iterator-bounds.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(iteratorBoundsRun.status, 0, iteratorBoundsRun.stderr);
+  assert.equal(iteratorBoundsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "first 4 2 10 7 1\nsum 6 10 20 14 9\nspent 0 0 -1\nup to 9 6 20\njoin [again][again] [one][two]\n"
+    + "count 5\ndoubled 12 12\necho 20\necho 20\n");
+  // Loops step an iterator where it is stored. Stage 0 has no class that
+  // holds a generator.
+  const iteratorPlacesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-iterator-places.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(iteratorPlacesRun.status, 0, iteratorPlacesRun.stderr);
+  assert.equal(iteratorPlacesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "this 6 left 0\ncaptured 2\ncaptured 1\nsaid 1\nsaid 2\ncount 5\nb2\nb1\nc2\nc1\nc0\n"
+    + "c 1\nc 2\nd 1\nd 2\nd 3\nfirst1\nsecond0\n");
+  // What a function and a closure may do with a generator they own or borrow.
+  // Stage 0 cannot step a borrowed one.
+  const generatorMovesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generator-moves.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(generatorMovesRun.status, 0, generatorMovesRun.stderr);
+  assert.equal(generatorMovesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "temporary 1\ngiven 1\ngiven 2\nnamed 1\nrenamed 1\nrenamed 2\nheld 1\nheld 2\nreturned 1\nreturned 2\n"
+    + "captured 1\ncaptured 2\ncaptured none\nborrowed 1\nborrowed 2\nborrowed 3\nno more\n");
+  // What a closure that runs twice may do with a value it captured. Stage 0
+  // has no closure inside an Option.
+  const lentCapturesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-lent-captures.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(lentCapturesRun.status, 0, lentCapturesRun.stderr);
+  assert.equal(lentCapturesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "match Ada 1\ndone\n".repeat(2) + "inner Bob 2\nkept Bob 2\n".repeat(2) + "waited Cleo 3\nkept Cleo 3\n".repeat(2));
+  // A generic trait instance's requirement takes a closure no code builds:
+  // its layout named that function type undeclared. Stage 0 has no generic
+  // trait values.
+  const genericSignatureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-signature-function-types/generic.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericSignatureRun.status, 0, genericSignatureRun.stderr);
+  assert.equal(genericSignatureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "count 4\n");
+  // What a native async frame cannot do yet is a located error, in generic
+  // code too: an async block closure in a generic function (once stopped with
+  // an internal compiler error).
+  const frameLimit = resolve(directory, "frame-limit.zs");
+  for (const [source, message] of [
+    [[
+      'import { TaskScope } from "std/async";',
+      'import { thread } from "std/thread";',
+      "@thread(main)\nfunction c<T>(tasks: TaskScope, value: T): void {",
+      "  const started = tasks.schedule(thread.main, async move (): void => {",
+      "    const kept = value;",
+      "  });",
+      "}",
+      "@thread(main)\nfunction main(): i32 { const tasks = new TaskScope(); c<i32>(tasks, 2); return 0; }",
+    ], "5:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
+  ] as const) {
+    writeFileSync(frameLimit, `${source.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["run", frameLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${message}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
+    assert.doesNotMatch(rejection.stderr, /internal compiler error/);
+  }
+  // A stored async closure whose body is `try await f()` passes on f's typed
+  // error across the suspension, as a named async function does: directly,
+  // with a capture, and wrapping a generic function value (once an internal
+  // compiler error). Stage 0 refuses the escaping closures.
+  // Each owned error payload is released once, under the sanitizers.
+  const closureTryProgram = resolve(directory, "closure-try-await");
+  const closureTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-closure-try-await.zs"), closureTryProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureTryBuild.status, 0, closureTryBuild.stderr);
+  const sanitizedClosureTry = resolve(directory, "closure-try-await-sanitized");
+  const sanitizedClosureTryBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${closureTryProgram}.c`, "-o", sanitizedClosureTry,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedClosureTryBuild.status, 0, sanitizedClosureTryBuild.stderr);
+  for (const program of [closureTryProgram, sanitizedClosureTry]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "work failed\nran 1\nlabel refused\nlabel done\nnegative -3\ndoubled 8\n");
+  }
+  // A `try await` inside a larger expression runs ahead of its statement and
+  // propagates, in an async closure as in a named async function: a template
+  // part (once an internal compiler error in the closure and Z0700 in the
+  // function), an argument, an element, a field, an operand, and an attempted
+  // scope's `select`. A synchronous `try` may sit anywhere in the statement
+  // (once Z0700, or an internal compiler error in a closure). The statement's
+  // awaits run first, in source order, then the rest left to right; a
+  // synchronous function runs left to right as Stage 0 does (a nested `try`
+  // once ran first). An expression-bodied closure that awaits inside its body
+  // runs as `{ return <body>; }` (once an internal compiler error). One that
+  // runs at once destroys the owned parameter it does not move on (it once
+  // leaked it). Stage 0 refuses owned nested await results.
+  const nestedTryProgram = resolve(directory, "nested-try-await");
+  const nestedTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-nested-try-await.zs"), nestedTryProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(nestedTryBuild.status, 0, nestedTryBuild.stderr);
+  const sanitizedNestedTry = resolve(directory, "nested-try-await-sanitized");
+  const sanitizedNestedTryBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${nestedTryProgram}.c`, "-o", sanitizedNestedTry,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedNestedTryBuild.status, 0, sanitizedNestedTryBuild.stderr);
+  for (const program of [nestedTryProgram, sanitizedNestedTry]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "name1!", "failed", "name2?", "name3!", "failed", "name4:4 14 4 name4 9 -1 4 5", "failed",
+      "released note15", "note15/5", "released note5", "failed", "name6?", "scope failed",
+      "logged 1", "risky 2", "logged 3", "1 2 3", "logged 1", "risky -2", "failed",
+      "traced 2", "number 3", "traced 6", "logged 1", "logged 4", "risky 5", "1 2 3 4 5 6",
+      "traced 2", "number 3", "traced 6", "logged 1", "logged 4", "risky -5", "failed",
+      "traced 2", "number 3", "traced 6", "logged 1", "logged 4", "risky 5", "1 2 3 4 5 6",
+      "check true", "traced 7", "value 7", "check false", "failed",
+      "check true", "traced 7", "value 7", "check false", "failed",
+      "traced 8", "8!", "traced 9", "number 10", "value 19",
+      "person 11, long enough to be on the heap!", "person 12, long enough to be on the heap?",
+      "",
+    ].join("\n"));
+  }
+  // A `try await` before a value-producing scope would run after it, and a
+  // closure body the frame cannot run yet is refused as the same body is in a
+  // named function, as is one in generic code, which no frame lifts: located
+  // errors, never an internal compiler error.
+  const nestedTryLimit = resolve(directory, "nested-try-limit.zs");
+  const nestedTryHead = [
+    "enum Problem { bad }",
+    'async function name(): String throws Problem { return "Ada"; }',
+    "async function one(): i32 { return 1; }",
+    "function measure(in text: String, count: i32): String { return copy text; }",
+  ];
+  for (const [source, location, message] of [
+    [[
+      ...nestedTryHead,
+      "async function greet(): String throws Problem {",
+      "  return measure(try await name(), async scope { select 1; });",
+      "}",
+      "async function main(): i32 { const greeting = attempt await greet(); return 0; }",
+    ], "6:18", "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first"],
+    [[
+      ...nestedTryHead,
+      "async function pick(flag: boolean): i32 {",
+      "  return flag ? await one() : 2;",
+      "}",
+      "async function main(): i32 { const value = await pick(true); return 0; }",
+    ], "5:7", 'suspending async function "pick" is not executable in the native compiler yet'],
+    [[
+      ...nestedTryHead,
+      "async function run(work: async () => i32): void { const value = await work(); }",
+      "async function main(): i32 {",
+      "  const flag = true;",
+      "  await run(async move (): i32 => {",
+      "    return flag ? await one() : 2;",
+      "  });",
+      "  return 0;",
+      "}",
+    ], "8:13", "suspending async closure is not executable in the native compiler yet"],
+    [[
+      ...nestedTryHead,
+      "async function run(work: async () => i32): void { const value = await work(); }",
+      "async function twice<T>(value: T): void {",
+      "  await run(async move () => (await one()) + 1);",
+      "}",
+      "async function main(): i32 { await twice<i32>(1); return 0; }",
+    ], "7:13", "a suspending async closure in generic code is not executable in the native compiler yet"],
+  ] as const) {
+    writeFileSync(nestedTryLimit, `${source.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["run", nestedTryLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, rejection.stderr);
+    assert.ok(rejection.stderr.includes(`${nestedTryLimit}:${location}: error[Z0700]: ${message}`), rejection.stderr);
+    assert.doesNotMatch(rejection.stderr, /internal compiler error/);
+  }
+  // A generic instance's Result of a stored async closure owns its payload
+  // when the instance's T does: as the last await, the tail-await frame
+  // guards it (once an internal compiler error for each such T), and inside
+  // an `if` the general frame releases it (once leaked). Each payload is
+  // released once, under the sanitizers. Stage 0 refuses the escaping
+  // closures.
+  const genericTailProgram = resolve(directory, "generic-tail-await-cleanup");
+  const genericTailBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-generic-tail-await-cleanup/main.zs"), genericTailProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericTailBuild.status, 0, genericTailBuild.stderr);
+  const sanitizedGenericTail = resolve(directory, "generic-tail-await-cleanup-sanitized");
+  const sanitizedGenericTailBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${genericTailProgram}.c`, "-o", sanitizedGenericTail,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedGenericTailBuild.status, 0, sanitizedGenericTailBuild.stderr);
+  for (const program of [genericTailProgram, sanitizedGenericTail]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "value", "refused text 2", "value", "value", "released box 4", "refused box 5", "value", "value",
+      "settled", "settled", "released box 9", "settled",
+      "settled in if", "released box 11", "settled in if",
+      "plain 13", "refused plain 14",
+      "ran", "ran", "released box 16", "refused box 17",
+      "ran by runner", "ran by runner", "released box 19", "",
+    ].join("\n"));
+  }
+  // An async method of a generic class awaits another of the class's own
+  // async methods, or a generic async function, at the instance's types (once
+  // an internal compiler error): by `try`, `attempt`, a plain await, and
+  // `task`, here and in an imported class, beside the non-generic twin.
+  // Stage 0 prints the same; each String instance's values are released once
+  // under the sanitizers.
+  const selfAwaitSource = resolve(projectRoot, "tests/fixtures/native-generic-async-method-self-await/main.zs");
+  const selfAwaitOutput = [
+    "ok 3", "failed 1", "ok 3", "failed 2", "check 0 3", "ok 3", "failed 4", "ok 3", "failed -5", "look 3",
+    "ok text", "failed 1", "ok text", "failed 2", "check 0 3", "ok text", "failed 4", "ok text", "failed -5",
+    "look text", "ok 7", "failed 8", "ok 9", "failed 9", "",
+  ].join("\n");
+  const selfAwaitStage0 = spawnSync(process.execPath, [cli, "run", selfAwaitSource], { encoding: "utf8", timeout: 120_000 });
+  assert.equal(selfAwaitStage0.status, 0, selfAwaitStage0.stderr);
+  assert.equal(selfAwaitStage0.stdout, selfAwaitOutput);
+  const selfAwaitProgram = resolve(directory, "generic-async-method-self-await");
+  const selfAwaitBuild = spawnSync(driver, ["build", selfAwaitSource, selfAwaitProgram], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(selfAwaitBuild.status, 0, selfAwaitBuild.stderr);
+  const sanitizedSelfAwait = resolve(directory, "generic-async-method-self-await-sanitized");
+  const sanitizedSelfAwaitBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${selfAwaitProgram}.c`, "-o", sanitizedSelfAwait,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedSelfAwaitBuild.status, 0, sanitizedSelfAwaitBuild.stderr);
+  for (const program of [selfAwaitProgram, sanitizedSelfAwait]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, selfAwaitOutput);
+  }
+  // A block-bodied async closure in a local with a written type: uses of the
+  // local after the lifted closure still find its type (once an internal
+  // compiler error). Stage 0's C for this shape does not compile.
+  const annotatedClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-annotated-async-block-closure.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(annotatedClosureRun.status, 0, annotatedClosureRun.stderr);
+  assert.equal(annotatedClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "kept\n");
+  // A generic body moves a value whose type is built from its type parameter
+  // for every type argument: an owning instance type moves, a copyable one
+  // copies (each copyable specialization once refused the move). Stage 0
+  // refuses the copyable ones.
+  const genericMoveRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-move-copyable.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericMoveRun.status, 0, genericMoveRun.stderr);
+  assert.equal(genericMoveRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "text 3 named 7 boxed 9 slotted\n4 maybe 5 reboxed 6 respread 8 listed\n");
+  // The moved binding stays moved for every type argument, and concrete code
+  // still cannot move a copyable value.
+  const genericMoveRejection = resolve(directory, "generic-move-rejection.zs");
+  for (const [lines, message] of [
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = handOver<usize>(3); return 0; }"], '3:17: error[Z0201]: use of moved value "value"'],
+    [["function handOver<T>(value: T): T {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = handOver<String>("text"); return 0; }'], '3:17: error[Z0201]: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      "function main(): i32 { const count = maybe<usize>(Option<usize>.some(3)); return 0; }"], '3:17: error[Z0201]: use of moved value "value"'],
+    [["function maybe<T>(value: Option<T>): Option<T> {", "  const moved = move value;", "  const again = value;", "  return moved;", "}",
+      'function main(): i32 { const name = maybe<String>(Option<String>.some("text")); return 0; }'], '3:17: error[Z0201]: use of moved value "value"'],
+    [["struct Box<T> {", "  item: T;", "}", "function reboxed<T>(value: Box<T>): Box<T> {", "  const moved = move value;", "  const again = value;",
+      "  return moved;", "}", "function main(): i32 { const count = reboxed<usize>(Box<usize>({ item: 3 })); return 0; }"],
+      '6:17: error[Z0201]: use of moved value "value"'],
+    [["function main(): i32 {", "  const count: usize = 3;", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type usize has no unique ownership to move"],
+    [["function main(): i32 {", "  const count = Option<usize>.some(3);", "  const moved = move count;", "  return 0;", "}"],
+      "3:17: error: type Option<usize> has no unique ownership to move"],
+  ] as const) {
+    writeFileSync(genericMoveRejection, `${lines.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["check", genericMoveRejection], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(rejection.status, 1, `${message}: ${rejection.stderr}`);
+    assert.ok(rejection.stderr.includes(`${genericMoveRejection}:${message}`), rejection.stderr);
   }
   // A field default is checked where it is declared, with no locals in
   // scope, as Stage 0 checks it.
@@ -1725,18 +2099,18 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // main-thread function no frame takes; a frame's repeated binding.
   const unframed = resolve(directory, "unframed-async.zs");
   for (const [declaration, message] of [
-    ["async function start(in run: async (input: i32) => i32 on thread.main, input: i32): i32 on thread.main {\n"
+    ["@thread(main)\nasync function start(in run: @thread(main) async (input: i32) => i32, input: i32): i32 {\n"
       + "  const loading = task run(input);\n  return await loading;\n}",
-      '6:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
-    ["async function twice(value: i32): i32 on thread.main { return value * 2; }\n"
-      + "async function pick(flag: boolean): i32 on thread.main {\n"
+      '7:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
+    ["@thread(main)\nasync function twice(value: i32): i32 { return value * 2; }\n"
+      + "@thread(main)\nasync function pick(flag: boolean): i32 {\n"
       + "  if (flag) { const note = await twice(1); return note; }\n  const note = await twice(2);\n  return note;\n}",
-      '7:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
-    ["function begin(tasks: TaskScope, flag: boolean): TaskControl on thread.main {\n"
+      '9:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+    ["@thread(main)\nfunction begin(tasks: TaskScope, flag: boolean): TaskControl {\n"
       + "  return tasks.schedule(thread.main, async move (): void => {\n    await delay(1);\n"
       + "    if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
       + "  });\n}",
-      '7:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+      '8:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
   ]) {
     writeFileSync(unframed, [
       "import console from \"std/console\";",
@@ -1809,6 +2183,31 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(stringMethodRejection.status, 1, `${call}: ${stringMethodRejection.stderr}`);
     assert.ok(stringMethodRejection.stderr.includes(`${stringMethodVariant}:${message}`), `${call}: ${stringMethodRejection.stderr}`);
+  }
+  // A TaskControl property reads as boolean, so an inferred local of one
+  // lowers (it failed to find the local's type); any other is rejected.
+  const controlPropertyVariant = resolve(directory, "control-property-variant.zs");
+  for (const [read, message] of [
+    ["const ok = control.accepted;\n  if (ok) console.log(\"accepted\");", ""],
+    ["const flagged = control.isCancellationRequested;\n  if (flagged) console.log(\"flagged\");", ""],
+    ["const nope = control.finished;", '8:24: error: TaskControl has no property "finished"; call requestCancel instead'],
+  ]) {
+    writeFileSync(controlPropertyVariant, [
+      "import console from \"std/console\";",
+      "import { TaskScope } from \"std/async\";",
+      "import { thread } from \"std/thread\";",
+      "",
+      "function main(): i32 {",
+      "  const tasks = new TaskScope();",
+      "  const control = tasks.schedule(thread.main, (): void => console.log(\"ran\"));",
+      `  ${read}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", controlPropertyVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${read}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message === "" ? "" : `${controlPropertyVariant}:${message}`), `${read}: ${check.stderr}`);
   }
   // A struct or enum that holds itself by value has no size. `Option`, a
   // fixed array, and a generic struct's fields are inline; a class, an
@@ -1930,17 +2329,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     "function main(): i32 {",
   ].join("\n");
   for (const [statement, column, message] of [
-    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "use of moved value \"a\""],
-    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "value \"a\" may have moved on another control-flow path"],
+    ["const a = make(\"hello\"); const b = a; const got = a.run(2);", 53, "error[Z0201]: use of moved value \"a\""],
+    ["const a = make(\"hello\"); if (a.run(0) > 0) { const b = a; } const got = a.run(2);", 75, "error[Z0202]: value \"a\" may have been moved on another control-flow path"],
     ["const a = make(\"hello\"); const b = copy a; const got = a.run(2) + b.run(2);", 0, ""],
-    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "use of moved value \"a\""],
+    ["const a = Outer({ inner: make(\"hi\") }); const b = a; const got = a.inner.run(2);", 68, "error[Z0201]: use of moved value \"a\""],
     ["const a = make(\"hello\"); const b = a; const got = b.run(2);", 0, ""],
   ] as const) {
     writeFileSync(functionOwnerVariant, `${functionOwnerTypes}\n  ${statement}\n  return 0;\n}\n`);
     const check = spawnSync(driver, ["check", functionOwnerVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(check.status, column === 0 ? 0 : 1, `${statement}: ${check.stderr}`);
     assert.ok(check.stderr.includes(column === 0 ? "" :
-      `${functionOwnerVariant}:12:${column}: error: ${message}`,
+      `${functionOwnerVariant}:12:${column}: ${message}`,
     ), `${statement}: ${check.stderr}`);
   }
   // Weak, Option, Result, and String have no call form. The call is
@@ -2090,8 +2489,714 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
 }, 600_000);
 
+test("refuses unknown static members of built-in and std types natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const native = (command: string, file: string) => spawnSync(driver, [command, file], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  // A built-in or std type has only the statics the compiler provides; any
+  // other call or read on one passed the check and failed in lowering.
+  const source = resolve(directory, "builtin-static-variant.zs");
+  for (const [statement, expected] of [
+    ["const x = i32.foo(5);", "4:17: error: type i32 has no static method foo"],
+    ["const x = i32.foo;", "4:17: error: type i32 has no static member foo"],
+    ["i32.foo(5);", "4:7: error: type i32 has no static method foo"],
+    ["const bits: u64 = 5; const x = u64.addressOf(in bits);", "4:38: error: type u64 has no static method addressOf"],
+    ["const x = String.addressOf(5);", "4:20: error: type String has no static method addressOf"],
+    ["const x = f64.nope();", "4:17: error: type f64 has no static method nope"],
+    ["const x = Array<i32>.nope();", '4:24: error: Array has no static method "nope"; use Array<T>.withCapacity(minimumCapacity)'],
+    ["const x = Array<i32>.nope;", "4:24: error: type Array<i32> has no static member nope"],
+    ["const x = Utf8Error.nope;", "4:23: error: type Utf8Error has no static member nope"],
+    ["const x = Channel.bounded(2);", "4:13: error: Channel expects 1 type argument(s), received 0"],
+  ] as const) {
+    writeFileSync(source, [
+      'import { Channel } from "std/channel";',
+      'import { Utf8Error } from "std/text";',
+      "function probe(): i32 {",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const check = native("check", source);
+    assert.equal(check.status, 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(`${source}:${expected}`), `${statement}: ${check.stderr}`);
+  }
+  // The statics it does provide still check and run.
+  const valid = resolve(directory, "builtin-static-valid.zs");
+  writeFileSync(valid, [
+    'import console from "std/console";',
+    'import { Channel } from "std/channel";',
+    'import { Utf8Error } from "std/text";',
+    "function decode(): String throws Utf8Error {",
+    "  const bytes = Array<u8>(104, 105);",
+    "  return try String.fromBytes(bytes);",
+    "}",
+    "function main(): i32 {",
+    "  const bits: u32 = 4294967295;",
+    "  let reserved = Array<i32>.withCapacity(4);",
+    "  reserved.push(i32.fromBits(bits));",
+    "  const { sender, receiver } = Channel<i32>.bounded(1);",
+    "  const missing: Option<i32> = Option.none;",
+    '  const text = match (attempt decode()) { success(value) => value; failure(_) => "bad"; };',
+    "  const found = match (missing) { some(value) => value; none => 7; };",
+    "  console.log(`${reserved[0]} ${text} ${found}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const run = native("run", valid);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "-1 hi 7\n");
+}, 300_000);
+
+// Counts channel storages made and freed in an emitted program; at exit it
+// prints the live count and aborts unless every one was freed.
+function countLiveChannels(source: string): string {
+  const releases = /if \(__atomic_sub_fetch\(&s->references, 1, __ATOMIC_ACQ_REL\) != 0\) return;/g;
+  assert.ok([...source.matchAll(releases)].length > 0);
+  return "static long z_test_live_channels;\n" + source
+    .replaceAll("  s->references = 2;", "  __atomic_add_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);\n  s->references = 2;")
+    .replace(releases, "$&\n  __atomic_sub_fetch(&z_test_live_channels, 1, __ATOMIC_RELAXED);")
+    + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { const long live = __atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED); if (live != 0) { fprintf(stderr, \"%ld channels live at exit\\n\", live); abort(); } }\n";
+}
+
+test("lists and deletes files and directories natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const strict = ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror"];
+  // Everything below is created and deleted in this directory of the test's own.
+  const root = realpathSync(mkdtempSync(resolve(directory, "fs-")));
+  // Native only. The fixture works in the current directory and cleans up.
+  const program = resolve(root, "fixture");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-fs-list-and-delete.zs"), program], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const sanitized = resolve(root, "fixture-sanitized");
+  const sanitizedBuild = spawnSync("clang", [
+    ...strict, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${program}.c`, "-o", sanitized,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+  const work = resolve(root, "work");
+  mkdirSync(work);
+  for (const executable of [program, sanitized]) {
+    const run = spawnSync(executable, [], { cwd: work, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "empty directory: list 0:",
+      "missing path: list failed, delete nothing there, deleteTree nothing there",
+      "path under a file: delete nothing there, deleteTree nothing there",
+      "names in byte order: list 6: .hidden Z.txt b.txt caff.txt café.txt tree",
+      "file: list failed, delete deleted, delete again nothing there",
+      "file: deleteTree deleted",
+      "accented file: delete deleted",
+      "full directory: delete failed, list 2: one top.txt",
+      "empty directory: delete deleted, delete deleted",
+      "tree: deleteTree deleted, exists false, deleteTree again nothing there",
+      "empty path: path cannot be empty",
+      "dot path: path cannot end in . or ..",
+      "dot-dot path: path cannot end in . or ..",
+      "after refusals: list 1: inner",
+      "odd name: deleteTree deleted",
+      "remaining: list 2: .hidden caff.txt",
+      "cleanup: deleteTree deleted, exists false",
+      "",
+    ].join("\n"));
+    assert.deepEqual(readdirSync(work), []);
+  }
+
+  // Links and permissions, set up from here: `tool <function> <path>...`
+  // prints what each call returns or throws.
+  const toolSource = resolve(root, "tool.zs");
+  writeFileSync(toolSource, `import console from "std/console";
+import fs from "std/fs";
+import process from "std/process";
+
+function call(in name: String, in path: String): String throws String {
+  if (name == "delete") return \`\${try fs.delete(path)}\`;
+  if (name == "deleteTree") return \`\${try fs.deleteTree(path)}\`;
+  let text = "";
+  const names = try fs.list(path);
+  for (const entry of names) { text = \`\${text}[\${entry}]\`; }
+  return text;
+}
+
+// A path with a null byte in it can't be given as an argument.
+function nullByte(): String {
+  const bytes = Array<u8>(97, 0, 98);
+  return match (attempt String.fromBytes(bytes)) {
+    success(text) => text;
+    failure(_) => "";
+  };
+}
+
+function main(): i32 {
+  const arguments = process.args();
+  let index: usize = 1;
+  while (index < arguments.length) {
+    const path = arguments[index] == "<null byte>" ? nullByte() : copy arguments[index];
+    match (attempt call(arguments[0], path)) {
+      success(text) => console.log(text);
+      failure(message) => console.log(\`error: \${message}\`);
+    }
+    index = index + 1;
+  }
+  return 0;
+}
+`);
+  const tool = resolve(root, "tool");
+  const toolBuild = spawnSync(driver, ["build", toolSource, tool], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(toolBuild.status, 0, toolBuild.stderr);
+  const sanitizedTool = resolve(root, "tool-sanitized");
+  const sanitizedToolBuild = spawnSync("clang", [
+    ...strict, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${tool}.c`, "-o", sanitizedTool,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedToolBuild.status, 0, sanitizedToolBuild.stderr);
+  for (const executable of [tool, sanitizedTool]) {
+    const area = mkdtempSync(resolve(root, "links-"));
+    const call = (name: string, ...paths: string[]): string[] => {
+      // Relative to the area, so that a mistake here cannot name a path outside it.
+      assert.ok(paths.every((path) => !path.startsWith("/") && !path.includes("..")), paths.join(" "));
+      const run = spawnSync(executable, [name, ...paths], { cwd: area, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 0, run.stderr);
+      return run.stdout.split("\n").slice(0, -1);
+    };
+    const exists = (path: string) => lstatSync(resolve(area, path), { throwIfNoEntry: false }) !== undefined;
+    // A directory outside every tree deleted below, which links point to.
+    const outside = resolve(area, "outside");
+    mkdirSync(resolve(outside, "kept"), { recursive: true });
+    writeFileSync(resolve(outside, "kept/file.txt"), "kept");
+    writeFileSync(resolve(outside, "file.txt"), "kept");
+    const outsideIsKept = () => {
+      assert.deepEqual(readdirSync(outside).sort(), ["file.txt", "kept"]);
+      assert.equal(readFileSync(resolve(outside, "kept/file.txt"), "utf8"), "kept");
+      assert.equal(readFileSync(resolve(outside, "file.txt"), "utf8"), "kept");
+    };
+
+    // In a tree: links out of it by either kind of path, a loop, a dangling
+    // link, and a link to a file go, and nothing they point to does.
+    mkdirSync(resolve(area, "tree/inner"), { recursive: true });
+    writeFileSync(resolve(area, "tree/inner/file.txt"), "gone");
+    symlinkSync(outside, resolve(area, "tree/inner/absolute"));
+    symlinkSync("../../outside", resolve(area, "tree/inner/relative"));
+    symlinkSync("..", resolve(area, "tree/inner/loop"));
+    symlinkSync("self", resolve(area, "tree/self"));
+    symlinkSync("nowhere", resolve(area, "tree/dangling"));
+    symlinkSync("../outside/file.txt", resolve(area, "tree/file-link"));
+    assert.deepEqual(call("list", "tree", "tree/inner/relative"),
+      ["[dangling][file-link][inner][self]", "[file.txt][kept]"]);
+    assert.deepEqual(call("deleteTree", "tree"), ["true"]);
+    assert.equal(exists("tree"), false);
+    outsideIsKept();
+
+    // The path itself names a link, with and without a trailing separator.
+    for (const name of ["delete", "deleteTree"]) {
+      symlinkSync("outside", resolve(area, "directory-link"));
+      symlinkSync("outside", resolve(area, "slashed-link"));
+      symlinkSync("nowhere", resolve(area, "dangling-link"));
+      symlinkSync("loop-link", resolve(area, "loop-link"));
+      assert.deepEqual(call(name, "directory-link", "slashed-link/", "dangling-link", "loop-link", "directory-link"),
+        ["true", "true", "true", "true", "false"], name);
+      assert.deepEqual(readdirSync(area), ["outside"]);
+      outsideIsKept();
+    }
+
+    mkdirSync(resolve(area, "full"));
+    writeFileSync(resolve(area, "full/file.txt"), "kept");
+    assert.deepEqual(call("delete", "full"), ["error: Directory not empty"]);
+    assert.equal(exists("full/file.txt"), true);
+    for (const name of ["list", "delete", "deleteTree"]) {
+      assert.deepEqual(call(name, "<null byte>"), ["error: path contains an embedded null byte"]);
+    }
+    assert.deepEqual(call("deleteTree", ""), ["error: path cannot be empty"]);
+    assert.deepEqual(call("list", "", "full/file.txt"), ["error: No such file or directory", "error: Not a directory"]);
+
+    // Root may write in a read-only directory.
+    if (process.getuid?.() !== 0) {
+      mkdirSync(resolve(area, "locked/inner"), { recursive: true });
+      writeFileSync(resolve(area, "locked/file.txt"), "kept");
+      chmodSync(resolve(area, "locked"), 0o555);
+      try {
+        assert.deepEqual(call("delete", "locked/file.txt", "locked/inner"), ["error: Permission denied", "error: Permission denied"]);
+        assert.deepEqual(call("deleteTree", "locked/inner", "locked"), ["error: Permission denied", "error: Permission denied"]);
+        assert.deepEqual(readdirSync(resolve(area, "locked")).sort(), ["file.txt", "inner"]);
+      } finally {
+        chmodSync(resolve(area, "locked"), 0o755);
+      }
+    }
+  }
+
+  // The check that refuses a filesystem's root, alone in a program that
+  // deletes nothing: no root is ever passed to a function that deletes.
+  const check = /^static [^\n]*\bint z_stage1_fs_is_root\(int directory\) \{\n[^]*?^\}\n/m.exec(readFileSync(`${tool}.c`, "utf8"))?.[0] ?? "";
+  assert.notEqual(check, "");
+  assert.doesNotMatch(check, /unlink|rmdir|remove|rename/);
+  const checkProgram = resolve(root, "root-check");
+  const checkBuild = spawnSync("clang", [...strict, "-", "-o", checkProgram], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    input: `#if !defined(__APPLE__)
+#define _DEFAULT_SOURCE 1
+#endif
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#endif
+${check}
+int main(int count, char **paths) {
+  for (int index = 1; index < count; index += 1) {
+    const int directory = open(paths[index], O_RDONLY | O_DIRECTORY);
+    printf("%s %d\\n", paths[index], directory < 0 ? -2 : z_stage1_fs_is_root(directory));
+    if (directory >= 0) (void)close(directory);
+  }
+  return 0;
+}
+`,
+  });
+  assert.equal(checkBuild.status, 0, checkBuild.stderr);
+  // On macOS `/tmp/..` is `/private`, where the data volume joins the system one.
+  const roots = ["/", "//", "/.", "/..", "/tmp/..", "/dev"];
+  const ordinary = [root, `${root}/`, `${work}/..`, `${work}/.`];
+  const checked = spawnSync(checkProgram, [...roots, ...ordinary], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(checked.stdout, [...roots.map((path) => `${path} 1`), ...ordinary.map((path) => `${path} 0`), ""].join("\n"));
+}, 300_000);
+
+test("awaits channel receives natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  // Native only: a receive cancelled while it waits or after its item
+  // arrived leaves the item in the channel.
+  const cancelRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-cancel.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(cancelRun.status, 0, cancelRun.stderr);
+  assert.equal(strip(cancelRun.stdout), [
+    "after a waiting receive was cancelled: 7", "after an arrived receive was cancelled: 8", "",
+  ].join("\n"));
+  // Several receives share one channel while a worker sends and receives are
+  // cancelled around them: each item arrives once, and `none` only after close.
+  const raceRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(raceRun.status, 0, raceRun.stderr);
+  assert.equal(strip(raceRun.stdout), [
+    "received 3000, total 4501500, early nones 0", "received 2000, total 2001000, early nones 0",
+    "after both were cancelled: 1 then 2, 0 taken", "",
+  ].join("\n"));
+  // The scheduler destroys those two receives newest first; destroyed in the
+  // order they waited, their items still go back in send order.
+  const raceEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-async-channel-receive-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(raceEmit.status, 0, raceEmit.stderr);
+  const harness = resolve(directory, "channel-put-back-order.c");
+  writeFileSync(harness, raceEmit.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "int main(void) {",
+    "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(2);",
+    "  Z_AsyncExecutor executor = {0};",
+    "  z_stage1_async_executor_init_external(&executor);",
+    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  z_stage1_async_enqueue(&executor, first.task);",
+    "  z_stage1_async_enqueue(&executor, second.task);",
+    "  while (z_stage1_async_run_one(&executor)) {}",
+    "  Z___z_Channel_SyncSender_i32 send = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  Z___z_Channel_SyncSender_i32_send(send, 1);",
+    "  Z___z_Channel_SyncSender_i32_send(send, 2);",
+    "  while (!first.task->completed || !second.task->completed) if (!z_stage1_async_drive_one(&executor)) abort();",
+    "  first.destroy(first.task);",
+    "  second.destroy(second.task);",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  Z___z_Option_i32 a = Z___z_Channel_SyncReceiver_i32_receive(receive);",
+    "  Z___z_Option_i32 b = Z___z_Channel_SyncReceiver_i32_receive(receive);",
+    "  printf(\"%d then %d\\n\", a.payload.some, b.payload.some);",
+    "  Z___z_Channel_SyncSender_i32_deinit(&send);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
+    "  z_stage1_async_executor_destroy_external(&executor);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const harnessProgram = resolve(directory, "channel-put-back-order");
+  const harnessBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+    "-Wno-unused-function", harness, "-o", harnessProgram,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+  const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(harnessRun.status, 0, harnessRun.stderr);
+  assert.equal(harnessRun.stdout, "1 then 2\n");
+  const header = 'import { Channel, ChannelClosed, Receiver, Sender } from "std/channel";\n';
+  const cases: [string, string][] = [
+    // Stage 0's check: one receive at a time on the unique endpoint.
+    ["async function read(receiver: Receiver<i32>): void {\n  const pending = task receiver.receive();\n  await pending;\n}\n",
+      ":3:40: error[Z0710]: a unique Receiver.receive operation must be awaited directly in the first channel tier"],
+    ["async function read(receiver: Receiver<i32>): void {\n  const reading = async move (): Option<i32> => await receiver.receive();\n}\n",
+      ":3:71: error[Z0700]: native `await receiver.receive()` cannot run in an expression-bodied closure yet"],
+    ["async function write(sender: Sender<i32>): void {\n  const writing = async move (): Result<void, ChannelClosed<i32>> => attempt await sender.send(1);\n}\n",
+      ":3:95: error[Z0700]: native `await sender.send(value)` cannot run in an expression-bodied closure yet"],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `channel-receive-boundary-${position}.zs`);
+    writeFileSync(input, `${header}${source}function main(): i32 { return 0; }\n`);
+    const check = spawnSync(driver, ["emit", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+    assert.doesNotMatch(check.stderr, /internal compiler error/);
+  });
+  if (process.platform !== "darwin") return;
+  // Under AppKit's run loop, an Objective-C block on the main queue answers
+  // a `@thread(main)` function's receive, and a receive nobody answers is
+  // cancelled while it waits. Every channel is released, also when the
+  // delay has elapsed before the schedule call returns, so the block is made
+  // inside `main` rather than from the run loop.
+  const fixture = resolve(projectRoot, "tests/fixtures/native-async-channel-appkit.zs");
+  const elapsed = resolve(directory, "channel-appkit-elapsed.zs");
+  writeFileSync(elapsed, readFileSync(fixture, "utf8").replace("await delay(1);", "await delay(0);"));
+  for (const [name, input] of [["channel-appkit", fixture], ["channel-appkit-elapsed", elapsed]]) {
+    const program = resolve(directory, name);
+    const built = spawnSync(driver, ["build", input, program], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(built.status, 0, built.stderr);
+    const counted = resolve(directory, `${name}-counted.m`);
+    writeFileSync(counted, countLiveChannels(readFileSync(`${program}.m`, "utf8")));
+    const countedProgram = resolve(directory, `${name}-counted`);
+    const compiled = spawnSync("clang", [
+      "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    for (const executable of [program, countedProgram]) {
+      const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 0, `${executable}: ${run.stderr || run.signal}`);
+      assert.equal(run.stdout, "answer 42\nrun returned\n");
+    }
+  }
+}, 600_000);
+
+test("awaits channel sends natively", () => {
+  const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  const { directory, driver } = standaloneDriver();
+  // Native only: waiting sends, async or blocked synchronous ones, take freed
+  // slots in the order they waited, and a send cancelled after a slot was
+  // freed for it passes the slot to the next one. A spawned send keeps the
+  // channel open until it completes.
+  const orderRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-order.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(orderRun.status, 0, orderRun.stderr);
+  assert.equal(strip(orderRun.stdout), [
+    "received zero", "received one", "received two", "received three", "received four",
+    "received zero", "received two", "received none",
+    "received zero", "received blocked",
+    "received zero", "received sync", "received async",
+    "received zero", "received async", "received sync",
+    "received zero", "received one", "received none",
+    "received zero", "received none", "",
+  ].join("\n"));
+  // Producers and cancelled sends race a worker's blocking receives, the
+  // worker frees slots for sends main then cancels, and a worker's blocking
+  // sends wait in line with producers that keep the channel full.
+  const raceRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-channel-send-race.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(raceRun.status, 0, raceRun.stderr);
+  assert.equal(strip(raceRun.stdout), [
+    "received 3000, total 4501500, failures 0", "after cancelled wakes received 400, cancelled values 0, failures 0",
+    "each blocking send waited behind at most the buffered value and one send per producer", "",
+  ].join("\n"));
+  // With no async sends at all, blocked synchronous sends still get freed
+  // slots in the order they started waiting: each thread starts only once the
+  // one before it is in the send queue.
+  const syncEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/self-host-channel-sync.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(syncEmit.status, 0, syncEmit.stderr);
+  const harness = resolve(directory, "channel-sync-send-order.c");
+  writeFileSync(harness, syncEmit.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "#include <sched.h>",
+    "static Z___z_Channel_SyncSender_i32 z_test_sender;",
+    "static void *z_test_send(void *value) {",
+    "  Z___z_Result_void___z_Channel_Closed_i32 sent = Z___z_Channel_SyncSender_i32_send(z_test_sender, (int32_t)(intptr_t)value);",
+    "  return sent.tag == Z___z_Result_void___z_Channel_Closed_i32Tag_success ? NULL : value;",
+    "}",
+    "static size_t z_test_waiting(Z_ChannelStorage_i32 *s) {",
+    "  size_t count = 0;",
+    "  z_channel_i32_lock(s);",
+    "  for (z_channel_i32_send_waiter *waiter = s->send_head; waiter != NULL; waiter = waiter->next) count += 1;",
+    "  z_channel_i32_unlock(s);",
+    "  return count;",
+    "}",
+    "int main(void) {",
+    "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(1);",
+    "  z_test_sender = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  Z___z_Channel_SyncSender_i32_send(z_test_sender, 0);",
+    "  pthread_t threads[3];",
+    "  for (intptr_t index = 0; index < 3; index += 1) {",
+    "    if (pthread_create(&threads[index], NULL, z_test_send, (void *)(index + 1)) != 0) abort();",
+    "    while (z_test_waiting(endpoints.sender.storage) < (size_t)(index + 1)) sched_yield();",
+    "  }",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  for (int index = 0; index < 4; index += 1) printf(\"%d\\n\", Z___z_Channel_SyncReceiver_i32_receive(receive).payload.some);",
+    "  for (int index = 0; index < 3; index += 1) {",
+    "    void *failed = NULL;",
+    "    if (pthread_join(threads[index], &failed) != 0 || failed != NULL) abort();",
+    "  }",
+    "  Z___z_Channel_SyncSender_i32_deinit(&z_test_sender);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  for (const sanitizer of ["address,undefined", "thread"]) {
+    const harnessProgram = resolve(directory, `channel-sync-send-order-${sanitizer.replace(",", "-")}`);
+    const harnessBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-pthread", `-fsanitize=${sanitizer}`, "-fno-sanitize-recover=all",
+      "-Wno-unused-function", harness, "-o", harnessProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+    const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(harnessRun.status, 0, harnessRun.stderr);
+    assert.equal(harnessRun.stdout, "0\n1\n2\n3\n");
+  }
+}, 600_000);
+
+test("makes oneshot channels natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  // Native only: Stage 0 has no oneshot channel.
+  const run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-oneshot-channel.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(strip(run.stdout), [
+    "sent then awaited 5, then none", "a worker sent 42, sent 1", "second send returned message 2",
+    "received message 1", "every sender dropped: none", "receiver dropped: send returned 3",
+    "blocking receive got 8, then none", "raced 100 values and 100 nones", "",
+  ].join("\n"));
+  // Two receives wait on one oneshot channel: its send hands the value to the
+  // one that waited longest and wakes the other to the closed channel.
+  const emitted = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-oneshot-channel.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(emitted.status, 0, emitted.stderr);
+  const harness = resolve(directory, "oneshot-hand-off.c");
+  writeFileSync(harness, emitted.stdout.replace(/^int32_t main\(void\)/gm, "int32_t z_test_original_main(void)") + [
+    "int main(void) {",
+    "  Z___z_Channel_OneshotEndpoints_i32 endpoints = Z___z_Channel_OneshotEndpoints_i32_oneshot();",
+    "  Z_AsyncExecutor executor = {0};",
+    "  z_stage1_async_executor_init_external(&executor);",
+    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  z_stage1_async_enqueue(&executor, first.task);",
+    "  z_stage1_async_enqueue(&executor, second.task);",
+    "  while (z_stage1_async_run_one(&executor)) {}",
+    "  if (first.task->completed || second.task->completed) abort();",
+    "  Z___z_Result_void___z_Channel_Closed_i32 sent = Z___z_Channel_OneshotSender_i32_send(endpoints.sender, 7);",
+    "  Z___z_Result_void___z_Channel_Closed_i32 again = Z___z_Channel_OneshotSender_i32_send(endpoints.sender, 9);",
+    "  while (!first.task->completed || !second.task->completed) if (!z_stage1_async_drive_one(&executor)) abort();",
+    "  Z___z_Option_i32 a, b;",
+    "  first.take_result(first.task, &a);",
+    "  second.take_result(second.task, &b);",
+    "  if (sent.tag != Z___z_Result_void___z_Channel_Closed_i32Tag_success) abort();",
+    "  if (a.tag != Z___z_Option_i32Tag_some || b.tag != Z___z_Option_i32Tag_none) abort();",
+    "  if (again.tag != Z___z_Result_void___z_Channel_Closed_i32Tag_failure) abort();",
+    "  printf(\"first %d, second none, refused %d\\n\", a.payload.some, again.payload.failure.value);",
+    "  first.destroy(first.task);",
+    "  second.destroy(second.task);",
+    "  Z___z_Channel_OneshotSender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_Receiver_i32_deinit(&endpoints.receiver);",
+    "  z_stage1_async_executor_destroy_external(&executor);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const harnessProgram = resolve(directory, "oneshot-hand-off");
+  const harnessBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+    "-Wno-unused-function", harness, "-o", harnessProgram,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(harnessBuild.status, 0, harnessBuild.stderr);
+  const harnessRun = spawnSync(harnessProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(harnessRun.status, 0, harnessRun.stderr);
+  assert.equal(harnessRun.stdout, "first 7, second none, refused 9\n");
+  const header = 'import { Channel, OneshotSender } from "std/channel";\n';
+  const cases: [string, string][] = [
+    ["function make(): void {\n  const { sender, receiver } = Channel<i32>.oneshot(1);\n}\n",
+      ":3:52: error: Channel.oneshot expects no arguments, received 1"],
+    ["function end(sender: OneshotSender<i32>): void {\n  sender.close();\n}\n",
+      ':3:10: error: OneshotSender<i32> has no method "close"'],
+    ["function give(sender: OneshotSender<String>, text: String): void {\n  const sent = attempt sender.send(text);\n}\n",
+      ":3:36: error: sending an existing message owner requires an explicit move"],
+    // The send is synchronous: there is nothing to await.
+    ["async function give(sender: OneshotSender<i32>): void {\n  const sent = attempt await sender.send(1);\n}\n",
+      ":3:24: error: await requires an async call or Task value"],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `oneshot-boundary-${position}.zs`);
+    writeFileSync(input, `${header}${source}function main(): i32 { return 0; }\n`);
+    const check = spawnSync(driver, ["emit", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+    assert.doesNotMatch(check.stderr, /internal compiler error/);
+  });
+  if (process.platform !== "darwin") return;
+  // An Objective-C completion block the main queue runs sends the value a
+  // `@thread(main)` function awaits; both run on main. Every channel is
+  // released, also when the delay has elapsed before the schedule call
+  // returns, so the block is made inside `main` rather than from the run loop.
+  const fixture = resolve(projectRoot, "tests/fixtures/native-oneshot-channel-appkit.zs");
+  const elapsed = resolve(directory, "oneshot-appkit-elapsed.zs");
+  writeFileSync(elapsed, readFileSync(fixture, "utf8").replace("await delay(1);", "await delay(0);"));
+  for (const [name, input] of [["oneshot-appkit", fixture], ["oneshot-appkit-elapsed", elapsed]]) {
+    const program = resolve(directory, name);
+    const built = spawnSync(driver, ["build", input, program], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(built.status, 0, built.stderr);
+    const counted = resolve(directory, `${name}-counted.m`);
+    writeFileSync(counted, countLiveChannels(readFileSync(`${program}.m`, "utf8")));
+    const countedProgram = resolve(directory, `${name}-counted`);
+    const compiled = spawnSync("clang", [
+      "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+      "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", counted, "-o", countedProgram,
+    ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    for (const executable of [program, countedProgram]) {
+      const appRun = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+      assert.equal(appRun.status, 0, `${executable}: ${appRun.stderr || appRun.signal}`);
+      assert.equal(appRun.stdout, "the completion block sent 42\nanswer 42\nrun returned\n");
+    }
+  }
+}, 600_000);
+
+test("waits in Apple's main run loop when a program imports foreign code", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // With no AppKit loop, a main-queue block and a main-run-loop timer send
+  // the values main awaits; a delay and a worker's hop and send still wake
+  // it.
+  const program = resolve(directory, "main-run-loop-wait");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-main-run-loop-wait.zs"), program], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const sanitized = resolve(directory, "main-run-loop-wait-sanitized");
+  const compiled = spawnSync("clang", [
+    "-x", "objective-c", "-fobjc-arc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "AppKit", `${program}.m`, "-o", sanitized,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  for (const executable of [program, sanitized]) {
+    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "main queue sent 42\nrun-loop timer sent 7\nworker sent 9\n");
+  }
+  // When a delay is main's only wait, a queued main-queue block runs before
+  // the delay ends; one queued after main's last wait never runs.
+  const delayRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-main-run-loop-delay.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(delayRun.status, 0, delayRun.stderr);
+  assert.equal(delayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "main-queue block ran\ndelay done\n");
+  // A scope dropped on main joins in the run loop, where the main-queue
+  // drain a worker's hop queued runs main's executor inside the join's own
+  // wait. It ends as the same program without a foreign import does.
+  const hopDrop = resolve(directory, "main-run-loop-hop-drop.zs");
+  writeFileSync(hopDrop, 'import AppKit from "AppKit/AppKit.h";\n'
+    + readFileSync(resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs"), "utf8"));
+  const hopDropRun = spawnSync(driver, ["run", hopDrop], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(hopDropRun.status, 0, hopDropRun.stderr);
+  assert.equal(hopDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "dropping with a hop queued", "worker hopped to main", "dropped",
+    "dropping the waiter", "worker hopped to main", "short job got 7", "late job ran", "",
+  ].join("\n"));
+  // A program without foreign imports cannot put work on the main queue, and
+  // its executor waits as before.
+  const pure = resolve(directory, "main-run-loop-pure.zs");
+  writeFileSync(pure, 'import { delay } from "std/time";\nasync function main(): i32 {\n  await delay(1);\n  return 0;\n}\n');
+  const pureEmit = spawnSync(driver, ["emit", pure], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(pureEmit.status, 0, pureEmit.stderr);
+  assert.doesNotMatch(pureEmit.stdout, /CoreFoundation|CFRunLoop/);
+  // The object file links CoreFoundation itself: a C consumer of a static
+  // library whose scope waits on main for a worker needs no framework flag.
+  const library = resolve(directory, "main-run-loop-library");
+  mkdirSync(library, { recursive: true });
+  writeFileSync(resolve(library, "answer.h"), "static inline int answer_value(void) { return 42; }\n");
+  writeFileSync(resolve(library, "library.zs"), [
+    'import native from "./answer.h";', 'import { TaskScope } from "std/async";', 'import { thread } from "std/thread";',
+    "@abi(c)", "export function z_lib_answer(): i32 {", "  const tasks = new TaskScope();",
+    "  tasks.schedule(thread.main, async move (): void => {",
+    "    const worker = thread.spawn((): i32 => native.answer_value());",
+    "    const answer = await worker;", "    if (answer != 42) return;", "  });",
+    "  return native.answer_value();", "}", "",
+  ].join("\n"));
+  writeFileSync(resolve(library, "z.json"), JSON.stringify({ target: { kind: "static-library", name: "answers", entry: "library.zs" } }));
+  const libraryBuild = spawnSync(driver, ["build", library], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(libraryBuild.status, 0, libraryBuild.stderr);
+  const consumer = resolve(library, "consumer.c");
+  writeFileSync(consumer, [
+    '#include "answers.h"', "#include <stddef.h>", "int main(void) {",
+    "  if (answers_runtime_initialize(NULL) != ANSWERS_RUNTIME_OK) return 1;",
+    "  const int answer = z_lib_answer();",
+    "  if (answers_runtime_shutdown() != ANSWERS_RUNTIME_OK) return 2;",
+    "  return answer == 42 ? 0 : 3;", "}", "",
+  ].join("\n"));
+  const consumerProgram = resolve(library, "consumer");
+  const consumerBuild = spawnSync("clang", ["-Wall", "-Wextra", "-Werror", "-I", resolve(library, "build"), consumer,
+    resolve(library, "build/libanswers.a"), "-o", consumerProgram], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(consumerBuild.status, 0, consumerBuild.stderr);
+  const consumerRun = spawnSync(consumerProgram, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(consumerRun.status, 0, consumerRun.stderr || String(consumerRun.signal));
+}, 600_000);
+
+// With no project path, a dependency two levels up resolves from the working
+// directory: "../.." must not collapse to one level.
+test("resolves a dependency two levels up from the working directory through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const shelf = resolve(directory, "packages", "shelf");
+  const project = resolve(directory, "examples", "minimal");
+  mkdirSync(resolve(shelf, "src"), { recursive: true });
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(shelf, "src", "shelf.zs"), "export function count(): i32 { return 3; }\n");
+  writeFileSync(resolve(shelf, "z.json"), `${JSON.stringify({
+    package: { name: "shelf", version: "0.1.0" },
+    library: { entry: "src/shelf.zs" },
+  }, null, 2)}\n`);
+  writeFileSync(resolve(project, "main.zs"), 'import { count } from "shelf";\nfunction main(): i32 { return count(); }\n');
+  writeFileSync(resolve(project, "z.json"), `${JSON.stringify({
+    dependencies: { shelf: { path: "../../packages/shelf" } },
+    target: { name: "minimal", entry: "main.zs" },
+  }, null, 2)}\n`);
+  const check = spawnSync(driver, ["check"], { cwd: project, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(check.status, 0, check.stderr);
+}, 120_000);
+
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // A move of one local leaves another scope's local of the same name to its own cleanup.
+  const repeatedRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-repeated-local-cleanup.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(repeatedRun.status, 0, repeatedRun.stderr);
+  assert.equal(repeatedRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "box 1", "released 1", "took box 2", "released 2",
+    "box 3 box 4", "released 4", "released 3", "took box 5", "released 5", "box 6", "released 6",
+    "took box 8", "released 8", "box 7", "released 7", "",
+  ].join("\n"));
   // `copy` of a class reference, an Option of one, a Weak, a function value,
   // or a sending channel endpoint shares it, as assignment does, alone or
   // inside a struct, Array, or generic T: Stage 0 rejects these copies.
@@ -2120,18 +3225,498 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.ok(copyReceiverCheck.stderr.includes(
     `${copyReceiver}:5:16: error: type Receiver<i32> cannot be explicitly copied`,
   ), copyReceiverCheck.stderr);
+  // A member of a class a call or `new` made reads as a named class's member
+  // does, to the end of the statement, and destructuring a class reads its
+  // fields without consuming it. Stage 0 rejects both.
+  const classFieldRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-class-field-reads.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(classFieldRun.status, 0, classFieldRun.stderr);
+  assert.equal(classFieldRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "member 1 7 4 t5 2 true 2 3", "t6", "borrowed t7 2 9", "conditions 3 4 false 0", "named true 10 t10",
+    "temporary 11 2", "copy t10 true t10", "more 13 t13 3", "",
+  ].join("\n"));
+  // An owned field leaves a class only as a copy, a class's fields are never
+  // moved out, and a temporary is not a place to assign into.
+  for (const [name, statement, expected] of [
+    ["class-field-owned", "const title = make().title;", "5:24: error[Z0204]: cannot move an ownership-bearing field or element out of its owner"],
+    ["class-destructure-owned", "const { title } = make();", '5:11: error[Z0220]: destructuring owned field "title" of class Holder requires explicit copy'],
+    ["class-destructure-move", "const { box } = move make();", "5:19: error[Z0220]: cannot move fields out of class Holder, which is shared; destructure it without move, or with copy"],
+    ["class-temporary-assign", "make().box.n = 5;", "5:7: error: a cleanup-bearing temporary must be bound before borrowing one of its members"],
+  ]) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [
+      "class Box { n: i32; }",
+      "class Holder { box: Box; title: String; }",
+      'function make(): Holder { return new Holder({ box: new Box({ n: 1 }), title: "t" }); }',
+      "function main(): i32 {",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
+  // A consuming receiver (`move this`, `Receiver.sync`, `freeze`) and the
+  // value Arena.create stores are owned uses, as in Stage 0: neither comes
+  // out of a field, an element, or a borrowed binding.
+  const fieldMove = "error[Z0204]: cannot move an ownership-bearing field or element out of its owner";
+  const consumers = [
+    'import { Arena } from "std/memory";',
+    'import { Channel, Receiver } from "std/channel";',
+    "struct Token { name: String; function consume(move this): String { return this.name; } }",
+    "struct Holder { token: Token; label: String; }",
+    "struct Bag { items: Array<String>; }",
+    "struct Item { value: i32; }",
+    "struct Link { item: view Item; name: String; }",
+    "struct Linked { link: Link; label: String; }",
+  ];
+  for (const [name, statements, expected] of [
+    ["endpoints-field-sync", ["const gates = Channel<i32>.bounded(4);", "const blocking = gates.receiver.sync();"],
+      `11:26: ${fieldMove}`],
+    ["struct-field-move-this", ['const holder = Holder({ token: Token({ name: "a" }), label: "b" });',
+      "const name = holder.token.consume();"], `11:23: ${fieldMove}`],
+    ["element-move-this", ['const tokens = [Token({ name: "a" })];', "const name = tokens[0].consume();"],
+      `11:22: ${fieldMove}`],
+    ["field-freeze", ["let bag = Bag({ items: Array<String>() });", "const frozen = bag.items.freeze();"],
+      `11:22: ${fieldMove}`],
+    ["arena-create-field", ["let arena = Arena();", "const item = arena.create(Item({ value: 1 }));",
+      'const linked = Linked({ link: Link({ item, name: "n" }), label: "l" });', "const stored = arena.create(linked.link);"],
+      `13:38: ${fieldMove}`],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [...consumers, "function main(): i32 {", ...statements.map((line) => `  ${line}`),
+      "  return 0;", "}", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
+  const borrowedSync = resolve(directory, "borrowed-receiver-sync.zs");
+  writeFileSync(borrowedSync, [...consumers,
+    "function drain(in receiver: Receiver<i32>): void { const blocking = receiver.sync(); }",
+    "function main(): i32 { return 0; }", ""].join("\n"));
+  const borrowedSyncCheck = spawnSync(driver, ["check", borrowedSync], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(borrowedSyncCheck.status, 1, borrowedSyncCheck.stderr);
+  assert.ok(borrowedSyncCheck.stderr.includes(`${borrowedSync}:9:69: error: cannot move borrowed parameter "receiver"`),
+    borrowedSyncCheck.stderr);
+  // An owned local holding Arena views moves into that Arena (the arena
+  // fixtures run it), not elsewhere; a match payload or a collection being
+  // iterated does not move at all.
+  for (const [name, statements, expected] of [
+    ["arena-view-bearing-move", ['const links = Array<Link>(Link({ item, name: "n" }));', "const moved = move links;"],
+      '14:22: error: view-bearing value "links" can only move into the Arena that owns its views'],
+    ["arena-create-match-payload", ['const pending = Stored.link(Link({ item, name: "n" }));', "const stored = arena.create(pending);",
+      "match (in stored) { link(inner) => { const again = arena.create(inner); } empty => {} }"],
+      '15:67: error: cannot move borrowed match binding "inner"'],
+    ["arena-create-iterated", ['const links = Array<Link>(Link({ item, name: "n" }));',
+      "for (const link of links) { const again = arena.create(links); }"], "14:58: error: cannot move borrowed"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [...consumers, "enum Stored { link Link, empty }", "function main(): i32 {", "  let arena = Arena();",
+      "  const item = arena.create(Item({ value: 1 }));", ...statements.map((line) => `  ${line}`), "  return 0;", "}", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
+  // A named endpoint and a `move this` receiver's only owned field still move.
+  const ownedConsumers = resolve(directory, "owned-consumers.zs");
+  writeFileSync(ownedConsumers, [...consumers,
+    "struct Wrapper { token: Token; function unwrap(move this): String { return this.token.consume(); } }",
+    "function main(): i32 {",
+    "  const { sender, receiver } = Channel<i32>.bounded(4);",
+    "  const blocking = receiver.sync();",
+    "  const sending = sender.sync();",
+    "  attempt sending.send(7);",
+    '  const wrapper = Wrapper({ token: Token({ name: "inner" }) });',
+    "  const name = wrapper.unwrap();",
+    '  if (name != "inner") return 2;',
+    "  return match (blocking.receive()) { some(value) => value - 7; none => 1; };",
+    "}", ""].join("\n"));
+  const ownedConsumersRun = spawnSync(driver, ["run", ownedConsumers], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(ownedConsumersRun.status, 0, ownedConsumersRun.stderr);
+  // A generic result instantiated as void has no storage, and returning it
+  // runs it. Stage 0 cannot infer R = void.
+  const voidResultsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-void-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(voidResultsRun.status, 0, voidResultsRun.stderr);
+  assert.equal(voidResultsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "enter void", "void body", "leave void", "enter i32", "leave i32", "enter explicit", "block body",
+    "leave explicit", "direct", "within", "note", "note", "value 7 8 kept 0", "",
+  ].join("\n"));
+  // A value a loop body moves, and does not assign again before the body ends
+  // or continues, is moved where the next iteration starts, its condition
+  // included. A `break` takes its state to the loop's exit instead of the
+  // next statement. Stage 0 reports each of these.
+  for (const [name, body, expected] of [
+    ["loop-moves-receiver", ["const { sender, receiver } = Channel<i32>.bounded(4);", "let count = 0;",
+      "while (count < 2) {", "  drain(receiver);", "  count = count + 1;", "}"], "10:11"],
+    ["loop-moves-string", ['const text = "owned";', "let count = 0;", "while (count < 2) {", "  take(text);",
+      "  count = count + 1;", "}"], "10:10"],
+    ["for-moves-string", ['const text = "owned";', "const values = [1, 2];", "for (const value of values) {",
+      "  take(text);", "}"], "10:10"],
+    ["continue-moves-string", ['let text = "owned";', "let count = 0;", "while (count < 2) {",
+      "  count = count + 1;", "  if (count == 1) {", "    take(text);", "    continue;", "  }",
+      '  text = "again";', "}"], "12:12"],
+    ["loop-syncs-receiver", ["const { sender, receiver } = Channel<i32>.bounded(4);", "let count = 0;",
+      "while (count < 2) {", "  const blocking = receiver.sync();", "  count = count + 1;", "}"], "10:22"],
+    ["condition-moves-string", ['const text = "owned";', "while (consume(text)) {}"], "8:18"],
+    ["loop-value-moves-string", ['const text = "owned";', "let count = 0;", "const found = while (count < 3) {",
+      "  count = count + 1;", "  if (count == 5) {", "    select count;", "  }", "  take(text);", "} else {",
+      "  select 0;", "};"], "14:10"],
+    ["break-moves-string", ['const text = "owned";', "let count = 0;", "while (count < 3) {",
+      "  count = count + 1;", "  if (count == 2) {", "    take(text);", "    break;", "  }", "}", "take(text);"],
+      "16:8"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [
+      'import { Channel, Receiver } from "std/channel";',
+      "function take(text: String): void {}",
+      "function drain(receiver: Receiver<i32>): void {}",
+      "function consume(text: String): boolean { return false; }",
+      "function inspect(in text: String): void {}",
+      "function main(): i32 {",
+      ...body.map((line) => `  ${line}`),
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, `${name}\n${check.stderr}`);
+    const variable = name.includes("receiver") ? "receiver" : "text";
+    assert.ok(check.stderr.includes(
+      `${file}:${expected}: error[Z0202]: value "${variable}" may have been moved on another control-flow path`,
+    ), `${name}\n${check.stderr}`);
+  }
+  // A value reassigned before the next iteration, copied, or moved only on a
+  // path that leaves the loop is not moved there, and is dropped once.
+  const loopMovesProgram = resolve(directory, "loop-moves");
+  const loopMovesBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-loop-moves.zs"),
+    loopMovesProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(loopMovesBuild.status, 0, loopMovesBuild.stderr);
+  const sanitizedLoopMoves = resolve(directory, "loop-moves-sanitized");
+  const sanitizedLoopMovesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${loopMovesProgram}.c`, "-o", sanitizedLoopMoves,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedLoopMovesBuild.status, 0, sanitizedLoopMovesBuild.stderr);
+  for (const program of [loopMovesProgram, sanitizedLoopMoves]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "68 relabeled\n");
+  }
+  // A parameter or field still cannot hold void, declared or through a type
+  // argument, as in Stage 0.
+  for (const [name, lines, expected] of [
+    ["void-generic-parameter", ["function id<T>(value: T): T {", "  return value;", "}", "function f(): void {}",
+      "function main(): i32 {", "  id(f());", "  return 0;", "}"], "6:7"],
+    ["void-generic-field", ["struct Cell<T> {", "  value: T;", "}", "function hold(cell: Cell<void>): void {}",
+      "function main(): i32 {", "  return 0;", "}"], "4:21"],
+    ["void-parameter", ["function take(value: void): void {}", "function main(): i32 {", "  return 0;", "}"], "1:22"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, [...lines, ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}: error: void is not a value type`), check.stderr);
+  }
   // A void expression closure runs its body as a statement.
   const voidClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-void-expression-closure.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(voidClosureRun.status, 0, voidClosureRun.stderr);
   assert.equal(voidClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "applied\nannounced\n");
+  // A match value runs as, or in, a synchronous closure's expression body.
+  // Stage 0 runs a match only as the direct value of a statement.
+  const closureMatchRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closure-match-body.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureMatchRun.status, 0, closureMatchRun.stderr);
+  assert.equal(closureMatchRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "value", "waiting: not ready", "0 8", "state sized 2", "12 -1", "named", "announce plain", "announce 5",
+    "require 6", "negative", "",
+  ].join("\n"));
+  // An asynchronous closure's expression body has no statement to run it in.
+  const asyncClosureMatch = resolve(directory, "async-closure-match.zs");
+  writeFileSync(asyncClosureMatch, [
+    "enum Kind {",
+    "  plain,",
+    "  sized i32,",
+    "}",
+    "async function main(): i32 {",
+    "  const kind = Kind.plain;",
+    "  const read = async (): i32 => match (kind) {",
+    "    plain => 0;",
+    "    sized(n) => n;",
+    "  };",
+    "  return await read();",
+    "}",
+    "",
+  ].join("\n"));
+  const asyncClosureMatchBuild = spawnSync(driver, ["build", asyncClosureMatch, resolve(directory, "async-closure-match")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncClosureMatchBuild.status, 1, asyncClosureMatchBuild.stderr);
+  assert.ok(asyncClosureMatchBuild.stderr.includes(
+    `${asyncClosureMatch}:7:33: error[Z1000]: a match value is not executable here in the native compiler yet`,
+  ), asyncClosureMatchBuild.stderr);
+  // A closure lowered as a block inside an expression closure keeps its
+  // captures: the outer closure forwards them. Stage 0 refuses closures in
+  // struct literals.
+  const nestedBlockRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-nested-block-closure-captures.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(nestedBlockRun.status, 0, nestedBlockRun.stderr);
+  assert.equal(nestedBlockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "direct 7", "ordered 7 7", "param 8", "deep 9", "blocky 10", "try 7", "shadow parameter", "owned 7 7 owned 7 7",
+    "borrowing 7", "",
+  ].join("\n"));
+  // A class field holds a TaskScope; work scheduled from main may capture a
+  // callable that runs on main; a placed block lends the scope on; a
+  // TaskControl may be discarded.
+  const appSchedulingRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-app-scheduling.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(appSchedulingRun.status, 0, appSchedulingRun.stderr);
+  assert.equal(appSchedulingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "held job ran\nowned job ran\nowned accepted\nAda\nfailed: no such user\n");
+  // Dropping a TaskScope's last reference cancels and joins it: the slow jobs
+  // would outlast the timeout, so finishing proves each drop cancelled them.
+  const dropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(dropRun.status, 0, dropRun.stderr);
+  assert.equal(dropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "quick job ran", "dropping a local scope", "local dropped",
+    "dropping a holder", "holder dropped",
+    "idle job ran", "dropping an idle scope", "idle dropped",
+    "control accepted", "dropping a scope with a control kept", "nothing left to cancel", "",
+  ].join("\n"));
+  // With a hop to a `@thread(main)` function, main's scopes share its one
+  // executor: a drop waits by running it, so a worker's queued hop to main
+  // runs instead of hanging, and a drop from inside main-thread work does not
+  // wait.
+  const mainHopDropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mainHopDropRun.status, 0, mainHopDropRun.stderr);
+  assert.equal(mainHopDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "dropping with a hop queued", "worker hopped to main", "dropped",
+    "dropping the waiter", "worker hopped to main", "short job got 7", "late job ran", "",
+  ].join("\n"));
+  // A loop the program hands the main thread to runs main's work: a Win32
+  // message loop on Windows, a loop calling thread.drainMain() elsewhere.
+  const hostLoopRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-main-host-loop.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(hostLoopRun.status, 0, hostLoopRun.stderr);
+  assert.equal(hostLoopRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "worker hopped to main", "nested drain returned", "worker got 7", "delay fired", "host loop returned", "",
+  ].join("\n"));
+  if (process.platform === "darwin") {
+    // Under AppKit's run loop, including a scope dropped by its own job while
+    // a run-loop wake drives the scope's executor.
+    const appKitDropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop-appkit.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(appKitDropRun.status, 0, appKitDropRun.stderr);
+    assert.equal(appKitDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+      "dropping a scope with a pending job", "dropped", "short job got 7", "late job ran",
+      "stopping", "run returned", "",
+    ].join("\n"));
+  }
+  // A TaskControl read or cancelled where a call returned it is released at
+  // the end of its statement (each leaked before).
+  const controlTemporariesProgram = resolve(directory, "taskcontrol-temporaries");
+  const controlTemporariesBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-taskcontrol-temporaries.zs"), controlTemporariesProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(controlTemporariesBuild.status, 0, controlTemporariesBuild.stderr);
+  const sanitizedControlTemporaries = resolve(directory, "taskcontrol-temporaries-sanitized");
+  const sanitizedControlTemporariesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${controlTemporariesProgram}.c`, "-o", sanitizedControlTemporaries,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedControlTemporariesBuild.status, 0, sanitizedControlTemporariesBuild.stderr);
+  for (const program of [controlTemporariesProgram, sanitizedControlTemporaries]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "read job ran", "accepted", "helper job ran", "helper accepted", "cancel asked",
+      "flag job ran", "not flagged", "nested accepted", "nested job ran", "",
+    ].join("\n"));
+  }
+  // A callable bound to the submitting executor still may not be captured.
+  const localCallableCapture = resolve(directory, "local-callable-capture.zs");
+  writeFileSync(localCallableCapture, [
+    'import { TaskScope } from "std/async";',
+    'import { thread } from "std/thread";',
+    "@thread(main)",
+    "function spawnIn(tasks: TaskScope, work: async () => void): void {",
+    "  tasks.schedule(thread.main, async move (): void => await work());",
+    "}",
+    "function main(): i32 { return 0; }",
+    "",
+  ].join("\n"));
+  const localCallableCheck = spawnSync(driver, ["check", localCallableCapture], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(localCallableCheck.status, 1, localCallableCheck.stderr);
+  assert.ok(localCallableCheck.stderr.includes(
+    `${localCallableCapture}:5:31: error[Z0704]: capture "work" of type async () => void cannot cross to the scope executor`,
+  ), localCallableCheck.stderr);
+  // A function that cannot fail widens to its type plus `throws E`; Stage 0
+  // requires the exact type.
+  const wideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-widening/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(wideningRun.status, 0, wideningRun.stderr);
+  assert.equal(wideningRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "sink", "plain", "element", "field", "made", "plain", "captured 5", "plain", "captured 5", "captured 5",
+    "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12",
+    "plain", "ping", "captured 5", "ping", "failures 0", "",
+  ].join("\n"));
+  // So does an async one, whose call then runs in a task around the function's
+  // own: the result moves out once, and cancelling the call unwinds it.
+  const asyncWideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-function-widening/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncWideningRun.status, 0, asyncWideningRun.stderr);
+  assert.equal(asyncWideningRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "named 6", "imported 12", "namespaced 41", "relayed 41", "settled", "void done", "parcel 1", "released 1",
+    "released 9", "door 9 3", "label 1", "maybe 2", "stored 70", "returned 70", "element 70",
+    "wide element 70", "wide element 41", "wide element 70", "wide element 41", "field 70", "class field 70",
+    "local 6", "assigned 70", "option 70", "option 12", "released 70", "worker 1 5",
+    "released 101", "released 1", "cancelled named", "released 2", "cancelled value", "released 50", "",
+  ].join("\n"));
+  // A throwing function type defines its Result even where only `try` calls
+  // it, or nothing does. Stage 0 refuses the closures in the struct literal.
+  const valueResultsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-value-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(valueResultsRun.status, 0, valueResultsRun.stderr);
+  assert.equal(valueResultsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "hello 12.5 primary true 0.5 3 2 b\n21\n");
+  // An async closure given where `async () => T throws E` is expected takes
+  // that error type: a body that cannot fail succeeds with its value (once an
+  // abort at run time, or C that clang rejected), and `try` propagates in a
+  // block or an expression body without a written `throws` (once an internal
+  // compiler error).
+  const asyncExpectedThrowsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-closure-expected-throws.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncExpectedThrowsRun.status, 0, asyncExpectedThrowsRun.stderr);
+  assert.equal(asyncExpectedThrowsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "awaited 6", "unmoved 8", "typed 10", "immediate 9", "hi zapp", "void done", "void now", "void done", "void done",
+    "block 8", "block-thrown failed", "tried 4", "tried-thrown failed", "named 7", "named-thrown failed",
+    "relayed-thrown failed", "stored 12", "direct 12", "field 14", "element 16", "element-thrown failed", "",
+  ].join("\n"));
+  // `attempt` and `try` through each kind of throwing function value, including
+  // a local given a function that cannot fail. Stage 0 requires the exact type.
+  const valueCallsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-throwing-function-value-calls.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(valueCallsRun.status, 0, valueCallsRun.stderr);
+  assert.equal(valueCallsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "local strict 1", "local failed too big 6", "widened lenient 2", "assigned failed too big 7",
+    "parameter strict 3", "parameter lenient 8", "field strict 4", "field failed too big 9",
+    "this strict 5", "this failed too big 10", "element failed too big 11", "element lenient 12",
+    "closure closure 1", "closure failed closure 13", "captured lenient 14",
+    "try propagated strict 2", "try failed too big 15", "try widened propagated lenient 16",
+    "async fetched 3", "async failed fetch 17", "async try awaited fetched 4", "async try failed fetch 18", "",
+  ].join("\n"));
+  // A function value that cannot fail takes no `attempt` or `try`; one held
+  // as a throwing type takes one of them.
+  for (const [name, body, expected] of [
+    ["attempt-plain-value", "function f(g: (code: i32) => i32): void { const r = attempt g(1); }",
+      "2:53: error: attempt requires a throwing function call"],
+    ["try-plain-value", "function f(g: (code: i32) => i32): i32 throws A { return try g(1); }",
+      "2:58: error: try requires a throwing function call"],
+    ["call-widened-value", "function q(): void {} function f(): void { const h: () => void throws A = q; h(); }",
+      "2:79: error: throwing call requires `attempt` or `try`"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, ["enum A { a }", body, "enum B { b }", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
+  // Only the error effect may be added: no other function type conversion.
+  for (const [name, body, expected] of [
+    ["widen-other-error", "function f(g: () => void throws A): void { const h: () => void throws B = g; }",
+      "2:75: error: expected () => void throws B, found () => void throws A"],
+    ["widen-drop-error", "function f(g: () => void throws A): void { const h: () => void = g; }",
+      "2:66: error: expected () => void, found () => void throws A"],
+    ["widen-array", "function f(g: Array<() => void>): void { const h: Array<() => void throws A> = g; }",
+      "2:80: error: expected Array<() => void throws A>, found Array<() => void>"],
+    ["widen-result", "function f(g: () => i32): void { const h: () => i64 throws A = g; }",
+      "2:64: error: expected () => i64 throws A, found () => i32"],
+    ["widen-async-other-error", "async function f(g: async () => void throws A): void { const h: async () => void throws B = g; }",
+      "2:93: error: expected async () => void throws B, found async () => void throws A"],
+    ["widen-async-drop-error", "async function f(g: async () => void throws A): void { const h: async () => void = g; }",
+      "2:84: error: expected async () => void, found async () => void throws A"],
+    ["widen-async-array", "async function f(g: Array<async () => void>): void { const h: Array<async () => void throws A> = g; }",
+      "2:98: error: expected Array<async () => void throws A>, found Array<async () => void>"],
+    ["widen-async-result", "async function f(g: async () => i32): void { const h: async () => i64 throws A = g; }",
+      "2:82: error: expected async () => i64 throws A, found async () => i32"],
+    ["widen-sync-to-async", "function f(g: () => i32): void { const h: async () => i32 throws A = g; }",
+      "2:70: error: expected async () => i32 throws A, found () => i32"],
+    ["widen-async-to-sync", "function f(g: async () => i32): void { const h: () => i32 throws A = g; }",
+      "2:70: error: expected () => i32 throws A, found async () => i32"],
+    ["sync-as-async", "function f(g: () => i32): void { const h: async () => i32 = g; }",
+      "2:61: error: expected async () => i32, found () => i32"],
+    ["async-as-sync", "function f(g: async () => i32): void { const h: () => i32 = g; }",
+      "2:61: error: expected () => i32, found async () => i32"],
+    ["widen-async-generator", 'import { AsyncGenerator } from "std/iteration"; function f(g: async () => AsyncGenerator<i32>): void { const h: async () => AsyncGenerator<i32> throws A = g; }',
+      "2:156: error: expected async () => AsyncGenerator<i32> throws A, found async () => AsyncGenerator<i32>"],
+    ["widen-async-lent", "async function f(in g: async () => i32 throws A): void {} async function h(g: async () => i32): void { await f(g); }",
+      "2:112: error[Z0704]: an async immutable borrow requires named storage"],
+  ] as const) {
+    const file = resolve(directory, `${name}.zs`);
+    writeFileSync(file, ["enum A { a }", body, "enum B { b }", ""].join("\n"));
+    const check = spawnSync(driver, ["check", file], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${file}:${expected}`), check.stderr);
+  }
   // math.floor rounds toward negative infinity: Stage 0 is frozen without it.
   const mathFloorRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-floor.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(mathFloorRun.status, 0, mathFloorRun.stderr);
   assert.equal(mathFloorRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 -3 5 -2\n-1 1\n");
+  // An Array of one header's C struct is an Array of the other's: Stage 0
+  // says "expected Array<b.ZPoint>, found Array<a.ZPoint>".
+  const sharedHeaderArrayRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/arrays.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedHeaderArrayRun.status, 0, sharedHeaderArrayRun.stderr);
+  assert.equal(sharedHeaderArrayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "3 3 9.5\n");
+  // The same for a shared C handle, whose C name follows its type.
+  const sharedHandleRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/handles/main.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedHandleRun.status, 0, sharedHandleRun.stderr);
+  assert.equal(sharedHandleRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "1 1 6 1 11\nlive 0\n");
+  // One C record that two imports release differently stays two types.
+  const releaseMismatch = resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/release-mismatch/main.zs");
+  const releaseMismatchCheck = spawnSync(driver, ["check", releaseMismatch], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(releaseMismatchCheck.status, 1, releaseMismatchCheck.stderr);
+  assert.ok(releaseMismatchCheck.stderr.includes(`${releaseMismatch}:8:25: error: expected b.ZRes, found a.ZRes`), releaseMismatchCheck.stderr);
+  // Two that take a reference differently stay two as well, and two overloads
+  // naming one C type through two imports are one overload written twice.
+  for (const [file, message] of [
+    ["handles/share-mismatch.zs", "expected c.ZObject, found a.ZObject"],
+    ["overload-duplicate.zs", "error[Z0603]: overloads of measure can't be told apart: both take (b.ZPoint)"],
+  ]) {
+    const rejected = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity", file!)], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.ok(rejected.stderr.includes(message!), rejected.stderr);
+  }
   // An element of an Array of function values called where it stands
   // (`items[0]()`), and a closure literal given to the Array constructor:
   // Stage 0 says "this expression is not callable".
@@ -2371,7 +3956,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(sharedOptionReuseCheck.status, 1, sharedOptionReuseCheck.stderr);
   assert.ok(sharedOptionReuseCheck.stderr.includes(
-    `${sharedOptionReuse}:5:17: error: use of moved value "value"`,
+    `${sharedOptionReuse}:5:17: error[Z0201]: use of moved value "value"`,
   ), sharedOptionReuseCheck.stderr);
   // A Weak type naming a non-class is Stage 0's diagnostic, not a lowering
   // internal compiler error.
@@ -2456,19 +4041,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "type Shape has no field side"],
     ["struct Other { x: i32; }\nfunction main(): i32 {\n  const s: Shape = Other({ x: 1 });\n  return 0;\n}",
       "expected Shape, found Other"],
-    ["class Panel on thread.main implements Shape {\n  width: i32;\n  function area(): i32 { return this.width; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 on thread.main {\n  const s: Shape = new Panel({ width: 2 });\n  return 0;\n}",
-      "Panel is bound to thread.main, so it can become a Shape value only if Shape is declared on thread.main"],
+    ["@thread(main)\nclass Panel implements Shape {\n  width: i32;\n  function area(): i32 { return this.width; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\n@thread(main)\nfunction main(): i32 {\n  const s: Shape = new Panel({ width: 2 });\n  return 0;\n}",
+      "Panel is bound to thread.main, so it can become a Shape value only if Shape is marked `@thread(main)`"],
     ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  const handle = thread.spawn(move () => s.area());\n  return handle.join();\n}",
       'capture "s" of type Shape cannot cross a native thread boundary'],
-    ["trait Drawn on thread.any {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }",
-      "trait Drawn can only be bound to thread.main, found thread.any"],
-    ["trait View on thread.main {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
+    ["@thread(main)\ntrait View {\n  function measure(): i32;\n}\nfunction measureIt(in view: View): i32 {\n  return view.measure();\n}\nfunction main(): i32 { return 0; }",
       'method "View.measure" requires thread.main executor context'],
     // An async method awaited through a trait value runs in its general
     // frame; one the frame cannot take is reported at the method.
     ["trait Loader {\n  async function load(move this, key: i32): i32;\n}\nasync function tick(): i32 { return 1; }\nstruct Disk implements Loader {\n  async function load(move this, key: i32): i32 {\n    if (key > 0) {\n      const value = await tick();\n      return value;\n    }\n    const value = await tick();\n    return value;\n  }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load(1);\n}",
       'error[Z1000]: async method Disk.load is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it stores one binding per name, and "value" is declared twice'],
-    ["trait Panel on thread.main {\n  async function refresh(key: i32): i32;\n}\nclass Screen on thread.main implements Panel {\n  constructor() {}\n  async function refresh(key: i32): i32 { return key + 1; }\n}\nasync function main(): i32 {\n  const panel: Panel = new Screen();\n  return await panel.refresh(1);\n}",
+    ["@thread(main)\ntrait Panel {\n  async function refresh(key: i32): i32;\n}\n@thread(main)\nclass Screen implements Panel {\n  constructor() {}\n  async function refresh(key: i32): i32 { return key + 1; }\n}\nasync function main(): i32 {\n  const panel: Panel = new Screen();\n  return await panel.refresh(1);\n}",
       "error[Z1000]: async method Screen.refresh is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it runs on a bound executor"],
     // A generic trait constraint holds only at its type arguments.
     ["trait Holder<T> {\n  function get(): T;\n}\nstruct Cell<T> implements Holder<T> {\n  value: T;\n  function get(): T { return copy this.value; }\n}\nfunction want<S: Holder<i32>>(in s: S): i32 {\n  return s.get();\n}\nfunction main(): i32 {\n  const cell = Cell<String>({ value: \"x\" });\n  return want(cell);\n}",
@@ -2495,7 +4078,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "instanceof needs the type arguments of Pair, as in Pair<...>"],
     ["trait Other { function name(): i32; }\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Other ? 1 : 0;\n}",
       "instanceof on a Shape value expects a struct or class that implements Shape"],
-    ["class Panel on thread.main implements Shape {\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Panel ? 1 : 0;\n}",
+    ["@thread(main)\nclass Panel implements Shape {\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  return s instanceof Panel ? 1 : 0;\n}",
       "Panel is bound to thread.main and Shape is not, so a Shape value is never one"],
     ["function make(): Shape { return Square({ side: 1 }); }\nfunction main(): i32 { return make() instanceof Square ? 1 : 0; }",
       "instanceof needs a Shape value in storage; bind it to a name first"],
@@ -2504,7 +4087,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction f(in s: Shape): i32 {\n  if (s instanceof Named) return take(s);\n  return 0;\n}\nfunction main(): i32 { return 0; }",
       'cannot move borrowed parameter "s"'],
     ["struct Named implements Shape {\n  name: String;\n  function area(): i32 { return 1; }\n  function grow(inout this, by: i32): void {}\n  function pick<T>(value: T): T { return value; }\n}\nfunction take(n: Named): i32 { return 0; }\nfunction main(): i32 {\n  const s: Shape = Named({ name: \"n\" });\n  if (s instanceof Named) {\n    const n = take(s);\n  }\n  return s.area();\n}",
-      'value "s" may have moved on another control-flow path'],
+      'value "s" may have been moved on another control-flow path'],
     ["function main(): i32 {\n  const s: Shape = Square({ side: 2 });\n  if (s instanceof Square) {\n    const f = () => s.side;\n  }\n  return 0;\n}",
       'a closure cannot capture "s" while instanceof narrows it to Square; capture a copy instead'],
   ]) {
@@ -2515,6 +4098,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(traitCheck.status, 1, traitCheck.stderr);
     assert.ok(traitCheck.stderr.includes(message), `${message}\n${traitCheck.stderr}`);
   }
+  // On a trait, as on any type, `@thread(any)` means it is not pinned.
+  writeFileSync(traitSource, `${traitShape}@thread(any)\ntrait Drawn {\n  function draw(): i32;\n}\nfunction main(): i32 { return 0; }\n`);
+  const unpinnedTrait = spawnSync(driver, ["check", traitSource], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(unpinnedTrait.status, 0, unpinnedTrait.stderr);
   // Trait values run: struct implementors boxed and class implementors held
   // by reference in one array, a trait-typed struct field, generic
   // implementors, `inout this`, `move this`, throwing requirements, and
@@ -2538,12 +4127,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // `instanceof` on a trait value: one vtable compare, constant false for an
   // implementor never converted. The narrowed local reads and mutates the
   // implementor in place; moving it out frees the box; a class is shared;
-  // generic implementors, borrowed parameters, and async frames too.
+  // generic implementors, borrowed parameters, and async frames too, and the
+  // rest of a loop body after a negated check that continues or breaks.
   const traitInstanceProgram = resolve(directory, "trait-instanceof");
   const traitInstanceBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-instanceof/main.zs"),
     traitInstanceProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(traitInstanceBuild.status, 0, traitInstanceBuild.stderr);
-  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\n13\n";
+  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\nloops 12\n13\n";
   const sanitizedTraitInstance = resolve(directory, "trait-instanceof-sanitized");
   const sanitizedTraitInstanceBuild = spawnSync("clang", [
     "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
@@ -2555,6 +4145,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, traitInstanceExpected);
   }
+  // A deinit converts to, checks, and calls through trait values; it was
+  // emitted before the trait runtime, which clang refused.
+  const deinitTraitRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-deinit-trait-values.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(deinitTraitRun.status, 0, deinitTraitRun.stderr);
+  assert.equal(deinitTraitRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "first second\nmade held\ndeinit true true held parting badge\n");
   // Async requirements through trait values: each vtable entry starts the
   // implementor's general frame. Across modules, for a generic implementor
   // and a generic trait, borrowed and `inout` receivers, a consuming struct,
@@ -2600,14 +4198,21 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A closure's signature infers a literal's or a call's type parameters
     // natively; Stage 0 refuses both.
     ["native-closure-generic-inference", "closure! 42 wrapped 40 15\n"],
+    // A call whose expected result settles a type parameter before its
+    // arguments settle the others: functions, methods, generic classes'
+    // methods, and static methods, nested four deep, the caller's type
+    // parameters named like the callee's or not (native specialized the
+    // callee with its type arguments in the order inference found them).
+    ["native-generic-inferred-order", "got 3 20 deep true 8 method 4 static 5 true started 8\n"],
     // A list closed by `)` or `>` takes a trailing comma natively; Stage 0
     // refuses it outside literals, imports, patterns, and enums.
     ["native-trailing-comma", "7 2 7 2 9 3 5 12\n"],
     // A raw function initializes its own `out` parameters (native refused
     // them as possibly uninitialized).
     ["native-raw-out-parameter", "45 22 44\n"],
-    // Raw native expressions: each operand kind, a cstring operand, a void
-    // result, a closure, a method, and a raw operand of an operator.
+    // Raw functions in place of raw expressions: each parameter kind, a
+    // cstring parameter, a void result, a call from a closure and from a
+    // method, and a raw call as the operand of an operator.
     ["native-raw-expression", "45 22 44 114 15 5 2.5 15 24\n"],
     // embed.bytes inside bodies, generic instances included, reads its file
     // relative to its own module (native emitted the call itself as C).
@@ -2615,6 +4220,23 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["native-generic-closure-executor", "2 2 2 3 10 4\n"],
     // A closure lent to a proven non-escaping callback runs on its caller's executor.
     ["native-callback-executor", "3 6 12 4\n"],
+    // A stored function value passed to a borrowed parameter is lent in place by
+    // async functions and methods, methods, constructors, static methods, and
+    // stored async closures, as by a function (native emitted C that took the
+    // address of a fresh reference).
+    ["native-lent-function-values",
+      "4 4 4\n44 44\n44 88 88 44\n32 76 44\n44 44\n12\n120\n"],
+    // A function's own name passed to an `in` parameter is a value the caller
+    // holds for the call (native emitted the bare name, or C that took the
+    // address of a fresh value).
+    ["native-named-function-borrow", "8 7 7 42\n8 8\n8 7\n8 15 8\n8 8\n8\n"],
+    // A closure's function-typed parameter passed on to a named function is
+    // that local, not a module function (native stopped with an internal error).
+    ["native-closure-parameter-function-values", "7 7! 7 7 7 5 9 8 7 1\n"],
+    // A closure's parameters and locals are scoped to it: a sibling closure,
+    // the enclosing function, and module names never type them, nor they
+    // those (native emitted C that called a function value directly).
+    ["native-closure-parameter-shadowing", "2 1 10 8 outer\n4 6 30 30 4\n6 p 16 s\n"],
   ];
   for (const [fixture, expected] of declarationCases) {
     const declarationProgram = resolve(directory, fixture);
@@ -2712,7 +4334,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     [`${comptimeHeader}function main(): i32 {\n  const quick = true;\n  if comptime (quick) { return 1; }\n  return 0;\n}`,
       ':4:16: error[Z0620]: `if comptime` needs a condition known at compile time, and "quick" is a local value'],
     [`${comptimeHeader}function pick(): boolean { return true; }\nfunction main(): i32 {\n  if comptime (build.release && pick()) { return 1; }\n  return 0;\n}`,
-      ":4:37: error[Z0620]: `if comptime` needs a condition known at compile time, and this part is not: the condition may use only build facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses"],
+      ":4:37: error[Z0620]: `if comptime` needs a condition known at compile time, and this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses"],
     [`${comptimeHeader}function main(): i32 {\n  if comptime (false) {\n    const x: i32 = "s";\n  }\n  return 0;\n}`,
       ":4:20: error: expected i32, found String"],
     [`${comptimeHeader}function main(): i32 {\n  const n = 2;\n  if comptime (build.release) { return 1; } else if (n > 1) { return 2; }\n  return 0;\n}`,
@@ -2735,6 +4357,229 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(comptimeCheck.status, 1, comptimeCheck.stderr);
     assert.ok(comptimeCheck.stderr.includes(`${comptimeSource}${expected}`), comptimeCheck.stderr);
   });
+  // An intrinsic std module is imported in its one shape, by the names it
+  // exports, as in Stage 0; std/channel also exports the native OneshotSender.
+  const standardImports: [string, string][] = [
+    ['import { Bogus } from "std/channel";',
+      ':1:10: error[Z0501]: std/channel has no export "Bogus"; it exports `Channel`, `Sender`, `Receiver`, `SyncSender`, `SyncReceiver`, `OneshotSender`, and `ChannelClosed`'],
+    ['import { sleep, timer } from "std/time";', ':1:17: error[Z0501]: std/time has no export "timer"; it exports `sleep` and `delay`'],
+    ['import { future } from "std";', ':1:10: error[Z0501]: std has no export "future"; it exports `console`'],
+    ['import time from "std/time";', ':1:1: error[Z0501]: std/time requires a selective import: `import { sleep } from "std/time";`'],
+    ['import logging from "std";', ':1:1: error[Z0501]: the std facade requires a selective import: `import { console } from "std";`'],
+    ['import { readText } from "std/fs";', ':1:1: error[Z0501]: std/fs is a default module import: `import fs from "std/fs";`'],
+    ['import future from "std/future";', ':1:1: error[Z0501]: unknown standard module "std/future"'],
+  ];
+  standardImports.forEach(([source, expected], position) => {
+    const importSource = resolve(directory, `standard-import-${position}.zs`);
+    writeFileSync(importSource, `${source}\nfunction main(): i32 { return 0; }\n`);
+    const importCheck = spawnSync(driver, ["check", importSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(importCheck.status, 1, importCheck.stderr);
+    assert.ok(importCheck.stderr.includes(`${importSource}${expected}`), importCheck.stderr);
+  });
+  const goodImports = resolve(directory, "standard-imports.zs");
+  writeFileSync(goodImports, [
+    'import { Channel, OneshotSender, Sender as Producer } from "std/channel";',
+    'import { console as logging } from "std";',
+    'import { Map, Set } from "std/collections";',
+    'import { scheduler, TaskScope } from "std/async";',
+    'import fs from "std/fs";',
+    'import io from "std/io";',
+    'import json from "std/json";',
+    "function main(): i32 { return 0; }",
+    "",
+  ].join("\n"));
+  const goodImportsCheck = spawnSync(driver, ["check", goodImports], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(goodImportsCheck.status, 0, goodImportsCheck.stderr);
+  // The facade's console is std/console's, under any local name.
+  const facade = resolve(directory, "standard-facade.zs");
+  writeFileSync(facade, [
+    'import { console as logging } from "std";',
+    "function main(): i32 {",
+    '  logging.log("facade");',
+    "  logging.log(`${4 + 3}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const facadeRun = spawnSync(driver, ["run", facade], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(facadeRun.status, 0, facadeRun.stderr);
+  assert.equal(facadeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "facade\n7\n");
+  // Re-exports (native only): `export { name as alias } from "module";`
+  // passes another module's declaration through as itself, by selective
+  // import, namespace, chain, and package entry, and binds nothing where it
+  // is written.
+  const reexportRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-reexports/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(reexportRun.status, 0, reexportRun.stderr);
+  assert.equal(reexportRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "area 12 sum 7 limit 7\ntally 12\npoints 1 code 3 facade 7\nnamespace 30 7 1 2\n");
+  const reexportPackage = resolve(directory, "reexport-shelf");
+  const reexportProject = resolve(directory, "reexport-project");
+  mkdirSync(resolve(reexportPackage, "src"), { recursive: true });
+  mkdirSync(reexportProject, { recursive: true });
+  writeFileSync(resolve(reexportPackage, "src/parts.zs"), [
+    "export struct Part { size: i32; }",
+    "export function partCount(): i32 { return 3; }",
+    "internal function secret(): i32 { return 9; }",
+    "",
+  ].join("\n"));
+  // The entry re-exports a file the package does not expose as a subpath.
+  writeFileSync(resolve(reexportPackage, "src/shelf.zs"), 'export { Part, partCount as count } from "./parts.zs";\n');
+  writeFileSync(resolve(reexportPackage, "src/leak.zs"), 'export { secret } from "./parts.zs";\n');
+  writeFileSync(resolve(reexportPackage, "z.json"), `${JSON.stringify({
+    package: { name: "shelf", version: "0.1.0" },
+    library: { entry: "src/shelf.zs", exports: { "./leak": "src/leak.zs" } },
+  }, null, 2)}\n`);
+  writeFileSync(resolve(reexportProject, "main.zs"), [
+    'import console from "std/console";',
+    'import { Part, count } from "shelf";',
+    'import shelf from "shelf";',
+    "function main(): i32 {",
+    "  const part: shelf.Part = Part({ size: 4 });",
+    "  console.log(`${part.size + count()} ${shelf.count()}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(reexportProject, "z.json"), `${JSON.stringify({
+    dependencies: { shelf: { path: "../reexport-shelf" } },
+    target: { name: "reexport-project", entry: "main.zs" },
+  }, null, 2)}\n`);
+  const reexportPackageRun = spawnSync(driver, ["run", reexportProject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(reexportPackageRun.status, 0, reexportPackageRun.stderr);
+  assert.equal(reexportPackageRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "7 3\n");
+  // A re-export publishes its name, so an internal declaration cannot pass.
+  writeFileSync(resolve(reexportProject, "main.zs"), 'import { secret } from "shelf/leak";\nfunction main(): i32 { return secret(); }\n');
+  const reexportInternal = spawnSync(driver, ["check", reexportProject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(reexportInternal.status, 1, reexportInternal.stderr);
+  assert.ok(reexportInternal.stderr.includes(
+    "leak.zs:1:10: error: declaration secret is internal to its package and cannot be re-exported",
+  ), reexportInternal.stderr);
+  writeFileSync(resolve(directory, "reexport-origin.zs"), "export function area(): i32 { return 1; }\n");
+  writeFileSync(resolve(directory, "reexport-loop-a.zs"), 'export { thing } from "./reexport-loop-b.zs";\n');
+  writeFileSync(resolve(directory, "reexport-loop-b.zs"), 'export { thing } from "./reexport-loop-a.zs";\n');
+  const reexportMain = "function main(): i32 { return 0; }";
+  const reexportErrors: [string, string][] = [
+    [`export { nope } from "./reexport-origin.zs";\n${reexportMain}`,
+      ":1:10: error: module ./reexport-origin.zs has no export nope"],
+    [`export { area } from "./reexport-origin.zs";\nexport { area } from "./reexport-origin.zs";\n${reexportMain}`,
+      ":2:10: error: duplicate re-export area"],
+    [`export { area } from "./reexport-origin.zs";\nfunction area(): i32 { return 3; }\n${reexportMain}`,
+      ":1:10: error: re-export area conflicts with this module's declaration area"],
+    ['export { area } from "./reexport-origin.zs";\nfunction main(): i32 { return area(); }',
+      ":2:31: error: unknown name area"],
+    [`export { thread } from "std/thread";\n${reexportMain}`,
+      ":1:1: error: re-exports name a Z source module; std/thread is a standard module"],
+    [`export { puts } from "stdio.h";\n${reexportMain}`,
+      ":1:1: error: re-exports name a Z source module; stdio.h is not one"],
+    [`export {} from "./reexport-origin.zs";\n${reexportMain}`,
+      ":1:9: error: a re-export requires at least one name"],
+    [`export { area };\n${reexportMain}`,
+      ':1:16: error: a re-export names its module: `export { name } from "./module.zs";`'],
+  ];
+  reexportErrors.forEach(([source, expected], position) => {
+    const reexportSource = resolve(directory, `reexport-error-${position}.zs`);
+    writeFileSync(reexportSource, `${source}\n`);
+    const reexportCheck = spawnSync(driver, ["check", reexportSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(reexportCheck.status, 1, reexportCheck.stderr);
+    assert.ok(reexportCheck.stderr.includes(`${reexportSource}${expected}`), reexportCheck.stderr);
+  });
+  const reexportCycleSource = resolve(directory, "reexport-cycle.zs");
+  writeFileSync(reexportCycleSource, `import { thing } from "./reexport-loop-a.zs";\n${reexportMain}\n`);
+  const reexportCycle = spawnSync(driver, ["check", reexportCycleSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(reexportCycle.status, 1, reexportCycle.stderr);
+  assert.match(reexportCycle.stderr, /circular Z module import through .*reexport-loop-a\.zs/);
+  // std/target (native only). Target facts decide an `if comptime` when the
+  // module loads, so its dead branch is parsed but never checked, and its
+  // text never reaches the C; a build fact the target leaves open is checked
+  // and folded as before.
+  const targetOs = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+  const targetArch = process.arch === "arm64" ? "arm64" : "x64";
+  for (const mode of ["debug", "release"]) {
+    const targetProgram = resolve(directory, `target-facts-${mode}`);
+    const targetArguments = ["build", resolve(projectRoot, "tests/fixtures/native-target-facts/main.zs"), targetProgram];
+    if (mode === "release") targetArguments.push("--release");
+    const targetBuild = spawnSync(driver, targetArguments, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(targetBuild.status, 0, targetBuild.stderr);
+    const targetC = readFileSync(`${targetProgram}.c`, "utf8");
+    const deadBranch = targetOs === "windows" ? "unix-branch" : "windows-branch";
+    for (const absent of [deadBranch, "windowsArmOnly", "neverDeclared"]) {
+      assert.ok(!targetC.includes(absent), `target facts ${mode} emitted ${absent}`);
+    }
+    const targetRun = spawnSync(targetProgram, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(targetRun.status, 0, targetRun.stderr);
+    const openLine = targetOs !== "windows" || mode === "release" ? "open-or-decided\n" : "";
+    const hostBranch = targetOs === "windows" ? "windows-branch" : "unix-branch";
+    assert.equal(targetRun.stdout,
+      `${openLine}${targetOs} ${targetArch}\nhost ${hostBranch}\nunix ${targetOs !== "windows"} next 2\n`);
+  }
+  // A condition that target facts decide is still held to the condition
+  // rules, and its names must exist; std/target exports only `target`, whose
+  // facts are read by name. `target.windows && target.macos` is false on
+  // every platform.
+  const targetHeader = "import { target } from \"std/target\";\n";
+  const neverTarget = "target.windows && target.macos";
+  const targetErrors: [string, string][] = [
+    [`${targetHeader}function main(): i32 {\n  if comptime (${neverTarget} && target.linxu) { return 1; }\n  return 0;\n}`,
+      ':3:57: error[Z0501]: std/target has no fact "linxu"; it provides `target.macos`, `target.linux`, `target.windows`, `target.arm64`, and `target.x64`'],
+    [`${targetHeader}function main(): i32 {\n  const linux = target.linxu;\n  return 0;\n}`,
+      ':3:24: error[Z0501]: std/target has no fact "linxu"'],
+    [`${targetHeader}function pick(): boolean { return true; }\nfunction main(): i32 {\n  if comptime (${neverTarget} && pick()) { return 1; }\n  return 0;\n}`,
+      ":4:54: error[Z0620]: `if comptime` needs a condition known at compile time, and this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses"],
+    [`${targetHeader}function main(): i32 {\n  if comptime (${neverTarget} && missing) { return 1; }\n  return 0;\n}`,
+      ":3:50: error: unknown name missing"],
+    [`${targetHeader}function main(): i32 {\n  const t = target;\n  return 0;\n}`,
+      ":3:13: error[Z0501]: `target` from std/target is not a value; read one of its facts, such as `target.linux`"],
+    ["import { os } from \"std/target\";\nfunction main(): i32 { return 0; }",
+      ':1:10: error[Z0501]: std/target has no export "os"; it exports `target`'],
+    ["import target from \"std/target\";\nfunction main(): i32 { return 0; }",
+      ':1:1: error[Z0501]: std/target requires a selective import: `import { target } from "std/target";`'],
+  ];
+  targetErrors.forEach(([source, expected], position) => {
+    const targetSource = resolve(directory, `target-error-${position}.zs`);
+    writeFileSync(targetSource, `${source}\n`);
+    const targetCheck = spawnSync(driver, ["check", targetSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(targetCheck.status, 1, targetCheck.stderr);
+    assert.ok(targetCheck.stderr.includes(`${targetSource}${expected}`), targetCheck.stderr);
+  });
+  // `@if` at module level (native only) keeps one platform's imports and
+  // declarations when the module loads; the other platforms' files are never
+  // loaded, and declarations dead everywhere name a missing file and header.
+  const moduleProgram = resolve(directory, "module-comptime");
+  const moduleBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-module-comptime/main.zs"), moduleProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(moduleBuild.status, 0, moduleBuild.stderr);
+  assert.match(moduleBuild.stdout, /compiled 3 Z modules/);
+  const moduleC = readFileSync(`${moduleProgram}.c`, "utf8");
+  const hostFiles: Record<string, string> = { macos: "mac", linux: "linux", windows: "windows" };
+  const hostClasses = { macos: "MacHost", linux: "LinuxHost", windows: "WindowsHost" };
+  for (const [os, name] of Object.entries(hostClasses)) {
+    assert.equal(moduleC.includes(name), os === targetOs, `module comptime emitted ${name}: ${os === targetOs}`);
+  }
+  assert.ok(!moduleC.includes("neverDeclared"), "module comptime emitted the dead block");
+  const moduleRun = spawnSync(moduleProgram, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(moduleRun.status, 0, moduleRun.stderr);
+  const separator = targetOs === "windows" ? "\\" : "/";
+  assert.equal(moduleRun.stdout, `host on ${hostFiles[targetOs]}\nseparator ${separator} arch ${targetArch} chained 7\n`);
+  // An `@if` condition is decided before imports resolve, so it reads only
+  // target facts, literals, and this module's constants declared before it.
+  const moduleMain = "function main(): i32 { return 0; }";
+  const moduleErrors: [string, string][] = [
+    [`${targetHeader}if (target.linux) {\n  const A: i32 = 1;\n}\n${moduleMain}`,
+      ":2:1: error: module scope holds declarations, not statements: choose declarations with `@if(...)`, or move a run-time `if` into a function"],
+    [`${targetHeader}import { UNIX } from "./target-facts-platform.zs";\n@if(UNIX)\nconst A: i32 = 1;\n${moduleMain}`,
+      ":3:5: error[Z0620]: `@if` is decided when the module loads, and this condition is not known then"],
+    [`${targetHeader}@if(LATER)\nconst A: i32 = 1;\n@if(true)\nconst LATER: boolean = true;\n${moduleMain}`,
+      ":2:5: error: unknown name LATER"],
+  ];
+  writeFileSync(resolve(directory, "target-facts-platform.zs"), "export const UNIX: boolean = true;\n");
+  moduleErrors.forEach(([source, expected], position) => {
+    const moduleSource = resolve(directory, `module-comptime-error-${position}.zs`);
+    writeFileSync(moduleSource, `${source}\n`);
+    const moduleCheck = spawnSync(driver, ["check", moduleSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(moduleCheck.status, 1, moduleCheck.stderr);
+    assert.ok(moduleCheck.stderr.includes(`${moduleSource}${expected}`), moduleCheck.stderr);
+  });
   // A syntax error inside an expression is reported at the bad token, as in
   // Stage 0 (native reported Z1000 at the expression's start).
   const expressionSyntaxErrors: [string, string][] = [
@@ -2752,8 +4597,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // cstring is already a borrowed C string, so a parameter cannot add a
   // capability to it (native accepted one and passed a pointer to it).
   const cstringCapabilityErrors: [string, string][] = [
-    ["function label(in text: cstring): i32 = raw c {\n  return text[0] == 0;\n}\nfunction main(): i32 { return 0; }",
-      ":1:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
+    ["@raw(c)\nfunction label(in text: cstring): i32 {\n  return text[0] == 0;\n}\nfunction main(): i32 { return 0; }",
+      ":2:19: error: cstring already represents a borrowed C string; it cannot use in, inout, or out"],
     ["function main(): i32 {\n  const f = (inout text: cstring): i32 => 0;\n  return 0;\n}",
       ":2:20: error: cstring already represents a borrowed C string; it cannot use in or inout"],
   ];
@@ -2784,18 +4629,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // A callback inherits its caller's executor only when the callee provably
   // runs it during the call; a kept callback, a nested closure, or a caller
   // without proof gains nothing.
-  const callbackExecutorPrelude = "import { thread } from \"std/thread\";\nclass Box on thread.main {\n  value: i32;\n"
+  const callbackExecutorPrelude = "import { thread } from \"std/thread\";\n@thread(main)\nclass Box {\n  value: i32;\n"
     + "  function get(): i32 { return this.value; }\n}\nfunction measure(in run: () => i32): i32 { return run(); }\n";
   const callbackExecutorErrors: [string, string][] = [
-    ["function keep(in run: () => i32): () => i32 { return run; }\nfunction main(): i32 on thread.main {\n"
+    ["function keep(in run: () => i32): () => i32 { return run; }\n@thread(main)\nfunction main(): i32 {\n"
       + "  const box = new Box({ value: 3 });\n  const kept = keep(move (): i32 => box.get());\n  return kept();\n}",
-      ':10:44: error[Z0711]: method "Box.get" requires thread.main executor context'],
-    ["function main(): i32 on thread.main {\n  const box = new Box({ value: 3 });\n  return measure(move (): i32 => {\n"
+      ':12:44: error[Z0711]: method "Box.get" requires thread.main executor context'],
+    ["@thread(main)\nfunction main(): i32 {\n  const box = new Box({ value: 3 });\n  return measure(move (): i32 => {\n"
       + "    const later = move (): i32 => box.get();\n    return later();\n  });\n}",
-      ':10:42: error[Z0711]: method "Box.get" requires thread.main executor context'],
+      ':12:42: error[Z0711]: method "Box.get" requires thread.main executor context'],
     ["function helper(in box: Box): i32 {\n  return measure(move (): i32 => box.get());\n}\n"
-      + "function main(): i32 on thread.main {\n  const box = new Box({ value: 3 });\n  return helper(box);\n}",
-      ':8:41: error[Z0711]: method "Box.get" requires thread.main executor context'],
+      + "@thread(main)\nfunction main(): i32 {\n  const box = new Box({ value: 3 });\n  return helper(box);\n}",
+      ':9:41: error[Z0711]: method "Box.get" requires thread.main executor context'],
   ];
   callbackExecutorErrors.forEach(([source, expected], position) => {
     const callbackSource = resolve(directory, `callback-executor-error-${position}.zs`);
@@ -2804,35 +4649,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(check.status, 1, check.stderr);
     assert.ok(check.stderr.includes(`${callbackSource}${expected}`), check.stderr);
   });
-  // A raw native expression follows Stage 0's raw boundary rules, with its
-  // codes; `raw cpp` source makes the program C++.
-  const rawExpressionErrors: [string, string][] = [
-    ["async function work(): i32 {\n  return raw c using (): i32 { return 1; };\n}\nfunction main(): i32 { return 0; }",
-      ":2:10: error[Z0820]: raw native expressions are not executable in async functions in the first tier"],
-    ["function main(): i32 {\n  const a: i32 = 1;\n  return raw c using (in a, in a): i32 { return 0; };\n}",
-      ':3:32: error[Z0820]: duplicate raw operand "a"'],
-    ["function main(): i32 {\n  let x;\n  const r = raw c using (out x): i32 { return 0; };\n  return r;\n}",
-      ':3:30: error[Z0821]: raw operand "x" requires an explicit type'],
-    ["function main(): i32 {\n  const s = \"text\";\n  return raw c using (in s): i32 { return 0; };\n}",
-      ':3:26: error[Z0821]: type "String" cannot cross a raw native boundary in the first tier'],
-    ["function main(): i32 {\n  let s: cstring = \"a\";\n  return raw c using (inout s): i32 { return 0; };\n}",
-      ":3:29: error[Z0821]: cstring is already a borrowed native string and only supports `in` at a raw boundary"],
-    ["function main(): i32 {\n  let a: i32;\n  return raw c using (in a): i32 { return 0; };\n}",
-      ':3:26: error[Z0303]: in raw operand "a" must be initialized before the native call'],
-    ["function main(): i32 {\n  const a: i32 = 1;\n  return raw c using (inout a): i32 { return 0; };\n}",
-      ':3:29: error[Z0301]: inout raw operand "a" requires a mutable let binding'],
-  ];
-  rawExpressionErrors.forEach(([source, expected], position) => {
-    const rawSource = resolve(directory, `raw-expression-error-${position}.zs`);
-    writeFileSync(rawSource, `${source}\n`);
-    const check = spawnSync(driver, ["check", rawSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
-    assert.equal(check.status, 1, check.stderr);
-    assert.ok(check.stderr.includes(`${rawSource}${expected}`), check.stderr);
-  });
-  const rawCpp = resolve(directory, "raw-cpp-expression.zs");
-  writeFileSync(rawCpp, "import console from \"std/console\";\nfunction main(): i32 {\n  const width: i32 = 3;\n"
-    + "  const doubled = raw cpp using (in width): i32 {\n    return static_cast<int32_t>(*width * 2);\n  };\n"
-    + "  console.log(`${doubled}`);\n  return 0;\n}\n");
+  // A `@raw(cpp)` function makes the program C++.
+  const rawCpp = resolve(directory, "raw-cpp-function.zs");
+  writeFileSync(rawCpp, "import console from \"std/console\";\n@raw(cpp)\nfunction doubled(in width: i32): i32 {\n"
+    + "  return static_cast<int32_t>(*width * 2);\n}\nfunction main(): i32 {\n  const width: i32 = 3;\n"
+    + "  console.log(`${doubled(in width)}`);\n  return 0;\n}\n");
   const rawCppRun = spawnSync(driver, ["run", rawCpp], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(rawCppRun.status, 0, rawCppRun.stderr);
   assert.match(rawCppRun.stdout, /^6$/m);
@@ -2896,6 +4717,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "try requires an enclosing throwing function"],
     ["async function size(in text: String = \"four\"): usize { return text.byteLength; }\nasync function main(): i32 {\n  const n = await size();\n  return 0;\n}",
       "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; pass parameter 1 of size"],
+    // A function's own name, or one that cannot fail lent where one that may is
+    // expected, is a fresh value too (native emitted C that did not compile).
+    ["function eight(): i32 { return 8; }\nasync function lent(in run: () => i32): i32 { return run(); }\nasync function main(): i32 {\n  return await lent(eight);\n}",
+      "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; bind this function value to a const"],
+    ["enum Problem { bad }\nasync function lent(in run: () => i32 throws Problem): i32 { return 0; }\nasync function main(): i32 {\n  const run: () => i32 = () => 8;\n  return await lent(run);\n}",
+      "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; bind this function value to a const"],
     // A bare object literal needs an expected type that is one value struct
     // without a constructor, and is checked as that struct's construction.
     ["struct Options { animate: boolean = false; }\nfunction main(): i32 {\n  const options = { animate: true };\n  return 0;\n}",
@@ -2921,7 +4748,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(defaultsCheck.stderr.includes(message), `${message}\n${defaultsCheck.stderr}`);
   }
   // A closure literal in an optional callback field takes the field's
-  // function type, including `on thread.main` and parameter types.
+  // function type, including `@thread(main)` and parameter types.
   const optionalMainRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-main-closure.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -2960,7 +4787,35 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(closureOwnersRun.status, 0, closureOwnersRun.stderr);
   assert.equal(closureOwnersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
-    "handled first 21\nhandled first 21\nhandler 42 42\nnamed ab 2\nnamed abc1 4\nnamer 2 4\ncollector 1 2\ntally 2\nshown 1 2\nshown 1 2\nloaded alpha\nfailed: loaded needs a name\n");
+    "handled first 21\nhandled first 21\nhandler 42 42\nnamed ab 2\nnamed abc1 6\nnamer 2 6\ncollector 1 2\ntally 2\nshown 1 2\nshown 1 2\nloaded alpha\nfailed: loaded needs a name\n");
+  // A closure in an async function or a generator owns its locals, not the
+  // frame around it: an unused oneshot send or fallible call result that
+  // owns its payload builds without a live flag and is released once. Stage
+  // 0 has no oneshot channel.
+  const frameClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-frame-closure-unused-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(frameClosureRun.status, 0, frameClosureRun.stderr);
+  assert.equal(frameClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "released generator closure\ngenerated 1\nreleased async closure\nanswers 42 7\n");
+  // Such a closure's locals may share names with the frame's, another
+  // closure's, or a nested closure's. The frame holds none of them.
+  const closureNamesFixture = resolve(projectRoot, "tests/fixtures/native-frame-closure-local-names.zs");
+  const closureNamesRun = spawnSync(driver, ["run", closureNamesFixture], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closureNamesRun.status, 0, closureNamesRun.stderr);
+  assert.equal(closureNamesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released spare", "released generator closure", "generated 1", "in generator", "released generator",
+    "in nested closure", "released nested closure", "in outer closure", "released outer closure",
+    "released inner", "released second closure", "in frame", "released frame", "answer 42", "",
+  ].join("\n"));
+  const closureNamesEmitted = spawnSync(driver, ["emit", closureNamesFixture], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(closureNamesEmitted.status, 0, closureNamesEmitted.stderr);
+  assert.match(closureNamesEmitted.stdout, /_z_binding_note;/);
+  assert.doesNotMatch(closureNamesEmitted.stdout, /_z_binding_(inner|spare|sent)\b/);
   // `async scope` as a value: Stage 0 is frozen and does not parse it.
   const scopeValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-values.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -3159,6 +5014,63 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       assert.match(result.stderr, /optional-lend-reject\.zs:\d+:\d+:/, body);
       assert.doesNotMatch(result.stderr, /internal compiler error/, body);
     }
+  }
+  // `??` gives the left side's payload, or its fallback only when there is
+  // none. Stage 0 does not parse it, so the native output is recorded.
+  const fallbackRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-nullish-fallback.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(fallbackRun.status, 0, fallbackRun.stderr);
+  assert.equal(fallbackRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "port 8080 3000", "kept 3000", "lookup 443 80", "nick ada anon 3", "stored spare",
+    "fallback ran for owned", "owned! made true", "took spare part", "tried loaded true unloaded",
+    "chain second last", "numbers 3000",
+    "label main none", "nickname acct anon", "session port 7 80", "account main guest unnamed",
+    "badge pinned fallback", "local local local", "fallback ran for fresh", "issued issued fresh",
+    "chain pinned", "released unused", "card carded", "clicked", "noop", "watch fallback",
+    "unwatched pinned", "sent true true", "released carded", "released fresh", "released issued",
+    "released local", "released fallback", "released pinned", "",
+  ].join("\n"));
+  // It does not mix with `||` or `&&` unparenthesized, its fallback has the
+  // payload's type, a lent result's fallback outlives it, and the owner of a
+  // lent result cannot change while the result is live.
+  const fallbackProgram = (body: string) => `
+    function made(present: boolean): Option<String> {
+      if (present) return Option.some("made");
+      return Option<String>.none;
+    }
+    function name(): String { return \`n \${1}\`; }
+    function parse(): i32 throws String { return 4; }
+    function main(): i32 throws String {
+      ${body}
+      return 0;
+    }
+  `;
+  const fallbackRejects: [string, RegExp][] = [
+    ["const number: Option<i32> = Option.none; const c = number ?? 1 || true;",
+      /`\?\?` cannot be mixed with `\|\|` or `&&` without parentheses; parenthesize one side of `\|\|`/],
+    ["const flag: Option<boolean> = Option.none; const c = true && flag ?? false;",
+      /`\?\?` cannot be mixed with `\|\|` or `&&` without parentheses; parenthesize one side of `\?\?`/],
+    ["const number: Option<i32> = Option.none; const c = number ?? \"nope\";", /expected i32, found String/],
+    ["const n = 3; const c = n ?? 4;",
+      /`\?\?` needs an Option or a nullable Objective-C reference on its left, found i32/],
+    ["const nick: Option<String> = Option.none; const shown = nick ?? name();",
+      /error\[Z0206\]: `\?\?` lends a stored payload here, so its fallback must outlive the result/],
+    ["let nick: Option<String> = Option.some(\"ada\"); const shown = nick ?? \"anon\"; nick = Option<String>.none; const n = shown.byteLength;",
+      /cannot mutate "nick" while view "shown" is live/],
+    ["const nick: Option<String> = Option.some(\"ada\"); const shown = nick ?? \"anon\"; const taken = made(false) ?? shown;",
+      /`\?\?` takes the payload its left side made, so its fallback must be an owned String too, found view String/],
+    ["const number: Option<i32> = Option.none; const c = number ?? try parse();",
+      /error\[Z1000\]: a `\?\?` fallback with `try`, `await`, `task`, or a value-producing block is not executable/],
+  ];
+  const fallbackReject = resolve(directory, "nullish-reject.zs");
+  for (const [body, message] of fallbackRejects) {
+    writeFileSync(fallbackReject, fallbackProgram(body));
+    const result = spawnSync(driver, ["check", fallbackReject], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, body);
+    assert.match(result.stderr, /nullish-reject\.zs:\d+:\d+:/, body);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, body);
   }
   // A view that a method returns is tied to its receiver, and a function's
   // own view results may be returned where their owner outlives the call.
@@ -3365,16 +5277,136 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(directCallbackRun.status, 0, directCallbackRun.stderr);
+  // A C callback with a context receives opaque handles as borrowed views,
+  // enums, and its context anywhere, including through a typedef such as
+  // GLib's gpointer; the adapter takes the header's exact signature.
+  const callbackArgumentsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(callbackArgumentsRun.status, 0, callbackArgumentsRun.stderr);
+  assert.equal(callbackArgumentsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "42 1 208 1020 -2 24\n");
+  // A `_Nonnull` handle needs no check in Z; NULL from C stops the program
+  // before the closure runs.
+  const nonNullRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-nonnull.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.notEqual(nonNullRun.status, 0, nonNullRun.stderr);
+  assert.equal(nonNullRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "18\n");
+  assert.match(nonNullRun.stderr, /Z runtime error: a C callback received NULL for a non-null handle/);
+  // A nullable opaque pointer takes a borrowed handle or null; a callback's
+  // type line makes a handle non-null or states a signature the header
+  // erases, as GCallback does; a release may take more than its context, as
+  // GClosureNotify does.
+  const typeLinesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-type-lines.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(typeLinesRun.status, 0, typeLinesRun.stderr);
+  assert.equal(typeLinesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "52 151\n42\n8 9 1 2\n");
+  const typeLineTrapRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-type-line-trap.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.notEqual(typeLineTrapRun.status, 0, typeLineTrapRun.stderr);
+  assert.equal(typeLineTrapRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "40\n");
+  assert.match(typeLineTrapRun.stderr, /Z runtime error: a C callback received NULL for a non-null handle/);
+  const typeLineProject = resolve(directory, "type-line-errors");
+  mkdirSync(typeLineProject);
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-c-callback-type-lines.h"), resolve(typeLineProject, "native-c-callback-type-lines.h"));
+  writeFileSync(resolve(typeLineProject, "main.zs"), 'import native from "./native-c-callback-type-lines.h";\nfunction main(): i32 { return 0; }\n');
+  const connect = (facts: string) => `export function z_tl_connect(in instance: _, move handler: _, data: _, notify: _): _ {\n    callback handler { context data; deinit notify; thread caller; invoked repeatedly; ${facts} }\n  }`;
+  const visit = (line: string) => `export function z_tl_visit(in visit: _, data: _, pass_null: _): _ {\n    callback visit { context data; invoked once; ${line} }\n  }`;
+  for (const [declaration, message] of [
+    [connect(""), /error: callback "handler" on "z_tl_connect" erases its signature; state it with `type \(\.\.\.\) => \.\.\.;` in the callback block/],
+    [connect("type (in button: _, data: _) => z_tl_boolean;"), /error: the callback type for "[^"]+" must name the type of "button", because the header erases its signature/],
+    [connect("type (button: Unknown, data: _) => z_tl_boolean;"), /error: callback type "Unknown" is not a scalar, enum, text, or handle type this module's declarations use/],
+    [visit("type (in item: _) => _;"), /error: the callback type lists 1 parameters; the header's "[^"]+" takes 2/],
+    [visit("type (in item: _, data: _ | null) => _;"), /error: only a handle callback parameter can be `_ \| null`, found "data"/],
+  ] as const) {
+    writeFileSync(resolve(typeLineProject, "native-c-callback-type-lines.h.zd"),
+      `declare module "native-c-callback-type-lines.h" {\n  export function z_tl_button_get(): _ { borrowed; }\n  ${declaration}\n}\n`);
+    const result = spawnSync(driver, ["check", resolve(typeLineProject, "main.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${declaration}: ${result.stderr}`);
+    assert.match(result.stderr, message, declaration);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, declaration);
+  }
+  // Declarations of one C function chosen by a string argument, as GObject
+  // signals: the literal picks the instance and handler types.
+  const signalRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-signal-overloads.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(signalRun.status, 0, signalRun.stderr);
+  assert.equal(signalRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "14 23 2\n");
+  const signalProject = resolve(directory, "signal-overload-errors");
+  mkdirSync(signalProject);
+  const signalHeader = "native-c-callback-signal-overloads.h";
+  copyFileSync(resolve(projectRoot, `tests/fixtures/${signalHeader}`), resolve(signalProject, signalHeader));
+  const signalDeclarations = readFileSync(resolve(projectRoot, `tests/fixtures/${signalHeader}.zd`), "utf8");
+  for (const [declarations, call, message] of [
+    [signalDeclarations, 'native.z_so_signal_connect(button, "destroy", move (b) => {}, 0);',
+      /main\.zs:4:\d+: error\[Z0803\]: a call to "z_so_signal_connect" chooses its declaration by a string literal: one of "clicked", "close-request"/],
+    [signalDeclarations, 'const name = "clicked";\n  native.z_so_signal_connect(button, name, move (b) => {}, 0);',
+      /error\[Z0803\]: a call to "z_so_signal_connect" chooses its declaration by a string literal/],
+    [signalDeclarations, 'native.z_so_signal_connect(native.z_so_window(), "clicked", move (b) => {}, 0);',
+      /error: expected native\.ZSoButton, found view native\.ZSoWindow/],
+    [signalDeclarations.replace('"close-request"', '"clicked"'), "native.z_so_emit_clicked();",
+      /error: two declarations of "z_so_signal_connect" take "clicked" for "detailed_signal"/],
+    [signalDeclarations.replace('detailed_signal: "close-request"', "detailed_signal: _"), "native.z_so_emit_clicked();",
+      /error: declarations of "z_so_signal_connect" must choose by the same string-literal parameter/],
+    [signalDeclarations.replace("in button: _): _;", "in button: ZSoWindow): _;"), "native.z_so_emit_clicked();",
+      /error: handle-typed parameter "button" requires a C void \* parameter, found ZSoButton \*/],
+    [signalDeclarations.replace("flags: _): _ {", 'flags: "x"): _ {'), "native.z_so_emit_clicked();",
+      /error: string-literal parameter "flags" requires C text, found int32_t/],
+  ] as const) {
+    writeFileSync(resolve(signalProject, `${signalHeader}.zd`), declarations);
+    writeFileSync(resolve(signalProject, "main.zs"),
+      `import native from "./${signalHeader}";\nfunction main(): i32 {\n  const button = native.z_so_button();\n  ${call}\n  return 0;\n}\n`);
+    const result = spawnSync(driver, ["check", resolve(signalProject, "main.zs")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${call}: ${result.stderr}`);
+    assert.match(result.stderr, message, call);
+    assert.doesNotMatch(result.stderr, /internal compiler error/, call);
+  }
+  // The borrowed handle lives for one invocation: it cannot be stored or
+  // captured by an escaping closure.
+  const callbackArgumentsHeader = resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.h");
+  const callbackEscape = resolve(directory, "callback-escape.zs");
+  for (const [body, message] of [
+    ["let saved: native.ZCbThing | null = null;\n  native.z_cb_visit((thing) => { saved = thing; });",
+      /error: a borrowed native resource cannot escape into owned storage or an owned value result/],
+    ["native.z_cb_visit((thing) => {\n    native.z_cb_watch(move (other) => { if (thing != null) return native.z_cb_thing_value(thing); return 0; });\n  });",
+      /error: borrowed native resource "thing" cannot escape into a closure/],
+  ] as const) {
+    writeFileSync(callbackEscape, `import native from "${callbackArgumentsHeader}";\nfunction main(): i32 {\n  ${body}\n  return 0;\n}\n`);
+    const result = spawnSync(driver, ["check", callbackEscape], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, body);
+    assert.match(result.stderr, /callback-escape\.zs:\d+:\d+:/, body);
+  }
   // An Objective-C method's callback is a block, which carries its own
   // captured state: its `.zd` contract names no context parameter.
   if (process.platform === "darwin") {
     for (const [fixture, expected] of [
+      // NSData.copy borrows an Array<u8> (stored, `in`, a field) and a fixed
+      // byte array as its Slice<u8>; native passed the Array, which clang refused.
+      ["tests/fixtures/native-objc-data-copy-arrays.zs",
+        "array 3 param 3 field 4\nfixed 2 slice 2 kept 3\nsame true false\n"],
       ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
       ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
       ["tests/fixtures/objc-block-runtime-entry.zs", ""],
-      // `instanceof` narrows a local stored as a typed superclass. Stage 0
-      // emits the read uncast, which clang rejects.
-      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n"],
+      // `instanceof` narrows a local stored as a typed superclass, also for
+      // the rest of a loop body after a negated check that continues or
+      // breaks. Stage 0 emits the read uncast, which clang rejects.
+      ["tests/fixtures/native-objc-narrowed-reads.zs", "5 10 true 5 5\n-1 -1 false -1 -1\n6 57 -1\n110 15\n"],
+      // `instanceof` naming a Z class that extends an Objective-C class, which
+      // the resolver refused: false for a plain NSView or a sibling class,
+      // true for the class, and the narrowed binding calls its Z methods.
+      ["tests/fixtures/native-objc-instanceof-subclasses.zs", [
+        "panel 1, view, toggle 3, button", "panel 1, none, none", "true false false true false true false", "",
+      ].join("\n")],
       // The same narrowing through a closure's capture, and a captured `let`
       // a closure assigns. The capture was passed as the storage's class
       // where the closure took the proved one, a narrowed read through it
@@ -3393,12 +5425,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // the reference though the helper holds its address. Stage 0 emits C
       // that clang refuses. The last line captures `this` in pool callbacks.
       ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n6 c!\n"],
+      // objc.pool with no Objective-C header: the std/objc import makes the
+      // program Objective-C; native built it as C, where clang refused
+      // @autoreleasepool.
+      ["tests/fixtures/native-objc-pool-without-header.zs", "pooled 5\n"],
       // A method on a value read through a class property; the receiver
       // path was looked up whole, as a function the contract does not have.
       ["tests/fixtures/native-objc-class-property-receivers.zs", "true true\n"],
       // A fixed array of Objective-C objects; its accessors returned a
       // pointer with no ownership, which ARC rejects.
       ["tests/fixtures/native-objc-fixed-array-elements.zs", "8 10 8 5 3\n"],
+      // A `for...of` binding over Objective-C objects, returned, passed,
+      // stored, and captured; it pointed to a const object, which clang
+      // refused to convert. The last number on each line counts live objects.
+      ["tests/fixtures/native-objc-for-of-elements.zs", [
+        "returns 2 true 3", "passes 66 3", "stores 3 3 3 3", "captures 312 3", "after 0", "",
+      ].join("\n")],
       // An Array of structs that hold an Objective-C reference: growth,
       // pop, clear, and deinit moved or freed the elements as bytes, which
       // clang refuses under ARC. The counts are the tracked objects alive;
@@ -3412,6 +5454,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // `null` for a block parameter the header declares `_Nullable`, also
       // behind an attribute macro; Stage 0 requires an inline closure.
       ["tests/fixtures/native-objc-null-block-arguments.zs", "0 5\ngot 4\n1\ngot 7\n8\ngot 9\n2\n"],
+      // objc.pool closures assign captured bindings, also from value-returning
+      // pools; the helper took them as const pointers.
+      ["tests/fixtures/native-objc-pool-captured-assignment.zs",
+        "total 111 doubled 11 label start-pooled word after 5\n"],
       // Block parameters and results spelled through scalar typedefs such as
       // NSInteger; the block literal used Z's own C types, which clang
       // refuses as a different block type.
@@ -3428,11 +5474,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // An override of a selector declared only in a deprecated NSObject
       // category builds under -Werror.
       ["tests/fixtures/native-objc-deprecated-override.zs", "first true\nsecond false\ncalls 2\n"],
+      // A subclass of a class that observes itself in its initializer: the
+      // observation swaps in a runtime subclass of the Z class, which the
+      // generated initializer took for a foreign object and aborted.
+      ["tests/fixtures/native-objc-subclass-kvo-init.zs", "swapped true true\nobserved 2 23 4\nalive 2\nafter 0\n"],
+      // Overloaded methods Objective-C calls: by the selector of an override
+      // and of a protocol's requirement, and through objc.selector, which
+      // takes the member with the registration's callback type.
+      ["tests/fixtures/native-objc-overloaded-members.zs", "41 1082 12 46\n21 14 10\n4040 2\n"],
       // objc.action: declared, standard undeclared, and native subclass actions.
       ["tests/fixtures/native-objc-action.zs", "true true true\ntrue true\n"],
       // objc.connect validate: answers validateMenuItem: from a Z closure.
       ["tests/fixtures/native-objc-menu-validate.zs",
         "disabled false checks 1\nenabled true checks 2\nfired 1\nreleased\ndone\n"],
+      // Generated helpers used only in a class constructor or deinit: a block
+      // adapter, String and NSString conversion, NSData.copy, objc.connect,
+      // objc.pool, and Mutex.withLock. Helper scans walked functions alone,
+      // so clang found each one undeclared.
+      ["tests/fixtures/native-objc-constructor-bridges.zs",
+        "block 19\nconstructed 2 constructed 3 4 8 1\ndeinit block 9\ndeinit 2\nreleased 1\n"],
       // A re-exported alias named like an imported Objective-C class is the Z
       // type; native lowered the alias as the class, so its literal had no
       // defaults and no trait box, which clang refused.
@@ -3441,6 +5501,43 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // objc.bind: one adapter answers both weak protocol properties until the
       // binding is released, then both read nil.
       ["tests/fixtures/native-objc-bind.zs", "3 7 -1 false\n"],
+      // objc.adapt, objc.bind, and objc.register in a constructor and a
+      // method. Constructors come before the adapter helpers in the
+      // generated C, which declared no prototypes for them.
+      ["tests/fixtures/native-objc-adapt-in-constructor.zs", "constructed 324\nreplaced 354\nreleased 50\n"],
+      // A stored Option of an Objective-C object or protocol value, read,
+      // passed, returned, copied, captured, matched, and replaced while a
+      // reader holds it. A read copied the payload without retaining it, so
+      // both holders released it.
+      ["tests/fixtures/native-objc-option-reads.zs", [
+        "reads 1 1 2 true true true 2", "passes 3 3 3 3 1", "returns 3 true true 1", "captures 4 4 4 1",
+        "cleared 5 -1 1", "replaced 5 6 7 3", "matches 8 8 8 8 true 1", "protocol 9 9 9 1", "kept 9 9 1",
+        "after 0", "",
+      ].join("\n")],
+      // objc.adapt answers the methods a protocol inherits from the protocols
+      // it extends, and conforms to them; only the child's own were forwarded.
+      ["tests/fixtures/native-objc-inherited-protocol.zs", "answers 7\ndrive 4209\nchanges 5 kept 1 value 9\n"],
+      // `??` on a nullable NSString gives the string, or the fallback for nil,
+      // and on an Option of an Objective-C object it shares the payload.
+      ["tests/fixtures/native-objc-nullish-fallback.zs",
+        "Hello guest and ada\nnames ada nobody\navatar true false true false false true false true\n"],
+      // A generic Z class or struct over an imported Objective-C class or a
+      // Z subclass of one, stored, passed, returned, and replaced. Lowering
+      // took the argument for a Z class of its name, which clang refused.
+      // The counts are the tracked objects alive.
+      ["tests/fixtures/native-objc-generic-arguments.zs", [
+        "imported 1 2 2", "subclasses 6 12 3 2", "collections 2 37 4", "passes 18 30 9 10 2", "moved 30",
+        "replaces 11 12 14 3", "returned 15 true 1", "appkit 20 30 true", "after 0", "",
+      ].join("\n")],
+      // A non-null NSString template part is its UTF-8 bytes, stored, a
+      // message result, narrowed, and among other values, as in Stage 0.
+      ["tests/fixtures/native-objc-string-templates.zs", [
+        "stored=héllo empty=[]", "temporary=héllo wörld property=HÉLLO", "narrowed=maybe",
+        "count=3 héllo/HÉLLO! ok=true ratio=0.5", "total=9890 closure=HÉLLO", "",
+      ].join("\n")],
+      // An Objective-C enum payload built, stored and matched in a class
+      // constructor and deinit.
+      ["tests/fixtures/native-objc-class-body-enum-payloads.zs", "warm 4\nlength 5\ndeinit 5 3\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
         encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -3466,6 +5563,65 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(requiredBlockCheck.stderr.includes(
       `${requiredBlock}:4:25: error: expected (value0: i32) => void, found null`,
     ), requiredBlockCheck.stderr);
+    // A nullable NSString template part must be narrowed first, so nil never
+    // reaches the text; Stage 0 writes `null` for nil.
+    const nullableTemplate = resolve(directory, "nullable-nsstring-template.zs");
+    writeFileSync(nullableTemplate, [
+      'import Foundation from "Foundation/Foundation.h";',
+      "function label(): Foundation.NSString | null { return null; }",
+      "function main(): i32 {",
+      "  const text = `value=${label()}`;",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const nullableTemplateCheck = spawnSync(driver, ["check", nullableTemplate], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(nullableTemplateCheck.status, 1, nullableTemplateCheck.stderr);
+    assert.ok(nullableTemplateCheck.stderr.includes(
+      `${nullableTemplate}:4:30: error[Z0401]: template interpolation of "Foundation.NSString | null" requires a non-null value; narrow it with a != null check first`,
+    ), nullableTemplateCheck.stderr);
+    // `instanceof` takes only an Objective-C class on the right. A built-in
+    // type, which names no symbol, reached lowering as an internal error.
+    const instanceofTarget = resolve(directory, "instanceof-target.zs");
+    for (const [target, column] of [["i32", 56], ["Plain", 56], ["objc.Object", 61]] as const) {
+      writeFileSync(instanceofTarget, [
+        'import Foundation from "Foundation/Foundation.h";',
+        'import objc from "std/objc";',
+        "struct Plain { x: i32; }",
+        "function main(): i32 {",
+        `  return Foundation.NSObject.alloc().init() instanceof ${target} ? 1 : 0;`,
+        "}",
+        "",
+      ].join("\n"));
+      const targetCheck = spawnSync(driver, ["check", instanceofTarget], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(targetCheck.status, 1, `${target}: ${targetCheck.stderr}`);
+      assert.ok(targetCheck.stderr.includes(
+        `${instanceofTarget}:5:${column}: error: instanceof expects an imported Objective-C class or a Z class that extends one on the right`,
+      ), `${target}: ${targetCheck.stderr}`);
+    }
+    // Z Notes builds natively, and its headless smokes match Stage 0.
+    const notes = resolve(projectRoot, "examples/applications/z-notes");
+    const notesBuild = spawnSync(driver, ["build", resolve(notes, "main.zs"), resolve(directory, "z-notes")], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(notesBuild.status, 0, notesBuild.stderr);
+    for (const [smoke, expected, database] of [
+      ["smoke.zs", /^z-notes sqlite=[0-9.]+, notes=1, database=true\n$/, ""],
+      ["persistence-smoke.zs", /^persisted note 3, before=2, after=3\n$/, ".z-cache/z-notes-smoke.sqlite3"],
+      ["background-load-smoke.zs", /^background notes=2\n$/, ".z-cache/z-notes-background-smoke.sqlite3"],
+    ] as const) {
+      if (database) rmSync(resolve(projectRoot, database), { force: true });
+      const smokeRun = spawnSync(driver, ["run", resolve(notes, smoke)], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      if (database) rmSync(resolve(projectRoot, database), { force: true });
+      assert.equal(smokeRun.status, 0, `${smoke}: ${smokeRun.stderr}`);
+      assert.match(smokeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, smoke);
+    }
     // objc.action checks the literal against declared actions at compile time.
     const actionTypo = resolve(directory, "action-typo.zs");
     for (const [argument, message] of [
@@ -3521,13 +5677,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'import AppKit from "AppKit/AppKit.h";',
       'import objc from "std/objc";',
       'import { thread } from "std/thread";',
-      "class Counter on thread.main implements AppKit.NSMenuDelegate {",
+      "@thread(main)",
+      "class Counter implements AppKit.NSMenuDelegate {",
       "  opened: i32;",
       '  function needsUpdate(inout this, in menu: AppKit.NSMenu): void as "menuNeedsUpdate:" {',
       "    this.opened = this.opened + 1;",
       "  }",
       "}",
-      "function main(): i32 on thread.main {",
+      "@thread(main)",
+      "function main(): i32 {",
       '  const menu = AppKit.NSMenu.alloc().initWithTitle("");',
       "  const counter = new Counter({ opened: 0 });",
       "  const delegate = objc.adapt<AppKit.NSMenuDelegate>(counter);",
@@ -3628,6 +5786,26 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(unsafeBind.status, 1, unsafeBind.stderr);
     assert.match(unsafeBind.stderr,
       /:7:\d+: error\[Z0810\]: objc\.bind currently requires a zeroing weak protocol property; ZUnsafeBindingOwner\.delegate is unsafeUnretained/);
+    // An `as` selector no implemented protocol, nor one it extends, declares
+    // would never be called; one the parent protocol declares is accepted.
+    const strayHeader = resolve(projectRoot, "tests/fixtures/native-objc-inherited-protocol.h");
+    for (const [selector, status] of [["notAProtocolSelector:", 1], ["measure:", 0]] as const) {
+      writeFileSync(bindReject, [
+        `import native from "${strayHeader}";`,
+        "class Stray implements native.ZInheritedChild {",
+        '  function scaled(value: i32): i32 as "scaled:" { return value; }',
+        `  function extra(in note: native.ZInheritedNote): i32 as "${selector}" { return 0; }`,
+        "}",
+        "function main(): i32 { return 0; }",
+        "",
+      ].join("\n"));
+      const stray = spawnSync(driver, ["check", bindReject], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(stray.status, status, stray.stderr);
+      if (status === 1) assert.match(stray.stderr,
+        /:4:3: error\[Z0810\]: selector "notAProtocolSelector:" is not declared by an implemented Objective-C protocol/);
+    }
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
@@ -3849,13 +6027,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(importedAliasRun.status, 0, importedAliasRun.stderr);
+  // A worker reaches a mixed-affinity class's thread-safe members directly.
+  const memberAffinityRun = spawnSync(driver, ["run", resolve(projectRoot, "examples/async/member-affinity.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(memberAffinityRun.status, 0, memberAffinityRun.stderr);
   // Native tier limits are located diagnostics, not lowering failures.
   const tierLimits: [string, RegExp][] = [
     // objc.bind checks natively; writing an Objective-C value is a separate tier.
     ["examples/interop/objc/protocol-conformance.zs",
       /33:15: error\[Z1000\]: console formatting of "objc\.Binding" is not executable in the native compiler yet/],
     ["tests/fixtures/objc-autorelease-pool-async.zs", /error\[Z1000\]: objc\.pool with an expression-bodied closure is not executable in the native compiler yet/],
-    ["examples/async/member-affinity.zs", /error\[Z1000\]: thread\.spawn cannot carry main-isolated capture "application" of type Application in the native compiler yet/],
     // A synchronous worker's context is C storage, which cannot hold a C++ value.
     ["examples/async/thread-native.zs", /error\[Z1000\]: ownership-bearing thread\.spawn capture "measurement" of type "native\.zcpp\.UniqueValue" is not executable in the native compiler yet/],
     // Namespaces and overloads check natively; aggregate interpolation is a separate tier.
@@ -3956,6 +6138,8 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     // C++-payload enums elide a staged replacement move Stage 0 performs.
     ["examples/interop/cpp/cpp-move-only-enum.zs", /^enum answer=42, moves=[1-9][0-9]*, live=0\n$/],
     ["tests/fixtures/native-cpp-array-values.zs", /^len=1 copies=3 drops=5 live=1\n$/],
+    // C++ moves, C++-payload enums and trait checks only in class bodies.
+    ["tests/fixtures/native-cpp-class-body-passes.zs", /^made 40 41 true false\ndeinit 50 51 false\nlive=0\n$/],
   ] as const) {
     const run = spawnSync(driver, ["run", resolve(projectRoot, entry)], {
       encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -3966,7 +6150,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   // Move-only native storage follows Stage 0's ownership rules (Z0240).
   const moveOnlyProbe = resolve(directory, "move-only-probe.zs");
   for (const [body, message] of [
-    ["function main(): i32 {\n  const first = native.zcpp.UniqueValue(42);\n  const second = first;\n  return first.value();\n}\n", '5:10: error: use of moved value "first"'],
+    ["function main(): i32 {\n  const first = native.zcpp.UniqueValue(42);\n  const second = first;\n  return first.value();\n}\n", '5:10: error[Z0201]: use of moved value "first"'],
     ["class Session {\n  value: native.zcpp.UniqueValue;\n}\nfunction main(): i32 { return 0; }\n", "3:10: error[Z0240]: ARC class fields cannot store move-only native values in the first C++ ownership tier"],
     ["function main(): i32 {\n  let value: native.zcpp.UniqueValue;\n  return 0;\n}\n", "3:14: error[Z0240]: move-only native values must be initialized when their storage is declared"],
     ["function fill(out value: native.zcpp.UniqueValue): void {\n}\nfunction main(): i32 { return 0; }\n", '2:19: error[Z0240]: out parameter "value" cannot use move-only native storage in the first C++ ownership tier'],
@@ -3989,7 +6173,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     ["copy;\n    copy;\n    deinit;", '4:5: error[Z0801]: foreign type "zcpp.UniqueValue" cannot declare copy more than once'],
     ["move;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare deterministic deinit'],
     ["deinit;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare copy or move'],
-    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
+    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
     ["move;\n    deinit;\n    thread {\n      transfer;\n      share;\n    }", '7:7: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract cannot declare both transfer and share; share already implies transfer'],
     ["move;\n    deinit;\n    thread {\n      deinit;\n    }", '5:5: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract requires transfer or share'],
   ]) {
@@ -4102,6 +6286,18 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     externalInternalCheck.stderr,
     /packageAnswer.*internal to its package/,
   );
+  // Through a namespace, a call or a read says the same at the member.
+  for (const [line, column, name] of [
+    ["function main(): i32 { return internals.packageAnswer().value; }", 41, "packageAnswer"],
+    ["function main(): i32 { return internals.PACKAGE_BONUS; }", 41, "PACKAGE_BONUS"],
+  ] as const) {
+    writeFileSync(resolve(internalApplication, "main.zs"), `import internals from "framework/internals";\n${line}\n`);
+    const namespacedInternalCheck = spawnSync(driver, ["check", internalApplication], { encoding: "utf8" });
+    assert.equal(namespacedInternalCheck.status, 1, namespacedInternalCheck.stderr);
+    assert.ok(namespacedInternalCheck.stderr.includes(
+      `main.zs:2:${column}: error: declaration ${name} is internal to its package`,
+    ), namespacedInternalCheck.stderr);
+  }
 }, 300_000);
 
 test("validates generated dispatch and foreign declaration streams through the standalone native driver", () => {
@@ -4556,6 +6752,456 @@ test("rebuilds the standalone native driver with itself to the same C", () => {
   assert.match(recursiveChecking.stdout, /checked 2 Z modules/);
 }, 300_000);
 
+test("reports struct literal sites in native program metadata", () => {
+  const { driver } = standaloneDriver();
+  const fixture = resolve(projectRoot, "tests/fixtures/self-host-program-metadata-struct-literals");
+  const main = resolve(fixture, "main.zs");
+  const bridges = resolve(fixture, "bridges.zs");
+  const metadata = spawnSync(driver, ["metadata", main], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  type Literal = {
+    offset: number;
+    end: number;
+    line: number;
+    column: number;
+    target: { module: string; symbol: string; kind: string };
+    typeArguments: string[];
+    fields: unknown[];
+  };
+  type Call = { offset: number; end: number; target: { name: string }; arguments: unknown[] };
+  const document = JSON.parse(metadata.stdout) as {
+    modules: Array<{ path: string; calls: Call[]; structLiterals: Literal[] }>;
+  };
+  // Each literal as its source span, from the `(` of `Type({ ... })` or the
+  // `{` of a contextual literal, its struct, and its written public fields.
+  const sites = (path: string) => {
+    const source = readFileSync(path, "utf8");
+    const literals = document.modules.find((module) => module.path === path)!.structLiterals;
+    for (const literal of literals) {
+      assert.deepEqual(literal.target, { module: bridges, symbol: literal.target.symbol, kind: "struct" });
+      const before = source.slice(0, literal.offset).split("\n");
+      assert.deepEqual([literal.line, literal.column], [before.length, before.at(-1)!.length + 1]);
+    }
+    return literals.map((literal) => ({
+      text: source.slice(literal.offset, literal.end),
+      symbol: literal.target.symbol,
+      typeArguments: literal.typeArguments,
+      fields: literal.fields,
+    }));
+  };
+  const mainSource = readFileSync(main, "utf8");
+  assert.deepEqual(sites(main), [
+    {
+      text: `({
+    name: "hybrid",
+    signals: Array<Signal>(Signal.write("count", count)),
+    commands: Array<Command>(Command({ name: "reset" })),
+  })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { name: "name", kind: "string", type: "String", value: "hybrid" },
+        { name: "signals", kind: "other", type: "Array<Signal>" },
+        { name: "commands", kind: "other", type: "Array<Command>" },
+      ],
+    },
+    {
+      text: '({ name: "reset" })',
+      symbol: "Command",
+      typeArguments: [],
+      fields: [{ name: "name", kind: "string", type: "String", value: "reset" }],
+    },
+    {
+      text: `({
+    move ...hybrid,
+    name: "plain",
+    retries: 5,
+  })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        {
+          kind: "spread",
+          type: "Bridge",
+          mode: "move",
+          source: { name: "hybrid", line: 5, column: 9, offset: mainSource.indexOf("hybrid = Bridge") },
+          literal: { offset: mainSource.indexOf('({\n    name: "hybrid"') },
+        },
+        { name: "name", kind: "string", type: "String", value: "plain" },
+        { name: "retries", kind: "number", type: "i32", value: "5" },
+      ],
+    },
+    {
+      text: "({ value: 4 })",
+      symbol: "Box",
+      typeArguments: ["i32"],
+      fields: [{ name: "value", kind: "number", type: "i32", value: "4" }],
+    },
+    {
+      text: "({ value: true })",
+      symbol: "Box",
+      typeArguments: ["boolean"],
+      fields: [{ name: "value", kind: "boolean", type: "boolean", value: true }],
+    },
+    {
+      text: `({
+    name: "nested",
+    signals: Array<Signal>(),
+    commands: Array<Command>(),
+    options: { retries: 3 },
+  })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { name: "name", kind: "string", type: "String", value: "nested" },
+        { name: "signals", kind: "other", type: "Array<Signal>" },
+        { name: "commands", kind: "other", type: "Array<Command>" },
+        { name: "options", kind: "other", type: "Option<Options>" },
+      ],
+    },
+    ...[
+      ["{ retries: 3 }", "retries", "3"],
+      ["{ retries: 1 }", "retries", "1"],
+      ["{}"],
+      ["{ retries: 2 }", "retries", "2"],
+      ["{ verbose: true }", "verbose", true],
+      ["{ retries: 5 }", "retries", "5"],
+    ].map(([text, name, value]) => ({
+      text,
+      symbol: "Options",
+      typeArguments: [],
+      fields: name === undefined ? [] : [typeof value === "boolean"
+        ? { name, kind: "boolean", type: "boolean", value }
+        : { name, kind: "number", type: "i32", value }],
+    })),
+  ]);
+  // A contextual literal sits inside the call or literal that holds it.
+  const mainMetadata = document.modules.find((module) => module.path === main)!;
+  const literalAt = (text: string) => mainMetadata.structLiterals.find((literal) => (
+    mainSource.slice(literal.offset, literal.end) === text
+  ))!;
+  const configureCall = mainMetadata.calls.find((call) => call.target.name === "configure")!;
+  assert.deepEqual(configureCall.arguments, [{ kind: "other", type: "Options" }]);
+  const argument = literalAt("{ retries: 1 }");
+  assert.ok(configureCall.offset < argument.offset && argument.end <= configureCall.end);
+  const nestedBridge = mainMetadata.structLiterals.find((literal) => (
+    mainSource.startsWith('({\n    name: "nested"', literal.offset)
+  ))!;
+  const nestedOptions = literalAt("{ retries: 3 }");
+  assert.ok(nestedBridge.offset < nestedOptions.offset && nestedOptions.end <= nestedBridge.end);
+  // Literals in the struct's own module count; its private field and the
+  // unexported struct do not.
+  assert.deepEqual(sites(bridges), [
+    {
+      text: "({ name })",
+      symbol: "Signal",
+      typeArguments: [],
+      fields: [{ name: "name", kind: "other", type: "String" }],
+    },
+    {
+      text: "{ verbose: false }",
+      symbol: "Options",
+      typeArguments: [],
+      fields: [{ name: "verbose", kind: "boolean", type: "boolean", value: false }],
+    },
+    {
+      text: `({
+      name,
+      signals: Array<Signal>(),
+      commands: Array<Command>(),
+      token: 7,
+    })`,
+      symbol: "Bridge",
+      typeArguments: [],
+      fields: [
+        { name: "name", kind: "other", type: "String" },
+        { name: "signals", kind: "other", type: "Array<Signal>" },
+        { name: "commands", kind: "other", type: "Array<Command>" },
+      ],
+    },
+  ]);
+}, 300_000);
+
+test("reports what a struct spread reads in native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-spread-sources");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(project, "config.zs"), [
+    "export struct Config {",
+    "  retries: i32 = 3;",
+    "  verbose: boolean = false;",
+    "  level: i32 = 0;",
+    "}",
+    "",
+    "export struct Named {",
+    "  name: String;",
+    "  count: i32 = 0;",
+    "}",
+    "",
+    "export function makeConfig(): Config {",
+    "  return Config({ retries: 9 });",
+    "}",
+    "",
+  ].join("\n"));
+  const main = resolve(project, "main.zs");
+  const source = [
+    'import { Config, Named, makeConfig } from "./config.zs";',
+    "",
+    "function fromParameter(base: Config): Config {",
+    "  return Config({ ...base, level: 1 });",
+    "}",
+    "",
+    "function main(): i32 {",
+    "  const first = Config({ retries: 1 });",
+    "  const second = Config({ copy ...first, verbose: true });",
+    "  const third = Config({ ...second, level: 2 });",
+    '  const owned = Named({ name: "owned" });',
+    "  const moved = Named({ move ...owned, count: 1 });",
+    "  let changing = Config({ retries: 4 });",
+    "  changing.level = 5;",
+    "  const fromLet = Config({ copy ...changing, level: 3 });",
+    "  const called = makeConfig();",
+    "  const fromCall = Config({ ...called, level: 4 });",
+    "  if (third.level == 2) {",
+    "    const local = Config({ retries: 6 });",
+    "    const inner = Config({ ...local });",
+    "    if (inner.retries != 6) return 1;",
+    "  }",
+    "  const local = Config({ retries: 5 });",
+    "  const outer = Config({ ...local });",
+    "  const viaClosure = (first: Config): Config => {",
+    "    return Config({ ...first, level: 8 });",
+    "  };",
+    "  const contextual: Config = { ...first, level: 7 };",
+    "  return fromParameter(outer).level + fromLet.level + fromCall.level + contextual.level",
+    "    + viaClosure(first).level + moved.count - 24;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(main, source);
+  const metadata = spawnSync(driver, ["metadata", main], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  type Spread = {
+    kind: string;
+    mode: string;
+    source?: { name: string; line: number; column: number; offset: number };
+    literal?: { offset: number };
+  };
+  type Literal = { offset: number; end: number; fields: Spread[] };
+  const document = JSON.parse(metadata.stdout) as { modules: Array<{ path: string; structLiterals: Literal[] }> };
+  const literals = document.modules.find((module) => module.path === realpathSync(main))!.structLiterals;
+  const entryAt = (offset: number) => literals.find((literal) => literal.offset === offset)!;
+  const textAt = (offset: number) => source.slice(offset, entryAt(offset).end);
+  // Each spread as its literal, its mode, the name it reads and the line
+  // declaring that name, and the literal that initialized it.
+  const spreads = literals.filter((literal) => literal.fields[0]?.kind === "spread").map((literal) => {
+    const spread = literal.fields[0];
+    const declared = spread.source!;
+    const before = source.slice(0, declared.offset).split("\n");
+    assert.deepEqual([declared.line, declared.column], [before.length, before.at(-1)!.length + 1]);
+    assert.ok(source.startsWith(declared.name, declared.offset));
+    return [textAt(literal.offset), spread.mode, declared.name, declared.line, spread.literal && textAt(spread.literal.offset)];
+  });
+  assert.deepEqual(spreads, [
+    // A parameter, a `let`, a call result, and a closure parameter link no
+    // literal.
+    ["({ ...base, level: 1 })", "plain", "base", 3, undefined],
+    ["({ copy ...first, verbose: true })", "copy", "first", 8, "({ retries: 1 })"],
+    ["({ ...second, level: 2 })", "plain", "second", 9, "({ copy ...first, verbose: true })"],
+    ["({ move ...owned, count: 1 })", "move", "owned", 11, '({ name: "owned" })'],
+    ["({ copy ...changing, level: 3 })", "copy", "changing", 13, undefined],
+    ["({ ...called, level: 4 })", "plain", "called", 16, undefined],
+    // A name is the declaration in scope where the spread is: a block's own
+    // local, the later one after the block, and a closure's parameter only
+    // inside the closure.
+    ["({ ...local })", "plain", "local", 19, "({ retries: 6 })"],
+    ["({ ...local })", "plain", "local", 23, "({ retries: 5 })"],
+    ["({ ...first, level: 8 })", "plain", "first", 25, undefined],
+    ["{ ...first, level: 7 }", "plain", "first", 8, "({ retries: 1 })"],
+  ]);
+  // A chain is followed through each `literal.offset` to the literal that
+  // starts it.
+  const third = literals.find((literal) => textAt(literal.offset) === "({ ...second, level: 2 })")!;
+  const second = entryAt(third.fields[0].literal!.offset);
+  const first = entryAt(second.fields[0].literal!.offset);
+  assert.equal(textAt(first.offset), "({ retries: 1 })");
+  assert.notEqual(first.fields[0].kind, "spread");
+}, 300_000);
+
+test("reports struct literals in default arguments in native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-default-arguments");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(project, "z.json"), JSON.stringify({
+    package: { name: "lib", version: "0.0.0" },
+    library: { entry: "lib.zs" },
+  }));
+  const library = resolve(project, "lib.zs");
+  const source = [
+    "export struct Options {",
+    "  flag: boolean = true;",
+    "}",
+    "",
+    "export function make(options: Options = Options({})): boolean {",
+    "  return options.flag;",
+    "}",
+    "",
+    "export class App {",
+    "  flag: boolean;",
+    "  constructor(options: Options) {",
+    "    this.flag = options.flag;",
+    "  }",
+    "  static function create(options: Options = Options({ flag: false })): App {",
+    "    return new App(options);",
+    "  }",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(library, source);
+  const checking = spawnSync(driver, ["check", library], { encoding: "utf8" });
+  assert.equal(checking.status, 0, checking.stderr);
+  const metadata = spawnSync(driver, ["metadata", project], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  const document = JSON.parse(metadata.stdout) as {
+    modules: Array<{ path: string; structLiterals: Array<{ offset: number; end: number; target: { symbol: string } }> }>;
+  };
+  const literals = document.modules.find((module) => module.path === realpathSync(library))!.structLiterals;
+  assert.deepEqual(
+    literals.map((literal) => [literal.target.symbol, source.slice(literal.offset, literal.end)]),
+    [["Options", "({})"], ["Options", "({ flag: false })"]],
+  );
+}, 300_000);
+
+test("reports parameter names in native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-parameter-names");
+  mkdirSync(project, { recursive: true });
+  const library = resolve(project, "lib.zs");
+  writeFileSync(library, [
+    "export function render(title: String, inout depth: i32): usize {",
+    "  depth = depth + 1;",
+    "  return title.byteLength;",
+    "}",
+    "",
+    "export class Counter {",
+    "  value: i32;",
+    "  constructor(start: i32, step: i32) {",
+    "    this.value = start + step;",
+    "  }",
+    "  function add(amount: i32, in label: String): usize {",
+    "    return label.byteLength + usize(this.value + amount);",
+    "  }",
+    "}",
+    "",
+  ].join("\n"));
+  type Signature = { parameterNames: string[] };
+  type Symbol = {
+    name: string;
+    functionSignature: Signature | null;
+    typeSignature: {
+      methods: Array<{ name: string; signature: Signature }>;
+      constructorSignature: Signature | null;
+    } | null;
+  };
+  // Names come from declarations, so both modes report them.
+  for (const mode of [[], ["--declarations"]]) {
+    const metadata = spawnSync(driver, ["metadata", library, ...mode], { encoding: "utf8" });
+    assert.equal(metadata.status, 0, metadata.stderr);
+    const document = JSON.parse(metadata.stdout) as {
+      modules: Array<{ symbols: Symbol[] }>;
+      diagnostics: unknown[];
+    };
+    assert.deepEqual(document.diagnostics, []);
+    const symbol = (name: string) => document.modules[0].symbols.find((candidate) => candidate.name === name)!;
+    assert.deepEqual(symbol("render").functionSignature!.parameterNames, ["title", "depth"]);
+    const counter = symbol("Counter").typeSignature!;
+    assert.deepEqual(
+      counter.methods.map((method) => [method.name, method.signature.parameterNames]),
+      [["add", ["amount", "label"]]],
+    );
+    assert.deepEqual(counter.constructorSignature!.parameterNames, ["start", "step"]);
+  }
+}, 300_000);
+
+test("lists declarations without checking bodies under native metadata --declarations", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-declarations");
+  mkdirSync(project, { recursive: true });
+  const props = resolve(project, "props.zs");
+  writeFileSync(props, "export struct Props {\n  title: String;\n  count: i32 = 0;\n}\n");
+  const main = resolve(project, "main.zs");
+  const canonicalProject = realpathSync(project);
+  type Document = {
+    modules: Array<{
+      path: string;
+      symbols: Array<{ name: string; functionSignature: { parameterTypes: string[] } | null }>;
+      calls: unknown[];
+      structLiterals: unknown[];
+    }>;
+    diagnostics: Array<{ path: string; line: number; column: number; code: string | null; message: string }>;
+  };
+  const metadata = (lines: string[], ...flags: string[]) => {
+    writeFileSync(main, [...lines, ""].join("\n"));
+    return spawnSync(driver, ["metadata", main, ...flags], { encoding: "utf8" });
+  };
+
+  // A body error fails full metadata; declarations are still listed.
+  const bodyError = [
+    'import { Props } from "./props.zs";',
+    "export function view(props: Props): i32 {",
+    "  return missing(props);",
+    "}",
+  ];
+  assert.equal(metadata(bodyError).status, 1);
+  const declared = metadata(bodyError, "--declarations");
+  assert.equal(declared.status, 0, declared.stderr);
+  const document = JSON.parse(declared.stdout) as Document;
+  assert.deepEqual(document.diagnostics, []);
+  assert.deepEqual(
+    document.modules.map((module) => [
+      module.path,
+      module.symbols.map((symbol) => [symbol.name, symbol.functionSignature?.parameterTypes ?? null]),
+      module.calls.length + module.structLiterals.length,
+    ]),
+    [
+      [`${canonicalProject}/main.zs`, [["view", ["Props"]]], 0],
+      [`${canonicalProject}/props.zs`, [["Props", null]], 0],
+    ],
+  );
+
+  // Declaration errors are listed in order found: a duplicate export, an
+  // import of a name that is not exported, and an unknown type in a
+  // signature. The body error beside them is not checked.
+  const declarationErrors = [
+    'import { Props, Absent } from "./props.zs";',
+    "export function view(props: Props, extra: Missing): i32 {",
+    "  return missing(props);",
+    "}",
+    "export function view(): i32 {",
+    "  return 0;",
+    "}",
+  ];
+  const listed = metadata(declarationErrors, "--declarations");
+  assert.equal(listed.status, 0, listed.stderr);
+  const at = (line: number, text: string) => ({
+    path: `${canonicalProject}/main.zs`,
+    line,
+    column: declarationErrors[line - 1].indexOf(text) + 1,
+    code: null,
+  });
+  assert.deepEqual((JSON.parse(listed.stdout) as Document).diagnostics, [
+    { ...at(5, "function"), code: "Z0603", message: "duplicate module binding view" },
+    { ...at(1, "Absent"), message: "module ./props.zs has no export Absent" },
+    { ...at(2, "Missing"), message: "unknown type Missing" },
+  ]);
+
+  // The parser has no recovery, so a parse error still writes nothing.
+  const parseError = metadata(["export function view(: i32 {", "}"], "--declarations");
+  assert.equal(parseError.status, 1);
+  assert.equal(parseError.stdout, "");
+  assert.match(parseError.stderr, /main\.zs:1:22: error: expected a parameter name/);
+}, 300_000);
+
 test("builds C export libraries through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const cExportProject = resolve(
@@ -4657,16 +7303,20 @@ test("builds C export libraries through the standalone native driver", () => {
       "",
       "class RuntimeRoot {",
       "  readonly label: String;",
-      "  uiRevision: i32 on thread.main;",
+      "",
+      "  @thread(main)",
+      "  uiRevision: i32;",
       "}",
       "",
-      "function initializeRuntime(): RuntimeRoot on thread.main {",
+      "@thread(main)",
+      "function initializeRuntime(): RuntimeRoot {",
       '  return new RuntimeRoot({ label: "native",',
       "    uiRevision: 1,",
       "  });",
       "}",
       "",
-      "export c function z_native_runtime_answer(): i32 { return 42; }",
+      "@abi(c)",
+      "export function z_native_runtime_answer(): i32 { return 42; }",
       "",
     ].join("\n"),
   );
@@ -4805,11 +7455,13 @@ test("builds runtime exports and reports lowering boundaries through the standal
     [
       'import { thread } from "std/thread";',
       "",
-      "class MainIdentity on thread.main {",
+      "@thread(main)",
+      "class MainIdentity {",
       "  value: i32;",
       "}",
       "",
-      "export c function z_release_marker(): i32 { return 42; }",
+      "@abi(c)",
+      "export function z_release_marker(): i32 { return 42; }",
       "",
     ].join("\n"),
   );
@@ -4912,7 +7564,8 @@ test("builds runtime exports and reports lowering boundaries through the standal
   writeFileSync(
     invalidNativeExport,
     [
-      "export c function z_invalid(): String {",
+      "@abi(c)",
+      "export function z_invalid(): String {",
       '  return "unsupported";',
       "}",
       "",
@@ -4935,17 +7588,18 @@ test("builds runtime exports and reports lowering boundaries through the standal
       source: [
         'import { thread } from "std/thread";',
         "readonly class Service {",
-        "  function publish(): i32 on thread.main {",
+        "  @thread(main)",
+        "  function publish(): i32 {",
         "    return 42;",
         "  }",
         "  async function invoke(): i32 {",
-        "    return await on thread.main this.publish();",
+        "    return await this.publish();",
         "  }",
         "}",
         "function main(): i32 { return 0; }",
         "",
       ].join("\n"),
-      line: 6,
+      line: 7,
       column: 9,
       marker: "^^^^^",
       code: "Z0700",
@@ -5028,7 +7682,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
       column: 24,
       marker: "^^^^^",
       code: "Z1000",
-      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64',
+      summary: 'template interpolation of "f32" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, f64, and non-null NSString',
     },
   ] as const;
   for (const boundary of nativeLoweringBoundaries) {
@@ -5110,7 +7764,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
   mkdirSync(runtimeCollisionProject);
   writeFileSync(
     resolve(runtimeCollisionProject, "library.zs"),
-    "export c function runtime_collision_runtime_is_main_thread(): i32 { return 0; }\n",
+    "@abi(c)\nexport function runtime_collision_runtime_is_main_thread(): i32 { return 0; }\n",
   );
   writeFileSync(
     resolve(runtimeCollisionProject, "z.json"),
@@ -5714,6 +8368,925 @@ test("builds and caches a foreign-header project through the standalone native d
     { encoding: "utf8" },
   );
   assert.equal(foreignExecution.status, 42, foreignExecution.stderr);
+}, 300_000);
+
+test("reuses a foreign-header contract across runs until a recorded input changes", () => {
+  const { directory, driver } = standaloneDriver();
+  // A driver of its own, so the adapter beside it is this test's wrapper,
+  // which records each launch.
+  const root = resolve(directory, "foreign-stamp");
+  const bin = resolve(root, "bin");
+  const pathTools = resolve(root, "path-tools");
+  const clangTools = resolve(root, "clang-tools");
+  const project = resolve(root, "project");
+  const edited = resolve(root, "edited");
+  for (const path of [bin, pathTools, clangTools, project, edited]) mkdirSync(path, { recursive: true });
+  const localDriver = resolve(bin, "z");
+  copyFileSync(driver, localDriver);
+  chmodSync(localDriver, 0o755);
+  cpSync(resolve(directory, "stdlib"), resolve(bin, "stdlib"), { recursive: true });
+  const launchLog = resolve(root, "launches.log");
+  // While this file exists, the next launch edits a header it is about to read.
+  const editFlag = resolve(root, "edit-during-run");
+  const writeAdapter = (path: string, label: string) => {
+    writeFileSync(
+      path,
+      `#!/bin/sh\nprintf '${label}\\n' >> ${JSON.stringify(launchLog)}\n`
+        + `if [ -f ${JSON.stringify(editFlag)} ]; then rm ${JSON.stringify(editFlag)}; `
+        + `printf 'int stamp_late(void);\\n' >> ${JSON.stringify(resolve(edited, "types.h"))}; fi\n`
+        + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
+    );
+    chmodSync(path, 0o755);
+  };
+  const launches = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n") : [];
+  // On a filesystem with coarse timestamps, an input written just before a
+  // check could share the time the driver reads before starting the adapter,
+  // which withholds the stamp.
+  const past = new Date("2001-01-01T00:00:00Z");
+  const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
+  const adjacentAdapter = resolve(bin, "z-foreign-adapter");
+  writeAdapter(adjacentAdapter, "adjacent");
+  writeAdapter(resolve(pathTools, "z-foreign-adapter"), "path");
+  const writeSource = (projectDirectory: string, body: string) => writeFileSync(
+    resolve(projectDirectory, "main.zs"),
+    `import native from "./api.h";\nfunction main(): i32 { return ${body}; }\n`,
+  );
+  for (const projectDirectory of [project, edited]) {
+    writeFileSync(resolve(projectDirectory, "types.h"), "#define STAMP_INT int\n");
+    writeFileSync(resolve(projectDirectory, "api.h"), '#include "types.h"\nSTAMP_INT stamp_value(void);\n');
+    writeSource(projectDirectory, "native.stamp_value()");
+    writeFileSync(
+      resolve(projectDirectory, "z.json"),
+      `${JSON.stringify({ target: { name: "stamp", entry: "main.zs" } })}\n`,
+    );
+    settle(resolve(projectDirectory, "types.h"), resolve(projectDirectory, "api.h"));
+  }
+  settle(adjacentAdapter, resolve(pathTools, "z-foreign-adapter"));
+  const environment: Record<string, string | undefined> = {
+    ...process.env,
+    PATH: `${clangTools}${delimiter}${pathTools}${delimiter}${process.env.PATH ?? ""}`,
+  };
+  delete environment.SDKROOT;
+  delete environment.DEVELOPER_DIR;
+  const runCheck = (expectedLaunches: number, status = 0, projectDirectory = project) => {
+    const result = spawnSync(
+      localDriver,
+      ["check", resolve(projectDirectory, "main.zs")],
+      { encoding: "utf8", env: environment },
+    );
+    assert.equal(result.status, status, result.stderr);
+    assert.equal(launches().length, expectedLaunches, launches().join(" "));
+    return result;
+  };
+  const stampOf = (projectDirectory: string) => {
+    const foreignDirectory = resolve(projectDirectory, ".z-cache/foreign");
+    const artifacts = readdirSync(foreignDirectory).filter((entry) => entry.endsWith(".zfdcl"));
+    assert.equal(artifacts.length, 1);
+    assert.deepEqual(readdirSync(foreignDirectory).filter((entry) => entry.endsWith(".started")), []);
+    return resolve(foreignDirectory, `${artifacts[0]}.stamp`);
+  };
+
+  runCheck(1);
+  const stamp = stampOf(project);
+  assert.ok(existsSync(stamp));
+  // An unchanged project reuses the artifact without starting the adapter,
+  // even when the module changes.
+  runCheck(1);
+  writeSource(project, "native.stamp_value() + native.stamp_extra()");
+  assert.match(runCheck(1, 1).stderr, /stamp_extra/);
+
+  // Only the included header changes; its new declaration is visible.
+  writeFileSync(resolve(project, "types.h"), "#define STAMP_INT int\nint stamp_extra(void);\n");
+  settle(resolve(project, "types.h"));
+  runCheck(2);
+  runCheck(2);
+
+  // So does choosing another SDK, developer directory, or Clang.
+  const darwin = process.platform === "darwin";
+  environment.SDKROOT = darwin
+    ? spawnSync("xcrun", ["--show-sdk-path"], { encoding: "utf8" }).stdout.trim()
+    : "/";
+  runCheck(3);
+  runCheck(3);
+  environment.DEVELOPER_DIR = darwin
+    ? spawnSync("xcode-select", ["-p"], { encoding: "utf8" }).stdout.trim()
+    : "/";
+  runCheck(4);
+  runCheck(4);
+  const realClang = spawnSync("which", ["clang"], { encoding: "utf8" }).stdout.trim();
+  const clangWrapper = resolve(clangTools, "clang");
+  writeFileSync(clangWrapper, `#!/bin/sh\nexec ${JSON.stringify(realClang)} "$@"\n`);
+  chmodSync(clangWrapper, 0o755);
+  runCheck(5);
+  runCheck(5);
+
+  // And a touched adapter, or a different one.
+  const earlier = new Date("2000-01-01T00:00:00Z");
+  utimesSync(adjacentAdapter, earlier, earlier);
+  runCheck(6);
+  rmSync(adjacentAdapter);
+  runCheck(7);
+  runCheck(7);
+  assert.deepEqual(launches(), [...Array(6).fill("adjacent"), "path"]);
+
+  // A corrupt or missing stamp is a miss.
+  writeFileSync(stamp, "corrupt\n");
+  runCheck(8);
+  assert.notEqual(readFileSync(stamp, "utf8"), "corrupt\n");
+  rmSync(stamp);
+  runCheck(9);
+  assert.ok(existsSync(stamp));
+  runCheck(9);
+
+  // A header edited while the adapter runs leaves no usable stamp, so the
+  // next run starts the adapter again.
+  writeFileSync(editFlag, "");
+  runCheck(10, 0, edited);
+  assert.equal(existsSync(editFlag), false);
+  assert.equal(readFileSync(stampOf(edited), "utf8"), "");
+  runCheck(11, 0, edited);
+  assert.notEqual(readFileSync(stampOf(edited), "utf8"), "");
+  runCheck(11, 0, edited);
+}, 300_000);
+
+// A driver of its own whose adjacent adapter records each launch, a stand-in
+// SDK outside every project, and projects that import from it.
+function machineCacheFixture(name: string) {
+  const { directory, driver } = standaloneDriver();
+  const root = resolve(directory, name);
+  const bin = resolve(root, "bin");
+  const sdk = resolve(root, "sdk");
+  const machine = resolve(root, "machine");
+  for (const path of [bin, sdk]) mkdirSync(path, { recursive: true });
+  const localDriver = resolve(bin, "z");
+  copyFileSync(driver, localDriver);
+  chmodSync(localDriver, 0o755);
+  cpSync(resolve(directory, "stdlib"), resolve(bin, "stdlib"), { recursive: true });
+  const launchLog = resolve(root, "launches.log");
+  // While `barrier` exists, each launch waits there until two have started.
+  const barrier = resolve(root, "barrier");
+  const adapter = resolve(bin, "z-foreign-adapter");
+  writeFileSync(
+    adapter,
+    `#!/bin/sh\nprintf '%s\\n' "$3" >> ${JSON.stringify(launchLog)}\n`
+      + `if [ -d ${JSON.stringify(barrier)} ]; then : > ${JSON.stringify(barrier)}/$$; n=0; `
+      + `while [ "$(ls ${JSON.stringify(barrier)} | wc -l)" -lt 2 ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; fi\n`
+      + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
+  );
+  chmodSync(adapter, 0o755);
+  // The angle-bracket include is searched in the importing module's
+  // directory before the SDK.
+  writeFileSync(resolve(sdk, "machine.h"), "#include <machine-types.h>\nMACHINE_INT machine_value(void);\n");
+  writeFileSync(resolve(sdk, "machine-types.h"), "#define MACHINE_INT int\n");
+  writeFileSync(resolve(sdk, "other.h"), "int other_value(void);\n");
+  // See the stamp test: inputs written just before a check would withhold its stamp.
+  const past = new Date("2001-01-01T00:00:00Z");
+  const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
+  settle(adapter, ...["machine.h", "machine-types.h", "other.h"].map((file) => resolve(sdk, file)));
+  const project = (projectName: string, body = "native.machine_value()", header = "machine.h", headerText?: string) => {
+    const projectDirectory = resolve(root, projectName);
+    mkdirSync(projectDirectory, { recursive: true });
+    if (headerText !== undefined) {
+      writeFileSync(resolve(sdk, header), headerText);
+      settle(resolve(sdk, header));
+    }
+    writeFileSync(
+      resolve(projectDirectory, "main.zs"),
+      `import native from "${header}";\nfunction main(): i32 { return ${body}; }\n`,
+    );
+    writeFileSync(
+      resolve(projectDirectory, "z.json"),
+      `${JSON.stringify({ target: { name: projectName, entry: "main.zs", includeDirectories: [sdk] } })}\n`,
+    );
+    return projectDirectory;
+  };
+  const environment: Record<string, string | undefined> = { ...process.env, Z_CACHE_DIR: machine };
+  // Where each launch was told to write.
+  const outputs = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n") : [];
+  const launches = () => outputs().length;
+  const runCheck = (projectDirectory: string, expectedLaunches: number, env = environment) => {
+    const result = spawnSync(localDriver, ["check", resolve(projectDirectory, "main.zs")], { encoding: "utf8", env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(launches(), expectedLaunches);
+  };
+  // Every name in a cache directory but the eviction marker and the adapters'
+  // hashes, so leftover staging directories show.
+  const entries = (cache = machine) => {
+    const foreign = resolve(cache, "foreign");
+    return existsSync(foreign)
+      ? readdirSync(foreign).filter((name) => name !== ".evicted" && !name.endsWith(".adapter")).sort()
+      : [];
+  };
+  const entryFiles = (cache = machine) => {
+    const names = entries(cache);
+    assert.equal(names.length, 1, names.join(" "));
+    return readdirSync(resolve(cache, "foreign", names[0]!)).sort();
+  };
+  const checkAsync = (source: string) => new Promise<{ status: number | null; stderr: string }>((done) => {
+    const child = spawn(localDriver, ["check", source], { env: environment });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (status) => done({ status, stderr }));
+  });
+  return { root, sdk, machine, barrier, localDriver, adapter, environment, project, settle, outputs, launches, runCheck, checkAsync, entries, entryFiles };
+}
+
+const machineEntryFiles = ["contract.zfdcl", "contract.zfdcl.deps", "contract.zfdcl.meta", "contract.zfdcl.stamp"];
+// What a project that reads a machine-wide entry in place keeps, and one with
+// an artifact of its own.
+const recordSuffixes = [".deps", ".entry", ".stamp"];
+const artifactSuffixes = ["", ".deps", ".meta", ".stamp"];
+const projectArtifacts = (project: string) => {
+  const names = readdirSync(resolve(project, ".z-cache/foreign")).filter((name) => name !== ".evicted" && name !== "shared");
+  const identities = [...new Set(names.map((name) => name.slice(0, 22)))];
+  return identities.map((identity) => ({
+    path: resolve(project, ".z-cache/foreign", identity),
+    suffixes: names.filter((name) => name.startsWith(identity)).map((name) => name.slice(22)).sort(),
+  }));
+};
+const projectSuffixes = (project: string) => projectArtifacts(project).map(({ suffixes }) => suffixes);
+// A file's stamp, as the driver takes it.
+const fileStamp = (path: string) => {
+  const info = statSync(path, { bigint: true });
+  return `${info.mtimeNs} ${info.size} ${info.ino}`;
+};
+
+test("shares a foreign-header contract between projects through the machine-wide cache", () => {
+  const f = machineCacheFixture("machine-cache");
+  const { sdk, machine, environment, project, settle, runCheck, entries, entryFiles } = f;
+
+  // A cold check publishes an entry; a project elsewhere then starts no
+  // adapter. Both read the entry in place and keep no copy, the adapter's own
+  // included.
+  const a = project("a");
+  runCheck(a, 1);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  const b = project("b");
+  runCheck(b, 1);
+  for (const reader of [a, b]) {
+    runCheck(reader, 1);
+    assert.deepEqual(projectSuffixes(reader), [recordSuffixes]);
+    assert.equal(existsSync(resolve(reader, ".z-cache/foreign/shared")), false);
+  }
+
+  // A header in the importing module's directory that the SDK's include
+  // would find first is seen, and that import, having read the project,
+  // publishes nothing.
+  const shadowed = project("shadowed", "native.machine_shadow()");
+  writeFileSync(resolve(shadowed, "machine-types.h"), "#define MACHINE_INT int\nint machine_shadow(void);\n");
+  settle(resolve(shadowed, "machine-types.h"));
+  runCheck(shadowed, 2);
+  assert.deepEqual(projectSuffixes(shadowed), [artifactSuffixes]);
+  assert.equal(readdirSync(resolve(shadowed, ".z-cache/foreign/shared")).length, 1);
+  runCheck(shadowed, 2);
+  const local = project("local", "native.local_value()", "./local.h");
+  writeFileSync(resolve(local, "local.h"), "int local_value(void);\n");
+  settle(resolve(local, "local.h"));
+  runCheck(local, 3);
+  assert.equal(entries().length, 1);
+
+  // A recorded input that changes makes the entry stale: the next cold
+  // check replaces it, and projects that read it take the new one.
+  writeFileSync(resolve(sdk, "machine-types.h"), "#define MACHINE_INT int\nint machine_extra(void);\n");
+  settle(resolve(sdk, "machine-types.h"));
+  runCheck(project("edited", "native.machine_extra()"), 4);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  runCheck(project("after-edit", "native.machine_extra()"), 4);
+  runCheck(b, 4);
+
+  // `off` neither reads nor publishes.
+  const off = { ...environment, Z_CACHE_DIR: "off" };
+  runCheck(project("off-hit"), 5, off);
+  runCheck(project("off-publish", "native.other_value()", "other.h"), 6, off);
+  assert.equal(entries().length, 1);
+
+  // Without Z_CACHE_DIR the cache lives under the home directory.
+  const home = resolve(f.root, "home");
+  const homeCache = process.platform === "darwin"
+    ? resolve(home, "Library/Caches/z")
+    : resolve(home, ".cache/z");
+  const homeEnvironment: Record<string, string | undefined> = { ...environment, HOME: home };
+  delete homeEnvironment.Z_CACHE_DIR;
+  delete homeEnvironment.XDG_CACHE_HOME;
+  runCheck(project("home-one"), 7, homeEnvironment);
+  assert.deepEqual(entryFiles(homeCache), machineEntryFiles);
+  runCheck(project("home-two"), 7, homeEnvironment);
+
+  // The cache can be deleted at any time, at the cost of one adapter run for
+  // each entry: other projects read the new one.
+  rmSync(machine, { recursive: true });
+  runCheck(b, 8);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  runCheck(resolve(f.root, "after-edit"), 8);
+
+  // `off` makes the project its own artifact, which serves it from then on.
+  runCheck(b, 9, off);
+  assert.deepEqual(projectSuffixes(b), [artifactSuffixes]);
+  runCheck(b, 9);
+}, 300_000);
+
+test("loads a machine-wide entry again when another run replaced it", () => {
+  const f = machineCacheFixture("machine-cache-replaced-entry");
+  const header = resolve(f.sdk, "machine-types.h");
+  const original = readFileSync(header, "utf8");
+  const a = f.project("a");
+  f.runCheck(a, 1);
+  writeFileSync(header, "#define MACHINE_INT int\nint machine_extra(void);\n");
+  f.settle(header);
+  f.runCheck(f.project("edited", "native.machine_extra()"), 2);
+  // The project's record is current again, but its entry holds the edit.
+  writeFileSync(header, original);
+  f.settle(header);
+  f.runCheck(a, 3);
+  f.runCheck(f.project("restored"), 3);
+}, 300_000);
+
+test("keeps what the machine-wide cache refused in the project, with the adapter's copy", () => {
+  const f = machineCacheFixture("machine-cache-refused");
+  const project = f.project("refused", "other() + native.machine_shadow()");
+  // The SDK's header includes this one.
+  writeFileSync(resolve(project, "machine-types.h"), "#define MACHINE_INT int\nint machine_shadow(void);\n");
+  f.settle(resolve(project, "machine-types.h"));
+  const main = resolve(project, "main.zs");
+  writeFileSync(main, `import { other } from "./other.zs";\n${readFileSync(main, "utf8")}`);
+  writeFileSync(
+    resolve(project, "other.zs"),
+    'import native from "machine.h";\nexport function other(): i32 { return native.machine_value(); }\n',
+  );
+  f.runCheck(project, 2);
+  assert.deepEqual(f.entries(), []);
+  assert.deepEqual(projectSuffixes(project), [artifactSuffixes, artifactSuffixes]);
+  assert.equal(readdirSync(resolve(project, ".z-cache/foreign/shared")).length, 1);
+  // The second import runs where the first one's copy is.
+  assert.deepEqual(
+    f.outputs().map((path) => path.startsWith(realpathSync(project))),
+    [false, true],
+  );
+  f.runCheck(project, 2);
+}, 300_000);
+
+test("runs and builds a project whose foreign contract is read in place", () => {
+  const f = machineCacheFixture("machine-cache-run");
+  f.runCheck(f.project("publisher", "native.MACHINE_ANSWER", "answer.h", "#define MACHINE_ANSWER 7\n"), 1);
+  const project = f.project("runner", "native.MACHINE_ANSWER", "answer.h");
+  const run = () => {
+    const result = spawnSync(f.localDriver, ["run", resolve(project, "main.zs")], { encoding: "utf8", env: f.environment });
+    assert.equal(result.stderr, "");
+    return result;
+  };
+  // The program cache reads the inputs the project records for the entry.
+  const first = run();
+  assert.equal(first.status, 7);
+  assert.match(first.stdout, /compiled 1 Z modules/);
+  assert.match(run().stdout, /cache hit/);
+  assert.equal(f.launches(), 1);
+  assert.deepEqual(projectSuffixes(project), [recordSuffixes]);
+  writeFileSync(resolve(f.sdk, "answer.h"), "#define MACHINE_ANSWER 18\n");
+  f.settle(resolve(f.sdk, "answer.h"));
+  assert.equal(run().status, 18);
+  assert.equal(f.launches(), 2);
+}, 300_000);
+
+test("reads a machine-wide entry by the adapter's contents, wherever it is", () => {
+  const f = machineCacheFixture("machine-cache-adapter");
+  const a = f.project("a");
+  f.runCheck(a, 1);
+  const [entry] = f.entries();
+  const contents = readFileSync(f.adapter, "utf8");
+  const adapterRecords = () => readdirSync(resolve(f.machine, "foreign")).filter((name) => name.endsWith(".adapter")).sort();
+  const [ownRecord] = adapterRecords();
+  const removeMarkers = () => rmSync(resolve(f.machine, "foreign/.evicted"), { force: true });
+
+  // A warm run does not read the adapter: it still works with one that
+  // nobody may read.
+  chmodSync(f.adapter, 0o111);
+  f.runCheck(a, 1);
+  chmodSync(f.adapter, 0o755);
+
+  // The same bytes built again, or installed beside another driver.
+  const rebuild = (path: string, text: string) => {
+    rmSync(path, { force: true });
+    writeFileSync(path, text);
+    chmodSync(path, 0o755);
+    f.settle(path);
+  };
+  rebuild(f.adapter, contents);
+  f.runCheck(a, 1);
+  f.runCheck(f.project("rebuilt"), 1);
+  const otherBin = resolve(f.root, "other-bin");
+  cpSync(resolve(f.root, "bin"), otherBin, { recursive: true });
+  const otherAdapter = resolve(otherBin, "z-foreign-adapter");
+  f.settle(otherAdapter);
+  const otherCheck = (project: string, launches: number) => {
+    const result = spawnSync(resolve(otherBin, "z"), ["check", resolve(project, "main.zs")], { encoding: "utf8", env: f.environment });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(f.launches(), launches);
+  };
+  otherCheck(f.project("other-driver"), 1);
+  otherCheck(a, 1);
+  assert.deepEqual(f.entries(), [entry]);
+  assert.equal(adapterRecords().length, 2);
+
+  // Other bytes make another entry, and each installed adapter's stays.
+  rebuild(otherAdapter, `${contents}# another build\n`);
+  removeMarkers();
+  otherCheck(a, 2);
+  const [other] = f.entries().filter((name) => name !== entry);
+  assert.deepEqual(f.entries(), [entry, other].sort());
+  removeMarkers();
+  f.runCheck(f.project("second-header", "native.other_value()", "other.h"), 3);
+  assert.equal(f.entries().length, 3);
+  f.runCheck(a, 3);
+
+  // Once that one is gone, so are its entries and its hash.
+  rmSync(otherBin, { recursive: true });
+  removeMarkers();
+  writeFileSync(resolve(f.sdk, "third.h"), "int third_value(void);\n");
+  f.settle(resolve(f.sdk, "third.h"));
+  f.runCheck(f.project("third-header", "native.third_value()", "third.h"), 4);
+  assert.ok(f.entries().includes(entry!));
+  assert.ok(!f.entries().includes(other!));
+  assert.equal(f.entries().length, 3);
+  assert.deepEqual(adapterRecords(), [ownRecord]);
+
+  // A project whose entry was evicted publishes it again.
+  rebuild(f.adapter, `${contents}# a newer build\n`);
+  removeMarkers();
+  f.runCheck(f.project("newer"), 5);
+  assert.equal(f.entries().length, 1);
+  rebuild(f.adapter, contents);
+  f.runCheck(a, 6);
+  f.runCheck(f.project("older"), 6);
+}, 300_000);
+
+test("publishes nothing from an adapter replaced while it runs", () => {
+  const f = machineCacheFixture("machine-cache-replaced");
+  const contents = readFileSync(f.adapter, "utf8");
+  // This adapter puts another in its place, with an old time, and goes on.
+  const next = resolve(f.root, "next-adapter");
+  writeFileSync(next, contents);
+  chmodSync(next, 0o755);
+  f.settle(next);
+  const replacing = contents.replace("\nexec ", `\nif [ -f ${JSON.stringify(next)} ]; then mv ${JSON.stringify(next)} ${JSON.stringify(f.adapter)}; fi\nexec `);
+  assert.notEqual(replacing, contents);
+  writeFileSync(f.adapter, replacing);
+  f.settle(f.adapter);
+  const project = f.project("replaced");
+  f.runCheck(project, 1);
+  assert.deepEqual(f.entries(), []);
+  f.runCheck(project, 2);
+  assert.equal(f.entries().length, 1);
+}, 300_000);
+
+// Checks `project` while `directory`, which holds the `metadata` of the
+// artifact it reads, goes between the check finding the artifact current and
+// reading it: opening a named pipe waits until its other end is opened.
+const checkWhileRemoved = async (
+  f: ReturnType<typeof machineCacheFixture>,
+  project: string,
+  directory: string,
+  metadata: string,
+  env = f.environment,
+) => {
+  rmSync(resolve(directory, metadata));
+  assert.equal(spawnSync("mkfifo", [resolve(directory, metadata)]).status, 0);
+  const child = spawn(f.localDriver, ["check", resolve(project, "main.zs")], { env });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const closed = new Promise<number | null>((done) => child.on("close", done));
+  await new Promise((done) => setTimeout(done, 1_500));
+  assert.equal(child.exitCode, null, "the check never read the metadata");
+  const aside = resolve(f.root, "aside");
+  renameSync(directory, aside);
+  // Fails, should the check not be waiting, instead of waiting itself.
+  closeSync(openSync(resolve(aside, metadata), constants.O_WRONLY | constants.O_NONBLOCK));
+  assert.equal(await closed, 0, stderr);
+};
+
+test("loads a machine-wide entry again when it goes before it is read", async () => {
+  const f = machineCacheFixture("vanished-entry");
+  const project = f.project("reader");
+  f.runCheck(project, 1);
+  await checkWhileRemoved(f, project, resolve(f.machine, "foreign", f.entries()[0]!), "contract.zfdcl.meta");
+  assert.equal(f.launches(), 2);
+  assert.deepEqual(f.entryFiles(), machineEntryFiles);
+  f.runCheck(project, 2);
+}, 300_000);
+
+test("loads a project's own artifact again when it goes before it is read", async () => {
+  const f = machineCacheFixture("vanished-artifact");
+  const off = { ...f.environment, Z_CACHE_DIR: "off" };
+  const project = f.project("own");
+  f.runCheck(project, 1, off);
+  const metadata = `${basename(projectArtifacts(project)[0]!.path)}.meta`;
+  await checkWhileRemoved(f, project, resolve(project, ".z-cache/foreign"), metadata, off);
+  assert.equal(f.launches(), 2);
+  f.runCheck(project, 2, off);
+}, 300_000);
+
+test("shares a declared foreign-header contract between projects whose .zd text matches", () => {
+  const f = machineCacheFixture("machine-cache-declared");
+  const { machine, project, settle, runCheck, entries, entryFiles } = f;
+  const declared = (projectName: string, contract: string) => {
+    const projectDirectory = project(projectName);
+    const contractPath = resolve(projectDirectory, "machine.h.zd");
+    writeFileSync(contractPath, contract);
+    settle(contractPath);
+    return projectDirectory;
+  };
+  const contract = 'declare module "machine.h" {\n  export function machine_value(): _;\n}\n';
+  const projectDependencies = (projectDirectory: string) => {
+    const foreign = resolve(projectDirectory, ".z-cache/foreign");
+    const deps = readdirSync(foreign).filter((name) => name.endsWith(".zfdcl.deps"));
+    assert.equal(deps.length, 1, deps.join(" "));
+    return readFileSync(resolve(foreign, deps[0]!), "utf8").split("\0");
+  };
+
+  // The entry leaves out the publisher's `.zd`; a project elsewhere with the
+  // same text starts no adapter and records its own.
+  const a = declared("declared-a", contract);
+  runCheck(a, 1);
+  assert.deepEqual(entryFiles(), machineEntryFiles);
+  const entryDependencies = readFileSync(resolve(machine, "foreign", entries()[0]!, "contract.zfdcl.deps"), "utf8");
+  assert.ok(!entryDependencies.includes(".zd"), entryDependencies);
+  const b = declared("declared-b", contract);
+  runCheck(b, 1);
+  assert.ok(projectDependencies(b).includes(realpathSync(resolve(b, "machine.h.zd"))));
+  runCheck(b, 1);
+
+  // Other text is another entry, and editing a project's `.zd` leaves the one
+  // it read.
+  writeFileSync(resolve(b, "machine.h.zd"), `${contract}\n`);
+  settle(resolve(b, "machine.h.zd"));
+  runCheck(b, 2);
+  assert.equal(entries().length, 2);
+  runCheck(declared("declared-c", `${contract}\n`), 2);
+  runCheck(declared("declared-d", contract), 2);
+}, 300_000);
+
+test("publishes one machine-wide entry when cold checks race", async () => {
+  const f = machineCacheFixture("machine-cache-race");
+  const { project, runCheck, checkAsync, entryFiles } = f;
+  const checkBoth = async (first: string, second: string) => {
+    mkdirSync(f.barrier);
+    const results = await Promise.all([first, second].map((directory) => checkAsync(resolve(directory, "main.zs"))));
+    for (const result of results) assert.equal(result.status, 0, result.stderr);
+    rmSync(f.barrier, { recursive: true });
+    assert.deepEqual(entryFiles(), machineEntryFiles);
+  };
+  // Both adapters run at once, so both checks publish.
+  await checkBoth(project("first"), project("second"));
+  assert.equal(f.launches(), 2);
+  runCheck(project("third"), 2);
+
+  // As do two checks of one project, whose record they both write.
+  rmSync(f.machine, { recursive: true });
+  const shared = project("shared");
+  await checkBoth(shared, shared);
+  assert.equal(f.launches(), 4);
+  assert.deepEqual(projectSuffixes(shared), [recordSuffixes]);
+  runCheck(shared, 4);
+}, 300_000);
+
+const hexName = (label: string, digits: number) => createHash("sha256").update(label).digest("hex").slice(0, digits);
+
+test("evicts machine-wide entries whose recorded inputs changed, at most once a day", async () => {
+  const f = machineCacheFixture("machine-cache-eviction");
+  const { sdk, machine, project, settle, runCheck, entries } = f;
+  const foreign = resolve(machine, "foreign");
+  const marker = resolve(foreign, ".evicted");
+  for (const name of ["live", "late", "locked"]) {
+    writeFileSync(resolve(sdk, `${name}.h`), `int ${name}_value(void);\n`);
+    settle(resolve(sdk, `${name}.h`));
+  }
+  const stampPath = (entry: string) => resolve(foreign, entry, "contract.zfdcl.stamp");
+
+  // Another build of the adapter leaves the first entry unmatchable.
+  const a = project("a");
+  runCheck(a, 1);
+  const [rebuilt] = entries();
+  const oldAdapter = fileStamp(f.adapter);
+  writeFileSync(f.adapter, `${readFileSync(f.adapter, "utf8")}# another build\n`);
+  settle(f.adapter);
+  const other = project("other", "native.other_value()", "other.h");
+  runCheck(other, 2);
+  const [current] = entries().filter((name) => name !== rebuilt);
+  const stamp = readFileSync(stampPath(current!), "utf8");
+  const missing = stamp.replace(resolve(sdk, "other.h"), resolve(sdk, "gone.h"));
+  assert.notEqual(missing, stamp);
+
+  // Copies of the current entry, each with a stamp of its own.
+  const plant = (name: string, text: string) => {
+    cpSync(resolve(foreign, current!), resolve(foreign, name), { recursive: true });
+    writeFileSync(stampPath(name), text);
+    return name;
+  };
+  const temporary = (name: string, file: string, old = true, copy?: string) => {
+    mkdirSync(resolve(foreign, name));
+    writeFileSync(resolve(foreign, name, file), "");
+    if (copy) {
+      mkdirSync(resolve(foreign, name, "shared"));
+      writeFileSync(resolve(foreign, name, copy), "");
+    }
+    if (old) settle(resolve(foreign, name));
+    return name;
+  };
+  // The first format had the adapter's file stamp in place of its hash.
+  const firstFormat = (text: string, adapterStamp: string) => {
+    const older = text.replace("zfdcl-stamp-v2 ", "zfdcl-stamp-v1 ")
+      .replace(/\nadapter [0-9a-f]{64}\n/, `\n${adapterStamp} ${realpathSync(f.adapter)}\n`);
+    assert.ok(older.includes(adapterStamp));
+    return older;
+  };
+  const evicted = [
+    rebuilt!,
+    plant(hexName("first format, other adapter", 64), firstFormat(stamp, oldAdapter)),
+    plant(hexName("first format, missing header", 64), firstFormat(missing, fileStamp(f.adapter))),
+    plant(hexName("missing header", 64), missing),
+    plant(hexName("other clang", 64), stamp.replace(/\tclang=\d+/, "\tclang=1")),
+    temporary(".staged-abcDEF", "contract.zfdcl"),
+    temporary(".stale-abc123", "contract.zfdcl.stamp"),
+    temporary(".staged-killed", "contract.zfdcl.123.deps.make", true, `shared/${hexName("killed", 64)}.json`),
+  ];
+  const kept = [
+    current!,
+    plant(hexName("first format", 64), firstFormat(stamp, fileStamp(f.adapter))),
+    // The user can select that developer directory again.
+    plant(hexName("other xcode-select", 64), stamp.replace(/\txcode-select=[^\n]*/, "\txcode-select=1 2 3")),
+    // Stamps this compiler cannot parse.
+    plant(hexName("later format", 64), missing.replace("zfdcl-stamp-v2 ", "zfdcl-stamp-v3 ")),
+    plant(hexName("other line", 64), missing.replace(/\nadapter [0-9a-f]{64}\n/, "\nunknown\n")),
+    plant(hexName("empty", 64), ""),
+    // Names and contents the cache does not write.
+    plant(hexName("short name", 63), missing),
+    plant(`${hexName("suffixed name", 64)}.bak`, missing),
+    plant(hexName("extra file", 64), missing),
+    temporary(".staged-notes1", "notes.txt"),
+    temporary(".staged-notes2", "contract.zfdcl", true, "shared/notes.txt"),
+    temporary(".staged-abcdefg", "contract.zfdcl"),
+    temporary(".staged-newest", "contract.zfdcl", false),
+    "notes.txt",
+  ];
+  writeFileSync(resolve(foreign, hexName("extra file", 64), "notes.txt"), "");
+  writeFileSync(resolve(foreign, "notes.txt"), "");
+  const all = [...evicted, ...kept].sort();
+  assert.deepEqual(entries(), all);
+
+  // Within a day of the last eviction nothing is removed.
+  runCheck(project("late", "native.late_value()", "late.h"), 3);
+  const [late] = entries().filter((name) => !all.includes(name));
+  kept.push(late!);
+  assert.deepEqual(entries(), [...evicted, ...kept].sort());
+
+  // Nor, once a day has passed, by a run that starts no adapter: one that is
+  // warm, or one that takes a machine-wide entry.
+  settle(marker);
+  runCheck(other, 3);
+  runCheck(project("other-again", "native.other_value()", "other.h"), 3);
+  // Nor by z lsp, even when it starts the adapter.
+  const live = realpathSync(project("live", "native.live_value()", "live.h"));
+  const uri = `file://${resolve(live, "main.zs")}`;
+  const server = startLanguageServer(f.localDriver, f.environment as NodeJS.ProcessEnv);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("textDocument/didOpen", {
+      textDocument: { uri, languageId: "z", version: 1, text: readFileSync(resolve(live, "main.zs"), "utf8") },
+    });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+  } finally {
+    server.kill();
+  }
+  assert.equal(f.launches(), 4);
+  kept.push(entries().find((name) => ![...evicted, ...kept].includes(name))!);
+  assert.deepEqual(entries(), [...evicted, ...kept].sort());
+  assert.equal(statSync(marker).mtimeMs, new Date("2001-01-01T00:00:00Z").getTime());
+
+  // Failing to remove anything fails no command.
+  chmodSync(foreign, 0o555);
+  try {
+    runCheck(project("locked", "native.locked_value()", "locked.h"), 5);
+  } finally {
+    chmodSync(foreign, 0o755);
+  }
+  assert.deepEqual(entries(), [...evicted, ...kept].sort());
+  settle(marker);
+
+  // The next run that starts the adapter evicts, a failed check included.
+  const failing = project("failing", "native.locked_value() + missing", "locked.h");
+  const failed = spawnSync(f.localDriver, ["check", resolve(failing, "main.zs")], { encoding: "utf8", env: f.environment });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(f.launches(), 6);
+  kept.push(entries().find((name) => ![...evicted, ...kept].includes(name))!);
+  assert.deepEqual(entries(), kept.sort());
+  assert.ok(Date.now() - statSync(marker).mtimeMs < 3_600_000);
+}, 300_000);
+
+test("evicts a project's stale artifacts and the adapter copies no artifact names", () => {
+  const f = machineCacheFixture("project-cache-eviction");
+  const off = { ...f.environment, Z_CACHE_DIR: "off" };
+  const project = f.project("evicting");
+  f.runCheck(project, 1, off);
+  const foreign = resolve(project, ".z-cache/foreign");
+  const shared = resolve(foreign, "shared");
+  const own = readdirSync(foreign).find((name) => name.endsWith(".zfdcl"))!;
+  const stamp = readFileSync(resolve(foreign, `${own}.stamp`), "utf8");
+  const missing = stamp.replace(resolve(f.sdk, "machine.h"), resolve(f.sdk, "gone.h"));
+  assert.notEqual(missing, stamp);
+  const siblings = ["", ".deps", ".meta"];
+  // An artifact with a metadata key, and an adapter copy, of its own.
+  const plant = (label: string, text: string | undefined, files = siblings, old = true) => {
+    const artifact = resolve(foreign, `${hexName(label, 16)}.zfdcl`);
+    for (const suffix of files) copyFileSync(resolve(foreign, `${own}${suffix}`), `${artifact}${suffix}`);
+    if (text !== undefined) writeFileSync(`${artifact}.stamp`, text);
+    if (old) f.settle(`${artifact}.deps`);
+    const copy = resolve(shared, `${hexName(label, 64)}.json`);
+    if (files.includes(".meta")) writeFileSync(`${artifact}.meta`, `${hexName(label, 64)}\n`);
+    writeFileSync(copy, "{}");
+    return [...files.map((suffix) => `${artifact}${suffix}`), ...(text === undefined ? [] : [`${artifact}.stamp`]), copy];
+  };
+  // What an interrupted run was putting in place.
+  const interrupted = (name: string, file: string, old = true) => {
+    mkdirSync(resolve(foreign, name));
+    writeFileSync(resolve(foreign, name, file), "");
+    if (old) f.settle(resolve(foreign, name));
+    return resolve(foreign, name);
+  };
+  const evicted = [
+    ...plant("no stamp", undefined),
+    ...plant("missing header", missing),
+    ...plant("interrupted", undefined, [".deps"]),
+    interrupted(".staged-abcDEF", "contract.zfdcl.entry"),
+  ];
+  const running = plant("adapter running", undefined);
+  const started = running[0]! + ".started";
+  writeFileSync(started, "started\n");
+  const kept = [
+    ...plant("current", stamp),
+    // Another run may still be producing these.
+    ...plant("just written", undefined, siblings, false),
+    ...running,
+    started,
+    // Stamps this compiler cannot parse.
+    ...plant("later format", missing.replace("zfdcl-stamp-v2 ", "zfdcl-stamp-v3 ")),
+    ...plant("empty", ""),
+    interrupted(".staged-newest", "contract.zfdcl.entry", false),
+    interrupted(".staged-notes1", "notes.txt"),
+  ];
+  // Names the cache does not write.
+  for (const path of [
+    resolve(foreign, "notes.zfdcl"),
+    resolve(foreign, "notes.zfdcl.deps"),
+    resolve(foreign, `${hexName("no stamp", 16)}.zfdcl.bak`),
+    resolve(shared, "notes.json"),
+    resolve(shared, `${hexName("no stamp", 64)}.txt`),
+  ]) {
+    writeFileSync(path, "");
+    f.settle(path);
+    kept.push(path);
+  }
+  const present = (paths: string[]) => paths.filter((path) => existsSync(path));
+
+  // Neither within a day of the last eviction nor on a warm run.
+  rmSync(resolve(foreign, `${own}.stamp`));
+  f.runCheck(project, 2, off);
+  f.settle(resolve(foreign, ".evicted"));
+  f.runCheck(project, 2, off);
+  assert.deepEqual(present(evicted), evicted);
+
+  rmSync(resolve(foreign, `${own}.stamp`));
+  f.runCheck(project, 3, off);
+  assert.deepEqual(present(evicted), []);
+  assert.deepEqual(present(kept), kept);
+  // This project's own artifact and its copy still serve it.
+  f.runCheck(project, 3, off);
+  assert.ok(existsSync(resolve(shared, `${readFileSync(resolve(foreign, `${own}.meta`), "utf8").trim()}.json`)));
+}, 300_000);
+
+test("evicts a project's copies of machine-wide entries", () => {
+  const f = machineCacheFixture("project-copy-eviction");
+  const project = f.project("copies");
+  const main = readFileSync(resolve(project, "main.zs"), "utf8");
+  writeFileSync(resolve(project, "second.zs"), main);
+  f.runCheck(project, 1);
+  const [entry] = f.entries();
+  const [record] = projectArtifacts(project);
+  const foreign = resolve(project, ".z-cache/foreign");
+  const contract = resolve(f.machine, "foreign", entry!, "contract.zfdcl");
+  // A project's own artifact is stamped with the adapter's file stamp.
+  const stamp = readFileSync(`${record!.path}.stamp`, "utf8")
+    .replace(/\nadapter [0-9a-f]{64}\n/, `\n${fileStamp(f.adapter)} ${realpathSync(f.adapter)}\n`);
+  assert.match(stamp, /^zfdcl-stamp-v2 /);
+  mkdirSync(resolve(foreign, "shared"));
+  const plant = (label: string, key: string, old = true, version = "v2") => {
+    const artifact = resolve(foreign, `${hexName(label, 16)}.zfdcl`);
+    copyFileSync(contract, artifact);
+    copyFileSync(`${record!.path}.deps`, `${artifact}.deps`);
+    writeFileSync(`${artifact}.meta`, `${key}\n`);
+    writeFileSync(`${artifact}.stamp`, stamp.replace("zfdcl-stamp-v2 ", `zfdcl-stamp-${version} `));
+    writeFileSync(resolve(foreign, "shared", `${key}.json`), "{}");
+    if (old) f.settle(`${artifact}.deps`);
+    return artifactSuffixes.map((suffix) => `${artifact}${suffix}`);
+  };
+  const key = readFileSync(`${contract}.meta`, "utf8").trim();
+  const copied = [...plant("copy", key), ...plant("copy with the first stamp format", key, true, "v1")];
+  const recent = plant("recent copy", hexName("recent", 64), false);
+  // No entry holds this one, so it still saves the adapter work.
+  const other = plant("another contract", hexName("another", 64));
+  const evict = (launches: number, source: string, header: string) => {
+    f.settle(resolve(foreign, ".evicted"));
+    writeFileSync(resolve(project, "main.zs"), `import native from "${header}";\nfunction main(): i32 { return ${source}; }\n`);
+    f.runCheck(project, launches);
+  };
+  evict(2, "native.other_value()", "other.h");
+  assert.deepEqual(copied.filter((path) => existsSync(path)), []);
+  assert.equal(existsSync(resolve(foreign, "shared", `${key}.json`)), false);
+  for (const path of [...recent, ...other]) assert.ok(existsSync(path), path);
+  // The record of the entry stays, and still serves its module.
+  writeFileSync(resolve(project, "main.zs"), main);
+  f.runCheck(project, 2);
+  assert.deepEqual(readdirSync(foreign).filter((name) => name.startsWith(basename(record!.path))).length, 3);
+}, 300_000);
+
+test("evicts from both header caches in runs that race", async () => {
+  const f = machineCacheFixture("cache-eviction-race");
+  const project = f.project("racing");
+  const main = readFileSync(resolve(project, "main.zs"), "utf8");
+  const sources = ["main.zs", "second.zs", "third.zs", "fourth.zs"].map((name) => resolve(project, name));
+  for (const source of sources) writeFileSync(source, main);
+  f.runCheck(project, 1);
+  const machineForeign = resolve(f.machine, "foreign");
+  const projectForeign = resolve(project, ".z-cache/foreign");
+  const [current] = f.entries();
+  for (let index = 0; index < 50; index += 1) {
+    const entry = resolve(machineForeign, hexName(`${index}`, 64));
+    cpSync(resolve(machineForeign, current!), entry, { recursive: true });
+    const stamp = resolve(entry, "contract.zfdcl.stamp");
+    writeFileSync(stamp, readFileSync(stamp, "utf8").replace(resolve(f.sdk, "machine.h"), resolve(f.sdk, "gone.h")));
+    const artifact = resolve(projectForeign, `${hexName(`${index}`, 16)}.zfdcl`);
+    for (const suffix of ["", ".deps", ".meta"]) copyFileSync(resolve(machineForeign, current!, `contract.zfdcl${suffix}`), `${artifact}${suffix}`);
+    f.settle(`${artifact}.deps`);
+  }
+  // Makes every run start the adapter, then publish and evict at once.
+  writeFileSync(resolve(f.sdk, "machine-types.h"), "#define MACHINE_INT int\nint machine_extra(void);\n");
+  f.settle(resolve(f.sdk, "machine-types.h"), resolve(machineForeign, ".evicted"), resolve(projectForeign, ".evicted"));
+  mkdirSync(f.barrier);
+  const results = await Promise.all(sources.map(f.checkAsync));
+  for (const result of results) assert.equal(result.status, 0, result.stderr);
+  rmSync(f.barrier, { recursive: true });
+  // One whole entry and each source's record of it are left, still current.
+  assert.deepEqual(f.entryFiles(), machineEntryFiles);
+  assert.deepEqual(projectSuffixes(project), sources.map(() => recordSuffixes));
+  const launches = f.launches();
+  assert.ok(launches >= 3, `${launches}`);
+  f.runCheck(project, launches);
+  f.runCheck(f.project("after", "native.machine_extra()"), launches);
+}, 300_000);
+
+// Members of C enums with no typedef, such as Carbon's key codes, are typed
+// constants: each has the type Clang gives it.
+test("imports members of enums without a typedef through the standalone native driver", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const project = resolve(directory, "foreign-anonymous-enum-project");
+  mkdirSync(project);
+  writeFileSync(resolve(project, "anon.h"), [
+    "#include <stdint.h>",
+    "enum { Z_ANSWER = 42, Z_NEXT = Z_ANSWER + 1 };",
+    "enum : uint16_t { Z_SMALL = 7 };",
+    "enum { Z_HIGH_BIT = 0x80000000 };",
+    "enum ZTag { Z_TAGGED = 3 };",
+    // The enum member wins over the macro, which would be u64.
+    "enum { Z_PICK = 1 };",
+    "#define Z_PICK 1ULL",
+    "static inline int z_local(void) { enum { Z_LOCAL = 5 }; return Z_LOCAL; }",
+    "",
+  ].join("\n"));
+  const source = resolve(project, "main.zs");
+  writeFileSync(source, [
+    'import native from "anon.h";',
+    'import console from "std/console";',
+    "function main(): i32 {",
+    "  const answer: i32 = native.Z_ANSWER;",
+    "  const next: i32 = native.Z_NEXT;",
+    "  const small: u16 = native.Z_SMALL;",
+    "  const high: u32 = native.Z_HIGH_BIT;",
+    "  const tagged: i32 = native.Z_TAGGED;",
+    "  const pick: i32 = native.Z_PICK;",
+    "  const keyCode: u16 = 42;",
+    "  console.log(`${answer} ${next} ${small} ${high} ${tagged} ${pick} ${u16(native.Z_ANSWER) == keyCode}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const run = spawnSync(driver, ["run", source], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "42 43 7 2147483648 3 1 true\n");
+  const local = resolve(project, "local.zs");
+  writeFileSync(local, 'import native from "anon.h";\nfunction main(): i32 { return native.Z_LOCAL; }\n');
+  const localCheck = spawnSync(driver, ["check", local], { encoding: "utf8", env: foreignAdapterEnvironment });
+  assert.equal(localCheck.status, 1, localCheck.stderr);
+  assert.ok(localCheck.stderr.includes(
+    `${local}:2:38: error: native contract for "anon.h" has no checked value "Z_LOCAL"`,
+  ), localCheck.stderr);
 }, 300_000);
 
 test("checks header-only, scalar-pointer, and union headers through the standalone native driver", () => {
@@ -6440,15 +10013,15 @@ test("enforces owned foreign handle contracts through the standalone native driv
   );
   assert.match(
     emittedHandleSource,
-    /typedef ZOwnedHandle \* Z_Handle_native_ZOwnedHandle;/,
+    /typedef ZOwnedHandle \* Z_Handle_ZOwnedHandle___z_owned_handle_close__;/,
   );
   assert.match(
     emittedHandleSource,
-    /Z___z_Option_Z_Handle_native_ZOwnedHandle_from_nullable/,
+    /Z___z_Option_Z_Handle_ZOwnedHandle___z_owned_handle_close___from_nullable/,
   );
   assert.match(
     emittedHandleSource,
-    /Z_Handle_native_ZOwnedHandle handle = NULL;/,
+    /Z_Handle_ZOwnedHandle___z_owned_handle_close__ handle = NULL;/,
   );
   assert.match(
     emittedHandleSource,
@@ -6906,11 +10479,11 @@ function main(): i32 {
   );
   assert.match(
     borrowedOnlySource,
-    /typedef ZOwnedHandle \* Z_Handle_native_ZOwnedHandle;/,
+    /typedef ZOwnedHandle \* Z_Handle_ZOwnedHandle__;/,
   );
   assert.doesNotMatch(
     borrowedOnlySource,
-    /Z_Z_Handle_native_ZOwnedHandle_deinit/,
+    /Z_Z_Handle_ZOwnedHandle\w*_deinit/,
   );
 
   writeFileSync(
@@ -6947,6 +10520,937 @@ function main(): i32 {
   );
 }, 300_000);
 
+test("reads `@thread` attributes as executor affinity natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "thread-attribute-project");
+  mkdirSync(project, { recursive: true });
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const place = (folder: string, fixture: string): string => {
+    mkdirSync(resolve(project, folder), { recursive: true });
+    const source = resolve(project, folder, "main.zs");
+    writeFileSync(source, readFileSync(resolve(fixtures, fixture), "utf8"));
+    return source;
+  };
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+
+  const attributes = place("attributes", "thread-attributes.zs");
+  const run = native("run", attributes);
+  assert.equal(run.status, 0, run.stderr);
+
+  const file = place("file", "thread-attribute-file.zs");
+  const fileRun = native("run", file);
+  assert.equal(fileRun.status, 0, fileRun.stderr);
+  const fileTest = native("test", file);
+  assert.equal(fileTest.status, 0, fileTest.stderr);
+  assert.match(fileTest.stdout, /1 passed; 0 failed/);
+  // Without its opt-out, Size takes the file's main default, so the
+  // any-thread function cannot read it.
+  writeFileSync(file, readFileSync(file, "utf8").replace("@thread(any)\nstruct Size", "struct Size"));
+  const unpinned = native("check", file);
+  assert.equal(unpinned.status, 1, unpinned.stdout);
+  assert.match(unpinned.stderr, /error\[Z0711\]: field "Size\.width" requires thread\.main executor context/);
+
+  // Trait affinity exists only in the native compiler.
+  const trait = resolve(project, "trait.zs");
+  writeFileSync(trait, `@thread(main)
+trait Screen {
+  function draw(): i32;
+}
+
+@thread(main)
+class Panel implements Screen {
+  size: i32;
+
+  function draw(): i32 {
+    return this.size;
+  }
+}
+
+@thread(main)
+function main(): i32 {
+  const panel = new Panel({ size: 0 });
+  return panel.draw();
+}
+`);
+  const traitRun = native("run", trait);
+  assert.equal(traitRun.status, 0, traitRun.stderr);
+
+  const misuse = resolve(project, "misuse.zs");
+  for (const [source, expected] of attributeMisuse) {
+    writeFileSync(misuse, source);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  }
+}, 300_000);
+
+test("runs `await f()` of a `@thread(main)` function on thread.main natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "awaited-hop-project");
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const place = (folder: string, fixture: string): string => {
+    mkdirSync(resolve(project, folder), { recursive: true });
+    const source = resolve(project, folder, "main.zs");
+    writeFileSync(source, readFileSync(resolve(fixtures, fixture), "utf8"));
+    return source;
+  };
+
+  // `await f()` hops only the call: the worker evaluates `publish(seed)`'s
+  // argument and passes it into the function that runs the call on
+  // thread.main.
+  const hop = place("hop", "awaited-hop.zs");
+  const emit = native("emit", hop);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.match(emit.stdout, /__z_hop_argument_0/);
+  const run = native("run", hop);
+  assert.equal(run.status, 0, run.stderr);
+
+  // Member opt-out and closure attributes exist only in the native compiler.
+  const optOut = place("opt-out", "thread-member-opt-out.zs");
+  const optOutRun = native("run", optOut);
+  assert.equal(optOutRun.status, 0, optOutRun.stderr);
+
+  const misuse = resolve(project, "misuse.zs");
+  const rejects = (source: string, expected: RegExp): void => {
+    writeFileSync(misuse, source);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  };
+  const publish = "@thread(main)\nfunction publish(value: i32): i32 {\n  return value + 1;\n}\n";
+  rejects(
+    `${publish}\n@thread(main)\nasync function main(): i32 {\n  return await publish(1);\n}\n`,
+    /error\[Z0701\]: this call is already on thread\.main and cannot suspend; call it directly/,
+  );
+  rejects(
+    `import { thread } from "std/thread";\n${publish}\n@thread(main)\nasync function main(): i32 {\n  const worker = thread.spawn((): i32 => publish(1));\n  return await worker;\n}\n`,
+    /error\[Z0711\]: function "publish" requires thread\.main executor context/,
+  );
+  // A `@thread(main)` function value hops the same way.
+  writeFileSync(
+    misuse,
+    `${publish}\nasync function run(operation: @thread(main) (value: i32) => i32): i32 {\n  return await operation(40);\n}\n\n@thread(main)\nasync function main(): i32 {\n  return (await run(publish)) - 41;\n}\n`,
+  );
+  const valueRun = native("run", misuse);
+  assert.equal(valueRun.status, 0, valueRun.stderr);
+  const window = readFileSync(resolve(fixtures, "thread-member-opt-out.zs"), "utf8");
+  rejects(
+    window.replace("    return this.id * 2;", "    return this.title.byteLength > 0 ? 1 : 0;"),
+    /error\[Z0711\]: field "Window\.title" requires thread\.main executor context/,
+  );
+  rejects(
+    window
+      .replace("  function label(): i32 {\n    return this.id * 2;", "  function label(): Window {\n    return this;")
+      .replace("window.label() + window.id", "window.id"),
+    /`@thread\(any\)` method "Window\.label" may use `this` only to reach its type's `@thread\(any\)` members/,
+  );
+  rejects(
+    window.replace("  readonly id: i32;", "  id: i32;"),
+    /`@thread\(any\)` field "Window\.id" must be `readonly`: other threads read it while thread\.main runs/,
+  );
+  rejects(
+    window.replace("@thread(main)\nclass Window", "class Window"),
+    /`@thread\(any\)` on method "label" opts out of its type's `@thread\(main\)`, but its type is not marked `@thread\(main\)`/,
+  );
+  rejects(
+    "type Callback = (value: i32) => i32;\n\n@thread(main)\nfunction main(): i32 {\n  const callback: Callback = @thread(main) (value: i32): i32 => value;\n  return callback(1);\n}\n",
+    /closure is marked `@thread\(main\)`, but its expected function type names no thread/,
+  );
+  rejects(
+    `${publish}\n@thread(main)\nfunction main(): i32 {\n  const anywhere = @thread(any) (value: i32): i32 => publish(value);\n  return anywhere(1);\n}\n`,
+    /error\[Z0711\]: function "publish" requires thread\.main executor context/,
+  );
+  rejects(
+    "@thread(main)\nfunction main(): i32 {\n  const value = @thread(main) 3;\n  return value;\n}\n",
+    /`@thread` in an expression applies to a closure: `@thread\(main\) \(\) => \{ \.\.\. \}`/,
+  );
+}, 300_000);
+
+test("keeps a shared value a worker captured alive after the worker natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "worker-shared-captures-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/native-worker-shared-captures.zs"), "utf8"));
+  const binary = resolve(project, "main");
+  const build = spawnSync(driver, ["build", program, binary], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  // Freed memory often still holds the value, so only the sanitizer is sure to see a use of it.
+  const sanitized = `${binary}-sanitized`;
+  const sanitizedBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${binary}.c`,
+    "-o", sanitized, ...(process.platform === "darwin" ? ["-framework", "CoreFoundation"] : ["-pthread"]),
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+  for (const executable of [binary, sanitized]) {
+    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr || String(run.signal));
+    assert.equal(run.stdout, [
+      "sync 10 11 21", "async 2 5 4", "accepted true", "cancelled true true false",
+      "released 1", "worker 3", "released 2", "lock 7", "mutex true 117", "",
+    ].join("\n"));
+  }
+}, 300_000);
+
+test("hops from a worker spawned inside a closure scheduled on thread.main natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "scheduled-spawn-hop-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-scheduled-spawn-hop.zs"), "utf8"));
+  const run = spawnSync(driver, ["run", program], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "persisted 17\n");
+
+  // The executor is thread.main, through any name the import gives it; any
+  // other argument, or a local that shadows the import, is reported where it
+  // is written, as in Stage 0.
+  const source = readFileSync(program, "utf8");
+  const scheduled = "updates.schedule(thread.main, ";
+  for (const [from, to, column] of [
+    [scheduled, "updates.schedule(5, ", 36],
+    [scheduled, 'updates.schedule("main", ', 36],
+    [scheduled, "updates.schedule(presenter, ", 36],
+    [scheduled, "updates.schedule(presenter.count, ", 46],
+    [scheduled, "updates.schedule(thread.spawn, ", 43],
+    ["  const control = ", "  const thread = 1; const control = ", 61],
+  ] as const) {
+    assert.ok(source.includes(from), from);
+    writeFileSync(program, source.replace(from, to));
+    const check = spawnSync(driver, ["check", program], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${to}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(`${program}:32:${column}: error[Z0710]: TaskScope.schedule currently requires thread.main`),
+      `${to}: ${check.stderr}`);
+  }
+  writeFileSync(program, source.replace("import { thread }", "import { thread as threads }").replaceAll("thread.", "threads."));
+  const aliased = spawnSync(driver, ["check", program], { encoding: "utf8" });
+  assert.equal(aliased.status, 0, aliased.stderr);
+}, 300_000);
+
+test("runs work a worker's scope schedules on thread.main on main natively", () => {
+  // The fixture reads pthread_main_np, which only Apple platforms provide.
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "scope-main-from-worker-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/native-taskscope-main-from-worker.zs"), "utf8"));
+  const build = spawnSync(driver, ["build", program, resolve(project, "program")], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+
+  // Each job runs on main, and close and cancel join it from the worker.
+  // Repeated runs catch a lost cross-thread wake, which hangs.
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const run = spawnSync(resolve(project, "program"), [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr || String(run.signal));
+    assert.equal(run.stdout, [
+      "async job on main 1", "closed after the async job", "relay 1",
+      "sync job on main 1", "sync 2",
+      "async job on main 1", "closed after the async job", "nested 1",
+      "pending job 1 started on main 1", "pending job released on main 1", "cancelled while pending", "cancelled 3", "",
+    ].join("\n"));
+  }
+}, 300_000);
+
+test("frees finished TaskScope operations and cancels them from other threads natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "scope-finished-jobs-project");
+  mkdirSync(project, { recursive: true });
+  const fixtures = [
+    ["native-taskscope-finished-jobs", "accepted true\ncancel after the end false\nrequested false\n"],
+    ["native-taskscope-cross-thread-cancel", "requested 50\nqueued 100, unwound 4\n"],
+    ["native-taskscope-worker-scope", "requested 200, every started one unwound true\n"],
+  ] as const;
+  for (const [name, expected] of fixtures) {
+    const program = resolve(project, `${name}.zs`);
+    writeFileSync(program, readFileSync(resolve(projectRoot, `tests/fixtures/${name}.zs`), "utf8"));
+    const binary = resolve(project, name);
+    const build = spawnSync(driver, ["build", program, binary], { encoding: "utf8" });
+    assert.equal(build.status, 0, build.stderr);
+    // The address sanitizer reports a job touched after it was freed.
+    const sanitized = `${binary}-sanitized`;
+    const sanitizedBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${binary}.c`,
+      "-o", sanitized, ...(process.platform === "darwin" ? ["-framework", "CoreFoundation"] : ["-pthread"]),
+    ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+    // Repeated runs catch a lost cross-thread cancel, which hangs.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      for (const executable of [binary, sanitized]) {
+        const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+        assert.equal(run.status, 0, run.stderr || String(run.signal));
+        assert.equal(run.stdout, expected);
+      }
+    }
+  }
+}, 300_000);
+
+test("closes the TaskScopes a worker made when the worker ends natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "worker-ends-scopes-project");
+  mkdirSync(project, { recursive: true });
+  const fixtures = [
+    ["native-taskscope-worker-ends", "helper: handed 1, ran 1, accepted after false\n"
+      + "holder: handed 1, ran 2, accepted after false\nclass: handed 1, ran 3, accepted after false\n"
+      + "cancelled: unwound 1, accepted after false\nfailed: code 7, unwound 2, accepted after false\n"
+      + "returned: code 7, ran 4, accepted after false\n"],
+    ["native-taskscope-worker-ends-race", "handed 1, every accepted operation ran or unwound true\n"],
+  ] as const;
+  for (const [name, expected] of fixtures) {
+    const program = resolve(project, `${name}.zs`);
+    writeFileSync(program, readFileSync(resolve(projectRoot, `tests/fixtures/${name}.zs`), "utf8"));
+    const binary = resolve(project, name);
+    const build = spawnSync(driver, ["build", program, binary], { encoding: "utf8" });
+    assert.equal(build.status, 0, build.stderr);
+    // The address sanitizer reports a scope or executor touched after it went.
+    const sanitized = `${binary}-sanitized`;
+    const sanitizedBuild = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${binary}.c`,
+      "-o", sanitized, ...(process.platform === "darwin" ? ["-framework", "CoreFoundation"] : ["-pthread"]),
+    ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      for (const executable of [binary, sanitized]) {
+        const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+        assert.equal(run.status, 0, run.stderr || String(run.signal));
+        assert.equal(run.stdout, expected);
+      }
+    }
+  }
+}, 300_000);
+
+test("carries a main-isolated class through a worker opaquely natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-identity-crossing-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-identity-crossing.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // `await window.measure(...)` and a main function taking the window run on
+  // thread.main. Each window is released once, on main, including the one
+  // only an idle worker still holds.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "total 27\nreleased idle\nidle 0\nreleased used\nused 7\nreleased main\n",
+  );
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.match(emit.stdout, /_run_on_main\(storage, Z_Window_release_opaque, worker_context->window\);\n  worker_context->window = NULL;/);
+
+  const rejects = (from: string, to: string, expected: RegExp): void => {
+    assert.ok(source.includes(from), from);
+    writeFileSync(program, source.replace(from, to));
+    const check = native("check", program);
+    assert.equal(check.status, 1, to);
+    assert.match(check.stderr, expected, to);
+  };
+  const opaque = /error\[Z0704\]: main-isolated capture "window" is only opaque while crossing a native thread boundary/;
+  const placed = 'const placed = await window.measure("o");';
+  rejects(placed, 'const placed = window.measure("o");',
+    /error\[Z0711\]: method "Window\.measure" requires thread\.main executor context/);
+  rejects(placed, "const kept = window;\n    const placed: usize = 5;", opaque);
+  rejects(placed, "const kept = (): Window => window;\n    const placed: usize = 5;", opaque);
+  // A nested closure can outlive the worker, so even a hop inside one is not placed.
+  rejects(placed, 'const later = async (): usize => await window.measure("o");\n    const placed: usize = 5;', opaque);
+  rejects("  const total = await worker;",
+    "  const escaped = thread.spawn(async move (): Window => window);\n  const total = await worker;", opaque);
+}, 300_000);
+
+test("runs `@thread(main)` function values on thread.main and carries them through a worker natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-function-values-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-function-values.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // Plain, async, and throwing function values hop to thread.main from a
+  // parameter. The worker's closure is released once, on main, when the
+  // worker hands its last reference back, before main reads the result.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "parameter 82\nreleased worker\nworker 10\n",
+  );
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.match(emit.stdout, /if \(worker_context->measure\.release != NULL\) Z_Task_usize_run_on_main\(storage, worker_context->measure\.release, worker_context->measure\.context\);\n  worker_context->measure\.release = NULL;/);
+
+  const rejects = (from: string, to: string, expected: RegExp): void => {
+    assert.ok(source.includes(from), from);
+    writeFileSync(program, source.replace(from, to));
+    const check = native("check", program);
+    assert.equal(check.status, 1, to);
+    assert.match(check.stderr, expected, to);
+  };
+  const opaque = /error\[Z0704\]: main-isolated capture "measure" is only opaque while crossing a native thread boundary/;
+  const call = "const measured = await measure(2);";
+  rejects(call, "const measured = measure(2);", /error\[Z0711\]: function "measure" requires thread\.main executor context/);
+  rejects(call, "const kept = measure;\n    const measured: usize = 8;", opaque);
+  rejects(call, "const later = (): @thread(main) (extra: usize) => usize => measure;\n    const measured: usize = 8;",
+    opaque);
+  rejects("  return thread.spawn(async move (): usize => {",
+    "  const escaped = thread.spawn(async move (): Publish => operation);\n  return thread.spawn(async move (): usize => {",
+    /error\[Z0704\]: main-isolated capture "operation" is only opaque while crossing a native thread boundary/);
+  rejects("@thread(main) move (extra", "@thread(main) (extra",
+    /error\[Z0212\]: a borrowed capturing closure cannot become a function value; use move to own its environment/);
+  rejects("  console.log(`parameter ${parameter}`);",
+    "  console.log(`parameter ${parameter}`);\n  const operation: Publish = publish;\n  const direct = await operation(1);",
+    /error\[Z0701\]: this call is already on thread\.main and cannot suspend; call it directly/);
+  // A function value in a field would carry its whole holder across.
+  const parameterHop = "// Not on thread.main, so each call through a function value hops there.";
+  rejects(parameterHop,
+    `struct Holder {\n  operation: Publish;\n}\n\nasync function runHeld(holder: Holder): i32 {\n  return await holder.operation(40);\n}\n\n${parameterHop}`,
+    /error\[Z0700\]: a call through a function value held in a field or element cannot run on thread\.main from another thread yet/);
+}, 300_000);
+
+test("hops awaited main-only calls in assigned values and larger expressions natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-hop-shapes-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-hop-shapes.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // Assigned hops, two hops in one expression, and an expression-bodied
+  // worker whose hop is one operand all run on thread.main.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "run 236\nsettled 8\nsized 7\nvalued 7\nassigned 12\n",
+  );
+
+  // A worker's nested await whose result owns storage holds it until its
+  // statement is done, as it does in a function.
+  const method = "  function measure(suffix: String): usize {";
+  const sized = '(await window.measure("ab")) + 1';
+  assert.ok(source.includes(method) && source.includes(sized));
+  writeFileSync(program, source
+    .replace(method, `  function name(): String {\n    return copy this.title;\n  }\n\n${method}`)
+    .replace(sized, "(await window.name()).byteLength"));
+  const owned = native("run", program);
+  assert.equal(owned.status, 0, owned.stderr);
+  assert.match(owned.stdout, /^sized 4$/m);
+}, 300_000);
+
+test("hops an awaited `@thread(main)` call from a relay that a worker awaits natively", () => {
+  // The fixture reads pthread_main_np, which only Apple platforms provide.
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-relay-hop-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-relay-hop.zs"), "utf8"));
+
+  // The same output as Stage 0: every relay's callee runs on thread.main.
+  const run = spawnSync(driver, ["run", program], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "async 11\nsync 12\nnested 13\nmethod 14\nscope 15\ninner 16\nmain 17\n",
+  );
+}, 300_000);
+
+test("evaluates an awaited hop's arguments on the calling thread natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-hop-arguments-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-hop-arguments.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  const output = (text: string): string => text.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  writeFileSync(program, source);
+
+  // Arguments run on the worker in order: computed from values that never
+  // cross, hopping on their own, and passed by `in`, `inout`, `out`, and `move`.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(output(run.stdout), "ordered 123\ndoubled 8\ncount 20\nfilled 3\ntotal 45\n");
+
+  // A worker's own closure computes an argument there; only its result
+  // crosses.
+  const nested = "    const doubled = await double(await seed());";
+  assert.ok(source.includes(nested));
+  writeFileSync(program, source.replace(nested,
+    "    const later = (): i32 => 4;\n    const doubled = await double(later());"));
+  const closure = native("run", program);
+  assert.equal(closure.status, 0, closure.stderr);
+  assert.equal(output(closure.stdout), "ordered 123\ndoubled 8\ncount 20\nfilled 3\ntotal 45\n");
+
+  // An argument that cannot cross threads cannot go to thread.main, even lent.
+  const ticket = "@thread(main)\nfunction double(value: i32): i32 {";
+  assert.ok(source.includes(ticket));
+  for (const [parameter, argument] of [["ticket: Ticket", "ticket"], ["in ticket: Ticket", "ticket"]]) {
+    writeFileSync(program, source
+      .replace(ticket, `@thread(main)\nfunction keep(${parameter}): i32 {\n  return 4;\n}\n\n${ticket}`)
+      .replace(nested, `    const doubled = await double(await keep(${argument}));`));
+    const check = native("check", program);
+    assert.equal(check.status, 1, parameter);
+    assert.match(check.stderr, /error\[Z0704\]: an argument of type Ticket cannot cross to thread\.main/);
+  }
+}, 300_000);
+
+test("hops awaited main-only calls from methods and the workers they spawn natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-method-hops-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const output = (text: string): string => text.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-method-hops.zs"), "utf8"));
+
+  // Each worker a method spawns lifts as a frame and hops; so do the calls
+  // of the method off thread.main. Methods on thread.main, by their own
+  // `@thread(main)` or their type's, run theirs in place.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(output(run.stdout), "launcher launch 5\nlauncher sized 4\nlauncher settle 14\nlauncher placed 5\n"
+    + "launcher onMain 3\nlauncher invoke 101\npanel launch 7\npanel settle 3\npanel placed 15\npanel direct 11\n");
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.equal(new Set(emit.stdout.match(/__z_worker_\d+/g)).size, 3);
+  assert.equal(new Set(emit.stdout.match(/__z_executor_main_\d+/g)).size, 8);
+
+  // A method returning its worker's Task, and a worker hopping through a
+  // `@thread(main)` function value, which Stage 0 cannot run.
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-method-hops-native.zs"), "utf8"));
+  const nativeOnly = native("run", program);
+  assert.equal(nativeOnly.status, 0, nativeOnly.stderr);
+  assert.equal(output(nativeOnly.stdout),
+    "launcher launch 5\nlauncher measured 7\npanel launch 7\npanel measured 7\n");
+}, 300_000);
+
+test("spawns workers from class constructors and deinit as from synchronous functions natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "constructor-workers-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  const output = (text: string): string => text.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  const program = resolve(project, "main.zs");
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/native-constructor-workers.zs"), "utf8");
+  writeFileSync(program, source);
+
+  // A dropped worker joins before the constructor returns, a block worker's
+  // `return` is its own, an awaiting worker and a worker hopping back to
+  // thread.main lift as frames, a Task held in a field joins when its object
+  // is destroyed, and a deinit's dropped worker joins before the deinit ends.
+  const run = native("run", program);
+  assert.equal(run.signal, null, "the program hung");
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(output(run.stdout), "dropped worker 1\ndropped 1\nreturning worker 3\nreturning 2\n"
+    + "awaiting worker 6\nawaiting 3\nholder made\nheld worker h\nholder gone\ncloser 5\nclosing worker 5\n"
+    + "closer gone\npanel worker 5\npanel 4\n");
+  const emit = native("emit", program);
+  assert.equal(emit.status, 0, emit.stderr);
+  assert.equal(new Set(emit.stdout.match(/__z_worker_\d+/g)).size, 3);
+
+  // A `return` of the constructor's own still stops at the native boundary.
+  const spawned = "    const worker = thread.spawn(move (): void => {\n      sleepMs(20);";
+  assert.ok(source.includes(spawned));
+  writeFileSync(program, source.replace(spawned, `    if (base > 0) return;\n${spawned}`));
+  const direct = native("check", program);
+  assert.equal(direct.status, 1);
+  assert.match(direct.stderr,
+    /error\[Z1000\]: explicit return from constructor for class "Dropped" is not executable in the first native constructor tier/);
+}, 300_000);
+
+test("reads crossed main-isolated members from another thread natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "main-member-access-project");
+  mkdirSync(project, { recursive: true });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const source = readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-member-access.zs"), "utf8");
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, source);
+
+  // `@thread(any)` members are used in place; awaited field reads, field
+  // paths, and calls hop to thread.main; owned nested await results live
+  // until their statement is done.
+  const run = native("run", program);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "any 7 14 panel 5\nread 3 main 4 4 2\npath 7 inner 5\nnested 50 8\nmixed 5\nworker 14\nreport 7\nlengths 7\n",
+  );
+
+  // Each edit is a [from, to] replacement of the fixture.
+  const rejects = (edits: Array<[string, string]>, expected: RegExp): void => {
+    let edited = source;
+    for (const [from, to] of edits) {
+      assert.ok(edited.includes(from), from);
+      edited = edited.replace(from, to);
+    }
+    writeFileSync(program, edited);
+    const check = native("check", program);
+    assert.equal(check.status, 1, edits.map(([, to]) => to).join("\n"));
+    assert.match(check.stderr, expected);
+  };
+  const read = "    const count = await window.count;";
+  const field = /error\[Z0711\]: field "Window\.count" requires thread\.main executor context/;
+  const returned = (type: string): RegExp => new RegExp(
+    `error\\[Z0712\\]: executor placement cannot return main-isolated type "${type}" to a non-main continuation`);
+  // Without `await`, a read or a write stays on the worker.
+  rejects([[read, "    const count = window.count;"]], field);
+  rejects([[read, "    window.count = 4;\n    const count: i32 = 3;"]], field);
+  rejects([[read, "    await window.count = 4;\n    const count: i32 = 3;"]],
+    /error: an awaited value is never an assignment target; change state on thread\.main through an awaited method call/);
+  const innerCount = "    const innerCount = await app.window.count;";
+  rejects([[innerCount, "    const innerCount = app.window.count;"]],
+    /error\[Z0711\]: field "Application\.window" requires thread\.main executor context/);
+  // An ownership-bearing field is copied, as anywhere.
+  rejects([["    const title = await copy window.title;", "    const title = await window.title;"]],
+    /error\[Z0204\]: cannot move an ownership-bearing field or element out of its owner/);
+  // A main-isolated value cannot come back to the worker.
+  rejects([[innerCount, "    const inner = await app.window;\n    const innerCount: i32 = 5;"]], returned("Window"));
+  rejects([
+    ["  tags: Array<String>;\n", "  tags: Array<String>;\n  publish: @thread(main) (value: i32) => i32;\n"],
+    ["    this.count = count;\n", "    this.count = count;\n    this.publish = (value: i32): i32 => value;\n"],
+    [read, `${read}\n    const publish = await window.publish;`],
+  ], returned("@thread\\(main\\) \\([^)]*: i32\\) => i32"));
+  // A call in the receiver needs its own `await`, and its result is main's.
+  const constructor = "  constructor(window: Window) {\n    this.window = window;\n  }\n";
+  const currentWindow = [constructor,
+    `${constructor}\n  function currentWindow(): Window {\n    return this.window;\n  }\n`] as [string, string];
+  const measured = '    const measured = await app.window.measure("ab");';
+  rejects([currentWindow, [measured, `${measured}\n    const unplaced = await app.currentWindow().measure("ab");`]],
+    /error\[Z0711\]: method "Application\.currentWindow" requires thread\.main executor context/);
+  rejects([currentWindow, [measured, `${measured}\n    const placed = await (await app.currentWindow()).measure("ab");`]],
+    returned("Window"));
+  // On thread.main the read is direct.
+  rejects([["  const holder = new Holder(1);", "  const holder = new Holder(1);\n  const early = await window.count;"]],
+    /error\[Z0701\]: this field read is already on thread\.main and cannot suspend; read it directly/);
+  // `@thread(any)` members need no hop, and a nested closure can outlive the
+  // worker, so it cannot reach them through the capture either.
+  const id = "    const id = window.id;";
+  rejects([[id, "    const id = await window.id;"]], /error: await requires an async call or Task value/);
+  rejects([[id, "    const later = (): i32 => window.id;\n    const id = later();"]],
+    /error\[Z0704\]: main-isolated capture "window" is only opaque while crossing a native thread boundary/);
+}, 300_000);
+
+test("keeps the main executor running while main waits for an async call natively", () => {
+  const { directory, driver } = standaloneDriver();
+  // Workers hop to thread.main while `main` waits for the async function and
+  // method that spawned them; a wait that drove its own executor never ran
+  // those hops and hung.
+  const source = resolve(directory, "main-wait-runs-hops.zs");
+  writeFileSync(source, readFileSync(resolve(projectRoot, "tests/fixtures/main-wait-runs-hops.zs"), "utf8"));
+  const run = spawnSync(driver, ["run", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.signal, null, "the program hung");
+  assert.equal(run.status, 0, run.stderr);
+}, 300_000);
+
+test("hops `await` of main-only Objective-C and C calls to thread.main natively", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8", env: foreignAdapterEnvironment });
+
+  // Clang's `swift_attr("@UIActor")` and the `.zd` `@thread(main)` both mark
+  // a C function or Objective-C method main-only; `await` runs it there.
+  // executor-affinity.m answers -1000 from a main-only call reached off main.
+  const emit = native("emit", resolve(fixtures, "foreign-awaited-hop.zs"));
+  assert.equal(emit.status, 0, emit.stderr);
+  const program = resolve(directory, "foreign-awaited-hop.m");
+  writeFileSync(program, emit.stdout);
+  const executable = resolve(directory, "foreign-awaited-hop");
+  const build = spawnSync("xcrun", [
+    "clang", "-fobjc-arc", "-x", "objective-c", program, resolve(fixtures, "executor-affinity.m"),
+    "-I", fixtures, "-framework", "Foundation", "-framework", "CoreFoundation", "-o", executable,
+  ], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  assert.equal(spawnSync(executable, { encoding: "utf8", timeout: 30_000 }).status, 0);
+
+  const project = resolve(directory, "foreign-hop-misuse");
+  mkdirSync(project, { recursive: true });
+  for (const name of ["executor-affinity.h", "executor-affinity.h.zd"]) {
+    writeFileSync(resolve(project, name), readFileSync(resolve(fixtures, name), "utf8"));
+  }
+  const misuse = resolve(project, "main.zs");
+  const rejects = (body: string, expected: RegExp): void => {
+    const source = `import native from "executor-affinity.h";\nimport { thread } from "std/thread";\n\n@thread(main)\nasync function main(): i32 {\n  const worker = thread.spawn(async (): isize => {\n    ${body}\n  });\n  return (await worker) > 0 ? 0 : 1;\n}\n`;
+    writeFileSync(misuse, source);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  };
+  // Without `await`, a worker cannot call a main-only C function.
+  rejects("return native.z_annotated_main_only(1);", /error\[Z0711\]: function "z_annotated_main_only" requires thread\.main executor context/);
+  rejects("return native.z_main_only(1);", /error\[Z0711\]: function "z_main_only" requires thread\.main executor context/);
+  // A hop cannot hand main-isolated identity back to the worker.
+  rejects(
+    "const object = await native.ZAnnotatedMainObject.shared();\n    return 1;",
+    /error\[Z0712\]: executor placement cannot return main-isolated type "native\.ZAnnotatedMainObject" to a non-main continuation/,
+  );
+}, 300_000);
+
+test("reads `@abi(c)` and `@raw(c)` as the `c` modifier and a raw body natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "abi-raw-attribute-project");
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
+  const emitted = ["abi-raw-attributes.zs", "abi-raw-attributes-old-spelling.zs"].map((fixture, index) => {
+    mkdirSync(resolve(project, `${index}`), { recursive: true });
+    const source = resolve(project, `${index}`, "main.zs");
+    writeFileSync(source, readFileSync(resolve(fixtures, fixture), "utf8"));
+    const emit = native("emit", source);
+    assert.equal(emit.status, 0, emit.stderr);
+    if (index == 0) {
+      const run = native("run", source);
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /^5 3 true 3$/m);
+    }
+    // A raw body keeps its own source position: its `#line` directive and
+    // column padding differ between the spellings.
+    return emit.stdout.replace(/^#line .*$/gm, "").replace(/^[ \t]+$/gm, "");
+  });
+  assert.equal(emitted[0], emitted[1]);
+}, 300_000);
+
+test("keeps `@if` declarations and members only where their condition holds natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const native = (...args: string[]) => spawnSync(driver, args, {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  const targetOs = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+  const targetArch = process.arch === "arm64" ? "arm64" : "x64";
+
+  // Each `@if` keeps its re-export, import, constant, function, field, or
+  // method only where its condition holds; the others are parsed and dropped,
+  // so a missing file, header, type, or name in them is never resolved.
+  const program = resolve(directory, "if-attribute");
+  const build = native("build", resolve(projectRoot, "tests/fixtures/native-if-attribute/main.zs"), program);
+  assert.equal(build.status, 0, build.stderr);
+  assert.match(build.stdout, /compiled 3 Z modules/);
+  const emitted = readFileSync(`${program}.c`, "utf8");
+  for (const dead of ["MissingHandle", "MissingType", "neverDeclared", "absent"]) {
+    assert.ok(!emitted.includes(dead), `@if emitted ${dead}`);
+  }
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  const backend = { macos: "mac", linux: "linux", windows: "windows" }[targetOs];
+  const unix = targetOs !== "windows";
+  assert.equal(run.stdout, [
+    `backend ${backend} family ${unix ? "unix" : "windows"} separator ${unix ? "/" : "\\"} line ${unix ? "lf" : "crlf"} arch ${targetArch}`,
+    unix ? "main surface 7" : "main hwnd 7",
+    "width 3",
+    "",
+  ].join("\n"));
+
+  // A name no platform keeps is missing at the importer.
+  const project = resolve(directory, "if-attribute-none");
+  mkdirSync(project);
+  writeFileSync(resolve(project, "lib.zs"),
+    'import { target } from "std/target";\n@if(target.macos && target.linux)\nexport function only(): i32 { return 1; }\n');
+  writeFileSync(resolve(project, "main.zs"),
+    'import { only } from "./lib.zs";\nfunction main(): i32 { return only(); }\n');
+  const none = native("check", resolve(project, "main.zs"));
+  assert.equal(none.status, 1, none.stderr);
+  assert.match(none.stderr, /module \.\/lib\.zs has no export only/);
+
+  // The condition is decided when the module loads, and `@if` goes only on
+  // declarations, fields, and methods.
+  const header = 'import { target } from "std/target";\n';
+  const main = "function main(): i32 { return 0; }";
+  const errors: [string, string][] = [
+    [`${header}import { build } from "std/build";\n@if(build.release)\nfunction f(): void {}\n${main}`,
+      ":3:11: error[Z0620]: `@if` cannot read build facts"],
+    [`${header}import { build } from "std/build";\nstruct P {\n  @if(build.release)\n  x: i32;\n}\n${main}`,
+      ":4:13: error[Z0620]: `@if` cannot read build facts"],
+    [`${header}@if(target.linxu)\nfunction f(): void {}\n${main}`,
+      ':2:12: error[Z0501]: std/target has no fact "linxu"'],
+    [`${header}function pick(): boolean { return true; }\n@if(pick())\nfunction f(): void {}\n${main}`,
+      ":3:9: error[Z0620]: `@if` needs a condition known when the module loads"],
+    [`@if(target.macos)\nfunction f(): void {}\n${main}`,
+      ":1:5: error: unknown name target"],
+    [`${header}@if(target.macos)\n@if(target.arm64)\nfunction f(): void {}\n${main}`,
+      ":3:1: error: a declaration can have only one `@if` attribute; join the conditions with `&&`"],
+    [`${header}@if(target.macos\nfunction f(): void {}\n${main}`,
+      ":2:5: error: unterminated `@if` condition"],
+    [`@if(true);\n${main}`,
+      ":1:1: error: `@if` cannot modify a file; a file can only be marked `@thread(main);`"],
+    [`${header}class A {\n  x: i32;\n  @if(target.macos)\n  constructor(x: i32) { this.x = x; }\n}\n${main}`,
+      ":4:3: error: `@if` cannot modify a constructor; choose platform code inside it with `if comptime`"],
+    [`${header}class A {\n  x: i32;\n  @if(target.macos)\n  deinit { }\n}\n${main}`,
+      ":4:3: error: `@if` cannot modify a deinit block; choose platform code inside it with `if comptime`"],
+    [`${header}trait T {\n  @if(target.macos)\n  function f(): void;\n}\n${main}`,
+      ":3:3: error: `@if` cannot modify a trait requirement; every implementor must provide it"],
+    [`${header}type F = @if(target.macos) () => void;\n${main}`,
+      ":2:10: error: `@if` cannot modify a type"],
+    [`${header}@if(target.windows || !target.windows)\nfunction f(): void {}\n@if(true)\nfunction f(): void {}\n${main}`,
+      ":5:1: error[Z0603]: duplicate module binding f"],
+    [`${header}struct P {\n  @if(true)\n  x: i32;\n  @if(!target.windows || target.windows)\n  x: i32;\n}\n${main}`,
+      ':6:3: error: duplicate member "x" in struct "P"'],
+    ["@thraed(main)\nfunction f(): void {}\n" + main,
+      ":1:2: error: unknown attribute `@thraed`; the compiler attributes are `@thread`, `@if`, `@abi`, and `@raw`"],
+  ];
+  errors.forEach(([source, expected], position) => {
+    const path = resolve(directory, `if-attribute-error-${position}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = native("check", path);
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${path}${expected}`), `${expected}\n${check.stderr}`);
+  });
+}, 300_000);
+
+test("names the C side of `@abi(c)` declarations and gives C-only functions an entry point natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const native = (...args: string[]) => spawnSync(driver, args, {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+
+  // A library whose Z names differ from its C names, with C-only functions in
+  // the entry module and in an imported one.
+  const library = resolve(directory, "abi-names-library");
+  mkdirSync(library);
+  for (const file of ["library.zs", "helpers.zs", "z.json", "consumer.c"]) {
+    copyFileSync(resolve(projectRoot, "tests/fixtures/abi-names-library", file), resolve(library, file));
+  }
+  const build = native("build", library);
+  assert.equal(build.status, 0, build.stderr || String(build.error));
+  const header = readFileSync(resolve(library, "build/zgeo.h"), "utf8");
+  assert.match(header, /typedef struct ZGeoPoint \{\n  int32_t x;\n  int32_t y;\n\} ZGeoPoint;/);
+  assert.match(header, /typedef int32_t ZGeoStatus;/);
+  assert.match(header, /#define ZGeoStatus_negative \(\(ZGeoStatus\)0\)/);
+  assert.match(header, /Z_API ZGeoPoint zgeo_translate\(ZGeoPoint point, int32_t dx, int32_t dy\);/);
+  assert.match(header, /Z_API ZGeoStatus zgeo_classify\(int32_t value\);/);
+  assert.match(header, /Z_API int32_t zgeo_private_sum\(int32_t left, int32_t right\);/);
+  assert.match(header, /Z_API int32_t zgeo_helper_scale\(int32_t value\);/);
+  assert.doesNotMatch(header, /\b(?:add|answer|translate|classify)\(|\bPoint\b|\bStatus\b/);
+  const consumer = resolve(library, "consumer");
+  const compile = spawnSync("clang", [
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+    "-I", resolve(library, "build"), resolve(library, "consumer.c"),
+    resolve(library, "build/libzgeo.a"), "-o", consumer,
+  ], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(compile.status, 0, compile.stderr);
+  const consumed = spawnSync(consumer, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(consumed.status, 0, consumed.stderr || String(consumed.error));
+  assert.equal(consumed.stdout, "add=5 answer=42 point=(11,22) negative=true private=6 helper=15\n");
+
+  // Z callers keep the Z names, and a C-only function stays out of Z imports.
+  const project = resolve(directory, "abi-names-run");
+  mkdirSync(project);
+  writeFileSync(resolve(project, "lib.zs"), [
+    "@abi(c)",
+    "function hidden_sum(left: i32, right: i32): i32 { return left + right; }",
+    '@abi(c, name: "z_run_twice")',
+    "export function twice(value: i32): i32 { return hidden_sum(value, value); }",
+    "",
+  ].join("\n"));
+  writeFileSync(resolve(project, "main.zs"), [
+    'import console from "std/console";',
+    'import { twice } from "./lib.zs";',
+    '@abi(c, name: "ZRunPair")',
+    "struct Pair { left: i32; right: i32; }",
+    '@abi(c, name: "z_run_local")',
+    "export function local(pair: Pair): i32 { return pair.left * 10 + pair.right; }",
+    "function main(): i32 {",
+    "  console.log(`${twice(21)} ${local(Pair({ left: 4, right: 2 }))}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const run = native("run", resolve(project, "main.zs"));
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /^42 42$/m);
+  writeFileSync(resolve(project, "importer.zs"),
+    'import { hidden_sum } from "./lib.zs";\nfunction main(): i32 { return hidden_sum(1, 2); }\n');
+  const importer = native("check", resolve(project, "importer.zs"));
+  assert.equal(importer.status, 1);
+  assert.match(importer.stderr, /module \.\/lib\.zs has no export hidden_sum/);
+
+  const misuse = resolve(project, "misuse.zs");
+  const main = "function main(): i32 { return 0; }\n";
+  for (const [source, expected] of [
+    ['@abi(c, name: "1bad")\nexport function f(): i32 { return 1; }\n', /`name:` in `@abi\(c, \.\.\.\)` must be a C identifier/],
+    ['@abi(c, name: "int")\nexport function f(): i32 { return 1; }\n', /C export name "int" is not a valid public C identifier/],
+    ['@abi(c, name: "g")\nexport function f(): i32 { return 1; }\n@abi(c)\nexport function g(): i32 { return 2; }\n', /duplicate C export symbol "g"/],
+    ['@abi(c, name: "Shared")\nstruct A { x: i32; }\n@abi(c, name: "Shared")\nenum B: i32 { one, two }\n', /duplicate public C type name "Shared"/],
+    ['@abi(c, name: "main")\nexport function start(): i32 { return 1; }\n', /`main` cannot also be published as a C export/],
+    ['@abi(c, label: "x")\nexport function f(): i32 { return 1; }\n', /`@abi\(c, \.\.\.\)` takes only `name: "\.\.\."`/],
+    ["@abi(c, name: f)\nexport function f(): i32 { return 1; }\n", /a C name string after `name:`/],
+  ] as const) {
+    writeFileSync(misuse, `${source}${main}`);
+    const check = native("check", misuse);
+    assert.equal(check.status, 1, source);
+    assert.match(check.stderr, expected, source);
+  }
+}, 300_000);
+
+test("shares reference-counted handles natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const project = resolve(directory, "shared-handle-project");
+  mkdirSync(project);
+  const source = resolve(project, "main.zs");
+  for (const fixtureName of [
+    "native-shared-handles.zs",
+    "native-shared-handles.h",
+    "native-shared-handles.h.zd",
+  ]) {
+    writeFileSync(
+      resolve(project, fixtureName.endsWith(".zs") ? "main.zs" : fixtureName),
+      readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"),
+    );
+  }
+  writeFileSync(
+    resolve(project, "z.json"),
+    `${JSON.stringify({ target: { name: "shared-handle-project", entry: "main.zs" } })}\n`,
+  );
+  const run = spawnSync(driver, ["run", source], {
+    encoding: "utf8",
+    env: foreignAdapterEnvironment,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  // Reference counts after a sunk floating result, an adopted full one, and a
+  // borrowed one; then copies; then the container's release. `live 0`: every
+  // reference Z took was released.
+  assert.equal(
+    run.stdout.split("\n").slice(-7).join("\n"),
+    "1 1 2\n3 2 3\nmissing\nfound 3 4\n3 3 3\nlive 0\n",
+  );
+
+  const contractPath = resolve(project, "native-shared-handles.h.zd");
+  const contractSource = readFileSync(contractPath, "utf8");
+  for (const [contract, expected] of [
+    [
+      contractSource.replace(
+        "  export function z_shared_new_floating(value: _): _ {\n    borrowed;\n  }",
+        "  export function z_shared_new_floating(value: _): _;",
+      ),
+      /native shared handle producer "z_shared_new_floating" must declare owned or borrowed result ownership/,
+    ],
+    [
+      contractSource.replace("    owned;", "    deinit z_shared_unref;"),
+      /foreign function "z_shared_new_full" returns shared ZSharedObject, which its type releases; replace `deinit z_shared_unref;` with `owned;` or `borrowed;`/,
+    ],
+    [
+      contractSource.replace("    sink z_shared_ref_sink;", "    sink z_shared_ref_sink;\n    copy;"),
+      /shared foreign type "ZSharedObject" copies by share and cannot also declare copy or move/,
+    ],
+    [
+      contractSource.replace("    share z_shared_ref;", "    share z_shared_create;"),
+      /native handle share "z_shared_create" must take one pointer value/,
+    ],
+  ] as const) {
+    writeFileSync(contractPath, contract);
+    const check = spawnSync(driver, ["check", source], {
+      encoding: "utf8",
+      env: foreignAdapterEnvironment,
+    });
+    assert.equal(check.status, 1, check.stdout);
+    assert.match(check.stderr, expected);
+  }
+}, 300_000);
+
 test("owns typedef handles with untyped releases and keyword-named native parameters natively", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const project = resolve(directory, "typedef-handle-project");
@@ -6971,8 +11475,10 @@ test("owns typedef handles with untyped releases and keyword-named native parame
     env: foreignAdapterEnvironment,
   });
   assert.equal(run.status, 0, run.stderr);
-  // Every created handle is released: 3 texts through `const void *`, 2 buffers through `void *`.
-  assert.equal(run.stdout.split("\n").at(-2), "4 234 5 7 9 23");
+  // Every created handle is released: 3 texts through `const void *`, 2 buffers
+  // through `void *`, 1 node through its typed release, and 1 object through a
+  // `void *` typedef (GLib's gpointer).
+  assert.equal(run.stdout.split("\n").at(-2), "4 234 5 7 9 6 8 1123");
 
   const contractPath = resolve(project, "native-typedef-handles.h.zd");
   const contractSource = readFileSync(contractPath, "utf8");
@@ -6988,6 +11494,16 @@ test("owns typedef handles with untyped releases and keyword-named native parame
       // `void *` would drop the handle's const.
       contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_buffer_free;"),
       /main\.zs:2:1: error: native handle deinit "z_typedef_buffer_free" consumes void \*, expected ZTypedefTextRef/,
+    ],
+    [
+      // A `void *` typedef drops it too.
+      contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_object_unref;"),
+      /main\.zs:2:1: error: native handle deinit "z_typedef_object_unref" consumes ZTypedefPointer, expected ZTypedefTextRef/,
+    ],
+    [
+      // A typed release must be declared `move`; the error shows the line.
+      contractSource.replace("  export function z_typedef_node_free(move node: _): _;\n", ""),
+      /require "z_typedef_node_free" to consume exactly one ZTypedefNode \*; declare its parameter `move` to state that it does: export function z_typedef_node_free\(move node: _\): _;/,
     ],
   ] as const) {
     writeFileSync(contractPath, contract);
@@ -7027,6 +11543,67 @@ test("resolves header imports from the importing module, not the working directo
   });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.split("\n").at(-2), "module 7");
+}, 300_000);
+
+test("reads native handle addresses with usize.addressOf natively", () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const native = (command: string, file: string) => spawnSync(driver, [command, file], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  const printed = (stdout: string) => stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  // A borrowed C handle, owned `.zd` hotkey handles (directly, through an `in`
+  // parameter, and in a class field), and a CF-style shared handle whose
+  // reference count stays 1: each address is the one C sees, and only the
+  // matching hotkey's event data names it. The same holds in an async frame
+  // and on thread.main. Every hotkey is still released exactly once. An
+  // Objective-C object's address is its NSObject hash, also across an await.
+  const handles = native("run", resolve(projectRoot, "tests/fixtures/native-handle-address.zs"));
+  assert.equal(handles.status, 0, handles.stderr);
+  assert.equal(printed(handles.stdout), [
+    "target true", "hotkeys true true true true false", "field true false", "unregistered inside 0",
+    "unregistered 2", "shared true 1", "async true", "main true", "unregistered 2", "",
+  ].join("\n"));
+  if (process.platform === "darwin") {
+    const objects = native("run", resolve(projectRoot, "tests/fixtures/native-handle-address-objc.zs"));
+    assert.equal(objects.status, 0, objects.stderr);
+    assert.equal(printed(objects.stdout), "objc true false\nasync true\nmain true\n");
+  }
+  // Z values, nullable handles, unbound temporaries, and writable capabilities
+  // are rejected at the operand.
+  const project = resolve(directory, "handle-address-project");
+  mkdirSync(project, { recursive: true });
+  for (const fixtureName of ["native-handle-address.h", "native-handle-address.h.zd"]) {
+    writeFileSync(resolve(project, fixtureName), readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"));
+  }
+  const source = resolve(project, "main.zs");
+  for (const [statement, expected] of [
+    ["const counter = new Counter({ n: 1 }); const address = usize.addressOf(in counter);",
+      "4:77: error: usize.addressOf requires an imported native handle or Objective-C object; Counter is a Z value, and Z does not expose the address of its storage"],
+    ["const count: usize = 5; const address = usize.addressOf(in count);",
+      "4:62: error: usize.addressOf requires an imported native handle or Objective-C object; usize is a Z value, and Z does not expose the address of its storage"],
+    ["let hotKey; try native.z_address_register(1, out hotKey); const address = usize.addressOf(in hotKey);",
+      "4:96: error: usize.addressOf requires a non-null handle, found native.ZAddressHotKeyRef | null; narrow it first"],
+    ["let hotKey; try native.z_address_register(1, out hotKey); const maybe = Option.fromNullable(hotKey); const address = usize.addressOf(in maybe);",
+      "4:139: error: usize.addressOf requires a non-null handle, found Option<native.ZAddressHotKeyRef>; narrow it first"],
+    ["const address = usize.addressOf(in native.z_address_application_target());",
+      "4:73: error: usize.addressOf borrows a stored handle; pass a binding or field that holds it, as `in handle`"],
+    ["let hotKey; try native.z_address_register(1, out hotKey); if (hotKey == null) throw -1; const address = usize.addressOf(inout hotKey);",
+      "4:123: error: inout is not valid for an immutable borrow"],
+  ] as const) {
+    writeFileSync(source, [
+      'import native from "native-handle-address.h";',
+      "class Counter { n: i32; }",
+      "function probe(): i32 throws i32 {",
+      `  ${statement}`,
+      "  return 0;",
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const check = native("check", source);
+    assert.equal(check.status, 1, statement);
+    assert.ok(check.stderr.includes(`${source}:${expected}`), check.stderr);
+  }
 }, 300_000);
 
 test("compiles a multi-module Z application through the standalone native driver", () => {
@@ -7313,6 +11890,158 @@ test("builds manifest and package projects through the standalone native driver"
     { encoding: "utf8" },
   );
   assert.equal(manifestFileCheck.status, 0, manifestFileCheck.stderr);
+  // Per-platform native requirements (native only): the entry for the platform
+  // being built joins the common ones, in a dependency's library.native too,
+  // and its include directories reach header import. The other platforms'
+  // entries name directories and libraries that do not exist, so applying one
+  // would fail the build.
+  const platformsHost = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+  const platformsProject = resolve(directory, "platforms-project");
+  const platformsDependency = resolve(platformsProject, "dep");
+  mkdirSync(resolve(platformsProject, "lib"), { recursive: true });
+  mkdirSync(resolve(platformsDependency, "lib"), { recursive: true });
+  for (const [folder, name, value] of [[platformsProject, "zplatform", 40], [platformsDependency, "zplatformdep", 2]] as const) {
+    const source = resolve(folder, `${name}.c`);
+    const object = resolve(folder, `${name}.o`);
+    writeFileSync(source, `int ${name}_value(void) { return ${value}; }\n`);
+    const compiled = spawnSync("clang", ["-c", source, "-o", object], { encoding: "utf8" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const archived = spawnSync("ar", ["rcs", resolve(folder, "lib", `lib${name}.a`), object], { encoding: "utf8" });
+    assert.equal(archived.status, 0, archived.stderr);
+    mkdirSync(resolve(folder, "include"));
+    writeFileSync(resolve(folder, "include", `${name}.h`), `int ${name}_value(void);\n`);
+  }
+  const platformEntries = (real: object, missing: (platform: string) => object) =>
+    Object.fromEntries(["macos", "linux", "windows"].map((platform) => [platform, platform === platformsHost ? real : missing(platform)]));
+  writeFileSync(resolve(platformsDependency, "index.zs"), "import native from \"zplatformdep.h\";\nexport function answer(): i32 {\n  return native.zplatformdep_value();\n}\n");
+  writeFileSync(resolve(platformsDependency, "z.json"), `${JSON.stringify({
+    package: { name: "platformdep", version: "1.0.0" },
+    library: { entry: "index.zs", native: { platforms: platformEntries(
+      { includeDirectories: ["include"], link: { directories: ["lib"], libraries: ["zplatformdep"] } },
+      (platform) => ({ includeDirectories: [`missing-${platform}`], link: { libraries: [`zplatformdep_${platform}_missing`] } }),
+    ) } },
+  })}\n`);
+  writeFileSync(resolve(platformsProject, "main.zs"), "import native from \"zplatform.h\";\nimport { answer } from \"platformdep\";\nfunction main(): i32 {\n  return native.zplatform_value() + answer();\n}\n");
+  writeFileSync(resolve(platformsProject, "z.json"), `${JSON.stringify({
+    target: { name: "platforms-application", entry: "main.zs", platforms: platformEntries(
+      { includeDirectories: ["include"], link: { directories: ["lib"], libraries: ["zplatform"], ...(platformsHost === "macos" ? { frameworks: ["Foundation"] } : {}) } },
+      (platform) => ({ link: { directories: [`missing-${platform}`], libraries: [`zplatform_${platform}_missing`] } }),
+    ) },
+    dependencies: { platformdep: { path: "./dep" } },
+  })}\n`);
+  const platformsApplication = resolve(directory, "platforms-application");
+  const platformsBuild = spawnSync(driver, ["build", resolve(platformsProject, "main.zs"), platformsApplication], { encoding: "utf8" });
+  assert.equal(platformsBuild.status, 0, platformsBuild.stderr);
+  const platformsRun = spawnSync(platformsApplication, [], { encoding: "utf8" });
+  assert.equal(platformsRun.status, 42, platformsRun.stderr);
+  // Frameworks are Apple's: one listed for another platform is an error on
+  // every machine, and a common one is an error when building for another
+  // platform (here a manifest's target.platform).
+  const platformsBase = { name: "app", entry: "main.zs" };
+  const platformsErrors: [string, string][] = [
+    [JSON.stringify({ target: { ...platformsBase, platforms: { freebsd: {} } } }),
+      ':1:66: error: z.json target.platforms contains unknown platform "freebsd"; use "macos", "linux", or "windows"'],
+    ['{ "target": { "name": "app", "entry": "main.zs", "platforms": { "macos": {}, "macos": {} } } }',
+      ':1:86: error: z.json target.platforms lists "macos" twice'],
+    [JSON.stringify({ target: { ...platformsBase, platforms: { linux: { link: { flags: [] } } } } }),
+      ':1:81: error: z.json target.platforms.linux.link contains unknown field "flags"'],
+    [JSON.stringify({ target: { ...platformsBase, platforms: { linux: { link: { frameworks: ["AppKit"] } } } } }),
+      ':1:1: error: z.json target.platforms.linux.link.frameworks lists "AppKit", but frameworks exist only on Apple platforms; list it under target.platforms.macos.link.frameworks'],
+    [JSON.stringify({ target: { ...platformsBase, platform: "linux", minimumVersion: "6.0", link: { frameworks: ["AppKit"] } } }),
+      ':1:1: error: z.json target.link.frameworks lists "AppKit", but frameworks exist only on Apple platforms and this build is for linux; list it under target.platforms.macos.link.frameworks'],
+    [JSON.stringify({ package: { name: "p", version: "1.0.0" }, library: { entry: "main.zs", native: { platforms: { windows: { link: { frameworks: ["Cocoa"] } } } } } }),
+      ':1:1: error: z.json library.native.platforms.windows.link.frameworks lists "Cocoa", but frameworks exist only on Apple platforms; list it under library.native.platforms.macos.link.frameworks'],
+    [JSON.stringify({ target: { ...platformsBase, platforms: { [platformsHost]: { includeDirectories: ["nope"] } } } }),
+      `:1:1: error: z.json target.platforms.${platformsHost}.includeDirectories directory `],
+  ];
+  platformsErrors.forEach(([manifestText, expected], position) => {
+    const errorProject = resolve(directory, `platforms-error-${position}`);
+    mkdirSync(errorProject);
+    writeFileSync(resolve(errorProject, "main.zs"), "function main(): i32 { return 0; }\n");
+    writeFileSync(resolve(errorProject, "z.json"), manifestText);
+    const errorCheck = spawnSync(driver, ["check"], { cwd: errorProject, encoding: "utf8" });
+    assert.equal(errorCheck.status, 1, errorCheck.stderr);
+    assert.ok(errorCheck.stderr.includes(`z.json${expected}`), errorCheck.stderr);
+  });
+  // pkgConfig (native only): pkg-config's flags for a package map onto Z's
+  // settings and reach header import, compilation and linking. A dependency's
+  // library.native.pkgConfig supplies the include directory and define, and
+  // the project's own platform entry supplies the library. A fake pkg-config
+  // named by PKG_CONFIG stands in for the real one.
+  const pkgVendor = resolve(directory, "pkg-config-vendor");
+  mkdirSync(resolve(pkgVendor, "include"), { recursive: true });
+  mkdirSync(resolve(pkgVendor, "lib"), { recursive: true });
+  writeFileSync(resolve(pkgVendor, "include", "zpc.h"), "#ifndef ZPC_VALUE\n#error ZPC_VALUE is not defined\n#endif\nint zpc_value(void);\nstatic inline int zpc_define(void) { return ZPC_VALUE; }\n");
+  writeFileSync(resolve(pkgVendor, "zpc.c"), "int zpc_value(void) { return 2; }\n");
+  const pkgObjectBuild = spawnSync("clang", ["-c", resolve(pkgVendor, "zpc.c"), "-o", resolve(pkgVendor, "zpc.o")], { encoding: "utf8" });
+  assert.equal(pkgObjectBuild.status, 0, pkgObjectBuild.stderr);
+  const pkgArchive = spawnSync("ar", ["rcs", resolve(pkgVendor, "lib", "libzpc.a"), resolve(pkgVendor, "zpc.o")], { encoding: "utf8" });
+  assert.equal(pkgArchive.status, 0, pkgArchive.stderr);
+  // pkg-config treats a backslash as an escape, so the fake prints forward slashes.
+  const pkgInclude = resolve(pkgVendor, "include").replaceAll("\\", "/");
+  const pkgLib = resolve(pkgVendor, "lib").replaceAll("\\", "/");
+  const fakePkgConfig = resolve(directory, process.platform === "win32" ? "fake-pkg-config.exe" : "fake-pkg-config");
+  writeFileSync(resolve(directory, "fake-pkg-config.c"), [
+    "#include <stdio.h>",
+    "#include <string.h>",
+    "int main(int argc, char **argv) {",
+    "  if (argc != 3) return 2;",
+    "  const int cflags = strcmp(argv[1], \"--cflags\") == 0;",
+    `  if (strcmp(argv[2], "zpc") == 0) { puts(cflags ? ${JSON.stringify(`-I${pkgInclude} -DZPC_VALUE=40 -mfpmath=sse -Wno-unused`)} : ${JSON.stringify(`-L${pkgLib}`)}); return 0; }`,
+    `  if (strcmp(argv[2], "zpclink") == 0) { puts(cflags ? "" : ${JSON.stringify(`-lzpc -pthread -Wl,-rpath,${pkgLib}`)}); return 0; }`,
+    "  if (strcmp(argv[2], \"zpcbad\") == 0) { puts(cflags ? \"-include stdio.h\" : \"\"); return 0; }",
+    "  return 1;",
+    "}",
+    "",
+  ].join("\n"));
+  const fakeBuild = spawnSync("clang", [resolve(directory, "fake-pkg-config.c"), "-o", fakePkgConfig], { encoding: "utf8" });
+  assert.equal(fakeBuild.status, 0, fakeBuild.stderr);
+  const pkgEnvironment = { ...process.env, PKG_CONFIG: fakePkgConfig };
+  const pkgProject = resolve(directory, "pkg-config-project");
+  const pkgDependency = resolve(pkgProject, "dep");
+  mkdirSync(pkgDependency, { recursive: true });
+  writeFileSync(resolve(pkgDependency, "index.zs"), "import zpc from \"zpc.h\";\nexport function answer(): i32 {\n  return zpc.zpc_define() + zpc.zpc_value();\n}\n");
+  writeFileSync(resolve(pkgDependency, "z.json"), `${JSON.stringify({
+    package: { name: "pcdep", version: "1.0.0" },
+    library: { entry: "index.zs", native: { pkgConfig: ["zpc"] } },
+  })}\n`);
+  writeFileSync(resolve(pkgProject, "main.zs"), "import { answer } from \"pcdep\";\nfunction main(): i32 {\n  return answer();\n}\n");
+  writeFileSync(resolve(pkgProject, "z.json"), `${JSON.stringify({
+    target: { name: "pkg-config-application", entry: "main.zs", platforms: platformEntries(
+      { pkgConfig: ["zpclink"] },
+      (platform) => ({ pkgConfig: [`zpc_${platform}_missing`] }),
+    ) },
+    dependencies: { pcdep: { path: "./dep" } },
+  })}\n`);
+  const pkgApplication = resolve(directory, "pkg-config-application");
+  const pkgBuild = spawnSync(driver, ["build", resolve(pkgProject, "main.zs"), pkgApplication], { encoding: "utf8", env: pkgEnvironment });
+  assert.equal(pkgBuild.status, 0, pkgBuild.stderr);
+  const pkgRun = spawnSync(pkgApplication, [], { encoding: "utf8" });
+  assert.equal(pkgRun.status, 42, pkgRun.stderr);
+  const pkgErrors: [object, string][] = [
+    [{ target: { ...platformsBase, pkgConfig: ["zpcbad"] } },
+      ':1:1: error: z.json target.pkgConfig lists "zpcbad", but pkg-config gives it the flag "-include", which Z does not accept'],
+    [{ target: { ...platformsBase, platforms: { [platformsHost]: { pkgConfig: ["nope"] } } } },
+      `:1:1: error: z.json target.platforms.${platformsHost}.pkgConfig lists "nope", but "pkg-config --cflags nope" exited with code 1`],
+    [{ target: { ...platformsBase, pkgConfig: ["-x"] } },
+      ':1:61: error: z.json target.pkgConfig must contain pkg-config package names such as "gtk4"'],
+  ];
+  pkgErrors.forEach(([manifest, expected], position) => {
+    const errorProject = resolve(directory, `pkg-config-error-${position}`);
+    mkdirSync(errorProject);
+    writeFileSync(resolve(errorProject, "main.zs"), "function main(): i32 { return 0; }\n");
+    writeFileSync(resolve(errorProject, "z.json"), JSON.stringify(manifest));
+    const errorCheck = spawnSync(driver, ["check"], { cwd: errorProject, encoding: "utf8", env: pkgEnvironment });
+    assert.equal(errorCheck.status, 1, errorCheck.stderr);
+    assert.ok(errorCheck.stderr.includes(`z.json${expected}`), errorCheck.stderr);
+  });
+  // cmd.exe's exit code for a missing program varies with the path, so the
+  // could-not-run error is checked where a shell reports 127.
+  if (process.platform !== "win32") {
+    const missingProgram = spawnSync(driver, ["check", resolve(pkgProject, "main.zs")], { encoding: "utf8", env: { ...process.env, PKG_CONFIG: resolve(directory, "no-pkg-config") } });
+    assert.equal(missingProgram.status, 1, missingProgram.stderr);
+    assert.ok(missingProgram.stderr.includes(`error: z.json target.platforms.${platformsHost}.pkgConfig lists "zpclink", but pkg-config could not be run; install it or set PKG_CONFIG to its path`), missingProgram.stderr);
+  }
 
   const packageImportProject = resolve(directory, "package-import-project");
   const packageRoot = resolve(directory, "package-import-zapp");
@@ -7667,7 +12396,7 @@ test("builds manifest and package projects through the standalone native driver"
   mkdirSync(sharedProject);
   writeFileSync(
     resolve(sharedProject, "library.zs"),
-    "export c function z_native_shared_answer(): i32 { return 42; }\n",
+    "@abi(c)\nexport function z_native_shared_answer(): i32 { return 42; }\n",
   );
   writeFileSync(
     resolve(sharedProject, "z.json"),
@@ -7721,7 +12450,7 @@ test("builds manifest and package projects through the standalone native driver"
   mkdirSync(staticFileModeProject);
   writeFileSync(
     resolve(staticFileModeProject, "library.zs"),
-    "export c function z_static_answer(): i32 { return 42; }\n",
+    "@abi(c)\nexport function z_static_answer(): i32 { return 42; }\n",
   );
   const staticFileModeMain = resolve(staticFileModeProject, "main.zs");
   writeFileSync(
@@ -8032,4 +12761,1541 @@ test("passes arguments and reuses the run cache through the standalone native dr
   );
   assert.match(changedSourceRunning.stdout, /compiled 1 Z modules/);
   assert.ok(statSync(cachedArgumentApplication).mtimeMs > 0);
+}, 300_000);
+
+test("spells the awaited call in a main-only call's Z0711 error", () => {
+  const { directory, driver } = standaloneDriver();
+  const cases: [string, string][] = [
+    ["@thread(main)\nfunction currentTitle(): i32 { return 1; }\nasync function show(value: i32): void {}\n"
+      + "async function work(): void {\n  await show(currentTitle());\n}\nfunction main(): i32 { return 0; }",
+      ':5:26: error[Z0711]: function "currentTitle" requires thread.main executor context; write `await currentTitle()`'],
+    ["@thread(main)\nclass Window {\n  width: i32;\n  constructor(width: i32) { this.width = width; }\n"
+      + "  function currentTitle(): i32 { return this.width; }\n}\n"
+      + "async function work(window: Window): void {\n  const title = window.currentTitle();\n}\nfunction main(): i32 { return 0; }",
+      ':8:36: error[Z0711]: method "Window.currentTitle" requires thread.main executor context; write `await window.currentTitle()`'],
+    ['import { thread } from "std/thread";\n@thread(main)\nfunction measure(width: i32): i32 { return width; }\n'
+      + "async function main(): i32 {\n  const worker = thread.spawn((): i32 => {\n    return measure(3);\n  });\n"
+      + "  const value = await worker;\n  return 0;\n}",
+      ':6:19: error[Z0711]: function "measure" requires thread.main executor context; make this closure `async` and write `await measure(...)`'],
+    ["@thread(main)\nfunction measure(): i32 { return 1; }\nfunction helper(): i32 { return measure(); }\nfunction main(): i32 { return 0; }",
+      ':3:40: error[Z0711]: function "measure" requires thread.main executor context\n'],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `main-only-hint-${position}.zs`);
+    writeFileSync(input, `${source}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+  });
+}, 300_000);
+
+test("shows a function type's thread in front of it in native type names", () => {
+  const { directory, driver } = standaloneDriver();
+  const main = "function main(): i32 { return 0; }";
+  const cases: [string, string][] = [
+    [`function take(callback: @thread(main) (value: i32) => void): i32 { return callback; }\n${main}`,
+      ":1:75: error: expected i32, found @thread(main) (value: i32) => void"],
+    [`function take(callbacks: Array<@thread(any) async () => void>): i32 { return callbacks; }\n${main}`,
+      ":1:78: error: expected i32, found Array<@thread(any) async () => void>"],
+  ];
+  cases.forEach(([source, expected], position) => {
+    const input = resolve(directory, `thread-type-name-${position}.zs`);
+    writeFileSync(input, `${source}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+  });
+}, 300_000);
+
+test("reads `@thread(main)` in declaration files in both compilers", () => {
+  if (process.platform !== "darwin") return;
+  const { driver, foreignAdapterEnvironment } = standaloneDriver();
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const directory = mkdtempSync("/tmp/z-declaration-thread-");
+  try {
+    for (const file of ["executor-affinity.h", "objc-selector.h"]) {
+      copyFileSync(resolve(fixtures, file), resolve(directory, file));
+    }
+    const affinity = readFileSync(resolve(fixtures, "executor-affinity.h.zd"), "utf8");
+    const selector = readFileSync(resolve(fixtures, "objc-selector.h.zd"), "utf8");
+    const nativeCheck = (input: string) => spawnSync(driver, ["check", input], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    // The attribute marks a type, an Objective-C method, and a C function main-only.
+    const offMain: [string, string][] = [
+      ["return native.ZDeclaredMainObject.shared().value();", 'method "native.ZDeclaredMainObject.shared"'],
+      ["const object = native.ZMethodMainObject.shared(); return object.refresh();", 'method "native.ZMethodMainObject.refresh"'],
+      ["return native.z_main_only(42);", 'function "z_main_only"'],
+    ];
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"), affinity);
+    offMain.forEach(([body, subject], position) => {
+      const input = resolve(directory, `off-main-${position}.zs`);
+      const source = `import native from "executor-affinity.h";\nfunction background(): i32 { ${body} }\nfunction main(): i32 { return 0; }\n`;
+      writeFileSync(input, source);
+      const result = nativeCheck(input);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, new RegExp(`error\\[Z0711\\]: ${subject.replace(/[.]/g, "\\.")} requires thread\\.main executor context`));
+      assert.equal(diagnostics(source, input)[0]?.code, "Z0711", source);
+    });
+    const input = resolve(directory, "off-main-0.zs");
+    const source = readFileSync(input, "utf8");
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"),
+      affinity.replace("@thread(main)\n  export type ZDeclaredMainObject;", "@thread(any)\n  export type ZDeclaredMainObject;"));
+    const anyThread = nativeCheck(input);
+    assert.equal(anyThread.status, 1, anyThread.stderr);
+    assert.ok(anyThread.stderr.includes("error[Z0801]: a native declaration can only be marked `@thread(main)`"), anyThread.stderr);
+    // Stage 0 still reads the `on thread.main` suffix.
+    writeFileSync(resolve(directory, "executor-affinity.h.zd"),
+      affinity.replace("@thread(main)\n  export type ZDeclaredMainObject;", "export type ZDeclaredMainObject on thread.main;"));
+    assert.equal(diagnostics(source, input)[0]?.code, "Z0711");
+    // A selector callback's function type takes the attribute in front.
+    const callback = resolve(directory, "callback.zs");
+    writeFileSync(callback, 'import native from "objc-selector.h";\nfunction main(): i32 { return 0; }\n');
+    writeFileSync(resolve(directory, "objc-selector.h.zd"), selector);
+    const accepted = nativeCheck(callback);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.deepEqual(diagnostics(selector, resolve(directory, "objc-selector.h.zd")), []);
+    const suffixedCallback = selector.replace(
+      "type @thread(main) (in link: ZSelectorLink) => void;", "type (in link: ZSelectorLink) => void on thread.main;");
+    assert.notEqual(suffixedCallback, selector);
+    assert.deepEqual(diagnostics(suffixedCallback, resolve(directory, "objc-selector.h.zd")), []);
+    writeFileSync(resolve(directory, "objc-selector.h.zd"), selector.replace("type @thread(main) (", "type ("));
+    const unmarked = nativeCheck(callback);
+    assert.equal(unmarked.status, 1, unmarked.stderr);
+    assert.ok(unmarked.stderr.includes(
+      "objc-selector.h.zd:5:44: error[Z0801]: a selector callback runs on main: write `type @thread(main) (...) => void;`"),
+      unmarked.stderr);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 300_000);
+
+// Overloaded module functions (native only; Stage 0 rejects the duplicate
+// names): the fixture runs every ranking rule and tie-break, defaults,
+// closures, effects, `@if`, a set imported directly and through a re-export,
+// including a generic member instantiated from another module, and calls in
+// generic code, whose member is chosen once for every instance.
+test("checks and runs overloaded functions through the standalone native driver", async () => {
+  const { directory, driver } = standaloneDriver();
+  const program = resolve(directory, "overloading");
+  const build = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-overloading/main.zs"), program], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, [
+    "i64 f64 i32 u8 i32,i64",
+    "plain generic Box<T> Array<T> T Pair<T, T> Pair<A, B>",
+    "T: Shape T Shape & Named generic",
+    "hi! yo!yo! code 7 one two String",
+    "value value option compute",
+    "46 bad input id 7 name z 3 2 int host text host",
+    "int 3 text x float/2 float/4 array of 1 private",
+    "5 7 value i32 value i32 shape 9 any",
+    "value value/value value 3 100",
+    "8 name value",
+    "int 1 text assigned int 3 text returned int 2 text field text set int 4/8",
+    "float/3 text x text fed int 7 int 7",
+    "plain 1 plain 2 emit int 3 emit int 2 emit text r plain 4 emit int 5 emit text h emit int 6 emit text f",
+    "6 14 private text d plain 6 local 7 local 8 9 3",
+    "101",
+    "",
+  ].join("\n"));
+  // A value read through a namespace calls an `@abi(c)` member's
+  // implementation, which keeps its published C name.
+  const mainEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-overloading/main.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mainEmit.status, 0, mainEmit.stderr);
+  assert.match(mainEmit.stdout, /Z_API int32_t kit_scale_by\(int32_t value, int32_t by\)/);
+  assert.match(mainEmit.stdout, /return __z_c_impl_\d+_scale__O_[0-9a-f]+\(argument0, argument1\);/);
+
+  // Members carry a suffix in emitted C; `@abi(c)` members keep their own C
+  // names, and a lone exported member keeps the Z name. A value of one calls
+  // the same function.
+  const abiSource = resolve(directory, "overloading-abi.zs");
+  writeFileSync(abiSource, [
+    '@abi(c, name: "area_int")',
+    "export overload function area(side: i32): i32 { return side * side; }",
+    '@abi(c, name: "area_rect")',
+    "export overload function area(width: i32, height: i32): i32 { return width * height; }",
+    "overload function area(side: f64): f64 { return side * side; }",
+    "@abi(c)",
+    "export overload function volume(side: i32): i32 { return side * side * side; }",
+    "overload function volume(side: f64): f64 { return side * side * side; }",
+    "function plain(): i32 { return area(3) + area(2, 5) + volume(2); }",
+    "function viaValue(): i32 { const f: (width: i32, height: i32) => i32 = area; return f(2, 3); }",
+    "function main(): i32 { return plain() + viaValue() - 33; }",
+    "",
+  ].join("\n"));
+  const abiEmit = spawnSync(driver, ["emit", abiSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(abiEmit.status, 0, abiEmit.stderr);
+  assert.match(abiEmit.stdout, /Z_API int32_t area_int\(int32_t side\)/);
+  assert.match(abiEmit.stdout, /Z_API int32_t area_rect\(int32_t width, int32_t height\)/);
+  assert.match(abiEmit.stdout, /Z_API int32_t volume\(int32_t side\)/);
+  assert.match(abiEmit.stdout, /_z_function_\d+_area__O_[0-9a-f]+\(double side\)/);
+  assert.doesNotMatch(abiEmit.stdout, /plain__O_/);
+  const abiRun = spawnSync(driver, ["run", abiSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(abiRun.status, 0, abiRun.stderr);
+
+  // Declaration errors, choice errors with a note per candidate, and the
+  // uses this compiler does not support.
+  writeFileSync(resolve(directory, "overloading-set.zs"), [
+    "export overload function show(value: i32): String { return `int ${value}`; }",
+    "export overload function show(value: String): String { return value; }",
+    'overload function hidden(value: i32): String { return "hidden"; }',
+    "function secret(value: i32): i32 { return value; }",
+    "const quota: i32 = 3;",
+    "@thread(main)",
+    "export function onMain(value: i32): i32 { return value; }",
+    "",
+  ].join("\n"));
+  const errors: [string, string[]][] = [
+    ["function f(x: i32): i32 { return x; }\nfunction f(x: String): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:1: error[Z0603]: duplicate module binding f", ":1:1: note: f is also declared here",
+        "help: mark each declaration of f with `overload`"]],
+    ["overload function f(x: i32): i32 { return x; }\nfunction f(x: String): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:1: error[Z0603]: duplicate module binding f", ":1:10: note: f is also declared here"]],
+    ["overload function f(x: i32): i32 { return x; }\noverload function f(in y: i32): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (i32)",
+        ":1:10: note: the other overload, f(x: i32)",
+        "help: overloads must differ in parameter count or in a parameter type; passing modes, return types, and effects do not count"]],
+    ["overload function f(x: i32): i32 { return x; }\noverload function f(x: i32): String { return \"\"; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (i32)"]],
+    ["overload function f(x: i32, y: i32 = 2): i32 { return x; }\noverload function f(z: i32): i32 { return 0; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (i32)",
+        ":1:10: note: the other overload, f(x: i32, y: i32)"]],
+    ["overload function f<T>(x: T): i32 { return 0; }\noverload function f<U>(y: U): i32 { return 1; }\nfunction main(): i32 { return 0; }",
+      [":2:10: error[Z0603]: overloads of f can't be told apart: both take (U)"]],
+    ["struct S { n: i32; }\noverload function f(x: i32): i32 { return x; }\nstruct f { n: i32; }\nfunction main(): i32 { return 0; }",
+      [":3:1: error[Z0603]: duplicate module binding f"]],
+    ["overload struct S { n: i32; }\nfunction main(): i32 { return 0; }",
+      [":1:1: error: `overload` applies to a function declaration"]],
+    ["@abi(c)\nexport overload function area(side: i32): i32 { return side; }\n@abi(c)\n"
+      + "export overload function area(width: i32, height: i32): i32 { return width; }\nfunction main(): i32 { return 0; }",
+      [":2:17: error[Z0603]: overloads of area published with @abi(c) each need their own C name",
+        ":4:17: note: another overload of area is published with @abi(c) here",
+        'help: give each one a distinct name, as in @abi(c, name: "area_1")']],
+    ["overload function main(): i32 { return 0; }\noverload function main(x: i32): i32 { return 0; }",
+      [":1:10: error[Z0603]: main names an overloaded function"]],
+    ["overload function pick(a: i32, b: i64): i32 { return 1; }\noverload function pick(a: i64, b: i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return pick(1, 2);\n}",
+      [':4:10: error[Z0803]: call to "pick" is ambiguous', ":1:10: note: pick(a: i32, b: i64)",
+        ":2:10: note: pick(a: i64, b: i32)", "help: give argument 1 a type, for example i32(1)"]],
+    ["overload function tiny(x: u8): i32 { return 1; }\noverload function tiny(x: u16): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return tiny(3);\n}",
+      [':4:10: error[Z0803]: call to "tiny" is ambiguous', ":1:10: note: tiny(x: u8)", ":2:10: note: tiny(x: u16)",
+        "help: give the argument a type, for example tiny(u8(3))"]],
+    ["overload function tiny(x: u8): i32 { return 1; }\noverload function tiny(x: String, y: i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return tiny(true);\n}",
+      [':4:10: error[Z0803]: no overload of "tiny" accepts (boolean)', ":1:10: note: tiny(x: u8): expected u8, found boolean",
+        ":2:10: note: tiny(x: String, y: i32): tiny expects 2 argument(s), received 1"]],
+    // The expected type only removes members.
+    ["overload function make(x: i32): i32 { return x; }\noverload function make(x: String): String { return x; }\n"
+      + "function main(): i32 {\n  const s: String = make(3);\n  return 0;\n}",
+      [':4:21: error[Z0803]: no overload of "make" accepts (integer literal)',
+        ":1:10: note: make(x: i32) returns i32, but String is expected here"]],
+    // A bare Option.none gives no member a T.
+    ["overload function make<T>(value: T): i32 { return 0; }\noverload function make<T>(compute: () => T): i32 { return 1; }\n"
+      + "function main(): i32 {\n  return make(Option.none);\n}",
+      [':4:10: error: cannot infer type parameter "T" for "make"; specify explicit type arguments']],
+    ["overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return each((x) => 1);\n}",
+      [':4:10: error[Z0803]: call to "each" is ambiguous', "help: annotate the closure's parameter types"]],
+    // In generic code an opaque T matches no concrete parameter type, and the
+    // choice is checked with the body, instantiated or not.
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function relay<T>(x: T): i32 { return size(x); }\nfunction main(): i32 { return relay(1); }",
+      [':3:39: error[Z0803]: no overload of "size" accepts (T)', ":1:10: note: size(x: i32): expected i32, found T",
+        ":2:10: note: size(x: String): expected String, found T"]],
+    ["trait Red { function red(): i32; }\ntrait Round { function round(): i32; }\n"
+      + "overload function pick<T: Red>(x: T): i32 { return 1; }\noverload function pick<T: Round>(x: T): i32 { return 2; }\n"
+      + "function both<T: Red & Round>(x: T): i32 { return pick(x); }\nfunction main(): i32 { return 0; }",
+      [':5:51: error[Z0803]: call to "pick" is ambiguous', ":3:10: note: pick<T: Red>(x: T)",
+        ":4:10: note: pick<T: Round>(x: T)"]],
+    ["overload function wrap(x: i32): i32 { return x + 1; }\noverload function wrap(x: String): i32 { return 100; }\n"
+      + "struct Holder<T> {\n  value: T;\n  function poke(): i32 { return wrap(this.value); }\n}\nfunction main(): i32 { return 0; }",
+      [':5:33: error[Z0803]: no overload of "wrap" accepts (T)']],
+    // Read as a value, a set needs the function type of exactly one
+    // non-generic member; nothing converts to it.
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function main(): i32 {\n  const f = size;\n  return 0;\n}",
+      [':4:13: error[Z0803]: "size" has 2 overloads; give the value a function type', ":1:10: note: size(x: i32): i32",
+        ":2:10: note: size(x: String): i32", "help: a closure can call the overload you mean, as in (value) => size(value)"]],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size<T>(x: Array<T>): i32 { return 0; }\n"
+      + "function main(): i32 {\n  const f: (x: Array<i32>) => i32 = size;\n  return 0;\n}",
+      [':4:37: error[Z0803]: no overload of "size" has type (x: Array<i32>) => i32', ":1:10: note: size(x: i32): i32",
+        ":2:10: note: size<T>(x: Array<T>): i32"]],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function main(): i32 {\n  const f: (x: i32) => i32 throws String = size;\n  return 0;\n}",
+      [':4:44: error[Z0803]: no overload of "size" has type (x: i32) => i32 throws String']],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "function relay<T>(x: T): i32 {\n  const f: (x: T) => i32 = size;\n  return 0;\n}\nfunction main(): i32 { return 0; }",
+      [':4:28: error[Z0803]: no overload of "size" has type (x: T) => i32']],
+    ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
+      + "overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return each(size);\n}",
+      [':6:10: error[Z0803]: call to "each" is ambiguous', ":3:10: note: each(f: (x: i32) => i32)",
+        "help: give argument 1 a function type first, by storing it in a typed constant"]],
+    // Through a namespace, a set's value is chosen as it is by name, and a
+    // `@thread(main)` function is a value only on thread.main.
+    ['import formats from "./overloading-set.zs";\nfunction main(): i32 {\n  const f = formats.show;\n  return 0;\n}',
+      [':3:21: error[Z0803]: "formats.show" has 2 overloads; give the value a function type',
+        "overloading-set.zs:1:17: note: show(value: i32): String", "overloading-set.zs:2:17: note: show(value: String): String",
+        "help: a closure can call the overload you mean, as in (value) => formats.show(value)"]],
+    ['import formats from "./overloading-set.zs";\nfunction main(): i32 {\n  const f: (x: f64) => String = formats.show;\n  return 0;\n}',
+      [':3:41: error[Z0803]: no overload of "formats.show" has type (x: f64) => String']],
+    ['import formats from "./overloading-set.zs";\n'
+      + "overload function each(f: (x: i32) => String): i32 { return 1; }\noverload function each(f: (x: String) => String): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return each(formats.show);\n}",
+      [':5:10: error[Z0803]: call to "each" is ambiguous',
+        "help: give argument 1 a function type first, by storing it in a typed constant"]],
+    ['import formats from "./overloading-set.zs";\nfunction helper(): i32 {\n  const f = formats.onMain;\n  return 0;\n}\n'
+      + "function main(): i32 { return helper(); }",
+      [':3:21: error[Z0711]: function value "formats.onMain" requires thread.main executor context']],
+    // A member read or called through a namespace is one its module
+    // exports; a local that shadows the namespace is used as itself.
+    ...([
+      ["  const f: (x: i32) => String = formats.nothing;", ':3:41: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const f = formats.nothing;", ':3:21: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const s = formats.nothing(1);", ':3:21: error[Z0602]: module "formats" has no export "nothing"'],
+      ["  const f: (value: i32) => i32 = formats.secret;", ':3:42: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const f = formats.secret;", ':3:21: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const n = formats.quota;", ':3:21: error[Z0602]: module "formats" has no export "quota"'],
+      ["  const n = formats.secret(1);", ':3:21: error[Z0602]: module "formats" has no export "secret"'],
+      ["  const s = formats.hidden(1);", ':3:21: error[Z0602]: module "formats" has no export "hidden"'],
+    ] as const).map(([line, error]): [string, string[]] =>
+      [`import formats from "./overloading-set.zs";\nfunction main(): i32 {\n${line}\n  return 0;\n}`, [error]]),
+    ['import formats from "./overloading-set.zs";\nstruct Box { n: i32; }\nfunction main(): i32 {\n'
+      + "  const formats = Box({ n: 1 });\n  const s = formats.show(1);\n  return 0;\n}",
+      [":5:21: error: type Box has no method show"]],
+    // A call the compiler provides is not a function value.
+    ...([
+      ['import console from "std/console";', "const f: (message: String) => void = console.log;", ":3:48", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import console from "std/console";', "const f = console.log;", ":3:21", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import { console } from "std";', "const f = console.log;", ":3:21", "console.log",
+        "help: call it in a closure, as in (message) => console.log(message)"],
+      ['import fs from "std/fs";', "const f = fs.readText;", ":3:16", "fs.readText",
+        "help: call it in a closure, as in (value) => try fs.readText(value)"],
+      ['import process from "std/process";', "const f = process.args;", ":3:21", "process.args",
+        "help: call it in a closure, as in () => process.args()"],
+      ['import io from "std/io";', "const f = io.stdout.write;", ":3:23", "io.stdout.write",
+        "help: call it in a closure, as in (value) => try io.stdout.write(value)"],
+      ['import embed from "std/embed";', "const f = embed.bytes;", ":3:19", "embed.bytes", ""],
+      ['import { thread } from "std/thread";', "const f = thread.spawn;", ":3:20", "thread.spawn", ""],
+    ] as const).map(([header, line, position, spelled, help]): [string, string[]] =>
+      [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`,
+        [`${position}: error[Z0501]: ${spelled} is provided by the compiler and can't be used as a function value`,
+          ...(help ? [help] : [])]]),
+    // `thread` and `scheduler` have only their own members, and no value
+    // holds the executor `thread.main`.
+    ...([
+      ['import { thread } from "std/thread";', "const e = thread.main;",
+        ":3:20: error[Z0501]: thread.main is an executor and can only be named where it places work, as in scope.schedule(thread.main, ...)"],
+      ['import { thread } from "std/thread";', "const f = thread.nothing;", ':3:20: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.nothing();", ':3:10: error: thread has no method "nothing"'],
+      ['import { thread } from "std/thread";', "thread.main();", ':3:10: error: thread has no method "main"'],
+      ['import { scheduler } from "std/async";', "const r = scheduler.run;", ':3:23: error: scheduler has no method "run"'],
+      ['import { scheduler } from "std/async";', "scheduler.run();", ':3:13: error: scheduler has no method "run"'],
+    ] as const).map(([header, line, error]): [string, string[]] =>
+      [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`, [error]]),
+    // A module cannot add a member to an imported set or see a private one.
+    ['import { show } from "./overloading-set.zs";\nfunction show(x: f64): String { return "f"; }\nfunction main(): i32 { return 0; }',
+      [":1:10: error[Z0603]: duplicate module binding show"]],
+    ['import { hidden } from "./overloading-set.zs";\nfunction main(): i32 { return 0; }',
+      [":1:10: error: module ./overloading-set.zs has no export hidden"]],
+  ];
+  errors.forEach(([source, expected], position) => {
+    const path = resolve(directory, `overloading-error-${position}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = spawnSync(driver, ["check", path], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    for (const line of expected) {
+      const wanted = line.startsWith(":") ? `${path}${line}` : line;
+      assert.ok(check.stderr.includes(wanted), `${wanted}\n${check.stderr}`);
+    }
+  });
+  // An argument every member rejects the same way reports its own error.
+  const moved = resolve(directory, "overloading-moved.zs");
+  writeFileSync(moved, [
+    "overload function take(x: Array<i32>): i32 { return 1; }",
+    "overload function take(x: String): i32 { return 2; }",
+    "function main(): i32 {",
+    "  let numbers = Array<i32>();",
+    "  const first = take(numbers);",
+    "  return take(numbers);",
+    "}",
+    "",
+  ].join("\n"));
+  const movedCheck = spawnSync(driver, ["check", moved], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(movedCheck.status, 1, movedCheck.stderr);
+  assert.match(movedCheck.stderr, /use of moved value "numbers"/);
+  assert.doesNotMatch(movedCheck.stderr, /no overload/);
+
+  // Metadata lists each member, and a call's target names the member it
+  // reached by its declaration's offset.
+  const metadataSource = resolve(directory, "overloading-metadata.zs");
+  const metadataText = [
+    "export overload function show(value: i32): String { return `int ${value}`; }",
+    "export overload function show(value: String): String { return value; }",
+    "export function plain(value: i32): i32 { return value; }",
+    "export function run(): i32 {",
+    "  const a = show(3);",
+    '  const b = show("x");',
+    "  const f: (value: String) => String = show;",
+    "  return plain(1);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(metadataSource, metadataText);
+  const listed = spawnSync(driver, ["metadata", metadataSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(listed.status, 0, listed.stderr);
+  const document = JSON.parse(listed.stdout);
+  const symbols = document.modules[0].symbols;
+  const members = symbols.filter((symbol: any) => symbol.name === "show");
+  assert.deepEqual(members.map((symbol: any) => [symbol.overloaded, symbol.functionSignature.parameterTypes]),
+    [[true, ["i32"]], [true, ["String"]]]);
+  assert.equal(symbols.find((symbol: any) => symbol.name === "plain").overloaded, undefined);
+  const calls = document.modules[0].calls;
+  assert.deepEqual(calls.map((call: any) => [call.target.name, call.target.offset]), [
+    ["show", members[0].location.offset], ["show", members[1].location.offset], ["plain", undefined],
+  ]);
+
+  // Hover and definition follow the member a call reached, or a value chose.
+  const server = startLanguageServer(driver, process.env);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("initialized", {});
+    const uri = `file://${realpathSync(metadataSource)}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: metadataText } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    const hover = async (needle: string, occurrence: number) => (await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(metadataText, needle, occurrence),
+    })).result?.contents.value;
+    assert.equal(await hover("show", 3), "```z\nexport overload function show(value: i32): String\n```");
+    assert.equal(await hover("show", 4), "```z\nexport overload function show(value: String): String\n```");
+    assert.equal(await hover("show", 1), "```z\nexport overload function show(value: i32): String\n```");
+    const definition = await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(metadataText, "show", 4),
+    });
+    assert.deepEqual(definition.result.range.start, lspPosition(metadataText, "show", 2));
+    assert.equal(await hover("show", 5), "```z\nexport overload function show(value: String): String\n```");
+    const valueDefinition = await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(metadataText, "show", 5),
+    });
+    assert.deepEqual(valueDefinition.result.range.start, lspPosition(metadataText, "show", 2));
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+// Overloaded methods, static methods, and constructors (native only): the
+// fixture runs choice by kind of member, `this`, imports and namespaces,
+// optional receivers, defaults, generic owners and members, trait
+// requirements, static methods as values, effects, thread attributes, and
+// owned arguments.
+test("checks and runs overloaded methods and constructors through the standalone native driver", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const program = resolve(directory, "overloading-methods");
+  const fixture = resolve(projectRoot, "tests/fixtures/native-overloading-methods/main.zs");
+  const build = spawnSync(driver, ["build", fixture, program], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, [
+    "i32 1 3 | text a 3 | i32 50 50 | instance 4",
+    "6 5 40",
+    "1,2 xy | Q 0,0 q | R 7,8 none",
+    "7 10 -1 1",
+    "maybe 1,2 xy nothing",
+    "6 6 12 3 9",
+    "302 302 123",
+    "3013 3013",
+    "built",
+    "left 4 9 3 4",
+    "3 one one-x",
+    "drop l0", "drop l1", "drop l0",
+    "many limited full 2",
+    "1 2 w",
+    "drop in", "drop next",
+    "3 s2",
+    "drop last", "drop d", "drop c", "drop b", "drop a",
+    "15 square 15 square 20 63",
+    "1007 -5 10 11",
+    "i32 f64 i32 f64",
+    "9 9 9 5",
+    "2 -1 101",
+    "2 <hi> 42 8 6",
+    "4 42 13",
+    "11 3 got word 12 1",
+    "8 bad 1 made 4 over 11",
+    "4 9 20",
+    "3 5 51 4 6 12",
+    "",
+  ].join("\n"));
+
+  // Only a set's members carry a suffix in emitted C.
+  const plain = resolve(directory, "overloading-plain-members.zs");
+  writeFileSync(plain, [
+    "class C {",
+    "  n: i32;",
+    "  overload constructor(n: i32) { this.n = n; }",
+    "  overload constructor(s: String) { this.n = 0; }",
+    "  function plain(): i32 { return this.n; }",
+    "  static function nine(): i32 { return 9; }",
+    "  overload function add(x: i32): i32 { return this.n + x; }",
+    "  overload function add(x: String): i32 { return this.n; }",
+    "}",
+    "class D { n: i32; constructor(n: i32) { this.n = n; } }",
+    "function main(): i32 {",
+    "  const f = C.nine;",
+    '  const c = new C("x");',
+    '  return c.plain() + c.add(1) + c.add("a") + f() + C.nine() + new D(1).n - 20;',
+    "}",
+    "",
+  ].join("\n"));
+  const emitted = spawnSync(driver, ["emit", plain], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(emitted.status, 0, emitted.stderr);
+  assert.match(emitted.stdout, /\bZ_C_new__O_28537472696e6729\(/);
+  assert.match(emitted.stdout, /\bZ_C_add__O_2869333229\(/);
+  assert.match(emitted.stdout, /\bZ_D_new\(/);
+  assert.doesNotMatch(emitted.stdout, /plain__O_|nine__O_|Z_D_new__O_/);
+  const plainRun = spawnSync(driver, ["run", plain], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(plainRun.status, 0, plainRun.stderr);
+
+  const main = "\nfunction main(): i32 { return 0; }";
+  const pair = "struct T {\n  n: i32;\n  overload function m(x: i32): i32 { return x; }\n  overload function m(x: String): i32 { return 1; }\n}\n";
+  const statics = pair.replaceAll("overload function", "overload static function");
+  const errors: [string, string[]][] = [
+    // Declarations: every member of a set is marked, in one order.
+    [`struct T {\n  n: i32;\n  function m(x: i32): i32 { return x; }\n  function m(x: String): i32 { return 1; }\n}${main}`,
+      [':4:3: error: duplicate member "m" in struct "T"', "help: mark each with `overload` to declare several methods with one name"]],
+    [`struct T {\n  n: i32;\n  overload function m(x: i32): i32 { return x; }\n  static function m(x: String): i32 { return 1; }\n}${main}`,
+      [':4:10: error: duplicate member "m" in struct "T"', "help: mark each with `overload` to declare several methods with one name"]],
+    [`struct T {\n  m: i32;\n  overload function m(x: i32): i32 { return x; }\n}${main}`,
+      [':3:12: error: duplicate member "m" in struct "T"']],
+    [`class P {\n  x: i32;\n  constructor(x: i32) { this.x = x; }\n  overload constructor(x: i64) { this.x = 1; }\n}${main}`,
+      [":4:12: error: P cannot declare more than one constructor", "help: mark each with `overload` to declare several constructors"]],
+    [`struct T {\n  n: i32;\n  overload private function m(x: i32): i32 { return x; }\n}${main}`,
+      [":3:3: error: `overload` must come after `private`"]],
+    [`struct T {\n  n: i32;\n  static overload function m(x: i32): i32 { return x; }\n}${main}`,
+      [":3:10: error: `overload` must come before `static`"]],
+    [`trait Shape {\n  overload function area(x: i32): i32;\n}${main}`,
+      [":2:3: error: a trait requirement cannot be overloaded"]],
+    [`class P {\n  x: i32;\n  overload constructor(x: i32 = 3) { this.x = x; }\n}${main}`,
+      [':3:24: error: a constructor cannot declare a default value for parameter "x"']],
+    // Members that differ only in what a call does not choose by.
+    ...([
+      ["overload function m(x: i32): i32 { return x; }", 'overload function m(in y: i32): String { return "a"; }', 12, 12],
+      ["overload function m(x: i32): i32 { return x; }", "overload function m(inout this, x: i32): i32 { return 1; }", 12, 12],
+      ["overload function m(x: i32): i32 { return x; }", "overload function m(move this, x: i32): i32 { return 1; }", 12, 12],
+      ["overload static function m(x: i32): i32 { return x; }", "overload static async function m(x: i32): i32 { return 1; }", 19, 25],
+      ["overload function m(x: i32): i32 { return x; }", "overload function m(x: i32): i32 throws String { return 1; }", 12, 12],
+    ] as const).map(([first, second, noted, column]): [string, string[]] =>
+      [`struct T {\n  n: i32;\n  ${first}\n  ${second}\n}${main}`,
+        [`:4:${column}: error[Z0603]: overloads of T.m can't be told apart: both take (i32)`,
+          `:3:${noted}: note: the other overload, T.m(x: i32)`,
+          "help: overloads must differ in parameter count or in a parameter type; passing modes, return types, and effects do not count"]]),
+    [`class P {\n  x: i32;\n  overload constructor(x: i32) { this.x = x; }\n  overload constructor(in y: i32) throws String { this.x = 1; }\n}${main}`,
+      [":4:12: error[Z0603]: overloads of P.constructor can't be told apart: both take (i32)",
+        ":3:12: note: the other overload, P.constructor(x: i32)"]],
+    // Calls: a note at each candidate of the call's own kind.
+    [`${pair}function main(): i32 {\n  const t = T({ n: 1 });\n  return t.m(true);\n}`,
+      [':8:12: error[Z0803]: no overload of "T.m" accepts (boolean)', ":3:12: note: T.m(x: i32): expected i32, found boolean",
+        ":4:12: note: T.m(x: String): expected String, found boolean"]],
+    [`${statics}function main(): i32 {\n  return T.m(true);\n}`,
+      [':7:12: error[Z0803]: no overload of "T.m" accepts (boolean)', ":3:19: note: T.m(x: i32): expected i32, found boolean"]],
+    [`${pair}function main(): i32 {\n  return T.m(1);\n}`, [":7:12: error: type T has no static method m"]],
+    [`struct T {\n  n: i32;\n  overload function m(x: i32, y: i64): i32 { return x; }\n  overload function m(x: i64, y: i32): i32 { return 1; }\n}\n`
+      + "function main(): i32 {\n  const t = T({ n: 1 });\n  return t.m(1, 1);\n}",
+      [':8:12: error[Z0803]: call to "T.m" is ambiguous', ":3:12: note: T.m(x: i32, y: i64)", ":4:12: note: T.m(x: i64, y: i32)",
+        "help: give argument 1 a type, for example i32(1)"]],
+    ["class P {\n  x: i32;\n  overload constructor(x: i32) { this.x = x; }\n  overload constructor(name: String) { this.x = 1; }\n}\n"
+      + "function main(): i32 {\n  const p = new P(true);\n  return 0;\n}",
+      [':7:13: error[Z0803]: no overload of "P.constructor" accepts (boolean)', ":3:12: note: P.constructor(x: i32): expected i32, found boolean",
+        ":4:12: note: P.constructor(name: String): expected String, found boolean"]],
+    ["class P {\n  x: i32;\n  overload constructor(x: u8) { this.x = 1; }\n  overload constructor(x: u16) { this.x = 1; }\n}\n"
+      + "function main(): i32 {\n  const p = new P(3);\n  return 0;\n}",
+      [':7:13: error[Z0803]: call to "P.constructor" is ambiguous', ":3:12: note: P.constructor(x: u8)", ":4:12: note: P.constructor(x: u16)"]],
+    ["class P {\n  x: i32;\n  overload constructor(x: i32) throws String { this.x = x; }\n  overload constructor(name: String) { this.x = 1; }\n}\n"
+      + 'function main(): i32 {\n  const q = new P("ok");\n  const p = new P(3);\n  return 0;\n}',
+      [":8:13: error: throwing constructor requires `attempt` or `try`"]],
+    // A type's own parameter can make two members one at an instance.
+    ["struct Box<T> {\n  n: i32;\n  overload function m(x: T): i32 { return 1; }\n  overload function m(x: i32): i32 { return 2; }\n}\n"
+      + "function main(): i32 {\n  const b = Box<i32>({ n: 1 });\n  return b.m(1);\n}",
+      [':8:12: error[Z0803]: call to "Box.m" is ambiguous']],
+    // Visibility is per member: one a call cannot see is not a candidate.
+    ["struct T {\n  n: i32;\n  private overload function m(x: i32): i32 { return x; }\n  private overload function m(x: String): i32 { return 1; }\n}\n"
+      + "function main(): i32 {\n  const t = T({ n: 1 });\n  return t.m(1);\n}",
+      [':8:12: error: method "m" is private to type "T"']],
+    ["class P {\n  x: i32;\n  private overload constructor(x: i32) { this.x = x; }\n  overload constructor(name: String) { this.x = 1; }\n}\n"
+      + "function main(): i32 {\n  const p = new P(1);\n  return 0;\n}",
+      [":7:19: error: expected String, found i32"]],
+    // A set answers a trait's requirement by its exact signature.
+    [`trait Shape { function m(x: boolean): i32; }\n${pair.replace("struct T", "struct T implements Shape")}${main}`,
+      ["no overload of T.m matches trait requirement Shape.m"]],
+    ["struct T {\n  n: i32;\n  overload inline function m(x: i32): i32 { return this.m(x); }\n  overload inline function m(x: String): i32 { return this.m(1); }\n}"
+      + main, [':3:58: error: inline function "m" cannot call itself']],
+    // Thread-bound members off the main thread.
+    ['import { thread } from "std/thread";\nclass V {\n  n: i32;\n  constructor(n: i32) { this.n = n; }\n'
+      + "  @thread(main) overload function go(x: i32): i32 { return x; }\n  overload function go(x: String): i32 { return 1; }\n}\n"
+      + `function off(v: V): i32 { return v.go(1); }${main}`,
+      [':8:36: error[Z0803]: no overload of "V.go" accepts (integer literal)',
+        ':5:26: note: V.go(x: i32): function "V.go" requires thread.main executor context',
+        ":6:12: note: V.go(x: String): expected String, found i32"]],
+    // Values: a static method, chosen as a function of a set is.
+    [`${statics}function main(): i32 {\n  const f = T.m;\n  return 0;\n}`,
+      [':7:15: error[Z0803]: "T.m" has 2 overloads; give the value a function type', ":3:19: note: T.m(x: i32): i32",
+        ":4:19: note: T.m(x: String): i32", "help: a closure can call the overload you mean, as in (value) => T.m(value)"]],
+    [`${statics}function main(): i32 {\n  const f: (x: boolean) => i32 = T.m;\n  return 0;\n}`,
+      [':7:36: error[Z0803]: no overload of "T.m" has type (x: boolean) => i32']],
+    [`${pair}function main(): i32 {\n  const f: (x: i32) => i32 = T.m;\n  return 0;\n}`,
+      [":7:32: error: type T has no static member m", "help: m is an instance method; a closure can call it on a value"]],
+    [`${pair}function main(): i32 {\n  const t = T({ n: 1 });\n  const f: (x: i32) => i32 = t.m;\n  return 0;\n}`,
+      [":8:32: error: type T has no field m"]],
+    ["struct T {\n  n: i32;\n  static function m(x: i32): i32 { return 1; }\n}\nfunction main(): i32 {\n  const f: (x: String) => i32 = T.m;\n  return 0;\n}",
+      [":6:35: error: expected (x: String) => i32, found (value0: i32) => i32"]],
+    ["struct T {\n  n: i32;\n  private static function m(x: i32): i32 { return 1; }\n}\nfunction main(): i32 {\n  const f = T.m;\n  return 0;\n}",
+      [':6:15: error: method "m" is private to type "T"']],
+    ["struct T {\n  n: i32;\n  static function m<A>(x: A): i32 { return 1; }\n}\nfunction main(): i32 {\n  const f: (x: i32) => i32 = T.m;\n  return 0;\n}",
+      [":6:32: error: a generic static method cannot be read as a function value", "help: a closure can call it, as in (value) => T.m(value)"]],
+    ["struct G<A> {\n  n: i32;\n  static function id(x: i32): i32 { return x; }\n}\nfunction main(): i32 {\n  const f: (x: i32) => i32 = G.id;\n  return 0;\n}",
+      [":6:32: error: a static method of a generic type cannot be read as a function value",
+        "help: a closure can call it, as in (value) => G.id(value)"]],
+  ];
+  const checkRejected = (label: string, source: string, expected: string[]) => {
+    const path = resolve(directory, `overloading-method-error-${label}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = spawnSync(driver, ["check", path], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(check.status, 1, `${source}\n${check.stderr}`);
+    for (const line of expected) {
+      const wanted = line.startsWith(":") ? `${path}${line}` : line;
+      assert.ok(check.stderr.includes(wanted), `${wanted}\n${check.stderr}`);
+    }
+  };
+  errors.forEach(([source, expected], position) => checkRejected(`${position}`, source, expected));
+
+  if (process.platform === "darwin") {
+    // The initializer of an Objective-C class's subclass cannot have a set,
+    // and Objective-C calls one member of a set only by its selector.
+    for (const name of ["native-objc-inherited-protocol.h", "objc-subclass.h", "objc-subclass.h.zd"]) {
+      copyFileSync(resolve(projectRoot, "tests/fixtures", name), resolve(directory, name));
+    }
+    const subclass = 'import native from "./objc-subclass.h";\nimport { thread } from "std/thread";\n@thread(main)\n'
+      + "class Sub extends native.ZSubclassFixture {\n  overload constructor(value: i32) { super.initWithValue(value); }\n";
+    checkRejected("objc-constructors", `${subclass}  overload constructor(name: String) { super.initWithValue(1); }\n}${main}`,
+      [":6:12: error[Z0814]: a class that extends an Objective-C class declares one constructor; it cannot be overloaded"]);
+    checkRejected("objc-value", `${subclass}  overload function twice(x: i32): i32 { return x * 2; }\n}\n`
+      + "@thread(main)\nfunction main(): i32 { const f: (x: i32) => i32 = Sub.twice; return 0; }",
+      [":9:55: error: type Sub has no static member twice", "help: twice is an instance method; a closure can call it on a value"]);
+    checkRejected("objc-protocol", 'import native from "./native-objc-inherited-protocol.h";\nimport { thread } from "std/thread";\n@thread(main)\n'
+      + "class Watcher implements native.ZInheritedChild {\n  n: i32;\n  overload function scaled(value: String): i32 { return 1; }\n"
+      + `  overload function scaled(value: i32): i32 { return value; }\n}${main}`,
+      ['error: Objective-C cannot tell which overload of Watcher.scaled answers "scaled:"; add `as "scaled:"` to the one that does']);
+  }
+
+  // Metadata marks each member of a set and says where it is declared, and a
+  // call's target gives the member it reached; hover and definition follow it.
+  const metadataSource = resolve(directory, "overloading-method-metadata.zs");
+  const metadataText = [
+    "export class C {",
+    "  n: i32;",
+    "  overload constructor(n: i32) { this.n = n; }",
+    "  overload constructor(name: String) { this.n = 0; }",
+    "  overload function add(x: i32): i32 { return x; }",
+    "  overload function add(x: String): i32 { return 1; }",
+    "  overload static function add(x: String): i32 { return 2; }",
+    "  function plain(): i32 { return 3; }",
+    "}",
+    "export function run(): i32 {",
+    '  const c = new C("a");',
+    "  const f: (x: String) => i32 = C.add;",
+    '  return c.add("b") + C.add("c") + c.plain() + c.add(1) + f("d");',
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(metadataSource, metadataText);
+  const listed = spawnSync(driver, ["metadata", metadataSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(listed.status, 0, listed.stderr);
+  const document = JSON.parse(listed.stdout);
+  const owner = document.modules[0].symbols.find((symbol: any) => symbol.name === "C").typeSignature;
+  assert.deepEqual(owner.methods.map((method: any) => [method.name, method.staticMethod, method.overloaded, method.location?.line]),
+    [["add", false, true, 5], ["add", false, true, 6], ["add", true, true, 7], ["plain", false, undefined, undefined]]);
+  assert.deepEqual(owner.constructors.map((member: any) => [member.overloaded, member.location.line, member.constructorSignature.parameterTypes]),
+    [[true, 3, ["i32"]], [true, 4, ["String"]]]);
+  assert.deepEqual(document.modules[0].calls.filter((call: any) => call.target.symbol === "C").map((call: any) => [call.target.name, call.target.offset]), [
+    ["C.constructor", owner.constructors[1].location.offset],
+    ["C.add", owner.methods[1].location.offset],
+    ["C.add", owner.methods[2].location.offset],
+    ["C.plain", undefined],
+    ["C.add", owner.methods[0].location.offset],
+  ]);
+  const server = startLanguageServer(driver, process.env);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("initialized", {});
+    const uri = `file://${realpathSync(metadataSource)}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: metadataText } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    // The value, then the calls with a String, on the type, and with a number.
+    for (const [use, declared] of [[4, 3], [5, 2], [6, 3], [7, 1], [2, 2]] as const) {
+      const definition = await server.request("textDocument/definition", {
+        textDocument: { uri }, position: lspPosition(metadataText, "add", use),
+      });
+      assert.deepEqual(definition.result.range.start, lspPosition(metadataText, "add", declared), `use ${use}`);
+    }
+    const hovered = await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(metadataText, "add", 5),
+    });
+    assert.equal(hovered.result.contents.value, "```z\noverload function add(x: String): i32\n```");
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("types a bare Option.none from its expected Option through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  // Written, through an alias, or a type parameter bound to an Option, by a
+  // type argument, the result, or a later argument.
+  const fits = resolve(directory, "bare-option-none.zs");
+  writeFileSync(fits, [
+    'import console from "std/console";',
+    "type MaybeText = Option<String>;",
+    "struct Holder { value: Option<i32>; label: Option<String> = Option.none; }",
+    "struct Box<T> { value: T; }",
+    "function show(value: Option<i32>): String {",
+    '  return match (value) { some(v) => `${v}`; none => "none"; };',
+    "}",
+    "function label(value: Option<String>): String {",
+    '  return match (value) { some(t) => t; none => "none"; };',
+    "}",
+    "function wrap<T>(value: T): T { return value; }",
+    "function pair<T>(first: T, second: T): T { return second; }",
+    "function absent<T>(): Option<T> { return Option.none; }",
+    "function absentText(): MaybeText { return Option.none; }",
+    "function peek(in value: Option<i32>): i32 {",
+    "  return match (in value) { some(v) => v; none => -1; };",
+    "}",
+    "function main(): i32 {",
+    "  const local: Option<i32> = Option.none;",
+    "  const aliased: MaybeText = Option.none;",
+    "  const explicit = wrap<Option<i32>>(Option.none);",
+    "  const inferred: Option<i32> = wrap(Option.none);",
+    "  const later = pair(Option.none, Option.some(1));",
+    "  const generic: Option<i32> = absent();",
+    "  const nested: Option<Option<i32>> = Option.some(Option.none);",
+    "  const holder = Holder({ value: Option.none });",
+    "  const boxed = Box<Option<i32>>({ value: Option.none });",
+    "  const make: () => Option<i32> = () => Option.none;",
+    '  const inner = match (nested) { some(value) => show(value); none => "missing"; };',
+    "  console.log(`${show(local)} ${label(aliased)} ${show(explicit)} ${show(inferred)} ${show(later)} ${show(generic)} "
+      + "${inner} ${show(holder.value)} ${show(boxed.value)} ${show(make())} ${peek(Option.none)} ${label(absentText())}`);",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n"));
+  const program = resolve(directory, "bare-option-none");
+  const build = spawnSync(driver, ["build", fits, program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "none none none none 1 none none none none none -1 none\n");
+
+  // Anywhere else it is a mismatch at the expression, as `Option<i32>.none`
+  // is; with nothing to give it a type, a check error, not C that fails.
+  const take = "function take(value: i32): i32 { return value; }";
+  const errors: [string, string][] = [
+    [`${take}\nfunction main(): i32 { return take(Option.none); }`, ":2:43: error: expected i32, found Option"],
+    ["function main(): i32 {\n  const count: i32 = Option.none;\n  return count;\n}", ":2:29: error: expected i32, found Option"],
+    ["function main(): i32 {\n  const compute: () => i32 = Option.none;\n  return compute();\n}",
+      ":2:37: error: expected () => i32, found Option"],
+    ["function give(): i32 { return Option.none; }\nfunction main(): i32 { return give(); }",
+      ":1:38: error: expected i32, found Option"],
+    ["struct Holder { compute: () => i32; }\nfunction main(): i32 {\n  const holder = Holder({ compute: Option.none });\n"
+      + "  return holder.compute();\n}", ":3:43: error: expected () => i32, found Option"],
+    ["function main(): i32 {\n  let count: i32 = 0;\n  count = Option.none;\n  return count;\n}",
+      ":3:18: error: expected i32, found Option"],
+    ["function main(): i32 {\n  let values = Array<i32>();\n  values.push(Option.none);\n  return 0;\n}",
+      ":3:22: error: expected i32, found Option"],
+    // In generic code a type parameter is opaque.
+    ["function give<T>(): T { return Option.none; }\nfunction main(): i32 { return give<i32>(); }",
+      ":1:39: error: expected T, found Option"],
+    [`${take}\nfunction main(): i32 { return take(Result.success); }`, ":2:43: error: expected i32, found Result"],
+    ["function main(): i32 {\n  const empty = Option.none;\n  return 0;\n}",
+      ":2:24: error: Option.none requires a contextual Option<T> type; give the local a type or write Option<T>.none"],
+    ["function keep<T>(value: T): i32 { return 0; }\nfunction main(): i32 { return keep(Option.none); }",
+      ':2:31: error: cannot infer type parameter "T" for "keep"; specify explicit type arguments'],
+  ];
+  errors.forEach(([source, expected], position) => {
+    const path = resolve(directory, `bare-option-none-error-${position}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = spawnSync(driver, ["check", path], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${path}${expected}`), `${path}${expected}\n${check.stderr}`);
+  });
+}, 300_000);
+
+test("reads `on` as an ordinary name natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const input = resolve(directory, "on-identifier.zs");
+  writeFileSync(input, `struct Switch {
+  on: boolean;
+}
+
+function on(): i32 {
+  return 41;
+}
+
+function bump(on: i32): i32 {
+  return on + 1;
+}
+
+function flipped(): boolean {
+  const on = Switch({ on: true });
+  return on.on;
+}
+
+function main(): i32 {
+  return flipped() ? bump(on()) - 42 : 1;
+}
+`);
+  const run = spawnSync(driver, ["run", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+}, 300_000);
+
+test("asks a native subclass for `@thread(main)`, not an import, natively", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "unmarked-subclass");
+  mkdirSync(project, { recursive: true });
+  copyFileSync(resolve(projectRoot, "tests/fixtures/objc-subclass.h"), resolve(project, "objc-subclass.h"));
+  const input = resolve(project, "main.zs");
+  // No attribute and no std/thread import anywhere in the file.
+  writeFileSync(input, `import native from "./objc-subclass.h";
+class Counter extends native.ZSubclassFixture {
+  constructor(value: i32) { super.initWithValue(value); }
+}
+function main(): i32 { return 0; }
+`);
+  const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(check.status, 1, check.stderr);
+  assert.ok(check.stderr.includes(`${input}:2:1: error[Z0814]: a native subclass must be marked \`@thread(main)\``), check.stderr);
+}, 300_000);
+
+// `z lsp` over stdio: requests resolve by id, notifications queue in order.
+function startLanguageServer(driver: string, environment: NodeJS.ProcessEnv) {
+  const server = spawn(driver, ["lsp"], { env: environment, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  server.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+  const responses = new Map<number, (message: any) => void>();
+  const diagnostics: any[] = [];
+  let diagnosticWaiter: (() => void) | undefined;
+  let buffer = Buffer.alloc(0);
+  server.stdout!.on("data", (chunk: Buffer) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (true) {
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd < 0) return;
+      const length = Number(/Content-Length: (\d+)/.exec(buffer.subarray(0, headerEnd).toString())![1]);
+      if (buffer.length < headerEnd + 4 + length) return;
+      const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString("utf8"));
+      buffer = buffer.subarray(headerEnd + 4 + length);
+      if (message.id !== undefined) {
+        responses.get(message.id)?.(message);
+        responses.delete(message.id);
+      } else if (message.method === "textDocument/publishDiagnostics") {
+        diagnostics.push(message.params);
+        diagnosticWaiter?.();
+      }
+    }
+  });
+  const exited = new Promise<number | null>((done) => server.on("exit", (code) => done(code)));
+  let nextId = 1;
+  const write = (message: unknown) => {
+    const body = JSON.stringify(message);
+    server.stdin!.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  };
+  return {
+    stderr: () => stderr,
+    exited,
+    notify: (method: string, params: unknown) => write({ jsonrpc: "2.0", method, params }),
+    request: (method: string, params: unknown): Promise<any> => {
+      const id = nextId++;
+      const answered = new Promise<any>((done) => responses.set(id, done));
+      write({ jsonrpc: "2.0", id, method, params });
+      return answered;
+    },
+    // The next diagnostics published for `uri`, skipping others.
+    diagnosticsFor: async (uri: string): Promise<any[]> => {
+      while (true) {
+        const index = diagnostics.findIndex((params) => params.uri === uri);
+        if (index >= 0) return diagnostics.splice(index, 1)[0].diagnostics;
+        await new Promise<void>((done) => { diagnosticWaiter = done; });
+      }
+    },
+    // Forgets diagnostics published so far.
+    drain: () => { diagnostics.length = 0; },
+    kill: () => server.kill("SIGKILL"),
+  };
+}
+
+// The LSP position of the `occurrence`th `needle` in `text`, `offset` bytes in.
+function lspPosition(text: string, needle: string, occurrence = 1, offset = 0) {
+  let index = -1;
+  for (let found = 0; found < occurrence; found += 1) {
+    index = text.indexOf(needle, index + 1);
+    assert.ok(index >= 0, `"${needle}" #${occurrence} not found`);
+  }
+  const before = text.slice(0, index + offset).split("\n");
+  return { line: before.length - 1, character: before.at(-1)!.length };
+}
+
+test("answers z lsp hover, definition, and diagnostics from the native check", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server"), { recursive: true });
+  // Canonical, as the server reports paths it was not given.
+  const project = realpathSync(resolve(directory, "language-server"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "// Something that draws on the main thread.",
+    "@thread(main) export trait View {",
+    "  function draw(): i32;",
+    "}",
+    "",
+    "// Doubles a value.",
+    "export function twice(value: i32): i32 {",
+    "  return value * 2;",
+    "}",
+    "",
+    "export struct Counter {",
+    "  count: i32;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  writeFileSync(resolve(project, "index.zs"), 'export { twice, Counter, View } from "./shapes.zs";\n');
+  writeFileSync(resolve(project, "ticks.h"), "int z_lsp_ticks(int base);\n");
+  const contractPath = resolve(project, "ticks.h.zd");
+  const contract = [
+    'declare module "ticks.h" {',
+    "  // Ticks since base.",
+    "  export function z_lsp_ticks(base: _): _;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(contractPath, contract);
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import console from "std/console";',
+    'import native from "./ticks.h";',
+    'import { twice, Counter } from "./index.zs";',
+    "",
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  const counter = Counter({ count: local });",
+    "  console.log(`${counter.count}`);",
+    "  let seen = Array<i32>();",
+    "  seen.push(counter.count);",
+    "  const ticks = native.z_lsp_ticks(local);",
+    "  return ticks - ticks;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  // Stage 0 rejects the attribute on the trait; the native checker accepts it.
+  const stage0 = spawnSync(process.execPath, [cli, "check", shapesPath], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(stage0.status, 0, stage0.stdout);
+  const native = spawnSync(driver, ["check", mainPath], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(native.status, 0, native.stderr);
+
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    assert.equal(initialized.result.capabilities.hoverProvider, true);
+    assert.equal(initialized.result.capabilities.definitionProvider, true);
+    assert.deepEqual(initialized.result.capabilities.textDocumentSync, { openClose: true, change: 1, save: { includeText: true } });
+    server.notify("initialized", {});
+    const mainUri = `file://${mainPath}`;
+    const shapesUri = `file://${shapesPath}`;
+    const contractUri = `file://${contractPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: mainUri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+
+    const hover = async (uri: string, text: string, needle: string, occurrence = 1, offset = 0) => {
+      const answer = await server.request("textDocument/hover", {
+        textDocument: { uri }, position: lspPosition(text, needle, occurrence, offset),
+      });
+      assert.equal(answer.error, undefined, JSON.stringify(answer.error));
+      return answer.result?.contents.value;
+    };
+    const definition = async (uri: string, text: string, needle: string, occurrence = 1) => {
+      const answer = await server.request("textDocument/definition", {
+        textDocument: { uri }, position: lspPosition(text, needle, occurrence),
+      });
+      assert.equal(answer.error, undefined, JSON.stringify(answer.error));
+      return answer.result;
+    };
+
+    // A local, a call through a re-export, an imported type, a std member,
+    // and a header import's function.
+    assert.equal(await hover(mainUri, main, "local", 2), "```z\nconst local: i32\n```");
+    assert.equal(await hover(mainUri, main, "twice", 2), "```z\nexport function twice(value: i32): i32\n```\n\nDoubles a value.");
+    assert.equal(await hover(mainUri, main, "Counter", 2), "```z\nexport struct Counter\n```");
+    assert.equal(await hover(mainUri, main, ".count", 1, 1), "```z\ncount: i32\n```");
+    assert.match(await hover(mainUri, main, "log"), /^```z\nfunction console\.log\(/);
+    assert.match(await hover(mainUri, main, "push"), /^```z\nfunction Array<i32>\.push\(/);
+    assert.equal(await hover(mainUri, main, "seen", 2), "```z\nlet seen: Array<i32>\n```");
+    assert.equal(await hover(mainUri, main, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+    const hovered = await server.request("textDocument/hover", {
+      textDocument: { uri: mainUri }, position: lspPosition(main, "twice", 2, 2),
+    });
+    assert.deepEqual(hovered.result.range, { start: lspPosition(main, "twice", 2), end: lspPosition(main, "twice", 2, 5) });
+    assert.equal(await hover(mainUri, main, "return"), undefined);
+
+    // Definitions across modules, past the re-export, and into the `.zd`.
+    assert.deepEqual(await definition(mainUri, main, "twice", 2), {
+      uri: shapesUri, range: { start: lspPosition(shapes, "twice"), end: lspPosition(shapes, "twice", 1, 5) },
+    });
+    assert.deepEqual(await definition(mainUri, main, "local", 2), {
+      uri: mainUri, range: { start: lspPosition(main, "local"), end: lspPosition(main, "local", 1, 5) },
+    });
+    assert.deepEqual(await definition(mainUri, main, "z_lsp_ticks"), {
+      uri: contractUri, range: { start: lspPosition(contract, "z_lsp_ticks"), end: lspPosition(contract, "z_lsp_ticks", 1, 11) },
+    });
+
+    // A module Stage 0 rejects hovers in its source spellings.
+    server.notify("textDocument/didOpen", { textDocument: { uri: shapesUri, languageId: "z", version: 1, text: shapes } });
+    assert.deepEqual(await server.diagnosticsFor(shapesUri), []);
+    assert.equal(await hover(shapesUri, shapes, "View"), "```z\n@thread(main) export trait View\n```\n\nSomething that draws on the main thread.");
+    assert.equal(await hover(shapesUri, shapes, "draw()"), "```z\nfunction draw(): i32\n```");
+
+    // A `.zd` hovers with the signature the header gave its declaration.
+    server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
+    assert.equal(await hover(contractUri, contract, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+
+    // `Iterator` is declared in a module the compiler has built in: it hovers
+    // as any trait, and there is no file to open.
+    const stepsPath = resolve(project, "steps.zs");
+    const stepsUri = `file://${stepsPath}`;
+    const steps = [
+      'import { Iterator } from "std/iteration";',
+      "export struct Nothing implements Iterator<i32> {",
+      "  count: i32;",
+      "  function next(inout this): Option<i32> { return Option.none; }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(stepsPath, steps);
+    server.notify("textDocument/didOpen", { textDocument: { uri: stepsUri, languageId: "z", version: 1, text: steps } });
+    assert.deepEqual(await server.diagnosticsFor(stepsUri), []);
+    assert.equal(await hover(stepsUri, steps, "Iterator", 2), "```z\nexport trait Iterator<T>\n```");
+    assert.equal(await definition(stepsUri, steps, "Iterator", 2), null);
+
+    // Unsaved text is what is checked, in the open file and in its imports.
+    const edited = main.replace("const local", "let local");
+    server.notify("textDocument/didChange", { textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: edited }] });
+    assert.equal(await hover(mainUri, edited, "local", 2), "```z\nlet local: i32\n```");
+    const retitled = shapes.replace("Doubles a value.", "Twice the value.");
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 2 }, contentChanges: [{ text: retitled }] });
+    assert.equal(await hover(mainUri, edited, "twice", 2), "```z\nexport function twice(value: i32): i32\n```\n\nTwice the value.");
+
+    // An error in an imported module is reported on that module. A request
+    // answers after the checks it waited on have published.
+    server.drain();
+    const broken = retitled.replace("return value * 2;", 'return "two";');
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 3 }, contentChanges: [{ text: broken }] });
+    const errors = await server.diagnosticsFor(shapesUri);
+    assert.equal(errors.length, 1, JSON.stringify(errors));
+    assert.equal(errors[0].range.start.line, 7);
+    assert.equal(errors[0].source, "z");
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    server.notify("textDocument/didChange", { textDocument: { uri: shapesUri, version: 4 }, contentChanges: [{ text: retitled }] });
+    // Each check that read the module publishes; the last clears it.
+    while ((await server.diagnosticsFor(shapesUri)).length > 0) {}
+    server.notify("textDocument/didClose", { textDocument: { uri: shapesUri } });
+
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("notes where a used value moved through z check and z lsp", async () => {
+  const { directory, driver } = standaloneDriver();
+  rmSync(resolve(directory, "moved-note"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "moved-note"), { recursive: true });
+  const project = realpathSync(resolve(directory, "moved-note"));
+  const straight = resolve(project, "straight.zs");
+  const straightText = [
+    "struct Config {",
+    "  name: String;",
+    "}",
+    "function start(config: Config): i32 { return 1; }",
+    "function stop(config: Config): i32 { return 0; }",
+    "function main(): i32 {",
+    '  const config = Config({ name: "app" });',
+    "  const started = start(config);",
+    "  return started + stop(config);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(straight, straightText);
+  const help = "copy it at the earlier use, or copy it into a const before both";
+  const used = spawnSync(driver, ["check", straight], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(used.status, 1, used.stderr);
+  assert.equal(used.stderr, [
+    `${straight}:9:25: error[Z0201]: use of moved value "config"`,
+    "9 |   return started + stop(config);",
+    '  |                         ^^^^^^ use of moved value "config"',
+    `${straight}:8:25: note: "config" was moved here`,
+    "8 |   const started = start(config);",
+    "  |                         ^^^^^^",
+    `help: ${help}`,
+    "",
+  ].join("\n"));
+
+  // A move on one branch is noted too. A value with a deinit has no `copy`,
+  // so no help suggests one.
+  const branch = resolve(project, "branch.zs");
+  writeFileSync(branch, [
+    "struct Resource {",
+    "  id: i32;",
+    "  deinit {}",
+    "}",
+    "function consume(resource: Resource): void {}",
+    "function run(flag: boolean): i32 {",
+    "  const resource = Resource({ id: 1 });",
+    "  if (flag) {",
+    "    consume(resource);",
+    "  }",
+    "  return resource.id;",
+    "}",
+    "function main(): i32 { return run(true); }",
+    "",
+  ].join("\n"));
+  const maybe = spawnSync(driver, ["check", branch], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(maybe.status, 1, maybe.stderr);
+  assert.equal(maybe.stderr, [
+    `${branch}:11:10: error[Z0202]: value "resource" may have been moved on another control-flow path`,
+    "11 |   return resource.id;",
+    '  |          ^^^^^^^^ value "resource" may have been moved on another control-flow path',
+    `${branch}:9:13: note: "resource" was moved here`,
+    "9 |     consume(resource);",
+    "  |             ^^^^^^^^",
+    "",
+  ].join("\n"));
+
+  // z lsp publishes the note as related information and the help after the
+  // message, as Stage 0's server does.
+  const server = startLanguageServer(driver, process.env);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("initialized", {});
+    const uri = `file://${straight}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: straightText } });
+    assert.deepEqual(await server.diagnosticsFor(uri), [{
+      range: { start: { line: 8, character: 24 }, end: { line: 8, character: 30 } },
+      severity: 1,
+      source: "z",
+      code: "Z0201",
+      message: `use of moved value "config"\nhelp: ${help}`,
+      data: { helps: [help] },
+      relatedInformation: [{
+        location: { uri, range: { start: { line: 7, character: 24 }, end: { line: 7, character: 30 } } },
+        message: '"config" was moved here',
+      }],
+    }]);
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("checks a z.json package with native platforms through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-package"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-package/src"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-package"));
+  writeFileSync(resolve(project, "z.json"), JSON.stringify({
+    package: { name: "panel", version: "0.0.0" },
+    library: {
+      entry: "src/panel.zs",
+      native: { platforms: { macos: { link: { frameworks: ["Foundation"] } } } },
+    },
+  }));
+  const panelPath = resolve(project, "src/panel.zs");
+  const panel = 'export { Width } from "./width.zs";\n';
+  writeFileSync(panelPath, panel);
+  const widthPath = resolve(project, "src/width.zs");
+  const width = [
+    'import clock from "./clock.h";',
+    "",
+    "// A panel's width in points.",
+    "export const Width: i32 = 320;",
+    "",
+    "export function ticks(): i32 {",
+    "  return clock.z_lsp_clock();",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(widthPath, width);
+  writeFileSync(resolve(project, "src/clock.h"), "int z_lsp_clock(void);\n");
+  const contractPath = resolve(project, "src/clock.h.zd");
+  const contract = 'declare module "clock.h" {\n  export function z_lsp_clock(): _;\n}\n';
+  writeFileSync(contractPath, contract);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    // A `.zd` open alone, with no same-named module, is read by the package's check.
+    const contractUri = `file://${contractPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
+    const declared = await server.request("textDocument/hover", {
+      textDocument: { uri: contractUri }, position: lspPosition(contract, "z_lsp_clock"),
+    });
+    assert.equal(declared.result?.contents.value, "```z\nfunction z_lsp_clock(): i32\n```");
+    const panelUri = `file://${panelPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: panelUri, languageId: "z", version: 1, text: panel } });
+    assert.deepEqual(await server.diagnosticsFor(panelUri), []);
+    const answer = await server.request("textDocument/hover", {
+      textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
+    });
+    assert.equal(answer.result?.contents.value, "```z\nconst Width: i32\n```");
+    const target = await server.request("textDocument/definition", {
+      textDocument: { uri: panelUri }, position: lspPosition(panel, "Width"),
+    });
+    assert.equal(target.result?.uri, `file://${widthPath}`);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("hovers and goes to annotated locals and parameters through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-locals"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-locals"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-locals"));
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    "function main(): i32 {",
+    "  let i: usize = 0;",
+    "  const limit: usize = 3;",
+    "  while (i < limit) {",
+    "    i = i + 1;",
+    "  }",
+    "  return i32(i) - 3;",
+    "}",
+    "",
+    "class Tally {",
+    "  total: usize;",
+    "",
+    "  constructor(start: usize) {",
+    "    this.total = start;",
+    "  }",
+    "}",
+    "",
+    "function shifted(): usize {",
+    "  const shift = (by: usize): usize => by + 1;",
+    "  return shift(2);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    const uri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    const hoverAt = async (needle: string, occurrence: number) => (await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(main, needle, occurrence),
+    })).result?.contents.value;
+    assert.equal(await hoverAt("i:", 1), "```z\nlet i: usize\n```");
+    assert.equal(await hoverAt("limit", 1), "```z\nconst limit: usize\n```");
+    assert.equal(await hoverAt("i <", 1), "```z\nlet i: usize\n```");
+    assert.equal(await hoverAt("limit", 2), "```z\nconst limit: usize\n```");
+    const target = await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(main, "i + 1", 1),
+    });
+    assert.equal(target.result?.uri, uri);
+    assert.deepEqual(target.result?.range.start, lspPosition(main, "i:", 1));
+    // A constructor's and a closure's parameters resolve like a function's.
+    assert.equal(await hoverAt("start", 1), "```z\nstart: usize\n```");
+    assert.equal(await hoverAt("start", 2), "```z\nstart: usize\n```");
+    assert.equal(await hoverAt("by +", 1), "```z\nby: usize\n```");
+    const definitionAt = async (needle: string) => (await server.request("textDocument/definition", {
+      textDocument: { uri }, position: lspPosition(main, needle, 1),
+    })).result?.range.start;
+    assert.deepEqual(await definitionAt("start;"), lspPosition(main, "start", 1));
+    assert.deepEqual(await definitionAt("by +"), lspPosition(main, "by:", 1));
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("hovers types from modules the file does not import by their declared names through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-hidden-types"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-hidden-types"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-hidden-types"));
+  writeFileSync(resolve(project, "boxes.zs"), "export struct Box<T> {\n  value: T;\n}\n");
+  writeFileSync(resolve(project, "lib.zs"), [
+    'import { Box } from "./boxes.zs";',
+    "",
+    "export function box<T>(value: T): Box<T> {",
+    "  return Box<T>({ value });",
+    "}",
+    "",
+    "export function boxes(): Array<Box<boolean>> {",
+    "  return Array<Box<boolean>>();",
+    "}",
+    "",
+  ].join("\n"));
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import { box, boxes } from "./lib.zs";',
+    "",
+    "function main(): i32 {",
+    "  const made = box(true);",
+    "  let list = boxes();",
+    "  list.push(made);",
+    "  return i32(list.length) - 1;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    const uri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    const hoverAt = async (needle: string) => (await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(main, needle),
+    })).result?.contents.value;
+    assert.equal(await hoverAt("made ="), "```z\nconst made: Box<boolean>\n```");
+    assert.equal(await hoverAt("box(true"), "```z\nexport function box<T>(value: T): Box<T>\n```");
+    assert.equal(await hoverAt("list ="), "```z\nlet list: Array<Box<boolean>>\n```");
+    assert.equal(await hoverAt("push"), "```z\nfunction Array<Box<boolean>>.push(Box<boolean>): void\n```");
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+// Each token in LSP's relative encoding, with the text it covers.
+function decodedTokens(text: string, data: number[], legend: { tokenTypes: string[] }) {
+  const lines = text.split("\n");
+  const tokens: { text: string; type: string; modifiers: number }[] = [];
+  let line = 0;
+  let character = 0;
+  for (let index = 0; index < data.length; index += 5) {
+    character = data[index] === 0 ? character + data[index + 1] : data[index + 1];
+    line += data[index];
+    tokens.push({
+      text: lines[line]!.slice(character, character + data[index + 2]),
+      type: legend.tokenTypes[data[index + 3]]!,
+      modifiers: data[index + 4],
+    });
+  }
+  return tokens;
+}
+
+test("colors names from the native check through z lsp", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-tokens"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-tokens"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-tokens"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "@thread(main) export trait View {",
+    "  function draw(): i32;",
+    "}",
+    "",
+    "export enum Mode {",
+    "  idle,",
+    "  busy,",
+    "}",
+    "",
+    "export struct Counter {",
+    "  count: i32;",
+    "",
+    "  function doubled(): i32 {",
+    "    return this.count * 2;",
+    "  }",
+    "}",
+    "",
+    "export function twice(value: i32): i32 {",
+    "  return value * 2;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  // Stage 0 rejects both the trait's attribute and this re-export.
+  writeFileSync(resolve(project, "index.zs"), 'export { twice, Counter, Mode, View } from "./shapes.zs";\n');
+  const mainPath = resolve(project, "main.zs");
+  const main = [
+    'import console from "std/console";',
+    'import { twice, Counter, Mode } from "./index.zs";',
+    "",
+    "function pick(mode: Mode): i32 {",
+    "  return match (mode) {",
+    "    idle => 0;",
+    "    busy => 1;",
+    "  };",
+    "}",
+    "",
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  let counter = Counter({ count: local });",
+    "  let seen = Array<i32>();",
+    "  seen.push(counter.doubled());",
+    "  console.log(`${counter.count}`);",
+    "  return pick(Mode.idle) + local - 42;",
+    "}",
+    "",
+    "function steps(): i32 {",
+    "  let taken: i32 = 0;",
+    "  const stride: i32 = 2;",
+    "  taken = taken + stride;",
+    "  return taken;",
+    "}",
+    "",
+    "class Tally {",
+    "  total: i32;",
+    "",
+    "  constructor(start: i32) {",
+    "    this.total = start;",
+    "  }",
+    "}",
+    "",
+    "function scaled(): i32 {",
+    "  const scale = (factor: i32): i32 => factor * 2;",
+    "  return scale(21) - 42;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(stage0.status, 0, stage0.stdout);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    const legend = initialized.result.capabilities.semanticTokensProvider.legend;
+    // The editor registers one legend for either server.
+    assert.deepEqual(legend.tokenTypes, [...semanticTokenTypes]);
+    assert.deepEqual(legend.tokenModifiers, [...semanticTokenModifiers]);
+    const tokensOf = async (uri: string, text: string) => {
+      const response = await server.request("textDocument/semanticTokens/full", { textDocument: { uri } });
+      return decodedTokens(text, response.result.data, legend);
+    };
+    // `type/modifiers` of the `occurrence`th token covering `name`.
+    const classOf = (tokens: { text: string; type: string; modifiers: number }[], name: string, occurrence = 1) => {
+      const found = tokens.filter((token) => token.text === name)[occurrence - 1];
+      return found ? `${found.type}/${found.modifiers}` : "none";
+    };
+    const mainUri = `file://${mainPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: mainUri, languageId: "z", version: 1, text: main } });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    const colored = await tokensOf(mainUri, main);
+    assert.equal(classOf(colored, "console"), "namespace/4");
+    assert.equal(classOf(colored, "twice"), "function/0");
+    assert.equal(classOf(colored, "Counter"), "type/0");
+    assert.equal(classOf(colored, "Mode"), "enum/0");
+    assert.equal(classOf(colored, "pick"), "function/1");
+    assert.equal(classOf(colored, "mode"), "parameter/1");
+    assert.equal(classOf(colored, "mode", 2), "parameter/0");
+    assert.equal(classOf(colored, "i32"), "type/4");
+    assert.equal(classOf(colored, "idle"), "enumMember/0");
+    assert.equal(classOf(colored, "local"), "variable/3");
+    assert.equal(classOf(colored, "twice", 2), "function/0");
+    assert.equal(classOf(colored, "counter"), "variable/1");
+    assert.equal(classOf(colored, "count"), "property/0");
+    assert.equal(classOf(colored, "Array"), "type/4");
+    assert.equal(classOf(colored, "push"), "method/4");
+    assert.equal(classOf(colored, "doubled"), "method/0");
+    assert.equal(classOf(colored, "count", 2), "property/0");
+    assert.equal(classOf(colored, "idle", 2), "enumMember/0");
+    assert.equal(classOf(colored, "local", 3), "variable/2");
+    // Annotated locals color from their bindings, as inferred ones do.
+    assert.equal(classOf(colored, "taken"), "variable/1");
+    assert.equal(classOf(colored, "stride"), "variable/3");
+    assert.equal(classOf(colored, "taken", 3), "variable/0");
+    assert.equal(classOf(colored, "stride", 2), "variable/2");
+    // So do a constructor's and a closure's parameters.
+    assert.equal(classOf(colored, "start"), "parameter/1");
+    assert.equal(classOf(colored, "start", 2), "parameter/0");
+    assert.equal(classOf(colored, "factor"), "parameter/1");
+    assert.equal(classOf(colored, "factor", 2), "parameter/0");
+    assert.equal(classOf(colored, "return"), "keyword/0");
+    // Declaration keywords keep their grammar scopes.
+    assert.equal(classOf(colored, "function"), "none");
+
+    const shapesUri = `file://${shapesPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: shapesUri, languageId: "z", version: 1, text: shapes } });
+    // Colors come from a finished check: the editor asks again once it publishes.
+    assert.deepEqual(await server.diagnosticsFor(shapesUri), []);
+    const declared = await tokensOf(shapesUri, shapes);
+    assert.equal(classOf(declared, "@"), "modifier/0");
+    assert.equal(classOf(declared, "thread"), "modifier/0");
+    assert.equal(classOf(declared, "main"), "property/6");
+    assert.equal(classOf(declared, "View"), "interface/1");
+    assert.equal(classOf(declared, "draw"), "method/1");
+    assert.equal(classOf(declared, "Mode"), "enum/1");
+    assert.equal(classOf(declared, "busy"), "enumMember/1");
+    assert.equal(classOf(declared, "Counter"), "type/1");
+    assert.equal(classOf(declared, "count"), "property/1");
+    assert.equal(classOf(declared, "doubled"), "method/1");
+    assert.equal(classOf(declared, "this"), "keyword/0");
+    assert.equal(classOf(declared, "count", 2), "property/0");
+    assert.equal(classOf(declared, "value"), "parameter/1");
+    assert.equal(classOf(declared, "value", 2), "parameter/0");
+
+    // While an edit fails to parse, names outside it keep their last colors,
+    // keywords come from the text, and the new names get none.
+    server.drain();
+    const broken = main.replace("  return pick(", "  const fresh = oops\n  return pick(");
+    server.notify("textDocument/didChange", {
+      textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: broken }],
+    });
+    assert.equal((await server.diagnosticsFor(mainUri)).length, 1);
+    const kept = await tokensOf(mainUri, broken);
+    assert.equal(classOf(kept, "fresh"), "none");
+    assert.equal(classOf(kept, "oops"), "none");
+    assert.equal(classOf(kept, "pick"), "function/1");
+    assert.equal(classOf(kept, "pick", 2), "function/0");
+    assert.equal(classOf(kept, "local", 3), "variable/2");
+    assert.equal(classOf(kept, "const", 2), "keyword/0");
+    assert.equal(kept.length, colored.length + 1);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
 }, 300_000);

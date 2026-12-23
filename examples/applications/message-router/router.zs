@@ -11,7 +11,7 @@ export struct RouteError {
 }
 
 export type Handler =
-  (in message: Message) => i32 throws RouteError on thread.any;
+  @thread(any) (in message: Message) => i32 throws RouteError;
 
 export struct RouteRegistry {
   handlers: Map<String, Handler>;

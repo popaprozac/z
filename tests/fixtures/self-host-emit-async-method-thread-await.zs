@@ -5,12 +5,14 @@ struct ReadError {
   message: String;
 }
 
-readonly class Reader on thread.main {
+@thread(main)
+readonly class Reader {
   constructor() {}
 
+  @thread(main)
   async function measure(
     in source: String
-  ): usize throws ReadError on thread.main {
+  ): usize throws ReadError {
     const snapshot = copy source;
     const worker = thread.spawn(move (): usize throws ReadError => {
       sleep(10);
@@ -27,7 +29,8 @@ readonly class Reader on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const reader = new Reader();
   const source = "native worker";
   const measured = attempt await reader.measure(in source);

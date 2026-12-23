@@ -11,8 +11,9 @@ import { thread } from "std/thread";
 struct PrivateLifecycle implements Lifecycle {
   marker: String;
 
+  @thread(main)
   function start(in context: Context): void
-    throws LifecycleError on thread.main {}
+    throws LifecycleError {}
 
   deinit {
     console.log(`released ${this.marker}`);

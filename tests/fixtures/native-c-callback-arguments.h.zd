@@ -1,0 +1,32 @@
+declare module "native-c-callback-arguments.h" {
+  export function z_cb_thing_value(in thing: _): _;
+  export function z_cb_opaque_id(in ref: _): _;
+  export function z_cb_visit(in visitor: _, context: _): _ {
+    callback visitor {
+      context context;
+      invoked repeatedly;
+    }
+  }
+  export function z_cb_rows(context: _, in callback: _): _ {
+    callback callback {
+      context context;
+      invoked repeatedly;
+    }
+  }
+  export function z_cb_watch(move check: _, context: _, release: _): _ {
+    callback check {
+      context context;
+      deinit release;
+      thread caller;
+      invoked repeatedly;
+    }
+  }
+  export function z_cb_watch_any(move check: _, context: _, release: _): _ {
+    callback check {
+      context context;
+      deinit release;
+      thread any;
+      invoked repeatedly;
+    }
+  }
+}

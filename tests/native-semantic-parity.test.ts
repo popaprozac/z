@@ -93,6 +93,16 @@ test("checks thread.spawn captures and results in both compilers", () => {
       ${body}
     }
   `;
+  // A worker owns a snapshot of every capture, so it cannot borrow one.
+  for (const operation of ["(): void => { readings[0] = readings[0] + 1; }", "(): i32 => readings[0]",
+    "async (): i32 => readings[0]"]) {
+    rejects(program("", `
+      let readings = Array<i32>(20, 22);
+      const worker = thread.spawn(${operation});
+      await worker;
+      return 0;
+    `), /thread\.spawn requires `move` for a capturing closure/);
+  }
   rejects(program(`
     readonly class Managed { readonly value: i32; deinit {} }
   `, `
@@ -117,7 +127,7 @@ test("checks thread.spawn captures and results in both compilers", () => {
     return resource.value;
   `), /thread\.spawn result type "Resource" cannot cross a native thread boundary yet/,
     undefined, ["self-host-resolve"]);
-  // A callable not `on thread.any` keeps its captures on its executor.
+  // A callable not `@thread(any)` keeps its captures on its executor.
   rejects(program(`
     class Counter { value: i32; }
     function make(counter: Counter): () => i32 {
@@ -251,10 +261,39 @@ test("keeps named callable signatures and executor contracts checked", () => {
   `, /expected|assign|function type/, /expected|assign|function type/);
   rejects(`
     import { thread } from "std/thread";
-    function mainOnly(value: i32): i32 on thread.main { return value; }
-    function apply(handler: (value: i32) => i32 on thread.any): i32 { return handler(1); }
+
+    @thread(main)
+    function mainOnly(value: i32): i32 { return value; }
+    function apply(handler: @thread(any) (value: i32) => i32): i32 { return handler(1); }
     function main(): i32 { return apply(mainOnly); }
   `, /thread|executor|expected/, /thread|executor|expected/);
+}, 240_000);
+
+test("evaluates an awaited hop's arguments on the calling thread in both compilers", () => {
+  // Only the call hops to thread.main: an argument that needs thread.main
+  // hops on its own, as in `await show(await window.currentTitle())`.
+  const source = `
+    import { thread } from "std/thread";
+    @thread(main)
+    class Window {
+      title: String;
+      constructor(title: String) { this.title = title; }
+      function currentTitle(): String { return copy this.title; }
+    }
+    @thread(main)
+    function show(title: String): usize { return title.byteLength; }
+    @thread(main)
+    async function main(): i32 {
+      const window = new Window("main");
+      const worker = thread.spawn(async move (): usize => {
+        return await show(window.currentTitle());
+      });
+      return i32(await worker);
+    }
+  `;
+  rejects(source, /method "Window"\."currentTitle" requires thread\.main executor context/,
+    /error\[Z0711\]: method "Window\.currentTitle" requires thread\.main executor context/);
+  assert.throws(() => check(source, "hop-argument.zs"), (error: unknown) => (error as { code?: string }).code === "Z0711");
 }, 240_000);
 
 test("does not permit mutable callable arguments from immutable receivers", () => {
@@ -442,11 +481,15 @@ test("does not permit main-only cleanup inside a thread-any deinitializer", () =
     import { thread } from "std/thread";
     struct Backend {
       handle: i32;
-      function release(inout this): void on thread.main { this.handle = 0; }
+
+      @thread(main)
+      function release(inout this): void { this.handle = 0; }
     }
     struct Owner {
       backend: Backend;
-      deinit on thread.any { this.backend.release(); }
+
+      @thread(any)
+      deinit { this.backend.release(); }
     }
     function main(): i32 { return 0; }
   `, /thread.main/);
@@ -718,7 +761,8 @@ test("places inline and cold functions in both compilers and rejects marks with 
     [`inline cold function both(): i32 { return 1; }
       function main(): i32 { return both() - 1; }`, /a function cannot be both `inline` and `cold`/],
     ["inline function main(): i32 { return 0; }", /`main` cannot be inline/],
-    [`export c inline function answer(): i32 { return 42; }
+    [`@abi(c)
+      export inline function answer(): i32 { return 42; }
       function main(): i32 { return 0; }`, /a C-exported function cannot be inline; C calls it by its symbol/],
   ] as const) {
     rejects(source, message);
@@ -969,11 +1013,13 @@ test("requires copy or move to destructure a named owner in both compilers", () 
 test("reports a match value native cannot place as Z1000", () => {
   // Native runs a match value anywhere an expression may be, except where
   // nothing can run ahead of it. Stage 0 rejects the first and third of
-  // these with its direct-value rule and runs the second.
+  // these with its direct-value rule, and async closures outside
+  // thread.spawn. A synchronous closure's expression body is a statement of
+  // its own, so a match runs there (native-closure-match-body.zs).
   const value = "match (kind) { one => 1; two => 2; }";
   const bodies = [
     `let n = 0; while (n < ${value}) { n = n + 1; } return n;`,
-    `const pick = (kind: Kind): i32 => ${value}; return pick(kind);`,
+    `const pick = async (kind: Kind): i32 => ${value}; return 0;`,
     `const outer = match (kind) { one => id(${value}); two => 5; }; return outer;`,
   ];
   const directory = mkdtempSync("/tmp/z-native-match-position-");
@@ -1268,16 +1314,66 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
           return Option.some(${value});
         }
       }`;
-    const cases: [string, RegExp][] = [
-      [`${implementor("class Counter", "i32", "", "this.left")}
+    // A class is stepped through its handle, and a generic type as the
+    // instance it is.
+    const runs = [
+      `${implementor("class Counter", "i32", "", "this.left")}
         function main(): i32 { const c = new Counter({ left: 3 }); let t = 0; for (const v of inout c) { t = t + v; } return t - 3; }`,
-        /error\[Z1000\]: a for loop over "Counter" is not executable in the native compiler yet: only a struct that implements Iterator<T> is/],
-      [`${implementor("struct Repeat<T>", "T", "value: T;", "this.value")}
+      `${implementor("struct Repeat<T>", "T", "value: T;", "this.value")}
         function main(): i32 { let t = 0; for (const v of Repeat<i32>({ value: 7, left: 3 })) { t = t + v; } return t - 21; }`,
-        /error\[Z1000\]: iteration over "Repeat<i32>" is not executable in the native compiler yet/],
+    ];
+    for (const source of runs) {
+      writeFileSync(input, source);
+      const emitted = native("self-host-emit", input);
+      assert.equal(emitted.status, 0, `${source}: ${emitted.stderr}`);
+      execute(emitted.stdout, "");
+    }
+    // A bound is met by what declares the trait at the same element type.
+    const bounded = (declarations: string, argument: string) => `import { Generator, Iterator } from "std/iteration";
+      struct Countdown implements Iterator<i32> {
+        current: i32;
+        function next(inout this): Option<i32> { return Option.none; }
+      }
+      struct Plain { current: i32; function next(inout this): Option<i32> { return Option.none; } }
+      ${declarations}
+      function sum<I: Iterator<i32>>(inout source: I): i32 { let t = 0; for (const v of inout source) { t = t + v; } return t; }
+      function main(): i32 { let source = ${argument}; return sum(inout source); }`;
+    const cases: [string, RegExp][] = [
+      [bounded("", "Plain({ current: 1 })"), /Plain does not satisfy Iterator<i32> for I in "sum"/],
+      [bounded("function names(): Generator<String> { yield \"a\"; }", "names()"),
+        /Generator<String> does not satisfy Iterator<i32> for I in "sum"/],
+      [bounded("function steps(): Generator<i32, i32> { yield 1; return 2; }", "steps()"),
+        /Generator<i32, i32> does not satisfy Iterator<i32> for I in "sum"/],
+      // The trait's requirement is checked where the type declares it.
+      [bounded("struct Empty implements Iterator<i32> { current: i32; }", "Countdown({ current: 1 })"),
+        /struct "Empty" does not implement Iterator<i32>\.next/],
+      [bounded("struct Wrong implements Iterator<i32> { current: i32; function next(inout this): i32 { return 1; } }", "Countdown({ current: 1 })"),
+        /method Wrong\.next does not match trait requirement Iterator\.next/],
+      // The module's import shape and names are what they were.
+      [`import { Iterator, Stream } from "std/iteration"; function main(): i32 { return 0; }`,
+        /std\/iteration has no export "Stream"; it exports `Iterator`, `Generator`, and `AsyncGenerator`/],
+      // A type parameter may stand for a type that owns storage.
+      [`${countdown}
+        function drain<I: Iterator<i32>>(make: () => I): i32 { let t = 0; for (const v of make()) { t = t + v; } return t; }
+        function main(): i32 { return drain(() => Countdown({ current: 0 })); }`,
+        /error\[Z1000\]: a for loop over a temporary Iterator<T> that owns storage is not executable in the native compiler yet/],
       [`${countdown}
         function main(): i32 { const found = for (const v of Countdown({ current: 5 })) { if (v == 2) { select v; } } else { select 0; }; return found - 2; }`,
         /error\[Z1000\]: a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop/],
+      // Where a loop cannot find the one iterator again at each pass.
+      [`${countdown}
+        function main(): i32 { let items = Array<Countdown>(Countdown({ current: 2 })); for (const v of inout items[0]) { return v; } return 0; }`,
+        /error\[Z1000\]: a for loop over an iterator inside a collection element is not executable in the native compiler yet; step it with next\(\)/],
+      [`import { Generator } from "std/iteration";
+        function steps(): Generator<i32> { yield 1; }
+        function main(): i32 { let items = Array<Generator<i32>>(); items.push(steps()); for (const v of items[0]) { return v; } return 0; }`,
+        /error\[Z1000\]: a for loop over an iterator inside a collection element is not executable in the native compiler yet; step it with next\(\)/],
+      [`import { Generator } from "std/iteration";
+        function steps(): Generator<i32> { yield 1; }
+        class Holder { made: Generator<i32>; }
+        function hold(): Holder { return new Holder({ made: steps() }); }
+        function main(): i32 { for (const v of hold().made) { return v; } return 0; }`,
+        /error\[Z1000\]: a for loop over a field of a temporary iterator owner is not executable in the native compiler yet; bind the owner first/],
       // Stage 0 has this rule too, in these words.
       [`import { delay } from "std/time";
         ${countdown}
@@ -1293,6 +1389,29 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
       assert.doesNotMatch(emitted.stderr, /internal compiler error/, source);
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 240_000);
+
+test("moves a generator instead of copying it in both compilers", () => {
+  const program = (body: string, main = "function") => `import { AsyncGenerator, Generator } from "std/iteration";
+    struct Source { items: Generator<i32>; }
+    function numbers(): Generator<i32> { yield 1; }
+    async function ticks(): AsyncGenerator<i32> { yield 1; }
+    function drain(source: Generator<i32>): void { for (const value of source) {} }
+    async function drainAsync(source: AsyncGenerator<i32>): void { for await (const value of source) {} }
+    ${main} main(): i32 { ${body} return 0; }`;
+  for (const body of [
+    "const items = numbers(); drain(items); drain(items);",
+    "const items = numbers(); const same = items; drain(same); drain(items);",
+    "const items = numbers(); const source = Source({ items }); drain(items);",
+  ]) {
+    rejects(program(body), /use of moved value "items"/);
+  }
+  rejects(program("const items = ticks(); await drainAsync(items); await drainAsync(items);", "async function"),
+    /use of moved value "items"/);
+  rejects(program("numbers();"), /an ownership-bearing value must be bound or transferred/);
+  // Stage 0 has no `move` of a value a closure captured.
+  rejects(program("const items = numbers(); const run: () => void = move (): void => drain(move items); run(); run();"),
+    /./, /error\[Z0203\]: cannot move captured value "items" out of a closure that can run again/);
 }, 240_000);
 
 test("lends an array to a Slice parameter without giving it away", () => {
@@ -1467,61 +1586,6 @@ test("checks a channel's message type where an endpoint crosses threads", () => 
       return 0;
     }
   `, /capture "holder" of type Holder cannot cross a native thread boundary/);
-}, 240_000);
-
-test("holds executor captures to their capabilities in both compilers", () => {
-  // An undeclared capture of a placed block is a private snapshot, which only
-  // a String or a cleanup-free value can be, in `main` and outside it.
-  for (const [declarations, setup, use] of [
-    ["", "let held = Array<i32>(); held.push(1);", "held.length"],
-    ["struct Batch { names: Array<String>; }", "const held = Batch({ names: Array<String>() });", "held.names.length"],
-    ["readonly class Frozen { value: i32; }", "const held = new Frozen({ value: 1 });", "usize(held.value)"],
-  ]) {
-    for (const [owner, call] of [["main", ""], ["work", "const result = await work();"]]) {
-      const body = `${setup}
-        const size = await on thread.main: usize { select ${use}; };
-        return 0;`;
-      rejects(`
-        import { thread } from "std/thread";
-        ${declarations}
-        ${owner == "main" ? "" : `async function work(): i32 { ${body} }`}
-        async function main(): i32 {
-          ${owner == "main" ? body : `${call} return result;`}
-        }
-      `, /ownership-bearing executor capture "held" requires an explicit capability/);
-    }
-  }
-  // An undeclared result is the final `select`'s type, which its uses must
-  // accept.
-  for (const [owner, call] of [["main", ""], ["work", "const result = await work();"]]) {
-    const body = `const value = await on thread.main { select 2; };
-      const text: String = value;
-      return 0;`;
-    rejects(`
-      import { thread } from "std/thread";
-      ${owner == "main" ? "" : `async function work(): i32 { ${body} }`}
-      async function main(): i32 {
-        ${owner == "main" ? body : `${call} return result;`}
-      }
-    `, /expected String, found i32/);
-  }
-  // A borrowed capture lends the caller's storage for the block only, so the
-  // block cannot suspend while it holds one.
-  for (const capability of ["in", "inout"]) {
-    for (const [owner, call] of [["main", ""], ["work", "const result = await work();"]]) {
-      const body = `let count = 1;
-        const seen = await on thread.main using (${capability} count): i32 { await delay(1); select count; };
-        return seen - 1;`;
-      rejects(`
-        import { thread } from "std/thread";
-        import { delay } from "std/time";
-        ${owner == "main" ? "" : `async function work(): i32 { ${body} }`}
-        async function main(): i32 {
-          ${owner == "main" ? body : `${call} return result;`}
-        }
-      `, /cannot await while borrowed storage "count" is live/);
-    }
-  }
 }, 240_000);
 
 test("holds scheduled TaskScope operations to their capture rules in both compilers", () => {

@@ -19,7 +19,8 @@ const stored = source.replace('function main()', 'struct Holder { object: objc.O
 const shadowed = source.replace('function main()', 'class id { value: i32; }\nfunction main()')
   .replace('native.ZObjectSource.accept(value);', 'native.ZObjectSource.accept(value); const local = new id({ value: 42 }); if (local.value != 42) return 8;');
 const subclassSource = `import { thread } from "std/thread";\n${source}`.replace('function main()', `
-class Inspector extends native.ZObjectBase on thread.main {
+@thread(main)
+class Inspector extends native.ZObjectBase {
   constructor(marker: i32) { super.initWithMarker(marker); }
   override function inspect(inout this, in sender: objc.Object | null): i32 as "inspect:" {
     return super.inspect(sender);
@@ -43,7 +44,7 @@ const cases: [string, string, RegExp][] = [
   ["not a generic", source.replace('in value: objc.Object)', 'in value: objc.Object<i32>)'), /generic|type|Object/],
   ["narrow before String copy", source.replace('function identity(in value: objc.Object): objc.Object {\n  return value;', 'function identity(in value: objc.Object): objc.Object {\n  const text: String = value; return value;'), /expected String/],
   ["not transferable", source.replace('import objc', 'import { thread } from "std/thread";\nimport objc').replace('function main()', 'async function main()').replace('native.ZObjectSource.accept(value);', 'const worker = thread.spawn(move (): i32 => textLength(value)); const count = await worker;'), /transfer|capture.*(thread|value)/],
-  ["not shareable", source.replace('import objc', 'import { thread } from "std/thread";\ntype Handler = () => i32 on thread.any;\nimport objc')
+  ["not shareable", source.replace('import objc', 'import { thread } from "std/thread";\ntype Handler = @thread(any) () => i32;\nimport objc')
     .replace('native.ZObjectSource.accept(value);', 'const handler: Handler = move (): i32 => textLength(value);'), /capture.*(thread|shareable)/],
   ["no aggregate thread escape", stored.replace('import objc', 'import { thread } from "std/thread";\nimport objc')
     .replace('function main()', 'async function main()').replace('native.ZObjectSource.accept(value);', 'const worker = thread.spawn(move (): i32 => textLength(holder.object)); const count = await worker;'), /transfer|capture|ownership-bearing/],

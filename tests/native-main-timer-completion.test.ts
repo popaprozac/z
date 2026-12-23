@@ -42,13 +42,14 @@ test("completes a worker-awaited main timer function through an early return", (
     for (const [subject, status] of [["Option<i32>.some(1)", 1], ["Option<i32>.none", 2]] as const) {
       writeFileSync(input, `import { thread } from "std/thread";
 import { delay } from "std/time";
-async function load(): i32 on thread.main {
+@thread(main)
+async function load(): i32 {
   const selected = match (${subject}) { some(value) => value; none => return 2; };
   await delay(1);
   return selected;
 }
 async function main(): i32 {
-  const worker = thread.spawn(async move (): i32 => { return await on thread.main load(); });
+  const worker = thread.spawn(async move (): i32 => { return await load(); });
   return await worker;
 }`);
       const native = spawnSync(process.execPath, [cli, "self-host-emit", input], {

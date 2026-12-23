@@ -2,7 +2,7 @@ import { scheduler } from "std/async";
 import { Map } from "std/collections";
 import { thread } from "std/thread";
 
-type Handler = async (in value: i32) => i32 on thread.any;
+type Handler = @thread(any) async (in value: i32) => i32;
 
 readonly class Incrementer {
   async function increment(in value: i32): i32 {

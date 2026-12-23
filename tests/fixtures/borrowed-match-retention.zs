@@ -1,12 +1,14 @@
 import { Mutex } from "std/sync";
 import console from "std/console";
 
-function destroyed(delta: i32): i32 = raw c {
+@raw(c)
+function destroyed(delta: i32): i32 {
   static int count = 0;
   count += delta;
   return count;
 }
-function selectedIndex(delta: i32): usize = raw c {
+@raw(c)
+function selectedIndex(delta: i32): usize {
   static int count = 0;
   count += delta;
   return (size_t)count;

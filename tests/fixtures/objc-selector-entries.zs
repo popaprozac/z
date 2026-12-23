@@ -1,7 +1,8 @@
 import native from "./objc-subclass.h";
 import { thread } from "std/thread";
 
-class Receiver extends native.ZSubclassFixture on thread.main {
+@thread(main)
+class Receiver extends native.ZSubclassFixture {
   private total: i32;
   private title: String;
   constructor(value: i32) {
@@ -22,7 +23,8 @@ class Receiver extends native.ZSubclassFixture on thread.main {
   function titleSize(): usize as "titleSize" { return this.title.byteLength; }
 }
 
-function exercise(): i32 on thread.main {
+@thread(main)
+function exercise(): i32 {
   let receiver = new Receiver(40);
   if (native.z_subclass_entry_scenario() == 4) native.z_subclass_entry_on_worker(receiver);
   if (native.z_subclass_call_entry(receiver, 1) != 41) return 1;

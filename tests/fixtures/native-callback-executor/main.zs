@@ -1,7 +1,8 @@
 import console from "std/console";
 import { thread } from "std/thread";
 
-class Box on thread.main {
+@thread(main)
+class Box {
   value: i32;
   function get(): i32 { return this.value; }
 }
@@ -15,7 +16,8 @@ struct Layout {
   function apply(in run: (in base: i32) => i32): i32 { return run(this.scale); }
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const box = new Box({ value: 3 });
   // Each callback runs on main, inside the call, so it may use main-bound box.
   const a = measure(move (): i32 => box.get());

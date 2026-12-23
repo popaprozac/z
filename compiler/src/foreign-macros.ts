@@ -6,7 +6,7 @@ import type {
   ForeignScalarTypeName,
   ForeignSourceLocation,
 } from "./foreign-ir.ts";
-import { runWithBufferedStdoutOrSpill } from "./process-output.ts";
+import { emptyClangInput, runWithBufferedStdoutOrSpill } from "./process-output.ts";
 
 export function collectIntegerMacroConstants(
   declaration: ImportDeclaration,
@@ -24,7 +24,7 @@ export function collectIntegerMacroConstants(
     "-include", expectedFile ?? declaration.header,
     "-E",
     "-dD",
-    "/dev/null",
+    emptyClangInput,
   ];
   const result = runWithBufferedStdoutOrSpill(
     objectiveC ? "xcrun" : "clang",
@@ -53,7 +53,6 @@ export function collectIntegerMacroConstants(
       if (
         !primaryFile
         && currentFile
-        && currentFile !== "/dev/null"
         && (
           (expectedFile !== null && currentFile === expectedFile)
           || basename(currentFile) === expectedBasename

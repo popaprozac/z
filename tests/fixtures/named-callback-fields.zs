@@ -1,24 +1,29 @@
 import console from "std/console";
 import { thread } from "std/thread";
 
-type Callback = () => i32 on thread.main;
+type Callback = @thread(main) () => i32;
 
-function initial(): i32 on thread.main { return 20; }
-function replacement(): i32 on thread.main { return 22; }
+@thread(main)
+function initial(): i32 { return 20; }
+@thread(main)
+function replacement(): i32 { return 22; }
 
 struct Value {
   callback: Callback;
 
-  static function create(): Value on thread.main {
+  @thread(main)
+  static function create(): Value {
     return Value({ callback: initial });
   }
 
-  function reset(inout this): void on thread.main {
+  @thread(main)
+  function reset(inout this): void {
     this.callback = replacement;
   }
 }
 
-class Controller on thread.main {
+@thread(main)
+class Controller {
   callback: Callback;
 
   constructor() { this.callback = initial; }
@@ -28,7 +33,8 @@ class Controller on thread.main {
   }
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   let value = Value.create();
   const controller = new Controller();
   if (value.callback() + controller.callback() != 40) return 1;

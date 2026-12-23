@@ -11,7 +11,7 @@ Z separates three ideas that are often conflated:
 | --- | --- |
 | `task operation()` | Start a structured child on the current executor |
 | `thread.spawn(operation)` | Create one native OS thread |
-| `task on thread.main` / `await on thread.main` | Place work on the typed main executor |
+| `@thread(main)` on a declaration | Run that code on the main executor; `await` or `task` reaches it from elsewhere |
 
 Executor placement is not thread creation, and a task does not become
 CPU-parallel merely because it can suspend.
@@ -62,7 +62,9 @@ import { thread } from "std/thread";
 
 struct Resource {
   descriptor: i32;
-  deinit on thread.any {
+
+  @thread(any)
+  deinit {
     closeDescriptor(this.descriptor);
   }
 }
@@ -80,30 +82,45 @@ copyable. Ordinary unannotated `deinit` keeps its thread-local restrictions.
 
 ## Main-executor placement
 
-Use a direct placed call when a typed API must run on main:
+Mark a function `@thread(main)` when it must run on main. The callee's
+attribute decides where it runs, so an async caller on another thread reaches it
+with a plain `await` or `task`:
 
 ```z
-const title = await on thread.main readWindowTitle(window);
-const loading = task on thread.main loadWindow(model);
+@thread(main)
+function readWindowTitle(window: Window): String {
+  return copy window.title;
+}
+
+@thread(main)
+async function loadWindow(model: Model): Window { /* ... */ }
+
+const title = await readWindowTitle(window);
+const loading = task loadWindow(model);
 const window = await loading;
 ```
 
-- `await on thread.main` hops, waits, and returns the result.
-- `task on thread.main` starts a hot structured child placed on main.
-- Neither spelling creates a new OS thread.
+- `await` hops to main, waits, and returns the result.
+- `task` starts a hot structured child on main.
+- Neither creates a new OS thread.
+- The arguments are evaluated on the calling thread before the hop, so an
+  argument that itself needs main hops on its own:
+  `await show(await readWindowTitle(window))`.
+- On code already running on main, the call is direct.
 
 An ordinary async service method can delegate its tail result to a
 main-isolated method without making the whole service main-only:
 
 ```z
 readonly class PublishService {
-  async function publish(): i32 on thread.main {
+  @thread(main)
+  async function publish(): i32 {
     await delay(10);
     return 42;
   }
 
   async function invoke(): i32 {
-    return await on thread.main this.publish();
+    return await this.publish();
   }
 }
 ```
@@ -115,13 +132,14 @@ ownership cleanup.
 A free helper has the same behavior:
 
 ```z
-async function publish(service: PublishService): i32 on thread.main {
+@thread(main)
+async function publish(service: PublishService): i32 {
   await delay(10);
   return 42;
 }
 
 async function invoke(service: PublishService): i32 {
-  return await on thread.main publish(service);
+  return await publish(service);
 }
 ```
 
@@ -129,7 +147,7 @@ The same child can produce one local before synchronous continuation:
 
 ```z
 async function invoke(service: PublishService): i32 {
-  const status = await on thread.main publish(service);
+  const status = await publish(service);
   return status == 42 ? 0 : 1;
 }
 ```
@@ -140,7 +158,7 @@ Typed failure keeps the same ordering and the same `try` spelling:
 async function invoke(
   service: PublishService
 ): i32 throws PublishError {
-  const status = try await on thread.main publishChecked(service);
+  const status = try await publishChecked(service); // @thread(main), throws
   return status == 42 ? 0 : 1;
 }
 ```
@@ -158,7 +176,7 @@ async function handle(
   request: Request
 ): i32 {
   const routed = await service.route(in request);
-  const published = await on thread.main publish(routed);
+  const published = await publish(routed);
   return published.status;
 }
 ```
@@ -169,39 +187,42 @@ once, and cancellation follows whichever child is active. This lets only the
 UI publication be main-isolated instead of forcing the whole service handler
 onto the main executor.
 
-For anonymous multi-statement work, use a block and explicit ownership-bearing
-captures:
+Work that needs several statements on main is a named `@thread(main)`
+function. Its parameters state what it borrows or takes from the caller:
 
 ```z
-const updated = await on thread.main
-  using (inout counter, move values): i32 {
-    counter.value = counter.value + values[0];
-    select counter.value;
-  };
+@thread(main)
+function addFirst(inout counter: Counter, values: Array<i32>): i32 {
+  counter.value = counter.value + values[0];
+  return counter.value;
+}
+
+const updated = await addFirst(inout counter, move values);
 ```
 
-`using` applies Z's existing capability vocabulary to the capture boundary:
+Z's existing capability vocabulary applies across the hop:
 
 - `in` is a read-only loan until join.
 - `inout` is an exclusive mutable loan until join.
-- `move` consumes the source owner.
-- Cleanup-free copy values and owned `String` snapshots may be inferred.
+- A value parameter receives a copy, or an owner the caller moves.
 
-A borrowed `task on` capture requires an enclosing `async scope` so the compiler
-has a lexical join boundary. Direct `await on` already joins before continuing.
+A borrowed argument to `task` requires an enclosing `async scope` so the
+compiler has a lexical join boundary. `await` already joins before continuing.
 
 ## Executor-isolated declarations
 
 Affinity is part of the declaration contract:
 
 ```z
-class NotesController on thread.main {
+@thread(main)
+class NotesController {
   function showWindow(): void {
     // main proof is available throughout the class.
   }
 }
 
-function updateWindow(): void on thread.main {
+@thread(main)
+function updateWindow(): void {
   // main-only work
 }
 ```
@@ -212,13 +233,16 @@ A mixed-affinity class can isolate only the native state that needs it:
 class Application {
   readonly name: String;
   readonly state: Mutex<ApplicationState>;
-  window: AppKit.NSWindow on thread.main;
+
+  @thread(main)
+  window: AppKit.NSWindow;
 
   function revision(): i32 {
     return state.withLock((in value) => value.revision);
   }
 
-  function show(): void on thread.main {
+  @thread(main)
+  function show(): void {
     window.makeKeyAndOrderFront(null);
   }
 }
@@ -298,7 +322,8 @@ import { Once, OnceState } from "std/sync";
 
 const application = Once<Application>();
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   if (application.state() != OnceState.empty) return 1;
   const current = new Application({ name: "Z" });
   const lifetime = application.initialize(move current);
@@ -320,7 +345,7 @@ mutex or executor contract.
 The payload may be a main-lifecycle class or a compiler-proven shareable class.
 Main-bound payloads keep main-thread initialization and guard cleanup. Shareable
 payloads—readonly graphs, including safe `Mutex<T>` fields—can initialize and
-close on any registered thread. Custom cleanup needs `deinit on thread.any`.
+close on any registered thread. Custom cleanup needs `@thread(any) deinit`.
 Their `OnceLifetime<T>` guard stays move-only but can move to another thread.
 Closing the guard prevents future retrieval; existing retained handles survive.
 
@@ -332,7 +357,8 @@ struct Registry { count: usize; }
 class Engine { readonly registry: Mutex<Registry>; }
 const engine = Once<Engine>();
 
-function start(): OnceLifetime<Engine> on thread.any {
+@thread(any)
+function start(): OnceLifetime<Engine> {
   return engine.initialize(new Engine({
     registry: Mutex(Registry({ count: 0 }))
   }));
@@ -383,13 +409,14 @@ async function main(): i32 throws ChannelClosed<Job> {
 
 The returned endpoints intentionally have different authority. `Sender<T>` is
 shareable between producers; `Receiver<T>` is unique. A full bounded channel
-suspends `send` without blocking the executor. An empty open channel suspends
+suspends `send` without blocking the executor, and waiting sends take freed
+slots in the order they started waiting. An empty open channel suspends
 `receive`. Closing wakes waiters, drains buffered messages normally, and then
 produces `Option.none`.
 
 If closure wins a send race, `ChannelClosed<T>` preserves the unsent owner in
 `error.value`. Cancellation unregisters a suspended waiter before destroying
-its task frame.
+its task frame; a cancelled waiting send destroys its message.
 
 Native threads can opt into blocking access explicitly:
 
@@ -401,8 +428,32 @@ try syncSender.send(move job);
 const next = syncReceiver.receive();
 ```
 
-Only `Channel<T>.bounded(capacity)` is implemented today, and capacity must be
-greater than zero. `Channel<T>.unbounded()` is reserved as a distinct future
+Blocked synchronous sends take freed slots in the order they started waiting,
+in the same line as waiting async sends.
+
+A synchronous callback, such as an Objective-C completion block, should not
+block on a `SyncSender<T>`. To hand one value to an awaiting task, it sends
+through a oneshot channel instead:
+
+```z
+const { sender, receiver } = Channel<i64>.oneshot();
+AppKit.NSOperationQueue.mainQueue.addOperationWithBlock(move (): void => {
+  const sent = attempt sender.send(42);
+  match (sent) {
+    success => {}
+    failure(_) => console.log("nobody is waiting for the answer");
+  }
+});
+const answer = await receiver.receive();
+```
+
+`OneshotSender<T>.send` never blocks. The first successful send closes the
+channel, so a second send fails with `ChannelClosed<T>` holding its value.
+`receive()` returns the value and then `Option.none`, or `Option.none` once
+every sender is dropped without sending.
+
+`Channel<T>.bounded(capacity)` and `Channel<T>.oneshot()` are implemented
+today, and a bounded capacity must be greater than zero. `Channel<T>.unbounded()` is reserved as a distinct future
 factory so storage policy never changes because an argument was omitted.
 
 :::note[Cost model]

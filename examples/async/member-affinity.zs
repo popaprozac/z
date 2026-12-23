@@ -10,7 +10,9 @@ struct ApplicationState {
 class Application {
   readonly name: String;
   readonly state: Mutex<ApplicationState>;
-  windowId: i32 on thread.main;
+
+  @thread(main)
+  windowId: i32;
 
   function revision(): i32 {
     return this.state.withLock(
@@ -18,12 +20,14 @@ class Application {
     );
   }
 
-  function currentWindowId(): i32 on thread.main {
+  @thread(main)
+  function currentWindowId(): i32 {
     return this.windowId;
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const application = new Application({
     name: "Z desktop",
     state: Mutex(ApplicationState({ revision: 42 })),
