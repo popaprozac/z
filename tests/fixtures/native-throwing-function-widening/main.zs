@@ -1,11 +1,12 @@
 import console from "std/console";
+import helpers from "./helpers.zs";
 import { ping, triple } from "./helpers.zs";
 
 // A synchronous function that cannot fail, given where the same function type
 // plus `throws E` is expected: a named function, a local, an element, a field,
 // a temporary, a capture, an `in` loan, an initializer, an assignment, a
-// return, a struct field, a method argument, and an imported function. Each
-// call is a success.
+// return, a struct field, a method argument, an imported function, and the
+// elements of an `Array` of throwing functions. Each call is a success.
 enum NotReady { loading }
 
 struct Holder {
@@ -95,6 +96,12 @@ function main(): i32 {
   console.log(`twice ${compute(twice)} imported ${compute(triple)}`);
   const doubled: (value: i32) => i32 = (value) => value * 3;
   console.log(`thrice ${compute(doubled)}`);
+  let effects = Array<() => void throws NotReady>(plain, helpers.ping);
+  effects.push(captured);
+  effects.push(helpers.ping);
+  for (const effect of effects) {
+    failures = failures + runs(effect);
+  }
   console.log(`failures ${failures}`);
   return 0;
 }

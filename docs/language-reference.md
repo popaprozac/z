@@ -4505,29 +4505,37 @@ effect explicitly as `(bytes: Slice<u8>): Message throws DecodeError => { ... }`
 Calling either form still requires `try` or `attempt`; function values do not
 erase error handling. The error type is part of the function type and ABI.
 
-A synchronous function that cannot fail is accepted where the same function
-type plus `throws E` is expected: as an argument, initializer, assignment,
-return value, field, or element. It never fails there, and callers still use
-`try` or `attempt`:
+A function that cannot fail, synchronous or `async`, is accepted where the same
+function type plus `throws E` is expected: as an argument, initializer,
+assignment, return value, field, or element. It never fails there, and callers
+still use `try` or `attempt`:
 
 ```z
 function refresh(): void {}
+async function fetch(): i32 { return 6; }
 
 function register(effect: () => void throws NotReady): void { ... }
+async function load(work: async () => i32 throws NotReady): i32 throws NotReady {
+  return try await work();
+}
 
 register(refresh);                        // a named function
 const effects = Array<() => void>(refresh);
 register(effects[0]);                     // a function value
+try await load(fetch);                    // an async function
 ```
 
 Only the error effect may be added. Parameters and their capabilities, the
 result type, `async`, and the executor must match exactly; one error type does
 not convert to another; and a collection keeps its element type, so an
-`Array<() => void>` is not an `Array<() => void throws E>`. A named function
-converts without allocating. A function value is held by a small
-reference-counted adapter that returns its result as success, so the converted
-value is a new callable rather than the original. Stage 0 requires the exact
-function type.
+`Array<() => void>` is not an `Array<() => void throws E>`. An async function
+that returns an `AsyncGenerator` does not convert. A named function converts
+without allocating. A function value is held by a small reference-counted
+adapter that returns its result as success, so the converted value is a new
+callable rather than the original. Each call through a converted async function,
+named or a value, also allocates a small task that awaits the function's own:
+cancelling the call cancels that task, and its result moves out as success.
+Stage 0 requires the exact function type.
 
 Nested closures forward free captures automatically:
 

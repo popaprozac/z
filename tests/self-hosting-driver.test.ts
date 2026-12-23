@@ -3525,7 +3525,21 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(wideningRun.status, 0, wideningRun.stderr);
   assert.equal(wideningRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "sink", "plain", "element", "field", "made", "plain", "captured 5", "plain", "captured 5", "captured 5",
-    "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12", "failures 0", "",
+    "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12",
+    "plain", "ping", "captured 5", "ping", "failures 0", "",
+  ].join("\n"));
+  // So does an async one, whose call then runs in a task around the function's
+  // own: the result moves out once, and cancelling the call unwinds it.
+  const asyncWideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-function-widening/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(asyncWideningRun.status, 0, asyncWideningRun.stderr);
+  assert.equal(asyncWideningRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "named 6", "imported 12", "namespaced 41", "relayed 41", "settled", "void done", "parcel 1", "released 1",
+    "released 9", "door 9 3", "label 1", "maybe 2", "stored 70", "returned 70", "element 70",
+    "wide element 70", "wide element 41", "wide element 70", "wide element 41", "field 70", "class field 70",
+    "local 6", "assigned 70", "option 70", "option 12", "released 70", "worker 1 5",
+    "released 101", "released 1", "cancelled named", "released 2", "cancelled value", "released 50", "",
   ].join("\n"));
   // A throwing function type defines its Result even where only `try` calls
   // it, or nothing does. Stage 0 refuses the closures in the struct literal.
@@ -3584,12 +3598,30 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "2:75: error: expected () => void throws B, found () => void throws A"],
     ["widen-drop-error", "function f(g: () => void throws A): void { const h: () => void = g; }",
       "2:66: error: expected () => void, found () => void throws A"],
-    ["widen-async", "async function f(g: async () => void): void { const h: async () => void throws A = g; }",
-      "2:84: error: expected async () => void throws A, found async () => void"],
     ["widen-array", "function f(g: Array<() => void>): void { const h: Array<() => void throws A> = g; }",
       "2:80: error: expected Array<() => void throws A>, found Array<() => void>"],
     ["widen-result", "function f(g: () => i32): void { const h: () => i64 throws A = g; }",
       "2:64: error: expected () => i64 throws A, found () => i32"],
+    ["widen-async-other-error", "async function f(g: async () => void throws A): void { const h: async () => void throws B = g; }",
+      "2:93: error: expected async () => void throws B, found async () => void throws A"],
+    ["widen-async-drop-error", "async function f(g: async () => void throws A): void { const h: async () => void = g; }",
+      "2:84: error: expected async () => void, found async () => void throws A"],
+    ["widen-async-array", "async function f(g: Array<async () => void>): void { const h: Array<async () => void throws A> = g; }",
+      "2:98: error: expected Array<async () => void throws A>, found Array<async () => void>"],
+    ["widen-async-result", "async function f(g: async () => i32): void { const h: async () => i64 throws A = g; }",
+      "2:82: error: expected async () => i64 throws A, found async () => i32"],
+    ["widen-sync-to-async", "function f(g: () => i32): void { const h: async () => i32 throws A = g; }",
+      "2:70: error: expected async () => i32 throws A, found () => i32"],
+    ["widen-async-to-sync", "function f(g: async () => i32): void { const h: () => i32 throws A = g; }",
+      "2:70: error: expected () => i32 throws A, found async () => i32"],
+    ["sync-as-async", "function f(g: () => i32): void { const h: async () => i32 = g; }",
+      "2:61: error: expected async () => i32, found () => i32"],
+    ["async-as-sync", "function f(g: async () => i32): void { const h: () => i32 = g; }",
+      "2:61: error: expected () => i32, found async () => i32"],
+    ["widen-async-generator", 'import { AsyncGenerator } from "std/iteration"; function f(g: async () => AsyncGenerator<i32>): void { const h: async () => AsyncGenerator<i32> throws A = g; }',
+      "2:156: error: expected async () => AsyncGenerator<i32> throws A, found async () => AsyncGenerator<i32>"],
+    ["widen-async-lent", "async function f(in g: async () => i32 throws A): void {} async function h(g: async () => i32): void { await f(g); }",
+      "2:112: error[Z0704]: an async immutable borrow requires named storage"],
   ] as const) {
     const file = resolve(directory, `${name}.zs`);
     writeFileSync(file, ["enum A { a }", body, "enum B { b }", ""].join("\n"));
