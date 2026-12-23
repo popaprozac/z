@@ -5408,6 +5408,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // observation swaps in a runtime subclass of the Z class, which the
       // generated initializer took for a foreign object and aborted.
       ["tests/fixtures/native-objc-subclass-kvo-init.zs", "swapped true true\nobserved 2 23 4\nalive 2\nafter 0\n"],
+      // Overloaded methods Objective-C calls: by the selector of an override
+      // and of a protocol's requirement, and through objc.selector, which
+      // takes the member with the registration's callback type.
+      ["tests/fixtures/native-objc-overloaded-members.zs", "41 1082 12 46\n21 14 10\n4040 2\n"],
       // objc.action: declared, standard undeclared, and native subclass actions.
       ["tests/fixtures/native-objc-action.zs", "true true true\ntrue true\n"],
       // objc.connect validate: answers validateMenuItem: from a Z closure.
@@ -12865,12 +12869,6 @@ test("checks and runs overloaded functions through the standalone native driver"
       [":2:10: error[Z0603]: overloads of f can't be told apart: both take (U)"]],
     ["struct S { n: i32; }\noverload function f(x: i32): i32 { return x; }\nstruct f { n: i32; }\nfunction main(): i32 { return 0; }",
       [":3:1: error[Z0603]: duplicate module binding f"]],
-    ["struct S {\n  n: i32;\n  overload function m(x: i32): i32 { return x; }\n}\nfunction main(): i32 { return 0; }",
-      [":3:3: error: `overload` applies to module functions; methods, static methods, and constructors cannot be overloaded"]],
-    ["struct S {\n  n: i32;\n  static overload function m(x: i32): i32 { return x; }\n}\nfunction main(): i32 { return 0; }",
-      [":3:10: error: `overload` applies to module functions; methods, static methods, and constructors cannot be overloaded"]],
-    ["class C {\n  n: i32;\n  overload constructor(n: i32) { this.n = n; }\n}\nfunction main(): i32 { return 0; }",
-      [":3:3: error: `overload` applies to module functions; methods, static methods, and constructors cannot be overloaded"]],
     ["overload struct S { n: i32; }\nfunction main(): i32 { return 0; }",
       [":1:1: error: `overload` applies to a function declaration"]],
     ["@abi(c)\nexport overload function area(side: i32): i32 { return side; }\n@abi(c)\n"
@@ -13088,6 +13086,276 @@ test("checks and runs overloaded functions through the standalone native driver"
       textDocument: { uri }, position: lspPosition(metadataText, "show", 5),
     });
     assert.deepEqual(valueDefinition.result.range.start, lspPosition(metadataText, "show", 2));
+    assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+// Overloaded methods, static methods, and constructors (native only): the
+// fixture runs choice by kind of member, `this`, imports and namespaces,
+// optional receivers, defaults, generic owners and members, trait
+// requirements, static methods as values, effects, thread attributes, and
+// owned arguments.
+test("checks and runs overloaded methods and constructors through the standalone native driver", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const program = resolve(directory, "overloading-methods");
+  const fixture = resolve(projectRoot, "tests/fixtures/native-overloading-methods/main.zs");
+  const build = spawnSync(driver, ["build", fixture, program], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, [
+    "i32 1 3 | text a 3 | i32 50 50 | instance 4",
+    "6 5 40",
+    "1,2 xy | Q 0,0 q | R 7,8 none",
+    "7 10 -1 1",
+    "maybe 1,2 xy nothing",
+    "6 6 12 3 9",
+    "302 302 123",
+    "3013 3013",
+    "built",
+    "left 4 9 3 4",
+    "3 one one-x",
+    "drop l0", "drop l1", "drop l0",
+    "many limited full 2",
+    "1 2 w",
+    "drop in", "drop next",
+    "3 s2",
+    "drop last", "drop d", "drop c", "drop b", "drop a",
+    "15 square 15 square 20 63",
+    "1007 -5 10 11",
+    "9 9 9 5",
+    "2 -1 101",
+    "2 <hi> 42 8 6",
+    "4 42 13",
+    "11 3 got word 12 1",
+    "8 bad 1 made 4 over 11",
+    "4 9 20",
+    "3 5 51 4 6 12",
+    "",
+  ].join("\n"));
+
+  // Only a set's members carry a suffix in emitted C.
+  const plain = resolve(directory, "overloading-plain-members.zs");
+  writeFileSync(plain, [
+    "class C {",
+    "  n: i32;",
+    "  overload constructor(n: i32) { this.n = n; }",
+    "  overload constructor(s: String) { this.n = 0; }",
+    "  function plain(): i32 { return this.n; }",
+    "  static function nine(): i32 { return 9; }",
+    "  overload function add(x: i32): i32 { return this.n + x; }",
+    "  overload function add(x: String): i32 { return this.n; }",
+    "}",
+    "class D { n: i32; constructor(n: i32) { this.n = n; } }",
+    "function main(): i32 {",
+    "  const f = C.nine;",
+    '  const c = new C("x");',
+    '  return c.plain() + c.add(1) + c.add("a") + f() + C.nine() + new D(1).n - 20;',
+    "}",
+    "",
+  ].join("\n"));
+  const emitted = spawnSync(driver, ["emit", plain], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(emitted.status, 0, emitted.stderr);
+  assert.match(emitted.stdout, /\bZ_C_new__O_28537472696e6729\(/);
+  assert.match(emitted.stdout, /\bZ_C_add__O_2869333229\(/);
+  assert.match(emitted.stdout, /\bZ_D_new\(/);
+  assert.doesNotMatch(emitted.stdout, /plain__O_|nine__O_|Z_D_new__O_/);
+  const plainRun = spawnSync(driver, ["run", plain], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(plainRun.status, 0, plainRun.stderr);
+
+  const main = "\nfunction main(): i32 { return 0; }";
+  const pair = "struct T {\n  n: i32;\n  overload function m(x: i32): i32 { return x; }\n  overload function m(x: String): i32 { return 1; }\n}\n";
+  const statics = pair.replaceAll("overload function", "overload static function");
+  const errors: [string, string[]][] = [
+    // Declarations: every member of a set is marked, in one order.
+    [`struct T {\n  n: i32;\n  function m(x: i32): i32 { return x; }\n  function m(x: String): i32 { return 1; }\n}${main}`,
+      [':4:3: error: duplicate member "m" in struct "T"', "help: mark each with `overload` to declare several methods with one name"]],
+    [`struct T {\n  n: i32;\n  overload function m(x: i32): i32 { return x; }\n  static function m(x: String): i32 { return 1; }\n}${main}`,
+      [':4:10: error: duplicate member "m" in struct "T"', "help: mark each with `overload` to declare several methods with one name"]],
+    [`struct T {\n  m: i32;\n  overload function m(x: i32): i32 { return x; }\n}${main}`,
+      [':3:12: error: duplicate member "m" in struct "T"']],
+    [`class P {\n  x: i32;\n  constructor(x: i32) { this.x = x; }\n  overload constructor(x: i64) { this.x = 1; }\n}${main}`,
+      [":4:12: error: P cannot declare more than one constructor", "help: mark each with `overload` to declare several constructors"]],
+    [`struct T {\n  n: i32;\n  overload private function m(x: i32): i32 { return x; }\n}${main}`,
+      [":3:3: error: `overload` must come after `private`"]],
+    [`struct T {\n  n: i32;\n  static overload function m(x: i32): i32 { return x; }\n}${main}`,
+      [":3:10: error: `overload` must come before `static`"]],
+    [`trait Shape {\n  overload function area(x: i32): i32;\n}${main}`,
+      [":2:3: error: a trait requirement cannot be overloaded"]],
+    [`class P {\n  x: i32;\n  overload constructor(x: i32 = 3) { this.x = x; }\n}${main}`,
+      [':3:24: error: a constructor cannot declare a default value for parameter "x"']],
+    // Members that differ only in what a call does not choose by.
+    ...([
+      ["overload function m(x: i32): i32 { return x; }", 'overload function m(in y: i32): String { return "a"; }', 12, 12],
+      ["overload function m(x: i32): i32 { return x; }", "overload function m(inout this, x: i32): i32 { return 1; }", 12, 12],
+      ["overload function m(x: i32): i32 { return x; }", "overload function m(move this, x: i32): i32 { return 1; }", 12, 12],
+      ["overload static function m(x: i32): i32 { return x; }", "overload static async function m(x: i32): i32 { return 1; }", 19, 25],
+      ["overload function m(x: i32): i32 { return x; }", "overload function m(x: i32): i32 throws String { return 1; }", 12, 12],
+    ] as const).map(([first, second, noted, column]): [string, string[]] =>
+      [`struct T {\n  n: i32;\n  ${first}\n  ${second}\n}${main}`,
+        [`:4:${column}: error[Z0603]: overloads of T.m can't be told apart: both take (i32)`,
+          `:3:${noted}: note: the other overload, T.m(x: i32)`,
+          "help: overloads must differ in parameter count or in a parameter type; passing modes, return types, and effects do not count"]]),
+    [`class P {\n  x: i32;\n  overload constructor(x: i32) { this.x = x; }\n  overload constructor(in y: i32) throws String { this.x = 1; }\n}${main}`,
+      [":4:12: error[Z0603]: overloads of P.constructor can't be told apart: both take (i32)",
+        ":3:12: note: the other overload, P.constructor(x: i32)"]],
+    // Calls: a note at each candidate of the call's own kind.
+    [`${pair}function main(): i32 {\n  const t = T({ n: 1 });\n  return t.m(true);\n}`,
+      [':8:12: error[Z0803]: no overload of "T.m" accepts (boolean)', ":3:12: note: T.m(x: i32): expected i32, found boolean",
+        ":4:12: note: T.m(x: String): expected String, found boolean"]],
+    [`${statics}function main(): i32 {\n  return T.m(true);\n}`,
+      [':7:12: error[Z0803]: no overload of "T.m" accepts (boolean)', ":3:19: note: T.m(x: i32): expected i32, found boolean"]],
+    [`${pair}function main(): i32 {\n  return T.m(1);\n}`, [":7:12: error: type T has no static method m"]],
+    [`struct T {\n  n: i32;\n  overload function m(x: i32, y: i64): i32 { return x; }\n  overload function m(x: i64, y: i32): i32 { return 1; }\n}\n`
+      + "function main(): i32 {\n  const t = T({ n: 1 });\n  return t.m(1, 1);\n}",
+      [':8:12: error[Z0803]: call to "T.m" is ambiguous', ":3:12: note: T.m(x: i32, y: i64)", ":4:12: note: T.m(x: i64, y: i32)",
+        "help: give argument 1 a type, for example i32(1)"]],
+    ["class P {\n  x: i32;\n  overload constructor(x: i32) { this.x = x; }\n  overload constructor(name: String) { this.x = 1; }\n}\n"
+      + "function main(): i32 {\n  const p = new P(true);\n  return 0;\n}",
+      [':7:13: error[Z0803]: no overload of "P.constructor" accepts (boolean)', ":3:12: note: P.constructor(x: i32): expected i32, found boolean",
+        ":4:12: note: P.constructor(name: String): expected String, found boolean"]],
+    ["class P {\n  x: i32;\n  overload constructor(x: u8) { this.x = 1; }\n  overload constructor(x: u16) { this.x = 1; }\n}\n"
+      + "function main(): i32 {\n  const p = new P(3);\n  return 0;\n}",
+      [':7:13: error[Z0803]: call to "P.constructor" is ambiguous', ":3:12: note: P.constructor(x: u8)", ":4:12: note: P.constructor(x: u16)"]],
+    ["class P {\n  x: i32;\n  overload constructor(x: i32) throws String { this.x = x; }\n  overload constructor(name: String) { this.x = 1; }\n}\n"
+      + 'function main(): i32 {\n  const q = new P("ok");\n  const p = new P(3);\n  return 0;\n}',
+      [":8:13: error: throwing constructor requires `attempt` or `try`"]],
+    // A type's own parameter can make two members one at an instance.
+    ["struct Box<T> {\n  n: i32;\n  overload function m(x: T): i32 { return 1; }\n  overload function m(x: i32): i32 { return 2; }\n}\n"
+      + "function main(): i32 {\n  const b = Box<i32>({ n: 1 });\n  return b.m(1);\n}",
+      [':8:12: error[Z0803]: call to "Box.m" is ambiguous']],
+    // Visibility is per member: one a call cannot see is not a candidate.
+    ["struct T {\n  n: i32;\n  private overload function m(x: i32): i32 { return x; }\n  private overload function m(x: String): i32 { return 1; }\n}\n"
+      + "function main(): i32 {\n  const t = T({ n: 1 });\n  return t.m(1);\n}",
+      [':8:12: error: method "m" is private to type "T"']],
+    ["class P {\n  x: i32;\n  private overload constructor(x: i32) { this.x = x; }\n  overload constructor(name: String) { this.x = 1; }\n}\n"
+      + "function main(): i32 {\n  const p = new P(1);\n  return 0;\n}",
+      [":7:19: error: expected String, found i32"]],
+    // A set answers a trait's requirement by its exact signature.
+    [`trait Shape { function m(x: boolean): i32; }\n${pair.replace("struct T", "struct T implements Shape")}${main}`,
+      ["no overload of T.m matches trait requirement Shape.m"]],
+    ["struct T {\n  n: i32;\n  overload inline function m(x: i32): i32 { return this.m(x); }\n  overload inline function m(x: String): i32 { return this.m(1); }\n}"
+      + main, [':3:58: error: inline function "m" cannot call itself']],
+    // Thread-bound members off the main thread.
+    ['import { thread } from "std/thread";\nclass V {\n  n: i32;\n  constructor(n: i32) { this.n = n; }\n'
+      + "  @thread(main) overload function go(x: i32): i32 { return x; }\n  overload function go(x: String): i32 { return 1; }\n}\n"
+      + `function off(v: V): i32 { return v.go(1); }${main}`,
+      [':8:36: error[Z0803]: no overload of "V.go" accepts (integer literal)',
+        ':5:26: note: V.go(x: i32): function "V.go" requires thread.main executor context',
+        ":6:12: note: V.go(x: String): expected String, found i32"]],
+    // Values: a static method, chosen as a function of a set is.
+    [`${statics}function main(): i32 {\n  const f = T.m;\n  return 0;\n}`,
+      [':7:15: error[Z0803]: "T.m" has 2 overloads; give the value a function type', ":3:19: note: T.m(x: i32): i32",
+        ":4:19: note: T.m(x: String): i32", "help: a closure can call the overload you mean, as in (value) => T.m(value)"]],
+    [`${statics}function main(): i32 {\n  const f: (x: boolean) => i32 = T.m;\n  return 0;\n}`,
+      [':7:36: error[Z0803]: no overload of "T.m" has type (x: boolean) => i32']],
+    [`${pair}function main(): i32 {\n  const f: (x: i32) => i32 = T.m;\n  return 0;\n}`,
+      [":7:32: error: type T has no static member m", "help: m is an instance method; a closure can call it on a value"]],
+    [`${pair}function main(): i32 {\n  const t = T({ n: 1 });\n  const f: (x: i32) => i32 = t.m;\n  return 0;\n}`,
+      [":8:32: error: type T has no field m"]],
+    ["struct T {\n  n: i32;\n  static function m(x: i32): i32 { return 1; }\n}\nfunction main(): i32 {\n  const f: (x: String) => i32 = T.m;\n  return 0;\n}",
+      [":6:35: error: expected (x: String) => i32, found (value0: i32) => i32"]],
+    ["struct T {\n  n: i32;\n  private static function m(x: i32): i32 { return 1; }\n}\nfunction main(): i32 {\n  const f = T.m;\n  return 0;\n}",
+      [':6:15: error: method "m" is private to type "T"']],
+    ["struct T {\n  n: i32;\n  static function m<A>(x: A): i32 { return 1; }\n}\nfunction main(): i32 {\n  const f: (x: i32) => i32 = T.m;\n  return 0;\n}",
+      [":6:32: error: a generic static method cannot be read as a function value", "help: a closure can call it, as in (value) => T.m(value)"]],
+    ["struct G<A> {\n  n: i32;\n  static function id(x: i32): i32 { return x; }\n}\nfunction main(): i32 {\n  const f: (x: i32) => i32 = G.id;\n  return 0;\n}",
+      [":6:32: error: a static method of a generic type cannot be read as a function value",
+        "help: a closure can call it, as in (value) => G.id(value)"]],
+  ];
+  const checkRejected = (label: string, source: string, expected: string[]) => {
+    const path = resolve(directory, `overloading-method-error-${label}.zs`);
+    writeFileSync(path, `${source}\n`);
+    const check = spawnSync(driver, ["check", path], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(check.status, 1, `${source}\n${check.stderr}`);
+    for (const line of expected) {
+      const wanted = line.startsWith(":") ? `${path}${line}` : line;
+      assert.ok(check.stderr.includes(wanted), `${wanted}\n${check.stderr}`);
+    }
+  };
+  errors.forEach(([source, expected], position) => checkRejected(`${position}`, source, expected));
+
+  if (process.platform === "darwin") {
+    // The initializer of an Objective-C class's subclass cannot have a set,
+    // and Objective-C calls one member of a set only by its selector.
+    for (const name of ["native-objc-inherited-protocol.h", "objc-subclass.h", "objc-subclass.h.zd"]) {
+      copyFileSync(resolve(projectRoot, "tests/fixtures", name), resolve(directory, name));
+    }
+    const subclass = 'import native from "./objc-subclass.h";\nimport { thread } from "std/thread";\n@thread(main)\n'
+      + "class Sub extends native.ZSubclassFixture {\n  overload constructor(value: i32) { super.initWithValue(value); }\n";
+    checkRejected("objc-constructors", `${subclass}  overload constructor(name: String) { super.initWithValue(1); }\n}${main}`,
+      [":6:12: error[Z0814]: a class that extends an Objective-C class declares one constructor; it cannot be overloaded"]);
+    checkRejected("objc-value", `${subclass}  overload function twice(x: i32): i32 { return x * 2; }\n}\n`
+      + "@thread(main)\nfunction main(): i32 { const f: (x: i32) => i32 = Sub.twice; return 0; }",
+      [":9:55: error: type Sub has no static member twice", "help: twice is an instance method; a closure can call it on a value"]);
+    checkRejected("objc-protocol", 'import native from "./native-objc-inherited-protocol.h";\nimport { thread } from "std/thread";\n@thread(main)\n'
+      + "class Watcher implements native.ZInheritedChild {\n  n: i32;\n  overload function scaled(value: String): i32 { return 1; }\n"
+      + `  overload function scaled(value: i32): i32 { return value; }\n}${main}`,
+      ['error: Objective-C cannot tell which overload of Watcher.scaled answers "scaled:"; add `as "scaled:"` to the one that does']);
+  }
+
+  // Metadata marks each member of a set and says where it is declared, and a
+  // call's target gives the member it reached; hover and definition follow it.
+  const metadataSource = resolve(directory, "overloading-method-metadata.zs");
+  const metadataText = [
+    "export class C {",
+    "  n: i32;",
+    "  overload constructor(n: i32) { this.n = n; }",
+    "  overload constructor(name: String) { this.n = 0; }",
+    "  overload function add(x: i32): i32 { return x; }",
+    "  overload function add(x: String): i32 { return 1; }",
+    "  overload static function add(x: String): i32 { return 2; }",
+    "  function plain(): i32 { return 3; }",
+    "}",
+    "export function run(): i32 {",
+    '  const c = new C("a");',
+    "  const f: (x: String) => i32 = C.add;",
+    '  return c.add("b") + C.add("c") + c.plain() + c.add(1) + f("d");',
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(metadataSource, metadataText);
+  const listed = spawnSync(driver, ["metadata", metadataSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(listed.status, 0, listed.stderr);
+  const document = JSON.parse(listed.stdout);
+  const owner = document.modules[0].symbols.find((symbol: any) => symbol.name === "C").typeSignature;
+  assert.deepEqual(owner.methods.map((method: any) => [method.name, method.staticMethod, method.overloaded, method.location?.line]),
+    [["add", false, true, 5], ["add", false, true, 6], ["add", true, true, 7], ["plain", false, undefined, undefined]]);
+  assert.deepEqual(owner.constructors.map((member: any) => [member.overloaded, member.location.line, member.constructorSignature.parameterTypes]),
+    [[true, 3, ["i32"]], [true, 4, ["String"]]]);
+  assert.deepEqual(document.modules[0].calls.filter((call: any) => call.target.symbol === "C").map((call: any) => [call.target.name, call.target.offset]), [
+    ["C.constructor", owner.constructors[1].location.offset],
+    ["C.add", owner.methods[1].location.offset],
+    ["C.add", owner.methods[2].location.offset],
+    ["C.plain", undefined],
+    ["C.add", owner.methods[0].location.offset],
+  ]);
+  const server = startLanguageServer(driver, process.env);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("initialized", {});
+    const uri = `file://${realpathSync(metadataSource)}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: metadataText } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    // The value, then the calls with a String, on the type, and with a number.
+    for (const [use, declared] of [[4, 3], [5, 2], [6, 3], [7, 1], [2, 2]] as const) {
+      const definition = await server.request("textDocument/definition", {
+        textDocument: { uri }, position: lspPosition(metadataText, "add", use),
+      });
+      assert.deepEqual(definition.result.range.start, lspPosition(metadataText, "add", declared), `use ${use}`);
+    }
+    const hovered = await server.request("textDocument/hover", {
+      textDocument: { uri }, position: lspPosition(metadataText, "add", 5),
+    });
+    assert.equal(hovered.result.contents.value, "```z\noverload function add(x: String): i32\n```");
     assert.equal((await server.request("shutdown", null)).result, null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
