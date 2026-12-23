@@ -207,8 +207,8 @@ The same producer/decoder seam is now exposed across standalone processes.
 Stage 0's internal command and the `z-foreign-adapter` executable share one
 header-addressed producer. The self-emitted native driver finds the adjacent
 `.zd`, prefers an adapter packaged beside its own executable and otherwise
-invokes one from `PATH`, decodes its project-local
-`.z-cache/foreign` artifact, and performs contract normalization itself without
+invokes one from `PATH`, decodes its artifact from the project's
+`.z-cache/foreign` or a machine-wide cache, and performs contract normalization itself without
 relying on a TypeScript representation. The driver passes the adapter the
 include directories, preprocessor definitions, and deployment target it
 resolved from `z.json`, including the matching `platforms` entries and
@@ -237,29 +237,55 @@ has none. Each entry is a directory named by the SHA-256 of the header, the
 file it names in an include directory, if any, the `.zd`'s text, if any, the
 include directories, definitions, target, and architecture, and the stamp's
 module, toolchain, and adapter lines. It holds `contract.zfdcl` and its
-`.deps`, `.meta`, and `.stamp`; the entry's `.deps` leaves out the `.zd`.
-When a project's artifact is not current, a current entry is copied into the
-project, with the project's own `.zd` added to its `.deps`, so later runs need
-only the project. The
-adapter searches the importing module's directory first, and an entry does
+`.deps`, `.meta`, and `.stamp`; the entry's `.deps` leaves out the `.zd` and
+the adapter.
+
+Every project reads the entry in place. Under the import's identity it keeps
+only `.entry`, the entry's name; `.deps`, the entry's with the adapter and the
+project's own `.zd` added, which the run and build caches read; and the
+`.stamp` of those. The driver compares the entry's own `.stamp` after reading
+its contract, so an entry deleted or replaced meanwhile is never used: the
+import is loaded again, from the entry there now or by running the adapter. It
+is tried three times, the last without the machine-wide cache. A project
+artifact that goes before it is read is handled the same way.
+
+An entry's stamp identifies the adapter by the SHA-256 of its contents rather
+than by its modification time, size, and inode, so one built again with the
+same bytes, or installed elsewhere, uses the same entries. The hash is kept in
+the machine-wide cache as `<SHA-256 of the adapter's path>.adapter`, with the
+adapter's file stamp, and taken again only when that changes. An adapter found
+through `PATH` is not hashed; it is recorded like any other input.
+
+The adapter searches the importing module's directory first, and an entry does
 not name it, so an entry is not used while that directory holds a file an
 include of a recorded input would find instead, such as `sys/types.h` or
-`Foundation/NSString.h`. Otherwise the adapter runs and its artifact is
-published: written to a new directory and renamed into place. An entry another
-run published first stays while it is current, and a stale one is replaced.
-The directory can be deleted at any time.
+`Foundation/NSString.h`. Without an entry to use, the adapter writes to a new
+directory in the machine-wide cache, which is then renamed into place. An
+entry another run published first stays while it is current, and a stale one is
+replaced. An artifact that turns out to have read something in the project or
+the module's directory is moved to the project instead.
+
+The directory can be deleted at any time, at the cost of one adapter run for
+each entry still in use: the first project to need an entry publishes it for
+the others.
 
 Both caches evict stale artifacts. After a load that started the
 adapter, and at most once a day for each cache directory, timed by its
 `.evicted` file, the driver removes:
 
 - machine-wide entries whose `.stamp` records a file that is gone or has
-  changed: the adapter, the selected `clang`, or a header. Directories an
-  interrupted run left behind, named `.staged-*` or `.stale-*`, go after an
-  hour.
-- project artifacts with such a stamp or with none, unless the adapter wrote
-  them within the last hour, since another run may still be producing them.
+  changed, such as the selected `clang` or a header, or the contents of an
+  adapter that is no longer installed. An adapter counts as installed while an
+  `.adapter` file has its hash and the path it was at still exists; a new
+  build at that path replaces the hash when it first runs. So compilers with
+  different adapters keep each other's entries. An `.adapter` file goes with
+  its path.
+- project artifacts with such a stamp or with none, unless they were written
+  within the last hour, since another run may still be producing them.
+- project copies of a contract that a current machine-wide entry also holds.
 - the adapter's `shared/*.json` copies whose key no artifact's `.meta` names.
+- from both caches, directories an interrupted run left behind, named
+  `.staged-*` or `.stale-*`, once they are an hour old.
 
 A stamp in a format the driver cannot parse is left alone, as is any file or
 directory the caches do not write. A failed removal never fails the command.

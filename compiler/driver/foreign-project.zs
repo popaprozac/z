@@ -65,7 +65,9 @@ export struct CachedParse {
 // are unchanged. `fileStamps` holds each foreign dependency's stamp for one
 // load, at its path's index, so header imports that share system headers
 // stat them once; `toolchainStamp` is taken once per load as well.
-// `adapterProject` is the project a load ran the adapter for, else "".
+// `adapterHash` is the adapter's, once a load needed it. `adapterProject` is
+// the project a load ran the adapter for, else "", and `unsharedEntries` the
+// machine entries it could not publish.
 export struct SourceCache {
   overlay: Array<OverlayText> = Array<OverlayText>();
   foreignContracts: Array<CachedContract> = Array<CachedContract>();
@@ -75,7 +77,9 @@ export struct SourceCache {
   fileStampIndices: Map<String, usize> = Map<String, usize>();
   fileStamps: Array<String> = Array<String>();
   toolchainStamp: String = "";
+  adapterHash: String = "";
   adapterProject: String = "";
+  unsharedEntries: Set<String> = Set<String>();
 }
 
 export function setOverlay(inout cache: SourceCache, in path: String, in text: String): void {
@@ -396,6 +400,14 @@ function cacheIdentity(
   return output.finish();
 }
 
+// Files may change between loads; each load stamps them afresh.
+export function forgetStamps(inout cache: SourceCache): void {
+  cache.fileStampIndices = Map<String, usize>();
+  cache.fileStamps = Array<String>();
+  cache.toolchainStamp = "";
+  cache.adapterHash = "";
+}
+
 // Each file's stamp, taken once per load.
 function fileStamp(inout cache: SourceCache, in path: String): String {
   match (cache.fileStampIndices.get(path)) {
@@ -467,22 +479,33 @@ function toolchainLine(inout cache: SourceCache): String {
 
 // How the import, the toolchain and the adapter look now: what every stamp
 // starts with, or "" when the adapter cannot be stamped or, with `since`, was
-// modified at or after that time.
+// modified at or after that time or replaced since this load stamped it. A
+// machine entry's stamp has the adapter's `adapterHash`, so the same adapter
+// built again or installed elsewhere matches it; a project's own artifact,
+// which needs no machine cache, has its file stamp, and an empty hash.
 function producerStamp(
   inout cache: SourceCache,
   in moduleName: String,
   in adapterProgram: String,
+  in adapterHash: String,
   in since: String
 ): String {
   let output = TextBuffer();
   // The declaration stream qualifies names with the import's module name.
-  output.append(`zfdcl-stamp-v1 ${moduleName}\n`);
+  output.append(`zfdcl-stamp-v2 ${moduleName}\n`);
   output.append(toolchainLine(inout cache));
   if (isAbsolutePath(adapterProgram)) {
     const adapterStamp = fileStamp(inout cache, adapterProgram);
     if (adapterStamp.byteLength == 0) return "";
-    if (since.byteLength > 0 && modifiedSince(adapterStamp, since)) return "";
-    output.append(`${adapterStamp} ${adapterProgram}\n`);
+    if (
+      since.byteLength > 0
+      && (modifiedSince(adapterStamp, since) || compilerFileStamp(adapterProgram) != adapterStamp)
+    ) return "";
+    if (adapterHash.byteLength > 0) {
+      output.append(`adapter ${adapterHash}\n`);
+    } else {
+      output.append(`${adapterStamp} ${adapterProgram}\n`);
+    }
   } else {
     // A bare adapter is whichever one PATH, in the toolchain line, finds.
     output.append(`bare ${adapterProgram}\n`);
@@ -496,6 +519,7 @@ function dependencyStamp(
   in artifactPath: String,
   in moduleName: String,
   in adapterProgram: String,
+  in adapterHash: String,
   in since: String
 ): String {
   const recorded = attempt fs.readText(`${artifactPath}.deps`);
@@ -503,7 +527,7 @@ function dependencyStamp(
     success(text) => text;
     failure(_) => return "";
   };
-  return recordedStamp(inout cache, dependencies, moduleName, adapterProgram, since);
+  return recordedStamp(inout cache, dependencies, moduleName, adapterProgram, adapterHash, since);
 }
 
 // The producer stamp followed by how every recorded input looks now, or ""
@@ -515,10 +539,14 @@ function recordedStamp(
   in dependencies: String,
   in moduleName: String,
   in adapterProgram: String,
+  in adapterHash: String,
   in since: String
 ): String {
-  const producer = producerStamp(inout cache, moduleName, adapterProgram, since);
+  const producer = producerStamp(inout cache, moduleName, adapterProgram, adapterHash, since);
   if (producer.byteLength == 0) return "";
+  // The adapter records itself, maybe under another spelling of its path; a
+  // stamp that has its hash leaves out its file stamp.
+  const adapterStamp = adapterHash.byteLength > 0 ? fileStamp(inout cache, adapterProgram) : "";
   let output = TextBuffer();
   output.append(producer);
   let start: usize = 0;
@@ -533,7 +561,7 @@ function recordedStamp(
       const stamp = fileStamp(inout cache, path);
       if (stamp.byteLength == 0) return "";
       if (since.byteLength > 0 && modifiedSince(stamp, since)) return "";
-      output.append(`${stamp} ${path}\n`);
+      if (stamp != adapterStamp) output.append(`${stamp} ${path}\n`);
     }
     start = index + 1;
     index = index + 1;
@@ -543,19 +571,19 @@ function recordedStamp(
   return output.finish();
 }
 
-// Whether the adapter's outputs for this artifact exist and the stamp the
-// driver wrote after producing them is still `stamp`.
-function artifactIsCurrent(in artifactPath: String, in stamp: String): boolean {
-  if (
-    stamp.byteLength == 0
-    || !fs.exists(artifactPath)
-    || !fs.exists(`${artifactPath}.meta`)
-  ) return false;
+// Whether the stamp the driver wrote for this artifact is still `stamp`.
+function stampIsCurrent(in artifactPath: String, in stamp: String): boolean {
+  if (stamp.byteLength == 0) return false;
   const stored = attempt fs.readText(`${artifactPath}.stamp`);
   return match (stored) {
     success(text) => text == stamp;
     failure(_) => false;
   };
+}
+
+// Whether the adapter's outputs for this artifact exist as well.
+function artifactIsCurrent(in artifactPath: String, in stamp: String): boolean {
+  return fs.exists(artifactPath) && fs.exists(`${artifactPath}.meta`) && stampIsCurrent(artifactPath, stamp);
 }
 
 function writeMarker(in marker: String): void throws String {
@@ -603,6 +631,52 @@ function machineCacheDirectory(): String {
   return normalizedModulePath(`${home}/.cache/z/foreign`);
 }
 
+// The SHA-256 of an adapter's bytes, or "" for a bare adapter or one that
+// changed while it was read. `<SHA-256 of its path>.adapter` in the machine
+// cache keeps it with the adapter's file stamp, so only an adapter new to
+// that path is read; it also tells eviction which adapters are installed.
+// "" as well when it cannot be kept, which would mean reading it every time.
+function adapterContentHash(inout cache: SourceCache, in root: String, in adapterProgram: String): String {
+  if (cache.adapterHash.byteLength > 0) return copy cache.adapterHash;
+  if (!isAbsolutePath(adapterProgram)) return "";
+  const stamp = fileStamp(inout cache, adapterProgram);
+  if (stamp.byteLength == 0) return "";
+  const path = adapterRecordPath(root, adapterProgram);
+  const rest = ` ${stamp} ${adapterProgram}\n`;
+  const recorded = attempt fs.readText(path);
+  match (recorded) {
+    success(text) => {
+      if (isHexName(text, 64, rest)) cache.adapterHash = text.copyBytes(0, 64);
+    }
+    failure(_) => {}
+  }
+  if (cache.adapterHash.byteLength > 0) return copy cache.adapterHash;
+  const read = attempt fs.readBytes(adapterProgram);
+  const bytes = match (read) {
+    success(contents) => contents;
+    failure(_) => return "";
+  };
+  const hash = sha256(bytes);
+  if (compilerFileStamp(adapterProgram) != stamp) return "";
+  const kept = attempt keepAdapterRecord(root, path, `${hash}${rest}`);
+  match (kept) {
+    success => {}
+    failure(_) => return "";
+  }
+  cache.adapterHash = copy hash;
+  return hash;
+}
+
+function adapterRecordPath(in root: String, in adapterProgram: String): String {
+  const bytes = stringBytes(adapterProgram);
+  return `${root}/${sha256(bytes)}.adapter`;
+}
+
+function keepAdapterRecord(in root: String, in path: String, in text: String): void throws String {
+  try fs.createDirectories(root);
+  try fs.writeText(path, text);
+}
+
 function isWithin(in path: String, in directory: String): boolean {
   return (
     path.byteLength > directory.byteLength
@@ -623,7 +697,7 @@ function appendKeyField(inout key: TextBuffer, in label: String, in value: Strin
 // covers less the project directory, the module path and the `.zd`'s path,
 // plus what its stamp starts with. The artifact does not depend on where the
 // `.zd` is, only on its text. "" when the header is the project's or the
-// module directory's own, or the adapter cannot be stamped.
+// module directory's own, or the adapter cannot be hashed.
 function machineEntryPath(
   inout cache: SourceCache,
   in root: String,
@@ -633,14 +707,16 @@ function machineEntryPath(
   in contractPath: String,
   in contractSource: String,
   in adapterProgram: String,
+  in adapterHash: String,
   in config: NativeProjectConfig
 ): String {
+  if (adapterHash.byteLength == 0 && isAbsolutePath(adapterProgram)) return "";
   // Where the header itself is found, unless only Clang's own search finds it.
   let resolved = resolvedForeignHeader(modulePath, header, config);
   if (!fs.exists(resolved)) resolved = "";
   const moduleDirectory = directoryName(modulePath);
   if (isWithin(resolved, config.directory) || isWithin(resolved, moduleDirectory)) return "";
-  const producer = producerStamp(inout cache, moduleName, adapterProgram, "");
+  const producer = producerStamp(inout cache, moduleName, adapterProgram, adapterHash, "");
   if (producer.byteLength == 0) return "";
   let key = TextBuffer();
   appendKeyField(inout key, "zfdcl-machine-v1", header);
@@ -733,17 +809,29 @@ function shadowsInput(inout cache: SourceCache, in directory: String, in path: S
   return false;
 }
 
-function removeStaged(in staged: String): void {
-  compilerRemoveFile(`${staged}/contract.zfdcl.deps`);
-  compilerRemoveFile(`${staged}/contract.zfdcl.meta`);
-  compilerRemoveFile(`${staged}/contract.zfdcl`);
-  compilerRemoveFile(`${staged}/contract.zfdcl.stamp`);
-  compilerRemoveFile(staged);
+// A new directory in a cache, where this run writes an artifact's files as
+// `contract.zfdcl` and its `.deps` and so on, or "" when it cannot make one.
+function stagedDirectory(in root: String): String {
+  const created = attempt fs.createDirectories(root);
+  return match (created) {
+    success => compilerTemporaryDirectory(`${root}/.staged-`);
+    failure(_) => "";
+  };
 }
 
-// Removes a directory of the machine cache under another name, so no run
-// finds an entry with only some of its files.
+function removeStaged(in staged: String): void {
+  const removed = attempt fs.deleteTree(staged);
+  match (removed) {
+    success(_) => {}
+    // Eviction removes what is left once it is an hour old.
+    failure(_) => {}
+  }
+}
+
+// Removes a directory of a cache that holds only an artifact, under another
+// name, so no run finds an entry with only some of its files.
 function removeMachineEntry(in root: String, in entry: String): void {
+  if (!holdsOnlyArtifact(entry)) return;
   const aside = compilerTemporaryDirectory(`${root}/.stale-`);
   if (aside.byteLength == 0) return;
   const moved = attempt fs.replace(entry, aside);
@@ -752,50 +840,6 @@ function removeMachineEntry(in root: String, in entry: String): void {
     failure(_) => {}
   }
   removeStaged(aside);
-}
-
-function writeStaged(
-  in staged: String,
-  in dependencies: String,
-  in declarations: String,
-  in metadata: String,
-  in stamp: String
-): void throws String {
-  try fs.writeText(`${staged}/contract.zfdcl.deps`, dependencies);
-  try fs.writeText(`${staged}/contract.zfdcl.meta`, metadata);
-  try fs.writeText(`${staged}/contract.zfdcl`, declarations);
-  try fs.writeText(`${staged}/contract.zfdcl.stamp`, stamp);
-}
-
-// A new directory in `directory` holding an artifact's files as
-// `contract.zfdcl` and its `.deps`, `.meta` and `.stamp`.
-function stageArtifact(
-  in directory: String,
-  in dependencies: String,
-  in declarations: String,
-  in metadata: String,
-  in stamp: String
-): String throws String {
-  try fs.createDirectories(directory);
-  const staged = compilerTemporaryDirectory(`${directory}/.staged-`);
-  if (staged.byteLength == 0) throw `could not create a directory in "${directory}"`;
-  const written = attempt writeStaged(staged, dependencies, declarations, metadata, stamp);
-  match (written) {
-    success => {}
-    failure(message) => {
-      removeStaged(staged);
-      throw message;
-    }
-  }
-  return staged;
-}
-
-function installStaged(in staged: String, in artifactPath: String): void throws String {
-  try fs.replace(`${staged}/contract.zfdcl.deps`, `${artifactPath}.deps`);
-  try fs.replace(`${staged}/contract.zfdcl.meta`, `${artifactPath}.meta`);
-  try fs.replace(`${staged}/contract.zfdcl`, artifactPath);
-  // Until the stamp is in place, the artifact is not current.
-  try fs.replace(`${staged}/contract.zfdcl.stamp`, `${artifactPath}.stamp`);
 }
 
 // Whether the `.zd` on disk, which the adapter reads, still has the text a
@@ -809,58 +853,95 @@ function contractUnchanged(in contractPath: String, in contractSource: String): 
   };
 }
 
-// Copies the machine artifact `shared`, whose stamp is `stamp`, into the
-// project's artifact and answers the project's stamp, or "" when the
-// importing module's directory shadows one of its inputs or the `.zd`
-// changed.
-function copyMachineEntry(
-  inout cache: SourceCache,
-  in shared: String,
-  in artifactPath: String,
-  in stamp: String,
-  in contractPath: String,
-  in contractSource: String,
-  in moduleName: String,
-  in adapterProgram: String,
-  in moduleDirectory: String
-): String throws String {
-  const dependencies = try fs.readText(`${shared}.deps`);
-  const paths = recordedPaths(dependencies);
-  for (const path of paths) {
-    if (shadowsInput(inout cache, moduleDirectory, path)) return "";
-  }
-  const declarations = try fs.readText(shared);
-  const metadata = try fs.readText(`${shared}.meta`);
-  // A stale entry is replaced whole, so a stamp that still matches means
-  // every file read came from an entry for these inputs.
-  const stored = try fs.readText(`${shared}.stamp`);
-  if (stored != stamp) return "";
-  // The project's artifact depends on its own `.zd` as well.
-  let recorded = TextBuffer();
-  recorded.append(dependencies);
-  if (contractPath.byteLength > 0) {
-    recorded.append(contractPath);
-    recorded.appendAscii(0);
-  }
-  const projectDependencies = recorded.finish();
-  const projectStamp = recordedStamp(inout cache, projectDependencies, moduleName, adapterProgram, "");
-  // Stamped after the key read it, a `.zd` with other text now would be
-  // recorded in a state the artifact does not reflect.
-  if (projectStamp.byteLength == 0 || !contractUnchanged(contractPath, contractSource)) return "";
+// The line a project's stamp of a machine entry ends with, for the `.zd` the
+// entry leaves out, or "" when the import has none.
+function contractLine(inout cache: SourceCache, in contractPath: String): String {
+  if (contractPath.byteLength == 0) return "";
+  return `${fileStamp(inout cache, contractPath)} ${contractPath}\n`;
+}
+
+// The machine entry in `root` a project artifact is read from, or "" when the
+// project has a copy of its own or nothing.
+function recordedEntry(in root: String, in artifactPath: String): String {
+  const recorded = attempt fs.readText(`${artifactPath}.entry`);
+  return match (recorded) {
+    success(name) => isHexName(name, 64, "\n") ? `${root}/${name.copyBytes(0, 64)}` : "";
+    failure(_) => "";
+  };
+}
+
+// Puts `texts` in place, in order, as the project artifact's files with
+// `suffixes`. Each is written whole in a directory of this run's own first:
+// another run may be writing the same ones.
+function installFiles(in artifactPath: String, in suffixes: Array<String>, in texts: Array<String>): void throws String {
   const projectForeign = directoryName(artifactPath);
-  const staged = try stageArtifact(projectForeign, projectDependencies, declarations, metadata, projectStamp);
-  const installed = attempt installStaged(staged, artifactPath);
+  const staged = stagedDirectory(projectForeign);
+  if (staged.byteLength == 0) throw `could not create a directory in "${projectForeign}"`;
+  const installed = attempt installFrom(staged, artifactPath, suffixes, texts);
   removeStaged(staged);
   match (installed) {
     success => {}
     failure(message) => throw message;
   }
+}
+
+function installFrom(
+  in staged: String,
+  in artifactPath: String,
+  in suffixes: Array<String>,
+  in texts: Array<String>
+): void throws String {
+  let index: usize = 0;
+  while (index < texts.length) {
+    try fs.writeText(`${staged}/contract.zfdcl${suffixes[index]}`, texts[index]);
+    index = index + 1;
+  }
+  index = 0;
+  while (index < texts.length) {
+    try fs.replace(`${staged}/contract.zfdcl${suffixes[index]}`, `${artifactPath}${suffixes[index]}`);
+    index = index + 1;
+  }
+}
+
+// Makes the project read `entry`, whose stamp is `stamp` and inputs `shared`,
+// in place: the project keeps the entry's name, its inputs with the adapter
+// and the `.zd`, which the build cache reads, and their stamp, which it
+// answers.
+function recordMachineEntry(
+  inout cache: SourceCache,
+  in entry: String,
+  in stamp: String,
+  in shared: String,
+  in artifactPath: String,
+  in contractPath: String,
+  in adapterProgram: String,
+  in adapterHash: String
+): String throws String {
+  let dependencies = TextBuffer();
+  dependencies.append(shared);
+  if (adapterHash.byteLength > 0) {
+    dependencies.append(adapterProgram);
+    dependencies.appendAscii(0);
+  }
+  if (contractPath.byteLength > 0) {
+    dependencies.append(contractPath);
+    dependencies.appendAscii(0);
+  }
+  const projectStamp = `${stamp}${contractLine(inout cache, contractPath)}`;
+  const name = entry.copyBytes(directoryName(entry).byteLength + 1, entry.byteLength);
+  // A copy from before the project read the entry.
+  compilerRemoveFile(`${artifactPath}.meta`);
+  compilerRemoveFile(artifactPath);
+  // Until the stamp is in place, the artifact is not current.
+  const suffixes = Array<String>(".deps", ".entry", ".stamp");
+  const texts = Array<String>(dependencies.finish(), `${name}\n`, copy projectStamp);
+  try installFiles(artifactPath, suffixes, texts);
   return projectStamp;
 }
 
-// Makes the import's current machine entry its project artifact, so later
-// runs need only the project, and answers the project's stamp, or "" when
-// there is none it can use.
+// Makes the import's current machine entry its project artifact and answers
+// the project's stamp, or "" when there is none, the importing module's
+// directory shadows one of its inputs or the `.zd` changed.
 function reuseMachineEntry(
   inout cache: SourceCache,
   in entry: String,
@@ -869,82 +950,185 @@ function reuseMachineEntry(
   in contractSource: String,
   in moduleName: String,
   in adapterProgram: String,
+  in adapterHash: String,
   in moduleDirectory: String
 ): String {
   const shared = `${entry}/contract.zfdcl`;
-  const stamp = dependencyStamp(inout cache, shared, moduleName, adapterProgram, "");
+  const stamp = dependencyStamp(inout cache, shared, moduleName, adapterProgram, adapterHash, "");
   if (!artifactIsCurrent(shared, stamp)) return "";
-  const copied = attempt copyMachineEntry(
+  const read = attempt fs.readText(`${shared}.deps`);
+  const dependencies = match (read) {
+    success(text) => text;
+    failure(_) => return "";
+  };
+  const paths = recordedPaths(dependencies);
+  for (const path of paths) {
+    if (shadowsInput(inout cache, moduleDirectory, path)) return "";
+  }
+  // Stamped after the key read it, a `.zd` with other text now would be
+  // recorded in a state the artifact does not reflect.
+  if (contractPath.byteLength > 0 && fileStamp(inout cache, contractPath).byteLength == 0) return "";
+  if (!contractUnchanged(contractPath, contractSource)) return "";
+  const recorded = attempt recordMachineEntry(
     inout cache,
-    shared,
-    artifactPath,
+    entry,
     stamp,
+    dependencies,
+    artifactPath,
     contractPath,
-    contractSource,
-    moduleName,
     adapterProgram,
-    moduleDirectory
+    adapterHash
   );
-  return match (copied) {
+  return match (recorded) {
     success(projectStamp) => projectStamp;
     failure(_) => "";
   };
 }
 
-// Shares a project artifact through the machine cache when the adapter read
-// nothing in the project or the importing module's directory, which the
-// entry's key does not name, but its `.zd`, whose text the key holds. The
-// entry records the other inputs, stamped since the adapter `started`, and is
-// staged whole, then renamed into place: one another run put there first
-// stays while it is current, and a stale one makes way.
+// Publishes the adapter's output in `staged`, which `recorded` the inputs it
+// read, as `entry` and answers the project's stamp of it, or "" when one of
+// them, other than the `.zd`, whose text the entry's key holds, is in the
+// project or the importing module's directory, which the key does not name.
+// The entry records the others, stamped since the adapter `started`, and is
+// renamed into place whole: one another run put there first stays while it is
+// current, and a stale one makes way.
 function publishMachineEntry(
   inout cache: SourceCache,
   in entry: String,
+  in staged: String,
+  in recorded: String,
   in artifactPath: String,
   in contractPath: String,
   in contractSource: String,
   in moduleName: String,
   in adapterProgram: String,
+  in adapterHash: String,
   in started: String,
   in projectDirectory: String,
   in moduleDirectory: String
-): void throws String {
-  const recorded = try fs.readText(`${artifactPath}.deps`);
+): String throws String {
+  const output = `${staged}/contract.zfdcl`;
   const paths = recordedPaths(recorded);
+  const adapterStamp = adapterHash.byteLength > 0 ? fileStamp(inout cache, adapterProgram) : "";
   let shared = TextBuffer();
   for (const path of paths) {
-    if (path == contractPath) continue;
-    if (isWithin(path, projectDirectory) || isWithin(path, moduleDirectory)) return;
+    const pathStamp = fileStamp(inout cache, path);
+    if (pathStamp.byteLength == 0 || modifiedSince(pathStamp, started)) return "";
+    if (path == contractPath || pathStamp == adapterStamp) continue;
+    if (isWithin(path, projectDirectory) || isWithin(path, moduleDirectory)) return "";
     shared.append(path);
     shared.appendAscii(0);
   }
   const dependencies = shared.finish();
-  const stamp = recordedStamp(inout cache, dependencies, moduleName, adapterProgram, started);
-  // The adapter read the `.zd` on disk, which the key must hold.
-  if (stamp.byteLength == 0 || !contractUnchanged(contractPath, contractSource)) return;
-  const declarations = try fs.readText(artifactPath);
-  const metadata = try fs.readText(`${artifactPath}.meta`);
+  const stamp = recordedStamp(inout cache, dependencies, moduleName, adapterProgram, adapterHash, started);
   const root = directoryName(entry);
-  const staged = try stageArtifact(root, dependencies, declarations, metadata, stamp);
-  const published = attempt fs.replace(staged, entry);
-  match (published) {
-    success => return;
-    failure(_) => {}
+  // The adapter read the `.zd` on disk, which the key must hold.
+  if (stamp.byteLength == 0 || !contractUnchanged(contractPath, contractSource)) return "";
+  try fs.writeText(`${output}.deps`, dependencies);
+  try fs.writeText(`${output}.stamp`, stamp);
+  // The entry serves every import the adapter's own copy could.
+  try fs.deleteTree(`${staged}/shared`);
+  // Runs replacing one stale entry at once may each take away what another
+  // just put there, so one lost turn is no failure.
+  let published = false;
+  let tries: usize = 0;
+  while (!published) {
+    if (tries == 5) throw `could not replace "${entry}"`;
+    const moved = attempt fs.replace(staged, entry);
+    match (moved) {
+      success => { published = true; }
+      failure(_) => { published = artifactIsCurrent(`${entry}/contract.zfdcl`, stamp); }
+    }
+    if (!published) removeMachineEntry(root, entry);
+    tries = tries + 1;
   }
-  if (!artifactIsCurrent(`${entry}/contract.zfdcl`, stamp)) {
-    removeMachineEntry(root, entry);
-    const replaced = attempt fs.replace(staged, entry);
-    match (replaced) {
-      success => return;
+  return try recordMachineEntry(
+    inout cache,
+    entry,
+    stamp,
+    dependencies,
+    artifactPath,
+    contractPath,
+    adapterProgram,
+    adapterHash
+  );
+}
+
+// Makes the adapter's output in `staged`, which `recorded` the inputs it read
+// and the machine cache cannot hold, the project's own artifact, and its copy
+// the project's as well, for other imports of the header.
+function keepInProject(in staged: String, in recorded: String, in artifactPath: String): void throws String {
+  const output = `${staged}/contract.zfdcl`;
+  const metadata = try fs.readText(`${output}.meta`);
+  const declarations = try fs.readText(output);
+  const projectForeign = directoryName(artifactPath);
+  const shared = `${projectForeign}/shared`;
+  try fs.createDirectories(shared);
+  if (isHexName(metadata, 64, "\n")) {
+    const name = `${metadata.copyBytes(0, 64)}.json`;
+    const moved = attempt fs.replace(`${staged}/shared/${name}`, `${shared}/${name}`);
+    match (moved) {
+      success => {}
+      // Without the copy, another import only parses the header again.
       failure(_) => {}
     }
   }
-  removeStaged(staged);
+  const suffixes = Array<String>(".deps", ".meta", "");
+  const texts = Array<String>(copy recorded, metadata, declarations);
+  try installFiles(artifactPath, suffixes, texts);
+}
+
+// Publishes the adapter's output in `staged` and answers the project's stamp
+// of its entry, or keeps the output in the project and answers "".
+function takeStaged(
+  inout cache: SourceCache,
+  in entry: String,
+  in staged: String,
+  in artifactPath: String,
+  in contractPath: String,
+  in contractSource: String,
+  in moduleName: String,
+  in adapterProgram: String,
+  in adapterHash: String,
+  in started: String,
+  in projectDirectory: String,
+  in moduleDirectory: String
+): String throws String {
+  const recorded = try fs.readText(`${staged}/contract.zfdcl.deps`);
+  const published = attempt publishMachineEntry(
+    inout cache,
+    entry,
+    staged,
+    recorded,
+    artifactPath,
+    contractPath,
+    contractSource,
+    moduleName,
+    adapterProgram,
+    adapterHash,
+    started,
+    projectDirectory,
+    moduleDirectory
+  );
+  match (published) {
+    success(stamp) => {
+      if (stamp.byteLength > 0) return stamp;
+    }
+    // An unpublished entry only means another project runs the adapter.
+    failure(_) => {}
+  }
+  cache.unsharedEntries.add(copy entry);
+  try keepInProject(staged, recorded, artifactPath);
+  return "";
 }
 
 // Whether `name` is `digits` lowercase hexadecimal digits, then `suffix`.
 function isHexName(in name: String, digits: usize, in suffix: String): boolean {
-  if (name.byteLength != digits + suffix.byteLength || !name.endsWith(suffix)) return false;
+  return name.byteLength == digits + suffix.byteLength && name.endsWith(suffix) && startsWithHex(name, digits);
+}
+
+function startsWithHex(in name: String, digits: usize): boolean {
+  if (name.byteLength < digits) return false;
   let index: usize = 0;
   while (index < digits) {
     const byte = name.byteAt(index);
@@ -954,7 +1138,7 @@ function isHexName(in name: String, digits: usize, in suffix: String): boolean {
   return true;
 }
 
-// Whether `name` is one compilerTemporaryDirectory makes in the machine cache.
+// Whether `name` is one compilerTemporaryDirectory makes in a cache.
 function isTemporaryName(in name: String): boolean {
   return (
     (name.startsWith(".staged-") && name.byteLength == 14)
@@ -970,7 +1154,8 @@ function listedNames(in directory: String): Array<String> {
   };
 }
 
-// Whether a directory holds nothing but files stageArtifact writes.
+// Whether a directory holds nothing but an artifact's files, those an
+// interrupted adapter was writing included, and the adapter's `shared` copy.
 function holdsOnlyArtifact(in directory: String): boolean {
   const listed = attempt fs.list(directory);
   const names = match (listed) {
@@ -978,14 +1163,54 @@ function holdsOnlyArtifact(in directory: String): boolean {
     failure(_) => return false;
   };
   for (const name of names) {
-    if (
-      name != "contract.zfdcl"
-      && name != "contract.zfdcl.deps"
-      && name != "contract.zfdcl.meta"
-      && name != "contract.zfdcl.stamp"
-    ) return false;
+    if (name == "shared") {
+      if (!holdsOnlyCopies(`${directory}/shared`)) return false;
+    } else if (name != "contract.zfdcl" && !name.startsWith("contract.zfdcl.")) {
+      return false;
+    }
   }
   return true;
+}
+
+function holdsOnlyCopies(in directory: String): boolean {
+  const listed = attempt fs.list(directory);
+  const names = match (listed) {
+    success(found) => found;
+    failure(_) => return false;
+  };
+  for (const name of names) {
+    if (!startsWithHex(name, 64) || !(name.endsWith(".json") || name.endsWith(".tmp"))) return false;
+  }
+  return true;
+}
+
+// The adapter a machine cache file `name` has the hash of, or "" when it is
+// not one adapterContentHash writes.
+function recordedAdapter(in root: String, in name: String, in text: String): String {
+  if (text.byteLength < 66 || text.byteAt(text.byteLength - 1) != 10) return "";
+  if (text.byteAt(64) != 32) return "";
+  const hash = text.copyBytes(0, 64);
+  if (!isHexName(hash, 64, "")) return "";
+  const line = text.copyBytes(65, text.byteLength - 1);
+  const start = stampedPathStart(line);
+  if (start == 0) return "";
+  const adapterProgram = line.copyBytes(start, line.byteLength);
+  return adapterRecordPath(root, adapterProgram) == `${root}/${name}` ? adapterProgram : "";
+}
+
+// The hashes of the adapters whose machine entries stay: this load's, and
+// each one last run from a path that still exists. A new build at a path
+// takes its place there when it first runs, and another compiler's stays.
+function installedAdapters(in cache: SourceCache, in root: String, in names: Array<String>): Set<String> {
+  let hashes = Set<String>();
+  if (cache.adapterHash.byteLength > 0) hashes.add(copy cache.adapterHash);
+  for (const name of names) {
+    if (!isHexName(name, 64, ".adapter")) continue;
+    const text = storedText(`${root}/${name}`);
+    const adapterProgram = recordedAdapter(root, name, text);
+    if (adapterProgram.byteLength > 0 && fs.exists(adapterProgram)) hashes.add(text.copyBytes(0, 64));
+  }
+  return hashes;
 }
 
 // The `clang` a stamp's toolchain line ends with, as a stamp and a path or
@@ -1022,17 +1247,15 @@ function stampedPathStart(in line: String): usize {
   return isAbsolutePath(path) ? index : 0;
 }
 
-// Whether the artifact stamp at `path` records a file that is gone or has
-// another stamp now, so that no run can match it again. A stamp this compiler
-// cannot parse may be another version's, and is not stale. Neither is one
-// only `xcode-select` sets apart: the user can select that directory again.
-function stampIsStale(inout cache: SourceCache, in path: String): boolean {
-  const stored = attempt fs.readText(path);
-  const stamp = match (stored) {
-    success(text) => text;
-    failure(_) => return false;
-  };
-  if (!stamp.startsWith("zfdcl-stamp-v1 ")) return false;
+// Whether an artifact stamp records a file that is gone or has another stamp
+// now, or the hash of an adapter not `installed`, so that no run can match it
+// again. A stamp this compiler cannot parse may be another version's, and is
+// not stale. Neither is one only `xcode-select` sets apart: the user can
+// select that directory again.
+function stampIsStale(inout cache: SourceCache, in stamp: String, in installed: Set<String>): boolean {
+  // Version 1 always has the adapter's file stamp.
+  const hashed = stamp.startsWith("zfdcl-stamp-v2 ");
+  if (!hashed && !stamp.startsWith("zfdcl-stamp-v1 ")) return false;
   let number: usize = 0;
   let start: usize = 0;
   let index: usize = 0;
@@ -1044,7 +1267,15 @@ function stampIsStale(inout cache: SourceCache, in path: String): boolean {
     // The lines producerStamp writes, then one for each recorded input.
     let line = stamp.copyBytes(start, index);
     if (number == 1) line = recordedClang(line);
-    const namesFile = number > 2 || (number == 1 && line != "none") || (number == 2 && !line.startsWith("bare "));
+    const hasHash = hashed && number == 2 && line.startsWith("adapter ");
+    // With no adapter recorded, as without a machine cache, none can be ruled out.
+    if (hasHash && installed.length > 0) {
+      const adapterHash = line.copyBytes(8, line.byteLength);
+      if (!installed.has(adapterHash)) return true;
+    }
+    const namesFile = number > 2
+      || (number == 1 && line != "none")
+      || (number == 2 && !hasHash && !line.startsWith("bare "));
     if (namesFile) {
       const pathStart = stampedPathStart(line);
       if (pathStart == 0) return false;
@@ -1079,20 +1310,58 @@ function claimEviction(in directory: String): boolean {
 // runs left behind.
 function evictMachineCache(inout cache: SourceCache, in root: String): void {
   if (!claimEviction(root)) return;
+  // An adapter is recorded before its first entry, so listing both at once
+  // finds the adapter of every entry found.
   const names = listedNames(root);
+  const installed = installedAdapters(cache, root, names);
   for (const name of names) {
     const path = `${root}/${name}`;
-    const evictable = isTemporaryName(name)
-      ? compilerFileOlderThan(path, 1)
-      : isHexName(name, 64, "") && stampIsStale(inout cache, `${path}/contract.zfdcl.stamp`);
-    if (evictable && holdsOnlyArtifact(path)) removeMachineEntry(root, path);
+    if (isTemporaryName(name)) {
+      if (compilerFileOlderThan(path, 1)) removeMachineEntry(root, path);
+    } else if (isHexName(name, 64, "")) {
+      const stamp = storedText(`${path}/contract.zfdcl.stamp`);
+      if (stampIsStale(inout cache, stamp, installed)) removeMachineEntry(root, path);
+    } else if (isHexName(name, 64, ".adapter")) {
+      const text = storedText(path);
+      const adapterProgram = recordedAdapter(root, name, text);
+      if (adapterProgram.byteLength > 0 && !fs.exists(adapterProgram)) compilerRemoveFile(path);
+    }
   }
 }
 
+function storedText(in path: String): String {
+  const stored = attempt fs.readText(path);
+  return match (stored) {
+    success(text) => text;
+    failure(_) => "";
+  };
+}
+
+// Whether the machine cache holds a current entry a project can read in place
+// for the contract whose metadata is `key`.
+function machineCacheHolds(
+  inout cache: SourceCache,
+  in root: String,
+  in names: Array<String>,
+  in installed: Set<String>,
+  in key: String
+): boolean {
+  if (key.byteLength == 0) return false;
+  for (const name of names) {
+    if (!isHexName(name, 64, "") || storedText(`${root}/${name}/contract.zfdcl.meta`) != key) continue;
+    const stamp = storedText(`${root}/${name}/contract.zfdcl.stamp`);
+    if (stamp.startsWith("zfdcl-stamp-v2 ") && !stampIsStale(inout cache, stamp, installed)) return true;
+  }
+  return false;
+}
+
 // Removes the project artifacts that have no stamp or one no run can match
-// again, then the adapter's `shared` copies no artifact left names.
-function evictProjectCache(inout cache: SourceCache, in directory: String): void {
+// again, and those a machine entry can serve instead, then the adapter's
+// `shared` copies no artifact left names.
+function evictProjectCache(inout cache: SourceCache, in directory: String, in machineRoot: String): void {
   if (!claimEviction(directory)) return;
+  const machineNames = machineRoot.byteLength > 0 ? listedNames(machineRoot) : Array<String>();
+  const installed = installedAdapters(cache, machineRoot, machineNames);
   // Windows stamps nothing, so no artifact there can be told to be stale.
   const stamped = compilerHostPlatform() != "windows";
   let sharedNames = Set<String>();
@@ -1102,17 +1371,23 @@ function evictProjectCache(inout cache: SourceCache, in directory: String): void
     // it sorts before the `.meta` read below.
     if (stamped && isHexName(name, 16, ".zfdcl.deps")) {
       const artifactPath = `${directory}/${name.copyBytes(0, 22)}`;
-      const stamp = `${artifactPath}.stamp`;
+      const stamp = storedText(`${artifactPath}.stamp`);
+      const metadata = storedText(`${artifactPath}.meta`);
       const started = `${artifactPath}.started`;
       if (
-        (!fs.exists(stamp) || stampIsStale(inout cache, stamp))
+        (
+          !fs.exists(`${artifactPath}.stamp`)
+          || stampIsStale(inout cache, stamp, installed)
+          || machineCacheHolds(inout cache, machineRoot, machineNames, installed, metadata)
+        )
         // Another run may be producing it, and stamps it last.
         && compilerFileOlderThan(`${artifactPath}.deps`, 1)
         && (!fs.exists(started) || compilerFileOlderThan(started, 1))
       ) {
         // Without its stamp, the artifact is not current; without its
         // metadata, the adapter writes it again.
-        compilerRemoveFile(stamp);
+        compilerRemoveFile(`${artifactPath}.stamp`);
+        compilerRemoveFile(`${artifactPath}.entry`);
         compilerRemoveFile(`${artifactPath}.meta`);
         compilerRemoveFile(artifactPath);
         compilerRemoveFile(`${artifactPath}.stamp.pending`);
@@ -1127,6 +1402,9 @@ function evictProjectCache(inout cache: SourceCache, in directory: String): void
         }
         failure(_) => {}
       }
+    } else if (isTemporaryName(name)) {
+      const path = `${directory}/${name}`;
+      if (compilerFileOlderThan(path, 1)) removeMachineEntry(directory, path);
     }
   }
   const shared = `${directory}/shared`;
@@ -1147,8 +1425,8 @@ function evictProjectCache(inout cache: SourceCache, in directory: String): void
 export function evictForeignCaches(inout cache: SourceCache): void {
   if (cache.adapterProject.byteLength == 0) return;
   const directory = normalizedModulePath(`${cache.adapterProject}/.z-cache/foreign`);
-  evictProjectCache(inout cache, directory);
   const machineRoot = machineCacheDirectory();
+  evictProjectCache(inout cache, directory, machineRoot);
   if (machineRoot.byteLength > 0) evictMachineCache(inout cache, machineRoot);
 }
 
@@ -1212,6 +1490,15 @@ function runForeignAdapter(
   }
 }
 
+// The place of a contract this load already normalized, or the number of them.
+function sharedContractIndex(in keys: Array<String>, in key: String): usize {
+  let index: usize = 0;
+  while (index < keys.length && keys[index] != key) {
+    index = index + 1;
+  }
+  return index;
+}
+
 export function loadForeignModuleContract(
   in modulePath: String,
   in moduleSource: String,
@@ -1224,6 +1511,59 @@ export function loadForeignModuleContract(
   inout sharedContracts: Array<NativeForeignContractSet>,
   inout cache: SourceCache
 ): NativeForeignModuleContract throws String {
+  let tries: usize = 0;
+  while (tries < 3) {
+    // What was removed may have been stale since this load stamped its inputs.
+    if (tries > 0) forgetStamps(inout cache);
+    // The last try needs only the project, whatever happens to the
+    // machine-wide cache meanwhile.
+    const machineRoot = tries < 2 ? machineCacheDirectory() : "";
+    const loaded = try loadCurrentContract(
+      modulePath,
+      moduleSource,
+      moduleName,
+      header,
+      line,
+      column,
+      config,
+      machineRoot,
+      tries > 0,
+      inout sharedContractKeys,
+      inout sharedContracts,
+      inout cache
+    );
+    match (loaded) {
+      some(contract) => return contract;
+      none => {}
+    }
+    tries = tries + 1;
+  }
+  throw sourceDiagnostic(
+    modulePath,
+    line,
+    column,
+    `the contract for "${header}" was removed each time it was about to be read`,
+    moduleSource
+  );
+}
+
+// The import's contract, or none when its artifact was removed or replaced
+// after it was found current, as by another run's eviction. A `retry` takes
+// nothing the project holds for current.
+function loadCurrentContract(
+  in modulePath: String,
+  in moduleSource: String,
+  in moduleName: String,
+  in header: String,
+  line: usize,
+  column: usize,
+  in config: NativeProjectConfig,
+  in machineRoot: String,
+  retry: boolean,
+  inout sharedContractKeys: Array<String>,
+  inout sharedContracts: Array<NativeForeignContractSet>,
+  inout cache: SourceCache
+): Option<NativeForeignModuleContract> throws String {
   let contractPath = "";
   let contractSource = "";
   let contracts = inferredForeignContracts(header);
@@ -1250,20 +1590,28 @@ export function loadForeignModuleContract(
     `${config.directory}/.z-cache/foreign/${identity}.zfdcl`
   );
   const adapterProgram = foreignAdapterProgram();
+  // The machine-wide entry the import is read from, or "" for the project's
+  // own artifact.
+  let entry = "";
+  let adapterHash = "";
+  if (machineRoot.byteLength > 0) entry = recordedEntry(machineRoot, artifactPath);
+  if (entry.byteLength > 0) adapterHash = adapterContentHash(inout cache, machineRoot, adapterProgram);
   // A contract, kept or on disk, is current while its stamp is: a header
   // edited on disk is seen at the next check, `z lsp` included.
-  let stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram, "");
+  let stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram, adapterHash, "");
   match (cachedContract(cache, identity, stamp)) {
-    some(cached) => return cached;
+    some(cached) => return Option.some(cached);
     none => {}
   }
-  let current = artifactIsCurrent(artifactPath, stamp);
-  // The import may come from, and go to, the machine-wide cache.
+  // Whether the entry a project names still has its stamp is checked once it
+  // has been read.
+  let current = !retry
+    && (entry.byteLength > 0 ? stampIsCurrent(artifactPath, stamp) : artifactIsCurrent(artifactPath, stamp));
   const moduleDirectory = directoryName(modulePath);
-  let entry = "";
   if (!current) {
-    const machineRoot = machineCacheDirectory();
+    entry = "";
     if (machineRoot.byteLength > 0) {
+      adapterHash = adapterContentHash(inout cache, machineRoot, adapterProgram);
       entry = machineEntryPath(
         inout cache,
         machineRoot,
@@ -1273,6 +1621,7 @@ export function loadForeignModuleContract(
         contractPath,
         contractSource,
         adapterProgram,
+        adapterHash,
         config
       );
     }
@@ -1285,6 +1634,7 @@ export function loadForeignModuleContract(
         contractSource,
         moduleName,
         adapterProgram,
+        adapterHash,
         moduleDirectory
       );
       current = stamp.byteLength > 0;
@@ -1295,6 +1645,17 @@ export function loadForeignModuleContract(
     // in a state the artifact may not reflect, so such a run records no stamp.
     const marker = `${artifactPath}.started`;
     const started = filesystemTime(marker);
+    // An entry's artifact is written where the entry goes, so the project
+    // never holds it and no other run finds it unfinished. The adapter reads
+    // the `.zd` on disk, so an unsaved one's artifact stays in the project.
+    let staged = "";
+    if (
+      entry.byteLength > 0
+      && started.byteLength > 0
+      && !cache.unsharedEntries.has(entry)
+      && contractUnchanged(contractPath, contractSource)
+    ) staged = stagedDirectory(machineRoot);
+    const outputPath = staged.byteLength > 0 ? `${staged}/contract.zfdcl` : copy artifactPath;
     const ran = attempt runForeignAdapter(
       adapterProgram,
       modulePath,
@@ -1303,62 +1664,88 @@ export function loadForeignModuleContract(
       line,
       column,
       config,
-      artifactPath
+      outputPath
     );
     compilerRemoveFile(marker);
     match (ran) {
       success => {
         cache.adapterProject = copy config.directory;
       }
-      failure(message) => throw message;
+      failure(message) => {
+        if (staged.byteLength > 0) removeStaged(staged);
+        throw message;
+      }
     }
     stamp = "";
-    if (started.byteLength > 0) {
-      stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram, started);
-    }
-    const written = attempt writeStamp(artifactPath, stamp);
-    match (written) {
-      success => {}
-      // An unwritten stamp only means the adapter runs again next time.
-      failure(_) => {}
-    }
-    if (entry.byteLength > 0 && stamp.byteLength > 0) {
-      const published = attempt publishMachineEntry(
+    if (staged.byteLength > 0) {
+      const taken = attempt takeStaged(
         inout cache,
         entry,
+        staged,
         artifactPath,
         contractPath,
         contractSource,
         moduleName,
         adapterProgram,
+        adapterHash,
         started,
         config.directory,
         moduleDirectory
       );
-      match (published) {
+      removeStaged(staged);
+      match (taken) {
+        success(projectStamp) => { stamp = projectStamp; }
+        failure(_) => return Option<NativeForeignModuleContract>.none;
+      }
+    }
+    if (stamp.byteLength == 0) {
+      entry = "";
+      if (started.byteLength > 0) {
+        stamp = dependencyStamp(inout cache, artifactPath, moduleName, adapterProgram, "", started);
+      }
+      compilerRemoveFile(`${artifactPath}.entry`);
+      const written = attempt writeStamp(artifactPath, stamp);
+      match (written) {
         success => {}
-        // An unpublished entry only means another project runs the adapter.
+        // An unwritten stamp only means the adapter runs again next time.
         failure(_) => {}
       }
     }
   }
-  const producerCacheKey = try fs.readText(`${artifactPath}.meta`);
+  const sourcePath = entry.byteLength > 0 ? `${entry}/contract.zfdcl` : copy artifactPath;
+  const metadata = attempt fs.readText(`${sourcePath}.meta`);
+  const producerCacheKey = match (metadata) {
+    success(text) => text;
+    failure(_) => return Option<NativeForeignModuleContract>.none;
+  };
   const sharedContractKey = `${producerCacheKey}\n${moduleName}`;
-  let sharedIndex: usize = 0;
-  while (sharedIndex < sharedContractKeys.length) {
-    if (sharedContractKeys[sharedIndex] == sharedContractKey) {
-      const shared = NativeForeignModuleContract({
-        modulePath: modulePath.copyBytes(0, modulePath.byteLength),
-        cacheKey: producerCacheKey,
-        dependencyPath: `${artifactPath}.deps`,
-        contracts: sharedContracts[sharedIndex],
-      });
-      keepContract(inout cache, identity, stamp, shared);
-      return shared;
+  const sharedIndex = sharedContractIndex(sharedContractKeys, sharedContractKey);
+  let declarationSource = "";
+  if (sharedIndex == sharedContractKeys.length) {
+    const read = attempt fs.readText(sourcePath);
+    match (read) {
+      success(text) => { declarationSource = text; }
+      failure(_) => return Option<NativeForeignModuleContract>.none;
     }
-    sharedIndex = sharedIndex + 1;
   }
-  const declarationSource = try fs.readText(artifactPath);
+  if (entry.byteLength > 0) {
+    // A stale entry is replaced whole, so a stamp that still matches means
+    // every file read came from an entry for these inputs.
+    const entryStamp = storedText(`${sourcePath}.stamp`);
+    if (`${entryStamp}${contractLine(inout cache, contractPath)}` != stamp) {
+      return Option<NativeForeignModuleContract>.none;
+    }
+  }
+  if (sharedIndex < sharedContractKeys.length) {
+    const shared = NativeForeignModuleContract({
+      modulePath: modulePath.copyBytes(0, modulePath.byteLength),
+      cacheKey: producerCacheKey,
+      dependencyPath: `${artifactPath}.deps`,
+      contracts: sharedContracts[sharedIndex],
+    });
+    keepContract(inout cache, identity, stamp, shared);
+    return Option.some(shared);
+  }
   const declarations = try decodeRawForeignDeclarations(declarationSource);
   if (contractPath.byteLength > 0) {
     const declaredHeader = resolvedDeclaredHeader(
@@ -1406,5 +1793,5 @@ export function loadForeignModuleContract(
     contracts: normalized,
   });
   keepContract(inout cache, identity, stamp, loaded);
-  return loaded;
+  return Option.some(loaded);
 }

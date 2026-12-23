@@ -295,10 +295,11 @@ retains generated C in its cache while publishing the requested native output.
 Native `run` uses the project-local
 `.z-cache/run` and skips Clang when emitted C, target/toolchain settings,
 foreign evidence, and resolved library bytes are unchanged. Header contracts
-live in the project's `.z-cache/foreign`, and those that read nothing in the
-project but their `.zd` are shared through a machine-wide cache, `~/Library/Caches/z` on
-macOS and `$XDG_CACHE_HOME/z` or `~/.cache/z` elsewhere. Set `Z_CACHE_DIR` to
-move it, or to `off` to turn it off. Contracts whose headers or toolchain
+live in the project's `.z-cache/foreign`, except those that read nothing in the
+project but their `.zd`: every project reads these from one machine-wide cache,
+`~/Library/Caches/z` on macOS and `$XDG_CACHE_HOME/z` or `~/.cache/z`
+elsewhere. Set `Z_CACHE_DIR` to move it, or to `off` to turn it off. Deleting
+it is safe; the next run makes what it needs again. Contracts whose headers or toolchain
 changed are removed from both, at most once a day; see
 [the Foreign Interface IR](foreign-interface-ir.md).
 
