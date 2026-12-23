@@ -1275,44 +1275,38 @@ function traitSubstitutions(in traitSignature: ModuleTypeSignature, in implement
 }
 
 // The methods of a type that satisfy the requirement `name` of a trait it
-// implements, as places among its methods. `traitKey` is the trait's
-// `module:symbol`. Conformance has checked a single method's signature; of an
-// overload set, the member with the identical signature satisfies it.
+// implements, as places among its methods. `implemented` is the entry in its
+// `implements` list. Conformance has checked a single method's signature; of
+// an overload set, the member with the identical signature satisfies it.
 export function traitRequirementMethods(
   in modules: Array<ResolvedModule>,
   ownerModuleIndex: usize,
   ownerSymbolIndex: usize,
-  in traitKey: String,
+  in implemented: String,
   in name: String
 ): Array<usize> {
   let satisfying = Array<usize>();
+  const location = match (typeSymbolLocation(modules, ownerModuleIndex, implemented)) {
+    some(found) => found;
+    none => return satisfying;
+  };
   match (in modules[ownerModuleIndex].symbols[ownerSymbolIndex].typeSignature) {
-    some(owner) => {
-      for (const implemented of owner.implementedTraits) {
-        match (typeSymbolLocation(modules, ownerModuleIndex, implemented)) {
-          some(location) => {
-            if (`${location.moduleIndex}:${location.symbolIndex}` != traitKey) continue;
-            match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
-              some(traitSignature) => {
-                const substitutions = traitSubstitutions(traitSignature, implemented);
-                for (const requirement of traitSignature.methods) {
-                  if (requirement.staticMethod || requirement.name != name) continue;
-                  let index: usize = 0;
-                  while (index < owner.methods.length) {
-                    const method = view owner.methods[index];
-                    if (!method.staticMethod && method.name == name && (!method.overloaded
-                      || methodMatchesRequirement(modules, ownerModuleIndex, location.moduleIndex, method,
-                        requirement, substitutions))) satisfying.push(index);
-                    index = index + 1;
-                  }
-                }
-              }
-              none => {}
-            }
+    some(owner) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(traitSignature) => {
+        const substitutions = traitSubstitutions(traitSignature, implemented);
+        for (const requirement of traitSignature.methods) {
+          if (requirement.staticMethod || requirement.name != name) continue;
+          let index: usize = 0;
+          while (index < owner.methods.length) {
+            const method = view owner.methods[index];
+            if (!method.staticMethod && method.name == name && (!method.overloaded
+              || methodMatchesRequirement(modules, ownerModuleIndex, location.moduleIndex, method,
+                requirement, substitutions))) satisfying.push(index);
+            index = index + 1;
           }
-          none => {}
         }
       }
+      none => {}
     }
     none => {}
   }

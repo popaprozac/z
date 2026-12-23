@@ -13129,6 +13129,7 @@ test("checks and runs overloaded methods and constructors through the standalone
     "drop last", "drop d", "drop c", "drop b", "drop a",
     "15 square 15 square 20 63",
     "1007 -5 10 11",
+    "i32 f64 i32 f64",
     "9 9 9 5",
     "2 -1 101",
     "2 <hi> 42 8 6",

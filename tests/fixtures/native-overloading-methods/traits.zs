@@ -37,10 +37,23 @@ struct Count implements Iterator<i32> {
   }
 }
 
+// A literal fits both members, so only the bound's argument tells them apart.
+struct Gauge implements Sink<i32>, Sink<f64> {
+  last: String;
+  overload function put(inout this, x: i32): void { this.last = "i32"; }
+  overload function put(inout this, x: f64): void { this.last = "f64"; }
+}
+
 function describe<T: Shape>(in shape: T): String { return `${shape.name()} ${shape.area(3)}`; }
 function dynamic(in shape: Shape): String { return `${shape.name()} ${shape.area(4)}`; }
 function number<S: Sink<i32>>(inout sink: S): void { sink.put(7); }
 function text<S: Sink<String>>(inout sink: S): void { sink.put("a"); }
+function whole<S: Sink<i32>>(inout sink: S): void { sink.put(7); }
+function real<S: Sink<f64>>(inout sink: S): void {
+  const put = (inout inner: S): void => inner.put(7);
+  put(inout sink);
+}
+function putAs<T, S: Sink<T>>(inout sink: S, x: T): void { sink.put(x); }
 async function loaded(loader: Loader): i32 { return await loader.load(5); }
 async function loadedBy<L: Loader>(loader: L): i32 { return await loader.load(6); }
 
@@ -62,4 +75,13 @@ export async function runTraits(): void {
   const total = log.total;
   log.put(true);
   console.log(`${total} ${log.total} ${await loaded(square)} ${await loadedBy(square)}`);
+  let gauge = Gauge({ last: "" });
+  whole(inout gauge);
+  const first = copy gauge.last;
+  real(inout gauge);
+  const second = copy gauge.last;
+  putAs<i32, Gauge>(inout gauge, 1);
+  const third = copy gauge.last;
+  putAs<f64, Gauge>(inout gauge, 1);
+  console.log(`${first} ${second} ${third} ${gauge.last}`);
 }

@@ -340,6 +340,7 @@ import {
   typeContainsMoveOnlyNative,
 } from "./semantic-type-ownership.zs";
 import {
+  ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleForeignUnionMatch,
   ModuleForeignUnionMatchVariant,
@@ -8023,20 +8024,78 @@ function methodExecutorAffinity(in modules: Array<ResolvedModule>, in method: Na
   return aggregateExecutorAffinity(modules, method.ownerModuleIndex, method.ownerSymbolIndex);
 }
 
-// The trait, as `module:symbol`, that this module's own check resolved the
-// call at `callOffset` to; "" for any other call.
-function boundTraitKey(in modules: Array<ResolvedModule>, moduleIndex: usize, callOffset: usize): String {
+// Where the scope of a generic body's instance keeps what `T` stands for.
+const typeArgumentBinding: String = "__z_native_type_argument:";
+
+function instanceTypeArguments(in parameters: Array<String>, in arguments: Array<String>): Array<NativeValueBinding> {
+  let bound = Array<NativeValueBinding>();
+  let index: usize = 0;
+  while (index < parameters.length && index < arguments.length) {
+    const name = `${typeArgumentBinding}${parameters[index]}`;
+    addValueBinding(inout bound, name, arguments[index]);
+    index = index + 1;
+  }
+  return bound;
+}
+
+// The call resolution of this module's own check, when it went to a trait: a
+// call on a type parameter, which that trait bounds.
+function boundTraitCall(in modules: Array<ResolvedModule>, moduleIndex: usize, callOffset: usize): Option<ModuleCallResolution> {
   const evidence = view modules[moduleIndex].semanticEvidence;
   const recorded = evidence.callResolutionIndices.get(callOffset);
   const index = match (in recorded) {
     some(found) => found;
-    none => return "";
+    none => return Option<ModuleCallResolution>.none;
   };
   const targetModule = evidence.callResolutions[index].targetModuleIndex;
   const targetSymbol = evidence.callResolutions[index].targetSymbolIndex;
   if (targetModule >= modules.length || targetSymbol >= modules[targetModule].symbols.length
-    || modules[targetModule].symbols[targetSymbol].kind != ModuleSymbolKind.traitSymbol) return "";
-  return `${targetModule}:${targetSymbol}`;
+    || modules[targetModule].symbols[targetSymbol].kind != ModuleSymbolKind.traitSymbol) {
+    return Option<ModuleCallResolution>.none;
+  }
+  return Option.some(copy evidence.callResolutions[index]);
+}
+
+// Whether a type's `implements` entry is the trait a bound call went to. A
+// type may implement one generic trait more than once, `Sink<i32>` and
+// `Sink<f64>`, so the arguments count too: the bound's as this instance binds
+// them, and the entry's as the receiver's type binds them.
+function implementsBoundTrait(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in call: ModuleCallResolution,
+  in method: NativeMethodCallShape,
+  in implemented: String
+): boolean {
+  match (typeSymbolLocation(modules, method.ownerModuleIndex, implemented)) {
+    some(location) => {
+      if (location.moduleIndex != call.targetModuleIndex || location.symbolIndex != call.targetSymbolIndex) return false;
+    }
+    none => return false;
+  }
+  const shape = match (genericTypeShape(implemented)) {
+    some(generic) => generic;
+    none => return true;
+  };
+  let instance = Array<NativeValueBinding>();
+  for (const binding of bindings) {
+    if (stringStartsWith(binding.name, typeArgumentBinding)) {
+      const parameter = binding.name.copyBytes(typeArgumentBinding.byteLength, binding.name.byteLength);
+      addValueBinding(inout instance, parameter, binding.typeName);
+    }
+  }
+  const owner = methodOwnerSubstitutions(method);
+  // The trait's own arguments come first in the resolution.
+  let index: usize = 0;
+  while (index < shape.arguments.length && index < call.typeArguments.length) {
+    const wanted = substituteGenericType(call.typeArguments[index], instance);
+    const declared = rebaseTypeName(modules, method.ownerModuleIndex, moduleIndex, shape.arguments[index]);
+    const given = substituteGenericType(declared, owner);
+    if (!equivalentTypes(modules, moduleIndex, wanted, given)) return false;
+    index = index + 1;
+  }
+  return true;
 }
 
 // The member of a type's overload set, given as `methods`, that a call
@@ -8069,23 +8128,35 @@ function selectMethodOverload(
   }
   // The body's own check resolved a call on a type parameter to the trait that
   // bounds it; an instance calls the member that satisfies that trait.
-  const traitKey = boundTraitKey(modules, moduleIndex, callOffset);
-  let satisfying = Array<usize>();
-  if (traitKey.byteLength > 0) {
-    satisfying = traitRequirementMethods(modules, methods[0].ownerModuleIndex, methods[0].ownerSymbolIndex,
-      traitKey, methods[0].name);
-  }
+  const boundCall = boundTraitCall(modules, moduleIndex, callOffset);
   let considered = Array<usize>();
-  let position: usize = 0;
-  while (position < methods.length) {
-    let candidate = false;
-    if (traitKey.byteLength > 0) {
-      for (const methodIndex of satisfying) {
-        if (methodIndex == methods[position].methodIndex) candidate = true;
+  match (in boundCall) {
+    some(call) => {
+      match (in modules[methods[0].ownerModuleIndex].symbols[methods[0].ownerSymbolIndex].typeSignature) {
+        some(owner) => {
+          for (const implemented of owner.implementedTraits) {
+            if (!implementsBoundTrait(modules, moduleIndex, bindings, call, methods[0], implemented)) continue;
+            const satisfying = traitRequirementMethods(modules, methods[0].ownerModuleIndex,
+              methods[0].ownerSymbolIndex, implemented, methods[0].name);
+            for (const satisfied of satisfying) {
+              let position: usize = 0;
+              while (position < methods.length) {
+                if (methods[position].methodIndex == satisfied) considered.push(position);
+                position = position + 1;
+              }
+            }
+          }
+        }
+        none => {}
       }
-    } else candidate = methodVisible(modules, moduleIndex, tree, calleeIndex, bindings, methods[position]);
-    if (candidate) considered.push(position);
-    position = position + 1;
+    }
+    none => {
+      let position: usize = 0;
+      while (position < methods.length) {
+        if (methodVisible(modules, moduleIndex, tree, calleeIndex, bindings, methods[position])) considered.push(position);
+        position = position + 1;
+      }
+    }
   }
   // With none visible, the call reports the first as it would a single method.
   if (considered.length == 0) return 0;
@@ -20754,6 +20825,7 @@ function inferFunctionExpressions(
   in ownerType: String,
   in ownerExecutorAffinity: String,
   in inheritedTypeParameters: Array<TypeParameter>,
+  in instanceArguments: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   let bindings = functionValueBindings(declaration.parameters);
@@ -20764,6 +20836,7 @@ function inferFunctionExpressions(
     inheritedTypeParameters,
     inout bindings
   );
+  for (const argument of instanceArguments) { bindings.push(copy argument); }
   for (const parameter of declaration.parameters) {
     if (typeIsClassReference(module, modules, moduleIndex, parameter.type.name)) {
       setValueBindingClassAlias(
@@ -20821,6 +20894,7 @@ function inferAggregateConstructor(
   in initializer: ConstructorDeclaration,
   in ownerType: String,
   in typeParameters: Array<TypeParameter>,
+  in instanceArguments: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   let bindings = functionValueBindings(initializer.parameters);
@@ -20859,6 +20933,7 @@ function inferAggregateConstructor(
     );
   }
   addTypeParameterBindings(inout bindings, typeParameters);
+  for (const argument of instanceArguments) { bindings.push(copy argument); }
   try inferStatementSequence(
     module,
     modules,
@@ -20886,6 +20961,7 @@ function inferAggregateDeinit(
   in deinitializer: DeinitDeclaration,
   in ownerType: String,
   in typeParameters: Array<TypeParameter>,
+  in instanceArguments: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   let bindings = Array<NativeValueBinding>();
@@ -20921,6 +20997,7 @@ function inferAggregateDeinit(
     );
   }
   addTypeParameterBindings(inout bindings, typeParameters);
+  for (const argument of instanceArguments) { bindings.push(copy argument); }
   try inferStatementSequence(
     module,
     modules,
@@ -20945,16 +21022,17 @@ export function checkGenericAggregateInstance(
   in arguments: Array<String>
 ): ModuleSemanticEvidence throws ModuleResolveError {
   let evidence = emptySemanticEvidence();
+  const instanceArguments = instanceTypeArguments(parameters, arguments);
   for (const initializer of aggregate.constructors) {
     const instance = substituteConstructorDeclaration(initializer, parameters, arguments);
     try inferAggregateConstructor(module, modules, moduleIndex, aggregate, instance, ownerType,
-      Array<TypeParameter>(), inout evidence);
+      Array<TypeParameter>(), instanceArguments, inout evidence);
   }
   match (in aggregate.deinitializer) {
     some(deinitializer) => {
       const instance = substituteDeinitDeclaration(deinitializer, parameters, arguments);
       try inferAggregateDeinit(module, modules, moduleIndex, aggregate, instance, ownerType,
-        Array<TypeParameter>(), inout evidence);
+        Array<TypeParameter>(), instanceArguments, inout evidence);
     }
     none => {}
   }
@@ -20977,8 +21055,9 @@ export function checkGenericInstance(
 ): ModuleSemanticEvidence throws ModuleResolveError {
   const instance = substituteFunctionDeclaration(declaration, parameters, arguments);
   let evidence = emptySemanticEvidence();
+  const instanceArguments = instanceTypeArguments(parameters, arguments);
   try inferFunctionExpressions(module, modules, moduleIndex, instance, ownerType, ownerExecutorAffinity,
-    Array<TypeParameter>(), inout evidence);
+    Array<TypeParameter>(), instanceArguments, inout evidence);
   return evidence;
 }
 
@@ -21638,6 +21717,7 @@ function validateExpressionTypesAndLocals(
     }
   }
   const noTypeParameters = Array<TypeParameter>();
+  const noInstance = Array<NativeValueBinding>();
   for (const declaration of module.program.functions) {
     try inferParameterDefaults(module, modules, moduleIndex, declaration, "", noTypeParameters, inout evidence);
   }
@@ -21666,6 +21746,7 @@ function validateExpressionTypesAndLocals(
       "",
       "",
       noTypeParameters,
+      noInstance,
       inout evidence
     );
     const symbolIndex = functionSymbolIndexAt(modules[moduleIndex], declaration.name, declaration.offset);
@@ -21686,7 +21767,7 @@ function validateExpressionTypesAndLocals(
     }
     for (const initializer of aggregate.constructors) {
       try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
-        aggregate.name, aggregate.typeParameters, inout evidence);
+        aggregate.name, aggregate.typeParameters, noInstance, inout evidence);
     }
     for (const method of aggregate.methods) {
       try requireOptimizationMarkRules(module, method, true);
@@ -21699,6 +21780,7 @@ function validateExpressionTypesAndLocals(
         aggregate.name,
         aggregate.executorAffinity,
         aggregate.typeParameters,
+        noInstance,
         inout evidence
       );
       const memberName = `${aggregate.name}.${declaredMethodName(modules[moduleIndex], aggregate.name, method)}`;
@@ -21707,7 +21789,7 @@ function validateExpressionTypesAndLocals(
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => try inferAggregateDeinit(module, modules, moduleIndex, aggregate, deinitializer,
-        aggregate.name, aggregate.typeParameters, inout evidence);
+        aggregate.name, aggregate.typeParameters, noInstance, inout evidence);
       none => {}
     }
   }
@@ -21720,6 +21802,7 @@ function validateExpressionTypesAndLocals(
 export function validateNativeObjCSubclassBodyTypes(
   in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize
 ): ModuleSemanticEvidence throws ModuleResolveError {
+  const noInstance = Array<NativeValueBinding>();
   let evidence = emptySemanticEvidence();
   let validatedTypes = false;
   for (const aggregate of module.program.aggregates) {
@@ -21762,7 +21845,7 @@ export function validateNativeObjCSubclassBodyTypes(
     }
     for (const method of aggregate.methods) {
       try inferFunctionExpressions(module, modules, moduleIndex, method,
-        aggregate.name, aggregate.executorAffinity, aggregate.typeParameters, inout evidence);
+        aggregate.name, aggregate.executorAffinity, aggregate.typeParameters, noInstance, inout evidence);
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => {
@@ -22165,7 +22248,7 @@ function markTraitMethods(in parsed: Array<ParsedModule>, inout modules: Array<R
             some(location) => {
               const traitKey = `${location.moduleIndex}:${location.symbolIndex}`;
               if (method.overloaded) {
-                if (!memberSatisfiesTrait(modules, moduleIndex, aggregate.name, method, traitKey)) continue;
+                if (!memberSatisfiesTrait(modules, moduleIndex, aggregate.name, method, implemented.name)) continue;
                 members.push(copy ownedName);
               }
               const key = `${traitKey}:${method.name}`;
@@ -22189,11 +22272,11 @@ function memberSatisfiesTrait(
   moduleIndex: usize,
   in ownerName: String,
   in method: FunctionDeclaration,
-  in traitKey: String
+  in implemented: String
 ): boolean {
   const ownerIndex = moduleSymbolIndex(modules[moduleIndex], ownerName);
   if (ownerIndex >= modules[moduleIndex].symbols.length) return false;
-  const satisfying = traitRequirementMethods(modules, moduleIndex, ownerIndex, traitKey, method.name);
+  const satisfying = traitRequirementMethods(modules, moduleIndex, ownerIndex, implemented, method.name);
   return match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
     some(owner) => {
       let found = false;
