@@ -10,7 +10,8 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function publish(in route: Route): i32 on thread.main {
+@thread(main)
+async function publish(in route: Route): i32 {
   match (in route) {
     publish(value) => {
       await delay(1);
@@ -22,10 +23,11 @@ async function publish(in route: Route): i32 on thread.main {
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const worker = thread.spawn(async (): i32 => {
     const route = Route.publish(duplicate("payload"));
-    return await on thread.main publish(in route);
+    return await publish(in route);
   });
   return await worker - 7;
 }

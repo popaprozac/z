@@ -1336,7 +1336,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
   assert.equal(maybeMovedOwnedArgument.status, 1);
   assert.match(
     maybeMovedOwnedArgument.stderr,
-    /value "resource" may have moved on another control-flow path/,
+    /value "resource" may have been moved on another control-flow path/,
   );
 
   writeFileSync(
@@ -1570,7 +1570,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
   assert.equal(conditionalArmMove.status, 1);
   assert.match(
     conditionalArmMove.stderr,
-    /value "resource" may have moved on another control-flow path/,
+    /value "resource" may have been moved on another control-flow path/,
   );
 
   writeFileSync(
@@ -1845,7 +1845,7 @@ hostToolchainTest("resolves a canonical module graph directly from native Z ASTs
   assert.equal(conditionalDestinationMove.status, 1);
   assert.match(
     conditionalDestinationMove.stderr,
-    /value "first" may have moved on another control-flow path/,
+    /value "first" may have been moved on another control-flow path/,
   );
 
   writeFileSync(
@@ -3131,7 +3131,7 @@ test("preserves bounded channel endpoint and ownership effects natively", () => 
   rmSync(directory, { recursive: true, force: true });
 }, 120_000);
 
-test("emits synchronous channel storage while retaining the async waiter boundary", () => {
+test("emits synchronous channel storage and async channel operations", () => {
   const input = resolve(projectRoot, "tests/fixtures/self-host-channel-sync.zs");
   const executed = spawnSync(process.execPath, [cli, "run", input], { encoding: "utf8" });
   assert.equal(executed.status, 0, executed.stderr);
@@ -3186,13 +3186,18 @@ test("emits synchronous channel storage while retaining the async waiter boundar
       assert.equal(ran.status, 0, `${entry.name}\n${ran.stderr}`);
     }
 
+    // Its async send and receive lower to channel leaf tasks.
     const asynchronous = spawnSync(process.execPath, [
       cli, "self-host-emit", resolve(projectRoot, "tests/fixtures/self-host-channel-parity.zs"),
     ], { encoding: "utf8", timeout: 60_000 });
-    assert.equal(asynchronous.status, 1);
-    assert.match(asynchronous.stderr, /error\[Z0700\]: native asynchronous channel/);
-    assert.match(asynchronous.stderr, /requires waiter lowering/);
-    assert.doesNotMatch(asynchronous.stderr, /internal compiler error/);
+    assert.equal(asynchronous.status, 0, asynchronous.stderr);
+    const asynchronousExecutable = resolve(directory, "channel-parity");
+    const asynchronousCompiled = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-", "-o", asynchronousExecutable,
+    ], { encoding: "utf8", input: asynchronous.stdout, timeout: 30_000 });
+    assert.equal(asynchronousCompiled.status, 0, asynchronousCompiled.stderr);
+    const asynchronousRan = spawnSync(asynchronousExecutable, [], { encoding: "utf8", timeout: 5_000 });
+    assert.equal(asynchronousRan.status, 0, asynchronousRan.stderr);
 
     // Neither a lookalike generic name nor an unused import reserves storage.
     for (const [name, prefix] of [
@@ -4094,6 +4099,32 @@ test("runs a worker frame awaiting a function with a placed call", () => {
   }
 });
 
+test("hops a worker's `await` and `task` of a `@thread(main)` function to main", () => {
+  // self-host-emit runs the same post-check step as the driver, which turns
+  // these awaited calls into hops.
+  const input = resolve(projectRoot, "tests/fixtures/self-host-emit-awaited-hop.zs");
+  const emission = spawnSync(process.execPath, [cli, "self-host-emit", input], {
+    encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(emission.status, 0, emission.stderr);
+  assert.match(emission.stdout, /z_stage1_async_hop_start\(task->executor, /);
+  const directory = mkdtempSync("/tmp/z-self-host-emit-awaited-hop-");
+  try {
+    const executable = resolve(directory, "program");
+    const compilation = spawnSync(
+      "clang",
+      ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-", "-o", executable],
+      { encoding: "utf8", input: emission.stdout },
+    );
+    assert.equal(compilation.status, 0, compilation.stderr);
+    const execution = spawnSync(executable, [], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+    assert.equal(execution.status, 0, execution.stderr);
+    assert.equal(execution.stdout, "result 11121314\n");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 240_000);
+
 test("joins and cancels hopped work without racing the executor that reports it", () => {
   // A worker freed a hop whose completion the main executor had reported but
   // the worker had not yet drained (abort at executor teardown), and a hop's
@@ -4486,17 +4517,22 @@ test("preserves thread-any callable contracts and emits atomic closure environme
   const execution = spawnSync(executable, [], { encoding: "utf8" });
   assert.equal(execution.status, 0, execution.stderr);
 
+  // The attribute names no import: a file without std/thread resolves.
+  const unimported = resolve(directory, "attribute-without-thread-import.zs");
+  writeFileSync(unimported, "type Handler = @thread(any) () => i32;\n");
+  const unimportedResolution = spawnSync(
+    process.execPath,
+    [cli, "self-host-resolve", unimported],
+    { encoding: "utf8" },
+  );
+  assert.equal(unimportedResolution.status, 0, unimportedResolution.stderr);
+
   const invalidCases = [
-    {
-      name: "missing-thread-import",
-      source: "type Handler = () => i32 on thread.any;\n",
-      expected: /on thread\.any.*require.*std\/thread/,
-    },
     {
       name: "weaker-local-function",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.any;\n"
+        + "type Handler = @thread(any) () => i32;\n"
         + "function local(): i32 { return 42; }\n"
         + "function main(): i32 { const handler: Handler = local; return handler(); }\n",
       expected: /expected.*thread\.any|expected.*Handler|function.*thread/i,
@@ -4506,7 +4542,7 @@ test("preserves thread-any callable contracts and emits atomic closure environme
       source:
         "import { Map } from \"std/collections\";\n"
         + "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.any;\n"
+        + "type Handler = @thread(any) () => i32;\n"
         + "function main(): i32 {\n"
         + "  let values = Map<String, i32>();\n"
         + "  const handler: Handler = move () => i32(values.length);\n"
@@ -4548,9 +4584,10 @@ test("preserves thread.main callable placement through native resolution and emi
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /environment->_z_refcount \+= 1/);
-  assert.match(emission.stdout, /environment->_z_refcount -= 1/);
-  assert.doesNotMatch(emission.stdout, /__atomic_(?:add|sub)_fetch\(&environment->_z_refcount/);
+  // A `@thread(main)` closure may cross into a worker, so its environment is
+  // counted atomically, as every class reference already is.
+  assert.match(emission.stdout, /__atomic_add_fetch\(&environment->_z_refcount, 1, __ATOMIC_RELAXED\)/);
+  assert.match(emission.stdout, /__atomic_sub_fetch\(&environment->_z_refcount, 1, __ATOMIC_ACQ_REL\)/);
   assert.match(
     emission.stdout,
     /Z_Controller \* const stored = Z_Controller_retain\(\(\(\(Z___z_Array_Controller_ConstData\)\(controllers\)\.data\)\[z_stage1_bounds_index\(0, \(controllers\)\.length\)\]\)\);/,
@@ -4573,28 +4610,28 @@ test("preserves thread.main callable placement through native resolution and emi
       name: "construct-off-main",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.main;\n"
+        + "type Handler = @thread(main) () => i32;\n"
         + "function build(): Handler { const value: Handler = move () => 42; return value; }\n"
-        + "function main(): i32 on thread.main { return 0; }\n",
+        + "@thread(main)\nfunction main(): i32 { return 0; }\n",
       expected: /function value construction.*requires thread\.main/,
     },
     {
       name: "reference-off-main",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.main;\n"
-        + "function selected(): i32 on thread.main { return 42; }\n"
+        + "type Handler = @thread(main) () => i32;\n"
+        + "@thread(main)\nfunction selected(): i32 { return 42; }\n"
         + "function build(): Handler { return selected; }\n"
-        + "function main(): i32 on thread.main { return 0; }\n",
+        + "@thread(main)\nfunction main(): i32 { return 0; }\n",
       expected: /function value "selected".*requires thread\.main/,
     },
     {
       name: "invoke-off-main",
       source:
         "import { thread } from \"std/thread\";\n"
-        + "type Handler = () => i32 on thread.main;\n"
+        + "type Handler = @thread(main) () => i32;\n"
         + "function invoke(in handler: Handler): i32 { return handler(); }\n"
-        + "function main(): i32 on thread.main { return 0; }\n",
+        + "@thread(main)\nfunction main(): i32 { return 0; }\n",
       expected: /function "handler".*requires thread\.main/,
     },
   ] as const;

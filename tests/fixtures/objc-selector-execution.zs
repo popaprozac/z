@@ -2,7 +2,8 @@ import native from "./objc-subclass.h";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class Receiver extends native.ZSubclassFixture on thread.main {
+@thread(main)
+class Receiver extends native.ZSubclassFixture {
   private total: i32;
   constructor(value: i32) {
     super.initWithValue(value);
@@ -17,7 +18,8 @@ class Receiver extends native.ZSubclassFixture on thread.main {
   }
 }
 
-function exercise(): i32 on thread.main {
+@thread(main)
+function exercise(): i32 {
   const receiver = new Receiver(40);
   receiver.registerTarget(receiver, selector: objc.selector(Receiver.receive));
   const first = receiver.fireWithValue(1);

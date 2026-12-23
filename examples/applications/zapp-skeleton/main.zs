@@ -10,7 +10,8 @@ import {
 } from "./application.zs";
 import { refreshProject } from "./background.zs";
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const applicationRoot = new Application({
     name: "Zapp",
     state: Mutex(RuntimeState({ started: 0, completed: 0 })),
@@ -23,7 +24,7 @@ async function main(): i32 on thread.main {
 
     // Native work stays on its dedicated worker until the API explicitly hops
     // back to the application's owning executor.
-    return try await on thread.main publishApplicationStatus(ticket);
+    return try await publishApplicationStatus(ticket);
   });
 
   const refreshed = attempt await refresh;

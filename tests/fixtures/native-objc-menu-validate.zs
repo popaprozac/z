@@ -6,18 +6,21 @@ import console from "std/console";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class State on thread.main {
+@thread(main)
+class State {
   enabled: boolean;
   checks: i32;
   fired: i32;
 }
 
-class Tracker on thread.main {
+@thread(main)
+class Tracker {
   deinit { console.log("released"); }
   function enabled(): boolean { return true; }
 }
 
-function exercise(): void on thread.main {
+@thread(main)
+function exercise(): void {
   const state = new State({ enabled: false, checks: 0, fired: 0 });
   const menu = AppKit.NSMenu.alloc().initWithTitle("Edit");
   const item = AppKit.NSMenuItem.alloc().initWithTitle("Toggle", action: objc.action("copy:"), keyEquivalent: "t");
@@ -36,7 +39,8 @@ function exercise(): void on thread.main {
   console.log(`fired ${state.fired}`);
 }
 
-function teardown(): void on thread.main {
+@thread(main)
+function teardown(): void {
   const tracker = new Tracker({});
   const item = AppKit.NSMenuItem.alloc().initWithTitle("Close", action: objc.action("performClose:"), keyEquivalent: "w");
   const connection = objc.connect(item, move (): void => {}, validate: move (in menuItem) => tracker.enabled());

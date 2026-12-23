@@ -14,7 +14,9 @@ Bare `bun test` uses the same 60-second default budget through the Bun test
 preload configured in `bunfig.toml`. Focused tests may declare tighter budgets,
 while the tier runner supplies its explicit 60- or 120-second default through
 the environment. This keeps toolchain-heavy tests deterministic under
-full-suite contention without changing the tier boundaries.
+full-suite contention without changing the tier boundaries. The preload also
+sets `Z_CACHE_DIR` to a temporary directory for the run, so drivers the tests
+start never read or write the user's machine-wide header cache.
 
 `bun run test` records each file's duration in `.z-cache/test-timings.json`.
 With `--parallel=N`, the next run starts the slowest files first, so the
@@ -150,26 +152,28 @@ values are not implicitly converted; comparing `u32` and `i32` bindings still
 requires an explicit numeric conversion. Failure messages preserve the full
 signed or unsigned value, including 64-bit bounds.
 
-A test that uses main-thread code says so with `on thread.main`:
+A test that uses main-thread code says so with `@thread(main)`:
 
 ```z
 import { expect } from "std/test";
 
-function greeting(): String on thread.main {
+@thread(main)
+function greeting(): String {
   return "hello";
 }
 
-test "the greeting" on thread.main {
+@thread(main)
+test "the greeting" {
   const text = greeting();
   expect(text).toEqual("hello");
 }
 ```
 
-Its body is then main-thread code, like a function declared `on thread.main`,
+Its body is then main-thread code, like a `@thread(main)` function,
 so it may construct main-thread classes and call main-thread functions and
 callables. Without it, such a call is rejected (`Z0711`). The runner calls
-every test on the process main thread. `on thread.main` is the only executor
-a test accepts, and only the native compiler parses it; frozen Stage 0 does
+every test on the process main thread. `main` is the only thread a test
+accepts, and only the native compiler parses it; frozen Stage 0 does
 not.
 
 Expectation failures preserve deterministic cleanup, return an internal owned

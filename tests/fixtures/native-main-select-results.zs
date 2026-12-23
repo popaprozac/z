@@ -2,31 +2,57 @@ import console from "std/console";
 import { thread } from "std/thread";
 import { delay } from "std/time";
 
-// A placed block with no declared result takes its final `select`'s type,
-// in `main` and outside it, awaited or spawned.
+// A @thread(main) callee's result comes back by its type: owned arrays and
+// structs, options, strings, and scalars, in `main` and outside it, awaited,
+// spawned, or as an operand.
 
 struct Batch {
   names: Array<String>;
   title: String;
 }
 
+@thread(main)
+function keepNames(names: Array<String>): Array<String> {
+  return names;
+}
+
+@thread(main)
+function makeBatch(kept: Array<String>): Batch {
+  return Batch({ names: kept, title: "batch" });
+}
+
+@thread(main)
+function pick(flag: boolean): Option<i32> {
+  const picked: Option<i32> = flag ? Option.some(4) : Option<i32>.none;
+  return picked;
+}
+
+@thread(main)
+async function nextBase(base: i32): i32 {
+  await delay(1);
+  return base + 1;
+}
+
+@thread(main)
+function describe(base: i32): String {
+  return `text ${base}`;
+}
+
+@thread(main)
+async function echo(value: i32): i32 {
+  return value;
+}
+
 async function owned(count: i32): usize {
   let names = Array<String>();
   names.push(`first ${count}`);
-  const kept = await on thread.main using (move names) {
-    select names;
-  };
-  const batch = await on thread.main using (move kept) {
-    select Batch({ names: kept, title: "batch" });
-  };
+  const kept = await keepNames(move names);
+  const batch = await makeBatch(move kept);
   return batch.names.length + batch.title.byteLength;
 }
 
 async function optional(flag: boolean): i32 {
-  const found = await on thread.main {
-    const picked: Option<i32> = flag ? Option.some(4) : Option<i32>.none;
-    select picked;
-  };
+  const found = await pick(flag);
   return match (found) {
     some(value) => value;
     none => -1;
@@ -34,13 +60,8 @@ async function optional(flag: boolean): i32 {
 }
 
 async function joined(base: i32): i32 {
-  const first = task on thread.main {
-    await delay(1);
-    select base + 1;
-  };
-  const second = task on thread.main {
-    select `text ${base}`;
-  };
+  const first = task nextBase(base);
+  const second = task describe(base);
   const text = await second;
   const firstValue = await first;
   console.log(text);
@@ -48,9 +69,7 @@ async function joined(base: i32): i32 {
 }
 
 async function operand(base: i32): i32 {
-  const sum = 1 + await on thread.main {
-    select base;
-  };
+  const sum = 1 + await echo(base);
   return sum;
 }
 
@@ -69,13 +88,9 @@ async function main(): i32 {
   const direct = await operand(6);
   const mainJoined = await joined(1);
   console.log(`main ${direct} ${mainJoined}`);
-  const job = task on thread.main {
-    select direct + 1;
-  };
+  const job = task nextBase(direct);
   const jobValue = await job;
-  const total = 1 + await on thread.main {
-    select 2;
-  };
+  const total = 1 + await echo(2);
   console.log(`job ${jobValue} ${total}`);
   return 0;
 }

@@ -92,8 +92,7 @@ production or compatibility-sensitive use.
   matches share one destination and preserve cleanup across suspension, early
   return, failure, and cancellation. These are composition fixes with existing
   syntax, not a general expansion of async storage support. Native
-  asynchronous send/receive still report `Z0700`; async waiter execution uses
-  Stage 0. Native custom-destructor and foreign-resource transfer proofs remain
+  asynchronous send and receive suspend without blocking the executor. Native custom-destructor and foreign-resource transfer proofs remain
   conservative. The hybrid `bun run z check <source> --native-frontend` retains
   native semantic parity coverage. Unbounded and rendezvous storage, selection, timeouts, and
   concurrent receive loans remain future tiers
@@ -105,6 +104,8 @@ production or compatibility-sensitive use.
   Direct RHS `match` assignments work for locals and fields, including captured
   class state, with scalar selected-arm ordering and exact-once owned
   replacement. Fallible subjects and early-exit arms preserve the old owner.
+  A synchronous closure's expression body may be a match value; an
+  asynchronous closure's expression body still rejects with `Z1000`.
   Custom constructor fields distinguish first initialization from replacement
   rather than invoking cleanup on zeroed storage.
   Owned captures retain their separate environment lifetime. Borrowed expression
@@ -126,8 +127,8 @@ production or compatibility-sensitive use.
   in both semantic frontends, including aliased and generic payloads; supported
   owned value fields and ARC aliases remain available
 - Stored synchronous callables and a Stage 0 stored-async task tier that
-  preserve either `thread.main` isolation or arbitrary-thread `thread.any`
-  sharing without scheduling implicitly. Native lowering now preserves the
+  preserve either `@thread(main)` isolation or `@thread(any)` sharing without
+  scheduling implicitly. Native lowering now preserves the
   distinct asynchronous start-frame ABI through aggregate storage and executes
   captured, nonthrowing expression closures. Primitive and ownership-bearing
   results transfer exactly once; an unclaimed owned result is destroyed with
@@ -174,7 +175,7 @@ production or compatibility-sensitive use.
   A generic captured async closure may directly await a non-consuming service
   method; each cold invocation retains its environment, preserves borrowed
   arguments through the join, and forwards cancellation to the child.
-- An opt-in application pressure test stores `thread.any` async service handlers in a
+- An opt-in application pressure test stores `@thread(any)` async service handlers in a
   frozen map and executes a complete headless bridge request through a real
   suspension and typed response. The native semantic frontend agrees on the
   graph. Its retained, cleanup-bearing `SearchService.invoke` method and the
@@ -191,7 +192,7 @@ production or compatibility-sensitive use.
   ordinary reusable async free function whose heap-owned frame advances through
   two awaited children. Parameters and owned locals remain stable across both
   joins and cancellation follows the active child. The second join may be an
-  explicit `await on thread.main publish(value)` call after an ordinary service
+  `await publish(value)` hop to a `@thread(main)` function after an ordinary service
   method await; borrowed value parameters are addressed from stable parent-frame
   storage rather than a transient poll-stack alias. Imported `TaskScope` and
   `TaskControl` identities are canonical across modules; aggregate field copies
@@ -207,7 +208,12 @@ production or compatibility-sensitive use.
   `close()` joins or cancels them exactly once. A scope with no enclosing Z task
   owns a serial fallback executor on the current thread; it does not create an
   OS thread. Z Notes now runs this complete path through the standalone native
-  driver without a Stage 0 override.
+  driver without a Stage 0 override. A class field may hold the scope, whether
+  passed in or made by the constructor, and an awaited `@thread(main)` call may
+  borrow it with an `in` parameter. An operation scheduled from main may capture
+  a function value typed `@thread(main)`, and a `schedule` call may discard
+  its `TaskControl`. Dropping the last reference to an unclosed scope cancels
+  its operations and, on its own thread outside its own work, joins them.
 - The native launch-listener prerequisite now retains a `TaskScope` captured by
   an ordinary `thread.spawn(async move ...)` closure. A terminal await of a named
   nonthrowing `void`/`i32` yielding helper propagates worker cancellation into its

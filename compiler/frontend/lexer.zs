@@ -18,7 +18,6 @@ export enum TokenKind {
   functionKeyword,
   asyncKeyword,
   awaitKeyword,
-  onKeyword,
   scopeKeyword,
   structKeyword,
   classKeyword,
@@ -67,6 +66,7 @@ export enum TokenKind {
   rightBracket,
   colon,
   question,
+  questionQuestion,
   comma,
   semicolon,
   dot,
@@ -87,6 +87,7 @@ export enum TokenKind {
   shiftLeft,
   shiftRight,
   tilde,
+  at,
   fatArrow,
   plus,
   minus,
@@ -111,11 +112,29 @@ export struct LexerError {
   column: usize;
 }
 
+// After `@raw(c)`, the body is the first `{` after the function's signature.
 enum RawHeaderState {
   none,
-  language,
-  bodyOrUsing,
-  boundary,
+  attributeName,
+  attributeOpen,
+  attributeLanguage,
+  attributeClose,
+  signature,
+}
+
+// The raw-header state after a punctuation token other than a raw body's `{`.
+function rawHeaderAfterSymbol(state: RawHeaderState, kind: TokenKind): RawHeaderState {
+  if (state == RawHeaderState.none) {
+    if (kind == TokenKind.at) return RawHeaderState.attributeName;
+    return state;
+  }
+  if (state == RawHeaderState.attributeOpen && kind == TokenKind.leftParen) return RawHeaderState.attributeLanguage;
+  if (state == RawHeaderState.attributeClose && kind == TokenKind.rightParen) return RawHeaderState.signature;
+  if (state == RawHeaderState.signature) {
+    if (kind == TokenKind.semicolon) return RawHeaderState.none;
+    return state;
+  }
+  return RawHeaderState.none;
 }
 
 function isIdentifierStart(byte: u8): boolean {
@@ -173,7 +192,6 @@ export function keywordKind(in text: String): Option<TokenKind> {
   if (text == "function") return Option.some(TokenKind.functionKeyword);
   if (text == "async") return Option.some(TokenKind.asyncKeyword);
   if (text == "await") return Option.some(TokenKind.awaitKeyword);
-  if (text == "on") return Option.some(TokenKind.onKeyword);
   if (text == "scope") return Option.some(TokenKind.scopeKeyword);
   if (text == "struct") return Option.some(TokenKind.structKeyword);
   if (text == "class") return Option.some(TokenKind.classKeyword);
@@ -225,6 +243,7 @@ function pairedSymbolKind(first: u8, second: u8): Option<TokenKind> {
   if (first == 62 && second == 61) return Option.some(TokenKind.greaterEqual);
   if (first == 38 && second == 38) return Option.some(TokenKind.andAnd);
   if (first == 124 && second == 124) return Option.some(TokenKind.orOr);
+  if (first == 63 && second == 63) return Option.some(TokenKind.questionQuestion);
   if (first == 60 && second == 60) return Option.some(TokenKind.shiftLeft);
   if (first == 62 && second == 62) return Option.some(TokenKind.shiftRight);
   return Option.none;
@@ -255,6 +274,7 @@ function singleSymbolKind(byte: u8): Option<TokenKind> {
   if (byte == 124) return Option.some(TokenKind.bitOr);
   if (byte == 94) return Option.some(TokenKind.bitXor);
   if (byte == 126) return Option.some(TokenKind.tilde);
+  if (byte == 64) return Option.some(TokenKind.at);
   return Option.none;
 }
 
@@ -506,20 +526,19 @@ function tokenizeInto(
       }
       const text = source.copyBytes(tokenOffset, offset);
       const keyword = keywordKind(text);
-      if (rawHeaderState == RawHeaderState.none && text == "raw") {
-        rawHeaderState = RawHeaderState.language;
-      } else if (rawHeaderState == RawHeaderState.language) {
-        if (text == "c" || text == "cpp" || text == "objc") {
-          rawHeaderState = RawHeaderState.bodyOrUsing;
+      if (rawHeaderState == RawHeaderState.attributeName) {
+        if (text == "raw") {
+          rawHeaderState = RawHeaderState.attributeOpen;
         } else {
           rawHeaderState = RawHeaderState.none;
         }
-      } else if (rawHeaderState == RawHeaderState.bodyOrUsing) {
-        if (text == "using") {
-          rawHeaderState = RawHeaderState.boundary;
-        } else {
-          rawHeaderState = RawHeaderState.none;
-        }
+      } else if (rawHeaderState == RawHeaderState.attributeLanguage) {
+        rawHeaderState = RawHeaderState.attributeClose;
+      } else if (
+        rawHeaderState == RawHeaderState.attributeOpen
+        || rawHeaderState == RawHeaderState.attributeClose
+      ) {
+        rawHeaderState = RawHeaderState.none;
       }
       match (keyword) {
         some(kind) => pushToken(inout tokens, kind, text, baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
@@ -642,22 +661,13 @@ function tokenizeInto(
         offset = offset + 2;
         column = column + 2;
         pushToken(inout tokens, kind, source.copyBytes(tokenOffset, offset), baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-        if (
-          rawHeaderState == RawHeaderState.language
-          || rawHeaderState == RawHeaderState.bodyOrUsing
-        ) rawHeaderState = RawHeaderState.none;
+        rawHeaderState = rawHeaderAfterSymbol(rawHeaderState, kind);
       }
       none => {
         const single = singleSymbolKind(byte);
         match (single) {
           some(kind) => {
-            if (
-              kind == TokenKind.leftBrace
-              && (
-                rawHeaderState == RawHeaderState.bodyOrUsing
-                || rawHeaderState == RawHeaderState.boundary
-              )
-            ) {
+            if (kind == TokenKind.leftBrace && rawHeaderState == RawHeaderState.signature) {
               advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
               pushToken(
                 inout tokens,
@@ -763,11 +773,7 @@ function tokenizeInto(
             }
             advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
             pushToken(inout tokens, kind, source.copyBytes(tokenOffset, offset), baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-            if (
-              kind == TokenKind.semicolon
-              || rawHeaderState == RawHeaderState.language
-              || rawHeaderState == RawHeaderState.bodyOrUsing
-            ) rawHeaderState = RawHeaderState.none;
+            rawHeaderState = rawHeaderAfterSymbol(rawHeaderState, kind);
           }
           none => throw LexerError({
             message: `unexpected source byte ${byte}`,
@@ -810,7 +816,6 @@ export function tokenKindName(kind: TokenKind): String {
     functionKeyword => "function";
     asyncKeyword => "async";
     awaitKeyword => "await";
-    onKeyword => "on";
     scopeKeyword => "scope";
     structKeyword => "struct";
     classKeyword => "class";
@@ -859,6 +864,7 @@ export function tokenKindName(kind: TokenKind): String {
     rightBracket => "rightBracket";
     colon => "colon";
     question => "question";
+    questionQuestion => "questionQuestion";
     comma => "comma";
     semicolon => "semicolon";
     dot => "dot";
@@ -879,6 +885,7 @@ export function tokenKindName(kind: TokenKind): String {
     shiftLeft => "shiftLeft";
     shiftRight => "shiftRight";
     tilde => "tilde";
+    at => "at";
     fatArrow => "fatArrow";
     plus => "plus";
     minus => "minus";

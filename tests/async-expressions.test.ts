@@ -49,6 +49,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "./support/bootstrap.ts";
+import { attributeMisuse } from "./support/attribute-misuse.ts";
 
 test("executes checked floating-point arithmetic in async frames", () => {
   const directory = mkdtempSync("/tmp/z-async-float-");
@@ -83,42 +84,49 @@ test("type-checks main-thread executor placement and exposes thread.main to edit
   check(source, example);
   assert.deepEqual(diagnostics(source, example), []);
 
-  const mainTarget = source.indexOf("thread.main") + "thread.".length + 1;
-  assert.match(hover(source, example, mainTarget)?.contents.value ?? "", /thread\.main: Executor/);
-
   const placedTask = source.indexOf("placedTask =") + 1;
   assert.match(hover(source, example, placedTask)?.contents.value ?? "", /placedTask: Task<i32>/);
   const directCall = source.indexOf("loadStatus(21)") + 1;
   assert.match(hover(source, example, directCall)?.contents.value ?? "", /async function loadStatus\(value: i32\): i32/);
 
-  const incomplete = source.replace("thread.main readStatus", "thread.ma readStatus");
+  // `thread.main` names the main executor where work is scheduled.
+  const scheduled = [
+    'import { TaskScope } from "std/async";',
+    'import { thread } from "std/thread";',
+    "",
+    "async function main(): i32 {",
+    "  const tasks = new TaskScope();",
+    "  const control = tasks.schedule(thread.main, (): void => {});",
+    "  await tasks.close();",
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n");
+  const scheduledFile = resolve(projectRoot, "examples/async/thread-main-target.zs");
+  assert.deepEqual(diagnostics(scheduled, scheduledFile), []);
+  const mainTarget = scheduled.indexOf("thread.main") + "thread.".length + 1;
+  assert.match(hover(scheduled, scheduledFile, mainTarget)?.contents.value ?? "", /thread\.main: Executor/);
+
+  const incomplete = scheduled.replace("thread.main,", "thread.ma,");
   const completionOffset = incomplete.indexOf("thread.ma") + "thread.ma".length;
-  const mainCompletion = completions(incomplete, example, completionOffset).find((item) => item.label === "main");
+  const mainCompletion = completions(incomplete, scheduledFile, completionOffset).find((item) => item.label === "main");
   assert.equal(mainCompletion?.kind, 10);
   assert.match(mainCompletion?.detail ?? "", /main-thread execution target/);
 
-  const tokens = decodeSemanticTokens(semanticTokens(source, example).data);
-  const targetPosition = positionForOffset(source, source.indexOf("main", source.indexOf("thread.main")));
+  const tokens = decodeSemanticTokens(semanticTokens(scheduled, scheduledFile).data);
+  const targetPosition = positionForOffset(scheduled, scheduled.indexOf("main", scheduled.indexOf("thread.main")));
   assert.ok(tokens.some((token) => (
     token.line === targetPosition.line
     && token.character === targetPosition.character
     && token.type === semanticTokenTypes.indexOf("property")
   )));
 
-  const removedBareForm = `
-    import { thread } from "std/thread";
-    function inspect(): i32 {
-      return on thread.main: i32 { select 1; };
-    }
-    function main(): i32 { return inspect(); }
-  `;
-  const bareDiagnostic = diagnostics(removedBareForm, "removed-bare-executor.zs")[0];
-  assert.match(bareDiagnostic.message, /expected an expression, found "on"/);
-
   const synchronousHelper = `
     import { thread } from "std/thread";
+    @thread(main)
+    async function report(): void {}
     function publishStatus(): void {
-      task on thread.main {}
+      task report();
     }
     async function main(): i32 {
       const worker = thread.spawn((): void => publishStatus());
@@ -128,11 +136,8 @@ test("type-checks main-thread executor placement and exposes thread.main to edit
   `;
   assert.throws(() => check(synchronousHelper, "executor-helper.zs"), (error: unknown) => {
     assert.ok(error instanceof DiagnosticError);
-    assert.equal(error.code, "Z0711");
-    assert.match(error.summary, /enclosing async function or a direct synchronous thread\.spawn closure/);
-    assert.match(error.notes.join(" "), /does not inherit its caller's task scope/);
-    assert.match(error.helps.join(" "), /keep `task on thread\.main \{ \.\.\. \}` directly in that closure/);
-    assert.match(error.helps.join(" "), /thread\.spawn\(async \(\) => await helper\(\)\)/);
+    assert.equal(error.code, "Z0703");
+    assert.match(error.summary, /task requires an enclosing async function/);
     return true;
   });
 
@@ -164,16 +169,19 @@ test("places direct async calls without nested tasks and preserves parameter cap
     class Reader {
       base: i32;
 
+      @thread(main)
       async function read(value: i32): i32 {
         return this.base + value;
       }
     }
 
+    @thread(main)
     async function update(inout counter: Counter, amount: i32): i32 throws WorkError {
       counter.value = counter.value + amount;
       return counter.value;
     }
 
+    @thread(main)
     async function load(value: i32): i32 throws WorkError {
       return value;
     }
@@ -181,9 +189,9 @@ test("places direct async calls without nested tasks and preserves parameter cap
     async function main(): i32 throws WorkError {
       let counter = Counter({ value: 20 });
       const reader = new Reader({ base: 1 });
-      const methodValue = await on thread.main reader.read(19);
-      const first = try await on thread.main update(inout counter, 1);
-      const loading = task on thread.main load(counter.value);
+      const methodValue = await reader.read(19);
+      const first = try await update(inout counter, 1);
+      const loading = task load(counter.value);
       const second = try await loading;
       return methodValue + first + second + counter.value - 83;
     }
@@ -210,13 +218,15 @@ test("lowers direct placed void calls without inventing a frame result", () => {
     const source = `
       import { thread } from "std/thread";
 
-      function publish(value: i32): void on thread.main {
+      @thread(main)
+      function publish(value: i32): void {
         if (value == 0) return;
       }
 
-      async function main(): i32 on thread.main {
+      @thread(main)
+      async function main(): i32 {
         const worker = thread.spawn(async (): i32 => {
-          await on thread.main publish(42);
+          await publish(42);
           return 42;
         });
         const value = await worker;
@@ -236,117 +246,17 @@ test("lowers direct placed void calls without inventing a frame result", () => {
   }
 });
 
-test("captures executor-placement blocks through explicit using capabilities", () => {
-  const directory = mkdtempSync("/tmp/z-placement-using-");
-  const fileName = resolve(directory, "main.zs");
-  const source = `
-    import { thread } from "std/thread";
-    struct Counter { value: i32; }
-    async function main(): i32 {
-      let counter = Counter({ value: 20 });
-      const title = "notes";
-      let values = Array<i32>();
-      values.push(20);
-
-      const first = await on thread.main using (in title, inout counter): i32 {
-        if (title == "notes") counter.value = counter.value + 4;
-        select counter.value;
-      };
-      const second = await on thread.main using (move values): i32 {
-        select values[0];
-      };
-      async scope {
-        const update = task on thread.main using (inout counter) {
-          counter.value = counter.value + 1;
-        };
-        await update;
-        counter.value = counter.value + 1;
-      }
-      return first + second + counter.value - 70;
-    }
-  `;
-  writeFileSync(fileName, source);
-  const usingOffset = source.indexOf("using (in title") + 1;
-  assert.match(
-    hover(source, fileName, usingOffset)?.contents.value ?? "",
-    /explicit lexical capture contract/,
-  );
-  const inoutOffset = source.indexOf("inout counter") + 1;
-  assert.match(
-    hover(source, fileName, inoutOffset)?.contents.value ?? "",
-    /exclusive mutable loan/,
-  );
-  const captureNameOffset = source.indexOf("counter", inoutOffset) + 1;
-  assert.match(
-    hover(source, fileName, captureNameOffset)?.contents.value ?? "",
-    /counter: Counter/,
-  );
-  const completionSource = source.replace("in title, inout counter", "in title, inout cou");
-  const completionOffset = completionSource.indexOf("cou): i32 {") + "cou".length;
-  const captureCompletions = completions(completionSource, fileName, completionOffset);
-  assert.match(captureCompletions.find((item) => item.label === "in")?.detail ?? "", /read-only executor capture/);
-  assert.match(captureCompletions.find((item) => item.label === "inout")?.detail ?? "", /exclusive mutable/);
-  assert.match(captureCompletions.find((item) => item.label === "move")?.detail ?? "", /transfer unique ownership/);
-  assert.ok(captureCompletions.some((item) => item.label === "counter"));
-
-  const result = spawnSync(process.execPath, [cli, "run", fileName], { encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
-
-  const movedUse = source.replace(
-    "return first + second + counter.value - 70;",
-    "return first + second + counter.value + values[0] - 70;",
-  );
-  const movedDiagnostic = diagnostics(movedUse, fileName)[0];
-  assert.equal(movedDiagnostic.code, "Z0201");
-  assert.match(movedDiagnostic.message, /use of moved value "values"/);
-
-  const implicitOwner = source.replace(
-    "using (move values): i32",
-    ": i32",
-  );
-  const implicitDiagnostic = diagnostics(implicitOwner, fileName)[0];
-  assert.equal(implicitDiagnostic.code, "Z0704");
-  assert.match(implicitDiagnostic.message, /capture "values" requires an explicit capability/);
-
-  const readOnlyMutation = source.replace("inout counter): i32", "in counter): i32");
-  const readOnlyDiagnostic = diagnostics(readOnlyMutation, fileName)[0];
-  assert.equal(readOnlyDiagnostic.code, "Z0704");
-  assert.match(readOnlyDiagnostic.message, /read-only executor capture "counter" cannot be mutated/);
-
-  const overlappingUse = source.replace(
-    "await update;\n        counter.value",
-    "const observed = counter.value;\n        await update;\n        counter.value",
-  );
-  const overlapDiagnostic = diagnostics(overlappingUse, fileName)[0];
-  assert.equal(overlapDiagnostic.code, "Z0704");
-  assert.match(overlapDiagnostic.message, /while a child task mutably borrows it/);
-
-  const outCapture = source.replace("move values", "out values");
-  const outDiagnostic = diagnostics(outCapture, fileName)[0];
-  assert.equal(outDiagnostic.code, "Z0704");
-  assert.match(outDiagnostic.message, /`out` executor captures are not supported yet/);
-
-  const duplicateCapture = source.replace("in title, inout counter", "in title, inout counter, in counter");
-  const duplicateDiagnostic = diagnostics(duplicateCapture, fileName)[0];
-  assert.equal(duplicateDiagnostic.code, "Z0704");
-  assert.match(duplicateDiagnostic.message, /duplicate executor capture "counter"/);
-
-  const directUsing = source.replace(
-    "await on thread.main using (in title, inout counter): i32 {",
-    "await on thread.main using (in title) title.byteLength;",
-  );
-  const directDiagnostic = diagnostics(directUsing, fileName)[0];
-  assert.equal(directDiagnostic.code, "Z0710");
-  assert.match(directDiagnostic.message, /belongs to a multi-statement executor-placement block/);
-});
-
 test("diagnoses throwing synchronous direct placement before async lowering", () => {
   const source = `
     import { thread } from "std/thread";
     struct WorkError { code: i32; }
+    @thread(main)
     function inspect(value: i32): i32 throws WorkError { return value; }
+    async function load(): i32 throws WorkError {
+      return try await inspect(42);
+    }
     async function main(): i32 throws WorkError {
-      return try await on thread.main inspect(42);
+      return try await load();
     }
   `;
   const diagnostic = diagnostics(source, "direct-placed-sync-throw.zs")[0];
@@ -362,7 +272,8 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   const source = `
     import { thread } from "std/thread";
 
-    class Controller on thread.main {
+    @thread(main)
+    class Controller {
       readonly value: i32;
 
       function read(): i32 {
@@ -374,7 +285,8 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
       controller: Controller;
     }
 
-    function readModel(in model: WindowModel): i32 on thread.main {
+    @thread(main)
+    function readModel(in model: WindowModel): i32 {
       return model.controller.read();
     }
 
@@ -395,12 +307,12 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   const modelAffinity = analysis.semanticInfo.aggregateExecutorAffinities.get("WindowModel");
   assert.equal(modelAffinity, undefined);
 
-  const controllerOffset = source.indexOf("Controller on") + 1;
-  assert.match(hover(source, "executor-affinity.zs", controllerOffset)?.contents.value ?? "", /class Controller on thread\.main/);
+  const controllerOffset = source.indexOf("Controller {") + 1;
+  assert.match(hover(source, "executor-affinity.zs", controllerOffset)?.contents.value ?? "", /@thread\(main\) class Controller/);
   const modelTypeOffset = source.indexOf("WindowModel {") + 1;
   const modelTypeHover = hover(source, "executor-affinity.zs", modelTypeOffset)?.contents.value ?? "";
   assert.match(modelTypeHover, /struct WindowModel/);
-  assert.doesNotMatch(modelTypeHover, /on thread\.main/);
+  assert.doesNotMatch(modelTypeHover, /@thread\(main\)/);
   const controllerFieldOffset = source.indexOf("controller: Controller") + 1;
   const controllerFieldHover = hover(
     source,
@@ -410,7 +322,7 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   assert.match(controllerFieldHover, /transportable ARC handle/);
   assert.match(controllerFieldHover, /isolated Controller members still require thread\.main/);
   const functionOffset = source.indexOf("readModel") + 1;
-  assert.match(hover(source, "executor-affinity.zs", functionOffset)?.contents.value ?? "", /function readModel.*on thread\.main/);
+  assert.match(hover(source, "executor-affinity.zs", functionOffset)?.contents.value ?? "", /@thread\(main\) function readModel/);
   const bindingOffset = source.indexOf("model =") + 1;
   assert.doesNotMatch(
     hover(source, "executor-affinity.zs", bindingOffset)?.contents.value ?? "",
@@ -418,7 +330,7 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   );
 
   const offMain = source.replace(
-    "function readModel(in model: WindowModel): i32 on thread.main",
+    "@thread(main)\n    function readModel(in model: WindowModel): i32",
     "function readModel(in model: WindowModel): i32",
   );
   const diagnostic = diagnostics(offMain, "executor-affinity-off-main.zs")[0];
@@ -428,10 +340,169 @@ test("enforces declaration-header executor affinity and surfaces ARC handle tran
   const generated = compileToC(source, "executor-affinity.zs");
   assert.match(generated, /Z_Controller_read/);
 
-  const missingCapability = source.replace('import { thread } from "std/thread";', "");
-  const capabilityDiagnostic = diagnostics(missingCapability, "executor-affinity-missing-import.zs")[0];
-  assert.equal(capabilityDiagnostic.code, "Z0710");
-  assert.match(capabilityDiagnostic.message, /requires the thread\.main executor capability/);
+  // `@thread(main)` names a built-in thread, so it needs no `std/thread` import.
+  const withoutImport = source.replace('import { thread } from "std/thread";', "");
+  assert.deepEqual(diagnostics(withoutImport, "executor-affinity-without-import.zs"), []);
+});
+
+test("hops from a worker spawned inside a closure scheduled on thread.main", () => {
+  const directory = mkdtempSync("/tmp/z-scheduled-spawn-hop-");
+  try {
+    const program = resolve(directory, "main.zs");
+    writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-scheduled-spawn-hop.zs"), "utf8"));
+    const run = spawnSync(process.execPath, [cli, "run", program], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "persisted 17\n");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("checks `await f()` of a `@thread(main)` function as a hop that runs only the call on thread.main", () => {
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const hop = readFileSync(resolve(fixtures, "awaited-hop.zs"), "utf8");
+  // The worker evaluates `publish(seed)`'s argument and passes it into the
+  // function that runs the call on thread.main.
+  assert.match(compileToC(hop, "awaited-hop.zs"), /int32_t value___z_hop_\d+_0;/);
+  // Stage 0 still accepts the placed call spelling, which the native compiler
+  // no longer reads.
+  const placed = readFileSync(resolve(fixtures, "awaited-hop-placed.zs"), "utf8");
+  assert.deepEqual(diagnostics(placed, "awaited-hop-placed.zs"), []);
+  const directory = mkdtempSync("/tmp/z-awaited-hop-arguments-");
+  try {
+    // Arguments run on the caller in order: computed from values that never
+    // cross, hopping on their own, and passed by `in`, `inout`, `out`, and `move`.
+    const program = resolve(directory, "main.zs");
+    writeFileSync(program, readFileSync(resolve(fixtures, "thread-main-hop-arguments.zs"), "utf8"));
+    const run = spawnSync(process.execPath, [cli, "run", program], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "ordered 123\ndoubled 8\ncount 20\nfilled 3\ntotal 45\n");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+
+  const publish = "@thread(main)\nfunction publish(value: i32): i32 {\n  return value + 1;\n}\n";
+  const onMain = diagnostics(
+    `${publish}\n@thread(main)\nasync function main(): i32 {\n  return await publish(1);\n}\n`,
+    "awaited-hop-on-main.zs",
+  )[0];
+  assert.equal(onMain?.code, "Z0701");
+  assert.match(onMain?.message ?? "", /this call is already on thread\.main and cannot suspend; call it directly/);
+  const syncWorker = diagnostics(
+    `import { thread } from "std/thread";\n${publish}\n@thread(main)\nasync function main(): i32 {\n  const worker = thread.spawn((): i32 => publish(1));\n  return await worker;\n}\n`,
+    "awaited-hop-sync-worker.zs",
+  )[0];
+  assert.equal(syncWorker?.code, "Z0711");
+  assert.match(syncWorker?.message ?? "", /help: mark the caller `@thread\(main\)`, or make it `async` and `await` the call/);
+
+  // Member opt-out and closure attributes exist only in the native compiler.
+  const optOut = readFileSync(resolve(fixtures, "thread-member-opt-out.zs"), "utf8");
+  assert.match(
+    diagnostics(optOut, "thread-member-opt-out.zs")[0]?.message ?? "",
+    /`@thread\(any\)` on a field or method is supported only by the native compiler/,
+  );
+  assert.match(
+    diagnostics("@thread(main)\nfunction main(): i32 {\n  const f = @thread(main) (): i32 => 0;\n  return f();\n}\n", "closure.zs")[0]?.message ?? "",
+    /`@thread` on a closure is supported only by the native compiler/,
+  );
+});
+
+test("hops an awaited `@thread(main)` call from a relay that a worker awaits", () => {
+  // The fixture reads pthread_main_np, which only Apple platforms provide.
+  if (process.platform !== "darwin") return;
+  const directory = mkdtempSync("/tmp/z-thread-main-relay-hop-");
+  try {
+    // Unannotated async functions, a method, an `async scope` child, and a
+    // worker spawned by a worker each run their `@thread(main)` callee on
+    // thread.main; from thread.main the same relays call it in place.
+    const program = resolve(directory, "main.zs");
+    writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/thread-main-relay-hop.zs"), "utf8"));
+    const run = spawnSync(process.execPath, [cli, "run", program], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, "async 11\nsync 12\nnested 13\nmethod 14\nscope 15\ninner 16\nmain 17\n");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+
+  // A relay may itself be running on a worker, so its arguments cross
+  // threads as a worker's would.
+  const box = "class Box {\n  value: i32;\n  constructor(value: i32) {\n    this.value = value;\n  }\n}\n";
+  const read = "@thread(main)\nfunction read(box: Box): i32 {\n  return box.value;\n}\n";
+  assert.throws(
+    () => compileToC(
+      `${box}\n${read}\nasync function relay(): i32 {\n  return await read(new Box(7));\n}\n\nasync function main(): i32 {\n  return await relay();\n}\n`,
+      "thread-main-relay-hop-argument.zs",
+    ),
+    /an argument of type "Box" cannot cross to thread\.main/,
+  );
+});
+
+hostToolchainTest("wakes workers whose hops to thread.main complete while they register as the waiter", () => {
+  // A lost wake-up hangs a worker, and main with it; each run is short, so
+  // repeated runs make the race likely if it comes back.
+  const fileName = resolve(projectRoot, "tests/fixtures/thread-main-hop-stress.zs");
+  const artifact = compileToNative(readFileSync(fileName, "utf8"), fileName);
+  const directory = mkdtempSync("/tmp/z-thread-main-hop-stress-");
+  try {
+    const program = resolve(directory, "program.c");
+    writeFileSync(program, artifact.source);
+    const executable = resolve(directory, "program");
+    const frameworks = artifact.frameworks.flatMap((name) => ["-framework", name]);
+    const build = spawnSync("clang", [
+      "-x", "c", "-std=c11", "-O1", "-pthread", program, ...frameworks, "-o", executable,
+    ], { encoding: "utf8" });
+    assert.equal(build.status, 0, build.stderr);
+    for (let run = 0; run < 25; run += 1) {
+      const result = spawnSync(executable, { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+      assert.equal(result.status, 0, `run ${run}: ${result.signal ?? result.stderr}`);
+      assert.equal(result.stdout, "total 24000\n");
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 120_000);
+
+test("reads `@thread` attributes as declaration-header executor affinity", () => {
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const attributes = readFileSync(resolve(fixtures, "thread-attributes.zs"), "utf8");
+  // Stage 0 still reads the `on thread.*` suffix, which the native compiler
+  // no longer does, and compiles it to the same C.
+  const suffixes = readFileSync(resolve(fixtures, "thread-attributes-on-suffix.zs"), "utf8");
+  const analysis = analyzeSource(attributes, "thread-attributes.zs");
+  assert.deepEqual(analysis.semanticInfo.aggregateExecutorAffinities.get("Window"), {
+    executor: "main",
+    declared: true,
+    originType: "Window",
+    fieldPath: [],
+  });
+  // Closure names carry source offsets, which differ between the spellings.
+  const normalized = (source: string): string => compileToC(source, "thread-attributes.zs")
+    .replace(/(closure_call|inline_function)_\d+/g, "$1");
+  assert.equal(normalized(attributes), normalized(suffixes));
+
+  const offMain = attributes.replace("@thread(main)\nfunction rename", "function rename");
+  const diagnostic = diagnostics(offMain, "thread-attributes-off-main.zs")[0];
+  assert.equal(diagnostic.code, "Z0711");
+
+  const file = readFileSync(resolve(fixtures, "thread-attribute-file.zs"), "utf8");
+  assert.equal(
+    analyzeSource(file, "thread-attribute-file.zs").semanticInfo.aggregateExecutorAffinities.get("Window")?.executor,
+    "main",
+  );
+  // Without its opt-out, Size takes the file's main default, so the any-thread
+  // function cannot read it.
+  const unpinned = file.replace("@thread(any)\nstruct Size", "struct Size");
+  assert.equal(diagnostics(unpinned, "thread-attribute-file-unpinned.zs")[0]?.code, "Z0711");
+
+  for (const [source, expected] of attributeMisuse) {
+    assert.match(diagnostics(source, "attribute-misuse.zs")[0]?.message ?? "", expected, source);
+  }
+  // A C-only `@abi(c)` function and `@abi(c, name: ...)` are native only.
+  assert.match(
+    diagnostics("@abi(c)\nfunction f(): i32 { return 0; }\n", "abi-c-only.zs")[0]?.message ?? "",
+    /an `@abi\(c\)` function must also be `export`/,
+  );
+  assert.match(
+    diagnostics('@abi(c, name: "f")\nexport function g(): i32 { return 0; }\n', "abi-name.zs")[0]?.message ?? "",
+    /expected `\)` after the `@abi` argument/,
+  );
+  // `@if` is native only.
+  assert.match(
+    diagnostics('import { target } from "std/target";\n@if(target.macos)\nfunction f(): void {}\n', "if-attribute.zs")[0]?.message ?? "",
+    /expected an attribute name after `@`, found "if"/,
+  );
 });
 
 test("treats executor affinity contravariantly in trait method requirements", () => {
@@ -439,7 +510,8 @@ test("treats executor affinity contravariantly in trait method requirements", ()
     import { thread } from "std/thread";
 
     trait MainReadable {
-      function read(): i32 on thread.main;
+      @thread(main)
+      function read(): i32;
     }
 
     class Snapshot implements MainReadable {
@@ -463,7 +535,9 @@ test("treats executor affinity contravariantly in trait method requirements", ()
 
     class MainSnapshot implements Readable {
       readonly value: i32;
-      function read(): i32 on thread.main { return this.value; }
+
+      @thread(main)
+      function read(): i32 { return this.value; }
     }
 
     function main(): i32 { return 0; }
@@ -486,7 +560,8 @@ test("preserves executor affinity across Z module boundaries", () => {
     writeFileSync(ui, `
       import { thread } from "std/thread";
 
-      export class Controller on thread.main {
+      @thread(main)
+      export class Controller {
         readonly value: i32;
         function read(): i32 { return this.value; }
       }
@@ -495,7 +570,8 @@ test("preserves executor affinity across Z module boundaries", () => {
         controller: Controller;
       }
 
-      export function readModel(in model: WindowModel): i32 on thread.main {
+      @thread(main)
+      export function readModel(in model: WindowModel): i32 {
         return model.controller.read();
       }
     `);
@@ -511,11 +587,11 @@ test("preserves executor affinity across Z module boundaries", () => {
     const source = readFileSync(entry, "utf8");
     check(source, entry);
     const imported = source.indexOf("readModel(model)") + 1;
-    assert.match(hover(source, entry, imported)?.contents.value ?? "", /on thread\.main/);
+    assert.match(hover(source, entry, imported)?.contents.value ?? "", /@thread\(main\) (?:export )?function readModel/);
     const importedModel = source.indexOf("WindowModel") + 1;
     const importedModelHover = hover(source, entry, importedModel)?.contents.value ?? "";
     assert.match(importedModelHover, /struct WindowModel/);
-    assert.doesNotMatch(importedModelHover, /on thread\.main/);
+    assert.doesNotMatch(importedModelHover, /@thread\(main\)/);
 
     const offMain = source.replace(
       "function main(): i32",
@@ -610,7 +686,7 @@ hostToolchainTest("imports native executor affinity from Clang metadata and Z de
   const annotatedClassOffset = source.indexOf("ZAnnotatedMainObject") + 1;
   assert.match(
     hover(source, fileName, annotatedClassOffset)?.contents.value ?? "",
-    /Objective-C class ZAnnotatedMainObject on thread\.main/,
+    /@thread\(main\) Objective-C class ZAnnotatedMainObject/,
   );
   const declaredBindingOffset = source.indexOf("declared =") + 1;
   assert.match(
@@ -618,24 +694,17 @@ hostToolchainTest("imports native executor affinity from Clang metadata and Z de
     /executor-isolated to thread\.main/,
   );
   const refreshOffset = source.indexOf("refresh()") + 1;
-  assert.match(hover(source, fileName, refreshOffset)?.contents.value ?? "", /on thread\.main/);
+  assert.match(hover(source, fileName, refreshOffset)?.contents.value ?? "", /@thread\(main\) refresh\(\)/);
   const nativeFunctionOffset = source.indexOf("z_main_only") + 1;
-  assert.match(hover(source, fileName, nativeFunctionOffset)?.contents.value ?? "", /on thread\.main/);
+  assert.match(hover(source, fileName, nativeFunctionOffset)?.contents.value ?? "", /@thread\(main\) z_main_only\(/);
 
   const declarationFile = resolve(projectRoot, "tests/fixtures/executor-affinity.h.zd");
   const declarationSource = readFileSync(declarationFile, "utf8");
   const declaredTypeOffset = declarationSource.indexOf("ZDeclaredMainObject") + 1;
   assert.match(
     hover(declarationSource, declarationFile, declaredTypeOffset)?.contents.value ?? "",
-    /Objective-C class ZDeclaredMainObject on thread\.main/,
+    /@thread\(main\) type ZDeclaredMainObject: Objective-C class ZDeclaredMainObject/,
   );
-  const incompleteDeclaration = declarationSource.replace("thread.main;", "thread.ma;");
-  const declarationCompletionOffset = incompleteDeclaration.indexOf("thread.ma") + "thread.ma".length;
-  assert.ok(completions(
-    incompleteDeclaration,
-    declarationFile,
-    declarationCompletionOffset,
-  ).some((item) => item.label === "main"));
 
   const offMainCases = [
     {
@@ -702,17 +771,23 @@ test("places structured work onto main from a native worker without blocking mai
   }
 });
 
-test("borrows Z ARC identities captured by main-executor placement", () => {
+test("borrows Z ARC identities lent to a hop to thread.main", () => {
   const directory = mkdtempSync("/tmp/z-main-class-capture-");
   const fileName = resolve(directory, "main.zs");
   const source = `
     import { thread } from "std/thread";
     class Session { id: i32; }
-    async function main(): i32 {
+    @thread(main)
+    function readId(in session: Session): i32 {
+      return session.id;
+    }
+    async function observe(): i32 {
       const session = new Session({ id: 42 });
-      const observed = await on thread.main using (in session): i32 {
-        select session.id;
-      };
+      const observed = await readId(in session);
+      return observed;
+    }
+    async function main(): i32 {
+      const observed = await observe();
       return observed - 42;
     }
   `;
@@ -727,6 +802,50 @@ test("borrows Z ARC identities captured by main-executor placement", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+hostToolchainTest("hops `await` of main-only Objective-C class methods and C functions to thread.main", () => {
+  if (process.platform !== "darwin") return;
+  const fixtures = resolve(projectRoot, "tests/fixtures");
+  const fileName = resolve(fixtures, "foreign-awaited-hop.zs");
+  const artifact = compileToNative(readFileSync(fileName, "utf8"), fileName);
+  const directory = mkdtempSync("/tmp/z-foreign-hop-");
+  const program = resolve(directory, "program.m");
+  writeFileSync(program, artifact.source);
+  const executable = resolve(directory, "program");
+  const frameworks = [...new Set(["Foundation", ...artifact.frameworks])].flatMap((name) => ["-framework", name]);
+  const build = spawnSync("xcrun", [
+    "clang", "-fobjc-arc", "-x", "objective-c", program, resolve(fixtures, "executor-affinity.m"),
+    "-I", fixtures, ...frameworks, "-o", executable,
+  ], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  // executor-affinity.m answers -1000 from any main-only call reached off main.
+  assert.equal(spawnSync(executable, { encoding: "utf8", timeout: 30_000 }).status, 0);
+
+  const worker = (body: string): string => `import native from "executor-affinity.h";
+import { thread } from "std/thread";
+
+@thread(main)
+async function main(): i32 {
+  const worker = thread.spawn(async (): isize => {
+    ${body}
+  });
+  return (await worker) > 0 ? 0 : 1;
+}
+`;
+  // An Objective-C instance method hops as well, but no Objective-C object
+  // crosses a thread yet.
+  const instance = worker("const object = native.ZAnnotatedMethodObject.shared();\n    return await object.refresh();");
+  assert.throws(
+    () => compileToNative(instance, resolve(fixtures, "foreign-awaited-hop-instance.zs")),
+    /executor placement capture "object" of type "native\.ZAnnotatedMethodObject" is not transferable yet/,
+  );
+  // A hop cannot hand main-isolated identity back to the worker.
+  const shared = diagnostics(
+    worker("const object = await native.ZAnnotatedMainObject.shared();\n    return 1;"),
+    resolve(fixtures, "foreign-awaited-hop-shared.zs"),
+  )[0];
+  assert.equal(shared?.code, "Z0712");
+});
+
 hostToolchainTest("publishes owned worker results through borrowed Objective-C identity on main", () => {
   if (process.platform !== "darwin") return;
   const example = resolve(projectRoot, "examples/async/appkit-main-result.zs");
@@ -734,8 +853,9 @@ hostToolchainTest("publishes owned worker results through borrowed Objective-C i
   const artifact = compileToNative(source, example);
 
   assert.ok(artifact.frameworks.includes("AppKit"));
-  assert.ok(artifact.frameworks.includes("CoreFoundation"));
-  assert.match(artifact.source, /z_async_start___z_executor_main_\d+\(Z_AsyncExecutor \*executor, NSApplication \* value_app, const Z_String \* value_status\)/);
+  // `main` is already on thread.main, so it calls publishStatus directly and
+  // lends it the owned status without a copy.
+  assert.match(artifact.source, /_z_function_publishStatus\(frame->value_app, &\(frame->value_status\)\)/);
   assert.match(artifact.source, /frame->value_app = nil;/);
   assert.doesNotMatch(artifact.source, /z_string_copy_bytes\(frame->value_status, 0, \(frame->value_status\)\.length\)/);
 

@@ -3,14 +3,16 @@ import objc from "std/objc";
 import console from "std/console";
 import { thread } from "std/thread";
 
-class ChildHandler on thread.main implements native.ZRegistrationHandler {
+@thread(main)
+class ChildHandler implements native.ZRegistrationHandler {
   function receive(in owner: native.ZRegistrationOwner, value: i32): void
     as "registrationOwner:didReceiveValue:" {
     console.log(`received ${value}`);
   }
 }
 
-class ParentHandler on thread.main implements native.ZRegistrationHandler {
+@thread(main)
+class ParentHandler implements native.ZRegistrationHandler {
   function receive(in owner: native.ZRegistrationOwner, value: i32): void
     as "registrationOwner:didReceiveValue:" {
     const child = native.ZRegistrationOwner.alloc().init();
@@ -24,7 +26,8 @@ class ParentHandler on thread.main implements native.ZRegistrationHandler {
   }
 }
 
-class Factory on thread.main {
+@thread(main)
+class Factory {
   function install(in owner: native.ZRegistrationOwner): objc.Registration {
     const handler = new ParentHandler({});
     return objc.register({

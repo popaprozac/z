@@ -19,11 +19,12 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
+@thread(main)
 async function publish(
   value: String,
   shouldFail: boolean,
   entered: SyncSender<boolean>
-): String throws PublishError on thread.main {
+): String throws PublishError {
   if (shouldFail) {
     const staged = FrameResource({ message: move value });
     console.log("entered main segment");
@@ -37,14 +38,15 @@ async function publish(
   return value;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const { sender, receiver } = Channel<boolean>.bounded(1);
   const entered = sender.sync();
   const waiting = receiver.sync();
   const worker = thread.spawn(
     async move (): String throws PublishError => {
       const payload = duplicate("pending main request");
-      return try await on thread.main publish(move payload, true, entered);
+      return try await publish(move payload, true, entered);
     }
   );
   // The receive blocks, so it runs on its own thread: awaiting that thread

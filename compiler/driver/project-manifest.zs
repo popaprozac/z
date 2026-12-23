@@ -1,5 +1,7 @@
 import fs from "std/fs";
 import { TextBuffer } from "std/text";
+import { compilerHostPlatform } from "./host-platform.zs";
+import { runPkgConfig } from "./pkg-config.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -37,6 +39,17 @@ export struct NativeGeneratedCallAdapter {
   adapterExport: String;
 }
 
+// One platform's native requirements under `platforms` in `target` or
+// `library.native`; they join the common ones when building for it.
+export struct NativePlatformEntry {
+  platform: String;
+  includeDirectories: Array<String>;
+  linkDirectories: Array<String>;
+  linkLibraries: Array<String>;
+  linkFrameworks: Array<String>;
+  pkgConfig: Array<String> = Array<String>();
+}
+
 export struct NativeProjectConfig {
   manifestPath: Option<String>;
   directory: String;
@@ -68,6 +81,17 @@ export struct NativeProjectConfig {
   linkLibraries: Array<String>;
   linkFrameworks: Array<String>;
   hasSwiftTarget: boolean;
+  targetPlatforms: Array<NativePlatformEntry> = Array<NativePlatformEntry>();
+  libraryPlatforms: Array<NativePlatformEntry> = Array<NativePlatformEntry>();
+  targetPkgConfig: Array<String> = Array<String>();
+  libraryPkgConfig: Array<String> = Array<String>();
+  // Settings only pkg-config supplies; the library ones reach consumers.
+  defines: Array<String> = Array<String>();
+  libraryDefines: Array<String> = Array<String>();
+  runtimeSearchPaths: Array<String> = Array<String>();
+  libraryRuntimeSearchPaths: Array<String> = Array<String>();
+  pthread: boolean = false;
+  libraryPthread: boolean = false;
 }
 
 struct JsonCursor {
@@ -254,6 +278,10 @@ function parseLibraryNative(
       );
     } else if (key == "link") {
       try parseLibraryNativeLink(inout cursor, inout config);
+    } else if (key == "platforms") {
+      config.libraryPlatforms = try parsePlatforms(inout cursor, "library.native.platforms");
+    } else if (key == "pkgConfig") {
+      config.libraryPkgConfig = try parsePkgConfigPackages(inout cursor, "library.native.pkgConfig");
     } else {
       throw jsonError(
         cursor,
@@ -721,6 +749,150 @@ function parseLink(
   }
 }
 
+function parsePlatforms(
+  inout cursor: JsonCursor,
+  in field: String
+): Array<NativePlatformEntry> throws String {
+  let entries = Array<NativePlatformEntry>();
+  try expectByte(inout cursor, 123, `an object for ${field}`);
+  skipWhitespace(inout cursor);
+  if (
+    cursor.offset < cursor.source.byteLength
+    && cursor.source.byteAt(cursor.offset) == 125
+  ) {
+    cursor.offset = cursor.offset + 1;
+    return entries;
+  }
+  while (true) {
+    const platform = try parseJsonString(inout cursor);
+    try expectByte(inout cursor, 58, "\":\"");
+    if (platform != "macos" && platform != "linux" && platform != "windows") {
+      throw jsonError(
+        cursor,
+        `z.json ${field} contains unknown platform "${platform}"; use "macos", "linux", or "windows"`
+      );
+    }
+    for (const existing of entries) {
+      if (existing.platform == platform) {
+        throw jsonError(cursor, `z.json ${field} lists "${platform}" twice`);
+      }
+    }
+    let entry = NativePlatformEntry({
+      platform: copy platform,
+      includeDirectories: Array<String>(),
+      linkDirectories: Array<String>(),
+      linkLibraries: Array<String>(),
+      linkFrameworks: Array<String>(),
+    });
+    try parsePlatformEntry(inout cursor, inout entry, `${field}.${platform}`);
+    entries.push(entry);
+    skipWhitespace(inout cursor);
+    if (
+      cursor.offset < cursor.source.byteLength
+      && cursor.source.byteAt(cursor.offset) == 44
+    ) {
+      cursor.offset = cursor.offset + 1;
+      continue;
+    }
+    try expectByte(inout cursor, 125, "\"}\"");
+    break;
+  }
+  return entries;
+}
+
+function parsePlatformEntry(
+  inout cursor: JsonCursor,
+  inout entry: NativePlatformEntry,
+  in field: String
+): void throws String {
+  try expectByte(inout cursor, 123, `an object for ${field}`);
+  skipWhitespace(inout cursor);
+  if (
+    cursor.offset < cursor.source.byteLength
+    && cursor.source.byteAt(cursor.offset) == 125
+  ) {
+    cursor.offset = cursor.offset + 1;
+    return;
+  }
+  while (true) {
+    const key = try parseJsonString(inout cursor);
+    try expectByte(inout cursor, 58, "\":\"");
+    if (key == "includeDirectories") {
+      entry.includeDirectories = try parseStringArray(inout cursor, `${field}.includeDirectories`);
+    } else if (key == "link") {
+      try parsePlatformLink(inout cursor, inout entry, `${field}.link`);
+    } else if (key == "pkgConfig") {
+      entry.pkgConfig = try parsePkgConfigPackages(inout cursor, `${field}.pkgConfig`);
+    } else {
+      throw jsonError(cursor, `z.json ${field} contains unknown field "${key}"`);
+    }
+    skipWhitespace(inout cursor);
+    if (
+      cursor.offset < cursor.source.byteLength
+      && cursor.source.byteAt(cursor.offset) == 44
+    ) {
+      cursor.offset = cursor.offset + 1;
+      continue;
+    }
+    try expectByte(inout cursor, 125, "\"}\"");
+    return;
+  }
+}
+
+function parsePlatformLink(
+  inout cursor: JsonCursor,
+  inout entry: NativePlatformEntry,
+  in field: String
+): void throws String {
+  try expectByte(inout cursor, 123, `an object for ${field}`);
+  skipWhitespace(inout cursor);
+  if (
+    cursor.offset < cursor.source.byteLength
+    && cursor.source.byteAt(cursor.offset) == 125
+  ) {
+    cursor.offset = cursor.offset + 1;
+    return;
+  }
+  while (true) {
+    const key = try parseJsonString(inout cursor);
+    try expectByte(inout cursor, 58, "\":\"");
+    if (key == "directories") {
+      entry.linkDirectories = try parseStringArray(inout cursor, `${field}.directories`);
+    } else if (key == "libraries") {
+      entry.linkLibraries = try parseStringArray(inout cursor, `${field}.libraries`);
+    } else if (key == "frameworks") {
+      entry.linkFrameworks = try parseStringArray(inout cursor, `${field}.frameworks`);
+    } else {
+      throw jsonError(cursor, `z.json ${field} contains unknown field "${key}"`);
+    }
+    skipWhitespace(inout cursor);
+    if (
+      cursor.offset < cursor.source.byteLength
+      && cursor.source.byteAt(cursor.offset) == 44
+    ) {
+      cursor.offset = cursor.offset + 1;
+      continue;
+    }
+    try expectByte(inout cursor, 125, "\"}\"");
+    return;
+  }
+}
+
+// pkg-config package names follow the library-name rule, so none can be read
+// as an option or carry a space or quote.
+function parsePkgConfigPackages(
+  inout cursor: JsonCursor,
+  in field: String
+): Array<String> throws String {
+  let packages = try parseStringArray(inout cursor, field);
+  for (const packageName of packages) {
+    if (!validLibraryName(packageName)) {
+      throw jsonError(cursor, `z.json ${field} must contain pkg-config package names such as "gtk4"`);
+    }
+  }
+  return packages;
+}
+
 function parseRuntime(
   inout cursor: JsonCursor,
   inout config: NativeProjectConfig
@@ -806,6 +978,10 @@ function parseTarget(
       try parseRuntime(inout cursor, inout config);
     } else if (key == "link") {
       try parseLink(inout cursor, inout config);
+    } else if (key == "platforms") {
+      config.targetPlatforms = try parsePlatforms(inout cursor, "target.platforms");
+    } else if (key == "pkgConfig") {
+      config.targetPkgConfig = try parsePkgConfigPackages(inout cursor, "target.pkgConfig");
     } else if (key == "swift") {
       config.hasSwiftTarget = true;
       try skipJsonValue(inout cursor);
@@ -1233,15 +1409,230 @@ function appendPackageIdentity(
   }));
 }
 
+// The entries for the platform being built join the common requirements, so
+// only that platform's directories must exist here. Frameworks are Apple's, so
+// one listed for another platform, or listed in common for a build that is not
+// Apple's, is this manifest's error rather than the linker's.
+function applyPlatformEntries(
+  inout config: NativeProjectConfig,
+  in manifestPath: String,
+  in platform: String
+): void throws String {
+  const targetEntries = copy config.targetPlatforms;
+  for (const entry of targetEntries) {
+    try requireAppleFrameworks(entry, manifestPath, "target.platforms");
+    if (entry.platform != platform) continue;
+    const field = `target.platforms.${platform}`;
+    const includes = try resolveDirectories(entry.includeDirectories, config.directory, manifestPath,
+      `${field}.includeDirectories`);
+    appendUniqueStrings(inout config.includeDirectories, includes);
+    const linkDirectories = try resolveDirectories(entry.linkDirectories, config.directory, manifestPath,
+      `${field}.link.directories`);
+    appendUniqueStrings(inout config.linkDirectories, linkDirectories);
+    appendUniqueStrings(inout config.linkLibraries, entry.linkLibraries);
+    appendUniqueStrings(inout config.linkFrameworks, entry.linkFrameworks);
+  }
+  const libraryEntries = copy config.libraryPlatforms;
+  for (const entry of libraryEntries) {
+    try requireAppleFrameworks(entry, manifestPath, "library.native.platforms");
+    if (entry.platform != platform) continue;
+    const field = `library.native.platforms.${platform}`;
+    const includes = try resolveDirectories(entry.includeDirectories, config.directory, manifestPath,
+      `${field}.includeDirectories`);
+    appendUniqueStrings(inout config.libraryIncludeDirectories, includes);
+    const linkDirectories = try resolveDirectories(entry.linkDirectories, config.directory, manifestPath,
+      `${field}.link.directories`);
+    appendUniqueStrings(inout config.libraryLinkDirectories, linkDirectories);
+    appendUniqueStrings(inout config.libraryLinkLibraries, entry.linkLibraries);
+    appendUniqueStrings(inout config.libraryLinkFrameworks, entry.linkFrameworks);
+  }
+  if (platform == "macos") return;
+  if (config.linkFrameworks.length > 0) {
+    throw `${manifestPath}:1:1: error: z.json target.link.frameworks lists "${config.linkFrameworks[0]}", but frameworks exist only on Apple platforms and this build is for ${platform}; list it under target.platforms.macos.link.frameworks`;
+  }
+  if (config.libraryLinkFrameworks.length > 0) {
+    throw `${manifestPath}:1:1: error: z.json library.native.link.frameworks lists "${config.libraryLinkFrameworks[0]}", but frameworks exist only on Apple platforms and this build is for ${platform}; list it under library.native.platforms.macos.link.frameworks`;
+  }
+}
+
+// What pkg-config's flags for one manifest list's packages map to.
+struct PkgConfigFlags {
+  includeDirectories: Array<String> = Array<String>();
+  defines: Array<String> = Array<String>();
+  linkDirectories: Array<String> = Array<String>();
+  linkLibraries: Array<String> = Array<String>();
+  linkFrameworks: Array<String> = Array<String>();
+  runtimeSearchPaths: Array<String> = Array<String>();
+  pthread: boolean = false;
+}
+
+function appendUniqueString(inout target: Array<String>, in value: String): void {
+  if (!containsString(target, value)) target.push(copy value);
+}
+
+function hasComma(in text: String): boolean {
+  let index: usize = 0;
+  while (index < text.byteLength) {
+    if (text.byteAt(index) == 44) return true;
+    index = index + 1;
+  }
+  return false;
+}
+
+function hasPrefix(in text: String, in prefix: String): boolean {
+  if (text.byteLength < prefix.byteLength) return false;
+  return text.copyBytes(0, prefix.byteLength) == prefix;
+}
+
+// Maps one package's `--cflags` or `--libs` output onto Z's settings. Z takes
+// no raw flags: compiler tuning and warning flags in `--cflags` are skipped,
+// since Z chooses how it compiles C, and any other flag is an error.
+function appendPackageFlags(
+  inout flags: PkgConfigFlags,
+  in packageName: String,
+  compileFlags: boolean,
+  in field: String,
+  in manifestPath: String,
+  in platform: String
+): void throws String {
+  const context = `${manifestPath}:1:1: error: z.json ${field} lists "${packageName}"`;
+  let option = "--libs";
+  if (compileFlags) option = "--cflags";
+  const output = runPkgConfig(packageName, compileFlags);
+  if (output.status == 127) {
+    throw `${context}, but pkg-config could not be run; install it or set PKG_CONFIG to its path`;
+  }
+  if (output.status != 0) {
+    throw `${context}, but "pkg-config ${option} ${packageName}" exited with code ${output.status}`;
+  }
+  let index: usize = 0;
+  while (index < output.flags.length) {
+    const word = copy output.flags[index];
+    let kind = "";
+    let value = "";
+    index = index + 1;
+    if (
+      (word == "-I" || word == "-isystem" || word == "-D" || word == "-L" || word == "-l" || word == "-framework")
+      && index < output.flags.length
+    ) {
+      kind = copy word;
+      value = copy output.flags[index];
+      index = index + 1;
+    } else if (hasPrefix(word, "-isystem")) {
+      kind = "-isystem";
+      value = word.copyBytes(8, word.byteLength);
+    } else if (hasPrefix(word, "-I") || hasPrefix(word, "-D") || hasPrefix(word, "-L") || hasPrefix(word, "-l")) {
+      kind = word.copyBytes(0, 2);
+      value = word.copyBytes(2, word.byteLength);
+    } else if (hasPrefix(word, "-Wl,-framework,")) {
+      kind = "-framework";
+      value = word.copyBytes(15, word.byteLength);
+    } else if (hasPrefix(word, "-Wl,-rpath,") || hasPrefix(word, "-Wl,-rpath=")) {
+      kind = "-rpath";
+      value = word.copyBytes(11, word.byteLength);
+    } else if (word == "-pthread") {
+      flags.pthread = true;
+      continue;
+    } else if (
+      compileFlags
+      && !hasPrefix(word, "-Wl,")
+      && (hasPrefix(word, "-m") || hasPrefix(word, "-f") || hasPrefix(word, "-W"))
+    ) {
+      continue;
+    }
+    // A linker option list such as "-Wl,-rpath,/a,-rpath,/b" holds more than
+    // one setting; only single ones are mapped.
+    let accepted = value.byteLength > 0 && !((kind == "-framework" || kind == "-rpath") && hasComma(value));
+    if (accepted && (kind == "-I" || kind == "-isystem")) {
+      appendUniqueString(inout flags.includeDirectories, value);
+    } else if (accepted && kind == "-D") {
+      appendUniqueString(inout flags.defines, value);
+    } else if (accepted && kind == "-L") {
+      appendUniqueString(inout flags.linkDirectories, value);
+    } else if (accepted && kind == "-l" && validLibraryName(value)) {
+      appendUniqueString(inout flags.linkLibraries, value);
+    } else if (accepted && kind == "-framework" && platform == "macos" && validZIdentifier(value)) {
+      appendUniqueString(inout flags.linkFrameworks, value);
+    } else if (accepted && kind == "-rpath") {
+      appendUniqueString(inout flags.runtimeSearchPaths, value);
+    } else {
+      throw `${context}, but pkg-config gives it the flag "${word}", which Z does not accept`;
+    }
+  }
+}
+
+// The flags of a manifest list's packages and of the matching platform entry's.
+function pkgConfigFlags(
+  in packages: Array<String>,
+  in platforms: Array<NativePlatformEntry>,
+  in field: String,
+  in manifestPath: String,
+  in platform: String
+): PkgConfigFlags throws String {
+  let flags = PkgConfigFlags({});
+  for (const packageName of packages) {
+    try appendPackageFlags(inout flags, packageName, true, `${field}.pkgConfig`, manifestPath, platform);
+    try appendPackageFlags(inout flags, packageName, false, `${field}.pkgConfig`, manifestPath, platform);
+  }
+  for (const entry of platforms) {
+    if (entry.platform != platform) continue;
+    const entryField = `${field}.platforms.${platform}.pkgConfig`;
+    for (const packageName of entry.pkgConfig) {
+      try appendPackageFlags(inout flags, packageName, true, entryField, manifestPath, platform);
+      try appendPackageFlags(inout flags, packageName, false, entryField, manifestPath, platform);
+    }
+  }
+  return flags;
+}
+
+// pkg-config describes the libraries of the machine it runs on, so it runs
+// only when building for that machine.
+function applyPkgConfig(
+  inout config: NativeProjectConfig,
+  in manifestPath: String,
+  in platform: String
+): void throws String {
+  if (platform != compilerHostPlatform()) return;
+  const target = try pkgConfigFlags(config.targetPkgConfig, config.targetPlatforms, "target", manifestPath, platform);
+  appendUniqueStrings(inout config.includeDirectories, target.includeDirectories);
+  appendUniqueStrings(inout config.defines, target.defines);
+  appendUniqueStrings(inout config.linkDirectories, target.linkDirectories);
+  appendUniqueStrings(inout config.linkLibraries, target.linkLibraries);
+  appendUniqueStrings(inout config.linkFrameworks, target.linkFrameworks);
+  appendUniqueStrings(inout config.runtimeSearchPaths, target.runtimeSearchPaths);
+  if (target.pthread) config.pthread = true;
+  const library = try pkgConfigFlags(config.libraryPkgConfig, config.libraryPlatforms, "library.native", manifestPath, platform);
+  appendUniqueStrings(inout config.libraryIncludeDirectories, library.includeDirectories);
+  appendUniqueStrings(inout config.libraryDefines, library.defines);
+  appendUniqueStrings(inout config.libraryLinkDirectories, library.linkDirectories);
+  appendUniqueStrings(inout config.libraryLinkLibraries, library.linkLibraries);
+  appendUniqueStrings(inout config.libraryLinkFrameworks, library.linkFrameworks);
+  appendUniqueStrings(inout config.libraryRuntimeSearchPaths, library.runtimeSearchPaths);
+  if (library.pthread) config.libraryPthread = true;
+}
+
+function requireAppleFrameworks(
+  in entry: NativePlatformEntry,
+  in manifestPath: String,
+  in field: String
+): void throws String {
+  if (entry.platform == "macos") return;
+  if (entry.linkFrameworks.length > 0) {
+    throw `${manifestPath}:1:1: error: z.json ${field}.${entry.platform}.link.frameworks lists "${entry.linkFrameworks[0]}", but frameworks exist only on Apple platforms; list it under ${field}.macos.link.frameworks`;
+  }
+}
+
 function validateProjectConfigRecursive(
   inout config: NativeProjectConfig,
-  in ancestors: Array<String>
+  in ancestors: Array<String>,
+  in platform: String
 ): void throws String {
   let manifestPath = "";
   match (in config.manifestPath) {
     some(path) => manifestPath = copy path;
     none => return;
   }
+  try applyPlatformEntries(inout config, manifestPath, platform);
   config.includeDirectories = try resolveDirectories(
     config.includeDirectories,
     config.directory,
@@ -1266,6 +1657,7 @@ function validateProjectConfigRecursive(
     manifestPath,
     "library.native.link.directories"
   );
+  try applyPkgConfig(inout config, manifestPath, platform);
   let libraryLibraries = Array<String>();
   for (const library of config.libraryLinkLibraries) {
     if (!validLibraryName(library)) {
@@ -1422,7 +1814,7 @@ function validateProjectConfigRecursive(
     if (actualName != dependency.name) {
       throw `${manifestPath}:1:1: error: z.json dependency "${dependency.name}" points to package "${actualName}"`;
     }
-    try validateProjectConfigRecursive(inout dependencyConfig, active);
+    try validateProjectConfigRecursive(inout dependencyConfig, active, platform);
     for (const identity of dependencyConfig.packageIdentities) {
       appendPackageIdentity(inout config, identity);
     }
@@ -1442,6 +1834,11 @@ function validateProjectConfigRecursive(
     appendUniqueStrings(inout config.libraryLinkLibraries, dependencyLibraries);
     const dependencyFrameworks = copy dependencyConfig.libraryLinkFrameworks;
     appendUniqueStrings(inout config.libraryLinkFrameworks, dependencyFrameworks);
+    const dependencyDefines = copy dependencyConfig.libraryDefines;
+    appendUniqueStrings(inout config.libraryDefines, dependencyDefines);
+    const dependencySearchPaths = copy dependencyConfig.libraryRuntimeSearchPaths;
+    appendUniqueStrings(inout config.libraryRuntimeSearchPaths, dependencySearchPaths);
+    if (dependencyConfig.libraryPthread) config.libraryPthread = true;
   }
 
   const allLibraryIncludes = copy config.libraryIncludeDirectories;
@@ -1452,6 +1849,11 @@ function validateProjectConfigRecursive(
   appendUniqueStrings(inout config.linkLibraries, allLibraryLibraries);
   const allLibraryFrameworks = copy config.libraryLinkFrameworks;
   appendUniqueStrings(inout config.linkFrameworks, allLibraryFrameworks);
+  const allLibraryDefines = copy config.libraryDefines;
+  appendUniqueStrings(inout config.defines, allLibraryDefines);
+  const allLibrarySearchPaths = copy config.libraryRuntimeSearchPaths;
+  appendUniqueStrings(inout config.runtimeSearchPaths, allLibrarySearchPaths);
+  if (config.libraryPthread) config.pthread = true;
 
   let libraries = Array<String>();
   for (const library of config.linkLibraries) {
@@ -1520,10 +1922,10 @@ function validateProjectConfigRecursive(
     none => throw `${manifestPath}:1:1: error: z.json ${config.targetKind} target requires target.entry`;
   }
 
-  let platform = "";
+  let configuredPlatform = "";
   let minimumVersion = "";
   match (in config.platform) {
-    some(value) => platform = normalizedPlatform(value);
+    some(value) => configuredPlatform = normalizedPlatform(value);
     none => {}
   }
   match (in config.minimumVersion) {
@@ -1531,16 +1933,16 @@ function validateProjectConfigRecursive(
     none => {}
   }
   if (
-    (platform.byteLength == 0 && minimumVersion.byteLength > 0)
-    || (platform.byteLength > 0 && minimumVersion.byteLength == 0)
+    (configuredPlatform.byteLength == 0 && minimumVersion.byteLength > 0)
+    || (configuredPlatform.byteLength > 0 && minimumVersion.byteLength == 0)
   ) {
     throw `${manifestPath}:1:1: error: z.json target.platform and target.minimumVersion must be specified together`;
   }
   if (minimumVersion.byteLength > 0 && !validVersion(minimumVersion)) {
     throw `${manifestPath}:1:1: error: z.json target.minimumVersion must be a numeric version such as "13.0"`;
   }
-  if (platform.byteLength > 0) {
-    config.platform = Option.some(platform);
+  if (configuredPlatform.byteLength > 0) {
+    config.platform = Option.some(configuredPlatform);
   }
 }
 
@@ -1548,7 +1950,12 @@ function validateProjectConfig(
   inout config: NativeProjectConfig
 ): void throws String {
   const ancestors = Array<String>();
-  try validateProjectConfigRecursive(inout config, ancestors);
+  // Dependencies are built for the same platform as the project.
+  const platform = match (in config.platform) {
+    some(value) => normalizedPlatform(value);
+    none => compilerHostPlatform();
+  };
+  try validateProjectConfigRecursive(inout config, ancestors, platform);
 }
 
 function parseGeneratedModuleDeclaration(
@@ -2031,6 +2438,10 @@ export function appendProjectCompileArguments(
     arguments.push("-I");
     arguments.push(copy directory);
   }
+  for (const define of config.defines) {
+    arguments.push(`-D${define}`);
+  }
+  if (config.pthread) arguments.push("-pthread");
   match (in config.platform) {
     some(platform) => {
       if (platform != "macos") {
@@ -2064,5 +2475,11 @@ export function appendProjectCompilerArguments(
   for (const framework of config.linkFrameworks) {
     arguments.push("-framework");
     arguments.push(copy framework);
+  }
+  // Windows has no runtime search path; its loader looks beside the program.
+  if (compilerHostPlatform() != "windows") {
+    for (const directory of config.runtimeSearchPaths) {
+      arguments.push(`-Wl,-rpath,${directory}`);
+    }
   }
 }

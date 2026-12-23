@@ -5,9 +5,12 @@
   "patterns": [
     { "include": "#rawNativeBodies" },
     { "include": "#comments" },
+    { "include": "#attributes" },
     { "include": "#foreignDeclarations" },
     { "include": "#strings" },
     { "include": "#imports" },
+    { "include": "#parameterLists" },
+    { "include": "#literals" },
     { "include": "#declarations" },
     { "include": "#typeAnnotations" },
     { "include": "#matchPatterns" },
@@ -69,7 +72,128 @@
           { "include": "#operators" },
           { "include": "#numbers" }
         ]
+      }, {
+        "name": "meta.embedded.raw.c.z",
+        "begin": "(@)(raw)\\s*(\\()\\s*(c)\\s*(\\))",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        },
+        "end": "(?<=\\})",
+        "patterns": [
+          { "include": "#rawCBody" },
+          { "include": "#comments" },
+          { "include": "#attributes" },
+          { "include": "#strings" },
+          { "include": "#declarations" },
+          { "include": "#types" },
+          { "include": "#keywords" },
+          { "include": "#operators" },
+          { "include": "#numbers" }
+        ]
+      }, {
+        "name": "meta.embedded.raw.cpp.z",
+        "begin": "(@)(raw)\\s*(\\()\\s*(cpp)\\s*(\\))",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        },
+        "end": "(?<=\\})",
+        "patterns": [
+          { "include": "#rawCppBody" },
+          { "include": "#comments" },
+          { "include": "#attributes" },
+          { "include": "#strings" },
+          { "include": "#declarations" },
+          { "include": "#types" },
+          { "include": "#keywords" },
+          { "include": "#operators" },
+          { "include": "#numbers" }
+        ]
+      }, {
+        "name": "meta.embedded.raw.objc.z",
+        "begin": "(@)(raw)\\s*(\\()\\s*(objc)\\s*(\\))",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        },
+        "end": "(?<=\\})",
+        "patterns": [
+          { "include": "#rawObjCBody" },
+          { "include": "#comments" },
+          { "include": "#attributes" },
+          { "include": "#strings" },
+          { "include": "#declarations" },
+          { "include": "#types" },
+          { "include": "#keywords" },
+          { "include": "#operators" },
+          { "include": "#numbers" }
+        ]
+      }],
+      "comment": "`@raw(c)` makes the next function body, the first `{` after its signature, native source."
+    },
+    "attributes": {
+      "patterns": [{
+        "name": "meta.attribute.z",
+        "match": "(@)(thread)\\s*(\\()\\s*(main|any)\\s*(\\))",
+        "captures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "variable.other.property.z" },
+          "5": { "name": "punctuation.section.parens.end.z" }
+        }
+      }, {
+        "name": "meta.attribute.z",
+        "match": "(@)(abi)\\s*(\\()\\s*(c)\\s*(?:(,)\\s*(name)\\s*(:)\\s*(\"[A-Za-z_][A-Za-z0-9_]*\")\\s*)?(\\))",
+        "captures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" },
+          "4": { "name": "support.language.native.z" },
+          "5": { "name": "punctuation.separator.comma.z" },
+          "6": { "name": "variable.parameter.label.z" },
+          "7": { "name": "punctuation.separator.key-value.z" },
+          "8": { "name": "string.quoted.double.z" },
+          "9": { "name": "punctuation.section.parens.end.z" }
+        }
+      }, {
+        "name": "meta.attribute.z",
+        "begin": "(@)(if)\\s*(\\()",
+        "beginCaptures": {
+          "1": { "name": "punctuation.definition.attribute.z" },
+          "2": { "name": "storage.modifier.attribute.z" },
+          "3": { "name": "punctuation.section.parens.begin.z" }
+        },
+        "end": "(\\))",
+        "endCaptures": {
+          "1": { "name": "punctuation.section.parens.end.z" }
+        },
+        "patterns": [{ "include": "#attributeCondition" }],
+        "comment": "`@if(...)`: a compile-time condition over target facts."
       }]
+    },
+    "attributeCondition": {
+      "patterns": [{
+        "begin": "(\\()",
+        "beginCaptures": {
+          "1": { "name": "punctuation.section.parens.begin.z" }
+        },
+        "end": "(\\))",
+        "endCaptures": {
+          "1": { "name": "punctuation.section.parens.end.z" }
+        },
+        "patterns": [{ "include": "#attributeCondition" }]
+      }, { "include": "#comments" }, { "include": "#constants" }, { "include": "#operators" }]
     },
     "rawCBody": {
       "name": "meta.embedded.block.c.z",
@@ -302,7 +426,7 @@
         }
       }, {
         "name": "meta.declaration.parameter.literal-discriminant.z",
-        "match": "([A-Za-z_][A-Za-z0-9_]*)\\s*(:)\\s*([A-Za-z_][A-Za-z0-9_]*)(?=\\s*[,\\)])",
+        "match": "([A-Za-z_][A-Za-z0-9_]*)\\s*(:)\\s*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?=\\s*[,\\)])",
         "captures": {
           "1": { "name": "variable.parameter.z" },
           "2": { "name": "punctuation.separator.type.z" },
@@ -498,7 +622,8 @@
           "endCaptures": {
             "0": { "name": "punctuation.definition.template-expression.end.z" }
           },
-          "patterns": [{ "include": "$self" }]
+          "contentName": "meta.embedded.line.z",
+          "patterns": [{ "include": "$self" }, { "include": "#blocks" }]
         }, {
           "name": "constant.character.escape.z",
           "match": "\\\\[nrt\\\\`$]"
@@ -580,6 +705,108 @@
         }
       ]
     },
+    "parameterLists": {
+      "comment": "A function, constructor or closure signature's parameters, up to the matching `)`. Closures are recognized by `=>` after their `)` on the same line.",
+      "patterns": [
+        {
+          "begin": "\\b(function)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(<[^()]*>)?\\s*(\\()",
+          "beginCaptures": {
+            "1": { "name": "storage.type.function.z" },
+            "2": { "name": "entity.name.function.z" },
+            "3": { "patterns": [{ "include": "$self" }] },
+            "4": { "name": "punctuation.definition.parameters.begin.z" }
+          },
+          "end": "\\)",
+          "endCaptures": { "0": { "name": "punctuation.definition.parameters.end.z" } },
+          "patterns": [{ "include": "#parameters" }]
+        },
+        {
+          "begin": "\\b(constructor)\\s*(\\()",
+          "beginCaptures": {
+            "1": { "name": "entity.name.function.constructor.z" },
+            "2": { "name": "punctuation.definition.parameters.begin.z" }
+          },
+          "end": "\\)",
+          "endCaptures": { "0": { "name": "punctuation.definition.parameters.end.z" } },
+          "patterns": [{ "include": "#parameters" }]
+        },
+        {
+          "begin": "(?<![A-Za-z0-9_])\\((?=[^()]*\\)\\s*(?:(?::|throws\\b)[^=]*)?=>)",
+          "beginCaptures": { "0": { "name": "punctuation.definition.parameters.begin.z" } },
+          "end": "\\)",
+          "endCaptures": { "0": { "name": "punctuation.definition.parameters.end.z" } },
+          "patterns": [{ "include": "#parameters" }]
+        }
+      ]
+    },
+    "parameters": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#attributes" },
+        { "include": "#strings" },
+        { "include": "#parameterLists" },
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "patterns": [{ "include": "#parameters" }]
+        },
+        { "include": "#literals" },
+        { "include": "#foreignDeclarations" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\s*)(:)(\\s*)((?:[A-Za-z_][A-Za-z0-9_]*\\.)*)([A-Z][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "variable.parameter.z" },
+            "3": { "name": "punctuation.separator.type-annotation.z" },
+            "5": { "name": "entity.name.namespace.z" },
+            "6": { "name": "entity.name.type.z" }
+          }
+        },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?!:)",
+          "captures": {
+            "1": { "name": "variable.parameter.z" },
+            "2": { "name": "punctuation.separator.type-annotation.z" }
+          }
+        },
+        { "include": "#types" },
+        {
+          "comment": "An untyped closure parameter.",
+          "name": "variable.parameter.z",
+          "match": "(?<=[(,]|[(,]\\s)(?!this\\b)[a-z_][A-Za-z0-9_]*(?=\\s*[,)])"
+        },
+        { "include": "$self" }
+      ]
+    },
+    "literals": {
+      "comment": "A struct or object literal: a `{` after `(`, `[`, `,` or `=`. Each `name:` after its `{` or a `,` is a key; values are expressions.",
+      "patterns": [{
+        "name": "meta.literal.struct.z",
+        "begin": "(?:(?<=[(\\[,])|(?<=[^=!<>]=))\\s*(\\{)",
+        "beginCaptures": { "1": { "name": "punctuation.definition.block.begin.z" } },
+        "end": "\\}",
+        "endCaptures": { "0": { "name": "punctuation.definition.block.end.z" } },
+        "patterns": [
+          { "include": "#comments" },
+          {
+            "match": "(?:(?<=[{,])|^)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?!:)",
+            "captures": {
+              "1": { "name": "variable.other.property.z" },
+              "2": { "name": "punctuation.separator.key-value.z" }
+            }
+          },
+          { "include": "$self" },
+          { "include": "#blocks" }
+        ]
+      }]
+    },
+    "blocks": {
+      "comment": "Balances braces inside a literal, such as a closure body in a value.",
+      "patterns": [{
+        "begin": "\\{",
+        "end": "\\}",
+        "patterns": [{ "include": "$self" }, { "include": "#blocks" }]
+      }]
+    },
     "typeAnnotations": {
       "patterns": [{
         "name": "meta.type.annotation.qualified.z",
@@ -598,7 +825,7 @@
         "match": "(?<![A-Za-z0-9_])_(?=\\s*=>)"
       }, {
         "name": "constant.language.enum-member.z",
-        "match": "\\b(?!move\\b)[A-Za-z_][A-Za-z0-9_]*(?=\\s*(?:\\([^)]*\\))?\\s*=>)"
+        "match": "(?<!:)(?<!:\\s)\\b(?!move\\b)[A-Za-z_][A-Za-z0-9_]*(?=\\s*(?:\\([^()]*\\))?\\s*=>)"
       }]
     },
     "executorPaths": {
@@ -622,6 +849,15 @@
       "patterns": [{
         "name": "storage.modifier.override.z",
         "match": "\\boverride(?=\\s+(?:function|async|static)\\b)"
+      }, {
+        "name": "storage.modifier.overload.z",
+        "match": "\\boverload(?=\\s+(?:function|constructor|override|static|async|inline|cold)\\b)"
+      }, {
+        "name": "storage.modifier.placement.z",
+        "match": "\\b(?:inline|cold)(?=\\s+function\\b)"
+      }, {
+        "name": "keyword.control.dispatch.z",
+        "match": "\\bdispatch(?=\\s+while\\b)"
       }, {
         "name": "keyword.control.inheritance.z",
         "match": "\\bextends(?=\\s+[A-Za-z_][A-Za-z0-9_]*(?:\\.|\\s|$))"
@@ -655,7 +891,7 @@
         "match": "\\bmove(?=\\s+this\\b)"
       }, {
         "name": "keyword.control.concurrent.z",
-        "match": "\\btask(?=\\s+(?:on\\b|[A-Za-z_][A-Za-z0-9_]*))"
+        "match": "\\btask(?=\\s+[A-Za-z_][A-Za-z0-9_]*)"
       }, {
         "name": "keyword.control.concurrent.capture.z",
         "match": "\\busing(?=\\s*\\()"
@@ -672,7 +908,7 @@
         "match": "\\bmove(?=\\s*\\([^)]*\\)\\s*(?:(?::|throws\\b)[^=]*)?=>)"
       }, {
         "name": "keyword.control.z",
-        "match": "\\b(?:return|throws|throw|select|yield|try|attempt|match|if|else|while|for|of|break|continue|async|await|on|scope|deinit|constructor|unsafe|raw|in|out|inout|view|weak|new|as|implements|module|type)\\b"
+        "match": "\\b(?:return|throws|throw|select|yield|try|attempt|match|if|else|while|for|of|break|continue|async|await|scope|deinit|constructor|unsafe|raw|in|out|inout|view|weak|new|as|implements|module|type)\\b"
       }, {
         "name": "storage.modifier.visibility.z",
         "match": "\\b(?:private|internal|public)\\b"
@@ -713,6 +949,7 @@
       "patterns": [
         { "name": "keyword.operator.instanceof.z", "match": "\\binstanceof\\b" },
         { "name": "keyword.operator.arrow.z", "match": "=>" },
+        { "name": "keyword.operator.nullish-fallback.z", "match": "\\?\\?" },
         { "name": "keyword.operator.optional-chaining.z", "match": "\\?\\." },
         { "name": "keyword.operator.spread.z", "match": "\\.\\.\\." },
         { "name": "keyword.operator.z", "match": "(?:==|!=|<=|>=|<<|>>|&&|\\|\\||[=!<>+\\-*/%&|^~])" }

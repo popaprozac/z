@@ -20,7 +20,7 @@ function main(): i32 {
     measure: (in text: String) => text.byteLength,
   });
   const moved = Holder({
-    label: move () => word,
+    label: move () => copy word,
     step: move (value: i32) => value + base,
     handler: move (value: i32) => value + base,
     measure: (in text: String): usize => { return text.byteLength + 1; },
@@ -57,7 +57,7 @@ function main(): i32 {
   console.log(`${make()} ${nestedMake()} ${press(widget)} ${widget.title}`);
 
   // The same inside the payload literal of an enum another module declares.
-  const button = Item.button({ label: move () => title, count: 2 });
+  const button = Item.button({ label: move () => copy title, count: 2 });
   const defaulted = Item.button({ label: () => "xy" });
   console.log(`${size(in button)} ${size(in defaulted)}`);
 

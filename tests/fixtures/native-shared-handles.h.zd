@@ -1,0 +1,23 @@
+declare module "native-shared-handles.h" {
+  export type ZSharedObject {
+    share z_shared_ref;
+    sink z_shared_ref_sink;
+    deinit z_shared_unref;
+  }
+  export function z_shared_new_floating(value: _): _ {
+    borrowed;
+  }
+  export function z_shared_new_full(value: _): _ {
+    owned;
+  }
+  export function z_shared_keep(value: _): _ {
+    borrowed;
+  }
+  export function z_shared_find(value: _): _ | null {
+    borrowed;
+  }
+  export function z_shared_drop_kept(): _;
+  export function z_shared_value(in object: _): _;
+  export function z_shared_references(in object: _): _;
+  export function z_shared_live_count(): _;
+}

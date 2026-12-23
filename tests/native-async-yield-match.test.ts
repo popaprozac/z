@@ -96,7 +96,8 @@ test("runs a direct timer await in a main-affine main frame", () => {
     const input = resolve(directory, "main.zs");
     const source = `import { delay as pause } from "std/time";
 import { thread } from "std/thread";
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   if (true) { await pause(1); }
   return 0;
 }`;

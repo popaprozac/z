@@ -23,21 +23,29 @@ const source = `
   }
   function next(inout calls: i32): usize { calls = calls + 1; return 0; }
   function first(values: Slice<i32>): i32 { return values[0]; }
-  export c function checkedRead(index: usize): i32 {
+
+  @abi(c)
+  export function checkedRead(index: usize): i32 {
     const values = Array<i32>(7, 11);
     return values[index];
   }
-  export c function checkedView(index: usize): i32 {
+
+  @abi(c)
+  export function checkedView(index: usize): i32 {
     const row = Row({ values: Array<i32>(7, 11) });
     const values = view row.values;
     return values[index];
   }
-  export c function checkedWrite(index: usize): i32 {
+
+  @abi(c)
+  export function checkedWrite(index: usize): i32 {
     let row = Row({ values: Array<i32>(7, 11) });
     row.values[index] = 19;
     return row.values[index];
   }
-  export c function checkedEmpty(index: usize): i32 {
+
+  @abi(c)
+  export function checkedEmpty(index: usize): i32 {
     const values = Array<i32>();
     return values[index];
   }

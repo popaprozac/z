@@ -6,17 +6,20 @@ struct CallError {
   code: i32;
 }
 
+@thread(main)
 function double(value: i32): i32 {
   return value * 2;
 }
 
+@thread(main)
 async function check(value: i32): i32 throws CallError {
   await delay(1);
   if (value < 0) throw CallError({ code: -value });
   return value;
 }
 
-async function publish(steps: i32): i32 on thread.main {
+@thread(main)
+async function publish(steps: i32): i32 {
   let done = 0;
   while (done < steps) {
     done = done + 1;
@@ -28,7 +31,7 @@ async function publish(steps: i32): i32 on thread.main {
 
 async function relay(value: i32): i32 {
   await delay(1);
-  const doubled = await on thread.main double(value);
+  const doubled = await double(value);
   return doubled;
 }
 
@@ -37,9 +40,9 @@ async function main(): i32 {
   console.log(`relay on main ${viaMain}`);
   const worker = thread.spawn(async (): i32 throws CallError => {
     await delay(1);
-    const doubled = await on thread.main double(21);
-    const checked = try await on thread.main check(doubled);
-    const published = await on thread.main publish(2);
+    const doubled = await double(21);
+    const checked = try await check(doubled);
+    const published = await publish(2);
     const relayed = await relay(1);
     return checked + published + relayed;
   });

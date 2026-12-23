@@ -1,7 +1,7 @@
 import { thread } from "std/thread";
 
 type AsyncText =
-  async () => String on thread.any;
+  @thread(any) async () => String;
 
 async function main(): i32 {
   const source: String = `forty-two`;

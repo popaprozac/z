@@ -225,6 +225,33 @@ closes.
 This advanced form is especially useful for native callbacks. Ordinary lexical
 child work should prefer unnamed `async scope` and the `task` keyword.
 
+In the native compiler, `new TaskScope()` also works outside an async function,
+for example in the constructor of an object that owns the scope for its whole
+life. Such a scope runs its operations on the thread that created it:
+
+```z
+@thread(main)
+class App {
+  tasks: TaskScope;
+  constructor() { this.tasks = new TaskScope(); }
+}
+
+@thread(main)
+function spawnIn(tasks: TaskScope, work: @thread(main) async () => void): void {
+  tasks.schedule(thread.main, async move (): void => await work());
+}
+```
+
+An operation scheduled from main may capture a main-isolated value or a
+function value typed `@thread(main)`. A `schedule` call may stand alone as a
+statement: discarding its `TaskControl` never cancels the operation.
+
+Dropping the last reference to a scope that was not closed cancels it. Every
+accepted operation is cancelled, and the thread that dropped the scope waits
+for them to finish, so releasing the `App` above at quit also ends its work.
+Dropped by one of its own operations or from another thread, the scope cancels
+its operations without waiting; they unwind where they run.
+
 :::note[Cost model]
 Suspending async functions use owned task frames. Directly completed operations
 can finish without suspension; live locals that cross an await reside in the
@@ -260,7 +287,7 @@ Borrowing, wildcard cleanup, early returns, and loop exits preserve ownership;
 the arm's payload is released before the next suspension. A native function
 that awaits calls, tasks, timers, or scopes runs in the general frame, which
 also binds object patterns whose source suspends.
-Borrowed parameters, method/placed awaits, nested
+Borrowed parameters, method awaits, hops to `@thread(main)` callees, nested
 awaited expressions, other foreign storage, and nested source-local declarations
 remain separate composition work. These are implementation boundaries, not
 new ownership rules. A successful `check` alone is not proof that an advanced

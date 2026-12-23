@@ -10,6 +10,7 @@ import {
   inferredTypeSymbolLocation,
   rebaseTypeName,
   semanticTypeIdentity,
+  sourceTypeDisplayName,
   symbolIsZTrait,
   transparentTypeName,
   typeSymbolLocation,
@@ -158,7 +159,7 @@ function typeIsThreadShareableInner(
         );
       }
       if (
-        (generic.base == "Sender" || generic.base == "SyncSender")
+        (generic.base == "Sender" || generic.base == "SyncSender" || generic.base == "OneshotSender")
         && generic.arguments.length == 1
       ) {
         // Sender identity is shared, while each message is transferred into
@@ -319,7 +320,7 @@ function typeIsThreadTransferableInner(
         return typeIsThreadShareable(modules, moduleIndex, generic.arguments[0]);
       }
       if (
-        (generic.base == "Sender" || generic.base == "SyncSender")
+        (generic.base == "Sender" || generic.base == "SyncSender" || generic.base == "OneshotSender")
         && generic.arguments.length == 1
       ) return typeIsThreadTransferableInner(
         modules,
@@ -465,7 +466,7 @@ export function typeIsThreadTransferable(
 
 // Whether a value of this type certainly cannot move to another thread: its
 // storage holds a custom deinit of unknown thread affinity, a callable not
-// `on thread.any`, or a class that is not shareable for a reason this can
+// `@thread(any)`, or a class that is not shareable for a reason this can
 // name (such a deinit, a mutable field, an `inout` method). Types this cannot
 // classify (foreign types,
 // standard handles under any import name) answer false: other checks and
@@ -490,7 +491,7 @@ export function typeHoldsThreadBoundStorage(
     none => {}
   }
   // A callable carries captures whose thread it does not state, unless it is
-  // `on thread.any`, as in Stage 0.
+  // `@thread(any)`, as in Stage 0.
   match (nativeFunctionSignature(actual)) {
     some(callable) => return callable.threadContract != "thread.any";
     none => {}
@@ -568,6 +569,7 @@ export function substituteGenericType(
   match (nativeFunctionSignature(name)) {
     some(signature) => {
       let output = TextBuffer();
+      if (signature.asynchronous) output.append("async ");
       output.append("(");
       let index: usize = 0;
       while (index < signature.parameterTypes.length) {
@@ -774,6 +776,8 @@ function typeHasCleanupInner(
         || generic.base == "Map"
         || generic.base == "Set"
         || generic.base == "Task"
+        || generic.base == "Generator"
+        || generic.base == "AsyncGenerator"
         || generic.base == "OnceLifetime"
         || generic.base == "Weak"
         || generic.base == "Mutex"
@@ -781,7 +785,9 @@ function typeHasCleanupInner(
         || generic.base == "Receiver"
         || generic.base == "SyncSender"
         || generic.base == "SyncReceiver"
+        || generic.base == "OneshotSender"
         || generic.base == "Channel.Endpoints"
+        || generic.base == "Channel.OneshotEndpoints"
       ) {
         return true;
       }
@@ -947,7 +953,7 @@ export function typeIsNativeFormattable(
         generic.base == "Map" || generic.base == "Set" || generic.base == "Task"
         || generic.base == "Weak" || generic.base == "Mutex" || generic.base == "Once"
         || generic.base == "OnceLifetime" || generic.base == "Sender" || generic.base == "Receiver"
-        || generic.base == "SyncSender" || generic.base == "SyncReceiver"
+        || generic.base == "SyncSender" || generic.base == "SyncReceiver" || generic.base == "OneshotSender"
         || generic.base == "Generator" || generic.base == "AsyncGenerator"
       ) return false;
       for (const argument of generic.arguments) {
@@ -1185,7 +1191,7 @@ export function typeHoldsUntransferableEndpoint(
   let arguments = Array<String>();
   match (genericTypeShape(actual)) {
     some(generic) => {
-      if (generic.base == "Sender" || generic.base == "SyncSender"
+      if (generic.base == "Sender" || generic.base == "SyncSender" || generic.base == "OneshotSender"
         || generic.base == "Receiver" || generic.base == "SyncReceiver") {
         return !typeIsThreadTransferable(modules, moduleIndex, actual);
       }
@@ -1255,12 +1261,85 @@ export function typeIsNativeObjCReference(
   };
 }
 
+// Why `usize.addressOf` cannot read a value of this type, or "" when it can:
+// a non-null C handle (an opaque or pointer typedef, a CF type, or an owned
+// `.zd` resource) or an Objective-C object. Z storage addresses stay hidden.
+export function nativeHandleAddressProblem(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): String {
+  let actual = transparentTypeName(modules, moduleIndex, typeName);
+  if (stringStartsWith(actual, "view ")) {
+    const target = actual.copyBytes(5, actual.byteLength);
+    actual = transparentTypeName(modules, moduleIndex, target);
+  }
+  const displayed = sourceTypeDisplayName(modules, moduleIndex, typeName);
+  let nullableTarget = nullableTargetType(actual);
+  match (genericTypeShape(actual)) {
+    some(generic) => {
+      if (generic.base == "Option" && generic.arguments.length == 1) nullableTarget = copy generic.arguments[0];
+    }
+    none => {}
+  }
+  if (nullableTarget.byteLength > 0 && typeIsNativePointer(modules, moduleIndex, nullableTarget)) {
+    return `usize.addressOf requires a non-null handle, found ${displayed}; narrow it first`;
+  }
+  if (nullableTarget.byteLength == 0 && typeIsNativePointer(modules, moduleIndex, actual)) return "";
+  const expected = "usize.addressOf requires an imported native handle or Objective-C object";
+  match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => {
+      match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+        some(signature) => {
+          if (signature.foreignKind.byteLength > 0) return `${expected}; ${displayed} is not a native pointer`;
+        }
+        none => {}
+      }
+    }
+    none => {}
+  }
+  return `${expected}; ${displayed} is a Z value, and Z does not expose the address of its storage`;
+}
+
+function typeIsNativePointer(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  if (typeIsNativeObjCReference(modules, moduleIndex, typeName)) return true;
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignKind == "handle";
+      none => false;
+    }
+    none => false;
+  };
+}
+
+// A foreign handle whose .zd type declares `share`: a reference-counted
+// identity that ordinary use shares by taking another reference, as an
+// Objective-C object does.
+export function typeIsSharedForeignHandle(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  let actual = transparentTypeName(modules, moduleIndex, typeName);
+  const nullableTarget = nullableTargetType(actual);
+  if (nullableTarget.byteLength > 0) actual = nullableTarget;
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignKind == "handle"
+        && signature.foreignResourceShare.byteLength > 0;
+      none => false;
+    }
+    none => false;
+  };
+}
+
 export function typeMovesOnOwnedUse(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in typeName: String
 ): boolean {
-  if (typeIsNativeObjCReference(modules, moduleIndex, typeName)) return false;
+  if (
+    typeIsNativeObjCReference(modules, moduleIndex, typeName)
+    || typeIsSharedForeignHandle(modules, moduleIndex, typeName)
+  ) return false;
   let managedType = typeName.copyBytes(0, typeName.byteLength);
   const nullableTarget = nullableTargetType(typeName);
   if (nullableTarget.byteLength > 0) {
@@ -1282,6 +1361,7 @@ export function typeMovesOnOwnedUse(
     stringStartsWith(managedType, "Weak<")
     || stringStartsWith(transparentManagedType, "Sender<")
     || stringStartsWith(transparentManagedType, "SyncSender<")
+    || stringStartsWith(transparentManagedType, "OneshotSender<")
     || stringStartsWith(transparentManagedType, "__z_native_function:")
   ) return false;
   if (typeIsClassSymbol(modules, moduleIndex, managedType)) return false;
@@ -1290,9 +1370,10 @@ export function typeMovesOnOwnedUse(
   return typeHasCleanup(modules, moduleIndex, typeName, visiting);
 }
 
-// An Option of a shared value (an ARC class, a Weak, a function value, or a
-// sending channel endpoint) is shared like what it holds: reading, passing,
-// or matching a stored one retains or lends it instead of moving it.
+// An Option of a shared value (an ARC class, an Objective-C reference, a
+// Weak, a function value, or a sending channel endpoint) is shared like what
+// it holds: reading, passing, or matching a stored one retains or lends it
+// instead of moving it.
 export function typeIsSharedOption(
   in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
 ): boolean {
@@ -1308,12 +1389,16 @@ export function typeIsSharedOption(
 function optionPayloadIsShared(
   in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
 ): boolean {
-  if (typeIsClassSymbol(modules, moduleIndex, typeName)) return true;
+  if (
+    typeIsClassSymbol(modules, moduleIndex, typeName)
+    || typeIsNativeObjCReference(modules, moduleIndex, typeName)
+  ) return true;
   const actual = transparentTypeName(modules, moduleIndex, typeName);
   if (
     stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "OneshotSender<")
     || stringStartsWith(actual, "__z_native_function:")
   ) return true;
   return match (nativeFunctionSignature(actual)) {
@@ -1620,6 +1705,44 @@ export function typeIsArenaOwnerBundle(
   return fieldName.byteLength > 0;
 }
 
+// A value ordinary assignment shares rather than moves: an ARC class, an
+// Objective-C identity, a Weak, a sending endpoint, a function value, or an
+// Option of one. Reading one out of a class leaves the class whole.
+export function typeSharesOnAssignment(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): boolean {
+  const nullableTarget = nullableTargetType(typeName);
+  if (nullableTarget.byteLength > 0) return typeSharesOnAssignment(modules, moduleIndex, nullableTarget);
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  if (actual != typeName) return typeSharesOnAssignment(modules, moduleIndex, actual);
+  if (
+    typeIsNativeObjCReference(modules, moduleIndex, actual)
+    || typeIsSharedForeignHandle(modules, moduleIndex, actual)
+    || stringStartsWith(actual, "Weak<")
+    || stringStartsWith(actual, "Sender<")
+    || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "OneshotSender<")
+    || stringStartsWith(actual, "__z_native_function:")
+  ) return true;
+  match (nativeFunctionSignature(actual)) {
+    some(_) => return true;
+    none => {}
+  }
+  match (genericTypeShape(actual)) {
+    some(generic) => if (generic.base == "Option" && generic.arguments.length == 1) {
+      return typeSharesOnAssignment(modules, moduleIndex, generic.arguments[0]);
+    }
+    none => {}
+  }
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      == ModuleSymbolKind.classSymbol;
+    none => false;
+  };
+}
+
 export function typeSupportsExplicitCopy(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -1649,9 +1772,11 @@ export function typeSupportsExplicitCopy(
   // sharing: the copy is a new reference to the same object, never a clone.
   if (
     typeIsNativeObjCReference(modules, moduleIndex, actual)
+    || typeIsSharedForeignHandle(modules, moduleIndex, actual)
     || stringStartsWith(actual, "Weak<")
     || stringStartsWith(actual, "Sender<")
     || stringStartsWith(actual, "SyncSender<")
+    || stringStartsWith(actual, "OneshotSender<")
     || stringStartsWith(actual, "__z_native_function:")
   ) return true;
   match (nativeFunctionSignature(actual)) {
@@ -1670,6 +1795,7 @@ export function typeSupportsExplicitCopy(
     || stringStartsWith(actual, "SyncReceiver<")
     || stringStartsWith(actual, "ChannelClosed<")
     || stringStartsWith(actual, "Channel.Endpoints<")
+    || stringStartsWith(actual, "Channel.OneshotEndpoints<")
   ) return false;
   match (fixedArrayShape(actual)) {
     some(array) => return typeSupportsExplicitCopy(

@@ -6,6 +6,7 @@ import { thread } from "std/thread";
 struct MatchFrameResource {
   message: String;
 
+  @thread(any)
   deinit {
     console.log(`released ${this.message}`);
   }
@@ -24,7 +25,8 @@ function identity(route: Route): Route {
   return route;
 }
 
-async function publish(route: Route, entered: SyncSender<boolean>): i32 on thread.main {
+@thread(main)
+async function publish(route: Route, entered: SyncSender<boolean>): i32 {
   match (identity(route)) {
     publish(staged) => {
       console.log("entered match main segment");
@@ -41,7 +43,8 @@ async function publish(route: Route, entered: SyncSender<boolean>): i32 on threa
   }
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const { sender, receiver } = Channel<boolean>.bounded(1);
   const entered = sender.sync();
   const waiting = receiver.sync();
@@ -50,7 +53,7 @@ async function main(): i32 on thread.main {
       message: duplicate("match payload frame"),
     });
     const route = Route.publish(move resource);
-    return await on thread.main publish(move route, entered);
+    return await publish(move route, entered);
   });
   // The receive blocks, so it runs on its own thread: awaiting that thread
   // keeps main's executor free to run the arm the worker hops onto it.

@@ -1,9 +1,11 @@
 // Shared admission rule for the first general, executor-local yield frame.
 // This is an implementation boundary, not a second set of ownership rules.
 import {
-  ExpressionKind, ExpressionNode, ExpressionTree, FunctionDeclaration, ParameterMode, Program,
-  ExpressionSyntax, StatementArena, StatementKind, TypeReference,
+  ExpressionKind, ExpressionNode, ExpressionTree, FunctionDeclaration, ObjectBinding, ParameterMode, Program,
+  ExpressionSyntax, Statement, StatementArena, StatementKind, TypeReference,
 } from "./parser.zs";
+import { ParsedModule } from "./module-symbols.zs";
+import { ModuleClosureCaptures } from "./semantic-model.zs";
 
 // Statements of closure bodies and hopped placement blocks: they run in their
 // own invocation (a worker thread, a callback, the main executor), not in the
@@ -11,18 +13,8 @@ import {
 export function closureOwnedStatements(in arena: StatementArena): Array<boolean> {
   let pending = Array<usize>();
   for (const statement of arena.nodes) {
-    match (in statement.expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => for (const node of tree.nodes) {
-          if (node.kind != ExpressionKind.closureExpression && !isMainHopNode(node)) continue;
-          for (const owned of node.statements) {
-            pending.push(owned);
-          }
-        }
-        none => {}
-      }
-      none => {}
-    }
+    collectInvokedStatements(statement.expression, inout pending);
+    collectInvokedStatements(statement.secondExpression, inout pending);
   }
   let owned = Array<boolean>();
   while (owned.length < arena.nodes.length) {
@@ -39,6 +31,68 @@ export function closureOwnedStatements(in arena: StatementArena): Array<boolean>
     }
   }
   return owned;
+}
+
+function collectInvokedStatements(in value: Option<ExpressionSyntax>, inout pending: Array<usize>): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => for (const node of tree.nodes) {
+        if (node.kind != ExpressionKind.closureExpression && !isMainHopNode(node)) continue;
+        for (const owned of node.statements) {
+          pending.push(owned);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// Statements of the `thread.spawn` worker bodies an arena starts, and of
+// everything nested in them: they run on the worker's own thread.
+export function spawnedWorkerStatements(in arena: StatementArena, in threadNames: Array<String>): Array<boolean> {
+  let pending = Array<usize>();
+  for (const statement of arena.nodes) {
+    collectSpawnedStatements(statement.expression, threadNames, inout pending);
+    collectSpawnedStatements(statement.secondExpression, threadNames, inout pending);
+  }
+  let owned = Array<boolean>();
+  while (owned.length < arena.nodes.length) {
+    owned.push(false);
+  }
+  let cursor: usize = 0;
+  while (cursor < pending.length) {
+    const statement = pending[cursor];
+    cursor = cursor + 1;
+    if (statement >= owned.length || owned[statement]) continue;
+    owned[statement] = true;
+    for (const child of arena.nodes[statement].children) {
+      pending.push(child);
+    }
+  }
+  return owned;
+}
+
+function collectSpawnedStatements(
+  in value: Option<ExpressionSyntax>, in threadNames: Array<String>, inout pending: Array<usize>
+): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          if (isThreadSpawnCall(tree, index, threadNames) && tree.nodes[index].children.length == 2) {
+            for (const owned of tree.nodes[tree.nodes[index].children[1]].statements) {
+              pending.push(owned);
+            }
+          }
+          index = index + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
 }
 
 // `attempt async scope { ... }`: the scope an `attempt` node wraps, which
@@ -253,8 +307,16 @@ function mainPlacementCall(in tree: ExpressionTree, index: usize, in threadNames
   }
   if (!threadBinding) return tree.nodes.length;
   const call = node.children[2];
-  if (tree.nodes[call].kind != ExpressionKind.callExpression) return tree.nodes.length;
+  if (tree.nodes[call].kind != ExpressionKind.callExpression && !isPlacedFieldRead(tree, call)) return tree.nodes.length;
   return call;
+}
+
+// The field read an awaited hop such as `await copy window.title` places on
+// thread.main where a placed call has its call.
+export function isPlacedFieldRead(in tree: ExpressionTree, index: usize): boolean {
+  const kind = tree.nodes[index].kind;
+  return kind == ExpressionKind.memberExpression
+    || (kind == ExpressionKind.unaryExpression && tree.nodes[index].value == "copy");
 }
 
 // `await on thread.main using (...) { ... }`: a synchronous placed block.
@@ -354,6 +416,45 @@ export function isMainHopNode(in node: ExpressionNode): boolean {
   return node.kind == ExpressionKind.executorPlacementExpression && node.value == "hop";
 }
 
+// Whether a hop among the function's own statements captures `this`. A hop
+// runs as a free function, so a method with one keeps its earlier tiers.
+export function hopCapturesReceiver(in body: StatementArena, in captures: Array<ModuleClosureCaptures>): boolean {
+  let receivers = Array<usize>();
+  for (const entry of captures) {
+    for (const name of entry.names) {
+      if (name == "this") receivers.push(entry.offset);
+    }
+  }
+  if (receivers.length == 0) return false;
+  const owned = closureOwnedStatements(body);
+  let index: usize = 0;
+  while (index < body.nodes.length) {
+    if (!owned[index] && (syntaxHopIsAt(body.nodes[index].expression, receivers)
+      || syntaxHopIsAt(body.nodes[index].secondExpression, receivers))) return true;
+    index = index + 1;
+  }
+  return false;
+}
+
+function syntaxHopIsAt(in value: Option<ExpressionSyntax>, in offsets: Array<usize>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let found = false;
+        for (const node of tree.nodes) {
+          if (!isMainHopNode(node)) continue;
+          for (const offset of offsets) {
+            if (offset == node.offset) found = true;
+          }
+        }
+        select found;
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
 // Rewrites each placed block `await on thread.main { ... }` and placed call
 // `await on thread.main f(...)` into `await <hop>`, and the `task` forms into
 // `task <hop>`: the hop node keeps the placement's offset, labels, children,
@@ -372,31 +473,49 @@ export function normalizeMainHops(inout body: StatementArena, in threadNames: Ar
       index = index + 1;
       continue;
     }
-    let expression = Option<ExpressionSyntax>.none;
-    match (in body.nodes[index].expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => match (hoppedPlacementTree(tree, threadNames)) {
-          some(updated) => {
-            let replaced = copy syntax;
-            replaced.tree = Option.some(updated);
-            expression = Option.some(replaced);
-          }
-          none => {}
-        }
-        none => {}
-      }
-      none => {}
-    }
-    match (expression) {
-      some(replaced) => {
-        body.nodes[index].expression = Option.some(replaced);
-        changed = true;
-      }
-      none => {}
-    }
+    if (hopStatementPlacements(inout body, index, threadNames)) changed = true;
     index = index + 1;
   }
   return changed;
+}
+
+// Hops the placements of a statement's expression and of its assigned value.
+function hopStatementPlacements(inout body: StatementArena, index: usize, in threadNames: Array<String>): boolean {
+  const expression = hoppedPlacementSyntax(body.nodes[index].expression, threadNames);
+  const second = hoppedPlacementSyntax(body.nodes[index].secondExpression, threadNames);
+  let changed = false;
+  match (expression) {
+    some(replaced) => {
+      body.nodes[index].expression = Option.some(replaced);
+      changed = true;
+    }
+    none => {}
+  }
+  match (second) {
+    some(replaced) => {
+      body.nodes[index].secondExpression = Option.some(replaced);
+      changed = true;
+    }
+    none => {}
+  }
+  return changed;
+}
+
+function hoppedPlacementSyntax(in value: Option<ExpressionSyntax>, in threadNames: Array<String>): Option<ExpressionSyntax> {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => match (hoppedPlacementTree(tree, threadNames)) {
+        some(updated) => {
+          let replaced = copy syntax;
+          replaced.tree = Option.some(updated);
+          select Option.some(replaced);
+        }
+        none => Option<ExpressionSyntax>.none;
+      }
+      none => Option<ExpressionSyntax>.none;
+    }
+    none => Option<ExpressionSyntax>.none;
+  };
 }
 
 function hoppedPlacementTree(in tree: ExpressionTree, in threadNames: Array<String>): Option<ExpressionTree> {
@@ -436,14 +555,21 @@ function hoppedPlacementTree(in tree: ExpressionTree, in threadNames: Array<Stri
 }
 
 // An async `thread.spawn` worker body runs as a lifted general frame unless it
-// is one terminal `return await f()`.
+// is one terminal `return await f()` whose operands do not suspend first.
 export function threadWorkerNeedsFrame(in arena: StatementArena, in statements: Array<usize>): boolean {
   if (statements.length != 1) return true;
   const only = view arena.nodes[statements[0]];
   if (only.kind != StatementKind.returnStatement) return true;
   return match (in only.expression) {
     some(syntax) => match (in syntax.tree) {
-      some(tree) => tree.nodes[tree.root].kind != ExpressionKind.awaitExpression;
+      some(tree) => {
+        const root = view tree.nodes[tree.root];
+        if (root.kind != ExpressionKind.awaitExpression) return true;
+        for (const child of root.children) {
+          if (operandSuspends(tree, child)) return true;
+        }
+        return false;
+      }
       none => true;
     }
     none => true;
@@ -456,7 +582,16 @@ function statementTreeSuspends(in arena: StatementArena, index: usize): boolean 
   const kind = arena.nodes[index].kind;
   if (kind == StatementKind.yieldStatement || kind == StatementKind.forAwaitStatement
     || kind == StatementKind.forTryAwaitStatement || kind == StatementKind.asyncScopeStatement) return true;
-  match (in arena.nodes[index].expression) {
+  if (syntaxTreeSuspends(arena, arena.nodes[index].expression)
+    || syntaxTreeSuspends(arena, arena.nodes[index].secondExpression)) return true;
+  for (const child of arena.nodes[index].children) {
+    if (statementTreeSuspends(arena, child)) return true;
+  }
+  return false;
+}
+
+function syntaxTreeSuspends(in arena: StatementArena, in value: Option<ExpressionSyntax>): boolean {
+  match (in value) {
     some(syntax) => match (in syntax.tree) {
       some(tree) => {
         if (frameExpressionSuspends(tree, tree.root)) return true;
@@ -471,20 +606,19 @@ function statementTreeSuspends(in arena: StatementArena, index: usize): boolean 
     }
     none => {}
   }
-  for (const child of arena.nodes[index].children) {
-    if (statementTreeSuspends(arena, child)) return true;
-  }
   return false;
 }
 
-// A main-affine async function whose suspensions are all top-level delays
-// with only plain statements ahead of them keeps its linear delay-segment
-// tier, which both main callers and the worker-to-main bridge run. Any other
+// A main-affine async function whose suspensions are all top-level
+// `await delay(<integer literal>)` statements (and scope or task joins) with
+// only plain statements ahead of them keeps its linear delay-segment tier,
+// which both main callers and the worker-to-main bridge run. Any other
 // suspending shape takes the general frame when it fits; the bridge's
 // loop/if/match segments remain only for bodies the general frame does not
-// take yet.
+// take yet. The caller decides the function is main-affine: by its own
+// `@thread(main)`, or as a method, by its type's.
 export function mainAffineUsesGeneralFrame(in program: Program, in declaration: FunctionDeclaration): boolean {
-  if (!declaration.asynchronous || declaration.executorAffinity != "thread.main") return false;
+  if (!declaration.asynchronous) return false;
   if (functionContainsFrameDelay(program, declaration)) {
     let linear = true;
     let structured = false;
@@ -494,6 +628,9 @@ export function mainAffineUsesGeneralFrame(in program: Program, in declaration: 
         || kind == StatementKind.matchStatement;
       // The delay tier resumes neither into control flow nor past it.
       if ((control || structured) && statementTreeSuspends(declaration.body, root)) linear = false;
+      // Nor does it await anything but a literal delay or a join.
+      if (!control && statementTreeSuspends(declaration.body, root)
+        && !isLiteralFrameDelay(program, declaration.body, root) && !isFrameJoinAwait(declaration.body, root)) linear = false;
       if (kind != StatementKind.expressionStatement && kind != StatementKind.variableStatement
         && kind != StatementKind.assignmentStatement) structured = true;
     }
@@ -610,6 +747,17 @@ export function programPlacesWorkFromThreads(in program: Program): boolean {
   return places && spawns;
 }
 
+// An await, a task, or a hop (a placement) outside closure bodies.
+function operandSuspends(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.executorPlacementExpression) return true;
+  if (frameExpressionSuspends(tree, index)) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (operandSuspends(tree, child)) return true;
+  }
+  return false;
+}
+
 // Whether a `thread.spawn` block closure's body runs as a lifted frame.
 export function workerClosureLifts(
   in arena: StatementArena, in tree: ExpressionTree, closure: usize, in threadNames: Array<String>
@@ -671,41 +819,228 @@ export function normalizeWorkerHops(
     for (const child of body.nodes[statement].children) {
       pending.push(child);
     }
-    let expression = Option<ExpressionSyntax>.none;
-    match (in body.nodes[statement].expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => match (hoppedPlacementTree(tree, threadNames)) {
-          some(updated) => {
-            let replaced = copy syntax;
-            replaced.tree = Option.some(updated);
-            expression = Option.some(replaced);
-          }
-          none => {}
-        }
-        none => {}
-      }
-      none => {}
-    }
-    match (expression) {
-      some(replaced) => {
-        body.nodes[statement].expression = Option.some(replaced);
-        changed = true;
-      }
-      none => {}
-    }
+    if (hopStatementPlacements(inout body, statement, threadNames)) changed = true;
   }
   return changed;
+}
+
+// An async `thread.spawn` worker written as an expression that places work on
+// thread.main runs as the block `{ return value; }`: it lifts as a frame whose
+// placements hop, as a block worker's do, instead of making blocking direct
+// calls, which reach only named functions. Runs once after checking, before
+// lowerability and lowering, over functions, methods, and constructors.
+export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
+  let moduleIndex: usize = 0;
+  while (moduleIndex < modules.length) {
+    const threadNames = mainPlacementThreadNames(modules[moduleIndex].program);
+    let index: usize = 0;
+    while (threadNames.length > 0 && index < modules[moduleIndex].program.functions.length) {
+      if (arenaHasPlacingWorker(modules[moduleIndex].program.functions[index].body, threadNames)) {
+        let body = copy modules[moduleIndex].program.functions[index].body;
+        blockPlacingWorkerExpressions(inout body, threadNames);
+        modules[moduleIndex].program.functions[index].body = body;
+      }
+      index = index + 1;
+    }
+    index = 0;
+    while (threadNames.length > 0 && index < modules[moduleIndex].program.aggregates.length) {
+      let methodIndex: usize = 0;
+      while (methodIndex < modules[moduleIndex].program.aggregates[index].methods.length) {
+        if (arenaHasPlacingWorker(modules[moduleIndex].program.aggregates[index].methods[methodIndex].body, threadNames)) {
+          let body = copy modules[moduleIndex].program.aggregates[index].methods[methodIndex].body;
+          blockPlacingWorkerExpressions(inout body, threadNames);
+          modules[moduleIndex].program.aggregates[index].methods[methodIndex].body = body;
+        }
+        methodIndex = methodIndex + 1;
+      }
+      let constructorIndex: usize = 0;
+      while (constructorIndex < modules[moduleIndex].program.aggregates[index].constructors.length) {
+        if (arenaHasPlacingWorker(modules[moduleIndex].program.aggregates[index].constructors[constructorIndex].body, threadNames)) {
+          let body = copy modules[moduleIndex].program.aggregates[index].constructors[constructorIndex].body;
+          blockPlacingWorkerExpressions(inout body, threadNames);
+          modules[moduleIndex].program.aggregates[index].constructors[constructorIndex].body = body;
+        }
+        constructorIndex = constructorIndex + 1;
+      }
+      index = index + 1;
+    }
+    moduleIndex = moduleIndex + 1;
+  }
+}
+
+function arenaHasPlacingWorker(in arena: StatementArena, in threadNames: Array<String>): boolean {
+  for (const statement of arena.nodes) {
+    const workers = placingWorkerExpressions(statement.expression, threadNames);
+    const assignedWorkers = placingWorkerExpressions(statement.secondExpression, threadNames);
+    if (workers.length > 0 || assignedWorkers.length > 0) return true;
+  }
+  return false;
+}
+
+// The loop reaches the return statements it adds too, so a worker inside a
+// converted worker's value is converted in turn.
+function blockPlacingWorkerExpressions(inout body: StatementArena, in threadNames: Array<String>): void {
+  let index: usize = 0;
+  while (index < body.nodes.length) {
+    let added = Array<Statement>();
+    const expression = blockedWorkerSyntax(body.nodes[index].expression, threadNames, body.nodes.length,
+      inout added);
+    const second = blockedWorkerSyntax(body.nodes[index].secondExpression, threadNames, body.nodes.length,
+      inout added);
+    match (expression) {
+      some(syntax) => body.nodes[index].expression = Option.some(syntax);
+      none => {}
+    }
+    match (second) {
+      some(syntax) => body.nodes[index].secondExpression = Option.some(syntax);
+      none => {}
+    }
+    for (const statement of added) {
+      body.nodes.push(copy statement);
+    }
+    index = index + 1;
+  }
+}
+
+// The outermost async expression workers in a value whose expression places
+// work on thread.main.
+function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadNames: Array<String>): Array<usize> {
+  let workers = Array<usize>();
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let pending = Array<usize>(tree.root);
+        let cursor: usize = 0;
+        while (cursor < pending.length) {
+          const index = pending[cursor];
+          cursor = cursor + 1;
+          if (isThreadSpawnCall(tree, index, threadNames) && tree.nodes[index].children.length == 2) {
+            const closure = tree.nodes[index].children[1];
+            const node = view tree.nodes[closure];
+            if (node.kind == ExpressionKind.closureExpression && node.labels.length >= 4
+              && node.labels[2] == "expression" && node.labels[3] == "async"
+              && treePlacesWork(tree, node.children[node.children.length - 1])) {
+              workers.push(closure);
+              continue;
+            }
+          }
+          for (const child of tree.nodes[index].children) {
+            pending.push(child);
+          }
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return workers;
+}
+
+// A placement under `index`, outside the closures there.
+function treePlacesWork(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.executorPlacementExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (treePlacesWork(tree, child)) return true;
+  }
+  return false;
+}
+
+// The value with each placing expression worker made a block, or none when it
+// has none. Each worker's return statement goes into `added`; the arena gets
+// them from `firstStatement` on.
+function blockedWorkerSyntax(
+  in value: Option<ExpressionSyntax>, in threadNames: Array<String>, firstStatement: usize,
+  inout added: Array<Statement>
+): Option<ExpressionSyntax> {
+  const workers = placingWorkerExpressions(value, threadNames);
+  if (workers.length == 0) return Option<ExpressionSyntax>.none;
+  let syntax = match (in value) {
+    some(found) => copy found;
+    none => return Option<ExpressionSyntax>.none;
+  };
+  let tree = match (in syntax.tree) {
+    some(found) => copy found;
+    none => return Option<ExpressionSyntax>.none;
+  };
+  for (const closure of workers) {
+    let parameters = copy tree.nodes[closure].children;
+    const body = parameters[parameters.length - 1];
+    parameters.pop();
+    const offset = tree.nodes[body].offset;
+    const line = tree.nodes[body].line;
+    const column = tree.nodes[body].column;
+    added.push(Statement({
+      kind: StatementKind.returnStatement,
+      mutableBinding: false,
+      name: "",
+      nameOffset: 0,
+      nameLine: 0,
+      nameColumn: 0,
+      typeAnnotation: Option<TypeReference>.none,
+      expression: Option.some(ExpressionSyntax({ tokens: "", assignment: false,
+        tree: Option.some(subtreeOf(tree, body)), offset, line, column })),
+      secondExpression: Option<ExpressionSyntax>.none,
+      objectBindings: Array<ObjectBinding>(),
+      children: Array<usize>(),
+      offset,
+      line,
+      column,
+    }));
+    tree.nodes[closure].children = parameters;
+    tree.nodes[closure].statements = Array<usize>(firstStatement + added.length - 1);
+    tree.nodes[closure].labels[2] = "block";
+  }
+  syntax.tree = Option.some(subtreeOf(tree, tree.root));
+  return Option.some(syntax);
+}
+
+// The nodes under `top` as a tree of their own, in their order in `tree`.
+export function subtreeOf(in tree: ExpressionTree, top: usize): ExpressionTree {
+  let under = Array<boolean>();
+  while (under.length < tree.nodes.length) {
+    under.push(false);
+  }
+  let pending = Array<usize>(top);
+  let cursor: usize = 0;
+  while (cursor < pending.length) {
+    const index = pending[cursor];
+    cursor = cursor + 1;
+    if (under[index]) continue;
+    under[index] = true;
+    for (const child of tree.nodes[index].children) {
+      pending.push(child);
+    }
+  }
+  let mapped = Array<usize>();
+  let nodes = Array<ExpressionNode>();
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    mapped.push(nodes.length);
+    if (under[index]) nodes.push(copy tree.nodes[index]);
+    index = index + 1;
+  }
+  let position: usize = 0;
+  while (position < nodes.length) {
+    let children = Array<usize>();
+    for (const child of nodes[position].children) {
+      children.push(mapped[child]);
+    }
+    nodes[position].children = children;
+    position = position + 1;
+  }
+  return ExpressionTree({ nodes, root: mapped[top] });
 }
 
 // Placement onto `thread.main` from code already on the main executor is the
 // placed operation itself, as in Stage 0: `await on thread.main f()` awaits
 // `f` (or calls it when `f` is synchronous) and `task on thread.main f()`
 // spawns it. Statements in closure bodies keep their placements: a closure
-// may run on a worker thread.
+// may run on a worker thread. True when the body had a placement.
 export function normalizeMainPlacements(
   inout body: StatementArena, in threadNames: Array<String>, in asyncCallOffsets: Array<usize>
-): void {
-  if (threadNames.length == 0) return;
+): boolean {
+  if (threadNames.length == 0) return false;
   let pending = Array<usize>();
   for (const statement of body.nodes) {
     match (in statement.expression) {
@@ -738,6 +1073,7 @@ export function normalizeMainPlacements(
     }
   }
   let inlineStatements = Array<usize>();
+  let changed = false;
   let index: usize = 0;
   while (index < body.nodes.length) {
     if (!foreign[index]) {
@@ -757,7 +1093,10 @@ export function normalizeMainPlacements(
         none => {}
       }
       match (expression) {
-        some(replaced) => body.nodes[index].expression = Option.some(replaced);
+        some(replaced) => {
+          body.nodes[index].expression = Option.some(replaced);
+          changed = true;
+        }
         none => {}
       }
       let second = Option<ExpressionSyntax>.none;
@@ -776,7 +1115,10 @@ export function normalizeMainPlacements(
         none => {}
       }
       match (second) {
-        some(replaced) => body.nodes[index].secondExpression = Option.some(replaced);
+        some(replaced) => {
+          body.nodes[index].secondExpression = Option.some(replaced);
+          changed = true;
+        }
         none => {}
       }
     }
@@ -795,6 +1137,7 @@ export function normalizeMainPlacements(
       inlineStatements.push(child);
     }
   }
+  return changed;
 }
 
 export function isFrameSchedulerYield(
@@ -863,6 +1206,41 @@ export function isFrameDelay(
   };
 }
 
+// `await delay(<integer literal>)` as a whole statement.
+function isLiteralFrameDelay(in program: Program, in arena: StatementArena, index: usize): boolean {
+  if (!isFrameDelay(program, arena, index)) return false;
+  return match (in arena.nodes[index].expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        const call = tree.nodes[tree.root].children[0];
+        select tree.nodes[tree.nodes[call].children[1]].kind == ExpressionKind.numberExpression;
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
+// `await x.close()` or `await x.cancel()` as a whole statement: the joins the
+// delay tier runs between its delays.
+function isFrameJoinAwait(in arena: StatementArena, index: usize): boolean {
+  if (arena.nodes[index].kind != StatementKind.expressionStatement) return false;
+  return match (in arena.nodes[index].expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        const root = view tree.nodes[tree.root];
+        if (root.kind != ExpressionKind.awaitExpression || root.children.length != 1) return false;
+        const call = view tree.nodes[root.children[0]];
+        if (call.kind != ExpressionKind.callExpression || call.children.length != 1) return false;
+        const callee = view tree.nodes[call.children[0]];
+        select callee.kind == ExpressionKind.memberExpression && (callee.value == "close" || callee.value == "cancel");
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
 // Whether the node itself, apart from its operands, runs to completion.
 function frameNodeIsSynchronous(in tree: ExpressionTree, index: usize): boolean {
   const kind = tree.nodes[index].kind;
@@ -893,13 +1271,18 @@ function frameExpressionIsSynchronous(in tree: ExpressionTree, index: usize): bo
   return true;
 }
 
-// The same, with each match value inside the expression taken as the
-// temporary its prelude fills (lowering's appendNestedMatchPreludes). The
-// statement's check admits the arms (frameMatchValueArmsAreSupported).
+// The same, with each match value or synchronous `try` inside the
+// expression taken as the temporary its prelude fills (lowering's
+// appendNestedMatchPreludes and appendNestedTryPreludeTree). The statement's
+// check admits the arms (frameMatchValueArmsAreSupported).
 function frameExpressionIsSynchronousAroundMatches(in tree: ExpressionTree, index: usize): boolean {
   const kind = tree.nodes[index].kind;
   if (kind == ExpressionKind.matchExpression && index != tree.root) {
     return tree.nodes[index].children.length > 0
+      && frameExpressionIsSynchronousAroundMatches(tree, tree.nodes[index].children[0]);
+  }
+  if (kind == ExpressionKind.tryExpression && index != tree.root) {
+    return tree.nodes[index].children.length == 1
       && frameExpressionIsSynchronousAroundMatches(tree, tree.nodes[index].children[0]);
   }
   if (kind == ExpressionKind.executorPlacementExpression && tree.nodes[index].value == "inline") return true;
@@ -1004,9 +1387,17 @@ export function frameExpressionHoistsAwaits(in tree: ExpressionTree, index: usiz
     return frameExpressionHoistsAwaits(tree, node.children[0]);
   }
   if (node.kind == ExpressionKind.awaitExpression) return frameAwaitOperandIsSupported(tree, index);
-  if (node.kind == ExpressionKind.attemptExpression && node.children.length == 1
+  // `try await f()` runs ahead as a nested try's prelude, which awaits and
+  // propagates as a root `try await` statement does.
+  if ((node.kind == ExpressionKind.attemptExpression || node.kind == ExpressionKind.tryExpression)
+    && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.awaitExpression) {
     return frameAwaitOperandIsSupported(tree, node.children[0]);
+  }
+  // A synchronous `try` runs ahead as a prelude too, after the statement's
+  // awaits, and propagates as a statement's `try` does.
+  if (node.kind == ExpressionKind.tryExpression && node.children.length == 1) {
+    return frameExpressionHoistsAwaits(tree, node.children[0]);
   }
   if (node.kind == ExpressionKind.spawnExpression || node.kind == ExpressionKind.tryExpression
     || node.kind == ExpressionKind.attemptExpression
@@ -1387,6 +1778,16 @@ export function functionUsesYieldFrame(
   return frameTaskLocalsAreJoinOnly(declaration, threadNames);
 }
 
+function syntaxSuspends(in value: Option<ExpressionSyntax>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => frameExpressionSuspends(tree, tree.root);
+      none => false;
+    }
+    none => false;
+  };
+}
+
 function frameExpressionSuspends(in tree: ExpressionTree, index: usize): boolean {
   if (tree.nodes[index].kind == ExpressionKind.awaitExpression
     || tree.nodes[index].kind == ExpressionKind.spawnExpression) return true;
@@ -1422,15 +1823,7 @@ export function functionUsesGeneralFrame(
     if (statement.kind == StatementKind.asyncScopeStatement && statement.name.byteLength != 0) suspends = true;
     // A value-producing scope joins before it hands its value over.
     if (statementRunsValueScope(declaration.body, suspendIndex - 1)) suspends = true;
-    match (in statement.expression) {
-      some(syntax) => match (in syntax.tree) {
-        some(tree) => {
-          if (frameExpressionSuspends(tree, tree.root)) suspends = true;
-        }
-        none => {}
-      }
-      none => {}
-    }
+    if (syntaxSuspends(statement.expression) || syntaxSuspends(statement.secondExpression)) suspends = true;
   }
   // A spawned child must not run its body at `task f()`: Stage 0 starts it
   // when the parent suspends. A non-suspending spawned function takes the
@@ -1441,6 +1834,62 @@ export function functionUsesGeneralFrame(
     && declaration.liftedFromOffset == 0) return false;
   const rejection = generalFrameRejection(program, declaration);
   return rejection.byteLength == 0;
+}
+
+// Whether an async closure runs as a general frame of its own: a block
+// body, or an expression body that holds a `try` or an await other than a
+// whole `await f()` or `try await f()`, which runs as `{ return <body>; }`.
+export function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: usize): boolean {
+  const node = view tree.nodes[closure];
+  if (node.labels.length < 4 || node.labels[3] != "async") return false;
+  if (node.labels[2] == "block") return true;
+  if (node.labels[2] != "expression") return false;
+  const body = closureExpressionBody(tree, closure);
+  if (body >= tree.nodes.length) return false;
+  let awaited = body;
+  if (tree.nodes[body].kind == ExpressionKind.tryExpression && tree.nodes[body].children.length == 1) {
+    awaited = tree.nodes[body].children[0];
+  }
+  if (tree.nodes[awaited].kind == ExpressionKind.awaitExpression && tree.nodes[awaited].children.length == 1) {
+    return treeSuspendsOrTries(tree, tree.nodes[awaited].children[0]);
+  }
+  return treeSuspendsOrTries(tree, body);
+}
+
+// An expression-bodied closure's body: its child after the parameters.
+export function closureExpressionBody(in tree: ExpressionTree, closure: usize): usize {
+  let body = tree.nodes.length;
+  for (const child of tree.nodes[closure].children) {
+    if (tree.nodes[child].kind != ExpressionKind.closureParameterExpression) body = child;
+  }
+  return body;
+}
+
+// Whether an expression awaits or tries, outside the closures inside it.
+function treeSuspendsOrTries(in tree: ExpressionTree, index: usize): boolean {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.closureExpression) return false;
+  if (kind == ExpressionKind.awaitExpression || kind == ExpressionKind.tryExpression) return true;
+  for (const child of tree.nodes[index].children) {
+    if (treeSuspendsOrTries(tree, child)) return true;
+  }
+  return false;
+}
+
+// Whether the general frame holds the body of an async closure that runs as
+// one (asyncClosureBodyRunsAsFrame), as generalFrameRejection checks a
+// function's: a block's statements, or `return <body>;`.
+export function asyncClosureFrameHoldsBody(
+  in program: Program, in arena: StatementArena, in tree: ExpressionTree, closure: usize
+): boolean {
+  if (tree.nodes[closure].labels[2] == "block") {
+    for (const statement of tree.nodes[closure].statements) {
+      if (!frameStatementIsSupported(program, arena, statement, false, false)) return false;
+    }
+    return true;
+  }
+  const body = closureExpressionBody(tree, closure);
+  return frameExpressionIsSupported(tree, body) || frameExpressionHoistsAwaits(tree, body);
 }
 
 // Why the general frame cannot hold this body, or "" when it can.

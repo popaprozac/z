@@ -15,9 +15,10 @@ enum ServiceOutcome {
 }
 
 readonly class Service {
+  @thread(main)
   async function create(
     request: ServiceRequest
-  ): String throws ServiceError on thread.main {
+  ): String throws ServiceError {
     await delay(1);
     if (request.title == "fail") {
       throw ServiceError({ message: copy request.title });
@@ -30,7 +31,7 @@ async function dispatch(
   service: Service,
   request: ServiceRequest
 ): ServiceOutcome {
-  const called = attempt await on thread.main service.create(
+  const called = attempt await service.create(
     move request
   );
   return match (called) {
@@ -43,7 +44,8 @@ async function dispatch(
   };
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const service = new Service({});
   const first = await dispatch(
     service,

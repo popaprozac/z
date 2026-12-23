@@ -4,7 +4,6 @@ import {
   Declaration,
   DeclarationKind,
   AggregateDeclaration,
-  ConstructorDeclaration,
   DeinitDeclaration,
   ExpressionKind,
   ExpressionNode,
@@ -23,7 +22,7 @@ import {
   NativeGeneratedCallAdapter,
   NativeProjectConfig,
 } from "./project-manifest.zs";
-import { sha256 } from "./content-hash.zs";
+import { sha256, stringBytes } from "./content-hash.zs";
 
 function sourceError(
   in path: String,
@@ -32,16 +31,6 @@ function sourceError(
   in message: String
 ): String {
   return `${path}:${line}:${column}: error[Z0840]: ${message}`;
-}
-
-function stringBytes(in value: String): Array<u8> {
-  let bytes = Array<u8>();
-  let index: usize = 0;
-  while (index < value.byteLength) {
-    bytes.push(value.byteAt(index));
-    index = index + 1;
-  }
-  return bytes;
 }
 
 function qualifiedOwner(in symbol: String): String {
@@ -317,30 +306,22 @@ function adaptProgramCall(
       aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
       fieldIndex = fieldIndex + 1;
     }
-    let adaptedConstructor = Option<ConstructorDeclaration>.none;
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let copied = copy initializer;
-        let body = copy copied.body;
-        const initializerFound = try adaptStatements(
-          inout body,
-          offset,
-          argument,
-          replacementMethod,
-          adapterName,
-          adapterIdentifierOffset,
-          adapterCallOffset,
-          replacementPackageIdentity
-        );
-        found = found + initializerFound;
-        copied.body = body;
-        adaptedConstructor = Option.some(copied);
-      }
-      none => {}
-    }
-    match (adaptedConstructor) {
-      some(initializer) => aggregate.constructorDeclaration = Option.some(initializer);
-      none => {}
+    let constructorIndex: usize = 0;
+    while (constructorIndex < aggregate.constructors.length) {
+      let body = copy aggregate.constructors[constructorIndex].body;
+      const initializerFound = try adaptStatements(
+        inout body,
+        offset,
+        argument,
+        replacementMethod,
+        adapterName,
+        adapterIdentifierOffset,
+        adapterCallOffset,
+        replacementPackageIdentity
+      );
+      found = found + initializerFound;
+      aggregate.constructors[constructorIndex].body = body;
+      constructorIndex = constructorIndex + 1;
     }
     let methodIndex: usize = 0;
     while (methodIndex < aggregate.methods.length) {
@@ -488,6 +469,33 @@ function adapterModulePackageIdentity(
     if (generated.path == path) return copy generated.packageIdentity;
   }
   return "";
+}
+
+// A call adaptation names its replacement function by its export name, so
+// that export must have one declaration.
+export function requireSingleAdapterExports(
+  in modules: Array<ParsedModule>,
+  in config: NativeProjectConfig
+): void throws String {
+  for (const adapter of config.generatedCallAdapters) {
+    const path = match (adapterModulePath(config, adapter.adapterModule)) {
+      some(found) => found;
+      none => "";
+    };
+    for (const module of modules) {
+      if (path.byteLength == 0 || module.path != path) continue;
+      for (const declaration of module.program.functions) {
+        if (declaration.name == adapter.adapterExport && declaration.overloaded) {
+          throw sourceError(
+            module.path,
+            declaration.line,
+            declaration.column,
+            `.zbuild.json adapter export ${adapter.adapterExport} names an overloaded function`
+          );
+        }
+      }
+    }
+  }
 }
 
 export function applyGeneratedCallAdapters(

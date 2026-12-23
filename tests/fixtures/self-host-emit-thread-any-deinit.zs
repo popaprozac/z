@@ -5,7 +5,8 @@ import { z_cleanup_begin, z_cleanup_record } from "./thread-any-deinit.h";
 struct Resource {
   value: i32;
 
-  deinit on thread.any {
+  @thread(any)
+  deinit {
     z_cleanup_record(this.value);
   }
 }
@@ -13,7 +14,8 @@ struct Resource {
 readonly class SharedResource {
   resource: Mutex<Resource>;
 
-  deinit on thread.any {
+  @thread(any)
+  deinit {
     z_cleanup_record(10);
   }
 }

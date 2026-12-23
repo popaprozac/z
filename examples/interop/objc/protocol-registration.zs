@@ -2,7 +2,8 @@ import WebKit from "WebKit/WebKit.h";
 import objc from "std/objc";
 import { thread } from "std/thread";
 
-class MessageHandler on thread.main implements WebKit.WKScriptMessageHandler {
+@thread(main)
+class MessageHandler implements WebKit.WKScriptMessageHandler {
   function receive(
     in controller: WebKit.WKUserContentController,
     in message: WebKit.WKScriptMessage

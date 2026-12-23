@@ -5,7 +5,7 @@ import { decodeRawForeignDeclarations } from "../../compiler/frontend/foreign-de
 import { normalizeForeignContracts, parseForeignContracts } from "../../compiler/frontend/foreign-contracts.zs";
 import { parseModule, buildResolvedModules } from "../../compiler/frontend/module-graph.zs";
 import { ParsedModule, moduleSymbolIndex } from "../../compiler/frontend/module-symbols.zs";
-import { ModuleSource, ModuleTypeSignature, ResolvedModule, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
+import { ModuleResolveError, ModuleSource, ModuleTypeSignature, ResolvedModule, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
 import { NativeForeignModuleContract, attachForeignContracts } from "../../compiler/frontend/semantic-foreign.zs";
 
 function signature(in modules: Array<ResolvedModule>, index: usize, in name: String): ModuleTypeSignature throws String {
@@ -22,7 +22,8 @@ function inspect(in wirePath: String): void throws String {
   const raw = try decodeRawForeignDeclarations(wire);
   const plain = try parseForeignContracts(`declare module "foreign-signature-sharing.h" {}`, "plain.zd");
   const isolated = try parseForeignContracts(`declare module "foreign-signature-sharing.h" {
-    export type ZSharedObject on thread.main;
+    @thread(main)
+    export type ZSharedObject;
   }`, "isolated.zd");
   const shared = try normalizeForeignContracts(plain, raw, "foreign-signature-sharing.h");
   const different = try normalizeForeignContracts(isolated, raw, "foreign-signature-sharing.h");
@@ -45,10 +46,9 @@ function inspect(in wirePath: String): void throws String {
     }));
     index = index + 1;
   }
-  let modules = match (attempt buildResolvedModules(parsed)) {
-    success(value) => value;
-    failure(error) => throw copy error.message;
-  };
+  let importErrors = Array<ModuleResolveError>();
+  let modules = buildResolvedModules(parsed, inout importErrors);
+  if (importErrors.length > 0) throw copy importErrors[0].message;
   match (attempt attachForeignContracts(parsed, foreign, inout modules)) {
     success => {}
     failure(error) => throw copy error.message;

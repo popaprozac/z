@@ -1,5 +1,6 @@
 import { TextBuffer } from "std/text";
-import { moduleSymbolIndex } from "./module-symbols.zs";
+import { iterationModulePath } from "./module-paths.zs";
+import { moduleSymbolIndex, reexportSymbolIndex } from "./module-symbols.zs";
 import { substituteTypeParameterNames } from "./semantic-generic-instances.zs";
 import {
   fixedArrayShape,
@@ -7,6 +8,7 @@ import {
   genericTypeShape,
   isTypeSymbolKind,
   nativeFunctionDisplayType,
+  threadAttributedTypeSpelling,
   nativeFunctionSignature,
   nativeFunctionTypeName,
   nativeObjCObjectTypeName,
@@ -118,6 +120,17 @@ function visibleTypeLocation(
     moduleIndex: ownerModuleIndex,
     symbolIndex,
   }));
+  // A re-export resolves where its chain ends (reexportSymbol).
+  const reexported = reexportSymbolIndex(modules[ownerModuleIndex], name);
+  if (reexported < modules[ownerModuleIndex].reexports.length) {
+    match (in modules[ownerModuleIndex].reexports[reexported].targetModule) {
+      some(origin) => {
+        const originName = copy modules[ownerModuleIndex].reexports[reexported].importedName;
+        if (origin != ownerModuleIndex) return visibleTypeLocation(modules, origin, origin, originName);
+      }
+      none => {}
+    }
+  }
   return Option<ModuleSymbolLocation>.none;
 }
 
@@ -281,6 +294,8 @@ export function sourceTypeDisplayName(
   in name: String
 ): String {
   if (name == nativeObjCObjectTypeName) return "objc.Object";
+  const spelled = threadAttributedTypeSpelling(name);
+  if (spelled != name) return sourceTypeDisplayName(modules, moduleIndex, spelled);
   // A closure's checked type carries an internal marker; show its signature.
   const functionDisplay = nativeFunctionDisplayType(name);
   if (functionDisplay.byteLength > 0) return sourceTypeDisplayName(modules, moduleIndex, functionDisplay);
@@ -942,10 +957,17 @@ function symbolTypeIdentity(
           }
           return `@objc:${signature.foreignKind}:${objectiveCName}`;
         }
-        if (signature.foreignCanonicalNativeName.byteLength > 0) {
-          return `@foreign:${modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader}:${signature.foreignCanonicalNativeName}`;
+        // Every header of a program is compiled into one C file, where a name
+        // has one definition: two imports reaching one C type name one type,
+        // as in Stage 0. A type with a release keeps it in its identity, and a
+        // shared handle its other reference functions too, so two declarations
+        // that own it differently stay apart.
+        const nativeName = signature.foreignCanonicalNativeName.byteLength > 0
+          ? copy signature.foreignCanonicalNativeName : copy signature.foreignNativeName;
+        if (signature.foreignResourceRelease.byteLength > 0) {
+          return `@foreign:${signature.foreignKind}:${nativeName}:${signature.foreignResourceRelease}:${signature.foreignResourceShare}:${signature.foreignResourceSink}`;
         }
-        return `@foreign:${modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader}:${signature.foreignNativeName}`;
+        return `@foreign:${signature.foreignKind}:${nativeName}`;
       }
     }
     none => {}
@@ -1076,10 +1098,38 @@ export function equivalentTypes(
     == semanticTypeIdentity(modules, moduleIndex, right);
 }
 
-// What a `for` loop reads from a type that implements `Iterator<T>` from
-// std/iteration: the element type T, or "" when the type does not declare it.
-// shortcut: a generic implementor (`struct Range<T> implements Iterator<T>`)
-// is not resolved here yet, upgrade with type-argument substitution.
+// The T of `Iterator<T>` from std/iteration, as `traitName` spells it, or ""
+// for any other trait.
+export function iteratorTraitElement(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in traitName: String
+): String {
+  match (typeSymbolLocation(modules, moduleIndex, traitName)) {
+    some(location) => {
+      if (modules[location.moduleIndex].path != iterationModulePath) return "";
+    }
+    none => return "";
+  }
+  return match (genericTypeShape(traitName)) {
+    some(generic) => generic.arguments.length == 1 ? copy generic.arguments[0] : "";
+    none => "";
+  };
+}
+
+// The T of a `Generator<T>`, or "" for any other type. A generator that
+// completes with a value or throws gives more than an `Option<T>`, so it is
+// not an iterator.
+export function generatorIteratorElement(in typeName: String): String {
+  return match (genericTypeShape(typeName)) {
+    some(generic) => generic.base == "Generator" && generic.arguments.length == 1
+      ? copy generic.arguments[0] : "";
+    none => "";
+  };
+}
+
+// What a `for` loop reads from a type that implements `Iterator<T>`: the
+// element type T, or "" when the type does not declare it.
 export function iteratorElementType(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -1089,51 +1139,23 @@ export function iteratorElementType(
     some(found) => found;
     none => return "";
   };
+  const transparent = transparentTypeName(modules, moduleIndex, typeName);
+  const arguments = match (genericTypeShape(transparent)) {
+    some(shape) => copy shape.arguments;
+    none => Array<String>();
+  };
   return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
     some(signature) => {
       let element = "";
-      if (signature.typeParameters.length == 0) {
-        for (const implemented of signature.implementedTraits) {
-          match (genericTypeShape(implemented)) {
-            some(generic) => {
-              if (generic.base == "Iterator" && generic.arguments.length == 1) element = copy generic.arguments[0];
-            }
-            none => {}
-          }
-        }
+      for (const implemented of signature.implementedTraits) {
+        const declared = iteratorTraitElement(modules, location.moduleIndex, implemented);
+        if (declared.byteLength == 0) continue;
+        const rebased = rebaseTypeName(modules, location.moduleIndex, moduleIndex, declared);
+        element = substituteTypeParameterNames(rebased, signature.typeParameters, arguments);
       }
       select element;
     }
     none => "";
-  };
-}
-
-// How such a type's `next` stands against the trait's
-// `next(inout this): Option<T>`: "" when it matches, "missing", or "mismatch".
-export function iteratorNextConformance(
-  in modules: Array<ResolvedModule>,
-  moduleIndex: usize,
-  in typeName: String,
-  in element: String
-): String {
-  const location = match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
-    some(found) => found;
-    none => return "missing";
-  };
-  return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
-    some(signature) => {
-      let status = "missing";
-      for (const method of signature.methods) {
-        if (method.name != "next" || method.staticMethod) continue;
-        const matches = method.receiverMode == "inout" && method.signature.parameterTypes.length == 0
-          && !method.signature.asynchronous && method.signature.errorType.byteLength == 0
-          && method.signature.typeParameters.length == 0
-          && method.signature.returnType == `Option<${element}>`;
-        status = matches ? "" : "mismatch";
-      }
-      select status;
-    }
-    none => "missing";
   };
 }
 
@@ -1143,6 +1165,12 @@ export function typeSatisfiesTrait(
   in concreteType: String,
   in requiredTrait: String
 ): boolean {
+  // A generator has no declaration to say so: `Generator<T>` is an `Iterator<T>`.
+  const yielded = generatorIteratorElement(concreteType);
+  if (yielded.byteLength > 0) {
+    const required = iteratorTraitElement(modules, moduleIndex, requiredTrait);
+    return required.byteLength > 0 && equivalentTypes(modules, moduleIndex, yielded, required);
+  }
   const concreteLocation = match (
     inferredTypeSymbolLocation(modules, moduleIndex, concreteType)
   ) {
@@ -1197,4 +1225,43 @@ export function typeSatisfiesTrait(
     }
     none => false;
   };
+}
+
+// An imported Objective-C protocol, then every protocol it extends,
+// transitively, each once: an adapter answers the whole chain. The root
+// NSObject protocol is left out, since a generated adapter is an NSObject.
+export function objcProtocolChain(
+  in modules: Array<ResolvedModule>,
+  in protocol: ModuleSymbolLocation
+): Array<ModuleSymbolLocation> {
+  let chain = Array<ModuleSymbolLocation>();
+  chain.push(ModuleSymbolLocation({ moduleIndex: protocol.moduleIndex, symbolIndex: protocol.symbolIndex }));
+  let index: usize = 0;
+  while (index < chain.length) {
+    const moduleIndex = chain[index].moduleIndex;
+    const symbolIndex = chain[index].symbolIndex;
+    index = index + 1;
+    match (in modules[moduleIndex].symbols[symbolIndex].typeSignature) {
+      some(signature) => {
+        for (const inherited of signature.implementedTraits) {
+          match (typeSymbolLocation(modules, moduleIndex, inherited)) {
+            some(parent) => {
+              let kept = match (in modules[parent.moduleIndex].symbols[parent.symbolIndex].typeSignature) {
+                some(parentSignature) => parentSignature.foreignKind == "objcProtocol"
+                  && parentSignature.foreignNativeName != "NSObject";
+                none => false;
+              };
+              for (const known of chain) {
+                if (known.moduleIndex == parent.moduleIndex && known.symbolIndex == parent.symbolIndex) kept = false;
+              }
+              if (kept) chain.push(ModuleSymbolLocation({ moduleIndex: parent.moduleIndex, symbolIndex: parent.symbolIndex }));
+            }
+            none => {}
+          }
+        }
+      }
+      none => {}
+    }
+  }
+  return chain;
 }

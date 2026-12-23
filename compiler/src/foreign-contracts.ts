@@ -151,7 +151,7 @@ export function normalizeForeignContracts(
   for (const [name, qualifications] of qualificationsByName) {
     if (qualifications.length === 1) aliases.set(name, qualifications[0]);
   }
-  validateReleaseContracts(functions, aliases, fileName, location);
+  validateReleaseContracts(declarations, functions, aliases, fileName, location);
   return { functions, functionAliases: aliases, namespaces, pointerTypes };
 }
 
@@ -431,25 +431,38 @@ function validateCallbackContract(
 }
 
 function validateReleaseContracts(
+  declarations: ReadonlyMap<string, ForeignFunctionDeclaration>,
   functions: ReadonlyMap<string, ForeignFunction>,
   aliases: ReadonlyMap<string, string>,
   fileName: string,
   location: SourceLocation,
 ): void {
+  const withoutNullability = (spelling: string): string =>
+    spelling.replace(/\b(?:_Nonnull|_Nullable|_Null_unspecified)\b/g, "").trim();
   for (const target of functions.values()) {
     for (const overload of target.overloads) {
       if (overload.returnType.kind !== "pointer" || overload.returnType.ownership !== "owned") continue;
       const releaseName = overload.returnType.release;
       const releaseKey = releaseName ? aliases.get(releaseName) ?? releaseName : null;
       const release = releaseKey ? functions.get(releaseKey) : null;
+      // A typedef keeps its written name (GLib's gpointer); the header says
+      // what it resolves to.
+      const resolvedSpelling = (spelling: string): string => {
+        for (const declared of (releaseKey ? declarations.get(releaseKey)?.overloads : undefined) ?? []) {
+          const type = declared.parameters.length === 1 ? declared.parameters[0]!.type : undefined;
+          if (type?.canonicalNativeName && withoutNullability(type.nativeName) === spelling) {
+            return withoutNullability(type.canonicalNativeName);
+          }
+        }
+        return spelling;
+      };
       const validRelease = release?.overloads.some((candidate) => {
         const released = candidate.parameters[0]?.type;
         if (candidate.parameters.length !== 1 || !released) return false;
-        // An untyped release (free, CFRelease) is named only by deinit and
-        // takes any handle C converts implicitly: `void *` drops no const.
-        const releasedSpelling = "cName" in released
-          ? released.cName.replace(/\b(?:_Nonnull|_Nullable|_Null_unspecified)\b/g, "").trim()
-          : "";
+        // An untyped release (free, CFRelease, g_object_unref) is named only
+        // by deinit and takes any handle C converts implicitly: `void *` drops
+        // no const.
+        const releasedSpelling = "cName" in released ? resolvedSpelling(withoutNullability(released.cName)) : "";
         if (/^const\s+void\s*\*$/.test(releasedSpelling)) return true;
         if (/^void\s*\*$/.test(releasedSpelling)) return !overload.returnType.identity.startsWith("const ");
         return released.kind === "pointer"
@@ -457,10 +470,22 @@ function validateReleaseContracts(
           && released.identity === overload.returnType.identity;
       }) ?? false;
       if (!validRelease) {
+        // A typed release matching the handle that is not declared `move` is
+        // the common mistake: its signature alone cannot tell it from a reader.
+        const undeclared = release?.overloads.find((candidate) => {
+          const released = candidate.parameters[0]?.type;
+          if (candidate.parameters.length !== 1 || !released || !("cName" in released)) return false;
+          const spelling = released.cName.replace(/\b(?:_Nonnull|_Nullable|_Null_unspecified)\b/g, "").trim();
+          return spelling === overload.returnType.identity
+            || (released.kind === "pointer" && released.identity === overload.returnType.identity);
+        });
+        const hint = undeclared
+          ? `; declare its parameter \`move\` to state that it does: export function ${releaseName}(move ${undeclared.parameters[0]!.name}: _): _;`
+          : "";
         throw contractError(
           fileName,
           location,
-          `API notes for ${JSON.stringify(target.name)} require ${JSON.stringify(releaseName)} to consume exactly one ${overload.returnType.cName}`,
+          `API notes for ${JSON.stringify(target.name)} require ${JSON.stringify(releaseName)} to consume exactly one ${overload.returnType.cName}${hint}`,
         );
       }
     }

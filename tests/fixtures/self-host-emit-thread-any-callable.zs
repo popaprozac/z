@@ -4,14 +4,15 @@ struct Message {
   value: i32;
 }
 
-type Handler = (in message: Message) => i32 on thread.any;
+type Handler = @thread(any) (in message: Message) => i32;
 type LocalHandler = (in message: Message) => i32;
 
 readonly class Offset {
   readonly value: i32;
 }
 
-function increment(in message: Message): i32 on thread.any {
+@thread(any)
+function increment(in message: Message): i32 {
   return message.value + 1;
 }
 

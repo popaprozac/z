@@ -65,7 +65,7 @@ function circularGraph(): Array<ModuleSource> {
   let sources = Array<ModuleSource>();
   sources.push(module("/workspace/main.zs", `
 import next from "./next.zs";
-function main(): i32 { return next.value(); }
+export function main(): i32 { return next.value(); }
 `));
   sources.push(module("/workspace/next.zs", `
 import main from "./main.zs";

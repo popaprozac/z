@@ -2,7 +2,8 @@ import { thread } from "std/thread";
 
 // The controller owns mutable UI state and may only be used on the main
 // executor. Its methods inherit that contract.
-class NotesController on thread.main {
+@thread(main)
+class NotesController {
   readonly visibleCount: i32;
 
   function count(): i32 {
@@ -17,7 +18,8 @@ struct WindowModel {
   controller: NotesController;
 }
 
-function visibleNotes(in model: WindowModel): i32 on thread.main {
+@thread(main)
+function visibleNotes(in model: WindowModel): i32 {
   return model.controller.count();
 }
 

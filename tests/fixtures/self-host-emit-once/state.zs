@@ -2,7 +2,8 @@ import { Once } from "std/sync";
 import { thread } from "std/thread";
 import console from "std/console";
 
-export class Application on thread.main {
+@thread(main)
+export class Application {
   readonly id: i32;
 
   deinit {

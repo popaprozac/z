@@ -23,9 +23,11 @@ import {
   ParsedModule,
   embedBytesInitializer,
   moduleSymbolIndex,
+  reexportSymbolIndex,
 } from "./module-symbols.zs";
 import {
   equivalentTypes,
+  objcProtocolChain,
   rebaseTypeName,
   semanticTypeIdentity,
   sourceTypeDisplayName,
@@ -78,19 +80,6 @@ struct NativeTypeArity {
   maximum: usize;
 }
 
-function moduleImportsThreadCapability(in module: ParsedModule): boolean {
-  for (const declaration of module.program.imports) {
-    if (declaration.header != "std/thread" || !declaration.selective) continue;
-    for (const binding of declaration.bindings) {
-      if (
-        binding.importedName == "thread"
-        && binding.localName == "thread"
-      ) return true;
-    }
-  }
-  return false;
-}
-
 struct NativeTypeParameterBinding {
   name: String;
   constraints: Array<String>;
@@ -124,6 +113,17 @@ function moduleHasVisibleType(
     && isTypeSymbolKind(owner.symbols[index].kind);
 }
 
+// Whether `owner` re-exports a type as `name`.
+function reexportsType(in modules: Array<ResolvedModule>, owner: usize, in name: String): boolean {
+  const index = reexportSymbolIndex(modules[owner], name);
+  if (index >= modules[owner].reexports.length) return false;
+  const originName = copy modules[owner].reexports[index].importedName;
+  return match (in modules[owner].reexports[index].targetModule) {
+    some(origin) => moduleHasVisibleType(modules[origin], modules[origin], originName);
+    none => false;
+  };
+}
+
 function hasTypeName(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -155,7 +155,7 @@ function hasTypeName(
           modules[target],
           modules[moduleIndex],
           member
-        );
+        ) || reexportsType(modules, target, member);
         none => true;
       };
     }
@@ -205,8 +205,10 @@ function intrinsicTypeArity(in name: String): Option<NativeTypeArity> {
     || name == "Receiver"
     || name == "SyncSender"
     || name == "SyncReceiver"
+    || name == "OneshotSender"
     || name == "ChannelClosed"
     || name == "Channel.Endpoints"
+    || name == "Channel.OneshotEndpoints"
   ) return Option.some(NativeTypeArity({ minimum: 1, maximum: 1 }));
   if (name == "Map") {
     return Option.some(NativeTypeArity({ minimum: 2, maximum: 2 }));
@@ -284,7 +286,9 @@ function mutexPayloadTypeSupported(in name: String): boolean {
         || generic.base == "Receiver"
         || generic.base == "SyncSender"
         || generic.base == "SyncReceiver"
+        || generic.base == "OneshotSender"
         || generic.base == "Channel.Endpoints"
+        || generic.base == "Channel.OneshotEndpoints"
         || generic.base == "Task"
       ) return false;
       for (const argument of generic.arguments) {
@@ -507,16 +511,6 @@ function validateTypeNameShape(
   }
   match (nativeFunctionSignature(name)) {
     some(signature) => {
-      if (
-        signature.threadContract.byteLength > 0
-        && !moduleImportsThreadCapability(module)
-      ) throw validationError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        "`on thread.any` and `on thread.main` function types require `import { thread } from \"std/thread\"`",
-        line,
-        column
-      );
       for (const parameterType of signature.parameterTypes) {
         try validateTypeNameShape(
           module,
@@ -648,6 +642,20 @@ function validateTypeNameShape(
                 line,
                 column
               );
+              // A field of a type parameter holds its argument, and `void`
+              // has no value to hold.
+              let voidIndex: usize = 0;
+              while (voidIndex < signature.typeParameters.length && voidIndex < generic.arguments.length) {
+                if (generic.arguments[voidIndex] == "void") {
+                  for (const field of signature.fields) {
+                    if (!field.classProperty && field.typeName == signature.typeParameters[voidIndex]) {
+                      throw validationError(ModuleResolveErrorKind.typeMismatch, module.path,
+                        "void is not a value type", line, column);
+                    }
+                  }
+                }
+                voidIndex = voidIndex + 1;
+              }
             }
             none => {}
           }
@@ -709,6 +717,21 @@ function validateTypeReferenceMode(
     typeLine,
     typeColumn,
     allowInferredGeneric
+  );
+}
+
+// `void` has no value to hold, so a parameter or field cannot have it (Stage
+// 0's rule). A return type, and a generic result, may.
+function requireValueTypeReference(
+  in module: ParsedModule,
+  in type: TypeReference
+): void throws ModuleResolveError {
+  if (type.name == "void") throw validationError(
+    ModuleResolveErrorKind.typeMismatch,
+    module.path,
+    "void is not a value type",
+    type.line,
+    type.column
   );
 }
 
@@ -932,27 +955,22 @@ function validateFunctionTypes(
   in inherited: Array<NativeTypeParameterBinding>,
   in declaration: FunctionDeclaration,
   method: boolean,
-  valueStructMethod: boolean
+  valueStructMethod: boolean,
+  in ownerAffinity: String
 ): void throws ModuleResolveError {
   if (declaration.threadContract.byteLength > 0) {
     if (declaration.threadContract != "thread.any") throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "callable thread contracts currently support only `on thread.any`",
+      "callable thread contracts currently support only `@thread(any)`",
       declaration.line,
       declaration.column
     );
-    if (!moduleImportsThreadCapability(module)) throw validationError(
+    // A method's `@thread(any)` opts it out of its type's `@thread(main)`.
+    if (method && ownerAffinity != "thread.main") throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "`on thread.any` requires `import { thread } from \"std/thread\"`",
-      declaration.line,
-      declaration.column
-    );
-    if (method) throw validationError(
-      ModuleResolveErrorKind.typeMismatch,
-      module.path,
-      "`on thread.any` methods are deferred in the first callable-contract tier",
+      `\`@thread(any)\` on method "${declaration.name}" opts out of its type's \`@thread(main)\`, but its type is not marked \`@thread(main)\``,
       declaration.line,
       declaration.column
     );
@@ -969,7 +987,7 @@ function validateFunctionTypes(
     if (suspending) throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      "`on thread.any` currently requires a synchronous function",
+      "`@thread(any)` currently requires a synchronous function",
       declaration.line,
       declaration.column
     );
@@ -992,6 +1010,7 @@ function validateFunctionTypes(
   try requireDistinctParameters(module, declaration.parameters);
   for (const parameter of declaration.parameters) {
     try validateTypeReference(module, modules, moduleIndex, bindings, parameter.type);
+    try requireValueTypeReference(module, parameter.type);
     if (yields && parameter.mode != ParameterMode.value) throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch, "Z0206", module.path,
       "a cold generator cannot retain borrowed parameter storage",
@@ -1167,6 +1186,7 @@ function validateConstructorTypes(
   try requireDistinctParameters(module, declaration.parameters);
   for (const parameter of declaration.parameters) {
     try validateTypeReference(module, modules, moduleIndex, typeBindings, parameter.type);
+    try requireValueTypeReference(module, parameter.type);
     let parameterViewVisiting = Array<String>();
     if (typeContainsStoredView(
       modules,
@@ -1238,6 +1258,61 @@ function methodMatchesRequirement(
   return true;
 }
 
+// What an `implements` entry binds its trait's type parameters to.
+function traitSubstitutions(in traitSignature: ModuleTypeSignature, in implemented: String): Array<NativeValueBinding> {
+  let substitutions = Array<NativeValueBinding>();
+  match (genericTypeShape(implemented)) {
+    some(shape) => {
+      let index: usize = 0;
+      while (index < traitSignature.typeParameters.length && index < shape.arguments.length) {
+        addValueBinding(inout substitutions, traitSignature.typeParameters[index], shape.arguments[index]);
+        index = index + 1;
+      }
+    }
+    none => {}
+  }
+  return substitutions;
+}
+
+// The methods of a type that satisfy the requirement `name` of a trait it
+// implements, as places among its methods. `implemented` is the entry in its
+// `implements` list. Conformance has checked a single method's signature; of
+// an overload set, the member with the identical signature satisfies it.
+export function traitRequirementMethods(
+  in modules: Array<ResolvedModule>,
+  ownerModuleIndex: usize,
+  ownerSymbolIndex: usize,
+  in implemented: String,
+  in name: String
+): Array<usize> {
+  let satisfying = Array<usize>();
+  const location = match (typeSymbolLocation(modules, ownerModuleIndex, implemented)) {
+    some(found) => found;
+    none => return satisfying;
+  };
+  match (in modules[ownerModuleIndex].symbols[ownerSymbolIndex].typeSignature) {
+    some(owner) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(traitSignature) => {
+        const substitutions = traitSubstitutions(traitSignature, implemented);
+        for (const requirement of traitSignature.methods) {
+          if (requirement.staticMethod || requirement.name != name) continue;
+          let index: usize = 0;
+          while (index < owner.methods.length) {
+            const method = view owner.methods[index];
+            if (!method.staticMethod && method.name == name && (!method.overloaded
+              || methodMatchesRequirement(modules, ownerModuleIndex, location.moduleIndex, method,
+                requirement, substitutions))) satisfying.push(index);
+            index = index + 1;
+          }
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return satisfying;
+}
+
 // Each requirement of an implemented Z trait must be an instance method with
 // the same signature: a trait value calls through these methods, so a gap
 // would be a missing method at run time. An implementation may be less
@@ -1267,58 +1342,129 @@ function validateTraitConformance(
     location.symbolIndex
   ].typeSignature) {
     some(signature) => {
-      let substitutions = Array<NativeValueBinding>();
-      match (genericTypeShape(implemented.name)) {
-        some(shape) => {
-          let parameterIndex: usize = 0;
-          while (parameterIndex < signature.typeParameters.length && parameterIndex < shape.arguments.length) {
-            addValueBinding(inout substitutions, signature.typeParameters[parameterIndex], shape.arguments[parameterIndex]);
-            parameterIndex = parameterIndex + 1;
+      const substitutions = traitSubstitutions(signature, implemented.name);
+      // An Objective-C protocol's requirements include those of the
+      // protocols it extends; a Z trait is its own chain.
+      const chain = objcProtocolChain(modules, location);
+      for (const declaring of chain) {
+        match (in modules[declaring.moduleIndex].symbols[declaring.symbolIndex].typeSignature) {
+          some(declaringSignature) => {
+            for (const requirement of declaringSignature.methods) {
+              if (requirement.staticMethod) continue;
+              let found = false;
+              // Of an overload set, one member has to match.
+              let matched = false;
+              let setLine: usize = 0;
+              let setColumn: usize = 0;
+              for (const method of declaration.methods) {
+                if (method.staticMethod || method.name != requirement.name) continue;
+                // Objective-C dispatches by selector, so a member of a set
+                // answers only the one it names.
+                if (method.overloaded && !zTrait && method.objectiveCSelector.byteLength > 0
+                  && method.objectiveCSelector != requirement.objectiveCSelector) continue;
+                found = true;
+                let matches = method.executorAffinity.byteLength == 0
+                  || requirement.signature.executorAffinity.byteLength > 0;
+                if (matches && zTrait && ownerIndex < modules[moduleIndex].symbols.length) {
+                  match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
+                    some(owner) => {
+                      for (const actual of owner.methods) {
+                        if (actual.offset != method.offset) continue;
+                        if (!methodMatchesRequirement(modules, moduleIndex, location.moduleIndex,
+                          actual, requirement, substitutions)) matches = false;
+                      }
+                    }
+                    none => {}
+                  }
+                }
+                if (method.overloaded) {
+                  if (matches && (zTrait || method.objectiveCSelector.byteLength > 0)) matched = true;
+                  if (setLine == 0) {
+                    setLine = method.line;
+                    setColumn = method.column;
+                  }
+                  continue;
+                }
+                if (!matches) throw validationError(
+                  ModuleResolveErrorKind.typeMismatch,
+                  module.path,
+                  `method ${declaration.name}.${method.name} does not match trait requirement ${traitName}.${requirement.name}`,
+                  method.line,
+                  method.column
+                );
+              }
+              if (setLine > 0 && !matched) {
+                const problem = zTrait
+                  ? `no overload of ${declaration.name}.${requirement.name} matches trait requirement ${traitName}.${requirement.name}`
+                  : `Objective-C cannot tell which overload of ${declaration.name}.${requirement.name} answers "${requirement.objectiveCSelector}"; add \`as "${requirement.objectiveCSelector}"\` to the one that does`;
+                throw validationError(ModuleResolveErrorKind.typeMismatch, module.path, problem, setLine, setColumn);
+              }
+              if (!found && zTrait) {
+                const kindName = declaration.kind == DeclarationKind.classDeclaration ? "class" : "struct";
+                throw validationError(
+                  ModuleResolveErrorKind.typeMismatch,
+                  module.path,
+                  `${kindName} "${declaration.name}" does not implement ${implemented.name}.${requirement.name}`,
+                  implemented.line,
+                  implemented.column
+                );
+              }
+            }
           }
+          none => {}
         }
-        none => {}
       }
-      for (const requirement of signature.methods) {
-        if (requirement.staticMethod) continue;
-        let found = false;
-        for (const method of declaration.methods) {
-          if (method.staticMethod || method.name != requirement.name) continue;
-          found = true;
-          let matches = method.executorAffinity.byteLength == 0
-            || requirement.signature.executorAffinity.byteLength > 0;
-          if (matches && zTrait && ownerIndex < modules[moduleIndex].symbols.length) {
-            match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
-              some(owner) => {
-                for (const actual of owner.methods) {
-                  if (actual.staticMethod || actual.name != method.name) continue;
-                  if (!methodMatchesRequirement(modules, moduleIndex, location.moduleIndex,
-                    actual, requirement, substitutions)) matches = false;
+    }
+    none => {}
+  }
+}
+
+// On a type implementing Objective-C protocols, an `as` selector must name an
+// instance requirement of one of them or of a protocol they extend: no
+// generated adapter forwards any other selector, so the method would never run.
+function requireObjCProtocolSelectors(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in declaration: AggregateDeclaration
+): void throws ModuleResolveError {
+  let implementsObjCProtocol = false;
+  let selectors = Array<String>();
+  for (const implemented of declaration.implementedTraits) {
+    match (typeSymbolLocation(modules, moduleIndex, implemented.name)) {
+      some(location) => {
+        const objcProtocol = match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+          some(signature) => signature.foreignKind == "objcProtocol";
+          none => false;
+        };
+        if (objcProtocol) {
+          implementsObjCProtocol = true;
+          const chain = objcProtocolChain(modules, location);
+          for (const declaring of chain) {
+            match (in modules[declaring.moduleIndex].symbols[declaring.symbolIndex].typeSignature) {
+              some(signature) => {
+                for (const requirement of signature.methods) {
+                  if (!requirement.staticMethod) selectors.push(copy requirement.objectiveCSelector);
                 }
               }
               none => {}
             }
           }
-          if (!matches) throw validationError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            `method ${declaration.name}.${method.name} does not match trait requirement ${traitName}.${requirement.name}`,
-            method.line,
-            method.column
-          );
-        }
-        if (!found && zTrait) {
-          const kindName = declaration.kind == DeclarationKind.classDeclaration ? "class" : "struct";
-          throw validationError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            `${kindName} "${declaration.name}" does not implement ${implemented.name}.${requirement.name}`,
-            implemented.line,
-            implemented.column
-          );
         }
       }
+      none => {}
     }
-    none => {}
+  }
+  if (!implementsObjCProtocol) return;
+  for (const method of declaration.methods) {
+    if (method.objectiveCSelector.byteLength == 0) continue;
+    let declared = false;
+    for (const selector of selectors) {
+      if (selector == method.objectiveCSelector) declared = true;
+    }
+    if (!declared) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0810", module.path,
+      `selector "${method.objectiveCSelector}" is not declared by an implemented Objective-C protocol`,
+      method.line, method.column, 1);
   }
 }
 
@@ -1346,6 +1492,7 @@ function validateAggregateTypes(
       implemented
     );
   }
+  try requireObjCProtocolSelectors(module, modules, moduleIndex, declaration);
   let directArenaFields: usize = 0;
   let carriesStoredViews = false;
   let allFieldsReadonly = true;
@@ -1388,6 +1535,7 @@ function validateAggregateTypes(
   }
   for (const field of declaration.fields) {
     try validateTypeReference(module, modules, moduleIndex, bindings, field.type);
+    try requireValueTypeReference(module, field.type);
     if (
       declaration.kind == DeclarationKind.classDeclaration
       && typeContainsMoveOnlyNative(modules, moduleIndex, field.type.name, 0)
@@ -1493,15 +1641,8 @@ function validateAggregateTypes(
       }
     }
   }
-  match (in declaration.constructorDeclaration) {
-    some(initializer) => try validateConstructorTypes(
-      module,
-      modules,
-      moduleIndex,
-      bindings,
-      initializer
-    );
-    none => {}
+  for (const initializer of declaration.constructors) {
+    try validateConstructorTypes(module, modules, moduleIndex, bindings, initializer);
   }
   for (const method of declaration.methods) {
     // A borrowed struct receiver cannot stay live in a suspended task frame
@@ -1522,7 +1663,8 @@ function validateAggregateTypes(
       bindings,
       method,
       true,
-      declaration.kind == DeclarationKind.structDeclaration
+      declaration.kind == DeclarationKind.structDeclaration,
+      declaration.executorAffinity
     );
     try validateViewReturn(
       module,
@@ -1536,20 +1678,12 @@ function validateAggregateTypes(
   match (in declaration.deinitializer) {
     some(deinitializer) => {
       if (deinitializer.threadContract.byteLength > 0) {
-        if (
-          deinitializer.threadContract != "thread.any"
-          || !moduleImportsThreadCapability(module)
-        ) throw validationError(
-          ModuleResolveErrorKind.typeMismatch, module.path,
-          "deinit on thread.any requires the imported thread capability from std/thread",
-          deinitializer.line, deinitializer.column
-        );
         let nativeBase = false;
         match (in declaration.nativeBase) { some(_) => nativeBase = true; none => {} }
         if (nativeBase || typeHasMainExecutorLifecycle(modules, moduleIndex, declaration.name)) {
           throw validationError(
             ModuleResolveErrorKind.typeMismatch, module.path,
-            "deinit on thread.any cannot override executor-bound or native superclass destruction",
+            "`@thread(any) deinit` cannot override executor-bound or native superclass destruction",
             deinitializer.line, deinitializer.column
           );
         }
@@ -1586,17 +1720,8 @@ function validateTraitTypes(
     empty,
     declaration.typeParameters
   );
-  if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
-    throw validationError(
-      ModuleResolveErrorKind.typeMismatch,
-      module.path,
-      `trait ${declaration.name} can only be bound to thread.main, found ${declaration.executorAffinity}`,
-      declaration.line,
-      declaration.column
-    );
-  }
   for (const method of declaration.methods) {
-    try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false);
+    try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false, "");
     let returnViewVisiting = Array<String>();
     if (typeContainsStoredView(
       modules,
@@ -2103,7 +2228,7 @@ export function validateModuleTypes(
     inout empty
   );
   for (const declaration of module.program.functions) {
-    try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false);
+    try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false, "");
     try validateViewReturn(module, modules, moduleIndex, declaration, false, false);
   }
   for (const declaration of module.program.aggregates) {

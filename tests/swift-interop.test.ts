@@ -50,6 +50,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "./support/bootstrap.ts";
+import { cpSync } from "node:fs";
 import { prepareProject } from "../compiler/src/project.ts";
 import type {
   ForeignFunctionDeclaration,
@@ -183,7 +184,9 @@ hostToolchainTest("builds a declared Swift target for ordinary CLI and editor wo
     () => compileToNative(readFileSync(invalidSource, "utf8"), invalidSource),
     /target\.swift\.module must be a valid module name/,
   );
-}, 30_000);
+  // In a fresh checkout this test's `z run` builds the empty test-toolchain
+  // module caches: about 29 s alone, more under parallel suite load.
+}, 60_000);
 
 hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor isolation", () => {
   if (process.platform !== "darwin") return;
@@ -254,9 +257,15 @@ hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor i
       return await Swift.ZSwiftMainActorWorker.calculate(40);
     }
   `;
-  const offMainDiagnostic = diagnostics(offMain, example)[0];
-  assert.equal(offMainDiagnostic.code, "Z0711");
-  assert.match(offMainDiagnostic.message, /ZSwiftMainActorWorker.*requires thread\.main executor context/);
+  // `await` from another executor hops the MainActor method to thread.main.
+  assert.deepEqual(diagnostics(offMain, example), []);
+  const hopped = compileToNative(`${offMain}
+    @thread(main)
+    async function main(): i32 {
+      return (await calculate()) > 0 ? 0 : 1;
+    }
+  `, example);
+  assert.match(hopped.source, /\[ZSwiftMainActorWorker calculate:/);
 
   const naked = source.replace(
     "const value = await Swift.ZSwiftBackgroundWorker.calculate(40);",
@@ -402,7 +411,7 @@ hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor i
     declarationFile,
     declarationSource.indexOf("ZSwiftMainActorWorker.calculate") + "ZSwiftMainActorWorker.".length + 2,
   )?.contents.value ?? "";
-  assert.match(mainActorDeclarationHover, /async calculate\(value: i32\): i32 on thread\.main/);
+  assert.match(mainActorDeclarationHover, /@thread\(main\) async calculate\(value: i32\): i32/);
   assert.match(
     definition(
       declarationSource,
@@ -457,13 +466,13 @@ hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor i
     example,
     source.indexOf("ZSwiftMainActorWorker.calculate") + "ZSwiftMainActorWorker.".length + 2,
   )?.contents.value ?? "";
-  assert.match(mainActorSourceHover, /async calculate\(value: i32\): i32 on thread\.main/);
+  assert.match(mainActorSourceHover, /@thread\(main\) async calculate\(value: i32\): i32/);
   const mainActorTypeHover = hover(
     source,
     example,
     source.indexOf("ZSwiftMainActorWorker") + 2,
   )?.contents.value ?? "";
-  assert.match(mainActorTypeHover, /Objective-C class ZSwiftMainActorWorker on thread\.main/);
+  assert.match(mainActorTypeHover, /@thread\(main\) Objective-C class ZSwiftMainActorWorker/);
   const checkedSourceHover = hover(
     source,
     example,
@@ -523,6 +532,32 @@ hostToolchainTest("projects Swift callbacks into tasks and preserves MainActor i
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "7\n42\nswift callback published 42 on main\n");
 }, 60_000);
+
+hostToolchainTest("hops a worker's `await` of a MainActor Swift method to thread.main and back", () => {
+  if (process.platform !== "darwin") return;
+  const directory = mkdtempSync("/tmp/z-swift-main-actor-hop-");
+  try {
+    cpSync(resolve(projectRoot, "examples/interop/swift/swift-task-scope"), directory, {
+      recursive: true,
+      filter: (path) => basename(path) !== ".z-cache",
+    });
+    // The worker awaits the foreign method itself, so the Swift callback
+    // completes the child hopped to thread.main and must wake the worker.
+    const program = resolve(directory, "main.zs");
+    const source = readFileSync(program, "utf8");
+    const direct = source.replace(
+      "return await calculateOnMain(40);",
+      "return await Swift.ZSwiftMainActorWorker.calculate(40);",
+    );
+    assert.notEqual(direct, source);
+    writeFileSync(program, direct);
+    const result = spawnSync(process.execPath, [cli, "run", program], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+    assert.equal(result.stdout, "7\n42\nswift callback published 42 on main\n");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 150_000);
 
 hostToolchainTest("imports and owns a Swift value through its generated C++ compatibility header", () => {
   if (process.platform !== "darwin") return;

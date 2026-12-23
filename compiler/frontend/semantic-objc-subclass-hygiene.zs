@@ -1,4 +1,4 @@
-import { FunctionDeclaration, RawExpressionSource, StatementArena, appendRawExpressionSources } from "./parser.zs";
+import { FunctionDeclaration } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import { ModuleResolveError, ModuleResolveErrorKind, ResolvedModule, codedModuleResolutionError } from "./semantic-model.zs";
 import { Set } from "std/collections";
@@ -14,17 +14,6 @@ function checkRawFunction(
 ): void throws ModuleResolveError {
   if (declaration.rawLanguage.byteLength > 0) {
     try checkRawSource(module, declaration.rawSource, declaration.rawLine, declaration.rawColumn, names);
-  }
-  try checkRawExpressions(module, declaration.body, names);
-}
-
-function checkRawExpressions(
-  in module: ParsedModule, in body: StatementArena, in names: Set<String>
-): void throws ModuleResolveError {
-  let sources = Array<RawExpressionSource>();
-  appendRawExpressionSources(body, inout sources);
-  for (const raw of sources) {
-    try checkRawSource(module, raw.source, raw.line, raw.column, names);
   }
 }
 
@@ -95,6 +84,7 @@ export function validateNativeObjCSubclassRawAccess(
   names.add("_z_native_subclass_handoff");
   names.add("_z_native_subclass_handoff_begin");
   names.add("_z_native_subclass_handoff_end");
+  names.add("_z_native_subclass_is_instance");
   names.add("_z_native_subclass_owner");
   names.add("_z_native_subclass_loan");
   for (const module of parsed) {
@@ -104,10 +94,6 @@ export function validateNativeObjCSubclassRawAccess(
     for (const aggregate of module.program.aggregates) {
       for (const declaration of aggregate.methods) {
         try checkRawFunction(module, declaration, names);
-      }
-      match (in aggregate.constructorDeclaration) {
-        some(initializer) => try checkRawExpressions(module, initializer.body, names);
-        none => {}
       }
     }
   }

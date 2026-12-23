@@ -102,9 +102,12 @@ export function transformFunctionType(
   );
 }
 
+// `threadInFront` writes the editor's `@thread(main) () => void` spelling;
+// diagnostics keep the `on thread.main` suffix.
 export function displayFunctionType(
   name: string,
   display: (type: string) => string = (type) => type,
+  threadInFront = false,
 ): string | null {
   const functionType = parseFunctionType(name);
   if (!functionType) return null;
@@ -115,7 +118,42 @@ export function displayFunctionType(
   const throws = functionType.errorType ? ` throws ${display(functionType.errorType)}` : "";
   const thread = functionType.thread === "local" ? "" : ` on thread.${functionType.thread}`;
   const asynchronous = functionType.async ? "async " : "";
+  if (threadInFront) {
+    const attribute = thread ? `@thread(${functionType.thread}) ` : "";
+    return `${attribute}${asynchronous}(${parameters.join(", ")}) => ${display(functionType.returnType)}${throws}`;
+  }
   return `${asynchronous}(${parameters.join(", ")}) => ${display(functionType.returnType)}${throws}${thread}`;
+}
+
+// A type as source spells it. A canonical function type keeps its thread as a
+// ` on thread.main` suffix; source writes `@thread(main)` in front of the
+// function type it ends, whether the whole type or a nested one.
+export function threadAttributedTypeSpelling(typeName: string): string {
+  let text = typeName;
+  for (let at = text.indexOf(" on thread."); at >= 0; at = text.indexOf(" on thread.")) {
+    const threadStart = at + " on thread.".length;
+    let threadEnd = threadStart;
+    while (threadEnd < text.length && /[A-Za-z]/.test(text[threadEnd])) threadEnd += 1;
+    // Back to the start of its function type: an unmatched `(`, `<`, or `[`,
+    // or a `,`, `:`, or `|` outside brackets. The `>` of `=>` closes nothing.
+    let start = at;
+    let depth = 0;
+    while (start > 0) {
+      const character = text[start - 1];
+      if (character === ")" || character === "]" || (character === ">" && text[start - 2] !== "=")) {
+        depth += 1;
+      } else if (character === "(" || character === "[" || character === "<") {
+        if (depth === 0) break;
+        depth -= 1;
+      } else if (depth === 0 && (character === "," || character === ":" || character === "|")) {
+        break;
+      }
+      start -= 1;
+    }
+    while (start < at && text[start] === " ") start += 1;
+    text = `${text.slice(0, start)}@thread(${text.slice(threadStart, threadEnd)}) ${text.slice(start, at)}${text.slice(threadEnd)}`;
+  }
+  return text;
 }
 
 export function functionTypeAbiKey(functionType: FunctionType): string {

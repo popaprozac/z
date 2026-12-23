@@ -19,7 +19,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -29,13 +29,16 @@ import {
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
-import { typeHasMainExecutorLifecycle } from "./semantic-type-validation.zs";
-import { channelTypeKind } from "./channel-shapes.zs";
+import { channelTypeKind, programUsesChannels } from "./channel-shapes.zs";
+import { declaredMethodName } from "./semantic-overloads.zs";
+import { expressionResolutionIndex, iteratorStepKey, staticMethodValueAt } from "./semantic-evidence.zs";
 import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
+import { isNativeObjectiveCStringType } from "./semantic-expression-types.zs";
 import {
+  ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleGraph,
   ModuleResolveError,
@@ -206,6 +209,7 @@ function nativeExplicitCopyTypeSupported(
     || stringStartsWith(name, "Weak<")
     || stringStartsWith(name, "Sender<")
     || stringStartsWith(name, "SyncSender<")
+    || stringStartsWith(name, "OneshotSender<")
     || stringStartsWith(name, "__z_native_function:")
   ) return true;
   match (nativeFunctionSignature(name)) {
@@ -786,6 +790,9 @@ function statementIsFirstTierTailAwait(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // A `try` among the operands can fail before the await; the general
+        // frame runs it and propagates its failure.
+        if (expressionHoldsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         return tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -796,6 +803,16 @@ function statementIsFirstTierTailAwait(
     }
     none => return false;
   }
+}
+
+// Whether a `try` sits in the expression, outside its closures.
+function expressionHoldsTry(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.tryExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (expressionHoldsTry(tree, child)) return true;
+  }
+  return false;
 }
 
 function functionUsesFirstTierTailAwait(
@@ -937,8 +954,9 @@ function placedAsyncFunctionCallIsTaskifiable(
             .symbols[resolution.targetSymbolIndex].name.byteLength
         );
     }
+    const targetOffset = resolvedTargetOffset(graph, resolution);
     for (const target of modules[targetModule].program.functions) {
-      if (target.name != targetName) continue;
+      if (target.name != targetName || (targetOffset > 0 && target.offset != targetOffset)) continue;
       for (const targetRoot of target.body.roots) {
         if (
           statementContainsSuspension(target.body, targetRoot)
@@ -951,6 +969,17 @@ function placedAsyncFunctionCallIsTaskifiable(
     return false;
   }
   return false;
+}
+
+// The offset of the overload member a call resolved to, or 0 for a name with
+// one declaration: members of a set share their name.
+function resolvedTargetOffset(in graph: ModuleGraph, in resolution: ModuleCallResolution): usize {
+  if (
+    resolution.targetModuleIndex >= graph.modules.length
+    || resolution.targetSymbolIndex >= graph.modules[resolution.targetModuleIndex].symbols.length
+  ) return 0;
+  const symbol = view graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
+  return symbol.overloaded ? symbol.offset : 0;
 }
 
 function placedAsyncCallIsTaskifiable(
@@ -1381,6 +1410,8 @@ function statementIsFirstTierAwaitLocal(
           tree.nodes[operation].kind != ExpressionKind.callExpression
           || tree.nodes[operation].children.length == 0
         ) return false;
+        // As for a tail await, a `try` among the operands needs the frame.
+        if (expressionHoldsTry(tree, operation)) return false;
         const callee = tree.nodes[operation].children[0];
         select tree.nodes[callee].kind
             == ExpressionKind.identifierExpression
@@ -1952,6 +1983,7 @@ function requireNativeThreadCaptureType(
   const channelEndpoint = optionalTarget.byteLength == 0 && (
     stringStartsWith(actualType, "Sender<")
     || stringStartsWith(actualType, "SyncSender<")
+    || stringStartsWith(actualType, "OneshotSender<")
     || stringStartsWith(actualType, "Receiver<")
     || stringStartsWith(actualType, "SyncReceiver<")
   ) && typeIsThreadTransferable(graph.modules, moduleIndex, actualType);
@@ -1974,33 +2006,12 @@ function requireNativeThreadCaptureType(
       visiting
     )) {
       let sharedClassCandidate = false;
-      let mainIsolated = false;
       match (typeSymbolLocation(graph.modules, moduleIndex, typeName)) {
         some(location) => {
-          const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
-          sharedClassCandidate = symbol.kind == ModuleSymbolKind.classSymbol;
-          // Stage 0 carries main-isolated identity across opaquely; native lowering cannot yet.
-          if (sharedClassCandidate && symbol.foreignHeader.byteLength == 0) {
-            mainIsolated = typeHasMainExecutorLifecycle(graph.modules, moduleIndex, actualType);
-            match (in symbol.typeSignature) {
-              some(signature) => { if (signature.executorAffinity.byteLength > 0) mainIsolated = true; }
-              none => {}
-            }
-          }
+          sharedClassCandidate = graph.modules[location.moduleIndex].symbols[location.symbolIndex].kind
+            == ModuleSymbolKind.classSymbol;
         }
         none => {}
-      }
-      if (mainIsolated) {
-        let length = captureName.byteLength;
-        if (length == 0) length = 1;
-        throw loweringBoundary(
-          path,
-          "Z1000",
-          `thread.spawn cannot carry main-isolated capture "${captureName}" of type ${typeName} in the native compiler yet`,
-          line,
-          column,
-          length
-        );
       }
       // A framed worker owns a moved value as a frame parameter. A plain
       // worker's context holds one it knows to be transferable, as C
@@ -2203,20 +2214,23 @@ function validateThreadBlockStatementCaptures(
 function validateNativeThreadBlockCaptures(
   in path: String,
   moduleIndex: usize,
+  in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
   in body: StatementArena,
   scopeStart: usize,
   in parameters: Array<Parameter>
 ): void throws ModuleResolveError {
   for (const statement of body.nodes) {
-    try validateThreadSpawnBlocks(path, moduleIndex, graph, body, scopeStart, parameters, statement.expression);
-    try validateThreadSpawnBlocks(path, moduleIndex, graph, body, scopeStart, parameters, statement.secondExpression);
+    try validateThreadSpawnBlocks(path, moduleIndex, modules, graph, body, scopeStart, parameters, statement.expression);
+    try validateThreadSpawnBlocks(path, moduleIndex, modules, graph, body, scopeStart, parameters,
+      statement.secondExpression);
   }
 }
 
 function validateThreadSpawnBlocks(
   in path: String,
   moduleIndex: usize,
+  in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
   in body: StatementArena,
   scopeStart: usize,
@@ -2238,6 +2252,9 @@ function validateThreadSpawnBlocks(
             });
             for (const statement of tree.nodes[closure].statements) {
               try validateThreadBlockStatementCaptures(path, moduleIndex, graph, body, enclosing, statement);
+              // An async worker runs as a general frame, which hoists its
+              // nested awaits as a function's frame does.
+              if (enclosing.framed) try validateWorkerHoistedAwaits(path, moduleIndex, modules, graph, body, statement);
             }
           }
           index = index + 1;
@@ -2246,6 +2263,34 @@ function validateThreadSpawnBlocks(
       none => {}
     }
     none => {}
+  }
+}
+
+function validateWorkerHoistedAwaits(
+  in path: String,
+  moduleIndex: usize,
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  in body: StatementArena,
+  index: usize
+): void throws ModuleResolveError {
+  const statement = view body.nodes[index];
+  match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, true, false);
+      none => {}
+    }
+    none => {}
+  }
+  match (in statement.secondExpression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, false, false);
+      none => {}
+    }
+    none => {}
+  }
+  for (const child of statement.children) {
+    try validateWorkerHoistedAwaits(path, moduleIndex, modules, graph, body, child);
   }
 }
 
@@ -2363,8 +2408,9 @@ function placedCallTargetSuspends(
             .symbols[resolution.targetSymbolIndex].name.byteLength
         );
     }
+    const targetOffset = resolvedTargetOffset(graph, resolution);
     for (const declaration of modules[targetModule].program.functions) {
-      if (declaration.name == targetName) {
+      if (declaration.name == targetName && (targetOffset == 0 || declaration.offset == targetOffset)) {
         if (requireUnforwardedCompletion) {
           return linearTimerNeedsCompletionForwarding(modules[targetModule].program, declaration);
         }
@@ -2633,6 +2679,22 @@ function validateNativeExpressionTree(
           );
         }
         const actualType = transparentTypeName(graph.modules, moduleIndex, interpolationType);
+        // A non-null NSString is copied out as a fresh String the template
+        // frees; ARC releases a temporary one, so it needs no storage.
+        if (isNativeObjectiveCStringType(graph.modules, moduleIndex, actualType)) continue;
+        // A nullable one is narrowed first, so nil never reaches the text.
+        const nonNullType = nullableTargetType(actualType);
+        if (isNativeObjectiveCStringType(graph.modules, moduleIndex, nonNullType)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            "Z0401",
+            path,
+            `template interpolation of "${interpolationType}" requires a non-null value; narrow it with a != null check first`,
+            tree.nodes[child].line,
+            tree.nodes[child].column,
+            1
+          );
+        }
         // A struct, enum, class, or collection is written by a generated
         // function that reads it in place, so one that owns storage has to
         // be in storage: a temporary would have no owner to release it.
@@ -2667,7 +2729,7 @@ function validateNativeExpressionTree(
           throw loweringBoundary(
             path,
             "Z1000",
-            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, and f64`,
+            `template interpolation of "${interpolationType}" is not executable in the native compiler yet; supported native interpolation types are String (owned or viewed), cstring, boolean, all integer types, f64, and non-null NSString`,
             tree.nodes[child].line,
             tree.nodes[child].column,
             length
@@ -2757,7 +2819,11 @@ function validateNativeExpressionTree(
       const steppedElement = steppedType.byteLength > 0
         ? iteratorElementType(graph.modules, moduleIndex, steppedType)
         : "";
-      if (steppedElement.byteLength > 0) {
+      let stepsIterator = steppedElement.byteLength > 0;
+      for (const parameter of typeParameters) {
+        if (parameter == steppedType) stepsIterator = true;
+      }
+      if (stepsIterator) {
         throw loweringBoundary(path, "Z1000",
           "a value-producing for loop over an Iterator<T> is not executable in the native compiler yet; use a statement loop",
           node.line, node.column, 3);
@@ -3071,10 +3137,11 @@ function markMatchArmValues(in body: StatementArena, statement: usize, second: b
 // A `match` value runs wherever an expression may: as its statement's whole
 // value, or ahead of the statement as a prelude, after the operands written
 // before it (lowering's appendNestedMatchPreludes); in a branch that may not
-// run, inside that branch. What has no place to run a prelude is still out: a
-// loop condition, which runs again each pass; a closure's expression body;
-// and the value of an arm of another value-producing match, where only the
-// whole value may be a match.
+// run, inside that branch; in a synchronous closure's expression body, in the
+// `return <body>;` that body lowers as. What has no place to run a prelude is
+// still out: a loop condition, which runs again each pass; an asynchronous
+// closure's expression body; and the value of an arm of another
+// value-producing match, where only the whole value may be a match.
 function validateMatchValuePosition(
   in path: String,
   in graph: ModuleGraph,
@@ -3132,6 +3199,28 @@ function matchValueHasPlace(
   second: boolean,
   armValue: boolean
 ): boolean {
+  // Inside a closure the nearest closure decides: its body is a statement of
+  // its own.
+  let enclosing = site;
+  while (enclosing != tree.root) {
+    let parent = tree.nodes.length;
+    let candidate: usize = 0;
+    while (candidate < tree.nodes.length) {
+      for (const child of tree.nodes[candidate].children) {
+        if (child == enclosing) parent = candidate;
+      }
+      candidate = candidate + 1;
+    }
+    if (parent >= tree.nodes.length) return false;
+    if (tree.nodes[parent].kind == ExpressionKind.closureExpression) {
+      const labels = view tree.nodes[parent].labels;
+      const expressionBody = labels.length > 2 && labels[2] == "expression";
+      const asynchronous = labels.length > 3 && labels[3] == "async";
+      return expressionBody && !asynchronous
+        && tree.nodes[enclosing].kind != ExpressionKind.closureParameterExpression;
+    }
+    enclosing = parent;
+  }
   if (armValue) {
     // The whole value, or the payload of enum constructors that are.
     let payload = tree.root;
@@ -3145,23 +3234,7 @@ function matchValueHasPlace(
     }
     return site == tree.root || site == payload;
   }
-  if (kind == StatementKind.whileStatement && !second) return false;
-  // Every node from the site up to the root must let a prelude stand for it.
-  let current = site;
-  while (current != tree.root) {
-    let parent = tree.nodes.length;
-    let candidate: usize = 0;
-    while (candidate < tree.nodes.length) {
-      for (const child of tree.nodes[candidate].children) {
-        if (child == current) parent = candidate;
-      }
-      candidate = candidate + 1;
-    }
-    if (parent >= tree.nodes.length) return false;
-    if (tree.nodes[parent].kind == ExpressionKind.closureExpression) return false;
-    current = parent;
-  }
-  return true;
+  return !(kind == StatementKind.whileStatement && !second);
 }
 
 // The first `select` a statement holds of its own, or the node count.
@@ -3227,7 +3300,7 @@ function localIsAssigned(in body: StatementArena, in name: String): boolean {
 }
 
 // A function value with no environment, written where it is used: a named
-// function or a closure that captures nothing.
+// function, a static method, or a closure that captures nothing.
 function expressionIsEnvironmentFreeFunction(
   in graph: ModuleGraph, moduleIndex: usize, in body: StatementArena,
   in parameters: Array<Parameter>, in tree: ExpressionTree, index: usize, throughLocals: boolean
@@ -3238,6 +3311,12 @@ function expressionIsEnvironmentFreeFunction(
   }
   if (tree.nodes[node].kind == ExpressionKind.closureExpression) {
     return closureCapturesNothing(graph, moduleIndex, tree.nodes[node].offset);
+  }
+  if (tree.nodes[node].kind == ExpressionKind.memberExpression) {
+    return match (staticMethodValueAt(graph.modules[moduleIndex].semanticEvidence, tree.nodes[node].offset)) {
+      some(_) => true;
+      none => false;
+    };
   }
   if (tree.nodes[node].kind != ExpressionKind.identifierExpression) return false;
   const name = view tree.nodes[node].value;
@@ -3541,10 +3620,11 @@ function repeatedFrameLocalName(in body: StatementArena, in parameters: Array<Pa
   return "";
 }
 
-// A `for` loop over a struct that implements `Iterator<T>` steps it with
-// `next` until `none`. Returns whether the statement is such a loop. The
-// tier native runs: a synchronous function, a value iterator, and elements
-// the binding can own.
+// A `for` loop over a type that implements `Iterator<T>`, or a type parameter
+// it bounds, steps the iterator with `next` until `none`. Returns whether the
+// statement is such a loop: the checker left the type `next` gives, `Option<T>`,
+// under the loop's step key. The tier native runs: a synchronous function, and
+// elements the binding can own.
 function validateIteratorLoop(
   in path: String,
   in graph: ModuleGraph,
@@ -3570,9 +3650,13 @@ function validateIteratorLoop(
     }
     none => {}
   }
-  if (iterableType.byteLength == 0) return false;
-  const element = iteratorElementType(graph.modules, moduleIndex, iterableType);
-  if (element.byteLength == 0) return false;
+  const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  const step = expressionResolutionIndex(evidence, iteratorStepKey(body.nodes[index].offset));
+  if (step >= evidence.expressionResolutions.length) return false;
+  const element = match (genericTypeShape(evidence.expressionResolutions[step].typeName)) {
+    some(option) => copy option.arguments[0];
+    none => return false;
+  };
   const line = body.nodes[index].line;
   const column = body.nodes[index].column;
   // Stage 0 has the same rule, in these words.
@@ -3581,16 +3665,9 @@ function validateIteratorLoop(
       "persistent async for...of currently requires Array, fixed array, Slice, Map, or Set storage",
       line, column, 3);
   }
-  const valueIterator = match (typeSymbolLocation(graph.modules, moduleIndex, iterableType)) {
-    some(location) => graph.modules[location.moduleIndex].symbols[location.symbolIndex].kind
-      == ModuleSymbolKind.structSymbol;
-    none => false;
-  };
-  if (!valueIterator) {
-    throw loweringBoundary(path, "Z1000",
-      `a for loop over "${iterableType}" is not executable in the native compiler yet: only a struct that implements Iterator<T> is; step it with next()`,
-      line, column, 3);
-  }
+  // What a type parameter stands for may own storage.
+  const declaredElement = iteratorElementType(graph.modules, moduleIndex, iterableType);
+  const typeParameter = declaredElement.byteLength == 0;
   if (body.nodes[index].objectBindings.length > 0 || body.nodes[index].arrayBindings.length > 0) {
     throw loweringBoundary(path, "Z1000",
       "destructuring for bindings over an Iterator<T> are not executable in the native compiler yet",
@@ -3602,12 +3679,36 @@ function validateIteratorLoop(
       line, column, 3);
   }
   const iteratorVisiting = Array<String>();
-  if (temporary && typeHasCleanup(graph.modules, moduleIndex, iterableType, iteratorVisiting)) {
+  if (temporary && (typeParameter || typeHasCleanup(graph.modules, moduleIndex, iterableType, iteratorVisiting))) {
     throw loweringBoundary(path, "Z1000",
       "a for loop over a temporary Iterator<T> that owns storage is not executable in the native compiler yet; bind it with `let` and iterate it `inout`",
       line, column, 3);
   }
   return true;
+}
+
+// A loop finds the iterator it steps again at each pass. An index would then
+// be read again too, and a field of a temporary would be a new one.
+function validateSteppedPlace(
+  in path: String,
+  in tree: ExpressionTree,
+  line: usize,
+  column: usize
+): void throws ModuleResolveError {
+  let place = tree.root;
+  while (tree.nodes[place].kind == ExpressionKind.memberExpression && tree.nodes[place].children.length == 1) {
+    place = tree.nodes[place].children[0];
+  }
+  if (tree.nodes[place].kind == ExpressionKind.indexExpression) {
+    throw loweringBoundary(path, "Z1000",
+      "a for loop over an iterator inside a collection element is not executable in the native compiler yet; step it with next()",
+      line, column, 3);
+  }
+  if (place != tree.root && tree.nodes[place].kind != ExpressionKind.identifierExpression) {
+    throw loweringBoundary(path, "Z1000",
+      "a for loop over a field of a temporary iterator owner is not executable in the native compiler yet; bind the owner first",
+      line, column, 3);
+  }
 }
 
 function validateNativeBody(
@@ -3623,7 +3724,7 @@ function validateNativeBody(
   in parameters: Array<Parameter>,
   frameScopes: boolean
 ): void throws ModuleResolveError {
-  try validateNativeThreadBlockCaptures(path, moduleIndex, graph, body, scopeStart, parameters);
+  try validateNativeThreadBlockCaptures(path, moduleIndex, modules, graph, body, scopeStart, parameters);
   const armValues = matchArmValueStatements(body);
   let statementIndex: usize = 0;
   while (statementIndex < body.nodes.length) {
@@ -3638,6 +3739,7 @@ function validateNativeBody(
           some(tree) => {
             try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
             try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+            try validateNestedTryAwaitOrder(path, tree);
           }
           none => {}
         }
@@ -3648,6 +3750,7 @@ function validateNativeBody(
           some(tree) => {
             try validateContextFreeCallbacks(path, graph, moduleIndex, body, parameters, tree);
             try validateObjectiveCCompletionValues(path, graph, moduleIndex, tree);
+            try validateNestedTryAwaitOrder(path, tree);
           }
           none => {}
         }
@@ -3834,6 +3937,9 @@ function validateNativeBody(
               tree,
               root
             );
+            if (stepped || stringStartsWith(iterableType, "Generator<")) {
+              try validateSteppedPlace(path, tree, statement.line, statement.column);
+            }
             if (
               iterableType.byteLength > 0
               && !stepped
@@ -3847,7 +3953,7 @@ function validateNativeBody(
               throw loweringBoundary(
                 path,
                 "Z1000",
-                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Slice, Map, Set, Generator, and a struct that implements Iterator<T> are supported`,
+                `iteration over "${iterableType}" is not executable in the native compiler yet; Array, fixed arrays, Slice, Map, Set, Generator, and a type that implements Iterator<T> are supported`,
                 statement.line,
                 statement.column,
                 3
@@ -3922,6 +4028,11 @@ function nativeYieldFrameStorageSupported(
   if (nullable.byteLength > 0) {
     return nativeYieldFrameStorageSupported(modules, graph, moduleIndex, nullable, visiting);
   }
+  // A function value owns a retained context and releases it as a frame owner.
+  match (nativeFunctionSignature(name)) {
+    some(_) => return true;
+    none => {}
+  }
   // A fixed array is inline storage of its elements.
   match (fixedArrayShape(name)) {
     some(shape) => return nativeYieldFrameStorageSupported(modules, graph, moduleIndex, shape.elementType, visiting);
@@ -3982,6 +4093,9 @@ function nativeYieldFrameStorageSupported(
   return match (in symbol.typeSignature) {
     some(signature) => {
       if (signature.foreignKind.byteLength != 0) return false;
+      // A class value in a frame is a counted reference; its fields stay in
+      // the instance, so they need no frame storage of their own.
+      if (symbol.kind == ModuleSymbolKind.classSymbol) return true;
       let next = copy visiting;
       next.push(identity);
       for (const field of signature.fields) {
@@ -3997,30 +4111,117 @@ function nativeYieldFrameStorageSupported(
   };
 }
 
+// The endpoint kind ("Sender", "Receiver") when this node calls that
+// endpoint's asynchronous operation (`send`, `receive`), else "".
+function asyncChannelOperationKind(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in tree: ExpressionTree, index: usize
+): String {
+  const call = view tree.nodes[index];
+  if (call.kind != ExpressionKind.callExpression || call.children.length == 0) return "";
+  const callee = view tree.nodes[call.children[0]];
+  if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) return "";
+  if (callee.value != "send" && callee.value != "receive") return "";
+  const receiver = resolvedExpressionType(graph, moduleIndex, tree, callee.children[0]);
+  const actual = transparentTypeName(graph.modules, moduleIndex, receiver);
+  return match (genericTypeShape(actual)) {
+    some(shape) => {
+      const kind = channelTypeKind(program, shape.base);
+      if ((kind == "Sender" && callee.value == "send") || (kind == "Receiver" && callee.value == "receive")) return kind;
+      select "";
+    }
+    none => "";
+  };
+}
+
+// Whether the function awaits a channel operation itself, outside closures.
+function functionAwaitsChannelOperation(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in declaration: FunctionDeclaration
+): boolean {
+  if (!declaration.asynchronous || !programUsesChannels(program)) return false;
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let statementIndex: usize = 0;
+  for (const statement of declaration.body.nodes) {
+    statementIndex = statementIndex + 1;
+    if (closureOwned[statementIndex - 1]) continue;
+    if (syntaxAwaitsChannelOperation(moduleIndex, program, graph, statement.expression)
+      || syntaxAwaitsChannelOperation(moduleIndex, program, graph, statement.secondExpression)) return true;
+  }
+  return false;
+}
+
+function syntaxAwaitsChannelOperation(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in syntax: Option<ExpressionSyntax>
+): boolean {
+  return match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => treeAwaitsChannelOperation(moduleIndex, program, graph, tree, tree.root);
+      none => false;
+    }
+    none => false;
+  };
+}
+
+function treeAwaitsChannelOperation(
+  moduleIndex: usize, in program: Program, in graph: ModuleGraph, in tree: ExpressionTree, index: usize
+): boolean {
+  const node = view tree.nodes[index];
+  // A closure awaits in a frame of its own.
+  if (node.kind == ExpressionKind.closureExpression) return false;
+  if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1) {
+    const kind = asyncChannelOperationKind(moduleIndex, program, graph, tree, node.children[0]);
+    if (kind.byteLength > 0) return true;
+  }
+  for (const child of node.children) {
+    if (treeAwaitsChannelOperation(moduleIndex, program, graph, tree, child)) return true;
+  }
+  return false;
+}
+
+// A channel operation runs as a leaf task its frame starts: a receive must be
+// awaited directly, and a send awaited or started as a task directly, by a
+// named function or a block-bodied closure.
 function validateNativeChannelExpression(
   in path: String, moduleIndex: usize, in program: Program,
   in graph: ModuleGraph, in syntax: ExpressionSyntax
 ): void throws ModuleResolveError {
   match (in syntax.tree) {
     some(tree) => {
-      for (const call of tree.nodes) {
-        if (call.kind != ExpressionKind.callExpression || call.children.length == 0) continue;
-        const callee = view tree.nodes[call.children[0]];
-        if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) continue;
-        if (callee.value != "send" && callee.value != "receive") continue;
-        const receiver = resolvedExpressionType(graph, moduleIndex, tree, callee.children[0]);
-        const actual = transparentTypeName(graph.modules, moduleIndex, receiver);
-        match (genericTypeShape(actual)) {
-          some(shape) => {
-            const kind = channelTypeKind(program, shape.base);
-            if ((kind == "Sender" && callee.value == "send")
-              || (kind == "Receiver" && callee.value == "receive")) {
-              throw loweringBoundary(path, "Z0700",
-                "native asynchronous channel send/receive requires waiter lowering; use explicit .sync() endpoints for blocking operations on a dedicated thread",
-                call.line, call.column, 1);
-            }
+      let parents = Array<usize>();
+      for (const _ of tree.nodes) { parents.push(tree.nodes.length); }
+      let parent: usize = 0;
+      while (parent < tree.nodes.length) {
+        for (const child of tree.nodes[parent].children) { parents[child] = parent; }
+        parent = parent + 1;
+      }
+      let index: usize = 0;
+      while (index < tree.nodes.length) {
+        const call = view tree.nodes[index];
+        const kind = asyncChannelOperationKind(moduleIndex, program, graph, tree, index);
+        index = index + 1;
+        if (kind.byteLength == 0) continue;
+        const awaiting = parents[index - 1];
+        const direct = awaiting < tree.nodes.length && (tree.nodes[awaiting].kind == ExpressionKind.awaitExpression
+          || (kind == "Sender" && tree.nodes[awaiting].kind == ExpressionKind.spawnExpression));
+        if (!direct && kind == "Sender") {
+          throw loweringBoundary(path, "Z0700",
+            "native Sender.send must be awaited or started as a task directly: write `await sender.send(value)` or `task sender.send(value)`",
+            call.line, call.column, 1);
+        }
+        if (!direct) {
+          throw loweringBoundary(path, "Z0700",
+            "native Receiver.receive must be awaited directly: write `await receiver.receive()`",
+            call.line, call.column, 1);
+        }
+        const operation = kind == "Sender" ? "sender.send(value)" : "receiver.receive()";
+        const verb = tree.nodes[awaiting].kind == ExpressionKind.spawnExpression ? "task" : "await";
+        let ancestor = parents[awaiting];
+        while (ancestor < tree.nodes.length) {
+          if (tree.nodes[ancestor].kind == ExpressionKind.closureExpression) {
+            throw loweringBoundary(path, "Z0700",
+              `native \`${verb} ${operation}\` cannot run in an expression-bodied closure yet; run it in a named async function or a block-bodied closure`,
+              call.line, call.column, 1);
           }
-          none => {}
+          ancestor = parents[ancestor];
         }
       }
     }
@@ -4028,19 +4229,24 @@ function validateNativeChannelExpression(
   }
 }
 
+// A generic template's types that name its type parameters have no storage
+// until an instance gives them one, so the template check leaves them out.
 function validateYieldFrameStorage(
   in path: String,
   moduleIndex: usize,
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
-  in declaration: FunctionDeclaration
+  in declaration: FunctionDeclaration,
+  in typeParameters: Array<String>
 ): void throws ModuleResolveError {
   match (in declaration.errorType) {
     some(error) => {
+      if (typeMentionsAnyParameter(error.name, typeParameters)) {} else {
       const visiting = Array<String>();
       if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, error.name, visiting)) {
         throw loweringBoundary(path, "Z0700", "native yield-frame error requires supported owned frame storage",
           declaration.line, declaration.column, 5);
+      }
       }
     }
     none => {}
@@ -4053,6 +4259,7 @@ function validateYieldFrameStorage(
       some(shape) => if (shape.base == "Slice") continue;
       none => {}
     }
+    if (typeMentionsAnyParameter(parameter.type.name, typeParameters)) continue;
     const visiting = Array<String>();
     if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, parameter.type.name, visiting)) {
       throw loweringBoundary(path, "Z0700",
@@ -4070,7 +4277,8 @@ function validateYieldFrameStorage(
             const root = tree.root;
             const sourceType = resolvedExpressionType(graph, moduleIndex, tree, root);
             const visiting = Array<String>();
-            if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, sourceType, visiting)) {
+            if (!typeMentionsAnyParameter(sourceType, typeParameters)
+              && !nativeYieldFrameStorageSupported(modules, graph, moduleIndex, sourceType, visiting)) {
               throw loweringBoundary(path, "Z0700",
                 "native yield-frame destructuring source requires supported owned frame storage; borrowed views and other native storage remain outside this tier",
                 statement.line, statement.column, 5);
@@ -4088,8 +4296,12 @@ function validateYieldFrameStorage(
         if (binding.offset == field.bindingOffset) matches = true;
       }
       if (!matches) continue;
+      if (typeMentionsAnyParameter(binding.typeName, typeParameters)) continue;
       const visiting = Array<String>();
-      if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)) {
+      // A closure without `move` borrows its environment, which the frame
+      // cannot hold across a suspension; a moved closure owns it.
+      if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)
+        || (statement.kind == StatementKind.variableStatement && initializesBorrowingClosure(statement))) {
         throw loweringBoundary(path, "Z0700",
           `native yield-frame local "${binding.name}" requires supported owned frame storage; borrowed views and other native storage remain outside this tier`,
           binding.line, binding.column, binding.name.byteLength);
@@ -4098,12 +4310,28 @@ function validateYieldFrameStorage(
   }
 }
 
+function initializesBorrowingClosure(in statement: Statement): boolean {
+  match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        if (tree.root >= tree.nodes.length) return false;
+        return tree.nodes[tree.root].kind == ExpressionKind.closureExpression
+          && tree.nodes[tree.root].value != "move";
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return false;
+}
+
 // An await the frame hoists ahead of its statement holds its result in a
-// frame temporary; as in Stage 0, that result must be cleanup-free (Stage 0
-// also hoists owned Results, which this tier does not yet).
+// frame temporary until its statement takes or releases it, so the result
+// needs storage a frame can hold, as a local does.
 function validateHoistedAwaitResults(
   in path: String,
   moduleIndex: usize,
+  in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
   in statement: Statement,
   in tree: ExpressionTree,
@@ -4142,24 +4370,123 @@ function validateHoistedAwaitResults(
   while (index < tree.nodes.length) {
     const node = view tree.nodes[index];
     if (node.kind == ExpressionKind.awaitExpression && index != handled) {
-      // `attempt await f()` hoists the materialized Result.
+      // `attempt await f()` hoists the materialized Result; `try await f()`
+      // holds the success value.
       let valueNode = index;
       let parent: usize = 0;
       while (parent < tree.nodes.length) {
-        if (tree.nodes[parent].kind == ExpressionKind.attemptExpression
+        if ((tree.nodes[parent].kind == ExpressionKind.attemptExpression
+          || tree.nodes[parent].kind == ExpressionKind.tryExpression)
           && tree.nodes[parent].children.length == 1 && tree.nodes[parent].children[0] == index) valueNode = parent;
         parent = parent + 1;
       }
       const typeName = resolvedExpressionType(graph, moduleIndex, tree, valueNode);
+      if (typeName.byteLength == 0) {
+        throw loweringBoundary(path, "Z0700", "a nested await result in this position is not executable yet",
+          node.line, node.column, 5);
+      }
+      // A cleanup-free result is a plain temporary.
+      const cleanupVisiting = Array<String>();
       const visiting = Array<String>();
-      if (typeName.byteLength == 0 || typeHasCleanup(graph.modules, moduleIndex, typeName, visiting)) {
+      const objCVisiting = Array<String>();
+      if (typeHasCleanup(graph.modules, moduleIndex, typeName, cleanupVisiting)
+        && (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, typeName, visiting)
+        || typeHoldsObjCReference(graph, moduleIndex, typeName, objCVisiting))) {
         throw loweringBoundary(path, "Z0700",
-          "an ownership-bearing nested await result is not executable yet",
+          "a nested await result requires supported owned frame storage; Objective-C references, borrowed views, and other native storage remain outside this tier",
           node.line, node.column, 5);
       }
     }
     index = index + 1;
   }
+}
+
+// A `try await` inside a larger expression runs ahead of its statement, as a
+// prelude, in source order with the statement's awaits but after its
+// value-producing scopes. Suspensions are awaited in source order, so one
+// written before such a scope is refused.
+function validateNestedTryAwaitOrder(in path: String, in tree: ExpressionTree): void throws ModuleResolveError {
+  let tries = Array<usize>();
+  let scopes = Array<usize>();
+  collectTryAwaitsAndScopes(tree, tree.root, inout tries, inout scopes);
+  for (const attempted of tries) {
+    for (const valueScope of scopes) {
+      if (tree.nodes[valueScope].offset > tree.nodes[attempted].offset) {
+        throw loweringBoundary(path, "Z0700",
+          "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first",
+          tree.nodes[attempted].line, tree.nodes[attempted].column, 3);
+      }
+    }
+  }
+}
+
+// The `try await`s and value-producing scopes of an expression, outside its
+// closures.
+function collectTryAwaitsAndScopes(
+  in tree: ExpressionTree, index: usize, inout tries: Array<usize>, inout scopes: Array<usize>
+): void {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return;
+  if (node.kind == ExpressionKind.tryExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.awaitExpression) {
+    tries.push(index);
+    return;
+  }
+  if (node.kind == ExpressionKind.asyncScopeExpression) {
+    scopes.push(index);
+    return;
+  }
+  for (const child of node.children) {
+    collectTryAwaitsAndScopes(tree, child, inout tries, inout scopes);
+  }
+}
+
+// Whether a value of this type holds an Objective-C reference in its own
+// storage, which a frame temporary does not hold yet.
+function typeHoldsObjCReference(in graph: ModuleGraph, moduleIndex: usize, in name: String, in visiting: Array<String>): boolean {
+  const actual = transparentTypeName(graph.modules, moduleIndex, name);
+  if (typeIsNativeObjCReference(graph.modules, moduleIndex, actual)) return true;
+  const nullable = nullableTargetType(actual);
+  if (nullable.byteLength > 0) return typeHoldsObjCReference(graph, moduleIndex, nullable, visiting);
+  match (fixedArrayShape(actual)) {
+    some(shape) => return typeHoldsObjCReference(graph, moduleIndex, shape.elementType, visiting);
+    none => {}
+  }
+  match (genericTypeShape(actual)) {
+    some(generic) => {
+      if (generic.base != "Option" && generic.base != "Result") return false;
+      for (const argument of generic.arguments) {
+        if (typeHoldsObjCReference(graph, moduleIndex, argument, visiting)) return true;
+      }
+      return false;
+    }
+    none => {}
+  }
+  const location = match (typeSymbolLocation(graph.modules, moduleIndex, actual)) {
+    some(found) => found;
+    none => return false;
+  };
+  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  if (symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.enumSymbol) return false;
+  const identity = `${location.moduleIndex}:${location.symbolIndex}`;
+  for (const seen of visiting) {
+    if (seen == identity) return false;
+  }
+  let next = copy visiting;
+  next.push(identity);
+  return match (in symbol.typeSignature) {
+    some(signature) => {
+      for (const field of signature.fields) {
+        if (typeHoldsObjCReference(graph, location.moduleIndex, field.typeName, next)) return true;
+      }
+      for (const variant of signature.variants) {
+        if (variant.payloadType.byteLength > 0
+          && typeHoldsObjCReference(graph, location.moduleIndex, variant.payloadType, next)) return true;
+      }
+      select false;
+    }
+    none => false;
+  };
 }
 
 // Statements of `on thread.main` blocks (and their nested statements):
@@ -4202,9 +4529,10 @@ function validateGeneralFrameStorage(
   moduleIndex: usize,
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
-  in declaration: FunctionDeclaration
+  in declaration: FunctionDeclaration,
+  in typeParameters: Array<String>
 ): void throws ModuleResolveError {
-  try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration);
+  try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration, typeParameters);
   const placed = placedBlockStatements(declaration.body);
   let statementIndex: usize = 0;
   for (const statement of declaration.body.nodes) {
@@ -4212,14 +4540,16 @@ function validateGeneralFrameStorage(
     statementIndex = statementIndex + 1;
     match (in statement.expression) {
       some(syntax) => match (in syntax.tree) {
-        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, true, placedSelect);
+        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, true,
+          placedSelect);
         none => {}
       }
       none => {}
     }
     match (in statement.secondExpression) {
       some(syntax) => match (in syntax.tree) {
-        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, graph, statement, tree, false, placedSelect);
+        some(tree) => try validateHoistedAwaitResults(path, moduleIndex, modules, graph, statement, tree, false,
+          placedSelect);
         none => {}
       }
       none => {}
@@ -4239,7 +4569,7 @@ function validateGeneralFrameStorage(
     }
   } else resultTypes.push(copy declaration.returnType.name);
   for (const resultType of resultTypes) {
-    if (resultType != "void"
+    if (resultType != "void" && !typeMentionsAnyParameter(resultType, typeParameters)
       && !nativeYieldFrameStorageSupported(modules, graph, moduleIndex, resultType, visiting)) {
       throw loweringBoundary(path, "Z0700", "native async frame result requires supported owned frame storage",
         declaration.line, declaration.column, 5);
@@ -4249,18 +4579,19 @@ function validateGeneralFrameStorage(
 
 // An async block closure runs as a frame of its own, and a frame stores one
 // binding per name (lowering lifts only a block that fits). A worker block
-// keeps its own tier.
-function refuseRepeatedAsyncBlockNames(in path: String, in body: StatementArena): void throws ModuleResolveError {
+// keeps its own tier. Lowering lifts no block written in generic code yet.
+function refuseRepeatedAsyncBlockNames(in path: String, in body: StatementArena, generic: boolean): void throws ModuleResolveError {
   for (const statement of body.nodes) {
-    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.expression);
-    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.secondExpression);
+    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.expression, generic);
+    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.secondExpression, generic);
   }
 }
 
 function refuseRepeatedAsyncBlockNamesIn(
   in path: String,
   in body: StatementArena,
-  in syntax: Option<ExpressionSyntax>
+  in syntax: Option<ExpressionSyntax>,
+  generic: boolean
 ): void throws ModuleResolveError {
   match (in syntax) {
     some(expression) => match (in expression.tree) {
@@ -4281,6 +4612,9 @@ function refuseRepeatedAsyncBlockNamesIn(
           let worker = false;
           for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
           if (worker) continue;
+          if (generic) throw loweringBoundary(path, "Z0700",
+            "an async block closure in generic code is not executable in the native compiler yet",
+            node.line, node.column, 5);
           let names = Array<String>();
           for (const child of node.children) {
             if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) names.push(copy tree.nodes[child].value);
@@ -4288,6 +4622,59 @@ function refuseRepeatedAsyncBlockNamesIn(
           const repeated = repeatedBlockLocalName(body, node.statements, inout names);
           if (repeated.byteLength > 0) throw loweringBoundary(path, "Z0700",
             `an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "${repeated}" is declared twice`,
+            node.line, node.column, 5);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// An async closure that runs as a frame of its own is lifted only when the
+// general frame holds its body, and never in generic code, so one it cannot
+// hold is refused as a suspending function's body is. A worker block keeps
+// its own tier.
+function refuseUnframedAsyncClosures(
+  in path: String, in program: Program, in body: StatementArena, generic: boolean
+): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    try refuseUnframedAsyncClosuresIn(path, program, body, statement.expression, generic);
+    try refuseUnframedAsyncClosuresIn(path, program, body, statement.secondExpression, generic);
+  }
+}
+
+function refuseUnframedAsyncClosuresIn(
+  in path: String,
+  in program: Program,
+  in body: StatementArena,
+  in syntax: Option<ExpressionSyntax>,
+  generic: boolean
+): void throws ModuleResolveError {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        let workers = Array<usize>();
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          const worker = threadSpawnBlockClosure(tree, index);
+          if (worker < tree.nodes.length) workers.push(worker);
+          index = index + 1;
+        }
+        let closure: usize = 0;
+        while (closure < tree.nodes.length) {
+          const node = view tree.nodes[closure];
+          closure = closure + 1;
+          if (node.kind != ExpressionKind.closureExpression || !asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
+          let worker = false;
+          for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
+          if (worker) continue;
+          if (generic) throw loweringBoundary(path, "Z0700",
+            "a suspending async closure in generic code is not executable in the native compiler yet",
+            node.line, node.column, 5);
+          if (asyncClosureFrameHoldsBody(program, body, tree, closure - 1)) continue;
+          throw loweringBoundary(path, "Z0700",
+            "suspending async closure is not executable in the native compiler yet",
             node.line, node.column, 5);
         }
       }
@@ -4456,16 +4843,21 @@ function validateNativeFunction(
   // the vtable starts.
   let traitDispatched = false;
   if (owner.byteLength > 0 && declaration.asynchronous && moduleIndex < graph.modules.length) {
-    const ownedName = `${owner}.${declaration.name}`;
+    const ownedName = `${owner}.${declaredMethodName(graph.modules[moduleIndex], owner, declaration)}`;
     for (const dispatched of graph.modules[moduleIndex].semanticEvidence.traitDispatchedMethods) {
       if (dispatched == ownedName) traitDispatched = true;
     }
   }
+  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
+  // A channel operation is a leaf task only the general frame awaits.
+  const awaitsChannel = parsedModule < modules.length
+    && functionAwaitsChannelOperation(moduleIndex, modules[parsedModule].program, graph, declaration);
   // C++ frame storage and async generator streams exist only in the general
   // frame (mirrors lowering's routing).
   const cxxFrame = nativeAsyncSignatureHoldsCxx(graph, moduleIndex, declaration)
     || nativeAsyncGeneratorBody(declaration) || functionAwaitsStreamStep(declaration)
-    || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration);
+    || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
+    || awaitsChannel;
   const firstTierSchedulerYield = !cxxFrame && functionHasFirstTierSchedulerYieldStorage(
     moduleIndex,
     modules,
@@ -4473,7 +4865,6 @@ function validateNativeFunction(
     declaration,
     owner
   );
-  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
   if (parsedModule < modules.length) {
     let usesChannels = false;
     for (const imported of modules[parsedModule].program.imports) {
@@ -4500,9 +4891,10 @@ function validateNativeFunction(
     && parsedModule < modules.length
     && (functionContainsFrameDelay(modules[parsedModule].program, declaration)
       || functionContainsFrameSpawn(declaration) || functionAwaitsStreamStep(declaration)
-      || functionContainsNamedScope(declaration))
+      || functionContainsNamedScope(declaration) || awaitsChannel)
     && functionUsesGeneralFrame(modules[parsedModule].program, declaration);
-  if (generalMain) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration);
+  const frameTypeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
+  if (generalMain) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
   if (owner.byteLength == 0 && declaration.name == "main" && parsedModule < modules.length
     && !generalMain && !yieldFrame) {
     // main has a synchronous host entry in the current native driver. Do not
@@ -4511,7 +4903,7 @@ function validateNativeFunction(
       try validateMainTimerStatement(modules[parsedModule].program, declaration.body, root, path);
     }
   }
-  if (yieldFrame) try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration);
+  if (yieldFrame) try validateYieldFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
   const firstTierTailAwait = !cxxFrame && functionHasFirstTierTailAwaitStorage(
     moduleIndex,
     modules,
@@ -4537,11 +4929,25 @@ function validateNativeFunction(
         declaration.line, declaration.column, 1);
     }
   }
+  // A method of a `@thread(main)` type takes it as a main-affine function does.
   const generalFrame = !yieldFrame && !firstTierSchedulerYield && !firstTierTailAwait
-    && ownerAffinity.byteLength == 0
     && declaration.name != "main" && parsedModule < modules.length
-    && (traitDispatched || functionUsesGeneralFrame(modules[parsedModule].program, declaration));
-  if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration);
+    && (ownerAffinity.byteLength == 0
+      ? traitDispatched || functionUsesGeneralFrame(modules[parsedModule].program, declaration)
+      : ownerAffinity == "thread.main" && mainAffineUsesGeneralFrame(modules[parsedModule].program, declaration));
+  if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
+  if (awaitsChannel && !yieldFrame && !generalFrame && !generalMain) {
+    let rejection = generalFrameRejection(modules[parsedModule].program, declaration);
+    if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
+      rejection = "it runs on a bound executor other than thread.main";
+    }
+    const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
+    if (repeated.byteLength > 0) rejection = `it stores one binding per name, and "${repeated}" is declared twice`;
+    if (rejection.byteLength == 0) rejection = "its shape is not one the general frame takes yet";
+    throw loweringBoundary(path, "Z0700",
+      `${declaration.name} awaits a channel operation, so it must run in the native general async frame, which cannot take it yet: ${rejection}`,
+      declaration.line, declaration.column, 1);
+  }
   if (declaration.asynchronous && declaration.name != "main"
     && functionUsesFirstTierLinearAwait(moduleIndex, modules, graph, declaration)
     && parsedModule < modules.length) {
@@ -4750,7 +5156,10 @@ function validateNativeFunction(
     );
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
   // Generic code lowers only when used, so these refuse in plain code only.
-  if (typeParameters.length == 0) try refuseRepeatedAsyncBlockNames(path, declaration.body);
+  try refuseRepeatedAsyncBlockNames(path, declaration.body, typeParameters.length > 0);
+  if (parsedModule < modules.length) {
+    try refuseUnframedAsyncClosures(path, modules[parsedModule].program, declaration.body, typeParameters.length > 0);
+  }
   if (!asynchronous) {
     let yields = false;
     for (const root of declaration.body.roots) {
@@ -4792,64 +5201,66 @@ function validateNativeAggregate(
   for (const plan of graph.modules[moduleIndex].semanticEvidence.objectiveCSubclasses) {
     if (plan.sourceName == aggregate.name) nativeSubclass = true;
   }
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => {
-      if (aggregate.kind != DeclarationKind.classDeclaration) {
-        throw loweringBoundary(
-          path,
-          "Z1000",
-          `constructor for struct "${aggregate.name}" is not executable in the native compiler yet`,
-          initializer.line,
-          initializer.column,
-          11
-        );
-      }
-      // A native subclass is built by its Objective-C initializer, which
-      // has no failure path yet.
-      match (in initializer.errorType) {
-        some(_) => {
-          if (nativeSubclass) {
-            throw loweringBoundary(
-              path,
-              "Z1000",
-              `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
-              initializer.line,
-              initializer.column,
-              11
-            );
-          }
-        }
-        none => {}
-      }
-      for (const statement of initializer.body.nodes) {
-        // Native subclass validation walks lexical scopes and rejects returns
-        // from the initializer itself, while allowing nested closure returns.
-        if (nativeSubclass) break;
-        if (statement.kind != StatementKind.returnStatement) continue;
-        throw loweringBoundary(
-          path,
-          "Z1000",
-          `explicit return from constructor for class "${aggregate.name}" is not executable in the first native constructor tier`,
-          statement.line,
-          statement.column,
-          6
-        );
-      }
-      try validateNativeBody(
+  for (const initializer of aggregate.constructors) {
+    if (aggregate.kind != DeclarationKind.classDeclaration) {
+      throw loweringBoundary(
         path,
-        moduleIndex,
-        modules,
-        graph,
-        initializer.body,
-        false,
-        false,
-        typeParameters,
-        initializer.offset,
-        initializer.parameters,
-        false
+        "Z1000",
+        `constructor for struct "${aggregate.name}" is not executable in the native compiler yet`,
+        initializer.line,
+        initializer.column,
+        11
       );
     }
-    none => {}
+    // A native subclass is built by its Objective-C initializer, which
+    // has no failure path yet.
+    match (in initializer.errorType) {
+      some(_) => {
+        if (nativeSubclass) {
+          throw loweringBoundary(
+            path,
+            "Z1000",
+            `throwing constructor for class "${aggregate.name}" is not executable in the native compiler yet`,
+            initializer.line,
+            initializer.column,
+            11
+          );
+        }
+      }
+      none => {}
+    }
+    // A closure's `return` leaves the closure, not the constructor.
+    const closureOwned = closureOwnedStatements(initializer.body);
+    let statementIndex: usize = 0;
+    for (const statement of initializer.body.nodes) {
+      // Native subclass validation walks lexical scopes and rejects returns
+      // from the initializer itself, while allowing nested closure returns.
+      if (nativeSubclass) break;
+      const owned = closureOwned[statementIndex];
+      statementIndex = statementIndex + 1;
+      if (owned || statement.kind != StatementKind.returnStatement) continue;
+      throw loweringBoundary(
+        path,
+        "Z1000",
+        `explicit return from constructor for class "${aggregate.name}" is not executable in the first native constructor tier`,
+        statement.line,
+        statement.column,
+        6
+      );
+    }
+    try validateNativeBody(
+      path,
+      moduleIndex,
+      modules,
+      graph,
+      initializer.body,
+      false,
+      false,
+      typeParameters,
+      initializer.offset,
+      initializer.parameters,
+      false
+    );
   }
   for (const field of aggregate.fields) {
     try validateNativeType(path, field.type);
@@ -4867,7 +5278,19 @@ function validateNativeAggregate(
       false
     );
   }
+  // A generic type's methods lower per instance and keep the earlier limit:
+  // lowering neither lifts their workers nor hops their placed work.
+  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
   for (const method of aggregate.methods) {
+    if (parsedModule < modules.length && typeParameters.length == 0 && method.typeParameters.length == 0) {
+      // A method runs on thread.main by its own `@thread(main)`, or by its
+      // type's unless `@thread(any)` opts it out.
+      const mainAffine = method.executorAffinity == "thread.main"
+        || (aggregate.executorAffinity == "thread.main" && method.threadContract != "thread.any");
+      try validateNormalizedNativeFunction(path, moduleIndex, modules, graph, modules[parsedModule].program, method,
+        aggregate.name, typeParameters, mainAffine);
+      continue;
+    }
     try validateNativeFunction(
       path,
       moduleIndex,
@@ -5002,52 +5425,65 @@ export function validateNativeLowerability(
       }
     }
     for (const declaration of module.program.functions) {
-      const placementThreadNames = mainPlacementThreadNames(module.program);
-      const nestedTask = nestedClosureMainTask(declaration.body, placementThreadNames);
-      if (nestedTask < declaration.body.nodes.length) {
-        throw loweringBoundary(module.path, "Z0700",
-          "task on thread.main inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
-          declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
-      }
-      // `main` runs on the main executor: its `on thread.main` placements are
-      // the placed operations themselves, as lowering normalizes them.
-      if (declaration.name == "main" && graphModuleIndex < graph.modules.length) {
-        let asyncCallOffsets = Array<usize>();
-        for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
-          if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
-        }
-        let normalized = copy declaration;
-        const threadNames = mainPlacementThreadNames(module.program);
-        normalizeMainPlacements(inout normalized.body, threadNames, asyncCallOffsets);
-        const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
-        normalizeWorkerHops(inout normalized.body, threadNames, keptWorkers);
-        normalizeMainHops(inout normalized.body, threadNames);
-        try validateNativeFunction(module.path, graphModuleIndex, modules, graph, normalized, "", Array<String>());
-        continue;
-      }
-      // Elsewhere a placed block hops to the main executor, as lowering
-      // normalizes it.
-      if (declaration.asynchronous && declaration.executorAffinity.byteLength == 0) {
-        let hopped = copy declaration;
-        const threadNames = mainPlacementThreadNames(module.program);
-        const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
-        const workerHops = normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
-        const mainHops = normalizeMainHops(inout hopped.body, threadNames);
-        if (mainHops || workerHops) {
-          try validateNativeFunction(module.path, graphModuleIndex, modules, graph, hopped, "", Array<String>());
-          continue;
-        }
-      }
-      try validateNativeFunction(
-        module.path,
-        graphModuleIndex,
-        modules,
-        graph,
-        declaration,
-        "",
-        Array<String>()
-      );
+      try validateNormalizedNativeFunction(module.path, graphModuleIndex, modules, graph, module.program,
+        declaration, "", Array<String>(), declaration.name == "main" || declaration.executorAffinity == "thread.main");
     }
     graphModuleIndex = graphModuleIndex + 1;
   }
+}
+
+// A function or method as lowering normalizes it. On the main executor
+// (`main`, or a function or method on thread.main) its `on thread.main`
+// placements are the placed operations themselves. Elsewhere an async one's
+// placed work hops to the main executor. Either way so does the placed work
+// of each worker it lifts.
+function validateNormalizedNativeFunction(
+  in path: String,
+  graphModuleIndex: usize,
+  in modules: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  in program: Program,
+  in declaration: FunctionDeclaration,
+  in owner: String,
+  in ownerTypeParameters: Array<String>,
+  mainAffine: boolean
+): void throws ModuleResolveError {
+  const threadNames = mainPlacementThreadNames(program);
+  const nestedTask = nestedClosureMainTask(declaration.body, threadNames);
+  if (nestedTask < declaration.body.nodes.length) {
+    throw loweringBoundary(path, "Z0700",
+      "`task` on a `@thread(main)` call inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
+      declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
+  }
+  if (mainAffine && graphModuleIndex < graph.modules.length) {
+    let asyncCallOffsets = Array<usize>();
+    for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
+      if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
+    }
+    let normalized = copy declaration;
+    normalizeMainPlacements(inout normalized.body, threadNames, asyncCallOffsets);
+    const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
+    normalizeWorkerHops(inout normalized.body, threadNames, keptWorkers);
+    normalizeMainHops(inout normalized.body, threadNames);
+    if (!nativeHopCapturesReceiver(graph, graphModuleIndex, normalized.body)) {
+      try validateNativeFunction(path, graphModuleIndex, modules, graph, normalized, owner, ownerTypeParameters);
+      return;
+    }
+  } else if (declaration.asynchronous && declaration.executorAffinity.byteLength == 0) {
+    let hopped = copy declaration;
+    const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
+    const workerHops = normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
+    const mainHops = normalizeMainHops(inout hopped.body, threadNames);
+    if ((mainHops || workerHops) && !nativeHopCapturesReceiver(graph, graphModuleIndex, hopped.body)) {
+      try validateNativeFunction(path, graphModuleIndex, modules, graph, hopped, owner, ownerTypeParameters);
+      return;
+    }
+  }
+  try validateNativeFunction(path, graphModuleIndex, modules, graph, declaration, owner, ownerTypeParameters);
+}
+
+// hopCapturesReceiver by the module's checked captures.
+function nativeHopCapturesReceiver(in graph: ModuleGraph, graphModuleIndex: usize, in body: StatementArena): boolean {
+  return graphModuleIndex < graph.modules.length
+    && hopCapturesReceiver(body, graph.modules[graphModuleIndex].semanticEvidence.closureCaptures);
 }

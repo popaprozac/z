@@ -15,7 +15,7 @@ const cases: [string, string, RegExp][] = [
   ["scalar target", source.replace(".registerTarget", ".wrongTarget"), /target.*Objective-C object/],
   ["non-selector", source.replace(".registerTarget", ".wrongSelector"), /native SEL parameter/],
   ["missing target", source.replace("target target;", ""), /requires.*target|requires.*context/],
-  ["missing signature", source.replace("type (in link: ZSelectorLink) => void on thread.main;", ""), /both target/],
+  ["missing signature", source.replace("type @thread(main) (in link: ZSelectorLink) => void;", ""), /both target/],
   ["unknown type", source.replace("in link: ZSelectorLink", "in link: Absent"), /unsupported selector callback/],
   ["owned object", source.replace("in link:", "link:"), /requires.*in/],
   ["borrowed scalar", source.replace("ZSelectorLink)", "i32)"), /value passing/],
@@ -31,11 +31,11 @@ const cases: [string, string, RegExp][] = [
   ["borrowed target", source.replace("registerTarget(target:", "registerTarget(in target:"), /ordinary target/],
   ["nullable target", source.replace("target: _,", "target: _ | null,"), /ordinary target/],
   ["duplicate target", source.replace("target target;", "target target; target target;"), /target.*more than once/],
-  ["duplicate type", source.replace("invoked repeatedly;", "type () => void on thread.main; invoked repeatedly;"), /more than one native type/],
+  ["duplicate type", source.replace("invoked repeatedly;", "type @thread(main) () => void; invoked repeatedly;"), /more than one native type/],
   ["duplicate binding", source.replace("in link: ZSelectorLink", "in link: ZSelectorLink, in link: ZSelectorLink"), /duplicate selector callback parameter/],
   ["no cardinality", source.replace("invoked repeatedly;", ""), /requires explicit invocation cardinality/],
-  ["no executor", source.replace(" on thread.main", ""), /on|thread.main/],
-  ["wrong executor", source.replace("thread.main", "thread.any"), /main/],
+  ["no executor", source.replace("@thread(main) ", ""), /on|thread.main/],
+  ["wrong executor", source.replace("@thread(main)", "@thread(any)"), /main/],
 ];
 
 hostToolchainTest("validates explicit SEL callback contracts without treating them as block closures", () => {
@@ -116,7 +116,7 @@ hostToolchainTest("explains and completes selector targets and callback types in
   const typePrefix = source.slice(0, type + 5);
   assert.ok(completions(typePrefix, contractFile, typePrefix.length).some((entry) => entry.label === "ZSelectorLink"));
   const tokens = decodeSemanticTokens(semanticTokens(source, contractFile).data);
-  for (const [offset, kind] of [[target, "parameter"], [target - 7, "keyword"], [type, "type"], [source.indexOf("type ("), "keyword"]] as const) {
+  for (const [offset, kind] of [[target, "parameter"], [target - 7, "keyword"], [type, "type"], [source.indexOf("type @thread"), "keyword"]] as const) {
     const position = positionForOffset(source, offset);
     assert.ok(tokens.some((token) => token.line === position.line && token.character === position.character && token.type === semanticTokenTypes.indexOf(kind)), `${kind} at ${offset}`);
   }

@@ -24,7 +24,8 @@ function createNoteStore(): NoteStore {
   });
 }
 
-class SaveStatusPresenter on thread.main {
+@thread(main)
+class SaveStatusPresenter {
   label: AppKit.NSTextField;
   activeSave: Option<TaskControl>;
 
@@ -59,29 +60,41 @@ class SaveStatusPresenter on thread.main {
   }
 }
 
+// A worker reports a finished save through this `@thread(main)` function:
+// `await` hops the call to main, and the presenter crosses only as an opaque
+// reference.
+@thread(main)
+function reportPersisted(saveStatus: SaveStatusPresenter, noteId: i64): void {
+  saveStatus.persisted(noteId);
+}
+
+@thread(main)
 function createTableController(
   store: NoteStore,
   tableView: AppKit.NSTableView,
   selectedLabel: AppKit.NSTextField
-): NotesTableController on thread.main {
+): NotesTableController {
   return new NotesTableController(store, tableView, selectedLabel);
 }
 
+@thread(main)
 function bindNotesTable(
   notesView: AppKit.NSTableView,
   tableController: NotesTableController
-): objc.Binding on thread.main {
+): objc.Binding {
   return objc.bind(notesView, {
     dataSource: tableController,
     delegate: tableController,
   });
 }
 
-function currentApplication(): AppKit.NSApplication on thread.main {
+@thread(main)
+function currentApplication(): AppKit.NSApplication {
   return AppKit.NSApplication.sharedApplication;
 }
 
-function createWindow(): AppKit.NSWindow on thread.main {
+@thread(main)
+function createWindow(): AppKit.NSWindow {
   const frame = AppKit.NSMakeRect(0.0, 0.0, 820.0, 640.0);
   const style = AppKit.NSWindowStyleMaskTitled
     | AppKit.NSWindowStyleMaskClosable
@@ -95,13 +108,14 @@ function createWindow(): AppKit.NSWindow on thread.main {
   );
 }
 
+@thread(main)
 function runApplication(
   database: NoteDatabase,
   store: NoteStore,
   in databasePath: String,
   loadFailure: Option<i32>,
   updates: TaskScope
-): i32 on thread.main {
+): i32 {
   const app = currentApplication();
   app.setActivationPolicy(AppKit.NSApplicationActivationPolicyRegular);
 
@@ -224,9 +238,7 @@ function runApplication(
         const saveTask = thread.spawn(async move (): Note throws i32 => {
           await delay(1);
           const savedNote = try saveNoteToPath(workerPath, workerNote);
-          await on thread.main using (inout saveStatus) {
-            saveStatus.persisted(noteId);
-          }
+          await reportPersisted(saveStatus, noteId);
           return savedNote;
         });
         const saved = attempt await saveTask;
@@ -305,7 +317,7 @@ async function main(): i32 {
   }
 
   const updates = new TaskScope();
-  const applicationStatus = await on thread.main runApplication(
+  const applicationStatus = runApplication(
     database,
     store,
     databasePath,

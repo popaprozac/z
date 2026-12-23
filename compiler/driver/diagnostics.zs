@@ -35,18 +35,33 @@ function sourceDiagnosticDetail(
     output.append(
       `${path}:${lineNumber}:${columnNumber}: error[${code}]: ${message}`
     );
+    appendSourceExcerpt(inout output, lineNumber, columnNumber, requestedLength, ` ${message}`, source);
   } else {
     output.append(
       `${path}:${lineNumber}:${columnNumber}: error: ${message}`
     );
+    appendSourceExcerpt(inout output, lineNumber, columnNumber, requestedLength, "", source);
   }
+  return output.finish();
+}
+
+// The source line at `lineNumber`, then a caret under each byte of the span
+// and `suffix`. Nothing when the source has no such line.
+function appendSourceExcerpt(
+  inout output: TextBuffer,
+  lineNumber: usize,
+  columnNumber: usize,
+  requestedLength: usize,
+  in suffix: String,
+  in source: String
+): void {
   let line: usize = 1;
   let lineStart: usize = 0;
   while (line < lineNumber && lineStart < source.byteLength) {
     if (source.byteAt(lineStart) == 10) line = line + 1;
     lineStart = lineStart + 1;
   }
-  if (line != lineNumber) return output.finish();
+  if (line != lineNumber) return;
 
   let lineEnd = lineStart;
   while (
@@ -76,10 +91,10 @@ function sourceDiagnosticDetail(
     output.append("^");
     marker = marker + 1;
   }
-  if (code.byteLength > 0) output.append(` ${message}`);
-  return output.finish();
+  output.append(suffix);
 }
 
+// The error, then each note in the same shape, then its help.
 export function diagnosticMessage(
   in error: ModuleResolveError,
   in source: String
@@ -90,7 +105,8 @@ export function diagnosticMessage(
   const code = copy error.code;
   const length = error.length;
   const message = copy error.message;
-  return sourceDiagnosticDetail(
+  let output = TextBuffer();
+  output.append(sourceDiagnosticDetail(
     path,
     line,
     column,
@@ -98,5 +114,15 @@ export function diagnosticMessage(
     length,
     message,
     source
-  );
+  ));
+  for (const note of error.notes) {
+    output.append(`\n${note.path}:${note.line}:${note.column}: note: ${note.message}`);
+    // shortcut: a note in another file prints without its source line; pass
+    // the reader of every file here when a diagnostic first has such a note.
+    if (note.path == error.path) {
+      appendSourceExcerpt(inout output, note.line, note.column, note.length, "", source);
+    }
+  }
+  if (error.help.byteLength > 0) output.append(`\nhelp: ${error.help}`);
+  return output.finish();
 }

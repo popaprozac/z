@@ -90,7 +90,7 @@ The interop model therefore has four explicit tiers:
 | Header import | The native declaration is already representable and safe |
 | `.zd` contract | The ABI needs reusable ownership or behavior facts |
 | `unsafe` | You can make a narrow, local typed assertion |
-| `raw c` / `raw cpp` / `raw objc` | The construct must leave Z's type system entirely |
+| `@raw(c)` / `@raw(cpp)` / `@raw(objc)` function | The construct must leave Z's type system entirely |
 
 See [Native interop](/interop/) for the complete model.
 

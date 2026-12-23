@@ -2,7 +2,7 @@ declare module "objc-selector.h" {
   export function ZSelectorTarget.registerTarget(target: _, selector: _): _ {
     callback selector {
       target target;
-      type (in link: ZSelectorLink) => void on thread.main;
+      type @thread(main) (in link: ZSelectorLink) => void;
       invoked repeatedly;
     }
   }

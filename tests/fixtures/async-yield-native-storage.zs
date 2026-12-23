@@ -11,7 +11,8 @@ struct InboxState {
 
 function makeInbox(): Mutex<InboxState> { return Mutex(InboxState({ count: 0 })); }
 
-function openHandle(): Foundation.NSFileHandle = raw objc {
+@raw(objc)
+function openHandle(): Foundation.NSFileHandle {
   int fd = open("/dev/null", O_RDONLY);
   if (fd < 0) abort();
   return [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];

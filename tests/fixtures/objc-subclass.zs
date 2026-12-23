@@ -1,7 +1,7 @@
 import native from "./objc-subclass.h";
 import { thread } from "std/thread";
 
-type ReadValue = () => i32 on thread.main;
+type ReadValue = @thread(main) () => i32;
 
 function storedTitle(): String {
   const source = "first second";
@@ -13,7 +13,8 @@ struct BodyResource {
   deinit { native.z_subclass_leave_body(); }
 }
 
-class Counter extends native.ZSubclassFixture on thread.main {
+@thread(main)
+class Counter extends native.ZSubclassFixture {
   private offset: i32;
   private title: String;
   private point: native.ZSubclassPoint;
@@ -118,12 +119,14 @@ class Counter extends native.ZSubclassFixture on thread.main {
   }
 }
 
-function publishCounter(): void on thread.main {
+@thread(main)
+function publishCounter(): void {
   const counter = new Counter(40);
   native.z_subclass_publish(counter);
 }
 
-function exerciseAccess(scenario: i32): i32 on thread.main {
+@thread(main)
+function exerciseAccess(scenario: i32): i32 {
   const counter = new Counter(40);
   if (scenario == 1) return native.z_subclass_call_read(counter, 1);
   if (scenario == 2) return native.z_subclass_call_write(counter, 1);
@@ -139,18 +142,21 @@ function exerciseAccess(scenario: i32): i32 on thread.main {
   return native.z_subclass_call_read(counter, 0);
 }
 
-function retainedReader(): ReadValue on thread.main {
+@thread(main)
+function retainedReader(): ReadValue {
   const counter = new Counter(40);
   return move (): i32 => counter.value();
 }
 
-function exerciseEscapingReader(): i32 on thread.main {
+@thread(main)
+function exerciseEscapingReader(): i32 {
   const callback = retainedReader();
   if (native.z_subclass_live_count() != 1) return 2;
   return callback() - 42;
 }
 
-function exercise(): i32 on thread.main {
+@thread(main)
+function exercise(): i32 {
   const counter = new Counter(40);
   const base: native.ZSubclassFixture = counter;
   counter.record(4);

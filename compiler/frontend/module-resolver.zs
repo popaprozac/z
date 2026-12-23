@@ -14,14 +14,18 @@ import {
 import {
   buildResolvedModules,
   findEntryModule,
+  isStandardValueExport,
   parseModuleSources,
   resolveModuleOrder,
 } from "./module-graph.zs";
+import { isStandardModuleHeader } from "./module-paths.zs";
 import {
   ParsedModule,
   ParsedModuleBatch,
+  functionSymbolIndexAt,
   moduleSymbolIndex,
   moduleBindingName as bindingName,
+  reexportSymbolIndex,
 } from "./module-symbols.zs";
 import {
   isPublicCAbiReservedWord,
@@ -29,14 +33,20 @@ import {
   validateModuleNames,
 } from "./semantic-names.zs";
 import { nativeInitializerSelector, optionalSuperclassWrapper } from "./semantic-objc-subclass-bodies.zs";
-import { methodCallShapeWithOptional } from "./semantic-member-lookups.zs";
+import {
+  methodCallShapeWithOptional,
+  namedMethodShapes,
+  overloadedMethodShapes,
+} from "./semantic-member-lookups.zs";
 import {
   buildFactKnown,
   compileTimeNamespaceMember,
   compileTimeSymbol,
   markCompileTimeConstants,
   namesBuildFacts,
-  validateBuildImports,
+  namesTargetFacts,
+  targetFactKnown,
+  targetFactList,
 } from "./comptime.zs";
 import {
   NativeCallAccess,
@@ -81,10 +91,23 @@ import {
   recordForeignCallFacts,
   recordObjCCallFacts,
   recordCallResolution,
+  staticMethodValueAt,
+  symbolVisibleToModule,
 } from "./semantic-evidence.zs";
+import {
+  declaredMethodName,
+  overloadArgumentRank,
+  overloadBoundsSuperset,
+  overloadDisplay,
+  overloadMemberName,
+  overloadMethodName,
+  overloadMoreSpecialized,
+  validateOverloadSets,
+} from "./semantic-overloads.zs";
 import {
   collectionMethodMutates,
   collectionMethodSignature,
+  nativeHandleAddressSignature,
   numericBitsSignature,
   numericBitsType,
   iterationElementType,
@@ -96,7 +119,7 @@ import {
   collectionHasCapacity,
   throwingGeneratorHandleType,
 } from "./semantic-intrinsics.zs";
-import { NativeStandardCallShape, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
+import { NativeStandardCallShape, namespaceHeader, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
 import {
   substituteConstructorDeclaration,
   substituteDeinitDeclaration,
@@ -110,6 +133,7 @@ import {
   activeSuspensionBorrowRoot,
   appendIndependentViewOwner,
   allowArenaBundleMove,
+  allowArenaStoreMove,
   addBorrowedValueBinding,
   addMatchBorrowedValueBinding,
   addMutableValueBinding,
@@ -120,9 +144,12 @@ import {
   borrowMatchValueBindingInPlace,
   borrowValueBindingInPlace,
   copyBindingFlowStates,
+  copyBindingNarrowing,
+  copyBindingOwnership,
   copyValueBindings,
   closeArenaViewBindings,
   expressionViewOrigin,
+  lentCaptureBindingName,
   liveViewBindingForOwner,
   liveViewBindingForStoragePath,
   activeTaskLoanConflict,
@@ -140,10 +167,14 @@ import {
   ownerlessViewOwner,
   setExpressionViewOrigin,
   mergeBindingFlowStates,
+  joinBindingFlowStates,
+  joinBindingOwnership,
+  NativeLoopExit,
   setValueBindingInitialization,
   setValueBindingClassAlias,
   setValueBindingClassAliasContained,
   setValueBindingOwnership,
+  markValueBindingMoved,
   narrowValueBindingToInstance,
   setValueBindingType,
   setValueBindingViewOwner,
@@ -178,8 +209,12 @@ import {
 import {
   consumeOwnedExpressionNode,
   consumeOwnedExpressionSyntax,
+  lentCaptureMoveError,
   expressionStorageRootName,
+  expressionIsTemporaryMemberPath,
   identifierLookupName,
+  markExpressionRootMoved,
+  movedValueError,
   requireInitializedBinding,
   requireInitializedOutputParameters,
   requireOwnedClosureEnvironment,
@@ -209,6 +244,7 @@ import {
   hasKnownAggregate,
   isForeignUnionType,
   isActiveTypeParameter,
+  boundIteratorElementType,
   typeMentionsActiveTypeParameter,
   isKnownMatchVariant,
   matchShape,
@@ -240,10 +276,11 @@ import {
   transparentTypeLocation,
   transparentTypeName,
   typeSatisfiesTrait,
+  generatorIteratorElement,
   iteratorElementType,
-  iteratorNextConformance,
   inferredTypeSymbolLocation,
   isUnresolvedExternalType,
+  objcProtocolChain,
   typeIsZTrait,
   typeSymbolLocation,
   weakTargetTypeSupported,
@@ -256,6 +293,7 @@ import {
   isFloatTypeName,
   isIntegerTypeName,
   isIntrinsicTypeName,
+  isNullableTypeName,
   isNumericTypeName,
   isTypeSymbolKind,
   nativeFunctionDisplayType,
@@ -269,11 +307,13 @@ import {
   fixedArrayShape,
 } from "./semantic-type-shapes.zs";
 import {
+  traitRequirementMethods,
   typeHasMainExecutorLifecycle,
   validateModuleTypes,
 } from "./semantic-type-validation.zs";
 import {
   arenaOwnerBundleFieldName,
+  nativeHandleAddressProblem,
   substituteGenericType,
   typeContainsForeignValueStorage,
   typeContainsNativeObjCStorage,
@@ -298,17 +338,21 @@ import {
   typeNameIsArena,
   typeMovesOnOwnedUse,
   typeIsSharedOption,
+  typeSharesOnAssignment,
   typeSupportsExplicitCopy,
   typeContainsMoveOnlyNative,
 } from "./semantic-type-ownership.zs";
 import {
+  ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleForeignUnionMatch,
   ModuleForeignUnionMatchVariant,
   ModuleGraph,
   ModuleMatchSubjectType,
+  ModuleMethodSignature,
   ModuleOptionalAccessType,
   ModuleClosureCaptures,
+  ModuleClosureScope,
   ModuleDefaultArguments,
   ModuleObjCProtocolMethodResolution,
   ModuleObjCAdapterResolution,
@@ -317,8 +361,11 @@ import {
   ModuleObjCRegistrationResolution,
   ModuleResolveError,
   ModuleResolveErrorKind,
+  ModuleResolveNote,
   ModuleSemanticEvidence,
   ModuleSource,
+  ModuleStaticMethodValue,
+  ModuleStructLiteralResolution,
   ModuleSymbol,
   ModuleSymbolKind,
   ModuleTypeParameterConstraint,
@@ -341,6 +388,7 @@ import {
   ExpressionTree,
   FieldDeclaration,
   FunctionDeclaration,
+  nativeCSpelling,
   Parameter,
   ParameterMode,
   ReceiverMode,
@@ -587,7 +635,8 @@ function expressionNodeClassAliasIdentity(
             modules,
             moduleIndex,
             tree,
-            receiver
+            receiver,
+            bindings
           )) {
             some(location) => match (genericTypeShape(
               modules[location.moduleIndex].symbols[location.symbolIndex].valueType
@@ -602,11 +651,15 @@ function expressionNodeClassAliasIdentity(
             none => {}
           }
         }
-        match (callableSymbolLocation(modules, moduleIndex, tree, callee)) {
+        match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
             some(signature) => {
-              if (signature.classIdentitySource.byteLength > 0) {
+              // An overloaded name does not say which member the call reached.
+              if (
+                signature.classIdentitySource.byteLength > 0
+                && !modules[location.moduleIndex].symbols[location.symbolIndex].overloaded
+              ) {
                 const sourceIndex = moduleSymbolIndex(
                   modules[location.moduleIndex],
                   signature.classIdentitySource
@@ -734,13 +787,14 @@ function recordAggregateClassAliasFields(
         && tree.nodes[root].children.length > 0
       ) {
         const callee = tree.nodes[root].children[0];
-        match (callableSymbolLocation(modules, moduleIndex, tree, callee)) {
+        match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
             some(signature) => {
               let sourceIndex: usize = 0;
               while (
-                sourceIndex < signature.classIdentityFieldNames.length
+                !modules[location.moduleIndex].symbols[location.symbolIndex].overloaded
+                && sourceIndex < signature.classIdentityFieldNames.length
                 && sourceIndex < signature.classIdentityParameterIndices.length
               ) {
                 const fieldName = view signature.classIdentityFieldNames[sourceIndex];
@@ -940,9 +994,8 @@ function expressionClassAliasIsContained(
           some(location) => match (
             in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature
           ) {
-            some(signature) => match (in signature.constructorSignature) {
-              some(_) => return false;
-              none => {}
+            some(signature) => {
+              if (signature.constructors.length > 0) return false;
             }
             none => {}
           }
@@ -1343,6 +1396,42 @@ function recordClosureCaptures(
   evidence.closureCaptures.push(ModuleClosureCaptures({ offset, names: copy captures }));
 }
 
+function recordClosureScope(
+  in tree: ExpressionTree,
+  index: usize,
+  in parameterTypes: Array<String>,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  let parameterNames = Array<String>();
+  let parameterLines = Array<usize>();
+  let parameterColumns = Array<usize>();
+  for (const child of tree.nodes[index].children) {
+    if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) {
+      parameterNames.push(copy tree.nodes[child].value);
+      parameterLines.push(tree.nodes[child].line);
+      parameterColumns.push(tree.nodes[child].column);
+    }
+  }
+  const entry = ModuleClosureScope({
+    offset: tree.nodes[index].offset,
+    endOffset: tree.nodes[index].endOffset,
+    parameterNames,
+    parameterTypes: copy parameterTypes,
+    parameterLines,
+    parameterColumns,
+  });
+  let existing: usize = 0;
+  while (existing < evidence.closureScopes.length) {
+    if (evidence.closureScopes[existing].offset == entry.offset) break;
+    existing = existing + 1;
+  }
+  if (existing < evidence.closureScopes.length) {
+    evidence.closureScopes[existing] = move entry;
+  } else {
+    evidence.closureScopes.push(move entry);
+  }
+}
+
 function closureCaptureNames(
   in arena: StatementArena,
   in tree: ExpressionTree,
@@ -1397,6 +1486,12 @@ function closureCaptureNames(
 
 function threadBodyClosureBindingName(offset: usize): String {
   return `__z_native_thread_body_closure_${offset}`;
+}
+
+// Marks a closure its destination runs exactly once, whose body may give away
+// the values it captured.
+function runOnceClosureBindingName(offset: usize): String {
+  return `__z_native_run_once_closure_${offset}`;
 }
 
 function closureCaptureModeBindingName(in capture: String): String {
@@ -1581,6 +1676,37 @@ function buildsOptionNone(in tree: ExpressionTree, index: usize): boolean {
   const receiver = tree.nodes[index].children[0];
   return typeExpressionName(tree, receiver) == "Option"
     && identifierLookupName(tree.nodes[index].value) == "none";
+}
+
+// A bare `Option.none`, or a `Result` variant read without its type
+// arguments, takes them from the expected type, so it fits only an expected
+// instance of its enum; anywhere else it is a mismatch, as `Option<i32>.none`
+// is. With no expected type it stays untyped for its context to settle.
+function requireBareVariantContext(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in memberName: String,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const enumName = typeExpressionName(tree, tree.nodes[index].children[0]);
+  if (!(enumName == "Option" && memberName == "none") && enumName != "Result") return;
+  if (moduleSymbolIndex(modules[moduleIndex], enumName) < modules[moduleIndex].symbols.length) return;
+  let expected = contextualExpectedType(bindings, tree, index);
+  if (expected.byteLength == 0 || stringStartsWith(expected, "__z_native_")) return;
+  if (stringStartsWith(expected, "view ")) expected = expected.copyBytes(5, expected.byteLength);
+  const target = transparentTypeName(modules, moduleIndex, expected);
+  match (genericTypeShape(target)) {
+    some(shape) => {
+      if (shape.base == enumName) return;
+    }
+    none => {}
+  }
+  const expectedDisplay = sourceTypeDisplayName(modules, moduleIndex, expected);
+  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    `expected ${expectedDisplay}, found ${enumName}`, tree.nodes[index].line, tree.nodes[index].column);
 }
 
 // Whether every owner a view is tied to is an immutable input of the
@@ -1831,22 +1957,276 @@ function requireMainExecutorContext(
   in requiredAffinity: String,
   in subject: String
 ): void throws ModuleResolveError {
+  try requireMainExecutor(module, tree, index, bindings, requiredAffinity, subject, false);
+}
+
+// The callee path a main-only call spells, such as `window.measure`, or empty.
+function mainOnlyCalleeSpelling(in tree: ExpressionTree, index: usize): String {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.identifierExpression) return copy node.value;
+  if (node.kind != ExpressionKind.memberExpression || node.children.length != 1) return "";
+  const receiver = mainOnlyCalleeSpelling(tree, node.children[0]);
+  if (receiver.byteLength == 0) return "";
+  return `${receiver}.${node.value}`;
+}
+
+// How code on another thread makes the main-only call at `index` (the call or
+// its callee): with `await`, from async code.
+function mainOnlyCallHint(
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): String {
+  let call = index;
+  if (tree.nodes[call].kind != ExpressionKind.callExpression) {
+    call = tree.nodes.length;
+    let candidate: usize = 0;
+    while (candidate < tree.nodes.length) {
+      if (tree.nodes[candidate].kind == ExpressionKind.callExpression
+        && tree.nodes[candidate].children.length > 0
+        && tree.nodes[candidate].children[0] == index) call = candidate;
+      candidate = candidate + 1;
+    }
+    if (call == tree.nodes.length) return "";
+  }
+  const callee = mainOnlyCalleeSpelling(tree, tree.nodes[call].children[0]);
+  if (callee.byteLength == 0) return "";
+  const spelled = tree.nodes[call].children.length > 1 ? `${callee}(...)` : `${callee}()`;
+  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+  if (asyncContext.byteLength > 0) return `; write \`await ${spelled}\``;
+  if (valueBindingType(bindings, "__z_native_thread_body") == "true") {
+    return `; make this closure \`async\` and write \`await ${spelled}\``;
+  }
+  return "";
+}
+
+// `callHint`: the subject is a call, so the error shows how to await it.
+function requireMainExecutor(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in requiredAffinity: String,
+  in subject: String,
+  callHint: boolean
+): void throws ModuleResolveError {
   if (
     requiredAffinity.byteLength == 0
     || requiredAffinity != "thread.main"
     || currentExecutorContext(bindings) == "thread.main"
   ) return;
+  // The call an `await` or `task` is trying (awaitedCallHops): its callee
+  // needing thread.main makes it a hop, not an error. Once it is one, its
+  // callee runs there while the rest is checked here (inferPlacedCallType).
+  const offset = `${tree.nodes[index].offset}`;
+  const hoppedPath = hopPathBindingName(true, tree.nodes[index].offset);
+  const hopPath = hopPathBindingName(false, tree.nodes[index].offset);
+  if (valueBindingType(bindings, "__z_native_hopped_call") == offset
+    || valueBindingType(bindings, "__z_native_hopped_callee") == offset
+    || valueBindingType(bindings, hoppedPath) == "true") return;
+  if (valueBindingType(bindings, "__z_native_hop_call") == offset
+    || valueBindingType(bindings, "__z_native_hop_callee") == offset
+    || valueBindingType(bindings, hopPath) == "true") {
+    const signal = awaitedHopSignal();
+    throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      signal,
+      tree.nodes[index].line,
+      tree.nodes[index].column
+    );
+  }
   let length = tree.nodes[index].value.byteLength;
   if (length == 0) length = 1;
+  const hint = callHint ? mainOnlyCallHint(tree, index, bindings) : "";
   throw codedModuleResolutionError(
     ModuleResolveErrorKind.typeMismatch,
     "Z0711",
     module.path,
-    `${subject} requires thread.main executor context`,
+    `${subject} requires thread.main executor context${hint}`,
     tree.nodes[index].line,
     tree.nodes[index].column,
     length
   );
+}
+
+// `@thread(any)` on a member of a `@thread(main)` type opts it out of main.
+// Other threads read such a field while thread.main runs, so it is readonly
+// and of a type threads share. Such a method runs off thread.main, so `this`
+// reaches only members it may use there: no use passes, returns, or keeps it.
+function validateThreadOptOuts(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in aggregate: AggregateDeclaration
+): void throws ModuleResolveError {
+  const isolated = aggregate.executorAffinity == "thread.main";
+  for (const field of aggregate.fields) {
+    if (field.executorAffinity != "thread.any") continue;
+    if (!isolated) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`@thread(any)\` on field "${field.name}" opts out of its type's \`@thread(main)\`, but "${aggregate.name}" is not marked \`@thread(main)\``,
+        field.line, field.column);
+    }
+    if (!field.readonlyField) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`@thread(any)\` field "${aggregate.name}.${field.name}" must be \`readonly\`: other threads read it while thread.main runs`,
+        field.line, field.column);
+    }
+    if (!typeIsThreadShareable(modules, moduleIndex, field.type.name)) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`@thread(any)\` field "${aggregate.name}.${field.name}" has type "${field.type.name}", which threads cannot share`,
+        field.line, field.column);
+    }
+  }
+  if (!isolated) return;
+  for (const method of aggregate.methods) {
+    if (method.threadContract != "thread.any" || method.staticMethod) continue;
+    for (const statement of method.body.nodes) {
+      try requireMemberThisUses(module, aggregate.name, method.name, statement.expression);
+      try requireMemberThisUses(module, aggregate.name, method.name, statement.secondExpression);
+    }
+  }
+}
+
+// Each `this` in an expression of an `@thread(any)` method is the object of a
+// member access, which the member's own thread then checks.
+function requireMemberThisUses(
+  in module: ParsedModule,
+  in typeName: String,
+  in methodName: String,
+  in expression: Option<ExpressionSyntax>
+): void throws ModuleResolveError {
+  match (in expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let reached = Array<boolean>();
+        for (const _ of tree.nodes) {
+          reached.push(false);
+        }
+        for (const node of tree.nodes) {
+          if (node.kind == ExpressionKind.memberExpression && node.children.length > 0) {
+            reached[node.children[0]] = true;
+          }
+        }
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          if (tree.nodes[index].kind == ExpressionKind.identifierExpression
+            && tree.nodes[index].value == "this" && !reached[index]) {
+            throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+              `\`@thread(any)\` method "${typeName}.${methodName}" may use \`this\` only to reach its type's \`@thread(any)\` members`,
+              tree.nodes[index].line, tree.nodes[index].column);
+          }
+          index = index + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// The message a trial check of an awaited call stops with when its callee
+// needs thread.main and the caller is elsewhere.
+function awaitedHopSignal(): String {
+  return "__z_native_awaited_hop";
+}
+
+// The binding marking the field read at `offset` as one an awaited hop makes
+// on thread.main: `hopped` once the await is checked as a hop, otherwise
+// while a trial check decides whether it is one.
+function hopPathBindingName(hopped: boolean, offset: usize): String {
+  return hopped ? `__z_native_hopped_path_${offset}` : `__z_native_hop_path_${offset}`;
+}
+
+// Marks the field reads an awaited hop makes on thread.main in the same trip
+// as its call or read: from `start` (a callee, or the read itself) down the
+// member accesses of its receiver. Field reads are navigation; anything else
+// on the way, such as a call, is work that needs its own `await`.
+function addHopPathBindings(
+  inout bindings: Array<NativeValueBinding>,
+  in tree: ExpressionTree,
+  start: usize,
+  hopped: boolean
+): void {
+  let index = start;
+  while (index < tree.nodes.length && tree.nodes[index].kind == ExpressionKind.memberExpression
+    && !tree.nodes[index].optionalAccess && tree.nodes[index].children.length == 1) {
+    const name = hopPathBindingName(hopped, tree.nodes[index].offset);
+    addValueBinding(inout bindings, name, "true");
+    index = tree.nodes[index].children[0];
+  }
+}
+
+// The field `await` reads at `operand`, past one `copy`, when the operand is
+// a member access: `await window.count` or `await copy window.title`.
+// Otherwise the tree's length.
+function awaitedFieldRead(in tree: ExpressionTree, operand: usize): usize {
+  let read = operand;
+  if (tree.nodes[read].kind == ExpressionKind.unaryExpression && tree.nodes[read].value == "copy"
+    && tree.nodes[read].children.length == 1) read = tree.nodes[read].children[0];
+  if (tree.nodes[read].kind != ExpressionKind.memberExpression || tree.nodes[read].optionalAccess
+    || tree.nodes[read].children.length != 1) return tree.nodes.length;
+  return read;
+}
+
+// Whether the field `await` reads at `operand` needs thread.main, from a
+// caller that is not on it, as awaitedCallHops decides for a call: a trial
+// check stops at the first field on the read's path that needs it.
+function awaitedReadHops(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  operand: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  const read = awaitedFieldRead(tree, operand);
+  if (read >= tree.nodes.length) return false;
+  let trialBindings = copyValueBindings(bindings);
+  addValueBinding(inout trialBindings, "__z_native_executor_context", "");
+  addHopPathBindings(inout trialBindings, tree, read, false);
+  let trialEvidence = emptySemanticEvidence();
+  const outcome = attempt inferExpressionNodeType(
+    module, modules, moduleIndex, arena, tree, operand, inout trialBindings, inout trialEvidence
+  );
+  return match (outcome) {
+    success(_) => false;
+    failure(error) => error.message == awaitedHopSignal();
+  };
+}
+
+// Whether the callee of the call `await` or `task` applies at `callIndex`
+// needs thread.main, from a caller that is not on it: a trial check of the
+// call, with throwaway state, stops at that callee's requirement. A callee
+// reports its requirement before its arguments are checked.
+function awaitedCallHops(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  if (tree.nodes[callIndex].kind != ExpressionKind.callExpression) return false;
+  let trialBindings = copyValueBindings(bindings);
+  addValueBinding(inout trialBindings, "__z_native_executor_context", "");
+  addValueBinding(inout trialBindings, "__z_native_hop_call", `${tree.nodes[callIndex].offset}`);
+  if (tree.nodes[callIndex].children.length > 0) {
+    const callee = tree.nodes[callIndex].children[0];
+    addValueBinding(inout trialBindings, "__z_native_hop_callee", `${tree.nodes[callee].offset}`);
+    addHopPathBindings(inout trialBindings, tree, callee, false);
+  }
+  let trialEvidence = emptySemanticEvidence();
+  const outcome = attempt inferExpressionNodeType(
+    module, modules, moduleIndex, arena, tree, callIndex, inout trialBindings, inout trialEvidence
+  );
+  return match (outcome) {
+    success(_) => false;
+    failure(error) => error.message == awaitedHopSignal();
+  };
 }
 
 // What a `return` must give where these bindings are in view. A generator
@@ -2103,6 +2483,19 @@ function namesBuildImport(
   return shadow.byteLength == 0 && namesBuildFacts(module, name);
 }
 
+// `target` from std/target, where no local shadows it.
+function namesTargetImport(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  if (tree.nodes[index].kind != ExpressionKind.identifierExpression) return false;
+  const name = identifierLookupName(tree.nodes[index].value);
+  const shadow = valueBindingType(bindings, name);
+  return shadow.byteLength == 0 && namesTargetFacts(module.program, name);
+}
+
 function compileTimeConditionError(
   in module: ParsedModule,
   in tree: ExpressionTree,
@@ -2114,7 +2507,7 @@ function compileTimeConditionError(
     tree.nodes[index].line, tree.nodes[index].column, 1);
 }
 
-// `if comptime (condition)`: the condition may use only build facts, `true`,
+// `if comptime (condition)`: the condition may use only build and target facts, `true`,
 // `false`, boolean module constants whose values are known at compile time,
 // `!`, `&&`, `||`, and parentheses.
 function requireCompileTimeCondition(
@@ -2152,13 +2545,14 @@ function requireCompileTimeCondition(
     const owner = identifierLookupName(tree.nodes[node.children[0]].value);
     const member = identifierLookupName(node.value);
     if (namesBuildImport(module, tree, node.children[0], bindings)) return;
+    if (namesTargetImport(module, tree, node.children[0], bindings)) return;
     const local = valueBindingType(bindings, owner);
     if (local.byteLength == 0 && compileTimeNamespaceMember(modules, moduleIndex, owner, member)) return;
     throw compileTimeConditionError(module, tree, index,
-      `"${owner}.${member}" is neither a build fact nor a boolean module constant whose value is known at compile time`);
+      `"${owner}.${member}" is neither a build or target fact nor a boolean module constant whose value is known at compile time`);
   }
   throw compileTimeConditionError(module, tree, index,
-    "this part is not: the condition may use only build facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses");
+    "this part is not: the condition may use only build and target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses");
 }
 
 function importedStandardNamespace(
@@ -2172,6 +2566,22 @@ function importedStandardNamespace(
       && declaration.moduleName == localName
       && declaration.header == header
     ) return true;
+  }
+  return false;
+}
+
+// Whether `localName` is bound by an import from a std module, as a namespace
+// or as one selected name.
+function importsNameFromStandardModule(in module: ParsedModule, in localName: String): boolean {
+  for (const declaration of module.program.imports) {
+    if (declaration.reexport || !isStandardModuleHeader(declaration.header)) continue;
+    if (!declaration.selective) {
+      if (declaration.moduleName == localName) return true;
+      continue;
+    }
+    for (const binding of declaration.bindings) {
+      if (binding.localName == localName) return true;
+    }
   }
   return false;
 }
@@ -2194,6 +2604,7 @@ function standardChannelTypeKind(
     "Receiver",
     "SyncSender",
     "SyncReceiver",
+    "OneshotSender",
     "ChannelClosed"
   );
   for (const name of names) {
@@ -2711,6 +3122,8 @@ function inferContextualObjectExpressionNode(
     }
     try requireInitializedBinding(
       module,
+      modules,
+      moduleIndex,
       tree,
       arenaOperand,
       bindings,
@@ -2834,6 +3247,8 @@ function inferContextualObjectExpressionNode(
     }
     try requireInitializedBinding(
       module,
+      modules,
+      moduleIndex,
       tree,
       sourceIndex,
       bindings,
@@ -2995,8 +3410,13 @@ function inferContextualObjectExpressionNode(
       }
     }
     if (spreadMode == "move") {
-      // A type naming a type parameter waits for each instance.
-      if (!typeMentionsActiveTypeParameter(bindings, sourceType) && !typeMovesOnOwnedUse(modules, moduleIndex, sourceType)) {
+      // A type naming a type parameter moves in every instance, as a plain
+      // copy where it is copyable; the instance finds the move by offset.
+      const typeParameterSource = typeMentionsActiveTypeParameter(bindings, sourceType);
+      if (typeParameterSource) evidence.typeParameterMoves.add(tree.nodes[spreadIndex].offset);
+      if (!typeParameterSource
+        && !modules[moduleIndex].semanticEvidence.typeParameterMoves.has(tree.nodes[spreadIndex].offset)
+        && !typeMovesOnOwnedUse(modules, moduleIndex, sourceType)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
@@ -3355,7 +3775,7 @@ function inferContextualObjectExpressionNode(
     tree.nodes[index].column
   );
   if (arenaBundleOwner.byteLength > 0) {
-    closeArenaViewBindings(inout bindings, arenaBundleOwner);
+    closeArenaViewBindings(inout bindings, arenaBundleOwner, tree.nodes[index].line, tree.nodes[index].column);
   } else if (typeContainsStoredView(
     modules,
     moduleIndex,
@@ -3383,7 +3803,75 @@ function inferContextualObjectExpressionNode(
       tree.nodes[index].column, constructed, inout evidence);
     none => {}
   }
+  recordStructLiteral(modules, moduleIndex, tree, index, constructed, inout evidence);
   return constructed;
+}
+
+// A checked struct literal, for program metadata: the struct, its type
+// arguments, and each written entry's checked type, under the literal's `{`.
+// A named `Type({ ... })` moves it to its `(` (anchorStructLiteralAtCall).
+function recordStructLiteral(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  objectIndex: usize,
+  in constructed: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  const structType = transparentTypeName(modules, moduleIndex, constructed);
+  const location = match (inferredTypeSymbolLocation(modules, moduleIndex, structType)) {
+    some(found) => found;
+    none => ModuleSymbolLocation({ moduleIndex: modules.length, symbolIndex: 0 });
+  };
+  if (
+    location.moduleIndex >= modules.length
+    || modules[location.moduleIndex].symbols[location.symbolIndex].kind
+      != ModuleSymbolKind.structSymbol
+  ) return;
+  let typeArguments = Array<String>();
+  match (genericTypeShape(structType)) {
+    some(generic) => {
+      for (const argument of generic.arguments) {
+        typeArguments.push(copy argument);
+      }
+    }
+    none => {}
+  }
+  let entryTypes = Array<String>();
+  for (const label of tree.nodes[objectIndex].labels) {
+    if (label == "...") {
+      entryTypes.push(copy structType);
+      continue;
+    }
+    match (aggregateFieldShape(modules, moduleIndex, structType, label)) {
+      some(field) => entryTypes.push(copy field.typeName);
+      none => entryTypes.push("");
+    }
+  }
+  evidence.structLiterals.push(ModuleStructLiteralResolution({
+    offset: tree.nodes[objectIndex].offset,
+    line: tree.nodes[objectIndex].line,
+    column: tree.nodes[objectIndex].column,
+    targetModuleIndex: location.moduleIndex,
+    targetSymbolIndex: location.symbolIndex,
+    typeArguments,
+    entryTypes,
+  }));
+}
+
+// A named `Type({ ... })` is one site anchored at its `(`, as a call is; its
+// object was just recorded under its `{`.
+function anchorStructLiteralAtCall(
+  in tree: ExpressionTree,
+  callIndex: usize,
+  objectIndex: usize,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  const count = evidence.structLiterals.length;
+  if (count == 0 || evidence.structLiterals[count - 1].offset != tree.nodes[objectIndex].offset) return;
+  evidence.structLiterals[count - 1].offset = tree.nodes[callIndex].offset;
+  evidence.structLiterals[count - 1].line = tree.nodes[callIndex].line;
+  evidence.structLiterals[count - 1].column = tree.nodes[callIndex].column;
 }
 
 function inferMatchExpressionNodeType(
@@ -3659,11 +4147,7 @@ function inferMatchExpressionNodeType(
       borrowMatchValueBindingInPlace(inout armBindings, subjectRoot);
     }
     if (optionalViewSubject && subjectRoot.byteLength > 0) {
-      setValueBindingOwnership(
-        inout armBindings,
-        subjectRoot,
-        NativeOwnershipState.moved
-      );
+      markExpressionRootMoved(inout armBindings, subjectRoot, tree, subjectIndex);
     }
     if (!wildcard) try addMatchArmValueBindings(
         module,
@@ -4397,110 +4881,9 @@ function inferObjCRegistration(
   let protocolNativeNames = Array<String>();
   let protocolMethods = Array<ModuleObjCProtocolMethodResolution>();
   for (const protocol of add.method.objectiveCParameterProtocols) {
-    const protocolLocation = match (typeSymbolLocation(
-      modules,
-      moduleIndex,
-      protocol.protocolName
-    )) {
-      some(location) => location;
-      none => throw objcRegistrationError(
-        module,
-        tree,
-        handlerNode,
-        `objc.register lost Objective-C protocol metadata for ${protocol.protocolName}`
-      );
-    };
-    const protocolSymbol = view modules[protocolLocation.moduleIndex].symbols[
-      protocolLocation.symbolIndex
-    ];
-    match (in protocolSymbol.typeSignature) {
-      some(protocolSignature) => {
-        let protocolNativeName = protocolSymbol.importedName.copyBytes(
-          0,
-          protocolSymbol.importedName.byteLength
-        );
-        if (protocolSignature.foreignNativeName.byteLength > 0) {
-          protocolNativeName = protocolSignature.foreignNativeName.copyBytes(
-            0,
-            protocolSignature.foreignNativeName.byteLength
-          );
-        }
-        let protocolAlreadyPresent = false;
-        for (const existing of protocolNativeNames) {
-          if (existing == protocolNativeName) protocolAlreadyPresent = true;
-        }
-        if (!protocolAlreadyPresent) protocolNativeNames.push(
-          protocolNativeName.copyBytes(0, protocolNativeName.byteLength)
-        );
-        for (const requirement of protocolSignature.methods) {
-          if (
-            requirement.staticMethod
-            || requirement.objectiveCSelector.byteLength == 0
-          ) continue;
-          let targetName = "";
-          match (in modules[handlerLocation.moduleIndex].symbols[
-            handlerLocation.symbolIndex
-          ].typeSignature) {
-            some(handlerSignature) => {
-              for (const method of handlerSignature.methods) {
-                if (
-                  !method.staticMethod
-                  && (
-                    method.objectiveCImplementationSelector
-                      == requirement.objectiveCSelector
-                    || (
-                      method.objectiveCImplementationSelector.byteLength == 0
-                      && method.name == requirement.name
-                    )
-                  )
-                ) {
-                  targetName = method.name.copyBytes(0, method.name.byteLength);
-                }
-              }
-            }
-            none => {}
-          }
-          if (targetName.byteLength == 0) {
-            if (requirement.objectiveCRequired) throw objcRegistrationError(
-              module,
-              tree,
-              handlerNode,
-              `${handlerType} does not provide Objective-C protocol method ${requirement.name}`
-            );
-            continue;
-          }
-          let nativeParameterTypes = Array<String>();
-          for (const nativeType of requirement.objectiveCParameterNativeTypes) {
-            nativeParameterTypes.push(nativeType.copyBytes(
-              0,
-              nativeType.byteLength
-            ));
-          }
-          protocolMethods.push(ModuleObjCProtocolMethodResolution({
-            protocolNativeName: protocolNativeName.copyBytes(
-              0,
-              protocolNativeName.byteLength
-            ),
-            targetName,
-            selector: requirement.objectiveCSelector.copyBytes(
-              0,
-              requirement.objectiveCSelector.byteLength
-            ),
-            nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
-              0,
-              requirement.objectiveCNativeReturnType.byteLength
-            ),
-            nativeParameterTypes,
-          }));
-        }
-      }
-      none => throw objcRegistrationError(
-        module,
-        tree,
-        handlerNode,
-        `objc.register lost Objective-C protocol metadata for ${protocol.protocolName}`
-      );
-    }
+    try appendObjCProtocolAdapterPlan(module, modules, moduleIndex, tree, handlerNode, handlerNode,
+      handlerType, handlerLocation, protocol.protocolName, "objc.register", "Z0812",
+      inout protocolNativeNames, inout protocolMethods);
   }
   let addParameterNativeTypes = Array<String>();
   for (const nativeType of add.method.objectiveCParameterNativeTypes) {
@@ -4545,8 +4928,9 @@ function inferObjCRegistration(
 }
 
 // The methods a Z class's generated Objective-C adapter forwards for one
-// imported protocol, appended with that protocol's native name. objc.adapt
-// and objc.bind share it; `operation` and `code` name the caller.
+// imported protocol and the protocols it extends, appended with that
+// protocol's native name. objc.adapt, objc.bind, and objc.register share it;
+// `operation` and `code` name the caller.
 function appendObjCProtocolAdapterPlan(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -4598,61 +4982,6 @@ function appendObjCProtocolAdapterPlan(
           protocolSignature.foreignNativeName.byteLength
         );
       }
-      for (const requirement of protocolSignature.methods) {
-        if (
-          requirement.staticMethod
-          || requirement.objectiveCSelector.byteLength == 0
-        ) continue;
-        let targetName = "";
-        match (in modules[ownerLocation.moduleIndex].symbols[
-          ownerLocation.symbolIndex
-        ].typeSignature) {
-          some(ownerSignature) => {
-            for (const method of ownerSignature.methods) {
-              if (
-                !method.staticMethod
-                && (
-                  method.objectiveCImplementationSelector
-                    == requirement.objectiveCSelector
-                  || (
-                    method.objectiveCImplementationSelector.byteLength == 0
-                    && method.name == requirement.name
-                  )
-                )
-              ) targetName = method.name.copyBytes(0, method.name.byteLength);
-            }
-          }
-          none => {}
-        }
-        if (targetName.byteLength == 0) {
-          if (requirement.objectiveCRequired) throw objcCodedError(module, tree, ownerNode, code, `${ownerType} does not provide Objective-C protocol method ${requirement.name}`
-          );
-          continue;
-        }
-        let nativeParameterTypes = Array<String>();
-        for (const nativeType of requirement.objectiveCParameterNativeTypes) {
-          nativeParameterTypes.push(nativeType.copyBytes(
-            0,
-            nativeType.byteLength
-          ));
-        }
-        protocolMethods.push(ModuleObjCProtocolMethodResolution({
-          protocolNativeName: protocolNativeName.copyBytes(
-            0,
-            protocolNativeName.byteLength
-          ),
-          targetName,
-          selector: requirement.objectiveCSelector.copyBytes(
-            0,
-            requirement.objectiveCSelector.byteLength
-          ),
-          nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
-            0,
-            requirement.objectiveCNativeReturnType.byteLength
-          ),
-          nativeParameterTypes,
-        }));
-      }
     }
     none => {}
   }
@@ -4660,6 +4989,78 @@ function appendObjCProtocolAdapterPlan(
   );
   if (!protocolMetadataValid) throw objcCodedError(module, tree, protocolNode, code, `${operation} requires an imported Objective-C protocol, found ${protocolType}`
   );
+  const chain = objcProtocolChain(modules, protocolLocation);
+  for (const declaring of chain) {
+    const declaringSymbol = view modules[declaring.moduleIndex].symbols[declaring.symbolIndex];
+    match (in declaringSymbol.typeSignature) {
+      some(declaringSignature) => {
+        for (const requirement of declaringSignature.methods) {
+          if (
+            requirement.staticMethod
+            || requirement.objectiveCSelector.byteLength == 0
+          ) continue;
+          // A selector already answered for an earlier protocol, or nearer in
+          // this chain, is forwarded once.
+          let answered = false;
+          for (const known of protocolMethods) {
+            if (known.selector == requirement.objectiveCSelector) answered = true;
+          }
+          if (answered) continue;
+          let targetName = "";
+          match (in modules[ownerLocation.moduleIndex].symbols[
+            ownerLocation.symbolIndex
+          ].typeSignature) {
+            some(ownerSignature) => {
+              for (const method of ownerSignature.methods) {
+                if (
+                  !method.staticMethod
+                  && (
+                    method.objectiveCImplementationSelector
+                      == requirement.objectiveCSelector
+                    || (
+                      method.objectiveCImplementationSelector.byteLength == 0
+                      && method.name == requirement.name
+                      && !method.overloaded
+                    )
+                  )
+                ) targetName = overloadMethodName(method);
+              }
+            }
+            none => {}
+          }
+          if (targetName.byteLength == 0) {
+            if (requirement.objectiveCRequired) throw objcCodedError(module, tree, ownerNode, code, `${ownerType} does not provide Objective-C protocol method ${requirement.name}`
+            );
+            continue;
+          }
+          let nativeParameterTypes = Array<String>();
+          for (const nativeType of requirement.objectiveCParameterNativeTypes) {
+            nativeParameterTypes.push(nativeType.copyBytes(
+              0,
+              nativeType.byteLength
+            ));
+          }
+          protocolMethods.push(ModuleObjCProtocolMethodResolution({
+            protocolNativeName: copy declaringSymbol.importedName,
+            targetName,
+            selector: requirement.objectiveCSelector.copyBytes(
+              0,
+              requirement.objectiveCSelector.byteLength
+            ),
+            nativeReturnType: requirement.objectiveCNativeReturnType.copyBytes(
+              0,
+              requirement.objectiveCNativeReturnType.byteLength
+            ),
+            nativeParameterTypes,
+          }));
+        }
+      }
+      none => {}
+    }
+  }
+  for (const existing of protocolNativeNames) {
+    if (existing == protocolNativeName) return;
+  }
   protocolNativeNames.push(move protocolNativeName);
 }
 
@@ -4709,6 +5110,8 @@ function inferObjCAdapter(
   const ownerName = identifierLookupName(tree.nodes[ownerNode].value);
   try requireInitializedBinding(
     module,
+    modules,
+    moduleIndex,
     tree,
     ownerNode,
     bindings,
@@ -4870,7 +5273,7 @@ function inferObjCBinding(
     if (tree.nodes[valueNode].kind != ExpressionKind.identifierExpression) throw objcCodedError(module, tree,
       valueNode, "Z0810", "objc.bind protocol owners must be stored Z class bindings");
     const ownerName = identifierLookupName(tree.nodes[valueNode].value);
-    try requireInitializedBinding(module, tree, valueNode, bindings, ownerName);
+    try requireInitializedBinding(module, modules, moduleIndex, tree, valueNode, bindings, ownerName);
     const ownerType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, valueNode,
       inout bindings, inout evidence);
     try requireSettledExpressionType(module, tree, valueNode, ownerType);
@@ -5015,6 +5418,163 @@ function optionalReceiverPayloadType(in typeName: String): Option<String> {
     none => {}
   }
   return Option<String>.none;
+}
+
+// A node in a `??` fallback that lowering runs ahead of its statement, which
+// would run the fallback when the left side has a payload; tree length if
+// there is none. A closure's body runs later, so it is not searched.
+function fallbackRunsAheadNode(in tree: ExpressionTree, index: usize): usize {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.closureExpression) return tree.nodes.length;
+  if (
+    kind == ExpressionKind.tryExpression
+    || kind == ExpressionKind.attemptExpression
+    || kind == ExpressionKind.awaitExpression
+    || kind == ExpressionKind.spawnExpression
+    || kind == ExpressionKind.matchExpression
+    || kind == ExpressionKind.ifExpression
+    || kind == ExpressionKind.whileExpression
+    || kind == ExpressionKind.forExpression
+    || kind == ExpressionKind.valueBlockExpression
+    || kind == ExpressionKind.unsafeExpression
+    || kind == ExpressionKind.asyncScopeExpression
+    || kind == ExpressionKind.executorPlacementExpression
+    || kind == ExpressionKind.executorOnExpression
+  ) return index;
+  for (const child of tree.nodes[index].children) {
+    const found = fallbackRunsAheadNode(tree, child);
+    if (found < tree.nodes.length) return found;
+  }
+  return tree.nodes.length;
+}
+
+// `left ?? fallback`: the payload of an Option or a nullable Objective-C
+// reference, or the fallback, which runs only when there is none. A stored
+// payload with cleanup is lent, as `?.` lends one: the result is a view tied
+// to the left side's owner, so the fallback must outlive it too (a literal or
+// a stored value). A payload the left side made is taken, so the fallback
+// must then be owned as well. A shared identity (a class, an Objective-C
+// object, a Weak, a function value, or a sending channel endpoint) is shared
+// as a plain read shares it: the result is an owned reference either way.
+function inferFallbackExpressionType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in left: String,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const leftNode = tree.nodes[index].children[0];
+  const fallbackNode = tree.nodes[index].children[1];
+  let payload = "";
+  let nullableReference = false;
+  let shared = false;
+  if (left.byteLength > 0) {
+    let optionType = transparentTypeName(modules, moduleIndex, left);
+    if (stringStartsWith(optionType, "view ")) {
+      const viewed = optionType.copyBytes(5, optionType.byteLength);
+      optionType = transparentTypeName(modules, moduleIndex, viewed);
+    }
+    match (optionalReceiverPayloadType(optionType)) {
+      some(found) => payload = copy found;
+      none => {}
+    }
+    shared = typeIsSharedOption(modules, moduleIndex, optionType);
+    const target = nullableTargetType(optionType);
+    if (payload.byteLength == 0 && target.byteLength > 0
+      && typeIsNativeObjCReference(modules, moduleIndex, target)) {
+      payload = copy target;
+      nullableReference = true;
+    }
+    if (payload.byteLength == 0) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `\`??\` needs an Option or a nullable Objective-C reference on its left, found ${left}`,
+        tree.nodes[leftNode].line, tree.nodes[leftNode].column);
+    }
+  }
+  const payloadView = stringStartsWith(payload, "view ");
+  const payloadValue = payloadView ? payload.copyBytes(5, payload.byteLength) : copy payload;
+  let cleanupVisiting = Array<String>();
+  const valueCleanup = payload.byteLength > 0 && !nullableReference
+    && typeHasCleanup(modules, moduleIndex, payloadValue, cleanupVisiting);
+  const cleanup = valueCleanup && !payloadView;
+  // A view of a cleanup-free payload, such as a lookup's `Option<view i32>`,
+  // gives the value it looks at, as any scalar payload does.
+  let lent = payloadView && valueCleanup;
+  let owner = "";
+  if (payloadView) owner = storedViewOwnerForExpression(bindings, tree, leftNode);
+  if (cleanup) {
+    if (typeIsNativeObjCReference(modules, moduleIndex, payloadValue)) shared = true;
+    const leftRoot = expressionStorageRootName(tree, leftNode);
+    const leftKind = tree.nodes[leftNode].kind;
+    if (leftRoot.byteLength > 0) {
+      // A stored shared payload is retained, not lent.
+      if (!shared) {
+        lent = true;
+        owner = expressionViewOrigin(bindings, tree.nodes[leftNode].offset);
+        if (owner.byteLength == 0) owner = valueBindingViewOwner(bindings, leftRoot);
+        if (owner.byteLength == 0) owner = copy leftRoot;
+      }
+    } else if (leftKind == ExpressionKind.memberExpression || leftKind == ExpressionKind.indexExpression) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        "`??` cannot lend or take a payload with cleanup from a field of a temporary; bind the temporary first",
+        tree.nodes[leftNode].line, tree.nodes[leftNode].column);
+    }
+  }
+  // The fallback runs only on one path, as a conditional's branch does.
+  const beforeFallback = copyValueBindings(bindings);
+  let fallbackBindings = copyValueBindings(bindings);
+  markRegionControlFlow(inout fallbackBindings, "branch");
+  const fallback = try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree, fallbackNode,
+    payloadValue, inout fallbackBindings, inout evidence);
+  try requireSettledExpressionType(module, tree, fallbackNode, fallback);
+  const ahead = fallbackRunsAheadNode(tree, fallbackNode);
+  if (ahead < tree.nodes.length) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.unsupportedLowering, "Z1000", module.path,
+      "a `??` fallback with `try`, `await`, `task`, or a value-producing block is not executable in the native compiler yet; match on the left side instead",
+      tree.nodes[ahead].line, tree.nodes[ahead].column, 1);
+  }
+  if (payload.byteLength > 0 && fallback.byteLength > 0) {
+    const fallbackView = stringStartsWith(fallback, "view ");
+    if (lent) {
+      const fallbackValue = fallbackView ? fallback.copyBytes(5, fallback.byteLength) : copy fallback;
+      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallbackValue);
+      if (tree.nodes[fallbackNode].kind != ExpressionKind.stringExpression) {
+        // The result may be the fallback, so its owner is the result's too.
+        const fallbackRoot = expressionStorageRootName(tree, fallbackNode);
+        if (!fallbackView && fallbackRoot.byteLength == 0) {
+          throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0206", module.path,
+            "`??` lends a stored payload here, so its fallback must outlive the result: use a literal or a stored value",
+            tree.nodes[fallbackNode].line, tree.nodes[fallbackNode].column, 1);
+        }
+        let fallbackOwner = storedViewOwnerForExpression(fallbackBindings, tree, fallbackNode);
+        if (fallbackOwner.byteLength == 0) fallbackOwner = copy fallbackRoot;
+        if (fallbackOwner.byteLength > 0) owner = appendIndependentViewOwner(owner, fallbackOwner);
+      }
+    } else {
+      if (fallbackView && cleanup) {
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `\`??\` takes the payload its left side made, so its fallback must be an owned ${payloadValue} too, found ${fallback}`,
+          tree.nodes[fallbackNode].line, tree.nodes[fallbackNode].column);
+      }
+      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallback);
+      try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, fallbackNode, payloadValue, false,
+        inout fallbackBindings);
+    }
+  }
+  mergeBindingFlowStates(inout bindings, beforeFallback, fallbackBindings);
+  try requireSettledRegionProvenance(module, bindings, tree.nodes[index].line, tree.nodes[index].column);
+  if (payload.byteLength == 0 || fallback.byteLength == 0) return "";
+  let result = copy payloadValue;
+  if (lent) result = `view ${payloadValue}`;
+  recordExpressionResolution(modules, moduleIndex, tree, leftNode, left, inout evidence);
+  recordExpressionResolution(modules, moduleIndex, tree, fallbackNode, fallback, inout evidence);
+  recordExpressionResolution(modules, moduleIndex, tree, index, result, inout evidence);
+  if (lent && owner.byteLength > 0) setExpressionViewOrigin(inout bindings, tree.nodes[index].offset, owner);
+  return result;
 }
 
 function requireNonnullableMemberReceiver(
@@ -5426,7 +5986,7 @@ function declaredCallableTypeParameterCount(
   match (in symbol.typeSignature) {
     some(owner) => {
       for (const method of owner.methods) {
-        const target = `${symbol.name}.${method.name}`;
+        const target = `${symbol.name}.${overloadMethodName(method)}`;
         if (target == functionName) return method.signature.typeParameters.length;
       }
     }
@@ -5482,9 +6042,11 @@ function inferStandardCallType(
   return result;
 }
 
-// A call through a namespace import names something its module has: a
-// symbol of a Z module, or one of the calls the compiler provides for fs,
-// process, embed, math, and console.
+// A call or read through a namespace import names something its module
+// exports to this one: a symbol of a Z module, or one of the calls the
+// compiler provides for fs, process, embed, math, console, and io, which a
+// read cannot take as a function value. `thread` and `scheduler` name only
+// their own members.
 function requireNamespaceMember(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -5492,33 +6054,235 @@ function requireNamespaceMember(
   in tree: ExpressionTree,
   calleeIndex: usize,
   in namespaceName: String,
-  in memberName: String
+  in memberName: String,
+  read: boolean
 ): void throws ModuleResolveError {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return;
   const symbol = view modules[moduleIndex].symbols[symbolIndex];
-  if (symbol.kind != ModuleSymbolKind.namespaceSymbol || symbol.foreignHeader.byteLength > 0) return;
-  match (in symbol.targetModule) {
-    some(target) => {
-      if (moduleSymbolIndex(modules[target], memberName) < modules[target].symbols.length) return;
-      throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
-        `module "${namespaceName}" has no export "${memberName}"`,
-        tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
-    }
-    none => {}
+  if (symbol.foreignHeader.byteLength > 0) return;
+  if (importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    if (memberName == "spawn" || memberName == "drainMain" || memberName == "mainWakeDescriptor"
+      || (read && memberName == "main")) return;
+    throw genericCallError(module, tree, calleeIndex, `thread has no method "${memberName}"`);
   }
+  if (importedStandardType(module, namespaceName, "std/async", "scheduler")) {
+    if (memberName == "yield") return;
+    throw genericCallError(module, tree, calleeIndex, `scheduler has no method "${memberName}"`);
+  }
+  if (symbol.kind == ModuleSymbolKind.namespaceSymbol) {
+    match (in symbol.targetModule) {
+      some(target) => {
+        const memberIndex = moduleSymbolIndex(modules[target], memberName);
+        // An overload set is visible when any of its members is.
+        let candidate = memberIndex;
+        if (memberIndex < modules[target].symbols.length && modules[target].symbols[memberIndex].overloaded) {
+          candidate = 0;
+        }
+        let packageOnly = false;
+        while (candidate < modules[target].symbols.length) {
+          const member = view modules[target].symbols[candidate];
+          if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
+          if (member.name == memberName && member.packageVisible) packageOnly = true;
+          if (!modules[target].symbols[memberIndex].overloaded) break;
+          candidate = candidate + 1;
+        }
+        if (reexportSymbolIndex(modules[target], memberName) < modules[target].reexports.length) return;
+        // Worded as a selective import of it is.
+        if (packageOnly) throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "", module.path,
+          `declaration ${memberName} is internal to its package`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+        throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
+          `module "${namespaceName}" has no export "${memberName}"`,
+          tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+      }
+      none => {}
+    }
+  }
+  const header = namespaceHeader(module.program, namespaceName);
   let standardModule = "";
-  if (symbol.importedName == "std/fs") standardModule = "fs";
-  if (symbol.importedName == "std/process") standardModule = "process";
-  if (symbol.importedName == "std/embed") standardModule = "embed";
-  if (symbol.importedName == "std/math") standardModule = "math";
-  if (symbol.importedName == "std/console") standardModule = "console";
+  if (header == "std/fs") standardModule = "fs";
+  if (header == "std/process") standardModule = "process";
+  if (header == "std/embed") standardModule = "embed";
+  if (header == "std/math") standardModule = "math";
+  if (header == "std/console") standardModule = "console";
+  if (header == "std/io") standardModule = "io";
   if (standardModule.byteLength == 0) return;
+  // The streams are not values: `io.stdout` is only a call's receiver.
+  if (read && standardModule == "io" && (memberName == "stdin" || memberName == "stdout")) {
+    const example = memberName == "stdin" ? "read(inout buffer)" : "write(bytes)";
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.${memberName} can only be used to call its methods, as in ${namespaceName}.${memberName}.${example}`,
+      tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+  }
   // One f64 argument fits every name these modules have.
   match (nativeStandardCall(module.program, namespaceName, memberName, 1, "f64")) {
-    some(_) => {}
+    some(call) => {
+      if (!read) return;
+      // embed.bytes takes a literal path, so no closure can call it.
+      let help = "";
+      if (standardModule != "embed") {
+        let parameters = "message";
+        if (standardModule != "console") {
+          parameters = "";
+          const count = call.signature.parameterTypes.length;
+          let parameter: usize = 0;
+          while (parameter < count) {
+            if (parameter > 0) parameters = `${parameters}, `;
+            parameters = count == 1 ? "value" : `${parameters}value${parameter + 1}`;
+            parameter = parameter + 1;
+          }
+        }
+        const attempted = call.signature.errorType.byteLength > 0 ? "try " : "";
+        help = `call it in a closure, as in (${parameters}) => ${attempted}${namespaceName}.${memberName}(${parameters})`;
+      }
+      throw providedCallValueError(module, tree, calleeIndex, `${namespaceName}.${memberName}`, help);
+    }
     none => throw genericCallError(module, tree, calleeIndex, `${standardModule} has no method "${memberName}"`);
   }
+}
+
+// `console.log` read without a call: the compiler provides it only as a call.
+// `help` names a closure that calls it, or is empty when none can.
+function providedCallValueError(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in spelled: String,
+  in help: String
+): ModuleResolveError {
+  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+    `${spelled} is provided by the compiler and can't be used as a function value`,
+    tree.nodes[index].line, tree.nodes[index].column, tree.nodes[index].value.byteLength);
+  error.help = copy help;
+  return error;
+}
+
+// A member read through a namespace import, or through `thread` or
+// `scheduler`, that is not called: a value its module exports to this one,
+// and never a call the compiler provides. `index` is the member; a local
+// that shadows the namespace is read as itself.
+function requireNamespaceValueRead(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  let receiver = tree.nodes[index].children[0];
+  let memberName = identifierLookupName(tree.nodes[index].value);
+  // `io.stdout.write`: a std/io stream's method.
+  if (tree.nodes[receiver].kind == ExpressionKind.memberExpression && tree.nodes[receiver].children.length == 1) {
+    const stream = identifierLookupName(tree.nodes[receiver].value);
+    if (stream != "stdin" && stream != "stdout") return;
+    receiver = tree.nodes[receiver].children[0];
+    if (tree.nodes[receiver].kind != ExpressionKind.identifierExpression) return;
+    const streamNamespace = identifierLookupName(tree.nodes[receiver].value);
+    if (!importedStandardNamespace(module, streamNamespace, "std/io")) return;
+    memberName = `${stream}.${memberName}`;
+  }
+  if (tree.nodes[receiver].kind != ExpressionKind.identifierExpression) return;
+  const namespaceName = identifierLookupName(tree.nodes[receiver].value);
+  const shadowing = valueBindingType(bindings, namespaceName);
+  if (shadowing.byteLength > 0) return;
+  try requireNamespaceMember(module, modules, moduleIndex, tree, index, namespaceName, memberName, true);
+  // These calls are checked where they are made, not by nativeStandardCall.
+  const objcCall = (memberName == "adapt" || memberName == "bind" || memberName == "register"
+      || memberName == "connect" || memberName == "pool" || memberName == "selector" || memberName == "action"
+      || memberName == "optionalCall")
+    && importedStandardNamespace(module, namespaceName, "std/objc");
+  const threadCall = (memberName == "spawn" || memberName == "drainMain" || memberName == "mainWakeDescriptor")
+    && importedStandardType(module, namespaceName, "std/thread", "thread");
+  const schedulerCall = memberName == "yield" && importedStandardType(module, namespaceName, "std/async", "scheduler");
+  if (objcCall || threadCall || schedulerCall) {
+    throw providedCallValueError(module, tree, index, `${namespaceName}.${memberName}`, "");
+  }
+  // No value holds an executor: `thread.main` is named where it places work.
+  if (memberName == "main" && importedStandardType(module, namespaceName, "std/thread", "thread")) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+      `${namespaceName}.main is an executor and can only be named where it places work, as in scope.schedule(${namespaceName}.main, ...)`,
+      tree.nodes[index].line, tree.nodes[index].column, memberName.byteLength);
+  }
+}
+
+// A static access on a type the compiler provides names one of the members
+// checked before this, or nothing: `i32.foo`, `String.addressOf(5)`, and
+// `Utf8Error.nope` are refused here. A user or foreign type answers for its own.
+function requireBuiltinStaticMember(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  memberIndex: usize,
+  in memberKind: String
+): void throws ModuleResolveError {
+  const receiverIndex = tree.nodes[memberIndex].children[0];
+  const authoredType = typeExpressionName(tree, receiverIndex);
+  const ownerType = transparentTypeName(modules, moduleIndex, authoredType);
+  const base = identifierLookupName(ownerType);
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], base);
+  if (symbolIndex < modules[moduleIndex].symbols.length) {
+    const symbol = view modules[moduleIndex].symbols[symbolIndex];
+    // Only std imports are checked here; a header import such as a C++
+    // namespace answers for its own members.
+    if (symbol.kind != ModuleSymbolKind.importedSymbol || !importsNameFromStandardModule(module, base)) return;
+    match (in symbol.targetModule) {
+      some(_) => return;
+      none => {}
+    }
+    // A std value such as `scheduler` or `thread` answers for its own members.
+    if (symbol.importedName.byteLength == 0 || isStandardValueExport(symbol.importedName)) return;
+  } else if (!isIntrinsicTypeName(base)) {
+    return;
+  }
+  // A variant may take its type from context, as `take(Option.none)` does.
+  const memberName = identifierLookupName(tree.nodes[memberIndex].value);
+  if (isKnownMatchVariant(modules, moduleIndex, ownerType, memberName)
+    || (base == "Option" && (memberName == "some" || memberName == "none"))
+    || (base == "Result" && (memberName == "success" || memberName == "failure"))) return;
+  // Array's and Channel's statics belong to an element type: Array<T>.withCapacity.
+  if (ownerType == base && (base == "Array" || base == "Channel")) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${base} expects 1 type argument(s), received 0`,
+      tree.nodes[receiverIndex].line, tree.nodes[receiverIndex].column);
+  }
+  throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `type ${authoredType} has no static ${memberKind} ${memberName}`,
+    tree.nodes[memberIndex].line, tree.nodes[memberIndex].column);
+}
+
+// `io.stdin.read(...)`, `io.stdout.write(...)`, `io.stdout.flush()`: a call
+// on one of std/io's streams, through a namespace no binding shadows.
+function standardStreamCall(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>
+): Option<NativeStandardCallShape> throws ModuleResolveError {
+  const callee = view tree.nodes[calleeIndex];
+  if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) {
+    return Option<NativeStandardCallShape>.none;
+  }
+  const stream = view tree.nodes[callee.children[0]];
+  if (stream.kind != ExpressionKind.memberExpression || stream.children.length != 1) {
+    return Option<NativeStandardCallShape>.none;
+  }
+  const namespace = view tree.nodes[stream.children[0]];
+  if (namespace.kind != ExpressionKind.identifierExpression) return Option<NativeStandardCallShape>.none;
+  const namespaceName = identifierLookupName(namespace.value);
+  if (!importedStandardNamespace(module, namespaceName, "std/io")) return Option<NativeStandardCallShape>.none;
+  const shadowingType = valueBindingType(bindings, namespaceName);
+  if (shadowingType.byteLength > 0) return Option<NativeStandardCallShape>.none;
+  if (stream.value != "stdin" && stream.value != "stdout") {
+    throw genericCallError(module, tree, callee.children[0], `io has no stream "${stream.value}"`);
+  }
+  const shape = nativeStandardCall(module.program, namespaceName, `${stream.value}.${callee.value}`, 0, "");
+  match (in shape) {
+    some(_) => {}
+    none => throw genericCallError(module, tree, calleeIndex, `io.${stream.value} has no method "${callee.value}"`);
+  }
+  return shape;
 }
 
 // The checked shape of a standard-library call. math.trunc and math.floor
@@ -5618,6 +6382,52 @@ function inferStringFromCall(
   return "String";
 }
 
+// `usize.addressOf(in handle)` borrows a stored, non-null native pointer for
+// the read and gives its address; it never retains, consumes, or moves it.
+function inferNativeHandleAddressCall(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in children: Array<usize>,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const arguments = callArgumentNodes(children);
+  if (arguments.length != 1) {
+    throw genericCallError(module, tree, calleeIndex, `usize.addressOf expects 1 argument, received ${arguments.length}`);
+  }
+  let operand = arguments[0];
+  // The read is one cast and no callee runs while the handle is lent, so an
+  // explicit `in` asks no more of the operand than a bare one, even through a class.
+  if (tree.nodes[operand].kind == ExpressionKind.argumentReferenceExpression && tree.nodes[operand].value == "in"
+    && tree.nodes[operand].children.length == 1) {
+    operand = tree.nodes[operand].children[0];
+  }
+  let handleType = storagePathTypeName(modules, moduleIndex, tree, operand, bindings);
+  const stored = handleType.byteLength > 0;
+  // Anything else is rejected below; its type only makes the message precise.
+  if (!stored) handleType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, operand,
+    inout bindings, inout evidence);
+  let problem = handleType.byteLength > 0 ? nativeHandleAddressProblem(modules, moduleIndex, handleType) : "";
+  if (problem.byteLength == 0 && !stored) {
+    problem = "usize.addressOf borrows a stored handle; pass a binding or field that holds it, as `in handle`";
+  }
+  if (problem.byteLength > 0) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, problem,
+      tree.nodes[operand].line, tree.nodes[operand].column);
+  }
+  if (stringStartsWith(handleType, "view ")) handleType = handleType.copyBytes(5, handleType.byteLength);
+  const signature = nativeHandleAddressSignature(handleType);
+  const checkedArguments = Array<usize>(operand);
+  return try inferSignatureCallType(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+    checkedArguments, inout bindings, "", "", "usize.addressOf", signature, Array<NativeValueBinding>(), 0, 0,
+    "value", inout evidence);
+}
+
 // The values the native compiler formats for console: numbers, booleans,
 // and Strings, as Stage 0 prints them. Stage 0 also formats arrays,
 // records, classes, enums, and Options; those are not native yet. An
@@ -5645,6 +6455,7 @@ function requireNativeConsoleFormattable(
       kind == ExpressionKind.stringExpression
       || kind == ExpressionKind.templateExpression
       || root.byteLength > 0
+      || expressionIsTemporaryMemberPath(tree, argument)
     ) return;
     throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
@@ -5662,7 +6473,7 @@ function requireNativeConsoleFormattable(
   if (typeIsNativeFormattable(modules, moduleIndex, valueType, formatVisiting)) {
     const root = expressionStorageRootName(tree, argument);
     const cleanupVisiting = Array<String>();
-    if (root.byteLength > 0 || !typeHasCleanup(modules, moduleIndex, valueType, cleanupVisiting)) return;
+    if (root.byteLength > 0 || expressionIsTemporaryMemberPath(tree, argument) || !typeHasCleanup(modules, moduleIndex, valueType, cleanupVisiting)) return;
     throw codedModuleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
       "Z0402",
@@ -5868,6 +6679,7 @@ function requireStoredBorrowedArgument(
   const root = expressionStorageRootName(tree, nodeIndex);
   if (
     root.byteLength > 0
+    || expressionIsTemporaryMemberPath(tree, nodeIndex)
     || kind == ExpressionKind.closureExpression
     || kind == ExpressionKind.stringExpression
     || kind == ExpressionKind.templateExpression
@@ -5968,8 +6780,8 @@ function inferCVariadicArgumentType(
 // A class captured by thread.spawn crosses only as deeply readonly shared
 // identity, as in Stage 0 (Z0704), which names the first reason it cannot.
 // Only those named reasons reject here; Stage 0 also accepts some identities
-// this check cannot classify (mutex-guarded state, main-isolated identity),
-// and native lowering decides those.
+// this check cannot classify (mutex-guarded state), and native lowering
+// decides those. Main-isolated identity crosses opaquely (below).
 function requireThreadSpawnClassCapture(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6031,6 +6843,200 @@ function requireThreadSpawnClassCapture(
   }
 }
 
+// A main-isolated class captured by thread.spawn crosses opaquely, as in
+// Stage 0 (Z0704): the worker may use it only inside a call placed on
+// thread.main, `await on thread.main f(...)` or the awaited hop `await f(...)`
+// (`hops`), so it never reaches, copies, returns, or keeps the reference.
+// Natively, it may also read the class's `@thread(any)` fields and call its
+// `@thread(any)` methods directly, which reach no main-only state.
+// A `@thread(main)` function value crosses the same way.
+function requireOpaqueThreadSpawnCapture(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  closureIndex: usize,
+  in capture: String,
+  in captureType: String,
+  in hops: Array<usize>
+): void throws ModuleResolveError {
+  const actual = transparentTypeName(modules, moduleIndex, captureType);
+  let isolated = match (nativeFunctionSignature(actual)) {
+    some(signature) => signature.threadContract == "thread.main";
+    none => false;
+  };
+  let openMembers = Array<String>();
+  if (!isolated) {
+    const location = match (typeSymbolLocation(modules, moduleIndex, actual)) {
+      some(found) => found;
+      none => return;
+    };
+    const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+    if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
+    isolated = match (in symbol.typeSignature) {
+      some(signature) => {
+        for (const field of signature.fields) {
+          if (field.executorAffinity == "thread.any") openMembers.push(copy field.name);
+        }
+        for (const method of signature.methods) {
+          if (method.signature.threadContract != "thread.any" || method.staticMethod) continue;
+          // A type bound to the main thread checks the overload a call chooses;
+          // one bound only through a field leaves each of them to the name.
+          let open = true;
+          for (const other of signature.methods) {
+            if (signature.executorAffinity.byteLength == 0 && other.name == method.name && !other.staticMethod
+              && other.signature.threadContract != "thread.any") open = false;
+          }
+          if (open) openMembers.push(copy method.name);
+        }
+        select signature.executorAffinity.byteLength > 0;
+      }
+      none => false;
+    };
+    if (!isolated && !typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return;
+  }
+  // A class that is not itself isolated keeps members a worker may reach.
+  const memberRoots = !isolated;
+  let line: usize = 0;
+  let column: usize = 0;
+  let escapes = false;
+  for (const child of tree.nodes[closureIndex].children) {
+    if (!escapes && tree.nodes[child].kind != ExpressionKind.closureParameterExpression) {
+      escapes = opaqueCaptureEscapes(arena, tree, child, capture, false, false, memberRoots, openMembers, hops,
+        inout line, inout column);
+    }
+  }
+  if (!escapes) {
+    escapes = opaqueCaptureStatementsEscape(arena, tree.nodes[closureIndex].statements, capture, false, false, memberRoots,
+      openMembers, hops, inout line, inout column);
+  }
+  if (!escapes) return;
+  throw codedModuleResolutionError(
+    ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+    `main-isolated capture "${capture}" is only opaque while crossing a native thread boundary`,
+    line, column, capture.byteLength
+  );
+}
+
+// Whether the worker uses `name` at `index` outside a call placed on
+// thread.main, locating the first such use. A nested closure can outlive the
+// worker, so nothing inside one is placed (`nested`), not even its own hops,
+// and nothing there reaches a member (`openMembers`) through it either.
+function opaqueCaptureEscapes(
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in name: String,
+  placed: boolean,
+  nested: boolean,
+  memberRoots: boolean,
+  in openMembers: Array<String>,
+  in hops: Array<usize>,
+  inout line: usize,
+  inout column: usize
+): boolean {
+  const node = view tree.nodes[index];
+  if ((node.kind == ExpressionKind.identifierExpression || node.kind == ExpressionKind.argumentBindingExpression)
+    && identifierLookupName(node.value) == name) {
+    if (placed) return false;
+    line = node.line;
+    column = node.column;
+    return true;
+  }
+  if (node.kind == ExpressionKind.memberExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.identifierExpression
+    && identifierLookupName(tree.nodes[node.children[0]].value) == name) {
+    if (memberRoots) return false;
+    if (!nested) {
+      for (const member of openMembers) {
+        if (member == node.value) return false;
+      }
+    }
+  }
+  let nestedPlaced = placed || (!nested && node.kind == ExpressionKind.executorPlacementExpression);
+  if (!nested && (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression)) {
+    let hopped = false;
+    for (const hop of hops) {
+      if (hop == node.offset) hopped = true;
+    }
+    // An awaited hop's callee runs on thread.main. Its arguments are
+    // evaluated before it hops: one that is the capture itself passes it
+    // across, and any other use of it is the worker's.
+    if (hopped && node.children.length == 1 && tree.nodes[node.children[0]].kind == ExpressionKind.callExpression) {
+      const call = view tree.nodes[node.children[0]];
+      let argument: usize = 0;
+      while (argument < call.children.length) {
+        let passed = call.children[argument];
+        if (tree.nodes[passed].kind == ExpressionKind.argumentReferenceExpression
+          && tree.nodes[passed].children.length == 1) passed = tree.nodes[passed].children[0];
+        const kind = tree.nodes[passed].kind;
+        const crosses = argument == 0 || ((kind == ExpressionKind.identifierExpression
+          || kind == ExpressionKind.argumentBindingExpression) && identifierLookupName(tree.nodes[passed].value) == name);
+        if (opaqueCaptureEscapes(arena, tree, call.children[argument], name, placed || crosses, nested, memberRoots,
+          openMembers, hops, inout line, inout column)) return true;
+        argument = argument + 1;
+      }
+      return false;
+    }
+    if (hopped) nestedPlaced = true;
+  }
+  let nestedRoots = memberRoots;
+  let inClosure = nested;
+  if (node.kind == ExpressionKind.closureExpression) {
+    nestedPlaced = false;
+    nestedRoots = false;
+    inClosure = true;
+  }
+  for (const child of node.children) {
+    if (opaqueCaptureEscapes(arena, tree, child, name, nestedPlaced, inClosure, nestedRoots, openMembers, hops,
+      inout line, inout column)) {
+      return true;
+    }
+  }
+  return opaqueCaptureStatementsEscape(arena, node.statements, name, nestedPlaced, inClosure, nestedRoots, openMembers,
+    hops, inout line, inout column);
+}
+
+function opaqueCaptureStatementsEscape(
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  in name: String,
+  placed: boolean,
+  nested: boolean,
+  memberRoots: boolean,
+  in openMembers: Array<String>,
+  in hops: Array<usize>,
+  inout line: usize,
+  inout column: usize
+): boolean {
+  for (const statement of statements) {
+    match (in arena.nodes[statement].expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(owned) => {
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, openMembers, hops,
+            inout line, inout column)) return true;
+        }
+        none => {}
+      }
+      none => {}
+    }
+    match (in arena.nodes[statement].secondExpression) {
+      some(syntax) => match (in syntax.tree) {
+        some(owned) => {
+          if (opaqueCaptureEscapes(arena, owned, owned.root, name, placed, nested, memberRoots, openMembers, hops,
+            inout line, inout column)) return true;
+        }
+        none => {}
+      }
+      none => {}
+    }
+    if (opaqueCaptureStatementsEscape(arena, arena.nodes[statement].children, name, placed, nested, memberRoots,
+      openMembers, hops, inout line, inout column)) return true;
+  }
+  return false;
+}
+
 // Moves the position to this tree's use of `name` when it is the earliest
 // seen (offset zero means none yet), and queues the statements its
 // expressions own.
@@ -6058,9 +7064,10 @@ function earliestNameUse(
 // A value captured by thread.spawn moves to the worker, so it must be
 // transferable, as in Stage 0 (Z0704): no custom deinit of unknown thread
 // affinity and no unshareable class identity in its storage. A captured class
-// reports its own reasons above. Only what this can name rejects here: a type
-// it cannot classify (a foreign type, a standard handle under any import
-// name) is left to native lowering.
+// reports its own reasons above, and a `@thread(main)` function value crosses
+// opaquely (requireOpaqueThreadSpawnCapture). Only what this can name rejects
+// here: a type it cannot classify (a foreign type, a standard handle under any
+// import name) is left to native lowering.
 function requireThreadSpawnValueCapture(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6071,6 +7078,10 @@ function requireThreadSpawnValueCapture(
   in captureType: String
 ): void throws ModuleResolveError {
   let actual = transparentTypeName(modules, moduleIndex, captureType);
+  match (nativeFunctionSignature(actual)) {
+    some(signature) => { if (signature.threadContract == "thread.main") return; }
+    none => {}
+  }
   const nullableTarget = nullableTargetType(actual);
   if (nullableTarget.byteLength > 0) actual = transparentTypeName(modules, moduleIndex, nullableTarget);
   match (typeSymbolLocation(modules, moduleIndex, actual)) {
@@ -6452,6 +7463,854 @@ function inferCxxConstructorCall(
   return callType;
 }
 
+// One member a call may choose: a function, or a method or constructor of a
+// type. `symbolIndex` is the function's or the type's symbol.
+struct OverloadMember {
+  moduleIndex: usize;
+  symbolIndex: usize;
+  line: usize;
+  column: usize;
+  // As a note shows it.
+  display: String;
+  // Its types are named from the calling module.
+  callable: ModuleFunctionSignature;
+  substitutions: Array<NativeValueBinding>;
+}
+
+// One member of an overload set that accepts a call: how well each argument
+// matches it, and what the tie-breaks read.
+struct OverloadCandidate {
+  // Its place among the members considered.
+  member: usize;
+  ranks: Array<usize>;
+  parameterTypes: Array<String>;
+  generic: boolean;
+  usesDefaults: boolean;
+}
+
+// Set while a call is checked against each member of an overload set: a
+// closure argument is then matched by its shape, and its body is checked once,
+// against the member chosen.
+const overloadTrialBinding: String = "__z_native_overload_trial";
+
+function bindingsInGenericBody(in bindings: Array<NativeValueBinding>): boolean {
+  for (const binding of bindings) {
+    if (stringStartsWith(binding.name, "__z_native_type_parameter:")) return true;
+  }
+  return false;
+}
+
+// What an argument is before any member gives it a context: "integer" or
+// "float" for a numeric literal, "closure" for a closure literal, or "".
+function overloadArgumentLiteral(in tree: ExpressionTree, index: usize): String {
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return "closure";
+  if (!isContextualNumericLiteral(tree, index)) return "";
+  let literal = index;
+  if (tree.nodes[index].kind == ExpressionKind.unaryExpression) literal = tree.nodes[index].children[0];
+  const text = view tree.nodes[literal].value;
+  // 0x, 0b, and 0o literals are integers whatever digits follow.
+  if (text.byteLength > 1 && text.byteAt(0) == 48
+    && (text.byteAt(1) == 120 || text.byteAt(1) == 98 || text.byteAt(1) == 111)) return "integer";
+  let byte: usize = 0;
+  while (byte < text.byteLength) {
+    const code = text.byteAt(byte);
+    if (code == 46 || code == 101 || code == 69) return "float";
+    byte = byte + 1;
+  }
+  return "integer";
+}
+
+function overloadArgumentText(in tree: ExpressionTree, index: usize): String {
+  if (tree.nodes[index].kind == ExpressionKind.unaryExpression) {
+    const operand = tree.nodes[index].children[0];
+    return `${tree.nodes[index].value}${tree.nodes[operand].value}`;
+  }
+  return copy tree.nodes[index].value;
+}
+
+// Whether candidate `first` beats `second`: at least as good a match at every
+// argument and better at one; or, matched equally everywhere, the first
+// tie-break that tells them apart prefers it.
+function overloadCandidateBeats(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in members: Array<OverloadMember>,
+  in first: OverloadCandidate,
+  in second: OverloadCandidate,
+  argumentCount: usize
+): boolean {
+  let better = false;
+  let argument: usize = 0;
+  while (argument < first.ranks.length && argument < second.ranks.length) {
+    if (first.ranks[argument] > second.ranks[argument]) return false;
+    if (first.ranks[argument] < second.ranks[argument]) better = true;
+    argument = argument + 1;
+  }
+  if (better) return true;
+  if (!first.generic && second.generic) return true;
+  if (first.generic && !second.generic) return false;
+  if (first.generic && second.generic) {
+    const firstSignature = view members[first.member].callable;
+    const secondSignature = view members[second.member].callable;
+    if (overloadMoreSpecialized(modules, moduleIndex, firstSignature, secondSignature, argumentCount)) return true;
+    if (overloadMoreSpecialized(modules, moduleIndex, secondSignature, firstSignature, argumentCount)) return false;
+    if (overloadBoundsSuperset(modules, moduleIndex, firstSignature, secondSignature)) return true;
+    if (overloadBoundsSuperset(modules, moduleIndex, secondSignature, firstSignature)) return false;
+  }
+  return !first.usesDefaults && second.usesDefaults;
+}
+
+function overloadNote(
+  in modules: Array<ResolvedModule>,
+  owner: usize,
+  line: usize,
+  column: usize,
+  in message: String
+): ModuleResolveNote {
+  return ModuleResolveNote({
+    path: copy modules[owner].path,
+    line,
+    column,
+    length: 1,
+    message: copy message,
+  });
+}
+
+// The member of a free function's overload set that a call chooses.
+function selectFunctionOverload(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in argumentNodes: Array<usize>,
+  in bindings: Array<NativeValueBinding>,
+  in found: ModuleSymbolLocation
+): ModuleSymbolLocation throws ModuleResolveError {
+  const owner = found.moduleIndex;
+  const name = copy modules[owner].symbols[found.symbolIndex].name;
+  let members = Array<OverloadMember>();
+  let symbolIndex: usize = 0;
+  while (symbolIndex < modules[owner].symbols.length) {
+    const symbol = view modules[owner].symbols[symbolIndex];
+    if (
+      symbol.kind == ModuleSymbolKind.functionSymbol
+      && symbol.overloaded
+      && symbol.name == name
+      && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
+    ) {
+      match (in symbol.functionSignature) {
+        some(declared) => members.push(OverloadMember({
+          moduleIndex: owner,
+          symbolIndex,
+          line: symbol.line,
+          column: symbol.column,
+          display: overloadDisplay(name, declared),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, declared),
+          substitutions: Array<NativeValueBinding>(),
+        }));
+        none => {}
+      }
+    }
+    symbolIndex = symbolIndex + 1;
+  }
+  if (members.length < 2) return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: found.symbolIndex });
+  // A generic body's own check chose this call's member, with its type
+  // parameters opaque; an instance of the body calls the same one, whatever
+  // its concrete types would choose.
+  const recorded = modules[moduleIndex].semanticEvidence.genericOverloadChoices.get(tree.nodes[callIndex].offset);
+  match (in recorded) {
+    some(member) => return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: member });
+    none => {}
+  }
+  const spelled = tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression
+    ? copy tree.nodes[calleeIndex].value
+    : copy name;
+  const chosen = try selectOverloadMember(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+    argumentNodes, bindings, "function", name, spelled, spelled, members);
+  return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: members[chosen].symbolIndex });
+}
+
+// The member of an overload set a call chooses, as its place in `members`:
+// those whose trial check accepts the call as written, less any whose result
+// does not fit the expected type, ranked argument by argument. The member that
+// beats every other is chosen; otherwise the call is Z0803, with a note for
+// each member considered. Functions, methods, and constructors share it.
+// `name` is the set's, `spelled` the call's own word for it, and `written`
+// what comes before the call's arguments.
+function selectOverloadMember(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in argumentNodes: Array<usize>,
+  in bindings: Array<NativeValueBinding>,
+  in callKind: String,
+  in name: String,
+  in spelled: String,
+  in written: String,
+  in members: Array<OverloadMember>
+): usize throws ModuleResolveError {
+  const line = tree.nodes[calleeIndex].line;
+  const column = tree.nodes[calleeIndex].column;
+  // The word the error underlines: a member's own name, or `new`.
+  let named = spelled.byteLength;
+  if (callKind == "constructor") named = 3;
+  else if (callKind != "function") named = tree.nodes[calleeIndex].value.byteLength;
+  let literals = Array<String>();
+  let argumentTypes = Array<String>();
+  for (const node of argumentNodes) {
+    const literal = overloadArgumentLiteral(tree, node);
+    let argumentType = "";
+    if (literal.byteLength == 0) {
+      const access = expressionCapabilityAccess(tree, node);
+      if (access.byteLength > 0) {
+        const bindingNode = expressionCapabilityBindingIndex(tree, node);
+        const bindingName = identifierLookupName(tree.nodes[bindingNode].value);
+        argumentType = valueBindingType(bindings, bindingName);
+      } else {
+        let naturalBindings = copyValueBindings(bindings);
+        addValueBinding(inout naturalBindings, overloadTrialBinding, "true");
+        let naturalEvidence = emptySemanticEvidence();
+        const natural = attempt inferExpressionNodeType(module, modules, moduleIndex, arena, tree, node,
+          inout naturalBindings, inout naturalEvidence);
+        match (natural) {
+          success(inferred) => argumentType = inferred;
+          failure(_) => {}
+        }
+      }
+      // A pending call or other checker marker is not a type to compare.
+      if (stringStartsWith(argumentType, "__z_native_") && !stringStartsWith(argumentType, "__z_native_function:")) {
+        argumentType = "";
+      }
+    }
+    literals.push(literal);
+    argumentTypes.push(argumentType);
+  }
+  const expected = contextualExpectedType(bindings, tree, callIndex);
+  let candidates = Array<OverloadCandidate>();
+  let notes = Array<ModuleResolveNote>();
+  // When every member fails the same way, as when an argument is a moved
+  // value, the error is the argument's, not the choice's.
+  let failed = Array<ModuleResolveError>();
+  let sameFailure = true;
+  let position: usize = 0;
+  for (const member of members) {
+    const display = view member.display;
+    const owner = member.moduleIndex;
+    let trialBindings = copyValueBindings(bindings);
+    addValueBinding(inout trialBindings, overloadTrialBinding, "true");
+    let trialEvidence = emptySemanticEvidence();
+    const outcome = attempt inferSignatureCallType(
+      module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+      argumentNodes, inout trialBindings, "", "", name, member.callable,
+      member.substitutions, owner, member.symbolIndex, callKind, inout trialEvidence
+    );
+    match (outcome) {
+      success(_) => {
+        let parameterTypes = Array<String>();
+        let returnType = "";
+        for (const resolution of trialEvidence.callResolutions) {
+          if (resolution.offset != tree.nodes[callIndex].offset
+            || resolution.targetSymbolIndex != member.symbolIndex) continue;
+          parameterTypes = copy resolution.parameterTypes;
+          returnType = copy resolution.returnType;
+        }
+        // `value?.m()` gives the member's result as an Option.
+        if (tree.nodes[calleeIndex].optionalAccess && returnType.byteLength > 0) {
+          returnType = liftOptionalAccess(tree, callIndex, returnType, inout trialEvidence);
+        }
+        let fits = true;
+        if (expected.byteLength > 0 && returnType.byteLength > 0 && !stringStartsWith(expected, "__z_native_")) {
+          match (attempt requireExpressionType(module, modules, moduleIndex, tree, callIndex, expected, returnType)) {
+            success => {}
+            failure(_) => fits = false;
+          }
+        }
+        if (!fits) {
+          const returned = sourceTypeDisplayName(modules, moduleIndex, returnType);
+          const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
+          notes.push(overloadNote(modules, owner, member.line, member.column, `${display} returns ${returned}, but ${wanted} is expected here`));
+        } else {
+          let ranks = Array<usize>();
+          let argument: usize = 0;
+          while (argument < argumentNodes.length) {
+            const parameterType = argument < parameterTypes.length ? copy parameterTypes[argument] : "";
+            ranks.push(overloadArgumentRank(modules, moduleIndex, literals[argument], argumentTypes[argument],
+              parameterType));
+            argument = argument + 1;
+          }
+          candidates.push(OverloadCandidate({
+            member: position,
+            ranks,
+            parameterTypes,
+            generic: member.callable.typeParameters.length > 0,
+            usesDefaults: argumentNodes.length < member.callable.parameterTypes.length,
+          }));
+          notes.push(overloadNote(modules, owner, member.line, member.column, display));
+        }
+      }
+      failure(error) => {
+        notes.push(overloadNote(modules, owner, member.line, member.column, `${display}: ${error.message}`));
+        if (failed.length > 0 && (failed[0].message != error.message || failed[0].line != error.line
+          || failed[0].column != error.column)) {
+          sameFailure = false;
+        }
+        failed.push(copy error);
+      }
+    }
+    position = position + 1;
+  }
+  if (candidates.length == 0 && sameFailure && failed.length == members.length) throw copy failed[0];
+  if (candidates.length == 0) {
+    let shown = TextBuffer();
+    let argument: usize = 0;
+    while (argument < argumentNodes.length) {
+      if (argument > 0) shown.append(", ");
+      if (literals[argument] == "integer") shown.append("integer literal");
+      else if (literals[argument] == "float") shown.append("float literal");
+      else if (literals[argument] == "closure") shown.append("closure");
+      else if (argumentTypes[argument].byteLength > 0) {
+        shown.append(sourceTypeDisplayName(modules, moduleIndex, argumentTypes[argument]));
+      } else shown.append("_");
+      argument = argument + 1;
+    }
+    const accepted = shown.finish();
+    let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+      `no overload of "${spelled}" accepts (${accepted})`, line, column, named);
+    error.notes = move notes;
+    throw error;
+  }
+  let chosen = candidates.length;
+  let first: usize = 0;
+  while (first < candidates.length) {
+    let beatsAll = true;
+    let second: usize = 0;
+    while (second < candidates.length) {
+      if (second != first
+        && !overloadCandidateBeats(modules, moduleIndex, members, candidates[first], candidates[second],
+          argumentNodes.length)) {
+        beatsAll = false;
+      }
+      second = second + 1;
+    }
+    if (beatsAll) chosen = first;
+    first = first + 1;
+  }
+  if (chosen < candidates.length) return candidates[chosen].member;
+  // Ambiguous: the members no other member beats.
+  let tied = Array<usize>();
+  first = 0;
+  while (first < candidates.length) {
+    let beaten = false;
+    let second: usize = 0;
+    while (second < candidates.length) {
+      if (second != first
+        && overloadCandidateBeats(modules, moduleIndex, members, candidates[second], candidates[first],
+          argumentNodes.length)) {
+        beaten = true;
+      }
+      second = second + 1;
+    }
+    if (!beaten) tied.push(first);
+    first = first + 1;
+  }
+  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+    `call to "${spelled}" is ambiguous`, line, column, named);
+  for (const index of tied) {
+    const member = view members[candidates[index].member];
+    error.notes.push(overloadNote(modules, member.moduleIndex, member.line, member.column, member.display));
+  }
+  // The first argument the tied members take as different types.
+  let differing = argumentNodes.length;
+  let argument: usize = 0;
+  while (argument < argumentNodes.length && differing == argumentNodes.length && tied.length > 1) {
+    for (const index of tied) {
+      if (
+        argument < candidates[tied[0]].parameterTypes.length
+        && argument < candidates[index].parameterTypes.length
+        && !equivalentTypes(modules, moduleIndex, candidates[tied[0]].parameterTypes[argument],
+          candidates[index].parameterTypes[argument])
+      ) differing = argument;
+    }
+    argument = argument + 1;
+  }
+  if (differing < argumentNodes.length) {
+    if (literals[differing] == "closure") {
+      error.help = "annotate the closure's parameter types";
+    } else if (argumentTypes[differing].byteLength == 0
+      && (tree.nodes[argumentNodes[differing]].kind == ExpressionKind.identifierExpression
+        || tree.nodes[argumentNodes[differing]].kind == ExpressionKind.memberExpression)) {
+      // A name with no type of its own: an overload set, read as a value.
+      error.help = `give argument ${differing + 1} a function type first, by storing it in a typed constant`;
+    } else if (literals[differing].byteLength > 0) {
+      const typeName = sourceTypeDisplayName(modules, moduleIndex, candidates[tied[0]].parameterTypes[differing]);
+      const text = overloadArgumentText(tree, argumentNodes[differing]);
+      error.help = argumentNodes.length == 1
+        ? `give the argument a type, for example ${written}(${typeName}(${text}))`
+        : `give argument ${differing + 1} a type, for example ${typeName}(${text})`;
+    } else {
+      error.help = `convert argument ${differing + 1} to the parameter type of the overload you mean`;
+    }
+  }
+  throw error;
+}
+
+// A member of an overload set as a note about a function value shows it: the
+// whole function type decides, so the note has all of it.
+function overloadValueDisplay(
+  in modules: Array<ResolvedModule>,
+  owner: usize,
+  in name: String,
+  in signature: ModuleFunctionSignature
+): String {
+  let display = overloadDisplay(name, signature);
+  const returned = sourceTypeDisplayName(modules, owner, signature.returnType);
+  display = `${display}: ${returned}`;
+  if (signature.errorType.byteLength > 0) {
+    const thrown = sourceTypeDisplayName(modules, owner, signature.errorType);
+    display = `${display} throws ${thrown}`;
+  }
+  if (signature.asynchronous) display = `async ${display}`;
+  if (signature.executorAffinity == "thread.main" || signature.threadContract == "thread.main") {
+    display = `@thread(main) ${display}`;
+  }
+  return display;
+}
+
+// The function an overload set's name reads as a value.
+function selectFunctionValue(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in found: ModuleSymbolLocation,
+  in spelled: String
+): ModuleSymbolLocation throws ModuleResolveError {
+  const owner = found.moduleIndex;
+  const name = copy modules[owner].symbols[found.symbolIndex].name;
+  // A generic body's own check chose this value's member; an instance of the
+  // body reads the same one.
+  const recorded = modules[moduleIndex].semanticEvidence.overloadValueChoices.get(tree.nodes[index].offset);
+  match (in recorded) {
+    some(member) => return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: member });
+    none => {}
+  }
+  let members = Array<OverloadMember>();
+  let symbolIndex: usize = 0;
+  while (symbolIndex < modules[owner].symbols.length) {
+    const symbol = view modules[owner].symbols[symbolIndex];
+    if (
+      symbol.kind == ModuleSymbolKind.functionSymbol
+      && symbol.overloaded
+      && symbol.name == name
+      && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
+    ) {
+      match (in symbol.functionSignature) {
+        some(signature) => members.push(OverloadMember({
+          moduleIndex: owner,
+          symbolIndex,
+          line: symbol.line,
+          column: symbol.column,
+          display: overloadValueDisplay(modules, owner, name, signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature),
+          substitutions: Array<NativeValueBinding>(),
+        }));
+        none => {}
+      }
+    }
+    symbolIndex = symbolIndex + 1;
+  }
+  const chosen = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, spelled, members);
+  return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: members[chosen].symbolIndex });
+}
+
+// The name of a Z overload set read as a value: the one non-generic member
+// whose function type is the expected type, as its place in `members`.
+// Nothing converts and nothing is ranked. Without an expected type, or with
+// no such member, it is Z0803, with a note for each member. Functions and
+// static methods share it.
+function selectOverloadValue(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in spelled: String,
+  in members: Array<OverloadMember>
+): usize throws ModuleResolveError {
+  const expected = contextualExpectedType(bindings, tree, index);
+  const typed = expected.byteLength > 0
+    && (!stringStartsWith(expected, "__z_native_") || stringStartsWith(expected, "__z_native_function:"));
+  let matches = Array<usize>();
+  let notes = Array<ModuleResolveNote>();
+  let position: usize = 0;
+  while (position < members.length) {
+    const member = view members[position];
+    notes.push(overloadNote(modules, member.moduleIndex, member.line, member.column, member.display));
+    // Z has no generic function values.
+    if (typed && member.callable.typeParameters.length == 0) {
+      const memberType = functionValueTypeName(member.callable);
+      if (equivalentTypes(modules, moduleIndex, expected, memberType)) matches.push(position);
+    }
+    position = position + 1;
+  }
+  if (matches.length == 1) return matches[0];
+  const line = tree.nodes[index].line;
+  const column = tree.nodes[index].column;
+  // Members can't share a parameter list, so two never match one type; the
+  // guard reports it as untyped.
+  let message = `"${spelled}" has ${members.length} overloads; give the value a function type`;
+  if (typed && matches.length == 0) {
+    const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
+    message = `no overload of "${spelled}" has type ${wanted}`;
+  }
+  // The node is at the name itself, also in `util.log`.
+  const named = identifierLookupName(tree.nodes[index].value);
+  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+    message, line, column, named.byteLength);
+  error.notes = move notes;
+  error.help = `a closure can call the overload you mean, as in (value) => ${spelled}(value)`;
+  throw error;
+}
+
+function methodVisible(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in method: NativeMethodCallShape
+): boolean {
+  if (method.visibility == "private") return activeOwnerMatchesMethod(modules, moduleIndex, bindings, method);
+  if (method.visibility != "internal") return true;
+  const ownerPackage = view modules[method.ownerModuleIndex].packageIdentity;
+  const synthetic = view tree.nodes[calleeIndex].syntheticPackageIdentity;
+  if (synthetic.byteLength > 0) return synthetic == ownerPackage;
+  return modules[moduleIndex].packageIdentity.byteLength > 0 && modules[moduleIndex].packageIdentity == ownerPackage;
+}
+
+function requireVisibleMethod(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in method: NativeMethodCallShape
+): void throws ModuleResolveError {
+  if (methodVisible(modules, moduleIndex, tree, calleeIndex, bindings, method)) return;
+  const reason = method.visibility == "private"
+    ? `private to type "${method.ownerName}"`
+    : "internal to its package";
+  throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `method "${method.name}" is ${reason}`, tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column);
+}
+
+function methodOwnerSubstitutions(in method: NativeMethodCallShape): Array<NativeValueBinding> {
+  let substitutions = Array<NativeValueBinding>();
+  let index: usize = 0;
+  while (index < method.ownerTypeParameters.length && index < method.ownerTypeArguments.length) {
+    addValueBinding(inout substitutions, method.ownerTypeParameters[index], method.ownerTypeArguments[index]);
+    index = index + 1;
+  }
+  return substitutions;
+}
+
+function methodExecutorAffinity(in modules: Array<ResolvedModule>, in method: NativeMethodCallShape): String {
+  // An `@thread(any)` method opts out of its type's thread.
+  if (method.signature.executorAffinity.byteLength > 0 || method.signature.threadContract == "thread.any") {
+    return copy method.signature.executorAffinity;
+  }
+  return aggregateExecutorAffinity(modules, method.ownerModuleIndex, method.ownerSymbolIndex);
+}
+
+// Where the scope of a generic body's instance keeps what `T` stands for.
+const typeArgumentBinding: String = "__z_native_type_argument:";
+
+function instanceTypeArguments(in parameters: Array<String>, in arguments: Array<String>): Array<NativeValueBinding> {
+  let bound = Array<NativeValueBinding>();
+  let index: usize = 0;
+  while (index < parameters.length && index < arguments.length) {
+    const name = `${typeArgumentBinding}${parameters[index]}`;
+    addValueBinding(inout bound, name, arguments[index]);
+    index = index + 1;
+  }
+  return bound;
+}
+
+// Whether the body being checked is one instance of a generic one.
+function checksInstance(in bindings: Array<NativeValueBinding>): boolean {
+  for (const binding of bindings) {
+    if (stringStartsWith(binding.name, typeArgumentBinding)) return true;
+  }
+  return false;
+}
+
+// The call resolution of this module's own check, when it went to a trait: a
+// call on a type parameter, which that trait bounds.
+function boundTraitCall(in modules: Array<ResolvedModule>, moduleIndex: usize, callOffset: usize): Option<ModuleCallResolution> {
+  const evidence = view modules[moduleIndex].semanticEvidence;
+  const recorded = evidence.callResolutionIndices.get(callOffset);
+  const index = match (in recorded) {
+    some(found) => found;
+    none => return Option<ModuleCallResolution>.none;
+  };
+  const targetModule = evidence.callResolutions[index].targetModuleIndex;
+  const targetSymbol = evidence.callResolutions[index].targetSymbolIndex;
+  if (targetModule >= modules.length || targetSymbol >= modules[targetModule].symbols.length
+    || modules[targetModule].symbols[targetSymbol].kind != ModuleSymbolKind.traitSymbol) {
+    return Option<ModuleCallResolution>.none;
+  }
+  return Option.some(copy evidence.callResolutions[index]);
+}
+
+// Whether a type's `implements` entry is the trait a bound call went to. A
+// type may implement one generic trait more than once, `Sink<i32>` and
+// `Sink<f64>`, so the arguments count too: the bound's as this instance binds
+// them, and the entry's as the receiver's type binds them.
+function implementsBoundTrait(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in call: ModuleCallResolution,
+  in method: NativeMethodCallShape,
+  in implemented: String
+): boolean {
+  match (typeSymbolLocation(modules, method.ownerModuleIndex, implemented)) {
+    some(location) => {
+      if (location.moduleIndex != call.targetModuleIndex || location.symbolIndex != call.targetSymbolIndex) return false;
+    }
+    none => return false;
+  }
+  const shape = match (genericTypeShape(implemented)) {
+    some(generic) => generic;
+    none => return true;
+  };
+  let instance = Array<NativeValueBinding>();
+  for (const binding of bindings) {
+    if (stringStartsWith(binding.name, typeArgumentBinding)) {
+      const parameter = binding.name.copyBytes(typeArgumentBinding.byteLength, binding.name.byteLength);
+      addValueBinding(inout instance, parameter, binding.typeName);
+    }
+  }
+  const owner = methodOwnerSubstitutions(method);
+  // The trait's own arguments come first in the resolution.
+  let index: usize = 0;
+  while (index < shape.arguments.length && index < call.typeArguments.length) {
+    const wanted = substituteGenericType(call.typeArguments[index], instance);
+    const declared = rebaseTypeName(modules, method.ownerModuleIndex, moduleIndex, shape.arguments[index]);
+    const given = substituteGenericType(declared, owner);
+    if (!equivalentTypes(modules, moduleIndex, wanted, given)) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
+// The member of a type's overload set, given as `methods`, that a call
+// chooses, as its place there. The sets of static and instance methods are
+// separate: the callee says which one it names.
+function selectMethodOverload(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in methods: Array<NativeMethodCallShape>
+): usize throws ModuleResolveError {
+  const callOffset = tree.nodes[callIndex].offset;
+  // A generic body's own check chose this call's member; its instances call
+  // the same one.
+  const recorded = modules[moduleIndex].semanticEvidence.genericOverloadChoices.get(callOffset);
+  match (in recorded) {
+    some(member) => {
+      let position: usize = 0;
+      while (position < methods.length) {
+        if (methods[position].methodIndex == member) return position;
+        position = position + 1;
+      }
+    }
+    none => {}
+  }
+  // The body's own check resolved a call on a type parameter to the trait that
+  // bounds it; an instance calls the member that satisfies that trait.
+  const boundCall = boundTraitCall(modules, moduleIndex, callOffset);
+  let considered = Array<usize>();
+  match (in boundCall) {
+    some(call) => {
+      match (in modules[methods[0].ownerModuleIndex].symbols[methods[0].ownerSymbolIndex].typeSignature) {
+        some(owner) => {
+          for (const implemented of owner.implementedTraits) {
+            if (!implementsBoundTrait(modules, moduleIndex, bindings, call, methods[0], implemented)) continue;
+            const satisfying = traitRequirementMethods(modules, methods[0].ownerModuleIndex,
+              methods[0].ownerSymbolIndex, implemented, methods[0].name);
+            for (const satisfied of satisfying) {
+              let position: usize = 0;
+              while (position < methods.length) {
+                if (methods[position].methodIndex == satisfied) considered.push(position);
+                position = position + 1;
+              }
+            }
+          }
+        }
+        none => {}
+      }
+    }
+    none => {
+      let position: usize = 0;
+      while (position < methods.length) {
+        if (methodVisible(modules, moduleIndex, tree, calleeIndex, bindings, methods[position])) considered.push(position);
+        position = position + 1;
+      }
+    }
+  }
+  // With none visible, the call reports the first as it would a single method.
+  if (considered.length == 0) return 0;
+  if (considered.length == 1) return considered[0];
+  const name = `${methods[0].ownerName}.${methods[0].name}`;
+  let members = Array<OverloadMember>();
+  for (const place of considered) {
+    const method = view methods[place];
+    let callable = methodCallableSignature(method);
+    callable.executorAffinity = methodExecutorAffinity(modules, method);
+    match (in modules[method.ownerModuleIndex].symbols[method.ownerSymbolIndex].typeSignature) {
+      some(owner) => members.push(OverloadMember({
+        moduleIndex: method.ownerModuleIndex,
+        symbolIndex: method.ownerSymbolIndex,
+        line: method.line,
+        column: method.column,
+        display: overloadDisplay(name, owner.methods[method.methodIndex].signature),
+        callable,
+        substitutions: methodOwnerSubstitutions(method),
+      }));
+      none => {}
+    }
+  }
+  const argumentNodes = callArgumentNodes(tree.nodes[callIndex].children);
+  const callKind = methods[0].staticMethod ? "staticMethod" : "method";
+  const chosen = try selectOverloadMember(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+    argumentNodes, bindings, callKind, name, name, methods[0].name, members);
+  return considered[chosen];
+}
+
+// Whether code here may build a value with this constructor.
+function constructorVisible(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in location: ModuleSymbolLocation,
+  in className: String,
+  in declared: ModuleMethodSignature
+): boolean {
+  if (declared.visibility == "private") {
+    const activeOwner = valueBindingType(bindings, "__z_native_owner_type");
+    return activeOwner.byteLength > 0 && equivalentTypes(modules, moduleIndex, activeOwner, className);
+  }
+  if (declared.visibility != "internal") return true;
+  return modules[moduleIndex].packageIdentity.byteLength > 0
+    && modules[moduleIndex].packageIdentity == modules[location.moduleIndex].packageIdentity;
+}
+
+// A constructor as `new className(...)` calls it. `className`'s type
+// arguments bind the class's type parameters; without them, the call infers
+// each.
+function constructorCallable(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in location: ModuleSymbolLocation,
+  in typeSignature: ModuleTypeSignature,
+  in className: String,
+  in declared: ModuleFunctionSignature,
+  inout substitutions: Array<NativeValueBinding>
+): ModuleFunctionSignature {
+  let callable = rebaseModuleFunctionSignature(modules, location.moduleIndex, moduleIndex, declared);
+  for (const constraint of typeSignature.typeParameterConstraints) {
+    callable.typeParameterConstraints.push(ModuleTypeParameterConstraint({
+      parameter: copy constraint.parameter,
+      traitName: rebaseTypeName(modules, location.moduleIndex, moduleIndex, constraint.traitName),
+    }));
+  }
+  match (genericTypeShape(className)) {
+    some(generic) => {
+      let index: usize = 0;
+      while (index < typeSignature.typeParameters.length && index < generic.arguments.length) {
+        addValueBinding(inout substitutions, typeSignature.typeParameters[index], generic.arguments[index]);
+        index = index + 1;
+      }
+      callable.returnType = copy className;
+    }
+    none => {
+      for (const parameter of typeSignature.typeParameters) {
+        callable.typeParameters.push(copy parameter);
+      }
+      callable.returnType = parameterizedTypeName(className, typeSignature.typeParameters);
+    }
+  }
+  return callable;
+}
+
+// The constructor `new C(...)` calls, as its place among the class's.
+function selectConstructor(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in location: ModuleSymbolLocation,
+  in typeSignature: ModuleTypeSignature
+): usize throws ModuleResolveError {
+  // A generic body's own check chose this call's constructor.
+  const recorded = modules[moduleIndex].semanticEvidence.genericOverloadChoices.get(tree.nodes[callIndex].offset);
+  match (in recorded) {
+    some(member) => return member;
+    none => {}
+  }
+  const className = view tree.nodes[callIndex].value;
+  const name = `${modules[location.moduleIndex].symbols[location.symbolIndex].name}.constructor`;
+  let visible = Array<usize>();
+  let members = Array<OverloadMember>();
+  let index: usize = 0;
+  while (index < typeSignature.constructors.length) {
+    const declared = view typeSignature.constructors[index];
+    if (constructorVisible(modules, moduleIndex, bindings, location, className, declared)) {
+      visible.push(index);
+      let substitutions = Array<NativeValueBinding>();
+      const callable = constructorCallable(modules, moduleIndex, location, typeSignature, className,
+        declared.signature, inout substitutions);
+      members.push(OverloadMember({
+        moduleIndex: location.moduleIndex,
+        symbolIndex: location.symbolIndex,
+        line: declared.line,
+        column: declared.column,
+        display: overloadDisplay(name, declared.signature),
+        callable,
+        substitutions,
+      }));
+    }
+    index = index + 1;
+  }
+  // With none visible, the call reports the first as it would a single one.
+  if (visible.length == 0) return 0;
+  if (visible.length == 1) return visible[0];
+  const written = `new ${className}`;
+  const chosen = try selectOverloadMember(module, modules, moduleIndex, arena, tree, callIndex, callIndex,
+    tree.nodes[callIndex].children, bindings, "constructor", name, name, written, members);
+  return visible[chosen];
+}
+
 // A call through a function symbol: local, imported, or foreign (with C++
 // overload selection). None when the callee names no callable symbol.
 function inferCallableSymbolCall(
@@ -6466,7 +8325,7 @@ function inferCallableSymbolCall(
   inout evidence: ModuleSemanticEvidence
 ): Option<String> throws ModuleResolveError {
   const children = view tree.nodes[index].children;
-  const callable = callableSymbolLocation(modules, moduleIndex, tree, calleeIndex);
+  const callable = callableSymbolLocation(modules, moduleIndex, tree, calleeIndex, bindings);
   let location = Option<ModuleSymbolLocation>.none;
   match (in callable) {
     some(found) => {
@@ -6478,6 +8337,16 @@ function inferCallableSymbolCall(
           module, modules, moduleIndex, arena, tree, calleeIndex, index,
           overloadArguments, bindings, found
         ));
+      } else if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
+        const overloadArguments = callArgumentNodes(children);
+        const selected = try selectFunctionOverload(
+          module, modules, moduleIndex, arena, tree, calleeIndex, index,
+          overloadArguments, bindings, found
+        );
+        if (bindingsInGenericBody(bindings)) {
+          evidence.genericOverloadChoices.set(tree.nodes[index].offset, selected.symbolIndex);
+        }
+        location = Option.some(selected);
       } else location = Option.some(ModuleSymbolLocation({
         moduleIndex: found.moduleIndex,
         symbolIndex: found.symbolIndex,
@@ -6518,12 +8387,16 @@ function inferCallableSymbolCall(
             }
           }
           const substitutions = Array<NativeValueBinding>();
-          const callableSignature = rebaseModuleFunctionSignature(
+          let callableSignature = rebaseModuleFunctionSignature(
             modules,
             location.moduleIndex,
             moduleIndex,
             signature
           );
+          if (modules[location.moduleIndex].symbols[location.symbolIndex].overloaded) {
+            callableSignature.overloadMember = overloadMemberName(
+              modules[location.moduleIndex].symbols[location.symbolIndex]);
+          }
           const argumentNodes = callArgumentNodes(children);
           const callType = try inferSignatureCallType(
             module,
@@ -6606,8 +8479,9 @@ function inferCxxOverloadedMethodCall(
     method.ownerModuleIndex, method.ownerSymbolIndex, "method", inout evidence
   );
   recordCxxMethodCall(tree, callIndex, method.cppNativeName, inout evidence);
-  if (receiverAccess == "move" && receiverRoot.byteLength > 0) {
-    setValueBindingOwnership(inout bindings, receiverRoot, NativeOwnershipState.moved);
+  if (receiverAccess == "move") {
+    try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType, true,
+      inout bindings);
   }
   return callType;
 }
@@ -6772,6 +8646,12 @@ function selectForeignOverload(
   let tied = false;
   let bestScore: usize = 0;
   let bestIndex = modules[owner].symbols.length;
+  // Declarations chosen by a string argument, such as a signal name: the
+  // literals they take, and the one this call's literal chose.
+  let literals = Array<String>();
+  let literalChosen = false;
+  let literalError = Option<ModuleResolveError>.none;
+  let literalNode = callIndex;
   let candidateIndex: usize = 0;
   while (candidateIndex < modules[owner].symbols.length) {
     const candidate = view modules[owner].symbols[candidateIndex];
@@ -6779,6 +8659,24 @@ function selectForeignOverload(
       candidateIndex = candidateIndex + 1;
       continue;
     }
+    let literalMatches = true;
+    let literalCandidate = false;
+    for (const argument of candidate.foreignArguments) {
+      if (argument.literal.byteLength == 0) continue;
+      literalCandidate = true;
+      literals.push(argument.literal.copyBytes(0, argument.literal.byteLength));
+      if (argument.source < argumentNodes.length) literalNode = argumentNodes[argument.source];
+      if (
+        argument.source >= argumentNodes.length
+        || tree.nodes[argumentNodes[argument.source]].kind != ExpressionKind.stringExpression
+        || tree.nodes[argumentNodes[argument.source]].value != argument.literal
+      ) literalMatches = false;
+    }
+    if (!literalMatches) {
+      candidateIndex = candidateIndex + 1;
+      continue;
+    }
+    if (literalCandidate) literalChosen = true;
     match (in candidate.functionSignature) {
       some(signature) => {
         const callable = rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature);
@@ -6802,12 +8700,36 @@ function selectForeignOverload(
               bestIndex = candidateIndex;
             } else if (score == bestScore) tied = true;
           }
-          failure(_) => {}
+          failure(error) => {
+            if (literalCandidate) literalError = Option.some(error);
+          }
         }
       }
       none => {}
     }
     candidateIndex = candidateIndex + 1;
+  }
+  if (!matched && literals.length > 0) {
+    match (literalError) {
+      some(error) => throw error;
+      none => {}
+    }
+    if (!literalChosen) {
+      let declared = TextBuffer();
+      let first = true;
+      for (const literal of literals) {
+        if (!first) declared.append(", ");
+        first = false;
+        const quoted = `"${literal}"`;
+        declared.append(quoted);
+      }
+      const choices = declared.finish();
+      throw codedModuleResolutionError(
+        ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
+        `a call to "${qualifiedName}" chooses its declaration by a string literal: one of ${choices}`,
+        tree.nodes[literalNode].line, tree.nodes[literalNode].column, 1
+      );
+    }
   }
   const role = view modules[owner].symbols[found.symbolIndex].foreignMemberRole;
   const subject = role == "constructor"
@@ -7179,15 +9101,36 @@ function callIsExecutorPlaced(in tree: ExpressionTree, callIndex: usize): boolea
   return false;
 }
 
+// Whether a function value that cannot fail stands where one that may is
+// expected, which makes a new value of it: an adapter, not the stored one.
+function functionGainsThrows(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in expected: String,
+  in actual: String
+): boolean {
+  const expectedName = transparentTypeName(modules, moduleIndex, expected);
+  const actualName = transparentTypeName(modules, moduleIndex, actual);
+  match (nativeFunctionSignature(expectedName)) {
+    some(expectedSignature) => match (nativeFunctionSignature(actualName)) {
+      some(actualSignature) => return expectedSignature.errorType.byteLength > 0
+        && actualSignature.errorType.byteLength == 0;
+      none => {}
+    }
+    none => {}
+  }
+  return false;
+}
+
 function requireAsyncBorrowStorage(
   in module: ParsedModule,
   in tree: ExpressionTree,
   callIndex: usize,
   nodeIndex: usize,
-  in signature: ModuleFunctionSignature,
+  suspends: boolean,
   in mode: String
 ): void throws ModuleResolveError {
-  if (mode != "in" || !signature.asynchronous) return;
+  if (mode != "in" || !suspends) return;
   if (asyncBorrowNamesStorage(tree, nodeIndex)) return;
   const node = view tree.nodes[nodeIndex];
   const freshAggregate = node.kind == ExpressionKind.callExpression && node.children.length == 2
@@ -7233,13 +9176,14 @@ function inferSignatureCallType(
   if (signature.threadContract == "thread.main") {
     requiredExecutor = "thread.main";
   }
-  try requireMainExecutorContext(
+  try requireMainExecutor(
     module,
     tree,
     callIndex,
     bindings,
     requiredExecutor,
-    `function "${functionName}"`
+    `function "${functionName}"`,
+    true
   );
   const argumentCount = argumentNodes.length;
   // A call by a declaration's own name may leave off trailing parameters that
@@ -7273,7 +9217,11 @@ function inferSignatureCallType(
     );
   }
   let accesses = Array<NativeCallAccess>();
-  const spawnNode = signature.asynchronous ? spawnNodeForCall(tree, callIndex) : tree.nodes.length;
+  // An awaited hop's call runs on thread.main while its caller waits: its
+  // arguments are lent across that suspension, as an async call's are.
+  const suspends = signature.asynchronous
+    || valueBindingType(bindings, "__z_native_hopped_call") == `${tree.nodes[callIndex].offset}`;
+  const spawnNode = suspends ? spawnNodeForCall(tree, callIndex) : tree.nodes.length;
   const spawnedCall = spawnNode < tree.nodes.length;
   if (receiverRoot.byteLength > 0 && receiverMode.byteLength > 0) {
     let receiverIdentity = valueBindingClassAlias(bindings, receiverRoot);
@@ -7576,7 +9524,7 @@ function inferSignatureCallType(
     if (access.byteLength > 0) {
       bindingName = identifierLookupName(tree.nodes[bindingIndex].value);
     }
-    try requireAsyncBorrowStorage(module, tree, callIndex, nodeIndex, signature, mode);
+    try requireAsyncBorrowStorage(module, tree, callIndex, nodeIndex, suspends, mode);
     if (mode == "out" || mode == "inout") {
       if (
         access != mode
@@ -7633,7 +9581,7 @@ function inferSignatureCallType(
             bindings,
             true
           );
-          if (signature.asynchronous) {
+          if (suspends) {
             try requireAsyncFieldBorrowPath(module, modules, moduleIndex, tree, callIndex, nodeIndex, bindings);
           }
         }
@@ -7650,17 +9598,10 @@ function inferSignatureCallType(
             tree.nodes[bindingIndex].column
           );
         }
-        const ownership = valueBindingOwnership(bindings, bindingName);
-        if (ownership != NativeOwnershipState.available) {
-          const message = ownership == NativeOwnershipState.moved
-            ? `use of moved value "${bindingName}"`
-            : `value "${bindingName}" may have moved on another control-flow path`;
-          throw resolutionError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            message,
-            tree.nodes[bindingIndex].line,
-            tree.nodes[bindingIndex].column
+        if (valueBindingOwnership(bindings, bindingName) != NativeOwnershipState.available) {
+          throw movedValueError(
+            module, modules, moduleIndex, bindings, bindingName, "use",
+            tree.nodes[bindingIndex].line, tree.nodes[bindingIndex].column, bindingName.byteLength
           );
         }
       }
@@ -7755,7 +9696,7 @@ function inferSignatureCallType(
           none => {}
         }
       }
-      if (mode == "in" && !signature.asynchronous
+      if (mode == "in" && !suspends
         && tree.nodes[inferredNode].kind == ExpressionKind.closureExpression) {
         inferenceExpectedType = nativeBorrowedCallbackType(
           modules, moduleIndex, inferenceExpectedType
@@ -7826,7 +9767,15 @@ function inferSignatureCallType(
         inout bindings,
         inout evidence
       );
-      if (signature.asynchronous && access == "in" && projectedFieldCount(tree, nodeIndex) > 0) {
+      if (suspends && mode == "in" && (evidence.functionValueReads.has(tree.nodes[inferredNode].offset)
+        || functionGainsThrows(modules, moduleIndex, signature.parameterTypes[argumentIndex], argumentType))) {
+        throw codedModuleResolutionError(
+          ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+          "an async immutable borrow requires named storage in this task-frame tier; bind this function value to a const of the parameter's type first",
+          tree.nodes[nodeIndex].line, tree.nodes[nodeIndex].column, 1
+        );
+      }
+      if (suspends && access == "in" && projectedFieldCount(tree, nodeIndex) > 0) {
         try requireAsyncFieldBorrowPath(module, modules, moduleIndex, tree, callIndex, nodeIndex, bindings);
       }
       if (spawnedCall && (mode == "in" || stringStartsWith(signature.parameterTypes[argumentIndex], "Slice<"))) {
@@ -7982,9 +9931,14 @@ function inferSignatureCallType(
     }
     argumentIndex = argumentIndex + 1;
   }
+  // A bare `Option.none` has no type of its own to give, so a type parameter
+  // only it could bind cannot be inferred.
   let argumentTypesKnown = true;
-  for (const argumentType of argumentTypes) {
-    if (argumentType.byteLength == 0) argumentTypesKnown = false;
+  let typedArgument: usize = 0;
+  while (typedArgument < argumentTypes.length) {
+    if (argumentTypes[typedArgument].byteLength == 0
+      && !buildsOptionNone(tree, argumentNodes[typedArgument])) argumentTypesKnown = false;
+    typedArgument = typedArgument + 1;
   }
   for (const typeParameter of signature.typeParameters) {
     const substituted = valueBindingType(substitutions, typeParameter);
@@ -8020,8 +9974,11 @@ function inferSignatureCallType(
       signature.parameterTypes[parameterIndex],
       substitutions
     );
+    // A parameter the call makes `void` has no value to take.
+    if (expected == "void") throw genericCallError(module, tree, argumentNodes[parameterIndex],
+      "void is not a value type");
     let requiredExpected = expected.copyBytes(0, expected.byteLength);
-    if (signature.parameterModes[parameterIndex] == "in" && !signature.asynchronous
+    if (signature.parameterModes[parameterIndex] == "in" && !suspends
       && tree.nodes[argumentNodes[parameterIndex]].kind == ExpressionKind.closureExpression) {
       requiredExpected = nativeBorrowedCallbackType(
         modules, moduleIndex, requiredExpected
@@ -8040,6 +9997,15 @@ function inferSignatureCallType(
           0,
           argumentTypes[parameterIndex].byteLength
         );
+      } else if (callKind == "foreign" && isNullableTypeName(expected)) {
+        // A borrowed handle passes where C takes the handle or NULL.
+        const nullableTarget = nullableTargetType(expected);
+        if (equivalentTypes(modules, moduleIndex, nullableTarget, viewTarget)) {
+          requiredExpected = argumentTypes[parameterIndex].copyBytes(
+            0,
+            argumentTypes[parameterIndex].byteLength
+          );
+        }
       }
     }
     if (
@@ -8211,17 +10177,21 @@ function inferSignatureCallType(
       none => {}
     }
   }
+  // A call to a member of an overload set names the member by its emitted
+  // name, which lowering and generic instances follow.
+  const targetName = signature.overloadMember.byteLength > 0 ? copy signature.overloadMember : copy functionName;
   if (omitsDefaults) {
     try recordDefaultArguments(module, modules, tree, callIndex, targetModuleIndex, targetSymbolIndex,
-      callKind, functionName, signature, argumentCount, substitutions, inout evidence);
+      callKind, functionName, targetName, signature, argumentCount, substitutions, inout evidence);
   }
+  if (callKind == "value") evidence.valueCalls.add(tree.nodes[callIndex].offset);
   if (callKind != "value") {
     const callableTypeParameterCount = declaredCallableTypeParameterCount(
       modules,
       targetModuleIndex,
       targetSymbolIndex,
       callKind,
-      functionName,
+      targetName,
       signature.typeParameters.length
     );
     recordCallResolution(
@@ -8230,7 +10200,7 @@ function inferSignatureCallType(
       targetModuleIndex,
       targetSymbolIndex,
       callKind,
-      functionName,
+      targetName,
       signature,
       callableTypeParameterCount,
       substitutions,
@@ -8270,6 +10240,7 @@ function recordDefaultArguments(
   targetSymbolIndex: usize,
   in callKind: String,
   in functionName: String,
+  in targetName: String,
   in signature: ModuleFunctionSignature,
   argumentCount: usize,
   in substitutions: Array<NativeValueBinding>,
@@ -8285,18 +10256,19 @@ function recordDefaultArguments(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `${functionName} lost its declaration`, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
   }
-  const declared = view modules[targetModuleIndex].symbols[targetSymbolIndex].name;
+  // A member of an overload set names its helpers with its emitted name.
+  const declared = overloadMemberName(modules[targetModuleIndex].symbols[targetSymbolIndex]);
   let ownerName = "";
   let name = copy declared;
   if (callKind != "function") {
     ownerName = copy declared;
     let dot: usize = 0;
     let index: usize = 0;
-    while (index < functionName.byteLength) {
-      if (functionName.byteAt(index) == 46) dot = index + 1;
+    while (index < targetName.byteLength) {
+      if (targetName.byteAt(index) == 46) dot = index + 1;
       index = index + 1;
     }
-    name = functionName.copyBytes(dot, functionName.byteLength);
+    name = targetName.copyBytes(dot, targetName.byteLength);
   }
   let helpers = Array<String>();
   let types = Array<String>();
@@ -8447,29 +10419,65 @@ function isIntegerConstructionSource(
   return false;
 }
 
-function identifierCallableTypeName(
+// A callable's function type when it is read as a value.
+function functionValueTypeName(in callable: ModuleFunctionSignature): String {
+  if (callable.executorAffinity != "thread.main") return nativeFunctionTypeName(callable);
+  let value = copy callable;
+  value.threadContract = "thread.main";
+  value.executorAffinity = "";
+  return nativeFunctionTypeName(value);
+}
+
+// The function type of a module function read as a value, named from
+// `moduleIndex`.
+function callableSymbolTypeName(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in location: ModuleSymbolLocation
+): Option<String> {
+  match (in modules[location.moduleIndex].symbols[
+    location.symbolIndex
+  ].functionSignature) {
+    some(signature) => {
+      const callableSignature = rebaseModuleFunctionSignature(
+        modules,
+        location.moduleIndex,
+        moduleIndex,
+        signature
+      );
+      return Option.some(functionValueTypeName(callableSignature));
+    }
+    none => {}
+  }
+  return Option<String>.none;
+}
+
+// A function named by `index` read as a value, bare or through a namespace
+// (`util.plain`): its function type, with an overload set's member chosen by
+// the expected type. None when the name is not a function.
+function inferFunctionValueType(
+  in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  index: usize
-): Option<String> {
-  match (callableSymbolLocation(modules, moduleIndex, tree, index)) {
-    some(location) => {
-      match (in modules[location.moduleIndex].symbols[
-        location.symbolIndex
-      ].functionSignature) {
-        some(signature) => {
-          let callableSignature = rebaseModuleFunctionSignature(
-            modules,
-            location.moduleIndex,
-            moduleIndex,
-            signature
-          );
-          if (callableSignature.executorAffinity == "thread.main") {
-            callableSignature.threadContract = "thread.main";
-            callableSignature.executorAffinity = "";
-          }
-          return Option.some(nativeFunctionTypeName(callableSignature));
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in spelled: String,
+  inout evidence: ModuleSemanticEvidence
+): Option<String> throws ModuleResolveError {
+  const offset = tree.nodes[index].offset;
+  match (callableSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
+    some(found) => {
+      let location = ModuleSymbolLocation({ moduleIndex: found.moduleIndex, symbolIndex: found.symbolIndex });
+      if (modules[found.moduleIndex].symbols[found.symbolIndex].overloaded) {
+        location = try selectFunctionValue(module, modules, moduleIndex, tree, index, bindings, found, spelled);
+        evidence.overloadValueChoices.set(offset, location.symbolIndex);
+      }
+      match (callableSymbolTypeName(modules, moduleIndex, location)) {
+        some(callableType) => {
+          try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType);
+          evidence.functionValueReads.add(offset);
+          return Option.some(move callableType);
         }
         none => {}
       }
@@ -8477,6 +10485,134 @@ function identifierCallableTypeName(
     none => {}
   }
   return Option<String>.none;
+}
+
+// A `@thread(main)` function is read as a value only where it could be called.
+function requireFunctionValueContext(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in spelled: String,
+  in callableType: String
+): void throws ModuleResolveError {
+  match (nativeFunctionSignature(callableType)) {
+    some(signature) => {
+      const requiredExecutor = signature.threadContract == "thread.main" ? "thread.main" : "";
+      try requireMainExecutorContext(module, tree, index, bindings, requiredExecutor, `function value "${spelled}"`);
+    }
+    none => {}
+  }
+}
+
+// `Type.m` read as a value: a static method's function type, with an overload
+// set's member chosen by the expected type. "" when the name before the dot is
+// not a struct or class written in Z.
+function inferStaticMethodValueType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const typeName = typeExpressionName(tree, tree.nodes[index].children[0]);
+  if (typeName.byteLength == 0) return "";
+  const location = match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(found) => found;
+    none => return "";
+  };
+  const owner = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  if (owner.kind != ModuleSymbolKind.structSymbol && owner.kind != ModuleSymbolKind.classSymbol) return "";
+  let declared = Array<ModuleMethodSignature>();
+  let genericOwner = false;
+  let nativeSubclass = false;
+  match (in owner.typeSignature) {
+    some(signature) => {
+      nativeSubclass = signature.foreignKind == "objcSubclass";
+      if (!nativeSubclass && (owner.foreignHeader.byteLength > 0 || signature.foreignKind.byteLength > 0)) return "";
+      declared = copy signature.methods;
+      genericOwner = signature.typeParameters.length > 0;
+    }
+    none => return "";
+  }
+  const name = identifierLookupName(tree.nodes[index].value);
+  const spelled = `${typeName}.${name}`;
+  const line = tree.nodes[index].line;
+  const column = tree.nodes[index].column;
+  const offset = tree.nodes[index].offset;
+  const methods = namedMethodShapes(modules, moduleIndex, typeName, name, true, false);
+  if (methods.length == 0) {
+    const instanceMethods = namedMethodShapes(modules, moduleIndex, typeName, name, false, false);
+    // Its Objective-C superclass may have the member.
+    if (nativeSubclass && instanceMethods.length == 0) return "";
+    let error = resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+      `type ${typeName} has no static member ${name}`, line, column);
+    if (instanceMethods.length > 0) {
+      error.help = `${name} is an instance method; a closure can call it on a value`;
+    }
+    throw error;
+  }
+  // A generic body's own check chose this value's member; an instance of the
+  // body reads the same one.
+  let recorded = declared.length;
+  match (staticMethodValueAt(modules[moduleIndex].semanticEvidence, offset)) {
+    some(value) => recorded = value.methodIndex;
+    none => {}
+  }
+  let places = Array<usize>();
+  let members = Array<OverloadMember>();
+  let position: usize = 0;
+  while (position < methods.length) {
+    const method = view methods[position];
+    if (methodVisible(modules, moduleIndex, tree, index, bindings, method)
+      && (recorded >= declared.length || recorded == method.methodIndex)) {
+      let callable = copy method.signature;
+      callable.executorAffinity = methodExecutorAffinity(modules, method);
+      let shown = copy declared[method.methodIndex].signature;
+      shown.executorAffinity = copy callable.executorAffinity;
+      places.push(position);
+      members.push(OverloadMember({
+        moduleIndex: location.moduleIndex,
+        symbolIndex: location.symbolIndex,
+        line: method.line,
+        column: method.column,
+        display: overloadValueDisplay(modules, location.moduleIndex, `${owner.name}.${name}`, shown),
+        callable,
+        substitutions: Array<NativeValueBinding>(),
+      }));
+    }
+    position = position + 1;
+  }
+  if (members.length == 0) try requireVisibleMethod(module, modules, moduleIndex, tree, index, bindings, methods[0]);
+  // Z has no generic function values, and nothing here says which instance.
+  if (genericOwner
+    || (members.length == 1 && members[0].callable.typeParameters.length > 0)) {
+    const kind = genericOwner ? "a static method of a generic type" : "a generic static method";
+    let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `${kind} cannot be read as a function value`, line, column);
+    const base = match (genericTypeShape(typeName)) {
+      some(generic) => copy generic.base;
+      none => copy typeName;
+    };
+    error.help = `a closure can call it, as in (value) => ${base}.${name}(value)`;
+    throw error;
+  }
+  let chosen: usize = 0;
+  if (members.length > 1) {
+    chosen = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, spelled, members);
+  }
+  const callableType = functionValueTypeName(members[chosen].callable);
+  try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType);
+  const method = view methods[places[chosen]];
+  evidence.functionValueReads.add(offset);
+  evidence.staticMethodValues.push(ModuleStaticMethodValue({
+    offset,
+    methodIndex: method.methodIndex,
+    name: method.overloadMember.byteLength > 0 ? copy method.overloadMember : copy name,
+  }));
+  return callableType;
 }
 
 function effectiveCollectionMethodSignature(
@@ -8750,134 +10886,246 @@ function inferExpressionNodeType(
 ): String throws ModuleResolveError {
   const inferred = try inferExpressionNodeKind(module, modules, moduleIndex, arena, tree, index,
     inout bindings, inout evidence);
-  // Lowering may run an operand written before a match value ahead of it,
-  // into a temporary of the operand's type.
-  let holdsInnerMatch = false;
+  // Lowering may run an operand written before a match value or a nested
+  // `try` ahead of it, into a temporary of the operand's type.
+  let holdsInnerPrelude = false;
   let other: usize = 0;
   while (other < tree.nodes.length) {
-    if (other != tree.root && tree.nodes[other].kind == ExpressionKind.matchExpression) holdsInnerMatch = true;
+    if (other != tree.root && (tree.nodes[other].kind == ExpressionKind.matchExpression
+      || tree.nodes[other].kind == ExpressionKind.tryExpression)) holdsInnerPrelude = true;
     other = other + 1;
   }
-  if (holdsInnerMatch && inferred.byteLength > 0 && !stringStartsWith(inferred, "__z_")) {
+  if (holdsInnerPrelude && inferred.byteLength > 0 && !stringStartsWith(inferred, "__z_")) {
     recordValueResolutionAt(modules, moduleIndex, operandTypeKey(tree.nodes[tree.root].offset, index),
       tree.nodes[index].line, tree.nodes[index].column, inferred, inout evidence);
   }
   return inferred;
 }
 
-// Stage 0's raw boundary: ABI-stable scalars, cstring, and imported native
-// types (`void` only as a result), never Z-owned storage.
-function rawBoundaryTypeAllowed(
+// The type of the call at `callIndex` placed on thread.main, as
+// `await on thread.main f()` or `task on thread.main f()` (`mode` "await" or
+// "spawn") at `offset`. An awaited hop (`hop`) evaluates its arguments where
+// it is written, in order, before it hops: only its callee runs on main.
+function inferPlacedCallType(
+  in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
-  in typeName: String,
-  result: boolean
-): boolean {
-  const actual = transparentTypeName(modules, moduleIndex, typeName);
-  if (actual == "boolean" || actual == "cstring" || isIntegerTypeName(actual) || isFloatTypeName(actual)) return true;
-  if (result && actual == "void") return true;
-  if (typeIsNativeObjCReference(modules, moduleIndex, actual)) return true;
-  match (typeSymbolLocation(modules, moduleIndex, actual)) {
-    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
-      some(signature) => return signature.foreignKind.byteLength > 0;
-      none => {}
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  placementIndex: usize,
+  in mode: String,
+  callIndex: usize,
+  hop: boolean,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const offset = tree.nodes[placementIndex].offset;
+  // A call placed on the main executor carries the values it names; a hop
+  // carries only its callee's, and takes its arguments as values.
+  let callLocals = Array<String>();
+  let callCaptures = Array<String>();
+  const carried = hop ? tree.nodes[callIndex].children[0] : callIndex;
+  collectClosureExpressionCaptures(arena, tree, carried, bindings, callLocals, inout callCaptures);
+  recordClosureCaptures(offset, callCaptures, inout evidence);
+  let placedBindings = copyValueBindings(bindings);
+  if (hop) {
+    addValueBinding(inout placedBindings, "__z_native_hopped_call", `${tree.nodes[callIndex].offset}`);
+    addValueBinding(inout placedBindings, "__z_native_hopped_callee", `${tree.nodes[carried].offset}`);
+    addHopPathBindings(inout placedBindings, tree, carried, true);
+  } else {
+    addValueBinding(
+      inout placedBindings,
+      "__z_native_executor_context",
+      "thread.main"
+    );
+  }
+  const outcome = try inferExpressionNodeType(
+    module,
+    modules,
+    moduleIndex,
+    arena,
+    tree,
+    callIndex,
+    inout placedBindings,
+    inout evidence
+  );
+  copyBindingFlowStates(inout bindings, placedBindings);
+  // A function value a binding names crosses as that binding; one held in a
+  // field or an element would carry its whole holder.
+  if (evidence.valueCalls.has(tree.nodes[callIndex].offset)
+    && tree.nodes[tree.nodes[callIndex].children[0]].kind != ExpressionKind.identifierExpression) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0700", module.path,
+      "a call through a function value held in a field or element cannot run on thread.main from another thread yet; pass the function value itself",
+      tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1);
+  }
+  if (hop) try requireHopArgumentsCross(module, modules, moduleIndex, tree, callIndex, bindings, evidence);
+  if (outcome.byteLength == 0) return "";
+  let successType = outcome.copyBytes(0, outcome.byteLength);
+  let errorType = "";
+  match (pendingAsyncCallShape(outcome)) {
+    some(call) => {
+      successType = call.successType.copyBytes(
+        0,
+        call.successType.byteLength
+      );
+      errorType = call.errorType.copyBytes(0, call.errorType.byteLength);
     }
+    none => {
+      match (pendingThrowingCallShape(outcome)) {
+        some(call) => {
+          successType = call.successType.copyBytes(
+            0,
+            call.successType.byteLength
+          );
+          errorType = call.errorType.copyBytes(
+            0,
+            call.errorType.byteLength
+          );
+        }
+        none => {}
+      }
+    }
+  }
+  // Main-isolated identity, cleanup, and destruction stay on thread.main.
+  if (currentExecutorContext(bindings) != "thread.main"
+    && typeStaysOnMain(modules, moduleIndex, successType)) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
+      `executor placement cannot return main-isolated type "${sourceTypeDisplayName(modules, moduleIndex, successType)}" to a non-main continuation`,
+      tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
+  }
+  if (mode == "spawn") {
+    return taskEffectType(successType, errorType);
+  }
+  if (errorType.byteLength > 0) {
+    return pendingThrowingCallType(successType, errorType);
+  }
+  return successType;
+}
+
+// Whether a value of this type is main-isolated, so a placement cannot hand
+// it to another thread: a type whose lifecycle is main's, or a `@thread(main)`
+// function value, whose captures thread.main releases.
+function typeStaysOnMain(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  match (nativeFunctionSignature(actual)) {
+    some(signature) => return signature.threadContract == "thread.main";
     none => {}
   }
-  return false;
+  return typeHasMainExecutorLifecycle(modules, moduleIndex, actual);
 }
 
-function rawBoundaryTypeError(
+// The type of the field `await` reads at `operand` from a caller that is not
+// on thread.main (awaitedReadHops): the read, and the field reads on its way,
+// run on thread.main and the value comes back. It is a read: an
+// ownership-bearing field is copied there with `copy`, as anywhere, and a
+// main-isolated value cannot come back (Z0712).
+function inferPlacedReadType(
   in module: ParsedModule,
-  in typeName: String,
-  line: usize,
-  column: usize
-): ModuleResolveError {
-  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0821", module.path,
-    `type "${typeName}" cannot cross a raw native boundary in the first tier; raw boundaries accept ABI-stable scalars, cstring, and imported native types`,
-    line, column, 1);
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  placementIndex: usize,
+  operand: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  let readLocals = Array<String>();
+  let readCaptures = Array<String>();
+  collectClosureExpressionCaptures(arena, tree, operand, bindings, readLocals, inout readCaptures);
+  recordClosureCaptures(tree.nodes[placementIndex].offset, readCaptures, inout evidence);
+  let placedBindings = copyValueBindings(bindings);
+  addHopPathBindings(inout placedBindings, tree, awaitedFieldRead(tree, operand), true);
+  const readType = try inferExpressionNodeType(
+    module, modules, moduleIndex, arena, tree, operand, inout placedBindings, inout evidence
+  );
+  copyBindingFlowStates(inout bindings, placedBindings);
+  if (readType.byteLength == 0) return "";
+  try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, operand, readType, false, inout bindings);
+  // The read runs as the body of a function lowering lifts; this types it.
+  recordExpressionResolution(modules, moduleIndex, tree, operand, readType, inout evidence);
+  if (typeStaysOnMain(modules, moduleIndex, readType)) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0712", module.path,
+      `executor placement cannot return main-isolated type "${sourceTypeDisplayName(modules, moduleIndex, readType)}" to a non-main continuation`,
+      tree.nodes[placementIndex].line, tree.nodes[placementIndex].column, 1);
+  }
+  return readType;
 }
 
-// `raw c using (in a, inout b, out c): T { ... }`, checked as Stage 0 checks
-// it. Each operand is a local passed with its capability, and an `out`
-// operand is initialized afterwards. Lowering calls a hidden raw function.
-function inferRawExpression(
+// An awaited hop hands each argument to thread.main, as `thread.spawn` hands
+// a capture to a worker: one holding storage bound to the caller's thread
+// cannot go, even borrowed, since the caller's other tasks keep running while
+// it waits. Main-isolated identity crosses opaquely, back where it belongs.
+function requireHopArgumentsCross(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in tree: ExpressionTree,
-  index: usize,
-  inout bindings: Array<NativeValueBinding>,
-  inout evidence: ModuleSemanticEvidence
-): String throws ModuleResolveError {
-  const node = view tree.nodes[index];
-  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
-  if (asyncContext.byteLength > 0) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0820",
-    module.path, "raw native expressions are not executable in async functions in the first tier",
-    node.line, node.column, 3);
-  const resultType = view node.typeReferences[0];
-  if (!rawBoundaryTypeAllowed(modules, moduleIndex, resultType.name, true)) {
-    throw rawBoundaryTypeError(module, resultType.name, resultType.line, resultType.column);
+  callIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  let modes = Array<String>();
+  let types = Array<String>();
+  const found = evidence.callResolutionIndices.get(tree.nodes[callIndex].offset);
+  const resolutionIndex: usize = match (in found) {
+    some(foundIndex) => foundIndex;
+    none => evidence.callResolutions.length;
+  };
+  if (resolutionIndex < evidence.callResolutions.length) {
+    modes = copy evidence.callResolutions[resolutionIndex].parameterModes;
+    types = copy evidence.callResolutions[resolutionIndex].parameterTypes;
+  } else {
+    // A call through a function value records no call resolution.
+    const callee = view tree.nodes[tree.nodes[callIndex].children[0]];
+    if (callee.kind == ExpressionKind.identifierExpression) {
+      const calleeName = identifierLookupName(callee.value);
+      const bindingType = valueBindingType(bindings, calleeName);
+      const calleeType = transparentTypeName(modules, moduleIndex, bindingType);
+      match (nativeFunctionSignature(calleeType)) {
+        some(signature) => {
+          modes = copy signature.parameterModes;
+          types = copy signature.parameterTypes;
+        }
+        none => {}
+      }
+    }
   }
-  let operandNames = Array<String>();
-  for (const operand of node.children) {
-    const mode = view tree.nodes[operand].value;
-    const bindingIndex = tree.nodes[operand].children[0];
-    const nameNode = view tree.nodes[bindingIndex];
-    const name = view nameNode.value;
-    for (const earlier of operandNames) {
-      if (earlier == name) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0820",
-        module.path, `duplicate raw operand "${name}"`, nameNode.line, nameNode.column, name.byteLength);
+  let argument: usize = 0;
+  while (argument < modes.length && argument < types.length
+    && argument + 1 < tree.nodes[callIndex].children.length) {
+    if (!hopArgumentCrosses(modules, moduleIndex, types[argument])) {
+      const node = view tree.nodes[tree.nodes[callIndex].children[argument + 1]];
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+        `an argument of type ${types[argument]} cannot cross to thread.main`,
+        node.line, node.column, 1);
     }
-    if (!hasValueBinding(bindings, name)) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch,
-      "Z0820", module.path, `unknown raw operand "${name}"; name a binding visible before the raw expression`,
-      nameNode.line, nameNode.column, name.byteLength);
-    const type = valueBindingType(bindings, name);
-    if (type.byteLength == 0) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0821",
-      module.path, `raw operand "${name}" requires an explicit type; annotate its \`let\` declaration`,
-      nameNode.line, nameNode.column, name.byteLength);
-    if (!rawBoundaryTypeAllowed(modules, moduleIndex, type, false)) {
-      throw rawBoundaryTypeError(module, type, nameNode.line, nameNode.column);
-    }
-    const passedType = transparentTypeName(modules, moduleIndex, type);
-    if (passedType == "cstring" && mode != "in") throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch,
-      "Z0821", module.path, "cstring is already a borrowed native string and only supports `in` at a raw boundary",
-      nameNode.line, nameNode.column, name.byteLength);
-    const initialization = valueBindingInitialization(bindings, name);
-    if (mode != "out" && initialization != NativeInitializationState.initialized) {
-      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0303", module.path,
-        `${mode} raw operand "${name}" must be initialized before the native call`,
-        nameNode.line, nameNode.column, name.byteLength);
-    }
-    const ownership = valueBindingOwnership(bindings, name);
-    if (mode != "out" && ownership != NativeOwnershipState.available) {
-      const message = ownership == NativeOwnershipState.moved
-        ? `use of moved value "${name}"`
-        : `value "${name}" may have moved on another control-flow path`;
-      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, message, nameNode.line, nameNode.column);
-    }
-    if (mode != "in" && !valueBindingIsMutable(bindings, name)) {
-      const code = mode == "inout" ? "Z0301" : "Z0302";
-      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, code,
-        module.path, `${mode} raw operand "${name}" requires a mutable let binding`,
-        nameNode.line, nameNode.column, name.byteLength);
-    }
-    if (
-      mode == "out"
-      && initialization == NativeInitializationState.initialized
-      && typeIsNativeObjCReference(modules, moduleIndex, type)
-    ) throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0302", module.path,
-      `out raw operand "${name}" cannot overwrite an initialized owner; use a fresh uninitialized let binding`,
-      nameNode.line, nameNode.column, name.byteLength);
-    if (mode == "out") {
-      setValueBindingInitialization(inout bindings, name, NativeInitializationState.initialized);
-    }
-    recordExpressionResolution(modules, moduleIndex, tree, bindingIndex, type, inout evidence);
-    recordExpressionResolution(modules, moduleIndex, tree, operand, type, inout evidence);
-    operandNames.push(copy name);
+    argument = argument + 1;
   }
-  recordExpressionResolution(modules, moduleIndex, tree, index, resultType.name, inout evidence);
-  return copy resultType.name;
+}
+
+function hopArgumentCrosses(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  match (nativeFunctionSignature(actual)) {
+    some(signature) => return signature.threadContract == "thread.main" || signature.threadContract == "thread.any";
+    none => {}
+  }
+  if (typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return true;
+  match (typeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => {
+      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      if (symbol.kind == ModuleSymbolKind.classSymbol && symbol.foreignHeader.byteLength == 0) {
+        const isolated = match (in symbol.typeSignature) {
+          some(signature) => signature.executorAffinity.byteLength > 0;
+          none => false;
+        };
+        return isolated || typeIsThreadShareable(modules, moduleIndex, actual);
+      }
+    }
+    none => {}
+  }
+  const visiting = Array<String>();
+  return !typeHoldsThreadBoundStorage(modules, moduleIndex, actual, visiting);
 }
 
 function inferExpressionNodeKind(
@@ -9013,7 +11261,7 @@ function inferExpressionNodeKind(
     const bindingType = valueBindingType(bindings, lookup);
     if (bindingType.byteLength > 0) {
       try requireNoChildTaskMutableLoan(module, tree, index, bindings, lookup);
-      try requireInitializedBinding(module, tree, index, bindings, lookup);
+      try requireInitializedBinding(module, modules, moduleIndex, tree, index, bindings, lookup);
       if (
         kind == ExpressionKind.identifierExpression
         && valueBindingIsInstanceNarrowed(bindings, lookup)
@@ -9023,7 +11271,7 @@ function inferExpressionNodeKind(
       }
       return bindingType;
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(
@@ -9048,27 +11296,10 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
-    match (identifierCallableTypeName(modules, moduleIndex, tree, index)) {
-      some(callableType) => {
-        match (nativeFunctionSignature(callableType)) {
-          some(signature) => {
-            const requiredExecutor = signature.threadContract
-              == "thread.main"
-              ? "thread.main"
-              : "";
-            try requireMainExecutorContext(
-              module,
-              tree,
-              index,
-              bindings,
-              requiredExecutor,
-              `function value "${lookup}"`
-            );
-          }
-          none => {}
-        }
-        return move callableType;
-      }
+    const functionValue = try inferFunctionValueType(module, modules, moduleIndex, tree, index, bindings, lookup,
+      inout evidence);
+    match (functionValue) {
+      some(callableType) => return callableType;
       none => {}
     }
     // `const e = expect;`: a std/test import is called where it is named,
@@ -9082,7 +11313,12 @@ function inferExpressionNodeKind(
         "`build` from std/build is not a value; read one of its facts, such as `build.release`",
         node.line, node.column, lookup.byteLength);
     }
-    try requireInitializedBinding(module, tree, index, bindings, lookup);
+    if (namesTargetImport(module, tree, index, bindings)) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
+        "`target` from std/target is not a value; read one of its facts, such as `target.linux`",
+        node.line, node.column, lookup.byteLength);
+    }
+    try requireInitializedBinding(module, modules, moduleIndex, tree, index, bindings, lookup);
     return "";
   }
   if (
@@ -9115,8 +11351,13 @@ function inferExpressionNodeKind(
     if (outcome.byteLength == 0) return "";
     match (pendingThrowingCallShape(outcome)) {
       some(call) => {
+        // A `try await` or `attempt await` inside a larger expression hands
+        // its value to a frame temporary of this type, as an await does.
+        const hoisted = index != tree.root && tree.nodes[children[0]].kind == ExpressionKind.awaitExpression;
         if (kind == ExpressionKind.attemptExpression) {
-          return `Result<${call.successType}, ${call.errorType}>`;
+          const attempted = `Result<${call.successType}, ${call.errorType}>`;
+          if (hoisted) recordExpressionResolution(modules, moduleIndex, tree, index, attempted, inout evidence);
+          return attempted;
         }
         const failsScope = inferredScopeErrorOffset(enclosingError) != 0;
         enclosingError = propagatedErrorType(modules, moduleIndex, enclosingError, call.errorType,
@@ -9131,6 +11372,7 @@ function inferExpressionNodeKind(
             node.column
           );
         }
+        if (hoisted) recordExpressionResolution(modules, moduleIndex, tree, index, call.successType, inout evidence);
         return call.successType.copyBytes(0, call.successType.byteLength);
       }
       none => {
@@ -9158,8 +11400,8 @@ function inferExpressionNodeKind(
       && valueBindingType(bindings, "__z_native_thread_body") == "true";
     if (asyncContext.byteLength == 0 && !workerTask) {
       const message = node.value == "spawn"
-        ? "task on thread.main requires an enclosing async function or a direct synchronous thread.spawn closure"
-        : "await on thread.main requires an enclosing async function";
+        ? "`task` on a `@thread(main)` call requires an enclosing async function or a direct synchronous thread.spawn closure"
+        : "`await` on a `@thread(main)` call requires an enclosing async function";
       throw codedModuleResolutionError(
         ModuleResolveErrorKind.typeMismatch,
         "Z0711",
@@ -9212,63 +11454,10 @@ function inferExpressionNodeKind(
       );
     }
     if (bodyKind == "call" && children.length > 2) {
-      const callIndex = children[children.length - 1];
-      // A call hopped to the main executor carries its arguments' values.
-      let callLocals = Array<String>();
-      let callCaptures = Array<String>();
-      collectClosureExpressionCaptures(arena, tree, callIndex, bindings, callLocals, inout callCaptures);
-      recordClosureCaptures(node.offset, callCaptures, inout evidence);
-      let placedBindings = copyValueBindings(bindings);
-      addValueBinding(
-        inout placedBindings,
-        "__z_native_executor_context",
-        "thread.main"
+      return try inferPlacedCallType(
+        module, modules, moduleIndex, arena, tree, index, node.value,
+        children[children.length - 1], false, inout bindings, inout evidence
       );
-      const outcome = try inferExpressionNodeType(
-        module,
-        modules,
-        moduleIndex,
-        arena,
-        tree,
-        callIndex,
-        inout placedBindings,
-        inout evidence
-      );
-      copyBindingFlowStates(inout bindings, placedBindings);
-      if (outcome.byteLength == 0) return "";
-      let successType = outcome.copyBytes(0, outcome.byteLength);
-      let errorType = "";
-      match (pendingAsyncCallShape(outcome)) {
-        some(call) => {
-          successType = call.successType.copyBytes(
-            0,
-            call.successType.byteLength
-          );
-          errorType = call.errorType.copyBytes(0, call.errorType.byteLength);
-        }
-        none => {
-          match (pendingThrowingCallShape(outcome)) {
-            some(call) => {
-              successType = call.successType.copyBytes(
-                0,
-                call.successType.byteLength
-              );
-              errorType = call.errorType.copyBytes(
-                0,
-                call.errorType.byteLength
-              );
-            }
-            none => {}
-          }
-        }
-      }
-      if (node.value == "spawn") {
-        return taskEffectType(successType, errorType);
-      }
-      if (errorType.byteLength > 0) {
-        return pendingThrowingCallType(successType, errorType);
-      }
-      return successType;
     }
 
     let blockBindings = copyValueBindings(bindings);
@@ -9381,7 +11570,7 @@ function inferExpressionNodeKind(
     if (node.value == "spawn") {
       try recordPlacedCaptureLoans(module, tree, index, inout bindings);
     }
-    applyExecutorCaptureMoves(movedCaptures, inout bindings);
+    applyExecutorCaptureMoves(movedCaptures, inout bindings, node.line, node.column);
     if (node.value == "spawn") {
       return taskEffectType(declaredReturn, declaredError);
     }
@@ -9410,6 +11599,35 @@ function inferExpressionNodeKind(
       index,
       bindings
     );
+    // `await f()` whose callee runs on thread.main, from elsewhere: the placed
+    // call `await on thread.main f()`, which replaces it before lowering.
+    if (currentExecutorContext(bindings) != "thread.main"
+      && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+      evidence.awaitedHops.push(node.offset);
+      const hopped = try inferPlacedCallType(
+        module, modules, moduleIndex, arena, tree, index, "await",
+        children[0], true, inout bindings, inout evidence
+      );
+      // A hop inside a larger expression, such as another hop's argument,
+      // hands its result to a temporary of this type before the rest runs.
+      if (index != tree.root && !stringStartsWith(hopped, "__z_")) {
+        recordExpressionResolution(modules, moduleIndex, tree, index, hopped, inout evidence);
+      }
+      return hopped;
+    }
+    // `await window.title`-style field reads that need thread.main hop there
+    // the same way (native-only).
+    if (currentExecutorContext(bindings) != "thread.main"
+      && awaitedReadHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+      evidence.awaitedHops.push(node.offset);
+      const read = try inferPlacedReadType(
+        module, modules, moduleIndex, arena, tree, index, children[0], inout bindings, inout evidence
+      );
+      if (index != tree.root && !stringStartsWith(read, "__z_")) {
+        recordExpressionResolution(modules, moduleIndex, tree, index, read, inout evidence);
+      }
+      return read;
+    }
     const outcome = try inferExpressionNodeType(
       module,
       modules,
@@ -9448,6 +11666,11 @@ function inferExpressionNodeKind(
               task.arguments[1]
             );
           }
+          // An await inside a larger expression hands its result to a frame
+          // temporary of this type before the rest runs, as a hop does.
+          if (index != tree.root) {
+            recordExpressionResolution(modules, moduleIndex, tree, index, task.arguments[0], inout evidence);
+          }
           return task.arguments[0].copyBytes(
             0,
             task.arguments[0].byteLength
@@ -9461,9 +11684,36 @@ function inferExpressionNodeKind(
         if (call.errorType.byteLength > 0) {
           return pendingThrowingCallType(call.successType, call.errorType);
         }
+        if (index != tree.root) {
+          recordExpressionResolution(modules, moduleIndex, tree, index, call.successType, inout evidence);
+        }
         return call.successType.copyBytes(0, call.successType.byteLength);
       }
       none => {
+        if (currentExecutorContext(bindings) == "thread.main"
+          && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            "Z0701",
+            module.path,
+            "this call is already on thread.main and cannot suspend; call it directly",
+            node.line,
+            node.column,
+            5
+          );
+        }
+        if (currentExecutorContext(bindings) == "thread.main"
+          && awaitedReadHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            "Z0701",
+            module.path,
+            "this field read is already on thread.main and cannot suspend; read it directly",
+            node.line,
+            node.column,
+            5
+          );
+        }
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
@@ -9479,6 +11729,29 @@ function inferExpressionNodeKind(
       bindings,
       "__z_native_async_context"
     );
+    // A synchronous thread.spawn body may start a child on thread.main, as
+    // `task on thread.main` may.
+    const workerBody = valueBindingType(bindings, "__z_native_thread_body") == "true";
+    if (
+      asyncContext.byteLength == 0
+      && (!workerBody || tree.nodes[children[0]].kind != ExpressionKind.callExpression)
+    ) {
+      throw resolutionError(
+        ModuleResolveErrorKind.typeMismatch,
+        module.path,
+        "task requires an enclosing async function",
+        node.line,
+        node.column
+      );
+    }
+    if (currentExecutorContext(bindings) != "thread.main"
+      && awaitedCallHops(module, modules, moduleIndex, arena, tree, children[0], bindings)) {
+      evidence.awaitedHops.push(node.offset);
+      return try inferPlacedCallType(
+        module, modules, moduleIndex, arena, tree, index, "spawn",
+        children[0], true, inout bindings, inout evidence
+      );
+    }
     if (asyncContext.byteLength == 0) {
       throw resolutionError(
         ModuleResolveErrorKind.typeMismatch,
@@ -9576,162 +11849,74 @@ function inferExpressionNodeKind(
           in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature
         ) {
           some(typeSignature) => {
-            match (in typeSignature.constructorSignature) {
-              some(signature) => {
-                if (typeSignature.constructorVisibility == "private") {
-                  const activeOwner = valueBindingType(
-                    bindings,
-                    "__z_native_owner_type"
-                  );
-                  if (
-                    activeOwner.byteLength == 0
-                    || !equivalentTypes(
-                      modules,
-                      moduleIndex,
-                      activeOwner,
-                      value
-                    )
-                  ) {
-                    throw resolutionError(
-                      ModuleResolveErrorKind.unknownMember,
-                      module.path,
-                      `constructor for class "${value}" is private`,
-                      node.line,
-                      node.column
-                    );
-                  }
-                }
-                if (
-                  typeSignature.constructorVisibility == "internal"
-                  && (
-                    modules[moduleIndex].packageIdentity.byteLength == 0
-                    || modules[moduleIndex].packageIdentity
-                      != modules[location.moduleIndex].packageIdentity
-                  )
-                ) {
-                  const className = modules[location.moduleIndex].symbols[
-                    location.symbolIndex
-                  ].name.copyBytes(
-                    0,
-                    modules[location.moduleIndex].symbols[
-                      location.symbolIndex
-                    ].name.byteLength
-                  );
-                  throw resolutionError(
-                    ModuleResolveErrorKind.unknownMember,
-                    module.path,
-                    `constructor for class "${className}" is internal to its package`,
-                    node.line,
-                    node.column
-                  );
-                }
-                let substitutions = Array<NativeValueBinding>();
-                let callableSignature = rebaseModuleFunctionSignature(
-                  modules,
-                  location.moduleIndex,
-                  moduleIndex,
-                  signature
-                );
-                for (const constraint of typeSignature.typeParameterConstraints) {
-                  callableSignature.typeParameterConstraints.push(ModuleTypeParameterConstraint({
-                    parameter: constraint.parameter.copyBytes(0, constraint.parameter.byteLength),
-                    traitName: rebaseTypeName(
-                      modules,
-                      location.moduleIndex,
-                      moduleIndex,
-                      constraint.traitName
-                    ),
-                  }));
-                }
-                match (genericTypeShape(value)) {
-                  some(generic) => {
-                    let typeIndex: usize = 0;
-                    while (
-                      typeIndex < typeSignature.typeParameters.length
-                      && typeIndex < generic.arguments.length
-                    ) {
-                      addValueBinding(
-                        inout substitutions,
-                        typeSignature.typeParameters[typeIndex],
-                        generic.arguments[typeIndex]
-                      );
-                      typeIndex = typeIndex + 1;
-                    }
-                    callableSignature.returnType = value.copyBytes(0, value.byteLength);
-                  }
-                  none => {
-                    let typeIndex: usize = 0;
-                    while (typeIndex < typeSignature.typeParameters.length) {
-                      callableSignature.typeParameters.push(
-                        typeSignature.typeParameters[typeIndex].copyBytes(
-                          0,
-                          typeSignature.typeParameters[typeIndex].byteLength
-                        )
-                      );
-                      typeIndex = typeIndex + 1;
-                    }
-                    callableSignature.returnType = parameterizedTypeName(
-                      value,
-                      typeSignature.typeParameters
-                    );
-                  }
-                }
-                const targetName = modules[location.moduleIndex].symbols[
-                  location.symbolIndex
-                ].name.copyBytes(
-                  0,
-                  modules[location.moduleIndex].symbols[
-                    location.symbolIndex
-                  ].name.byteLength
-                );
-                return try inferSignatureCallType(
-                  module,
-                  modules,
-                  moduleIndex,
-                  arena,
-                  tree,
-                  index,
-                  index,
-                  children,
-                  inout bindings,
-                  "",
-                  "",
-                  `${targetName}.constructor`,
-                  callableSignature,
-                  substitutions,
-                  location.moduleIndex,
-                  location.symbolIndex,
-                  "constructor",
-                  inout evidence
-                );
+            if (typeSignature.constructors.length > 0) {
+              const declaredIn = ModuleSymbolLocation({
+                moduleIndex: location.moduleIndex, symbolIndex: location.symbolIndex,
+              });
+              const chosen = try selectConstructor(module, modules, moduleIndex, arena, tree, index, bindings,
+                declaredIn, typeSignature);
+              const constructed = view typeSignature.constructors[chosen];
+              if (constructed.overloaded && bindingsInGenericBody(bindings)) {
+                evidence.genericOverloadChoices.set(node.offset, chosen);
               }
-              none => {
-                if (
-                  children.length != 1
-                  || tree.nodes[children[0]].kind != ExpressionKind.objectExpression
-                ) {
-                  throw resolutionError(
-                    ModuleResolveErrorKind.typeMismatch,
-                    module.path,
-                    "synthesized class initialization requires one object literal",
-                    node.line,
-                    node.column
-                  );
-                }
-                const contextual = try inferContextualObjectExpressionNode(
-                  module,
-                  modules,
-                  moduleIndex,
-                  arena,
-                  tree,
-                  children[0],
-                  value,
-                  inout bindings,
-                  inout evidence
-                );
-                if (contextual.byteLength > 0) return contextual;
+              const className = copy modules[location.moduleIndex].symbols[location.symbolIndex].name;
+              if (!constructorVisible(modules, moduleIndex, bindings, declaredIn, value, constructed)) {
+                const problem = constructed.visibility == "private"
+                  ? `constructor for class "${value}" is private`
+                  : `constructor for class "${className}" is internal to its package`;
+                throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path, problem, node.line, node.column);
               }
+              let substitutions = Array<NativeValueBinding>();
+              let callableSignature = constructorCallable(modules, moduleIndex, declaredIn, typeSignature, value,
+                constructed.signature, inout substitutions);
+              if (constructed.overloaded) {
+                callableSignature.overloadMember = `${className}.${overloadMethodName(constructed)}`;
+              }
+              return try inferSignatureCallType(
+                module,
+                modules,
+                moduleIndex,
+                arena,
+                tree,
+                index,
+                index,
+                children,
+                inout bindings,
+                "",
+                "",
+                `${className}.constructor`,
+                callableSignature,
+                substitutions,
+                location.moduleIndex,
+                location.symbolIndex,
+                "constructor",
+                inout evidence
+              );
             }
+            if (
+              children.length != 1
+              || tree.nodes[children[0]].kind != ExpressionKind.objectExpression
+            ) {
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                "synthesized class initialization requires one object literal",
+                node.line,
+                node.column
+              );
+            }
+            const contextual = try inferContextualObjectExpressionNode(
+              module,
+              modules,
+              moduleIndex,
+              arena,
+              tree,
+              children[0],
+              value,
+              inout bindings,
+              inout evidence
+            );
+            if (contextual.byteLength > 0) return contextual;
           }
           none => {}
         }
@@ -9935,7 +12120,18 @@ function inferExpressionNodeKind(
       evidence.buildFactReads.push(tree.nodes[children[0]].offset);
       return "boolean";
     }
-    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index)) {
+    // `target.<fact>`: a boolean the module's target decides (comptime.zs).
+    if (namesTargetImport(module, tree, children[0], bindings)) {
+      const fact = identifierLookupName(value);
+      if (!targetFactKnown(fact)) {
+        throw codedModuleResolutionError(ModuleResolveErrorKind.unknownMember, "Z0501", module.path,
+          `std/target has no fact "${fact}"; ${targetFactList()}`,
+          node.line, node.column, 1);
+      }
+      evidence.targetFactReads.push(tree.nodes[children[0]].offset);
+      return "boolean";
+    }
+    match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
         recordForeignValueResolution(
@@ -9960,6 +12156,22 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
+    // `util.plain` read as a value; the lookup leaves a local that shadows
+    // the namespace to be read as itself.
+    let root = children[0];
+    while (tree.nodes[root].kind == ExpressionKind.memberExpression && tree.nodes[root].children.length == 1) {
+      root = tree.nodes[root].children[0];
+    }
+    if (tree.nodes[root].kind == ExpressionKind.identifierExpression) {
+      const spelled = typeExpressionName(tree, index);
+      const functionValue = try inferFunctionValueType(module, modules, moduleIndex, tree, index, bindings,
+        spelled, inout evidence);
+      match (functionValue) {
+        some(callableType) => return callableType;
+        none => {}
+      }
+    }
+    try requireNamespaceValueRead(module, modules, moduleIndex, tree, index, bindings);
     const receiverType = try inferExpressionNodeType(
       module,
       modules,
@@ -10090,6 +12302,11 @@ function inferExpressionNodeKind(
           );
         }
       }
+      const staticMethod = try inferStaticMethodValueType(module, modules, moduleIndex, tree, index, bindings,
+        inout evidence);
+      if (staticMethod.byteLength > 0) return staticMethod;
+      try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
+      try requireBareVariantContext(module, modules, moduleIndex, tree, index, memberName, bindings);
       return "";
     }
     let receiverValueType = receiverType.copyBytes(0, receiverType.byteLength);
@@ -10144,11 +12361,30 @@ function inferExpressionNodeKind(
       recordExpressionResolution(modules, moduleIndex, tree, index, propertyType, inout evidence);
       return propertyType;
     }
+    if (receiverValueType == "TaskControl"
+      || importedStandardType(module, receiverValueType, "std/async", "TaskControl")) {
+      if (memberName != "accepted" && memberName != "isCancellationRequested") {
+        throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+          `TaskControl has no property "${memberName}"; call requestCancel instead`,
+          node.line, node.column);
+      }
+      const propertyType = memberAccessType(tree, index, "boolean", inout evidence);
+      recordExpressionResolution(modules, moduleIndex, tree, index, propertyType, inout evidence);
+      return propertyType;
+    }
     match (aggregateFieldShape(modules, moduleIndex, receiverValueType, memberName)) {
       some(field) => {
         let receiverCleanupVisiting = Array<String>();
         const receiverRoot = expressionStorageRootName(tree, children[0]);
-        if (receiverRoot.byteLength == 0 && !typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)
+        // A class a call or `new` made lives to the end of its statement, so
+        // its members, and theirs, read as a named binding's do.
+        const classTemporary = !node.optionalAccess && (
+          ((tree.nodes[children[0]].kind == ExpressionKind.callExpression
+            || tree.nodes[children[0]].kind == ExpressionKind.newExpression)
+            && typeIsClassReference(module, modules, moduleIndex, receiverValueType))
+          || expressionIsTemporaryMemberPath(tree, children[0]));
+        if (receiverRoot.byteLength == 0 && !classTemporary
+          && !typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)
           && typeHasCleanup(modules, moduleIndex, receiverValueType, receiverCleanupVisiting)) {
           // `temporary?.field` reads the field and then destroys the
           // temporary, so the field must not need a view of it.
@@ -10380,6 +12616,12 @@ function inferExpressionNodeKind(
       operand,
       inout evidence
     );
+    // A specialization is checked with its type arguments in place of the
+    // parameters, so it finds the moves its generic body checked by offset.
+    const typeParameterOperand = typeMentionsActiveTypeParameter(bindings, operand);
+    if (value == "move" && typeParameterOperand) {
+      evidence.typeParameterMoves.add(tree.nodes[index].offset);
+    }
     const result = try unaryOperatorType(
       module,
       modules,
@@ -10388,7 +12630,8 @@ function inferExpressionNodeKind(
       index,
       value,
       operand,
-      typeMentionsActiveTypeParameter(bindings, operand)
+      typeParameterOperand
+        || (value == "move" && modules[moduleIndex].semanticEvidence.typeParameterMoves.has(tree.nodes[index].offset))
     );
     if (value == "view" && result.byteLength > 0) {
       const operandIndex = children[0];
@@ -10456,6 +12699,10 @@ function inferExpressionNodeKind(
       ? try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree, children[0], operandContext, inout bindings, inout evidence)
       : try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
     try requireSettledExpressionType(module, tree, children[0], left);
+    if (value == "??") {
+      return try inferFallbackExpressionType(module, modules, moduleIndex, arena, tree, index, left,
+        inout bindings, inout evidence);
+    }
     if (value == "instanceof") {
       if (tree.nodes[children[0]].kind == ExpressionKind.identifierExpression) {
         const checkedName = identifierLookupName(tree.nodes[children[0]].value);
@@ -10486,18 +12733,17 @@ function inferExpressionNodeKind(
       }
       const targetName = typeExpressionName(tree, children[1]);
       let targetIsObjectiveCClass = false;
-      let targetWasResolved = false;
       if (targetName.byteLength > 0) {
         match (typeSymbolLocation(modules, moduleIndex, targetName)) {
           some(location) => {
-            targetWasResolved = true;
             const symbol = view modules[location.moduleIndex]
               .symbols[location.symbolIndex];
             if (symbol.kind == ModuleSymbolKind.classSymbol) {
               match (in symbol.typeSignature) {
                 some(signature) => {
-                  targetIsObjectiveCClass =
-                    signature.foreignKind == "objcInterface";
+                  // A Z class that extends an Objective-C class is one too.
+                  targetIsObjectiveCClass = signature.foreignKind == "objcInterface"
+                    || signature.foreignKind == "objcSubclass";
                 }
                 none => {}
               }
@@ -10506,14 +12752,16 @@ function inferExpressionNodeKind(
           none => {}
         }
       }
+      // A built-in type such as `i32` names no symbol; only a header type
+      // without attached metadata is left for a later check.
       if (
         targetName.byteLength == 0
-        || (targetWasResolved && !targetIsObjectiveCClass)
+        || (!targetIsObjectiveCClass && !isUnresolvedExternalType(modules, moduleIndex, targetName))
       ) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          "instanceof expects an imported Objective-C class on the right",
+          "instanceof expects an imported Objective-C class or a Z class that extends one on the right",
           tree.nodes[children[1]].line,
           tree.nodes[children[1]].column
         );
@@ -10651,9 +12899,6 @@ function inferExpressionNodeKind(
       inout evidence
     );
     return result;
-  }
-  if (kind == ExpressionKind.rawExpression) {
-    return try inferRawExpression(module, modules, moduleIndex, tree, index, inout bindings, inout evidence);
   }
   if (kind == ExpressionKind.valueBlockExpression || kind == ExpressionKind.unsafeExpression) {
     const statements = copyIndices(node.statements);
@@ -11004,6 +13249,7 @@ function inferExpressionNodeKind(
     );
   }
   if (kind == ExpressionKind.whileExpression && children.length == 3) {
+    const loopEntry = copyValueBindings(bindings);
     const condition = try inferExpressionNodeType(
       module,
       modules,
@@ -11050,6 +13296,8 @@ function inferExpressionNodeKind(
     try validateLoopValueBody(module, arena, bodyStatements, false);
     try validateSelectEndsBlock(module, arena, bodyStatements, true);
     const expectedReturn = returnBindingType(bindings);
+    const bodyEntry = copyValueBindings(bodyBindings);
+    const firstExit = evidence.loopExits.length;
     const bodyContinues = try inferStatementSequence(
       module,
       modules,
@@ -11060,10 +13308,18 @@ function inferExpressionNodeKind(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (bodyContinues) {
       mergeBindingFlowStates(inout bindings, bodyBindings, elseBindings);
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
+    }
+    joinLoopExits(inout bindings, exits);
+    let iteration = copyValueBindings(loopEntry);
+    let again = joinLoopRestart(inout iteration, exits, bodyContinues, bodyBindings);
+    while (again) {
+      again = try checkLaterLoopValueIteration(module, modules, moduleIndex, arena, tree, children[0], children[2],
+        expectedType, bodyStatements, bodyEntry, expectedReturn, inout iteration, inout bindings);
     }
     return try loopValueType(module, modules, moduleIndex, arena, tree, index, elseType, expectedType,
       bodyStatements, evidence);
@@ -11100,6 +13356,7 @@ function inferExpressionNodeKind(
     );
     try requireSettledExpressionType(module, tree, children[3], elseType);
 
+    const loopEntry = copyValueBindings(bindings);
     let bodyBindings = copyValueBindings(bindings);
     markRegionControlFlow(inout bodyBindings, "loop");
     if (collectionHasLength(iterableType)) {
@@ -11140,6 +13397,8 @@ function inferExpressionNodeKind(
     try validateLoopValueBody(module, arena, bodyStatements, false);
     try validateSelectEndsBlock(module, arena, bodyStatements, true);
     const expectedReturn = returnBindingType(bindings);
+    const bodyEntry = copyValueBindings(bodyBindings);
+    const firstExit = evidence.loopExits.length;
     const bodyContinues = try inferStatementSequence(
       module,
       modules,
@@ -11150,10 +13409,18 @@ function inferExpressionNodeKind(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (bodyContinues) {
       mergeBindingFlowStates(inout bindings, bodyBindings, elseBindings);
     } else {
       copyBindingFlowStates(inout bindings, elseBindings);
+    }
+    joinLoopExits(inout bindings, exits);
+    let iteration = copyValueBindings(loopEntry);
+    let again = joinLoopRestart(inout iteration, exits, bodyContinues, bodyBindings);
+    while (again) {
+      again = try checkLaterLoopValueIteration(module, modules, moduleIndex, arena, tree, tree.nodes.length,
+        children[3], expectedType, bodyStatements, bodyEntry, expectedReturn, inout iteration, inout bindings);
     }
     return try loopValueType(module, modules, moduleIndex, arena, tree, index, elseType, expectedType,
       bodyStatements, evidence);
@@ -11425,6 +13692,22 @@ function inferExpressionNodeKind(
         node.column
       );
     }
+    // Choosing among overloads matches a closure by its shape alone; its body
+    // is checked once, against the member chosen. A closure whose result type
+    // only its body can tell is still checked here.
+    if (returnType.byteLength > 0 && valueBindingType(bindings, overloadTrialBinding) == "true") {
+      return nativeClosureFunctionType(
+        tree,
+        index,
+        closureSignature.parameterModes,
+        closureSignature.parameterTypes,
+        returnType,
+        closureSignature.errorType,
+        closureSignature.threadContract,
+        closureSignature.asynchronous,
+        captures.length > 0 && value != "move"
+      );
+    }
     let closureBindings = copyValueBindings(bindings);
     addValueBinding(inout closureBindings, "__z_native_closure_scope", "");
     const closureRegionControlFlow = regionControlFlowBindingName();
@@ -11459,6 +13742,8 @@ function inferExpressionNodeKind(
     const threadBody = valueBindingType(bindings, threadBodyMarker) == "true"
       || valueBindingType(bindings, "__z_native_thread_body") == "true" ? "true" : "";
     addValueBinding(inout closureBindings, "__z_native_thread_body", threadBody);
+    const runOnceMarker = runOnceClosureBindingName(node.offset);
+    const runsOnce = valueBindingType(bindings, runOnceMarker) == "true";
     const objectiveCCallbackExecutor = valueBindingType(
       bindings, `__z_native_objc_callback_executor_${node.offset}`
     );
@@ -11537,18 +13822,8 @@ function inferExpressionNodeKind(
           node.column
         );
       }
-      const ownership = valueBindingOwnership(bindings, capture);
-      if (ownership != NativeOwnershipState.available) {
-        const message = ownership == NativeOwnershipState.moved
-          ? `cannot capture moved value "${capture}"`
-          : `cannot capture value "${capture}" because it may have moved`;
-        throw resolutionError(
-          ModuleResolveErrorKind.typeMismatch,
-          module.path,
-          message,
-          node.line,
-          node.column
-        );
+      if (valueBindingOwnership(bindings, capture) != NativeOwnershipState.available) {
+        throw movedValueError(module, modules, moduleIndex, bindings, capture, "capture", node.line, node.column, 1);
       }
       const captureType = valueBindingType(bindings, capture);
       if (valueBindingIsInstanceNarrowed(bindings, capture)
@@ -11626,6 +13901,10 @@ function inferExpressionNodeKind(
           && typeMovesOnOwnedUse(modules, moduleIndex, captureType)
         ) {
           if (valueBindingIsBorrowed(bindings, capture)) {
+            const lentCapture = lentCaptureBindingName(capture);
+            if (valueBindingType(bindings, lentCapture) == "true") {
+              throw lentCaptureMoveError(module, modules, moduleIndex, capture, captureType, node.line, node.column);
+            }
             throw resolutionError(
               ModuleResolveErrorKind.typeMismatch,
               module.path,
@@ -11634,11 +13913,12 @@ function inferExpressionNodeKind(
               node.column
             );
           }
-          setValueBindingOwnership(
-            inout bindings,
-            capture,
-            NativeOwnershipState.moved
-          );
+          markValueBindingMoved(inout bindings, capture, node.line, node.column, 1);
+          if (!runsOnce) {
+            borrowClosureBindingInPlace(inout closureBindings, capture);
+            const lentCapture = lentCaptureBindingName(capture);
+            addValueBinding(inout closureBindings, lentCapture, "true");
+          }
         }
       } else {
         let visiting = Array<String>();
@@ -11689,6 +13969,7 @@ function inferExpressionNodeKind(
       }
       parameterIndex = parameterIndex + 1;
     }
+    recordClosureScope(tree, index, closureSignature.parameterTypes, inout evidence);
     addValueBinding(inout closureBindings, "__z_native_function_name", "closure");
     const closureSelectBinding = loopSelectTypeBindingName();
     const noSelectTarget = closedSelectTarget();
@@ -12219,8 +14500,10 @@ function inferExpressionNodeKind(
         throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
           "Utf8Error construction requires one object literal", node.line, node.column);
       }
-      return try inferContextualObjectExpressionNode(module, modules, moduleIndex, arena, tree,
+      const utf8Error = try inferContextualObjectExpressionNode(module, modules, moduleIndex, arena, tree,
         children[1], constructionType, inout bindings, inout evidence);
+      anchorStructLiteralAtCall(tree, index, children[1], inout evidence);
+      return utf8Error;
     }
     const constructionLocation = authoredConstructionType == constructionType
       ? typeSymbolLocation(modules, moduleIndex, constructionType)
@@ -12335,6 +14618,7 @@ function inferExpressionNodeKind(
             inout evidence
           );
           if (contextual.byteLength > 0) {
+            anchorStructLiteralAtCall(tree, index, children[1], inout evidence);
             const storedViewOwner = expressionViewOrigin(
               bindings,
               tree.nodes[children[1]].offset
@@ -12991,11 +15275,7 @@ function inferExpressionNodeKind(
                       tree,
                       argument
                     );
-                    setValueBindingOwnership(
-                      inout bindings,
-                      argumentRoot,
-                      NativeOwnershipState.moved
-                    );
+                    markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                   } else {
                     try consumeOwnedExpressionNode(
                       module,
@@ -13204,6 +15484,18 @@ function inferExpressionNodeKind(
     ) {
       const receiverIndex = tree.nodes[calleeIndex].children[0];
       const optionalMethodCall = tree.nodes[calleeIndex].optionalAccess;
+      match (try standardStreamCall(module, tree, calleeIndex, bindings)) {
+        some(stream) => {
+          const streamNamespace = identifierLookupName(tree.nodes[tree.nodes[receiverIndex].children[0]].value);
+          const streamArguments = callArgumentNodes(children);
+          const noSubstitutions = Array<NativeValueBinding>();
+          return try inferStandardCallType(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+            streamArguments, inout bindings, "", "", stream.name, stream.signature,
+            noSubstitutions, moduleIndex, moduleSymbolIndex(modules[moduleIndex], streamNamespace),
+            "standard", inout evidence);
+        }
+        none => {}
+      }
       if (
         tree.nodes[receiverIndex].kind
           == ExpressionKind.identifierExpression
@@ -13233,6 +15525,10 @@ function inferExpressionNodeKind(
             );
           }
         }
+        if (memberName == "addressOf" && transparentTypeName(modules, moduleIndex, namespaceName) == "usize") {
+          return try inferNativeHandleAddressCall(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+            children, inout bindings, inout evidence);
+        }
         if (
           memberName == "spawn"
           && importedStandardType(
@@ -13246,6 +15542,14 @@ function inferExpressionNodeKind(
           for (const argument of children) {
             if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
             const captures = closureCaptureNames(arena, tree, argument, bindings);
+            // The worker owns a snapshot of every capture, as in Stage 0.
+            if (captures.length > 0 && tree.nodes[argument].value != "move") {
+              throw codedModuleResolutionError(
+                ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+                "thread.spawn requires `move` for a capturing closure",
+                tree.nodes[argument].line, tree.nodes[argument].column, 1
+              );
+            }
             for (const capture of captures) {
               const captureType = valueBindingType(bindings, capture);
               const actualCaptureType = transparentTypeName(modules, moduleIndex, captureType);
@@ -13285,11 +15589,17 @@ function inferExpressionNodeKind(
                 try requireThreadSpawnValueCapture(module, modules, moduleIndex, tree, argument, capture, captureType);
               }
             }
-            try requireThreadSpawnResult(module, modules, moduleIndex, tree, argument);
           }
           addValueBinding(
             inout workerBindings,
             "__z_native_executor_context",
+            ""
+          );
+          // The worker body runs on its new thread wherever it is written,
+          // even inside a closure scheduled on thread.main.
+          addValueBinding(
+            inout workerBindings,
+            "__z_native_closure_executor_context",
             ""
           );
           // Each closure argument is the worker's own body.
@@ -13297,6 +15607,8 @@ function inferExpressionNodeKind(
             if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
             const bodyMarker = threadBodyClosureBindingName(tree.nodes[argument].offset);
             addValueBinding(inout workerBindings, bodyMarker, "true");
+            const runOnceMarker = runOnceClosureBindingName(tree.nodes[argument].offset);
+            addValueBinding(inout workerBindings, runOnceMarker, "true");
           }
           try inferUnclassifiedCallArguments(
             module,
@@ -13309,6 +15621,19 @@ function inferExpressionNodeKind(
             inout evidence
           );
           copyBindingFlowStates(inout bindings, workerBindings);
+          // After the body, as in Stage 0: reaching a main-isolated member
+          // directly reports its executor context there first.
+          for (const argument of children) {
+            if (tree.nodes[argument].kind != ExpressionKind.closureExpression) continue;
+            const captures = closureCaptureNames(arena, tree, argument, bindings);
+            for (const capture of captures) {
+              const captureType = valueBindingType(bindings, capture);
+              if (typeMentionsActiveTypeParameter(bindings, captureType)) continue;
+              try requireOpaqueThreadSpawnCapture(module, modules, moduleIndex, arena, tree, argument, capture,
+                captureType, evidence.awaitedHops);
+            }
+            try requireThreadSpawnResult(module, modules, moduleIndex, tree, argument);
+          }
           // The worker's handle, as in Stage 0: `(): T` gives Task<T> and
           // `(): T throws E` gives Task<T, E>, so `await` types its result.
           for (const argument of children) {
@@ -13574,7 +15899,8 @@ function inferExpressionNodeKind(
         }
         const shadowingBinding = valueBindingType(bindings, namespaceName);
         if (shadowingBinding.byteLength == 0) {
-          try requireNamespaceMember(module, modules, moduleIndex, tree, calleeIndex, namespaceName, memberName);
+          try requireNamespaceMember(module, modules, moduleIndex, tree, calleeIndex, namespaceName, memberName,
+            false);
         }
         if (namespaceName == "String" && memberName == "from") {
           return try inferStringFromCall(module, modules, moduleIndex, arena, tree, calleeIndex, children,
@@ -13794,18 +16120,29 @@ function inferExpressionNodeKind(
                 if (optionalMethodCall) throw resolutionError(
                   ModuleResolveErrorKind.typeMismatch,
                   module.path,
-                  "optional call cannot invoke Channel.bounded",
+                  `optional call cannot invoke Channel.${methodName}`,
                   tree.nodes[calleeIndex].line,
                   tree.nodes[calleeIndex].column
                 );
-                if (methodName != "bounded") throw resolutionError(
+                if (methodName != "bounded" && methodName != "oneshot") throw resolutionError(
                   ModuleResolveErrorKind.unknownMember,
                   module.path,
-                  `Channel has no static method "${methodName}"; use Channel<T>.bounded(capacity)`,
+                  `Channel has no static method "${methodName}"; use Channel<T>.bounded(capacity) or Channel<T>.oneshot()`,
                   tree.nodes[calleeIndex].line,
                   tree.nodes[calleeIndex].column
                 );
                 const argumentNodes = callArgumentNodes(children);
+                if (methodName == "oneshot") {
+                  if (argumentNodes.length != 0) throw resolutionError(
+                    ModuleResolveErrorKind.typeMismatch,
+                    module.path,
+                    `Channel.oneshot expects no arguments, received ${argumentNodes.length}`,
+                    tree.nodes[index].line,
+                    tree.nodes[index].column
+                  );
+                  const payload = view channel.arguments[0];
+                  return `Channel.OneshotEndpoints<${payload}>`;
+                }
                 if (argumentNodes.length != 1) throw resolutionError(
                   ModuleResolveErrorKind.typeMismatch,
                   module.path,
@@ -13963,6 +16300,25 @@ function inferExpressionNodeKind(
               node.line,
               node.column
             );
+            // The executor is named where it places work, and thread.main
+            // is the only one, as in Stage 0: no value holds an executor.
+            const executorIndex = argumentNodes[0];
+            let mainExecutor = tree.nodes[executorIndex].kind == ExpressionKind.memberExpression
+              && tree.nodes[executorIndex].value == "main" && tree.nodes[executorIndex].children.length == 1
+              && tree.nodes[tree.nodes[executorIndex].children[0]].kind == ExpressionKind.identifierExpression;
+            if (mainExecutor) {
+              const executorNamespace = identifierLookupName(tree.nodes[tree.nodes[executorIndex].children[0]].value);
+              const shadowing = valueBindingType(bindings, executorNamespace);
+              mainExecutor = shadowing.byteLength == 0
+                && importedStandardType(module, executorNamespace, "std/thread", "thread");
+            }
+            if (!mainExecutor) {
+              let length = tree.nodes[executorIndex].value.byteLength;
+              if (length == 0) length = 1;
+              throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0710", module.path,
+                "TaskScope.schedule currently requires thread.main",
+                tree.nodes[executorIndex].line, tree.nodes[executorIndex].column, length);
+            }
             const closureIndex = argumentNodes[1];
             // The scope's executor runs a synchronous operation as one job
             // and an async one as a child frame.
@@ -13987,6 +16343,12 @@ function inferExpressionNodeKind(
               "__z_native_closure_executor_context",
               "thread.main"
             );
+            // An async operation's frame takes its captures; a synchronous
+            // one stays an ordinary closure, as in Stage 0.
+            if (asyncOperation) {
+              const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
+              addValueBinding(inout taskScopeBindings, runOnceMarker, "true");
+            }
             const closureType = try inferExpressionNodeTypeExpected(
               module,
               modules,
@@ -14042,14 +16404,18 @@ function inferExpressionNodeKind(
                 || importedStandardType(module, capturedType, "std/async", "TaskScope")
                 || importedStandardType(module, capturedType, "std/async", "TaskControl")
                 || typeIsThreadShareable(modules, moduleIndex, capturedType)) continue;
-              // A main-isolated value scheduled from main stays on main.
+              // A main-isolated value scheduled from main stays on main, and
+              // so does a callable that runs on main, as in Stage 0.
               let remainsOnMain = false;
               if (currentExecutorContext(bindings) == "thread.main") {
                 const expanded = transparentTypeName(modules, moduleIndex, capturedType);
-                match (typeSymbolLocation(modules, moduleIndex, expanded)) {
-                  some(location) => remainsOnMain = aggregateExecutorAffinity(
-                    modules, location.moduleIndex, location.symbolIndex) == "thread.main";
-                  none => {}
+                match (nativeFunctionSignature(expanded)) {
+                  some(signature) => remainsOnMain = signature.threadContract == "thread.main";
+                  none => match (typeSymbolLocation(modules, moduleIndex, expanded)) {
+                    some(location) => remainsOnMain = aggregateExecutorAffinity(
+                      modules, location.moduleIndex, location.symbolIndex) == "thread.main";
+                    none => {}
+                  }
                 }
               }
               if (remainsOnMain) continue;
@@ -14282,13 +16648,12 @@ function inferExpressionNodeKind(
                 tree.nodes[argument].column
               );
             }
+            allowArenaStoreMove(inout bindings, tree.nodes[argument].offset);
+            try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, argument, actual, false,
+              inout bindings);
             const argumentRoot = expressionStorageRootName(tree, argument);
             if (argumentRoot.byteLength > 0) {
-              setValueBindingOwnership(
-                inout bindings,
-                argumentRoot,
-                NativeOwnershipState.moved
-              );
+              markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
             }
           } else {
             try consumeOwnedExpressionNode(
@@ -14322,6 +16687,7 @@ function inferExpressionNodeKind(
                 || endpointKind == "Receiver"
                 || endpointKind == "SyncSender"
                 || endpointKind == "SyncReceiver"
+                || endpointKind == "OneshotSender"
               )
             ) {
               if (optionalMethodCall) throw resolutionError(
@@ -14353,7 +16719,11 @@ function inferExpressionNodeKind(
               let receiverMode = "";
               if (
                 methodName == "send"
-                && (endpointKind == "Sender" || endpointKind == "SyncSender")
+                && (
+                  endpointKind == "Sender"
+                  || endpointKind == "SyncSender"
+                  || endpointKind == "OneshotSender"
+                )
               ) {
                 signature = channelCallSignature(
                   endpointKind == "Sender",
@@ -14446,12 +16816,21 @@ function inferExpressionNodeKind(
                 "value",
                 inout evidence
               );
+              // As in Stage 0: one receive at a time on the unique endpoint.
+              if (methodName == "receive" && endpointKind == "Receiver") {
+                for (const spawn of tree.nodes) {
+                  if (spawn.kind == ExpressionKind.spawnExpression && spawn.children.length == 1
+                    && spawn.children[0] == index) throw codedModuleResolutionError(
+                    ModuleResolveErrorKind.typeMismatch, "Z0710", module.path,
+                    "a unique Receiver.receive operation must be awaited directly in the first channel tier",
+                    tree.nodes[index].line, tree.nodes[index].column, 1
+                  );
+                }
+              }
               if (receiverMode == "move") {
-                setValueBindingOwnership(
-                  inout bindings,
-                  receiverRoot,
-                  NativeOwnershipState.moved
-                );
+                try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
+                  false, inout bindings);
+                markExpressionRootMoved(inout bindings, receiverRoot, tree, receiverIndex);
               }
               return callType;
             }
@@ -14590,6 +16969,8 @@ function inferExpressionNodeKind(
                 "__z_native_closure_executor_context",
                 inheritedExecutorContext
               );
+              const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
+              addValueBinding(inout withLockBindings, runOnceMarker, "true");
               const closureType = try inferExpressionNodeTypeExpected(
                 module,
                 modules,
@@ -14771,11 +17152,9 @@ function inferExpressionNodeKind(
               inout evidence
             );
             if (receiverAccess == "move") {
-              setValueBindingOwnership(
-                inout bindings,
-                receiverRoot,
-                NativeOwnershipState.moved
-              );
+              try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
+                false, inout bindings);
+              markExpressionRootMoved(inout bindings, receiverRoot, tree, receiverIndex);
             }
             if (methodName == "pop") {
               match (genericTypeShape(ownerType)) {
@@ -14893,11 +17272,7 @@ function inferExpressionNodeKind(
                           tree,
                           argument
                         );
-                        setValueBindingOwnership(
-                          inout bindings,
-                          argumentRoot,
-                          NativeOwnershipState.moved
-                        );
+                        markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                       } else {
                         try consumeOwnedExpressionNode(
                           module,
@@ -15029,11 +17404,7 @@ function inferExpressionNodeKind(
                       argument
                     );
                     if (argumentRoot.byteLength > 0) {
-                      setValueBindingOwnership(
-                        inout bindings,
-                        argumentRoot,
-                        NativeOwnershipState.moved
-                      );
+                      markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                     } else {
                       try consumeOwnedExpressionNode(
                         module,
@@ -15152,11 +17523,7 @@ function inferExpressionNodeKind(
                       argument
                     );
                     if (argumentRoot.byteLength > 0) {
-                      setValueBindingOwnership(
-                        inout bindings,
-                        argumentRoot,
-                        NativeOwnershipState.moved
-                      );
+                      markExpressionRootMoved(inout bindings, argumentRoot, tree, argument);
                     } else {
                       try consumeOwnedExpressionNode(
                         module,
@@ -15306,7 +17673,7 @@ function inferExpressionNodeKind(
           && tree.nodes[receiverIndex].value == "super"
           && valueBindingType(bindings, "__z_optional_objc_super_offset") == `${tree.nodes[index].offset}`
           && optionalSuperclassWrapper(module, tree, index) < tree.nodes.length;
-        const selectedMethod = optionalSuper
+        let selectedMethod = optionalSuper
           ? methodCallShapeWithOptional(modules, moduleIndex, ownerType, methodName, staticMethod, children.length - 1, tree.nodes[index].labels, true)
           : callableMethodCallShape(
           modules,
@@ -15318,6 +17685,15 @@ function inferExpressionNodeKind(
           children.length - 1,
           tree.nodes[index].labels
         );
+        const overloadedMethods = overloadedMethodShapes(modules, moduleIndex, ownerType, methodName, staticMethod);
+        if (overloadedMethods.length > 0) {
+          const chosen = try selectMethodOverload(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+            bindings, overloadedMethods);
+          if (bindingsInGenericBody(bindings)) {
+            evidence.genericOverloadChoices.set(tree.nodes[index].offset, overloadedMethods[chosen].methodIndex);
+          }
+          selectedMethod = Option.some(copy overloadedMethods[chosen]);
+        }
         match (selectedMethod) {
           some(method) => {
             const selector = view method.objectiveCSelector;
@@ -15332,44 +17708,7 @@ function inferExpressionNodeKind(
                   tree.nodes[index].line, tree.nodes[index].column, 1);
               }
             }
-            if (
-              method.visibility == "private"
-              && !activeOwnerMatchesMethod(modules, moduleIndex, bindings, method)
-            ) {
-              throw resolutionError(
-                ModuleResolveErrorKind.unknownMember,
-                module.path,
-                `method "${method.name}" is private to type "${method.ownerName}"`,
-                tree.nodes[calleeIndex].line,
-                tree.nodes[calleeIndex].column
-              );
-            }
-            if (
-              method.visibility == "internal"
-              && (
-                (
-                  tree.nodes[calleeIndex].syntheticPackageIdentity.byteLength > 0
-                  && tree.nodes[calleeIndex].syntheticPackageIdentity
-                    != modules[method.ownerModuleIndex].packageIdentity
-                )
-                || (
-                  tree.nodes[calleeIndex].syntheticPackageIdentity.byteLength == 0
-                  && (
-                    modules[moduleIndex].packageIdentity.byteLength == 0
-                    || modules[moduleIndex].packageIdentity
-                      != modules[method.ownerModuleIndex].packageIdentity
-                  )
-                )
-              )
-            ) {
-              throw resolutionError(
-                ModuleResolveErrorKind.unknownMember,
-                module.path,
-                `method "${method.name}" is internal to its package`,
-                tree.nodes[calleeIndex].line,
-                tree.nodes[calleeIndex].column
-              );
-            }
+            try requireVisibleMethod(module, modules, moduleIndex, tree, calleeIndex, bindings, method);
             if (
               !method.staticMethod
               && method.ownerTypeParameters.length != method.ownerTypeArguments.length
@@ -15498,37 +17837,21 @@ function inferExpressionNodeKind(
                 tree.nodes[receiverIndex].column
               );
             }
-            let substitutions = Array<NativeValueBinding>();
-            let ownerIndex: usize = 0;
-            while (ownerIndex < method.ownerTypeParameters.length) {
-              if (ownerIndex >= method.ownerTypeArguments.length) break;
-              addValueBinding(
-                inout substitutions,
-                method.ownerTypeParameters[ownerIndex],
-                method.ownerTypeArguments[ownerIndex]
-              );
-              ownerIndex = ownerIndex + 1;
-            }
-            let requiredAffinity = method.signature.executorAffinity.copyBytes(
-              0,
-              method.signature.executorAffinity.byteLength
-            );
-            if (requiredAffinity.byteLength == 0) {
-              requiredAffinity = aggregateExecutorAffinity(
-                modules,
-                method.ownerModuleIndex,
-                method.ownerSymbolIndex
-              );
-            }
-            try requireMainExecutorContext(
+            const substitutions = methodOwnerSubstitutions(method);
+            const requiredAffinity = methodExecutorAffinity(modules, method);
+            try requireMainExecutor(
               module,
               tree,
               index,
               bindings,
               requiredAffinity,
-              `method "${method.ownerName}.${method.name}"`
+              `method "${method.ownerName}.${method.name}"`,
+              true
             );
             let callableSignature = methodCallableSignature(method);
+            if (method.overloadMember.byteLength > 0) {
+              callableSignature.overloadMember = `${method.ownerName}.${method.overloadMember}`;
+            }
             const argumentNodes = callArgumentNodes(children);
             // A block parameter the header declares `_Nullable` takes the
             // literal `null`. A function type has no null, so that argument
@@ -15713,12 +18036,14 @@ function inferExpressionNodeKind(
                 resultOwner
               );
             }
+            // A consuming receiver is an owned use like any other: it cannot
+            // come out of a field, an element, or a borrowed binding.
+            if (receiverAccess == "move") {
+              try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType,
+                false, inout bindings);
+            }
             if (receiverAccess == "move" && receiverRoot.byteLength > 0) {
-              setValueBindingOwnership(
-                inout bindings,
-                receiverRoot,
-                NativeOwnershipState.moved
-              );
+              markExpressionRootMoved(inout bindings, receiverRoot, tree, receiverIndex);
             }
             if (optionalMethodCall) {
               return try optionalCallType(
@@ -15817,6 +18142,7 @@ function inferExpressionNodeKind(
           }
         }
       }
+      if (ownerType.byteLength == 0) try requireBuiltinStaticMember(module, modules, moduleIndex, tree, calleeIndex, "method");
     }
     try inferUnclassifiedCallArguments(
       module,
@@ -15946,6 +18272,21 @@ function inferStatement(
       none => try requireInitializedNativeStorage(module, modules, moduleIndex, arena, index);
     }
     if (inferred == "__z_never") try rejectNeverBinding(module, arena, index);
+    // A bare `Option.none` takes its type from the annotation; without one
+    // the local would have none.
+    if (contextualExpected.byteLength == 0 && inferred.byteLength == 0) {
+      match (in arena.nodes[index].expression) {
+        some(expression) => match (in expression.tree) {
+          some(tree) => {
+            if (buildsOptionNone(tree, tree.root)) throw resolutionError(ModuleResolveErrorKind.typeMismatch,
+              module.path, "Option.none requires a contextual Option<T> type; give the local a type or write Option<T>.none",
+              tree.nodes[tree.root].line, tree.nodes[tree.root].column);
+          }
+          none => {}
+        }
+        none => {}
+      }
+    }
     if (
       contextualExpected == "String"
       && qualifiedTypeMember(inferred) == "NSString"
@@ -16129,36 +18470,52 @@ function inferStatement(
         const inferredFunctionType = nativeFunctionDisplayType(inferred);
         if (inferredFunctionType.byteLength == 0) {
           stored = type.name.copyBytes(0, type.name.byteLength);
-        }
-      }
-      none => {
-        match (in arena.nodes[index].expression) {
-          some(expression) => {
-            if (expression.offset >= arena.nodes[index].offset && stored.byteLength > 0) {
-              const bindingOffset = arena.nodes[index].nameOffset;
-              const bindingLine = arena.nodes[index].nameLine;
-              const bindingColumn = arena.nodes[index].nameColumn;
-              const bindingName = arena.nodes[index].name.copyBytes(
-                0,
-                arena.nodes[index].name.byteLength
-              );
-              const mutableBinding = arena.nodes[index].mutableBinding;
-              recordBindingResolution(
-                modules,
-                moduleIndex,
-                bindingOffset,
-                bindingLine,
-                bindingColumn,
-                bindingName,
-                mutableBinding,
-                stored,
-                inout evidence
-              );
+        } else {
+          // A function value that cannot fail, given a type that adds
+          // `throws E`, is held as that type, so calls through it may fail.
+          match (nativeFunctionSignature(inferred)) {
+            some(held) => {
+              const declaredType = transparentTypeName(modules, moduleIndex, type.name);
+              match (nativeFunctionSignature(declaredType)) {
+                some(declared) => {
+                  if (held.errorType.byteLength == 0 && declared.errorType.byteLength > 0) {
+                    let widened = copy held;
+                    widened.errorType = copy declared.errorType;
+                    stored = nativeFunctionTypeName(widened);
+                  }
+                }
+                none => {}
+              }
             }
+            none => {}
           }
-          none => {}
         }
       }
+      none => {}
+    }
+    // Annotated or inferred, with or without an initializer: the editor finds
+    // a local's declaration and type here. An initializer that starts before
+    // its declaration belongs to a statement the compiler built.
+    const authored = match (in arena.nodes[index].expression) {
+      some(expression) => expression.offset >= arena.nodes[index].offset;
+      none => true;
+    };
+    if (authored && stored.byteLength > 0) {
+      const bindingName = arena.nodes[index].name.copyBytes(
+        0,
+        arena.nodes[index].name.byteLength
+      );
+      recordBindingResolution(
+        modules,
+        moduleIndex,
+        arena.nodes[index].nameOffset,
+        arena.nodes[index].nameLine,
+        arena.nodes[index].nameColumn,
+        bindingName,
+        arena.nodes[index].mutableBinding,
+        stored,
+        inout evidence
+      );
     }
     match (in arena.nodes[index].expression) {
       some(expression) => {
@@ -16207,6 +18564,10 @@ function inferStatement(
         viewOwner,
         viewPath
       );
+      // A composite built from Arena views is owned; only a `view` is borrowed.
+      if (!stringStartsWith(stored, "view ") && !borrowedForeignResource) {
+        bindings[bindings.length - 1].ownedViewBearing = true;
+      }
     } else if (borrowedForeignResource) {
       addBorrowedValueBinding(
         inout bindings,
@@ -16265,6 +18626,9 @@ function inferStatement(
     let inferred = "";
     let sourceType = "";
     let retainedViewOwner = "";
+    // "plain" or "copy" when the source is a Z class: each field is read as
+    // `source.field` is, and `copy` copies the owned ones.
+    let classDestructure = "";
     match (in arena.nodes[index].typeAnnotation) {
       some(type) => sourceType = type.name.copyBytes(0, type.name.byteLength);
       none => {}
@@ -16329,6 +18693,33 @@ function inferStatement(
           }
         }
         if (arena.nodes[index].arrayBindings.length == 0) {
+          match (in expression.tree) {
+            some(tree) => {
+              const sourceRoot = tree.root;
+              let mode = "plain";
+              if (tree.nodes[sourceRoot].kind == ExpressionKind.unaryExpression
+                && tree.nodes[sourceRoot].children.length == 1
+                && (tree.nodes[sourceRoot].value == "copy" || tree.nodes[sourceRoot].value == "move")) {
+                mode = copy tree.nodes[sourceRoot].value;
+              }
+              let classType = copy sourceType;
+              if (stringStartsWith(classType, "view ") && classType.byteLength > 5) {
+                classType = classType.copyBytes(5, classType.byteLength);
+              }
+              if (typeIsClassReference(module, modules, moduleIndex, classType)
+                && !typeIsNativeObjCReference(modules, moduleIndex, classType)) {
+                if (mode == "move") throw codedModuleResolutionError(
+                  ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+                  `cannot move fields out of class ${classType}, which is shared; destructure it without move, or with copy`,
+                  tree.nodes[sourceRoot].line, tree.nodes[sourceRoot].column, 1
+                );
+                classDestructure = mode;
+              }
+            }
+            none => {}
+          }
+        }
+        if (arena.nodes[index].arrayBindings.length == 0 && classDestructure.byteLength == 0) {
           try requireObjectDestructureCleanup(
             module, modules, moduleIndex, sourceType,
             arena.nodes[index].line, arena.nodes[index].column
@@ -16502,6 +18893,28 @@ function inferStatement(
       const bindingOffset = binding.bindingOffset;
       const bindingLine = binding.bindingLine;
       const bindingColumn = binding.bindingColumn;
+      if (classDestructure == "copy") {
+        let copyVisiting = Array<String>();
+        if (!typeSupportsExplicitCopy(modules, moduleIndex, fieldType, copyVisiting)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch, "Z0217", module.path,
+            `type ${fieldType} cannot be explicitly copied`,
+            bindingLine, bindingColumn, 1
+          );
+        }
+      } else if (classDestructure == "plain") {
+        // A shared field is retained and a plain one copied; an owned one
+        // would leave the class without it.
+        let ownedVisiting = Array<String>();
+        if (typeHasCleanup(modules, moduleIndex, fieldType, ownedVisiting)
+          && !typeSharesOnAssignment(modules, moduleIndex, fieldType)) {
+          throw codedModuleResolutionError(
+            ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+            `destructuring owned field "${binding.fieldName}" of class ${sourceType} requires explicit copy`,
+            bindingLine, bindingColumn, 1
+          );
+        }
+      }
       const bindingName = binding.bindingName.copyBytes(
         0,
         binding.bindingName.byteLength
@@ -16552,6 +18965,13 @@ function inferStatement(
         match (in target.tree) {
           some(tree) => {
             const root = tree.root;
+            // An await gives a value, not a place: a worker changes
+            // main-isolated state by awaiting a method, not by writing a field.
+            if (tree.nodes[root].kind == ExpressionKind.awaitExpression) {
+              throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+                "an awaited value is never an assignment target; change state on thread.main through an awaited method call",
+                tree.nodes[root].line, tree.nodes[root].column);
+            }
             let targetStep = root;
             while (tree.nodes[targetStep].children.length > 0
               && (tree.nodes[targetStep].kind == ExpressionKind.memberExpression
@@ -16562,6 +18982,34 @@ function inferStatement(
                   tree.nodes[targetStep].line, tree.nodes[targetStep].column);
               }
               targetStep = tree.nodes[targetStep].children[0];
+            }
+            // A member read of a class a call made may borrow it to the end of
+            // the statement, but nothing keeps a write into it: each receiver
+            // on a path from a call keeps the bound-owner rule.
+            if (targetStep != root && (tree.nodes[targetStep].kind == ExpressionKind.callExpression
+              || tree.nodes[targetStep].kind == ExpressionKind.newExpression)) {
+              // Innermost first, where reading the path would have stopped.
+              let receivers = Array<usize>();
+              let step = root;
+              while (step != targetStep) {
+                step = tree.nodes[step].children[0];
+                receivers.push(step);
+              }
+              let remaining = receivers.length;
+              while (remaining > 0) {
+                remaining = remaining - 1;
+                const receiver = receivers[remaining];
+                let receiverType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree,
+                  receiver, inout bindings, inout evidence);
+                if (stringStartsWith(receiverType, "view ")) receiverType = receiverType.copyBytes(5, receiverType.byteLength);
+                let receiverVisiting = Array<String>();
+                if (!typeIsNativeObjCReference(modules, moduleIndex, receiverType)
+                  && typeHasCleanup(modules, moduleIndex, receiverType, receiverVisiting)) {
+                  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+                    "a cleanup-bearing temporary must be bound before borrowing one of its members",
+                    tree.nodes[receiver].line, tree.nodes[receiver].column);
+                }
+              }
             }
             const mutationRoot = expressionStorageRootName(tree, root);
             const mutationPath = expressionOwnedMutationPath(
@@ -17291,23 +19739,8 @@ function inferStatement(
     }
     return false;
   }
-  if (kind == StatementKind.ifStatement || kind == StatementKind.whileStatement) {
-    match (in arena.nodes[index].expression) {
-      some(condition) => {
-        const actual = try inferExpressionType(module, modules, moduleIndex, arena, condition, inout bindings, inout evidence);
-        if (actual.byteLength > 0) {
-          try requireExpressionSyntaxType(
-            module,
-            modules,
-            moduleIndex,
-            condition,
-            "boolean",
-            actual
-          );
-        }
-      }
-      none => {}
-    }
+  if (kind == StatementKind.ifStatement) {
+    try inferStatementCondition(module, modules, moduleIndex, arena, index, inout bindings, inout evidence);
   }
   if (kind == StatementKind.ifStatement && arena.nodes[index].compileTime) {
     match (in arena.nodes[index].expression) {
@@ -17377,6 +19810,13 @@ function inferStatement(
         thenBindings,
         elseBindings
       );
+      // A branch that breaks or continues still hands its flow states to
+      // the loop through this merge, but the statements after the `if` run
+      // only on the other path, so that path's narrowed types hold here.
+      const thenLeaves = statementChildren.length > 0 && statementLeavesBlock(arena, statementChildren[0]);
+      const elseLeaves = statementChildren.length > 1 && statementLeavesBlock(arena, statementChildren[1]);
+      if (thenLeaves && !elseLeaves) copyBindingNarrowing(inout bindings, elseBindings);
+      else if (elseLeaves && !thenLeaves) copyBindingNarrowing(inout bindings, thenBindings);
     } else if (thenContinues) {
       copyBindingFlowStates(inout bindings, thenBindings);
     } else if (elseContinues) {
@@ -17393,10 +19833,14 @@ function inferStatement(
     return thenContinues || elseContinues;
   }
   if (kind == StatementKind.whileStatement) {
+    const loopEntry = copyValueBindings(bindings);
+    try inferStatementCondition(module, modules, moduleIndex, arena, index, inout bindings, inout evidence);
     const beforeLoop = copyValueBindings(bindings);
     let loopBindings = copyValueBindings(bindings);
     preserveLoopViewBindings(inout loopBindings);
     markRegionControlFlow(inout loopBindings, "loop");
+    const bodyEntry = copyValueBindings(loopBindings);
+    const firstExit = evidence.loopExits.length;
     const loopContinues = try inferStatementSequence(
       module,
       modules,
@@ -17407,6 +19851,7 @@ function inferStatement(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (loopContinues) {
       mergeBindingFlowStates(
         inout bindings,
@@ -17415,6 +19860,19 @@ function inferStatement(
       );
     } else {
       copyBindingFlowStates(inout bindings, beforeLoop);
+    }
+    joinLoopExits(inout bindings, exits);
+    // A later iteration tests the condition again, from where the one before
+    // it went around.
+    let iteration = copyValueBindings(loopEntry);
+    let again = joinLoopRestart(inout iteration, exits, loopContinues, loopBindings);
+    while (again) {
+      let tested = copyValueBindings(iteration);
+      let testEvidence = emptySemanticEvidence();
+      try inferStatementCondition(module, modules, moduleIndex, arena, index, inout tested, inout testEvidence);
+      joinBindingFlowStates(inout bindings, tested);
+      again = try checkLaterLoopIteration(module, modules, moduleIndex, arena, statementChildren, bodyEntry,
+        tested, expectedReturn, inout iteration, inout bindings);
     }
     return true;
   }
@@ -17546,6 +20004,8 @@ function inferStatement(
         );
       }
     }
+    const bodyEntry = copyValueBindings(loopBindings);
+    const firstExit = evidence.loopExits.length;
     const loopContinues = try inferStatementSequence(
       module,
       modules,
@@ -17556,6 +20016,7 @@ function inferStatement(
       inout evidence,
       expectedReturn
     );
+    const exits = takeLoopExits(inout evidence, firstExit);
     if (loopContinues) {
       mergeBindingFlowStates(
         inout bindings,
@@ -17564,6 +20025,14 @@ function inferStatement(
       );
     } else {
       copyBindingFlowStates(inout bindings, beforeLoop);
+    }
+    joinLoopExits(inout bindings, exits);
+    let iteration = copyValueBindings(beforeLoop);
+    let again = joinLoopRestart(inout iteration, exits, loopContinues, loopBindings);
+    while (again) {
+      const tested = copyValueBindings(iteration);
+      again = try checkLaterLoopIteration(module, modules, moduleIndex, arena, statementChildren, bodyEntry,
+        tested, expectedReturn, inout iteration, inout bindings);
     }
     return true;
   }
@@ -17598,6 +20067,15 @@ function inferStatement(
     );
     if (scopeContinues) copyBindingFlowStates(inout bindings, scopeBindings);
     return scopeContinues;
+  }
+  if (kind == StatementKind.breakStatement || kind == StatementKind.continueStatement) {
+    // These bindings reach the loop's exit or its next iteration, and not the
+    // statement after this one.
+    evidence.loopExits.push(NativeLoopExit({
+      continuing: kind == StatementKind.continueStatement,
+      bindings: copyValueBindings(bindings),
+    }));
+    return false;
   }
   let nestedBindings = copyValueBindings(bindings);
   if (kind == StatementKind.unsafeStatement) {
@@ -17721,7 +20199,8 @@ function requireStoredCollection(
 // `next(inout this): Option<T>` until `none`. Returns T, or "" for any other
 // iterable. The rules are Stage 0's: stored iterator storage is stepped only
 // through an explicit `inout`, a value iterator must be in `let` storage (a
-// class's state is behind its handle), and a temporary is not `inout`.
+// class's state is behind its handle), and a temporary is not `inout`. In a
+// generic body the iterator may be a type parameter that `Iterator<T>` bounds.
 function iteratorLoopElementType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -17732,7 +20211,13 @@ function iteratorLoopElementType(
   in bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
-  const element = iteratorElementType(modules, moduleIndex, iterableType);
+  let element = iteratorElementType(modules, moduleIndex, iterableType);
+  if (element.byteLength == 0) element = boundIteratorElementType(modules, moduleIndex, bindings, iterableType);
+  // The body wrote `inout` for the bound, and in this instance a generator
+  // meets it.
+  if (element.byteLength == 0 && arena.nodes[index].mutableBinding && checksInstance(bindings)) {
+    element = generatorIteratorElement(iterableType);
+  }
   match (in arena.nodes[index].expression) {
     some(iterable) => match (in iterable.tree) {
       some(tree) => {
@@ -17746,14 +20231,11 @@ function iteratorLoopElementType(
           try requireStoredCollection(module, tree, tree.root, iterableType);
           return "";
         }
-        const conformance = iteratorNextConformance(modules, moduleIndex, iterableType, element);
-        if (conformance == "missing") {
-          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-            `"${iterableType}" does not implement Iterator<${element}>.next`, line, column);
-        }
-        if (conformance == "mismatch") {
-          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-            `method ${iterableType}.next does not match trait requirement Iterator<${element}>.next`, line, column);
+        const steps = overloadedMethodShapes(modules, moduleIndex, iterableType, "next", false);
+        for (const method of steps) {
+          if (method.signature.parameterTypes.length == 0 && method.signature.typeParameters.length == 0) {
+            evidence.overloadedIteratorSteps.add(arena.nodes[index].offset);
+          }
         }
         const stored = expressionStorageRootName(tree, tree.root);
         if (stored.byteLength == 0) {
@@ -18195,6 +20677,142 @@ function holdViewsUsedAfter(
   return held;
 }
 
+// The `break` and `continue` states recorded since `first`, taken off the
+// stack: they belong to the loop whose body was checked from there.
+function takeLoopExits(
+  inout evidence: ModuleSemanticEvidence,
+  first: usize
+): Array<NativeLoopExit> {
+  let exits = Array<NativeLoopExit>();
+  while (evidence.loopExits.length > first) {
+    match (evidence.loopExits.pop()) {
+      some(exit) => exits.push(exit);
+      none => {}
+    }
+  }
+  return exits;
+}
+
+// A loop's `break` and `continue` states reach the state after it: a
+// continue's through a later test of the condition.
+function joinLoopExits(
+  inout bindings: Array<NativeValueBinding>,
+  in exits: Array<NativeLoopExit>
+): void {
+  for (const exit of exits) {
+    joinBindingFlowStates(inout bindings, exit.bindings);
+  }
+}
+
+// Joins what goes around a loop again, the end of its body and each
+// `continue`, into where the next iteration starts, and answers whether that
+// moved or initialized anything differently.
+function joinLoopRestart(
+  inout iteration: Array<NativeValueBinding>,
+  in exits: Array<NativeLoopExit>,
+  bodyContinues: boolean,
+  in bodyEnd: Array<NativeValueBinding>
+): boolean {
+  let changed = false;
+  for (const exit of exits) {
+    if (exit.continuing && joinBindingOwnership(inout iteration, exit.bindings)) changed = true;
+  }
+  if (bodyContinues && joinBindingOwnership(inout iteration, bodyEnd)) changed = true;
+  return changed;
+}
+
+// A loop's first iteration is checked from the bindings before the loop, but
+// a later one starts where an iteration went around again: a value the body
+// moved and did not assign again is moved there. This checks the body again
+// from `bodyEntry`, the first iteration's start, with the bindings from before
+// the loop owned as `tested` has them. Its evidence is thrown away: the first
+// iteration recorded what lowering reads, and a later one only finds the
+// errors it meets. Each state that leaves the loop joins `exit`, and each that
+// goes around joins `iteration`; it answers whether that changed `iteration`.
+function checkLaterLoopIteration(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in body: Array<usize>,
+  in bodyEntry: Array<NativeValueBinding>,
+  in tested: Array<NativeValueBinding>,
+  in expectedReturn: String,
+  inout iteration: Array<NativeValueBinding>,
+  inout exit: Array<NativeValueBinding>
+): boolean throws ModuleResolveError {
+  let passBindings = copyValueBindings(bodyEntry);
+  copyBindingOwnership(inout passBindings, tested, iteration.length);
+  let passEvidence = emptySemanticEvidence();
+  const continues = try inferStatementSequence(module, modules, moduleIndex, arena, body,
+    inout passBindings, inout passEvidence, expectedReturn);
+  joinLoopExits(inout exit, passEvidence.loopExits);
+  if (continues) joinBindingFlowStates(inout exit, passBindings);
+  return joinLoopRestart(inout iteration, passEvidence.loopExits, continues, passBindings);
+}
+
+// A later iteration of a loop value: its condition, when it has one (a
+// `while`'s, at `condition`; a `for` passes the tree's length), is tested
+// again, and the `else` branch runs from there when the loop is exhausted.
+// Like the body, they are checked into throwaway evidence.
+function checkLaterLoopValueIteration(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  condition: usize,
+  elseIndex: usize,
+  in expectedType: String,
+  in body: Array<usize>,
+  in bodyEntry: Array<NativeValueBinding>,
+  in expectedReturn: String,
+  inout iteration: Array<NativeValueBinding>,
+  inout exit: Array<NativeValueBinding>
+): boolean throws ModuleResolveError {
+  let tested = copyValueBindings(iteration);
+  let testEvidence = emptySemanticEvidence();
+  if (condition < tree.nodes.length) {
+    const conditionType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, condition,
+      inout tested, inout testEvidence);
+  }
+  let exhausted = copyValueBindings(tested);
+  markRegionControlFlow(inout exhausted, "loop");
+  const elseType = try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree, elseIndex,
+    expectedType, inout exhausted, inout testEvidence);
+  joinBindingFlowStates(inout exit, exhausted);
+  return try checkLaterLoopIteration(module, modules, moduleIndex, arena, body, bodyEntry, tested,
+    expectedReturn, inout iteration, inout exit);
+}
+
+// Checks the boolean condition of an `if` or `while` statement.
+function inferStatementCondition(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  match (in arena.nodes[index].expression) {
+    some(condition) => {
+      const actual = try inferExpressionType(module, modules, moduleIndex, arena, condition, inout bindings, inout evidence);
+      if (actual.byteLength > 0) {
+        try requireExpressionSyntaxType(
+          module,
+          modules,
+          moduleIndex,
+          condition,
+          "boolean",
+          actual
+        );
+      }
+    }
+    none => {}
+  }
+}
+
 function preserveLoopViewBindings(
   inout bindings: Array<NativeValueBinding>
 ): void {
@@ -18243,6 +20861,7 @@ function inferFunctionExpressions(
   in ownerType: String,
   in ownerExecutorAffinity: String,
   in inheritedTypeParameters: Array<TypeParameter>,
+  in instanceArguments: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   let bindings = functionValueBindings(declaration.parameters);
@@ -18253,6 +20872,7 @@ function inferFunctionExpressions(
     inheritedTypeParameters,
     inout bindings
   );
+  for (const argument of instanceArguments) { bindings.push(copy argument); }
   for (const parameter of declaration.parameters) {
     if (typeIsClassReference(module, modules, moduleIndex, parameter.type.name)) {
       setValueBindingClassAlias(
@@ -18310,6 +20930,7 @@ function inferAggregateConstructor(
   in initializer: ConstructorDeclaration,
   in ownerType: String,
   in typeParameters: Array<TypeParameter>,
+  in instanceArguments: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   let bindings = functionValueBindings(initializer.parameters);
@@ -18348,6 +20969,7 @@ function inferAggregateConstructor(
     );
   }
   addTypeParameterBindings(inout bindings, typeParameters);
+  for (const argument of instanceArguments) { bindings.push(copy argument); }
   try inferStatementSequence(
     module,
     modules,
@@ -18375,6 +20997,7 @@ function inferAggregateDeinit(
   in deinitializer: DeinitDeclaration,
   in ownerType: String,
   in typeParameters: Array<TypeParameter>,
+  in instanceArguments: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   let bindings = Array<NativeValueBinding>();
@@ -18410,6 +21033,7 @@ function inferAggregateDeinit(
     );
   }
   addTypeParameterBindings(inout bindings, typeParameters);
+  for (const argument of instanceArguments) { bindings.push(copy argument); }
   try inferStatementSequence(
     module,
     modules,
@@ -18434,19 +21058,17 @@ export function checkGenericAggregateInstance(
   in arguments: Array<String>
 ): ModuleSemanticEvidence throws ModuleResolveError {
   let evidence = emptySemanticEvidence();
-  match (in aggregate.constructorDeclaration) {
-    some(initializer) => {
-      const instance = substituteConstructorDeclaration(initializer, parameters, arguments);
-      try inferAggregateConstructor(module, modules, moduleIndex, aggregate, instance, ownerType,
-        Array<TypeParameter>(), inout evidence);
-    }
-    none => {}
+  const instanceArguments = instanceTypeArguments(parameters, arguments);
+  for (const initializer of aggregate.constructors) {
+    const instance = substituteConstructorDeclaration(initializer, parameters, arguments);
+    try inferAggregateConstructor(module, modules, moduleIndex, aggregate, instance, ownerType,
+      Array<TypeParameter>(), instanceArguments, inout evidence);
   }
   match (in aggregate.deinitializer) {
     some(deinitializer) => {
       const instance = substituteDeinitDeclaration(deinitializer, parameters, arguments);
       try inferAggregateDeinit(module, modules, moduleIndex, aggregate, instance, ownerType,
-        Array<TypeParameter>(), inout evidence);
+        Array<TypeParameter>(), instanceArguments, inout evidence);
     }
     none => {}
   }
@@ -18469,8 +21091,9 @@ export function checkGenericInstance(
 ): ModuleSemanticEvidence throws ModuleResolveError {
   const instance = substituteFunctionDeclaration(declaration, parameters, arguments);
   let evidence = emptySemanticEvidence();
+  const instanceArguments = instanceTypeArguments(parameters, arguments);
   try inferFunctionExpressions(module, modules, moduleIndex, instance, ownerType, ownerExecutorAffinity,
-    Array<TypeParameter>(), inout evidence);
+    Array<TypeParameter>(), instanceArguments, inout evidence);
   return evidence;
 }
 
@@ -18953,7 +21576,9 @@ function requireOptimizationMarkRules(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `a raw native body cannot be ${mark}; it has no Z body to place`, line, column);
   }
-  if (mark != "inline") return;
+  // An overload-set member may call another by the name they share
+  // (rejectInlineMemberSelfCall).
+  if (mark != "inline" || declaration.overloaded) return;
   for (const statement of declaration.body.nodes) {
     try rejectInlineSelfCall(module, declaration, method, statement.expression);
     try rejectInlineSelfCall(module, declaration, method, statement.secondExpression);
@@ -18994,9 +21619,32 @@ function rejectInlineSelfCall(
   }
 }
 
+// The same rule for a member of an overload set, whose own calls, from
+// `firstCall` on, say which member they chose.
+function rejectInlineMemberSelfCall(
+  in module: ParsedModule,
+  moduleIndex: usize,
+  in declaration: FunctionDeclaration,
+  in targetName: String,
+  in evidence: ModuleSemanticEvidence,
+  firstCall: usize
+): void throws ModuleResolveError {
+  if (declaration.optimization != "inline" || !declaration.overloaded) return;
+  let index = firstCall;
+  while (index < evidence.callResolutions.length) {
+    const call = view evidence.callResolutions[index];
+    if (call.targetModuleIndex == moduleIndex && call.targetName == targetName) {
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `inline function "${declaration.name}" cannot call itself`, call.line, call.column);
+    }
+    index = index + 1;
+  }
+}
+
 // Stage 0's rule: a struct or class names each field and method once, a
 // trait each method, and an enum each variant. Without it, member lookup
-// finds two candidates and reports the member as missing.
+// finds two candidates and reports the member as missing. The members of an
+// overload set share a name, and so do its constructors.
 function rejectDuplicateMembers(in module: ParsedModule): void throws ModuleResolveError {
   for (const aggregate of module.program.aggregates) {
     const kindName = aggregate.kind == DeclarationKind.classDeclaration ? "class" : "struct";
@@ -19008,12 +21656,34 @@ function rejectDuplicateMembers(in module: ParsedModule): void throws ModuleReso
       }
       names.push(copy field.name);
     }
+    let methodIndex: usize = 0;
     for (const method of aggregate.methods) {
       for (const name of names) {
         if (name == method.name) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
           `duplicate member "${method.name}" in ${kindName} "${aggregate.name}"`, method.line, method.column);
       }
-      names.push(copy method.name);
+      let earlier: usize = 0;
+      while (earlier < methodIndex) {
+        const other = view aggregate.methods[earlier];
+        earlier = earlier + 1;
+        if (other.name != method.name || (other.overloaded && method.overloaded)) continue;
+        let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `duplicate member "${method.name}" in ${kindName} "${aggregate.name}"`, method.line, method.column);
+        error.help = "mark each with `overload` to declare several methods with one name";
+        throw error;
+      }
+      methodIndex = methodIndex + 1;
+    }
+    let constructorIndex: usize = 1;
+    while (constructorIndex < aggregate.constructors.length) {
+      const initializer = view aggregate.constructors[constructorIndex];
+      if (!initializer.overloaded || !aggregate.constructors[0].overloaded) {
+        let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          `${aggregate.name} cannot declare more than one constructor`, initializer.line, initializer.column);
+        error.help = "mark each with `overload` to declare several constructors";
+        throw error;
+      }
+      constructorIndex = constructorIndex + 1;
     }
   }
   for (const declaration of module.program.traits) {
@@ -19056,9 +21726,8 @@ function validateExpressionTypesAndLocals(
         }
       }
       // A field other code cannot name has to be set by code the class owns.
-      match (in aggregate.constructorDeclaration) {
-        some(_) => {}
-        none => for (const field of aggregate.fields) {
+      if (aggregate.constructors.length == 0) {
+        for (const field of aggregate.fields) {
           if (field.visibility == Visibility.publicVisibility) continue;
           const visibility = field.visibility == Visibility.privateVisibility ? "private" : "internal";
           throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
@@ -19084,13 +21753,13 @@ function validateExpressionTypesAndLocals(
     }
   }
   const noTypeParameters = Array<TypeParameter>();
+  const noInstance = Array<NativeValueBinding>();
   for (const declaration of module.program.functions) {
     try inferParameterDefaults(module, modules, moduleIndex, declaration, "", noTypeParameters, inout evidence);
   }
   for (const aggregate of module.program.aggregates) {
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => try rejectParameterDefaults(module, initializer.parameters, "a constructor");
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      try rejectParameterDefaults(module, initializer.parameters, "a constructor");
     }
     for (const method of aggregate.methods) {
       try inferParameterDefaults(module, modules, moduleIndex, method, aggregate.executorAffinity,
@@ -19104,6 +21773,7 @@ function validateExpressionTypesAndLocals(
   }
   for (const declaration of module.program.functions) {
     try requireOptimizationMarkRules(module, declaration, false);
+    const firstCall = evidence.callResolutions.length;
     try inferFunctionExpressions(
       module,
       modules,
@@ -19112,25 +21782,32 @@ function validateExpressionTypesAndLocals(
       "",
       "",
       noTypeParameters,
+      noInstance,
       inout evidence
     );
+    const symbolIndex = functionSymbolIndexAt(modules[moduleIndex], declaration.name, declaration.offset);
+    if (symbolIndex < modules[moduleIndex].symbols.length) {
+      const memberName = overloadMemberName(modules[moduleIndex].symbols[symbolIndex]);
+      try rejectInlineMemberSelfCall(module, moduleIndex, declaration, memberName, evidence, firstCall);
+    }
     try requireDispatchLoopRules(module, modules, moduleIndex, declaration, evidence);
   }
   for (const aggregate of module.program.aggregates) {
     match (in aggregate.nativeBase) { some(_) => continue; none => {} }
+    try validateThreadOptOuts(module, modules, moduleIndex, aggregate);
     // Bound by its own declaration or through a field, as construction is.
     const defaultAffinity = typeHasMainExecutorLifecycle(modules, moduleIndex, aggregate.name) ? "thread.main" : "";
     for (const field of aggregate.fields) {
       try inferFieldDefault(module, modules, moduleIndex, defaultAffinity, aggregate.typeParameters,
         field, inout evidence);
     }
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
-        aggregate.name, aggregate.typeParameters, inout evidence);
-      none => {}
+    for (const initializer of aggregate.constructors) {
+      try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
+        aggregate.name, aggregate.typeParameters, noInstance, inout evidence);
     }
     for (const method of aggregate.methods) {
       try requireOptimizationMarkRules(module, method, true);
+      const firstCall = evidence.callResolutions.length;
       try inferFunctionExpressions(
         module,
         modules,
@@ -19139,13 +21816,16 @@ function validateExpressionTypesAndLocals(
         aggregate.name,
         aggregate.executorAffinity,
         aggregate.typeParameters,
+        noInstance,
         inout evidence
       );
+      const memberName = `${aggregate.name}.${declaredMethodName(modules[moduleIndex], aggregate.name, method)}`;
+      try rejectInlineMemberSelfCall(module, moduleIndex, method, memberName, evidence, firstCall);
       try requireDispatchLoopRules(module, modules, moduleIndex, method, evidence);
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => try inferAggregateDeinit(module, modules, moduleIndex, aggregate, deinitializer,
-        aggregate.name, aggregate.typeParameters, inout evidence);
+        aggregate.name, aggregate.typeParameters, noInstance, inout evidence);
       none => {}
     }
   }
@@ -19158,6 +21838,7 @@ function validateExpressionTypesAndLocals(
 export function validateNativeObjCSubclassBodyTypes(
   in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize
 ): ModuleSemanticEvidence throws ModuleResolveError {
+  const noInstance = Array<NativeValueBinding>();
   let evidence = emptySemanticEvidence();
   let validatedTypes = false;
   for (const aggregate of module.program.aggregates) {
@@ -19165,50 +21846,42 @@ export function validateNativeObjCSubclassBodyTypes(
     const base = nativeObjCSubclassBase(modules, moduleIndex, aggregate.name);
     if (base.byteLength == 0) continue;
     if (!validatedTypes) {
-      if (!importedStandardType(module, "thread", "std/thread", "thread")) {
-        throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0814", module.path,
-          "native subclass affinity requires the imported thread.main capability from std/thread",
-          aggregate.line, aggregate.column, 1);
-      }
       try validateModuleTypes(module, modules, moduleIndex);
       validatedTypes = true;
     }
     try resolveAggregateNames(module, modules[moduleIndex].symbols, aggregate);
-    match (in aggregate.constructorDeclaration) {
-      some(initializer) => {
-        let bindings = functionValueBindings(initializer.parameters);
-        addValueBinding(inout bindings, "__z_native_function_name", "constructor");
-        addValueBinding(inout bindings, "__z_native_return_type", "void");
-        addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
-        addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
-        addValueBinding(inout bindings, "__z_native_objc_subclass_base", base);
-        addBorrowedValueBinding(inout bindings, "this", aggregate.name, true);
-        let fieldIndex: usize = 0;
-        while (fieldIndex < aggregate.fields.length && fieldIndex + 1 < initializer.body.roots.length) {
-          const assignment = view initializer.body.nodes[initializer.body.roots[fieldIndex + 1]];
-          addValueBinding(inout bindings, `__z_native_field_init_${assignment.offset}`, "true");
-          fieldIndex = fieldIndex + 1;
-        }
-        addBorrowedValueBinding(inout bindings, "super", base, false);
-        const alias = localClassAliasIdentity(initializer.offset);
-        setValueBindingClassAlias(inout bindings, "this", alias);
-        setValueBindingClassAlias(inout bindings, "super", alias);
-        const first = view initializer.body.nodes[initializer.body.roots[0]];
-        match (in first.expression) {
-          some(expression) => match (in expression.tree) {
-            some(tree) => addValueBinding(inout bindings, "__z_native_objc_initializer_offset", `${tree.nodes[tree.root].offset}`);
-            none => {}
-          }
+    for (const initializer of aggregate.constructors) {
+      let bindings = functionValueBindings(initializer.parameters);
+      addValueBinding(inout bindings, "__z_native_function_name", "constructor");
+      addValueBinding(inout bindings, "__z_native_return_type", "void");
+      addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
+      addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
+      addValueBinding(inout bindings, "__z_native_objc_subclass_base", base);
+      addBorrowedValueBinding(inout bindings, "this", aggregate.name, true);
+      let fieldIndex: usize = 0;
+      while (fieldIndex < aggregate.fields.length && fieldIndex + 1 < initializer.body.roots.length) {
+        const assignment = view initializer.body.nodes[initializer.body.roots[fieldIndex + 1]];
+        addValueBinding(inout bindings, `__z_native_field_init_${assignment.offset}`, "true");
+        fieldIndex = fieldIndex + 1;
+      }
+      addBorrowedValueBinding(inout bindings, "super", base, false);
+      const alias = localClassAliasIdentity(initializer.offset);
+      setValueBindingClassAlias(inout bindings, "this", alias);
+      setValueBindingClassAlias(inout bindings, "super", alias);
+      const first = view initializer.body.nodes[initializer.body.roots[0]];
+      match (in first.expression) {
+        some(expression) => match (in expression.tree) {
+          some(tree) => addValueBinding(inout bindings, "__z_native_objc_initializer_offset", `${tree.nodes[tree.root].offset}`);
           none => {}
         }
-        try inferStatementSequence(module, modules, moduleIndex, initializer.body,
-          initializer.body.roots, inout bindings, inout evidence, "void");
+        none => {}
       }
-      none => {}
+      try inferStatementSequence(module, modules, moduleIndex, initializer.body,
+        initializer.body.roots, inout bindings, inout evidence, "void");
     }
     for (const method of aggregate.methods) {
       try inferFunctionExpressions(module, modules, moduleIndex, method,
-        aggregate.name, aggregate.executorAffinity, aggregate.typeParameters, inout evidence);
+        aggregate.name, aggregate.executorAffinity, aggregate.typeParameters, noInstance, inout evidence);
     }
     match (in aggregate.deinitializer) {
       some(deinitializer) => {
@@ -19286,25 +21959,26 @@ function validateNativeCLayouts(
   for (const module of parsed) {
     for (const aggregate of module.program.aggregates) {
       if (!aggregate.nativeCLayout) continue;
-      if (isPublicCAbiReservedWord(aggregate.name)) {
+      const cName = nativeCSpelling(aggregate.name, aggregate.nativeCName);
+      if (isPublicCAbiReservedWord(cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `C-layout type name "${aggregate.name}" is not a valid public C identifier`,
+          `C-layout type name "${cName}" is not a valid public C identifier`,
           aggregate.line,
           aggregate.column
         );
       }
-      if (containsString(publicNames, aggregate.name)) {
+      if (containsString(publicNames, cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `duplicate public C type name "${aggregate.name}"`,
+          `duplicate public C type name "${cName}"`,
           aggregate.line,
           aggregate.column
         );
       }
-      publicNames.push(aggregate.name.copyBytes(0, aggregate.name.byteLength));
+      publicNames.push(copy cName);
       if (aggregate.kind != DeclarationKind.structDeclaration) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
@@ -19323,9 +21997,8 @@ function validateNativeCLayouts(
       if (aggregate.implementedTraits.length > 0) {
         throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot implement traits in the first ABI tier", aggregate.line, aggregate.column);
       }
-      match (in aggregate.constructorDeclaration) {
-        some(_) => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot declare a constructor in the first ABI tier", aggregate.line, aggregate.column);
-        none => {}
+      if (aggregate.constructors.length > 0) {
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot declare a constructor in the first ABI tier", aggregate.line, aggregate.column);
       }
       match (in aggregate.deinitializer) {
         some(_) => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, "a C-layout struct cannot declare `deinit`", aggregate.line, aggregate.column);
@@ -19379,28 +22052,26 @@ function validateNativeCLayouts(
     }
     for (const enumDeclaration of module.program.enums) {
       if (!enumDeclaration.nativeCLayout) continue;
-      if (isPublicCAbiReservedWord(enumDeclaration.name)) {
+      const cName = nativeCSpelling(enumDeclaration.name, enumDeclaration.nativeCName);
+      if (isPublicCAbiReservedWord(cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `C enum name "${enumDeclaration.name}" is not a valid public C identifier`,
+          `C enum name "${cName}" is not a valid public C identifier`,
           enumDeclaration.line,
           enumDeclaration.column
         );
       }
-      if (containsString(publicNames, enumDeclaration.name)) {
+      if (containsString(publicNames, cName)) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `duplicate public C type name "${enumDeclaration.name}"`,
+          `duplicate public C type name "${cName}"`,
           enumDeclaration.line,
           enumDeclaration.column
         );
       }
-      publicNames.push(enumDeclaration.name.copyBytes(
-        0,
-        enumDeclaration.name.byteLength
-      ));
+      publicNames.push(copy cName);
       let representation = "";
       match (in enumDeclaration.underlyingType) {
         some(type) => representation = type.name.copyBytes(0, type.name.byteLength);
@@ -19470,25 +22141,23 @@ function validateNativeCExports(
   for (const module of parsed) {
     for (const declaration of module.program.functions) {
       if (!declaration.nativeCExport) continue;
-      if (isPublicCAbiReservedWord(declaration.name)) {
+      const cName = nativeCSpelling(declaration.name, declaration.nativeCName);
+      if (isPublicCAbiReservedWord(cName)) {
         throw nativeCExportError(
           module,
           declaration,
-          `C export name "${declaration.name}" is not a valid public C identifier`
+          `C export name "${cName}" is not a valid public C identifier`
         );
       }
-      if (containsString(symbols, declaration.name)) {
+      if (containsString(symbols, cName)) {
         throw nativeCExportError(
           module,
           declaration,
-          `duplicate C export symbol "${declaration.name}"`
+          `duplicate C export symbol "${cName}"`
         );
       }
-      symbols.push(declaration.name.copyBytes(
-        0,
-        declaration.name.byteLength
-      ));
-      if (declaration.name == "main") {
+      symbols.push(copy cName);
+      if (declaration.name == "main" || cName == "main") {
         throw nativeCExportError(
           module,
           declaration,
@@ -19591,29 +22260,36 @@ export function resolveParsedModules(
   );
 }
 
-// A requirement awaited through a trait value in any module marks each method
-// that implements it, in its own module: those methods run in their general
-// frames, which the vtable starts.
-function markTraitDispatchedMethods(in parsed: Array<ParsedModule>, inout modules: Array<ResolvedModule>): void {
+// Marks, in its own module, each overload-set member that satisfies a trait's
+// requirement, which a trait value's vtable then calls. A requirement awaited
+// through a trait value in any module also marks each method that implements
+// it: those methods run in their general frames, which the vtable starts.
+function markTraitMethods(in parsed: Array<ParsedModule>, inout modules: Array<ResolvedModule>): void {
   let dispatches = Array<String>();
   for (const module of modules) {
     for (const dispatch of module.semanticEvidence.traitAsyncDispatches) {
       dispatches.push(copy dispatch);
     }
   }
-  if (dispatches.length == 0) return;
   let moduleIndex: usize = 0;
   while (moduleIndex < parsed.length && moduleIndex < modules.length) {
     let methods = Array<String>();
+    let members = Array<String>();
     for (const aggregate of parsed[moduleIndex].program.aggregates) {
       for (const method of aggregate.methods) {
-        if (!method.asynchronous || method.staticMethod) continue;
+        if (method.staticMethod || (!method.overloaded && (!method.asynchronous || dispatches.length == 0))) continue;
+        const ownedName = `${aggregate.name}.${declaredMethodName(modules[moduleIndex], aggregate.name, method)}`;
         for (const implemented of aggregate.implementedTraits) {
           match (typeSymbolLocation(modules, moduleIndex, implemented.name)) {
             some(location) => {
-              const key = `${location.moduleIndex}:${location.symbolIndex}:${method.name}`;
+              const traitKey = `${location.moduleIndex}:${location.symbolIndex}`;
+              if (method.overloaded) {
+                if (!memberSatisfiesTrait(modules, moduleIndex, aggregate.name, method, implemented.name)) continue;
+                members.push(copy ownedName);
+              }
+              const key = `${traitKey}:${method.name}`;
               for (const dispatch of dispatches) {
-                if (dispatch == key) methods.push(`${aggregate.name}.${method.name}`);
+                if (method.asynchronous && dispatch == key) methods.push(copy ownedName);
               }
             }
             none => {}
@@ -19622,8 +22298,31 @@ function markTraitDispatchedMethods(in parsed: Array<ParsedModule>, inout module
       }
     }
     modules[moduleIndex].semanticEvidence.traitDispatchedMethods = move methods;
+    modules[moduleIndex].semanticEvidence.overloadedTraitMethods = move members;
     moduleIndex = moduleIndex + 1;
   }
+}
+
+function memberSatisfiesTrait(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in ownerName: String,
+  in method: FunctionDeclaration,
+  in implemented: String
+): boolean {
+  const ownerIndex = moduleSymbolIndex(modules[moduleIndex], ownerName);
+  if (ownerIndex >= modules[moduleIndex].symbols.length) return false;
+  const satisfying = traitRequirementMethods(modules, moduleIndex, ownerIndex, implemented, method.name);
+  return match (in modules[moduleIndex].symbols[ownerIndex].typeSignature) {
+    some(owner) => {
+      let found = false;
+      for (const index of satisfying) {
+        if (owner.methods[index].offset == method.offset) found = true;
+      }
+      select found;
+    }
+    none => false;
+  };
 }
 
 export function resolveParsedModulesWithForeignContracts(
@@ -19632,7 +22331,9 @@ export function resolveParsedModulesWithForeignContracts(
   in foreignContracts: Array<NativeForeignModuleContract>
 ): ModuleGraph throws ModuleResolveError {
   const entry = try findEntryModule(parsed, entryPath);
-  let modules = try buildResolvedModules(parsed);
+  let importErrors = Array<ModuleResolveError>();
+  let modules = buildResolvedModules(parsed, inout importErrors);
+  if (importErrors.length > 0) throw copy importErrors[0];
   markCompileTimeConstants(parsed, inout modules);
   // Foreign types participate in ordinary type validation, including
   // Objective-C protocol conformance. Attach their checked semantic contracts
@@ -19645,10 +22346,10 @@ export function resolveParsedModulesWithForeignContracts(
   // Checked native entries retain their body evidence through ordinary module
   // validation; dedicated lowering must not reinterpret them as Z ARC records.
   try validateNativeCLayouts(parsed, modules);
+  try validateOverloadSets(parsed, modules);
   try validateNativeCExports(parsed, modules);
   let index: usize = 0;
   while (index < parsed.length) {
-    try validateBuildImports(parsed[index]);
     try validateModuleTypes(parsed[index], modules, index);
     try validateModuleNames(parsed[index], modules[index].symbols);
     index = index + 1;
@@ -19658,9 +22359,65 @@ export function resolveParsedModulesWithForeignContracts(
     modules[index].semanticEvidence = try validateExpressionTypesAndLocals(parsed[index], modules, index);
     index = index + 1;
   }
-  markTraitDispatchedMethods(parsed, inout modules);
+  markTraitMethods(parsed, inout modules);
 
   try validateNativeObjCSubclassRawAccess(parsed, modules);
   const dependencyOrder = try resolveModuleOrder(parsed, modules, entry);
+  return ModuleGraph({ modules, dependencyOrder, entry });
+}
+
+// The graph's declarations without its bodies: imports and declaration
+// signatures resolve as above, and each error is recorded in `errors` instead
+// of stopping at the first. Only a missing entry throws.
+export function resolveModuleDeclarations(
+  in parsed: Array<ParsedModule>,
+  in entryPath: String,
+  in foreignContracts: Array<NativeForeignModuleContract>,
+  inout errors: Array<ModuleResolveError>
+): ModuleGraph throws ModuleResolveError {
+  const entry = try findEntryModule(parsed, entryPath);
+  let modules = buildResolvedModules(parsed, inout errors);
+  markCompileTimeConstants(parsed, inout modules);
+  // Each step needs the one before it.
+  match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+    success => match (attempt validateNativeObjCSubclassDeclarations(parsed, modules)) {
+      success => match (attempt prepareNativeObjCSubclassTypes(parsed, inout modules)) {
+        success => match (attempt validateNativeObjCSubclassStorage(parsed, modules)) {
+          success => {}
+          failure(error) => errors.push(error);
+        }
+        failure(error) => errors.push(error);
+      }
+      failure(error) => errors.push(error);
+    }
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateNativeCLayouts(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateOverloadSets(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  match (attempt validateNativeCExports(parsed, modules)) {
+    success => {}
+    failure(error) => errors.push(error);
+  }
+  let index: usize = 0;
+  while (index < parsed.length) {
+    match (attempt validateModuleTypes(parsed[index], modules, index)) {
+      success => {}
+      failure(error) => errors.push(error);
+    }
+    index = index + 1;
+  }
+  const dependencyOrder = match (attempt resolveModuleOrder(parsed, modules, entry)) {
+    success(order) => order;
+    failure(error) => {
+      errors.push(error);
+      select Array<usize>();
+    }
+  };
   return ModuleGraph({ modules, dependencyOrder, entry });
 }

@@ -5,13 +5,15 @@ import { delay } from "std/time";
 
 struct Message { text: String; }
 struct Failure { text: String; }
-export c function nativeEcho(value: i32): i32 { return value; }
+@abi(c)
+export function nativeEcho(value: i32): i32 { return value; }
 struct Guard {
   name: String;
   deinit { console.log(`released ${this.name}`); }
 }
 
-async function work(): void on thread.main { await delay(1); }
+@thread(main)
+async function work(): void { await delay(1); }
 function queue(updates: Scope): boolean {
   const control = updates.schedule(thread.main, async (): void => await work());
   return control.accepted;
@@ -23,7 +25,8 @@ async function produce(fail: boolean, input: Message): Message throws Failure {
   return input;
 }
 
-async function startup(early: boolean, fail: boolean, input: Message): Message throws Failure on thread.main {
+@thread(main)
+async function startup(early: boolean, fail: boolean, input: Message): Message throws Failure {
   const before = Guard({ name: "parent" });
   const first = new Scope();
   const firstHandle = move first;
@@ -36,7 +39,8 @@ async function startup(early: boolean, fail: boolean, input: Message): Message t
 }
 
 readonly class Reader {
-  async function read(early: boolean, fail: boolean): Message throws Failure on thread.main {
+  @thread(main)
+  async function read(early: boolean, fail: boolean): Message throws Failure {
     const updates = new Scope();
     if (!queue(updates)) throw Failure({ text: "rejected" });
     if (early) return try await produce(fail, Message({ text: "owned" }));
@@ -52,7 +56,8 @@ function inspect(result: Result<Message, Failure>, fail: boolean): i32 {
     failure(error) => fail && error.text == "owned" ? 0 : 2;
   };
 }
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const a = attempt await startup(true, false, Message({ text: "owned" }));
   const b = attempt await startup(false, false, Message({ text: "owned" }));
   const c = attempt await startup(true, true, Message({ text: "owned" }));

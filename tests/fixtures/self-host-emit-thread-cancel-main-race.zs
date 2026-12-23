@@ -19,20 +19,22 @@ function duplicate(in value: String): String {
   return value.copyBytes(0, value.byteLength);
 }
 
-async function publish(payload: RacePayload): i32 on thread.main {
+@thread(main)
+async function publish(payload: RacePayload): i32 {
   await delay(1000);
   console.log("unexpected race continuation resume");
   return payload.message.byteLength == 0 ? 1 : 42;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const { sender, receiver } = Channel<boolean>.bounded(1);
   const created = sender.sync();
   const waiting = receiver.sync();
   const worker = thread.spawn(async move (): i32 => {
     const payload = RacePayload({ message: duplicate("race payload") });
     const signalled = attempt created.send(true);
-    return await on thread.main publish(move payload);
+    return await publish(move payload);
   });
   // Blocking main here is the point: the hop cannot start on main until main
   // awaits the cancel, so the cancel races the hop instead of following it.

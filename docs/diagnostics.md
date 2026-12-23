@@ -6,16 +6,21 @@ notes, and actionable help when the compiler can recommend a safe correction.
 
 ```text
 example.zs:9:10: error[Z0201]: use of moved value "first"
-  |
 9 |   return first.id + second.id;
   |          ^^^^^ use of moved value "first"
-  ::: example.zs:8:18
-  |
+example.zs:8:18: note: "first" was moved here
 8 |   const second = first;
-  |                  ^^^^^ ownership was transferred here
-  note: ownership-bearing values have a single owner and cannot be used after ownership transfers
-  help: borrow the value with an `in` parameter when ownership transfer is unnecessary, or stop using it after the transfer
+  |                  ^^^^^
+help: copy it at the earlier use, or copy it into a const before both
 ```
+
+Each note after an error names another place the error involves, in the
+error's `path:line:column` shape and with its source line when it is in the
+error's file. At most one `help:` line follows, with no location. A use of a
+moved value (`Z0201`), or of one that may have been moved on another
+control-flow path (`Z0202`), notes where it moved; when a loop reaches its own
+move again, the note says the move was in an earlier iteration. The help
+suggests `copy` only when the value's type can be copied.
 
 The bootstrap reserves these code families:
 
@@ -71,7 +76,7 @@ Currently structured codes include:
 | `Z0501` | invalid standard-module path, import shape, or export |
 | `Z0601` | circular Z source-module import |
 | `Z0602` | missing Z module or exported declaration |
-| `Z0603` | duplicate source-module export or binding |
+| `Z0603` | duplicate source-module export or binding, or overloaded functions, methods, or constructors that can't be told apart |
 | `Z0604` | invalid module-level constant declaration, type, or initializer |
 | `Z0610` | public C ABI name collides with the generated target runtime contract |
 | `Z0611` | configured C-ABI library runtime initializer has an invalid ownership or effect shape |
@@ -81,9 +86,11 @@ Currently structured codes include:
 | `Z0702` | async call is missing `await` or `task` |
 | `Z0703` | `task` or `async scope` is outside its required structured context |
 | `Z0704` | borrowed storage could remain live in a task or across suspension |
+| `Z0710` | executor, task-scope, or channel operation outside its supported shape, such as a `TaskScope.schedule` executor other than `thread.main` or a unique `Receiver.receive` that is not awaited directly |
+| `Z0711` | main-isolated function, method, field, or type used where code is not known to run on `thread.main`, or a hop to `thread.main` outside an async function |
 | `Z0801` | malformed, unmatched, or conflicting foreign API contract metadata |
 | `Z0802` | native declaration is unavailable for the explicit project deployment target |
-| `Z0803` | no unique viable native overload exists for a foreign call |
+| `Z0803` | no unique best overload exists for a call or construction, or no member of an overloaded function or static method read as a value has the function type it needs |
 | `Z0804` | native declaration is deprecated for the explicit project deployment target |
 | `Z0805` | a typed native status result is called without `try` or `attempt` |
 | `Z0810` | Objective-C protocol adaptation or protocol-property binding is invalid |
@@ -97,8 +104,8 @@ Currently structured codes include:
 | `Z1000` | valid Z declaration, type, statement, or expression has no representation in the current native compiler tier |
 
 CLI diagnostics render source context. Language-server diagnostics expose the
-same code and message, secondary locations through related information, and
-machine-readable help text for future editor quick fixes.
+same code and message, each note as related information, and the help after the
+message and as machine-readable `data.helps` for future editor quick fixes.
 
 `Z1000` is a compiler-staging boundary, not a language rejection. The same
 source remains valid Z and may compile through Stage 0; the fixed-point native

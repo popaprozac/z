@@ -479,6 +479,9 @@ export function linkSourceModules(
     structs,
     enums,
     functions,
+    // Only the entry file's types are checked here; dependencies were checked
+    // in their own import environment.
+    ...(entry.program.threadAttributes ? { threadAttributes: true } : {}),
   };
   const offsetBases = moduleOffsetBases([...nodes.values()], entry);
   return {

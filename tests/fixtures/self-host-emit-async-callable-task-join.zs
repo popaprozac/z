@@ -11,7 +11,7 @@ struct SuspendedOwner {
 }
 
 type AsyncInspect =
-  async (in value: SuspendedOwner) => void on thread.any;
+  @thread(any) async (in value: SuspendedOwner) => void;
 
 async function main(): i32 {
   async scope {

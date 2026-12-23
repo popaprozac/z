@@ -6,7 +6,7 @@ import type {
   ForeignScalarTypeName,
   ForeignSourceLocation,
 } from "./foreign-ir.ts";
-import { runWithBufferedStdoutOrSpill } from "./process-output.ts";
+import { emptyClangInput, runWithBufferedStdoutOrSpill } from "./process-output.ts";
 
 export function collectIntegerMacroConstants(
   declaration: ImportDeclaration,
@@ -16,12 +16,15 @@ export function collectIntegerMacroConstants(
   longWidth: number,
   explicitCastTypes: ReadonlyMap<string, string> = new Map(),
 ): ReadonlyMap<string, ForeignConstant> {
+  const localHeader = resolve(headerDirectory, declaration.header);
+  const expectedFile = existsSync(localHeader) ? localHeader : null;
   const arguments_ = [
     ...clangBaseArguments,
-    "-include", declaration.header,
+    // Clang looks up -include in its working directory before -I.
+    "-include", expectedFile ?? declaration.header,
     "-E",
     "-dD",
-    "/dev/null",
+    emptyClangInput,
   ];
   const result = runWithBufferedStdoutOrSpill(
     objectiveC ? "xcrun" : "clang",
@@ -30,8 +33,6 @@ export function collectIntegerMacroConstants(
   );
   if (result.error || result.status !== 0) return new Map();
 
-  const localHeader = resolve(headerDirectory, declaration.header);
-  const expectedFile = existsSync(localHeader) ? localHeader : null;
   const expectedBasename = basename(declaration.header);
   let primaryFile: string | null = null;
   let primarySource: readonly string[] | null = null;
@@ -52,7 +53,6 @@ export function collectIntegerMacroConstants(
       if (
         !primaryFile
         && currentFile
-        && currentFile !== "/dev/null"
         && (
           (expectedFile !== null && currentFile === expectedFile)
           || basename(currentFile) === expectedBasename

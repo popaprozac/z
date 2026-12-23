@@ -47,7 +47,7 @@ function main(): i32 {
   };
   if (validStatus != 0) return validStatus;
 
-  return match (attempt inspect(streamSource("@"))) {
+  return match (attempt inspect(streamSource("#"))) {
     success(status) => 3;
     failure(error) => {
       console.log(`error ${error.line}:${error.column} ${error.message}`);

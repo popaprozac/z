@@ -21,6 +21,12 @@ export function isLocalModuleHeader(in header: String): boolean {
     && header.byteAt(header.byteLength - 1) == 115;
 }
 
+// `Iterator` is an ordinary trait, so std/iteration declares it in Z. The
+// module is built in: it has no file, and joins a program that imports the
+// trait. The names std/iteration exports besides it are the compiler's own.
+export const iterationModulePath: String = "stdlib/iteration.zs";
+export const iterationModuleSource: String = "export trait Iterator<T> {\n  function next(inout this): Option<T>;\n}\n";
+
 export function isStandardModuleHeader(in header: String): boolean {
   if (header == "std") return true;
   return (
@@ -129,7 +135,8 @@ export function normalizedModulePath(in path: String): String {
           && segments[0].byteLength == 2
           && segments[0].byteAt(1) == 58
         ) floor = 1;
-        if (count > floor) count = count - 1;
+        // A relative path keeps leading ".." segments: "../.." stays two levels up.
+        if (count > floor && segments[count - 1] != "..") count = count - 1;
         else if (!absolute) {
           storeSegment(inout segments, count, segment);
           count = count + 1;

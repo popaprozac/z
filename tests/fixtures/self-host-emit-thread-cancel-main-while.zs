@@ -11,7 +11,8 @@ struct LoopResource {
   }
 }
 
-async function publish(entered: SyncSender<boolean>): i32 on thread.main {
+@thread(main)
+async function publish(entered: SyncSender<boolean>): i32 {
   let iteration = 0;
   while (iteration < 2) {
     iteration = iteration + 1;
@@ -26,12 +27,13 @@ async function publish(entered: SyncSender<boolean>): i32 on thread.main {
   return iteration;
 }
 
-async function main(): i32 on thread.main {
+@thread(main)
+async function main(): i32 {
   const { sender, receiver } = Channel<boolean>.bounded(1);
   const entered = sender.sync();
   const waiting = receiver.sync();
   const worker = thread.spawn(async move (): i32 => {
-    return await on thread.main publish(entered);
+    return await publish(entered);
   });
   // The receive blocks, so it runs on its own thread: awaiting that thread
   // keeps main's executor free to run the loop the worker hops onto it.

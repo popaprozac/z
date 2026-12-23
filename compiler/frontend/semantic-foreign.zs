@@ -561,6 +561,7 @@ function objcInterfaceTypeSignature(
     customDeinit: true,
     customConstructor: false,
     constructorSignature: Option<ModuleFunctionSignature>.none,
+    constructors: Array<ModuleMethodSignature>(),
     foreignKind: "objcInterface",
     foreignLayout: "reference",
     foreignNativeName: interface_.nativeName.copyBytes(
@@ -569,6 +570,8 @@ function objcInterfaceTypeSignature(
     ),
     foreignUnderlyingType: "",
     foreignResourceRelease: "",
+    foreignResourceShare: "",
+    foreignResourceSink: "",
     foreignObjCSuperName: superName,
     foreignObjCSubclassingRestricted: interface_.subclassingRestricted,
     foreignObjCAvailability: availability,
@@ -635,6 +638,7 @@ function objcProtocolTypeSignature(
     customDeinit: false,
     customConstructor: false,
     constructorSignature: Option<ModuleFunctionSignature>.none,
+    constructors: Array<ModuleMethodSignature>(),
     foreignKind: "objcProtocol",
     foreignLayout: "protocol",
     foreignNativeName: protocol.nativeName.copyBytes(
@@ -643,6 +647,8 @@ function objcProtocolTypeSignature(
     ),
     foreignUnderlyingType: "",
     foreignResourceRelease: "",
+    foreignResourceShare: "",
+    foreignResourceSink: "",
     foreignObjCProtocolName: protocol.nativeName.copyBytes(
       0,
       protocol.nativeName.byteLength
@@ -746,7 +752,7 @@ function foreignFunctionSignature(
   }
   return ModuleFunctionSignature({
     asynchronous: false,
-    executorAffinity: "",
+    executorAffinity: copy contract.executorAffinity,
     threadContract: "",
     typeParameters: Array<String>(),
     typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
@@ -756,6 +762,7 @@ function foreignFunctionSignature(
     viewParameter,
     invalidatesParameters,
     invalidatesLifetimes,
+    foreignResultAcquire: contract.resultAcquire,
     returnType: localObjCTypeName(
       contracts,
       indices,
@@ -809,8 +816,13 @@ function callbackIndexForNativeParameter(
   return Option<usize>.none;
 }
 
+// A callback's function type names handles in the importing namespace, as
+// the Z signature does, so lowering resolves the closure's own type.
 function foreignArgumentPlan(
-  in contract: NativeForeignFunctionContract
+  in contract: NativeForeignFunctionContract,
+  in contracts: NativeForeignContractSet,
+  in indices: ForeignNameIndices,
+  in namespace: String
 ): Array<ModuleForeignArgument> {
   let arguments = Array<ModuleForeignArgument>();
   let nativeIndex: usize = 0;
@@ -853,10 +865,7 @@ function foreignArgumentPlan(
             contract,
             callback.parameterIndex
           ),
-          value: callback.functionType.copyBytes(
-            0,
-            callback.functionType.byteLength
-          ),
+          value: localObjCTypeName(contracts, indices, namespace, callback.functionType),
           mode: callback.lifetime.copyBytes(
             0,
             callback.lifetime.byteLength
@@ -865,6 +874,9 @@ function foreignArgumentPlan(
             0,
             callback.thread.byteLength
           ),
+          adapter: parameter.abiMode == "callbackRelease"
+            ? callback.releaseAdapter.copyBytes(0, callback.releaseAdapter.byteLength)
+            : "",
         }));
       }
       nativeIndex = nativeIndex + 1;
@@ -874,20 +886,22 @@ function foreignArgumentPlan(
     let value = "";
     let mode = parameter.abiMode.copyBytes(0, parameter.abiMode.byteLength);
     let thread = "";
+    let adapter = "";
     if (parameter.abiMode == "callback") {
       kind = "callbackAdapter";
-      value = parameter.typeName.copyBytes(0, parameter.typeName.byteLength);
+      value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
       mode = "call";
       for (const callback of contract.callbacks) {
         if (callback.parameterIndex == nativeIndex) {
           mode = callback.lifetime.copyBytes(0, callback.lifetime.byteLength);
           thread = callback.thread.copyBytes(0, callback.thread.byteLength);
+          adapter = callback.adapter.copyBytes(0, callback.adapter.byteLength);
           break;
         }
       }
     } else if (parameter.abiMode == "callbackDirect") {
       kind = "callbackDirect";
-      value = parameter.typeName.copyBytes(0, parameter.typeName.byteLength);
+      value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
     }
     arguments.push(ModuleForeignArgument({
       kind,
@@ -895,6 +909,8 @@ function foreignArgumentPlan(
       value,
       mode,
       thread,
+      adapter,
+      literal: parameter.literal.copyBytes(0, parameter.literal.byteLength),
     }));
     nativeIndex = nativeIndex + 1;
   }
@@ -993,7 +1009,7 @@ function attachSelectiveFunction(
       contracts.moduleSpecifier.byteLength
     );
   modules[moduleIndex].symbols[symbolIndex].foreignArguments =
-    foreignArgumentPlan(contracts.functions[contractIndex]);
+    foreignArgumentPlan(contracts.functions[contractIndex], contracts, indices, namespace);
   for (const successValue of contracts.functions[contractIndex].successValues) {
     modules[moduleIndex].symbols[symbolIndex].foreignSuccessValues.push(
       successValue.copyBytes(0, successValue.byteLength)
@@ -1069,7 +1085,7 @@ function foreignFunctionSymbol(
       contracts.moduleSpecifier.byteLength
     ),
     foreignSuccessValues: successValues,
-    foreignArguments: foreignArgumentPlan(contract),
+    foreignArguments: foreignArgumentPlan(contract, contracts, indices, namespace),
     offset,
     line,
     column,
@@ -1313,6 +1329,7 @@ function foreignTypeSignature(
     customDeinit: type.resourceRelease.byteLength > 0,
     customConstructor: type.resourceRelease.byteLength > 0,
     constructorSignature: Option<ModuleFunctionSignature>.none,
+    constructors: Array<ModuleMethodSignature>(),
     foreignKind: type.layout == "union"
       ? "union"
       : type.viewOnly
@@ -1338,6 +1355,8 @@ function foreignTypeSignature(
       0,
       type.resourceRelease.byteLength
     ),
+    foreignResourceShare: type.resourceShare.copyBytes(0, type.resourceShare.byteLength),
+    foreignResourceSink: type.resourceSink.copyBytes(0, type.resourceSink.byteLength),
     foreignDiscriminantMember: type.discriminantMember.copyBytes(
       0,
       type.discriminantMember.byteLength

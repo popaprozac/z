@@ -1,13 +1,15 @@
 import native from "./objc-subclass.h";
 import { thread } from "std/thread";
 
-export class Observer on thread.main {
+@thread(main)
+export class Observer {
   owner: native.ZSubclassFixture;
   value: i32;
   deinit { native.z_subclass_leave_body(); }
 }
 
-export class WindowState extends native.ZSubclassFixture on thread.main {
+@thread(main)
+export class WindowState extends native.ZSubclassFixture {
   private observer: Option<Weak<Observer>>;
 
   constructor(value: i32) {
@@ -66,7 +68,8 @@ export class WindowState extends native.ZSubclassFixture on thread.main {
   }
 }
 
-function install(window: WindowState): i32 on thread.main {
+@thread(main)
+function install(window: WindowState): i32 {
   native.z_subclass_enter_body();
   const observer = new Observer({ owner: window, value: 42 });
   window.observe(weak observer);
@@ -79,7 +82,8 @@ function install(window: WindowState): i32 on thread.main {
   };
 }
 
-function exercise(): i32 on thread.main {
+@thread(main)
+function exercise(): i32 {
   const window = new WindowState(0);
   const scenario = native.z_subclass_access_scenario();
   if (scenario != 0) return window.guardedWrite(scenario);

@@ -9,7 +9,8 @@ class Snapshot {
   value: i32;
 }
 
-class Application on thread.main {
+@thread(main)
+class Application {
   readonly state: Mutex<RuntimeState>;
   status: i32;
 
@@ -71,7 +72,8 @@ class Application on thread.main {
 
 const application = Once<Application>();
 
-function install(value: Application): OnceLifetime<Application> on thread.main {
+@thread(main)
+function install(value: Application): OnceLifetime<Application> {
   return application.initialize(move value);
 }
 
@@ -79,7 +81,8 @@ function current(): Application {
   return application.get();
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const lifetime = install(new Application({
     state: Mutex(RuntimeState({ completed: 42 })),
     status: 0,

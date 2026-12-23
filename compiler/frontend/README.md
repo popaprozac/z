@@ -78,9 +78,11 @@ recursive path.
   `inout this` requires mutable addressable storage; a class reference keeps
   identity mutation through an owned `const` binding while an immutable `in`
   borrow cannot invoke the mutating method. The binding record also carries
-  available, moved, or maybe-moved ownership state. Owned value arguments move
-  deterministic-cleanup structs, enums, arrays, and standard storage while ARC
-  classes, weak references, and closures copy their managed handle. Continuing
+  available, moved, or maybe-moved ownership state, and where the value moved:
+  a later use (`Z0201`, or `Z0202` after a join) notes that place. Owned value
+  arguments move deterministic-cleanup structs, enums, arrays, and standard
+  storage while ARC classes, weak references, and closures copy their managed
+  handle. Continuing
   branches and loops merge move state conservatively while exiting branches do
   not poison later flow; borrowed bindings cannot be consumed,
   assignment and successful `out` restore ownership, and `move this` invalidates
@@ -530,14 +532,15 @@ results. Selective and namespace calls then lower through the
 ordinary graph: scalar and record calls remain direct, while status calls use a
 generated C11 wrapper that invokes the native function once and constructs
 `Result<void, E>` from the checked success set.
-Producer artifacts live in `.z-cache/foreign` under an identity derived from
+Producer artifacts, or records of the machine-wide ones a project reads in
+place, live in `.z-cache/foreign` under an identity derived from
 the importing module, header, contract, include paths, and target. The adapter
 stores a SHA-256 metadata key over Clang's preprocessed header view and the
 contract, so unchanged checks reuse the declaration stream while transitive
 header changes regenerate it. Missing contracts/adapters and contracts that
 require unsupported unions, richer records, or facts fail at the source import. Exact
 status-literal range checks,
-richer declaration facts, foreign-cache locking, and eviction remain;
+richer declaration facts and foreign-cache locking remain;
 raw decoding alone is never a trusted foreign import.
 Swift targets, broader target selection, custom profiles, polished
 diagnostics, fixed-array-to-Slice lowering, general console formatting, and
@@ -803,11 +806,9 @@ Objective-C, C++, or Swift type facts—numeric typedef classification,
 contextual foreign literals and closures, or foreign getter ownership—defer to
 Stage 0 rather than producing a speculative native diagnostic. A sweep of all
 155 executable example roots leaves no partial binding/expression-authority
-gap. The native lexer now recognizes contextual raw-native headers and preserves
-each embedded body as one opaque token across nested braces, quotes, and
-comments. The parser structurally accepts
-`function ... = raw c|cpp|objc { ... }`; raw expressions remain opaque to
-native semantics and continue through Stage 0's dedicated boundary checks.
+gap. The native lexer preserves the body of a `@raw(c|cpp|objc)` function as one
+opaque token across nested braces, quotes, and comments, and the parser
+accepts `@raw(c|cpp|objc) function ... { ... }`.
 Ordinary identifiers named `raw` are unaffected. Foreign and raw deferral are
 bootstrap boundaries, not claims that Stage 1 understands the foreign ABI;
 native FIIR ingestion and raw-boundary validation must eventually replace them
@@ -882,10 +883,10 @@ long-lived ARC `Router` class. Synchronous throwing methods lower through the
 same `Result<T, E>` ABI as ordinary throwing functions, including methods that
 are not called in the current module. Collection cleanup prototypes are emitted
 before aggregate destructors so classes and structs can own Array, Map, or Set
-fields without declaration-order sensitivity. Ordinary and `on thread.main`
+fields without declaration-order sensitivity. Ordinary and `@thread(main)`
 environment counters are executor-local; main-qualified aliases preserve
 construction, invocation, aggregate storage, and field-call lowering under
-explicit main proof. `on thread.any` environments use atomic ownership for
+explicit main proof. `@thread(any)` environments use atomic ownership for
 recursively shareable captures. The bounded async-method frame also accepts a
 final consuming enum/`Option` match: one owned callable payload moves into
 guarded frame storage and suspends, while alternate arms complete immediately.

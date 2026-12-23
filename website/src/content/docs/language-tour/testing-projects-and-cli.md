@@ -82,7 +82,7 @@ An executable target needs a name and entry module:
 
 Omitting `kind` selects an executable. Library projects choose
 `"static-library"` or `"shared-library"` and expose checked C entry points with
-`export c function`.
+`@abi(c)` functions.
 
 Reusable Z packages expose one library root plus optional exact subpaths. A
 consumer declares the package once:

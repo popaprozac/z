@@ -2,7 +2,8 @@ import AppKit from "AppKit/AppKit.h";
 import { NoteStore } from "./model.zs";
 import { thread } from "std/thread";
 
-export class NotesTableController on thread.main implements
+@thread(main)
+export class NotesTableController implements
   AppKit.NSTableViewDataSource,
   AppKit.NSTableViewDelegate
 {

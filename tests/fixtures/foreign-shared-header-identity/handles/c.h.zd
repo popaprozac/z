@@ -1,0 +1,10 @@
+declare module "c.h" {
+  export type ZObject {
+    share z_object_ref_other;
+    deinit z_object_unref;
+  }
+  export function c_make(value: _): _ {
+    owned;
+  }
+  export function c_value(in object: _): _;
+}

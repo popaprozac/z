@@ -4,7 +4,8 @@ function refreshProject(): i32 {
   return 42;
 }
 
-function publishApplicationStatus(ticket: i32): void on thread.main {
+@thread(main)
+function publishApplicationStatus(ticket: i32): void {
   return;
 }
 
@@ -15,7 +16,7 @@ async function main(): i32 {
   observe(0);
   const work = thread.spawn(async (): i32 => {
     const ticket = refreshProject();
-    await on thread.main publishApplicationStatus(ticket);
+    await publishApplicationStatus(ticket);
     return ticket;
   });
   return await work;

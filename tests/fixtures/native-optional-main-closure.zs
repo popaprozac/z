@@ -1,19 +1,21 @@
 // A closure literal in an optional callback field takes the field's function
-// type: its `on thread.main` contract and its parameter types.
+// type: its `@thread(main)` contract and its parameter types.
 import console from "std/console";
 import { thread } from "std/thread";
 
 struct Holder {
-  run?: () => i32 on thread.main;
-  submit?: (value: i32) => i32 on thread.main;
-  must: () => i32 on thread.main;
+  run?: @thread(main) () => i32;
+  submit?: @thread(main) (value: i32) => i32;
+  must: @thread(main) () => i32;
 }
 
-function mainOnly(): i32 on thread.main {
+@thread(main)
+function mainOnly(): i32 {
   return 7;
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const holder = Holder({ run: () => mainOnly(), submit: (value) => value + mainOnly(), must: () => mainOnly() });
   match (holder.run) {
     some(run) => console.log(`run ${run()}`);

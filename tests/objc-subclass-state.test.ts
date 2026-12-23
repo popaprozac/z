@@ -15,7 +15,7 @@ const objectConstructorFixture = resolve(directory, "objc-subclass-object-constr
 const objectConstructorSource = readFileSync(objectConstructorFixture, "utf8");
 const methodCases: [string, string, RegExp][] = [
   ["private installation", methodSource.replace("function observe(", "private function observe("), /private/],
-  ["off-main installation", methodSource.replace("function install(window: WindowState): i32 on thread.main", "function install(window: WindowState): i32"), /thread.main|main.executor/],
+  ["off-main installation", methodSource.replace("@thread(main)\nfunction install(window: WindowState): i32", "function install(window: WindowState): i32"), /thread.main|main.executor/],
   ["native weak ABI", methodSource.replace("observer: Weak<Observer>): void {", 'observer: Weak<Observer>): void as "observe:" {'), /new native entries/],
   ["public method selector", methodSource.replace('import { thread }', 'import objc from "std/objc";\nimport { thread }')
     .replace("window.observe(weak observer);", "window.registerTarget(window, selector: objc.selector(WindowState.observe));"), /explicit.*as|native selector/],
@@ -47,7 +47,7 @@ const cases: [string, string, RegExp][] = [
   ["uninitialized field", source.replace("this.observer = Option.none;", ""), /initialize every native stored field|not initialized/],
   ["borrow escape", source.replace("const snapshot = this.previous;", "const snapshot = view this.previous;"), /class-field projection|value storage|owner/],
   ["read-only receiver", source.replace("writeAccess(inout this, mode", "writeAccess(mode"), /inout this|immutable|read-only|readonly/],
-  ["off-main construction", source.replace("function exercise(): i32 on thread.main", "function exercise(): i32"), /thread.main|main.executor/],
+  ["off-main construction", source.replace("@thread(main)\nfunction exercise(): i32", "function exercise(): i32"), /thread.main|main.executor/],
 ];
 
 // Instrument only this generated translation unit, not Foundation. Every Z
@@ -147,14 +147,14 @@ hostToolchainTest("owns weak Z state and visibility-checked Z methods in native 
       assert.match(rejected.stderr, expected, name);
     }
     const helperModule = resolve(temporary, "window-state.zs");
-    const helperBoundary = helperSource.indexOf("function exercise");
+    const helperBoundary = helperSource.indexOf("@thread(main)\nfunction exercise");
     writeFileSync(helperModule, helperSource.slice(0, helperBoundary).replace("class WindowState", "export class WindowState"));
     const importedHelpers = 'import native from "./objc-subclass.h";\nimport { thread } from "std/thread";\nimport { WindowState } from "./window-state.zs";\n'
       + helperSource.slice(helperBoundary);
     const importedHelperResult = native(importedHelpers, helperModule);
     assert.equal(importedHelperResult.status, 0, importedHelperResult.stderr);
     const methodModule = resolve(temporary, "window-methods.zs");
-    const methodBoundary = methodSource.indexOf("function install");
+    const methodBoundary = methodSource.indexOf("@thread(main)\nfunction install");
     writeFileSync(methodModule, methodSource.slice(0, methodBoundary));
     const importedMethods = 'import native from "./objc-subclass.h";\nimport { thread } from "std/thread";\nimport { Observer, WindowState } from "./window-methods.zs";\n'
       + methodSource.slice(methodBoundary);
@@ -206,11 +206,11 @@ hostToolchainTest("owns weak Z state and visibility-checked Z methods in native 
       .replace("    index = index + 1;", "    if (native.z_subclass_source_deinits() != (index + 1) * 2) return 9;\n    index = index + 1;");
     const deinitResult = native(withDeinit);
     assert.equal(deinitResult.status, 0, deinitResult.stderr);
-    const observerStart = source.indexOf("class Observer");
-    const observerEnd = source.indexOf("\nfunction expiredObserver");
+    const observerStart = source.indexOf("@thread(main)\nclass Observer");
+    const observerEnd = source.indexOf("\n@thread(main)\nfunction expiredObserver");
     const observerDeclaration = source.slice(observerStart, observerEnd);
     const companion = resolve(temporary, "observer.zs");
-    writeFileSync(companion, source.slice(0, observerStart) + "export " + observerDeclaration);
+    writeFileSync(companion, source.slice(0, observerStart) + observerDeclaration.replace("class Observer", "export class Observer"));
     const imported = source.replace(observerDeclaration, 'import { Observer } from "./observer.zs";\n');
     const importedResult = native(imported, companion);
     assert.equal(importedResult.status, 0, importedResult.stderr);

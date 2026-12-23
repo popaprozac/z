@@ -1,5 +1,3 @@
-import { Array } from "std/collections";
-
 export struct Builder {
   values: Array<i32>;
 }

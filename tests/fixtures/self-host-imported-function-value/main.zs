@@ -10,7 +10,8 @@ function retainBorrowedHandler(
   };
 }
 
-function main(): i32 on thread.main {
+@thread(main)
+function main(): i32 {
   const operation: Handler = handle;
   const available = Option.some(operation);
   const retained = retainBorrowedHandler(in available);
