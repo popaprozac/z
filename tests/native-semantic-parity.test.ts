@@ -1391,6 +1391,29 @@ test("keeps Iterator loop rules and names where native cannot run one", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("moves a generator instead of copying it in both compilers", () => {
+  const program = (body: string, main = "function") => `import { AsyncGenerator, Generator } from "std/iteration";
+    struct Source { items: Generator<i32>; }
+    function numbers(): Generator<i32> { yield 1; }
+    async function ticks(): AsyncGenerator<i32> { yield 1; }
+    function drain(source: Generator<i32>): void { for (const value of source) {} }
+    async function drainAsync(source: AsyncGenerator<i32>): void { for await (const value of source) {} }
+    ${main} main(): i32 { ${body} return 0; }`;
+  for (const body of [
+    "const items = numbers(); drain(items); drain(items);",
+    "const items = numbers(); const same = items; drain(same); drain(items);",
+    "const items = numbers(); const source = Source({ items }); drain(items);",
+  ]) {
+    rejects(program(body), /use of moved value "items"/);
+  }
+  rejects(program("const items = ticks(); await drainAsync(items); await drainAsync(items);", "async function"),
+    /use of moved value "items"/);
+  rejects(program("numbers();"), /an ownership-bearing value must be bound or transferred/);
+  // Stage 0 has no `move` of a value a closure captured.
+  rejects(program("const items = numbers(); const run: () => void = move (): void => drain(move items); run(); run();"),
+    /./, /error\[Z0203\]: cannot move captured value "items" out of a closure that can run again/);
+}, 240_000);
+
 test("lends an array to a Slice parameter without giving it away", () => {
   const helpers = `function sum(values: Slice<i32>): i32 {
       let index: usize = 0; let total = 0;
