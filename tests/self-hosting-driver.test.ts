@@ -8435,17 +8435,18 @@ function machineCacheFixture(name: string) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(launches(), expectedLaunches);
   };
-  // Every name in a cache directory, so leftover staging directories show.
+  // Every name in a cache directory but the eviction marker, so leftover
+  // staging directories show.
   const entries = (cache = machine) => {
     const foreign = resolve(cache, "foreign");
-    return existsSync(foreign) ? readdirSync(foreign).sort() : [];
+    return existsSync(foreign) ? readdirSync(foreign).filter((name) => name !== ".evicted").sort() : [];
   };
   const entryFiles = (cache = machine) => {
     const names = entries(cache);
     assert.equal(names.length, 1, names.join(" "));
     return readdirSync(resolve(cache, "foreign", names[0]!)).sort();
   };
-  return { root, sdk, machine, barrier, localDriver, environment, project, settle, launches, runCheck, entries, entryFiles };
+  return { root, sdk, machine, barrier, localDriver, adapter, environment, project, settle, launches, runCheck, entries, entryFiles };
 }
 
 const machineEntryFiles = ["contract.zfdcl", "contract.zfdcl.deps", "contract.zfdcl.meta", "contract.zfdcl.stamp"];
@@ -8566,6 +8567,234 @@ test("publishes one machine-wide entry when cold checks race", async () => {
   rmSync(f.barrier, { recursive: true });
   assert.deepEqual(entryFiles(), machineEntryFiles);
   runCheck(project("third"), 2);
+}, 300_000);
+
+const hexName = (label: string, digits: number) => createHash("sha256").update(label).digest("hex").slice(0, digits);
+
+test("evicts machine-wide entries whose recorded inputs changed, at most once a day", async () => {
+  const f = machineCacheFixture("machine-cache-eviction");
+  const { sdk, machine, project, settle, runCheck, entries } = f;
+  const foreign = resolve(machine, "foreign");
+  const marker = resolve(foreign, ".evicted");
+  for (const name of ["live", "late", "locked"]) {
+    writeFileSync(resolve(sdk, `${name}.h`), `int ${name}_value(void);\n`);
+    settle(resolve(sdk, `${name}.h`));
+  }
+  const stampPath = (entry: string) => resolve(foreign, entry, "contract.zfdcl.stamp");
+
+  // Another build of the adapter leaves the first entry unmatchable.
+  const a = project("a");
+  runCheck(a, 1);
+  const [rebuilt] = entries();
+  const earlier = new Date("2000-01-01T00:00:00Z");
+  utimesSync(f.adapter, earlier, earlier);
+  const other = project("other", "native.other_value()", "other.h");
+  runCheck(other, 2);
+  const [current] = entries().filter((name) => name !== rebuilt);
+  const stamp = readFileSync(stampPath(current!), "utf8");
+  const missing = stamp.replace(resolve(sdk, "other.h"), resolve(sdk, "gone.h"));
+  assert.notEqual(missing, stamp);
+
+  // Copies of the current entry, each with a stamp of its own.
+  const plant = (name: string, text: string) => {
+    cpSync(resolve(foreign, current!), resolve(foreign, name), { recursive: true });
+    writeFileSync(stampPath(name), text);
+    return name;
+  };
+  const temporary = (name: string, file: string, old = true) => {
+    mkdirSync(resolve(foreign, name));
+    writeFileSync(resolve(foreign, name, file), "");
+    if (old) settle(resolve(foreign, name));
+    return name;
+  };
+  const evicted = [
+    rebuilt!,
+    plant(hexName("missing header", 64), missing),
+    plant(hexName("other clang", 64), stamp.replace(/\tclang=\d+/, "\tclang=1")),
+    temporary(".staged-abcDEF", "contract.zfdcl"),
+    temporary(".stale-abc123", "contract.zfdcl.stamp"),
+  ];
+  const kept = [
+    current!,
+    // The user can select that developer directory again.
+    plant(hexName("other xcode-select", 64), stamp.replace(/\txcode-select=[^\n]*/, "\txcode-select=1 2 3")),
+    // Stamps this compiler cannot parse.
+    plant(hexName("later format", 64), missing.replace("zfdcl-stamp-v1 ", "zfdcl-stamp-v2 ")),
+    plant(hexName("other line", 64), missing.replace(/\n[^\n]*z-foreign-adapter\n/, "\nunknown\n")),
+    plant(hexName("empty", 64), ""),
+    // Names and contents the cache does not write.
+    plant(hexName("short name", 63), missing),
+    plant(`${hexName("suffixed name", 64)}.bak`, missing),
+    plant(hexName("extra file", 64), missing),
+    temporary(".staged-notes1", "notes.txt"),
+    temporary(".staged-abcdefg", "contract.zfdcl"),
+    temporary(".staged-newest", "contract.zfdcl", false),
+    "notes.txt",
+  ];
+  writeFileSync(resolve(foreign, hexName("extra file", 64), "notes.txt"), "");
+  writeFileSync(resolve(foreign, "notes.txt"), "");
+  const all = [...evicted, ...kept].sort();
+  assert.deepEqual(entries(), all);
+
+  // Within a day of the last eviction nothing is removed.
+  runCheck(project("late", "native.late_value()", "late.h"), 3);
+  const [late] = entries().filter((name) => !all.includes(name));
+  kept.push(late!);
+  assert.deepEqual(entries(), [...evicted, ...kept].sort());
+
+  // Nor, once a day has passed, by a run that starts no adapter: one that is
+  // warm, or one that takes a machine-wide entry.
+  settle(marker);
+  runCheck(other, 3);
+  runCheck(project("other-again", "native.other_value()", "other.h"), 3);
+  // Nor by z lsp, even when it starts the adapter.
+  const live = realpathSync(project("live", "native.live_value()", "live.h"));
+  const uri = `file://${resolve(live, "main.zs")}`;
+  const server = startLanguageServer(f.localDriver, f.environment as NodeJS.ProcessEnv);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("textDocument/didOpen", {
+      textDocument: { uri, languageId: "z", version: 1, text: readFileSync(resolve(live, "main.zs"), "utf8") },
+    });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+  } finally {
+    server.kill();
+  }
+  assert.equal(f.launches(), 4);
+  kept.push(entries().find((name) => ![...evicted, ...kept].includes(name))!);
+  assert.deepEqual(entries(), [...evicted, ...kept].sort());
+  assert.equal(statSync(marker).mtimeMs, new Date("2001-01-01T00:00:00Z").getTime());
+
+  // Failing to remove anything fails no command.
+  chmodSync(foreign, 0o555);
+  try {
+    runCheck(project("locked", "native.locked_value()", "locked.h"), 5);
+  } finally {
+    chmodSync(foreign, 0o755);
+  }
+  assert.deepEqual(entries(), [...evicted, ...kept].sort());
+  settle(marker);
+
+  // The next run that starts the adapter evicts, a failed check included.
+  const failing = project("failing", "native.locked_value() + missing", "locked.h");
+  const failed = spawnSync(f.localDriver, ["check", resolve(failing, "main.zs")], { encoding: "utf8", env: f.environment });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(f.launches(), 6);
+  kept.push(entries().find((name) => ![...evicted, ...kept].includes(name))!);
+  assert.deepEqual(entries(), kept.sort());
+  assert.ok(Date.now() - statSync(marker).mtimeMs < 3_600_000);
+}, 300_000);
+
+test("evicts a project's stale artifacts and the adapter copies no artifact names", () => {
+  const f = machineCacheFixture("project-cache-eviction");
+  const off = { ...f.environment, Z_CACHE_DIR: "off" };
+  const project = f.project("evicting");
+  f.runCheck(project, 1, off);
+  const foreign = resolve(project, ".z-cache/foreign");
+  const shared = resolve(foreign, "shared");
+  const own = readdirSync(foreign).find((name) => name.endsWith(".zfdcl"))!;
+  const stamp = readFileSync(resolve(foreign, `${own}.stamp`), "utf8");
+  const missing = stamp.replace(resolve(f.sdk, "machine.h"), resolve(f.sdk, "gone.h"));
+  assert.notEqual(missing, stamp);
+  const siblings = ["", ".deps", ".meta"];
+  // An artifact with a metadata key, and an adapter copy, of its own.
+  const plant = (label: string, text: string | undefined, files = siblings, old = true) => {
+    const artifact = resolve(foreign, `${hexName(label, 16)}.zfdcl`);
+    for (const suffix of files) copyFileSync(resolve(foreign, `${own}${suffix}`), `${artifact}${suffix}`);
+    if (text !== undefined) writeFileSync(`${artifact}.stamp`, text);
+    if (old) f.settle(`${artifact}.deps`);
+    const copy = resolve(shared, `${hexName(label, 64)}.json`);
+    if (files.includes(".meta")) writeFileSync(`${artifact}.meta`, `${hexName(label, 64)}\n`);
+    writeFileSync(copy, "{}");
+    return [...files.map((suffix) => `${artifact}${suffix}`), ...(text === undefined ? [] : [`${artifact}.stamp`]), copy];
+  };
+  const evicted = [
+    ...plant("no stamp", undefined),
+    ...plant("missing header", missing),
+    ...plant("interrupted", undefined, [".deps"]),
+  ];
+  const running = plant("adapter running", undefined);
+  const started = running[0]! + ".started";
+  writeFileSync(started, "started\n");
+  const kept = [
+    ...plant("current", stamp),
+    // Another run may still be producing these.
+    ...plant("just written", undefined, siblings, false),
+    ...running,
+    started,
+    // Stamps this compiler cannot parse.
+    ...plant("later format", missing.replace("zfdcl-stamp-v1 ", "zfdcl-stamp-v2 ")),
+    ...plant("empty", ""),
+  ];
+  // Names the cache does not write.
+  for (const path of [
+    resolve(foreign, "notes.zfdcl"),
+    resolve(foreign, "notes.zfdcl.deps"),
+    resolve(foreign, `${hexName("no stamp", 16)}.zfdcl.bak`),
+    resolve(shared, "notes.json"),
+    resolve(shared, `${hexName("no stamp", 64)}.txt`),
+  ]) {
+    writeFileSync(path, "");
+    f.settle(path);
+    kept.push(path);
+  }
+  const present = (paths: string[]) => paths.filter((path) => existsSync(path));
+
+  // Neither within a day of the last eviction nor on a warm run.
+  rmSync(resolve(foreign, `${own}.stamp`));
+  f.runCheck(project, 2, off);
+  f.settle(resolve(foreign, ".evicted"));
+  f.runCheck(project, 2, off);
+  assert.deepEqual(present(evicted), evicted);
+
+  rmSync(resolve(foreign, `${own}.stamp`));
+  f.runCheck(project, 3, off);
+  assert.deepEqual(present(evicted), []);
+  assert.deepEqual(present(kept), kept);
+  // This project's own artifact and its copy still serve it.
+  f.runCheck(project, 3, off);
+  assert.ok(existsSync(resolve(shared, `${readFileSync(resolve(foreign, `${own}.meta`), "utf8").trim()}.json`)));
+}, 300_000);
+
+test("evicts from both header caches in runs that race", async () => {
+  const f = machineCacheFixture("cache-eviction-race");
+  const project = f.project("racing");
+  const main = readFileSync(resolve(project, "main.zs"), "utf8");
+  const sources = ["main.zs", "second.zs", "third.zs", "fourth.zs"].map((name) => resolve(project, name));
+  for (const source of sources) writeFileSync(source, main);
+  f.runCheck(project, 1);
+  const machineForeign = resolve(f.machine, "foreign");
+  const projectForeign = resolve(project, ".z-cache/foreign");
+  const [current] = f.entries();
+  const own = readdirSync(projectForeign).find((name) => name.endsWith(".zfdcl"))!;
+  for (let index = 0; index < 50; index += 1) {
+    const entry = resolve(machineForeign, hexName(`${index}`, 64));
+    cpSync(resolve(machineForeign, current!), entry, { recursive: true });
+    const stamp = resolve(entry, "contract.zfdcl.stamp");
+    writeFileSync(stamp, readFileSync(stamp, "utf8").replace(resolve(f.sdk, "machine.h"), resolve(f.sdk, "gone.h")));
+    const artifact = resolve(projectForeign, `${hexName(`${index}`, 16)}.zfdcl`);
+    for (const suffix of ["", ".deps", ".meta"]) copyFileSync(resolve(projectForeign, `${own}${suffix}`), `${artifact}${suffix}`);
+    f.settle(`${artifact}.deps`);
+  }
+  // Makes every run start the adapter, then publish and evict at once.
+  writeFileSync(resolve(f.sdk, "machine-types.h"), "#define MACHINE_INT int\nint machine_extra(void);\n");
+  f.settle(resolve(f.sdk, "machine-types.h"), resolve(machineForeign, ".evicted"), resolve(projectForeign, ".evicted"));
+  mkdirSync(f.barrier);
+  const results = await Promise.all(sources.map((source) => new Promise<{ status: number | null; stderr: string }>((done) => {
+    const child = spawn(f.localDriver, ["check", source], { env: f.environment });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (status) => done({ status, stderr }));
+  })));
+  for (const result of results) assert.equal(result.status, 0, result.stderr);
+  rmSync(f.barrier, { recursive: true });
+  // One whole entry and each source's artifact are left, and still current.
+  assert.deepEqual(f.entryFiles(), machineEntryFiles);
+  assert.equal(readdirSync(projectForeign).filter((name) => name.endsWith(".zfdcl")).length, sources.length);
+  const launches = f.launches();
+  assert.ok(launches >= 3, `${launches}`);
+  f.runCheck(project, launches);
+  f.runCheck(f.project("after", "native.machine_extra()"), launches);
 }, 300_000);
 
 // Members of C enums with no typedef, such as Carbon's key codes, are typed
