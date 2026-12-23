@@ -4797,6 +4797,46 @@ filesystems. Atomic replacement prevents a partial-file observer; callers that
 need persistence across abrupt power loss still require a future explicit
 durability/synchronization API.
 
+`fs.list`, `fs.delete`, and `fs.deleteTree` list a directory and remove files
+(native compiler only):
+
+```z
+import console from "std/console";
+import fs from "std/fs";
+
+function clean(in directory: String): void throws String {
+  const names = try fs.list(directory); // ["a.txt", "drafts", "z.txt"]
+  for (const name of names) {
+    const path = `${directory}/${name}`;
+    if (!fs.isDirectory(path)) console.log(path);
+  }
+  const existed = try fs.delete(`${directory}/a.txt`); // false if nothing was there
+  try fs.deleteTree(directory);
+}
+```
+
+`fs.list(path)` returns the names in one directory as an owned
+`Array<String>`: names rather than paths, hidden files included, `.` and `..`
+left out, and sorted by their bytes. It throws if the path is missing or is
+not a directory, or if a name is not valid UTF-8.
+
+`fs.delete(path)` removes one file or one empty directory, and throws if a
+directory still has contents. `fs.deleteTree(path)` removes a file, or a
+directory and everything in it. Both return whether anything was there, so
+deleting a path that may be missing needs no check first. Deletion is
+permanent; nothing moves to a trash folder. Links are never followed: a
+symbolic link is removed itself and what it points to is left alone, whether
+the path names the link or `fs.deleteTree` meets it inside the tree.
+
+`fs.deleteTree` refuses an empty path, a path that ends in `.` or `..`, and
+the root of a filesystem or drive, before it removes anything. If it fails
+partway it throws, and what it had already removed stays removed. An entry
+that another process removes meanwhile is not an error. It never enters a
+filesystem mounted inside the tree. It descends at most 512 levels and, except
+on Windows, keeps one file open for each, so a deeper tree fails. On Windows
+it works by path, so don't use it there on a tree that an untrusted process can
+change: a directory swapped for a link at the right moment would be followed.
+
 `process.args()` returns an owned `Array<String>` containing
 the arguments after the executable name. `process.run(program, arguments)`
 borrows a stored fixed array or `Array<String>` as a non-escaping
