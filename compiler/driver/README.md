@@ -91,8 +91,8 @@ is configured, the driver supplies its host platform, but never invents a minimu
 OS version. Deprecation warnings and remaining native availability composition
 are separate parity work; native subclass execution remains gated.
 Swift target preparation, broader foreign declaration records, cross-platform
-target selection, custom profiles, polished diagnostics, cache eviction, and
-the complete production command options remain with Stage 0
+target selection, custom profiles, polished diagnostics, build-cache eviction,
+and the complete production command options remain with Stage 0
 until equivalent native paths are proven. Versioned shared-library policy,
 Windows import-library publication, and header-only emission are not
 implemented yet. Project `emit` prints its selected complete translation unit
@@ -181,7 +181,10 @@ it receives no cleanup and cannot escape or become owned `Option` storage. C++,
 Objective-C, Swift, unions, callbacks, owner-tied borrowed provenance, and richer
 `.zd` facts remain with Stage 0 until their raw records and
 normalized FIIR cross together.
-Foreign-cache locking and cache eviction remain toolchain hardening.
+After a load that ran the adapter, at most once a day for each cache
+directory, the driver removes foreign artifacts whose recorded inputs changed;
+see [the Foreign Interface IR](../../docs/foreign-interface-ir.md).
+Foreign-cache locking remains toolchain hardening.
 
 `check` accepts an export-only entry module. `emit`, `build`, and `run` require
 `function main(): i32`; a present but incompatible `main` is rejected by every

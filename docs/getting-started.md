@@ -298,7 +298,8 @@ foreign evidence, and resolved library bytes are unchanged. Header contracts
 live in the project's `.z-cache/foreign`, and those that read nothing in the
 project but their `.zd` are shared through a machine-wide cache, `~/Library/Caches/z` on
 macOS and `$XDG_CACHE_HOME/z` or `~/.cache/z` elsewhere. Set `Z_CACHE_DIR` to
-move it, or to `off` to turn it off; see
+move it, or to `off` to turn it off. Contracts whose headers or toolchain
+changed are removed from both, at most once a day; see
 [the Foreign Interface IR](foreign-interface-ir.md).
 
 The native-frontend flag enables a deliberately narrow hybrid mode. Stage 0

@@ -247,7 +247,25 @@ include of a recorded input would find instead, such as `sys/types.h` or
 `Foundation/NSString.h`. Otherwise the adapter runs and its artifact is
 published: written to a new directory and renamed into place. An entry another
 run published first stays while it is current, and a stale one is replaced.
-Entries are never evicted; the directory can be deleted at any time.
+The directory can be deleted at any time.
+
+Both caches evict stale artifacts. After a load that started the
+adapter, and at most once a day for each cache directory, timed by its
+`.evicted` file, the driver removes:
+
+- machine-wide entries whose `.stamp` records a file that is gone or has
+  changed: the adapter, the selected `clang`, or a header. Directories an
+  interrupted run left behind, named `.staged-*` or `.stale-*`, go after an
+  hour.
+- project artifacts with such a stamp or with none, unless the adapter wrote
+  them within the last hour, since another run may still be producing them.
+- the adapter's `shared/*.json` copies whose key no artifact's `.meta` names.
+
+A stamp in a format the driver cannot parse is left alone, as is any file or
+directory the caches do not write. A failed removal never fails the command.
+Runs that start no adapter evict nothing, and neither does `z lsp`. On Windows
+only the `shared` copies are removed. Entries still current are kept however
+long ago they were used.
 
 Decoding untrusted declarations is still not equivalent to validated FIIR. The
 versioned stream projects only declaration categories this native tier can
@@ -395,7 +413,7 @@ selective and namespace calls without exposing producer records to lowering.
    frame storage;
 4. expand block/callback adapters with threading and callback-to-async
    synthesis;
-5. add cross-process locking and eviction to the implemented target-aware
+5. add cross-process locking to the implemented target-aware
    foreign artifact cache, then add richer records, callbacks, Objective-C
    declarations, interfaces, and protocols without
    weakening its fail-closed boundary;
