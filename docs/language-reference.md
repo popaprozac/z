@@ -1496,8 +1496,9 @@ An `internal constructor` is callable only from the exact manifest-defined
 package. A `private constructor` is callable only inside its declaring class,
 including a static factory. The class can still cross a public API as a named
 type; public metadata and external editor call surfaces omit an inaccessible
-constructor signature. Constructors remain class-only; value structs continue
-to use `Type(...)` construction.
+constructor signature. A class may declare several constructors when each is
+marked `overload`; see [Overloading](#overloading). Constructors remain
+class-only; value structs continue to use `Type(...)` construction.
 
 `trait` is a nominal behavior contract; a struct or
 class opts in with `implements`. Traits do not imply inheritance. A trait name
@@ -2486,9 +2487,10 @@ center(CenterOptions({ animate: true }));   // margin's default only
 
 ### Overloading
 
-Module functions may share a name when each is marked `overload` (native
-compiler only). The functions with one name form its overload set, and a call
-runs the member that best matches its arguments:
+Module functions, a type's methods, and a class's constructors may share a
+name when each is marked `overload` (native compiler only). The declarations
+with one name form its overload set, and a call runs the member that best
+matches its arguments:
 
 ```z
 export overload function describe(value: i32): String { ... }
@@ -2500,16 +2502,19 @@ describe("hi");     // describe(value: String)
 describe(3, 8);     // describe(value: i32, width: i32)
 ```
 
-`overload` is a keyword only directly before `function`, `async`, `inline`, or
-`cold`, after `export` or `internal`, so it remains an ordinary name
+`overload` is a keyword only in front of a declaration: after `export`,
+`private`, `internal`, or `public`, and before `override`, `static`, `inline`,
+`cold`, `async`, `function`, or `constructor`. It remains an ordinary name
 everywhere else. Every member needs it: a second `function describe` without
 it is the duplicate binding error `Z0603`, as is a function sharing its name
-with a constant, type, or import.
+with a constant, type, or import. A second method or constructor without it is
+a duplicate member error.
 
 Members must differ in parameter count or in at least one parameter type.
 These do not count, so members that differ only in them are `Z0603`:
 
-- passing modes (`x: i32` and `in x: i32`);
+- passing modes (`x: i32` and `in x: i32`) and receiver modes (`inout this`,
+  `move this`);
 - return types and effects (`async`, `throws`, `@thread(main)`);
 - the names of parameters or type parameters (`f<T>(x: T)` and `f<U>(y: U)`);
 - trailing parameters with defaults: `f(a: i32)` and `f(a: i32, b: i32 = 0)`
@@ -2619,15 +2624,63 @@ its own visibility, so an importer sees the exported members. A module cannot
 add members to an imported set: declaring a function with an imported
 overloaded name is `Z0603`.
 
+Methods, static methods, and constructors follow the same rules:
+
+```z
+class Celsius {
+  degrees: f64;
+
+  overload constructor(degrees: f64) { this.degrees = degrees; }
+  overload constructor(text: String) throws ParseError { ... }
+
+  overload function add(inout this, degrees: f64): void { ... }
+  overload function add(inout this, other: Celsius): void { ... }
+  private overload function add(inout this, raw: i32): void { ... }
+
+  overload static function parse(text: String): Celsius { ... }
+  overload static function parse(bytes: Array<u8>): Celsius { ... }
+}
+
+const room = new Celsius(21.5);    // constructor(degrees: f64)
+room.add(1.5);                     // add(degrees: f64)
+room.add(new Celsius(2.0));        // add(other: Celsius)
+const read = Celsius.parse("20");  // parse(text: String)
+```
+
+- `value.m()` chooses among instance methods and `Type.m()` among static
+  ones. The two never compete, so an instance and a static member may take the
+  same parameters. A field and a method cannot share a name.
+- Each member keeps its own visibility, and a call considers only the members
+  it can see. Outside `Celsius`, `room.add(3)` takes `add(degrees: f64)`.
+- Each constructor keeps its own `throws`; `new Celsius("20")` needs `try` or
+  `attempt`, and `new Celsius(21.5)` does not. A class that `extends` an
+  Objective-C class has one constructor.
+- Members are compared as the instance spells them. `Box<T>` may declare
+  `m(x: T)` and `m(x: i32)`, but both take `i32` on a `Box<i32>`, so
+  `box.m(1)` is `Z0803` there.
+- A set satisfies a trait's requirement through the member with the
+  requirement's exact signature, and a call through the trait, by a bound or a
+  trait value, runs that member. For an Objective-C protocol's method, the
+  member says so with `as "selector"`.
+
+A static method is a function value too, written `Type.m` without a call. An
+overloaded one takes its member by the expected type, as a function does:
+
+```z
+const parse: (text: String) => Celsius = Celsius.parse;
+```
+
+An instance method, a static method of a generic type, and a generic static
+method are not function values; call them in a closure.
+
 In emitted C, each member's name carries a suffix derived from its parameter
-types. Functions without `overload` keep their names. Members exported with
+types. Declarations without `overload` keep their names. Members exported with
 `@abi(c)` each need their own C name, as in `@abi(c, name: "describe_text")`;
 a single exported member may keep the Z name.
 
 Not supported:
 
-- `overload` on methods, static methods, constructors, and trait
-  requirements;
+- `overload` on a trait requirement;
 - an overloaded `main`, `z.json` `target.runtime.initialize`, or `.zbuild.json`
   adapter `export`.
 
