@@ -1786,10 +1786,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(run.stdout, "work failed\nran 1\nlabel refused\nlabel done\nnegative -3\ndoubled 8\n");
   }
   // A `try await` inside a larger expression runs ahead of its statement and
-  // propagates, in a block-bodied async closure as in a named async function:
-  // a template part (once an internal compiler error in the closure and Z0700
-  // in the function), an argument, an element, a field, an operand, and an
-  // attempted scope's `select`. Stage 0 refuses owned nested await results.
+  // propagates, in an async closure as in a named async function: a template
+  // part (once an internal compiler error in the closure and Z0700 in the
+  // function), an argument, an element, a field, an operand, and an attempted
+  // scope's `select`. A synchronous `try` may sit anywhere in the statement
+  // (once Z0700, or an internal compiler error in a closure). The statement's
+  // awaits run first, in source order, then the rest left to right; a
+  // synchronous function runs left to right as Stage 0 does (a nested `try`
+  // once ran first). An expression-bodied closure that awaits inside its body
+  // runs as `{ return <body>; }` (once an internal compiler error). One that
+  // runs at once destroys the owned parameter it does not move on (it once
+  // leaked it). Stage 0 refuses owned nested await results.
   const nestedTryProgram = resolve(directory, "nested-try-await");
   const nestedTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-nested-try-await.zs"), nestedTryProgram], {
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
@@ -1806,40 +1813,68 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, [
       "name1!", "failed", "name2?", "name3!", "failed", "name4:4 14 4 name4 9 -1 4 5", "failed",
-      "released note15", "note15/5", "released note5", "failed", "name6?", "scope failed", "",
+      "released note15", "note15/5", "released note5", "failed", "name6?", "scope failed",
+      "logged 1", "risky 2", "logged 3", "1 2 3", "logged 1", "risky -2", "failed",
+      "traced 2", "number 3", "traced 6", "logged 1", "logged 4", "risky 5", "1 2 3 4 5 6",
+      "traced 2", "number 3", "traced 6", "logged 1", "logged 4", "risky -5", "failed",
+      "traced 2", "number 3", "traced 6", "logged 1", "logged 4", "risky 5", "1 2 3 4 5 6",
+      "check true", "traced 7", "value 7", "check false", "failed",
+      "check true", "traced 7", "value 7", "check false", "failed",
+      "traced 8", "8!", "traced 9", "number 10", "value 19",
+      "person 11, long enough to be on the heap!", "person 12, long enough to be on the heap?",
+      "",
     ].join("\n"));
   }
-  // A `try await` after another await in its expression would run before
-  // it: a located error, in a closure as in a named function.
-  const tryAwaitOrder = resolve(directory, "try-await-order.zs");
-  const tryAwaitHead = [
+  // A `try await` before a value-producing scope would run after it, and a
+  // closure body the frame cannot run yet is refused as the same body is in a
+  // named function, as is one in generic code, which no frame lifts: located
+  // errors, never an internal compiler error.
+  const nestedTryLimit = resolve(directory, "nested-try-limit.zs");
+  const nestedTryHead = [
     "enum Problem { bad }",
     'async function name(): String throws Problem { return "Ada"; }',
-    "async function count(): i32 { return 1; }",
+    "async function one(): i32 { return 1; }",
+    "function measure(in text: String, count: i32): String { return copy text; }",
   ];
-  for (const [source, location] of [
+  for (const [source, location, message] of [
     [[
-      ...tryAwaitHead,
+      ...nestedTryHead,
       "async function greet(): String throws Problem {",
-      "  return `${await count()} ${try await name()}`;",
+      "  return measure(try await name(), async scope { select 1; });",
       "}",
       "async function main(): i32 { const greeting = attempt await greet(); return 0; }",
-    ], "5:30"],
+    ], "6:18", "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first"],
     [[
-      ...tryAwaitHead,
-      "async function run(work: async () => String throws Problem): void { const outcome = attempt await work(); }",
+      ...nestedTryHead,
+      "async function pick(flag: boolean): i32 {",
+      "  return flag ? await one() : 2;",
+      "}",
+      "async function main(): i32 { const value = await pick(true); return 0; }",
+    ], "5:7", 'suspending async function "pick" is not executable in the native compiler yet'],
+    [[
+      ...nestedTryHead,
+      "async function run(work: async () => i32): void { const value = await work(); }",
       "async function main(): i32 {",
-      "  await run(async move (): String throws Problem => {",
-      "    return `${await count()} ${try await name()}`;",
+      "  const flag = true;",
+      "  await run(async move (): i32 => {",
+      "    return flag ? await one() : 2;",
       "  });",
       "  return 0;",
       "}",
-    ], "7:32"],
+    ], "8:13", "suspending async closure is not executable in the native compiler yet"],
+    [[
+      ...nestedTryHead,
+      "async function run(work: async () => i32): void { const value = await work(); }",
+      "async function twice<T>(value: T): void {",
+      "  await run(async move () => (await one()) + 1);",
+      "}",
+      "async function main(): i32 { await twice<i32>(1); return 0; }",
+    ], "7:13", "a suspending async closure in generic code is not executable in the native compiler yet"],
   ] as const) {
-    writeFileSync(tryAwaitOrder, `${source.join("\n")}\n`);
-    const rejection = spawnSync(driver, ["run", tryAwaitOrder], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    writeFileSync(nestedTryLimit, `${source.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["run", nestedTryLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(rejection.status, 1, rejection.stderr);
-    assert.ok(rejection.stderr.includes(`${tryAwaitOrder}:${location}: error[Z0700]: a \`try await\` after another suspension in the same expression is not executable in the native compiler yet; bind the earlier value to a const first`), rejection.stderr);
+    assert.ok(rejection.stderr.includes(`${nestedTryLimit}:${location}: error[Z0700]: ${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
   // A block-bodied async closure in a local with a written type: uses of the
