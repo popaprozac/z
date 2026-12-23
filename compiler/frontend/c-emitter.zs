@@ -20380,8 +20380,14 @@ function appendTaskScopeRuntime(
   // Releasing captures can drop the scope, which cancels this job: clear the
   // slot first so that cancellation does not reach a destroyed child.
   output.append("static void z_stage1_task_scope_release_invocation(Z_AsyncInvocation *invocation) {\n  if (invocation == NULL || invocation->task == NULL) return;\n  const Z_AsyncInvocation released = *invocation;\n  *invocation = (Z_AsyncInvocation){};\n  if (released.destroy != NULL) released.destroy(released.task);\n  if (released.release_context != NULL) released.release_context(released.callable_context);\n}\n\n");
-  output.append("static void z_stage1_task_scope_discard_jobs(Z_TaskScope *scope) {\n  Z_TaskScopeJob *job = scope->jobs;\n  scope->jobs = NULL;\n  while (job != NULL) {\n    Z_TaskScopeJob *next = job->scope_next;\n    if (job->child.task != NULL) abort();\n    free(job);\n    job = next;\n  }\n}\n\n");
-  output.append("static void z_stage1_task_scope_release_ref(Z_TaskScope *scope) {\n  if (__atomic_fetch_sub(&scope->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  if (scope->pending != 0 || scope->external_head != NULL) abort();\n  z_stage1_task_scope_discard_jobs(scope);\n");
+  // A job is freed by whoever lets go of it last: its retire hook, or the
+  // last thread that pinned it. A pinned job stays listed, so a pinner can
+  // still step to its successor.
+  output.append("static bool z_stage1_task_scope_unlink_retired(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n  if (!job->retired || job->pins != 0) return false;\n  if (job->scope_prev != NULL) job->scope_prev->scope_next = job->scope_next;\n  else scope->jobs = job->scope_next;\n  if (job->scope_next != NULL) job->scope_next->scope_prev = job->scope_prev;\n  return true;\n}\n\n");
+  output.append("static void z_stage1_task_scope_unpin(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n  z_stage1_task_scope_lock(scope);\n  job->pins -= 1;\n  const bool unlinked = z_stage1_task_scope_unlink_retired(scope, job);\n  z_stage1_task_scope_unlock(scope);\n  if (unlinked) free(job);\n}\n\n");
+  // A listed job's control, and every pinner, hold a reference: the last one
+  // finds the list empty.
+  output.append("static void z_stage1_task_scope_release_ref(Z_TaskScope *scope) {\n  if (__atomic_fetch_sub(&scope->refcount, 1, __ATOMIC_ACQ_REL) != 1) return;\n  if (scope->pending != 0 || scope->external_head != NULL || scope->jobs != NULL) abort();\n");
   if (usesExternalCompletion) {
     output.append("  if (scope->executor == &scope->local_executor) z_stage1_async_executor_destroy_external(scope->executor);\n");
   }
@@ -20414,8 +20420,9 @@ function appendTaskScopeRuntime(
   // A job's run on main has no scope: it reports through its hop.
   if (usesHop) output.append("  if (scope == NULL) return;\n");
   output.append("  Z_TaskControl *control = job->control;\n  z_stage1_task_scope_lock(scope);\n  if (scope->pending == 0) abort();\n  scope->pending -= 1;\n  if (control != NULL) control->job = NULL;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_wake_joiners(scope);\n}\n\n");
-  // The job's control holds the scope's memory, and the scope holds the job.
-  output.append("static void z_stage1_task_scope_job_retire(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  Z_TaskControl *control = job->control;\n  job->control = NULL;\n  Z_TaskControl_release(control);\n}\n\n");
+  // Nothing reads a finished job, so it is freed here unless another thread
+  // pins it. Its control holds the scope's memory, so that goes last.
+  output.append("static void z_stage1_task_scope_job_retire(Z_AsyncTask *task) {\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)task;\n  Z_TaskScope *scope = job->scope;\n  Z_TaskControl *control = job->control;\n  job->control = NULL;\n  z_stage1_task_scope_lock(scope);\n  job->retired = true;\n  const bool unlinked = z_stage1_task_scope_unlink_retired(scope, job);\n  z_stage1_task_scope_unlock(scope);\n  if (unlinked) free(job);\n  Z_TaskControl_release(control);\n}\n\n");
   if (usesHop) {
     // A job's work is placed on thread.main. Polled off main, it runs there
     // as a second job without a scope, awaited through a hop, so the job and
@@ -20452,11 +20459,18 @@ function appendTaskScopeRuntime(
     output.append("  if (scope->executor == z_stage1_main_executor) {\n    if (!z_stage1_async_is_main_thread()) z_stage1_task_scope_post_external(scope);\n    else if (z_stage1_main_executor_polls != 0) z_stage1_task_scope_drain_external(scope);\n    else z_stage1_task_scope_perform(scope);\n    return;\n  }\n");
   }
   output.append("#if defined(__APPLE__)\n  if (pthread_main_np() != 0) z_stage1_task_scope_perform(scope);\n  else dispatch_async_f(dispatch_get_main_queue(), z_stage1_task_scope_retain_ref(scope), z_stage1_task_scope_dispatch_perform);\n#else\n  z_stage1_task_scope_perform(scope);\n#endif\n}\n\n");
-  output.append("static Z_TaskControl *z_stage1_task_scope_spawn_job(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void (*call)(void *), void *context, void (*release)(void *)) {\n  if (scope == NULL || (start == NULL) == (call == NULL)) abort();\n  Z_TaskControl *control = z_stage1_task_control_new(true);\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)calloc(1, sizeof(*job));\n  if (job == NULL) abort();\n  job->task.poll = z_stage1_task_scope_job_poll;\n  job->task.request_cancel = z_stage1_task_scope_job_cancel;\n  job->task.retire = z_stage1_task_scope_job_retire;\n  job->task.executor = scope->executor;\n  job->start = start;\n  job->call = call;\n  job->context = context;\n  job->release = release;\n  job->scope = scope;\n  z_stage1_task_scope_lock(scope);\n  if (scope->closing) {\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_release_callable(job);\n    free(job);\n    control->accepted = false;\n    return control;\n  }\n  control->scope = z_stage1_task_scope_retain_ref(scope);\n  control->job = job;\n  job->control = Z_TaskControl_retain(control);\n  job->scope_next = scope->jobs;\n  scope->jobs = job;\n  if (scope->external_tail == NULL) scope->external_head = job;\n  else scope->external_tail->external_next = job;\n  scope->external_tail = job;\n  scope->pending += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_schedule_perform(scope);\n  return control;\n}\n\n");
+  output.append("static Z_TaskControl *z_stage1_task_scope_spawn_job(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void (*call)(void *), void *context, void (*release)(void *)) {\n  if (scope == NULL || (start == NULL) == (call == NULL)) abort();\n  Z_TaskControl *control = z_stage1_task_control_new(true);\n  Z_TaskScopeJob *job = (Z_TaskScopeJob *)calloc(1, sizeof(*job));\n  if (job == NULL) abort();\n  job->task.poll = z_stage1_task_scope_job_poll;\n  job->task.request_cancel = z_stage1_task_scope_job_cancel;\n  job->task.retire = z_stage1_task_scope_job_retire;\n  job->task.executor = scope->executor;\n  job->start = start;\n  job->call = call;\n  job->context = context;\n  job->release = release;\n  job->scope = scope;\n  z_stage1_task_scope_lock(scope);\n  if (scope->closing) {\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_release_callable(job);\n    free(job);\n    control->accepted = false;\n    return control;\n  }\n  control->scope = z_stage1_task_scope_retain_ref(scope);\n  control->job = job;\n  job->control = Z_TaskControl_retain(control);\n  job->scope_next = scope->jobs;\n  if (scope->jobs != NULL) scope->jobs->scope_prev = job;\n  scope->jobs = job;\n  if (scope->external_tail == NULL) scope->external_head = job;\n  else scope->external_tail->external_next = job;\n  scope->external_tail = job;\n  scope->pending += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_schedule_perform(scope);\n  return control;\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn_async(Z_TaskScope *scope, Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, start, NULL, context, release);\n}\n\n");
   output.append("static __attribute__((unused)) Z_TaskControl *z_stage1_task_scope_spawn(Z_TaskScope *scope, void (*call)(void *), void *context, void (*release)(void *)) {\n  return z_stage1_task_scope_spawn_job(scope, NULL, call, context, release);\n}\n\n");
-  output.append("static __attribute__((unused)) bool z_stage1_task_control_request_cancel(Z_TaskControl *control) {\n  if (control == NULL || !control->accepted || control->scope == NULL) return false;\n  Z_TaskScope *scope = control->scope;\n  z_stage1_task_scope_lock(scope);\n  if (control->cancellation_requested || control->job == NULL) {\n    z_stage1_task_scope_unlock(scope);\n    return false;\n  }\n  control->cancellation_requested = true;\n  Z_TaskScopeJob *job = control->job;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_async_request_cancel(&job->task);\n  z_stage1_task_scope_schedule_perform(scope);\n  return true;\n}\n\n");
-  output.append("static __attribute__((unused)) void z_stage1_task_scope_join(Z_TaskScope *scope, bool cancel) {\n  if (scope == NULL) abort();\n  z_stage1_task_scope_lock(scope);\n  scope->closing = true;\n  if (cancel) scope->cancelling = true;\n  if (cancel) {\n    for (Z_TaskScopeJob *job = scope->jobs; job != NULL; job = job->scope_next) z_stage1_async_request_cancel(&job->task);\n  }\n  z_stage1_task_scope_unlock(scope);\n  for (;;) {\n    z_stage1_task_scope_drain_external(scope);\n    z_stage1_task_scope_lock(scope);\n    const size_t pending = scope->pending;\n    z_stage1_task_scope_unlock(scope);\n    if (pending == 0) break;\n    if (!z_stage1_async_drive_one(scope->executor)) abort();\n  }\n  z_stage1_task_scope_discard_jobs(scope);\n}\n\n");
+  output.append("static void z_stage1_task_scope_cancel_job(Z_TaskScope *scope, Z_TaskScopeJob *job) {\n  (void)scope;\n  z_stage1_async_request_cancel(&job->task);\n}\n\n");
+  // No lock is held across a cancel, which may reach this scope again: each
+  // job is pinned while it is cancelled, and stays listed, so its successor
+  // is still listed when the walk steps to it.
+  output.append("static void z_stage1_task_scope_cancel_jobs(Z_TaskScope *scope) {\n  z_stage1_task_scope_lock(scope);\n  Z_TaskScopeJob *job = scope->jobs;\n  if (job != NULL) job->pins += 1;\n  z_stage1_task_scope_unlock(scope);\n  while (job != NULL) {\n    z_stage1_task_scope_cancel_job(scope, job);\n    z_stage1_task_scope_lock(scope);\n    Z_TaskScopeJob *next = job->scope_next;\n    if (next != NULL) next->pins += 1;\n    z_stage1_task_scope_unlock(scope);\n    z_stage1_task_scope_unpin(scope, job);\n    job = next;\n  }\n}\n\n");
+  // The job may finish and retire while its cancellation is forwarded; the
+  // pin keeps it allocated until then.
+  output.append("static __attribute__((unused)) bool z_stage1_task_control_request_cancel(Z_TaskControl *control) {\n  if (control == NULL || !control->accepted || control->scope == NULL) return false;\n  Z_TaskScope *scope = control->scope;\n  z_stage1_task_scope_lock(scope);\n  if (control->cancellation_requested || control->job == NULL) {\n    z_stage1_task_scope_unlock(scope);\n    return false;\n  }\n  control->cancellation_requested = true;\n  Z_TaskScopeJob *job = control->job;\n  job->pins += 1;\n  z_stage1_task_scope_unlock(scope);\n  z_stage1_task_scope_cancel_job(scope, job);\n  z_stage1_task_scope_unpin(scope, job);\n  z_stage1_task_scope_schedule_perform(scope);\n  return true;\n}\n\n");
+  output.append("static __attribute__((unused)) void z_stage1_task_scope_join(Z_TaskScope *scope, bool cancel) {\n  if (scope == NULL) abort();\n  z_stage1_task_scope_lock(scope);\n  scope->closing = true;\n  if (cancel) scope->cancelling = true;\n  z_stage1_task_scope_unlock(scope);\n  if (cancel) z_stage1_task_scope_cancel_jobs(scope);\n  for (;;) {\n    z_stage1_task_scope_drain_external(scope);\n    z_stage1_task_scope_lock(scope);\n    const size_t pending = scope->pending;\n    z_stage1_task_scope_unlock(scope);\n    if (pending == 0) break;\n    if (!z_stage1_async_drive_one(scope->executor)) abort();\n  }\n}\n\n");
   output.append(taskScopeJoinRuntime());
   // Dropping a scope is cancelling and joining it. Only its own thread, outside
   // the scope's own work, can wait for the jobs; from a job of the scope or
@@ -29568,6 +29582,8 @@ function appendTypeDefinitions(
     output.append("#if defined(_WIN32)\n  CRITICAL_SECTION mutex;\n#else\n  pthread_mutex_t mutex;\n#endif\n");
     output.append("  bool closing;\n  bool cancelling;\n  bool outside_task;\n  size_t pending;\n");
     output.append("  Z_TaskScopeJoin *join_waiters;\n");
+    // `jobs` lists the jobs not yet retired, and retired ones another thread
+    // still pins: a finished job's memory goes with it, not with the scope.
     output.append("  Z_TaskScopeJob *jobs;\n  Z_TaskScopeJob *external_head;\n  Z_TaskScopeJob *external_tail;\n");
     output.append("};\n");
     output.append("struct Z_TaskControl {\n");
@@ -29578,7 +29594,9 @@ function appendTypeDefinitions(
     output.append("  Z_AsyncTask task;\n  Z_AsyncInvocation child;\n");
     output.append("  Z_AsyncInvocation (*start)(void *, Z_AsyncExecutor *);\n  void (*call)(void *);\n  void *context;\n  void (*release)(void *);\n");
     output.append("  Z_TaskScope *scope;\n  Z_TaskControl *control;\n");
-    output.append("  Z_TaskScopeJob *scope_next;\n  Z_TaskScopeJob *external_next;\n");
+    // The list links, `pins`, and `retired` change only under the scope's lock.
+    output.append("  Z_TaskScopeJob *scope_next;\n  Z_TaskScopeJob *scope_prev;\n  Z_TaskScopeJob *external_next;\n");
+    output.append("  size_t pins;\n  bool retired;\n");
     output.append("  uint8_t state;\n};\n\n");
     output.append("static void Z_TaskScope_deinit(Z_TaskScope **scope);\n");
     output.append("static void z_stage1_task_scope_wake_joiners(Z_TaskScope *scope);\n");
