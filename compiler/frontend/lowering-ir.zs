@@ -31347,7 +31347,7 @@ function appendSpilledOperand(
     if (statements[existing].name == bindingName) return;
   }
   // The checker records an operand's type under its own key when the
-  // expression holds a match value (operandTypeKey).
+  // expression holds a match value or a nested `try` (operandTypeKey).
   const checked = evidenceResolutionAt(evidence, operandTypeKey(tree.nodes[tree.root].offset, operand));
   let typeName = "";
   if (checked < evidence.expressionResolutions.length) {
