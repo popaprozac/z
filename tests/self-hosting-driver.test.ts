@@ -3149,6 +3149,16 @@ test("resolves a dependency two levels up from the working directory through the
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
   const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  // A move of one local leaves another scope's local of the same name to its own cleanup.
+  const repeatedRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-repeated-local-cleanup.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(repeatedRun.status, 0, repeatedRun.stderr);
+  assert.equal(repeatedRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "box 1", "released 1", "took box 2", "released 2",
+    "box 3 box 4", "released 4", "released 3", "took box 5", "released 5", "box 6", "released 6",
+    "took box 8", "released 8", "box 7", "released 7", "",
+  ].join("\n"));
   // `copy` of a class reference, an Option of one, a Weak, a function value,
   // or a sending channel endpoint shares it, as assignment does, alone or
   // inside a struct, Array, or generic T: Stage 0 rejects these copies.
@@ -10581,6 +10591,32 @@ test("runs `await f()` of a `@thread(main)` function on thread.main natively", (
     "@thread(main)\nfunction main(): i32 {\n  const value = @thread(main) 3;\n  return value;\n}\n",
     /`@thread` in an expression applies to a closure: `@thread\(main\) \(\) => \{ \.\.\. \}`/,
   );
+}, 300_000);
+
+test("keeps a shared value a worker captured alive after the worker natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "worker-shared-captures-project");
+  mkdirSync(project, { recursive: true });
+  const program = resolve(project, "main.zs");
+  writeFileSync(program, readFileSync(resolve(projectRoot, "tests/fixtures/native-worker-shared-captures.zs"), "utf8"));
+  const binary = resolve(project, "main");
+  const build = spawnSync(driver, ["build", program, binary], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  // Freed memory often still holds the value, so only the sanitizer is sure to see a use of it.
+  const sanitized = `${binary}-sanitized`;
+  const sanitizedBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", `${binary}.c`,
+    "-o", sanitized, ...(process.platform === "darwin" ? ["-framework", "CoreFoundation"] : ["-pthread"]),
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+  for (const executable of [binary, sanitized]) {
+    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr || String(run.signal));
+    assert.equal(run.stdout, [
+      "sync 10 11 21", "async 2 5 4", "accepted true", "cancelled true true false",
+      "released 1", "worker 3", "released 2", "lock 7", "mutex true 117", "",
+    ].join("\n"));
+  }
 }, 300_000);
 
 test("hops from a worker spawned inside a closure scheduled on thread.main natively", () => {

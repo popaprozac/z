@@ -4161,6 +4161,12 @@ function loweredTypeForIdentity(
       });
     }
   }
+  if (stringStartsWith(identity, "Mutex_")) {
+    const mutexNames = programMutexTypeNames(program);
+    for (const mutexName of mutexNames) {
+      if (mutexName == identity) return LoweredType({ kind: LoweredTypeKind.mutexType, name: copy identity });
+    }
+  }
   if (
     identity.byteLength > 5
     && identity.copyBytes(identity.byteLength - 5, identity.byteLength)
