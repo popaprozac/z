@@ -914,6 +914,7 @@ function foreignArgumentPlan(
       thread,
       adapter,
       literal: parameter.literal.copyBytes(0, parameter.literal.byteLength),
+      cxxType: copy parameter.cxxType,
     }));
     nativeIndex = nativeIndex + 1;
   }
@@ -1213,6 +1214,10 @@ function cxxMethodSignatures(
     const contract = cxxMemberFunctionContract(type, member);
     let signature = foreignFunctionSignature(contract, contracts, indices, namespace);
     signature.executorAffinity = member.executorAffinity.copyBytes(0, member.executorAffinity.byteLength);
+    let cppArgumentTypes = Array<String>();
+    for (const parameter of member.parameters) {
+      cppArgumentTypes.push(copy parameter.cxxType);
+    }
     methods.push(ModuleMethodSignature({
       name: member.name.copyBytes(0, member.name.byteLength),
       staticMethod: false,
@@ -1220,6 +1225,7 @@ function cxxMethodSignatures(
       receiverMode: member.receiverAccess.copyBytes(0, member.receiverAccess.byteLength),
       signature,
       cppNativeName: member.nativeName.copyBytes(0, member.nativeName.byteLength),
+      cppArgumentTypes,
       cppOverloaded: member.overloaded,
     }));
   }

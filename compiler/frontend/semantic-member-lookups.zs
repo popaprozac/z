@@ -150,6 +150,7 @@ export struct NativeMethodCallShape {
   objectiveCAsyncResultParameter: Option<usize> = Option<usize>.none;
   objectiveCAsyncErrorParameter: Option<usize> = Option<usize>.none;
   cppNativeName: String = "";
+  cppArgumentTypes: Array<String> = Array<String>();
 }
 
 function objcSelectorLabelAt(in selector: String, target: usize): String {
@@ -927,6 +928,7 @@ function methodShapeAt(
     objectiveCAsyncErrorParameter:
       method.objectiveCAsyncErrorParameter,
     cppNativeName: method.cppNativeName.copyBytes(0, method.cppNativeName.byteLength),
+    cppArgumentTypes: copy method.cppArgumentTypes,
   });
 }
 
@@ -1142,6 +1144,7 @@ export function cxxMethodCallShape(
               objectiveCParameterNativeTypes: Array<String>(),
               objectiveCParameterProtocols: Array<ModuleObjCParameterProtocolSignature>(),
               cppNativeName: method.cppNativeName.copyBytes(0, method.cppNativeName.byteLength),
+              cppArgumentTypes: copy method.cppArgumentTypes,
             });
             return Option<NativeMethodCallShape>.some(move shape);
           }

@@ -331,6 +331,8 @@ export type ForeignParameter = {
   readonly literal?: string;
   /** Exact C ABI type required for a projected variadic argument. */
   readonly abiCast?: string;
+  /** A C++ member parameter's native type with every typedef resolved. */
+  readonly resolvedNativeType?: string;
 };
 
 export type ForeignCallbackType = {

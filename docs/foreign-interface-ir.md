@@ -166,14 +166,14 @@ Z sema and native backends
 The first adapter seam is now executable. The real Clang header producer can
 frame functions, scalar typedefs, nominal enum types, typed native constants,
 record layouts/fields, and the first Objective-C declaration graph as a
-versioned `ZFDCL` raw-declaration stream. Version 18 carries scalar
+versioned `ZFDCL` raw-declaration stream. Version 19 carries scalar
 alias/underlying identity, enum identity/underlying type and flag-enum status,
 constant identity/type, record identity/layout, canonical C record identity
 across typedef aliases, field order/types, function names, namespaces,
 overloads, native type
 spellings, parameters (each also spelled with its typedefs resolved when that
-differs, and a function-pointer parameter's whole signature resolved), source
-locations, executor affinity, availability,
+differs, and a function-pointer parameter's whole signature or a C++ member
+parameter's type resolved), source locations, executor affinity, availability,
 Objective-C interfaces, protocols, inherited protocol names, methods,
 method-parameter `id<Protocol>` qualifiers, async projection indices, and
 interface properties with getter/setter, ownership, protocol qualifiers,

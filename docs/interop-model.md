@@ -99,7 +99,9 @@ comparing one argument at a time, with two differences: the type the result
 must have doesn't count, as in C++, and a function with a fixed parameter count
 beats a variadic one. `Z0803` reports calls for which no candidate is viable or
 more than one best candidate remains, with a note for each; declaration order
-is never a tiebreaker.
+is never a tiebreaker. The generated call gives each integer argument the
+parameter's exact C++ type, so C++ runs the overload Z chose even where one Z
+type stands for several, as `i64` does for `long` and `long long`.
 
 Opaque C++ values can carry an adjacent lifecycle contract without repeating
 their native layout:

@@ -7371,13 +7371,14 @@ function requireInitializedNativeStorage(
 function recordCxxMethodCall(
   in tree: ExpressionTree,
   callIndex: usize,
-  in name: String,
+  in method: NativeMethodCallShape,
   inout evidence: ModuleSemanticEvidence
 ): void {
   let resolution: usize = 0;
   while (resolution < evidence.callResolutions.length) {
     if (evidence.callResolutions[resolution].offset == tree.nodes[callIndex].offset) {
-      evidence.callResolutions[resolution].cppMethodName = copy name;
+      evidence.callResolutions[resolution].cppMethodName = copy method.cppNativeName;
+      evidence.callResolutions[resolution].cppArgumentTypes = copy method.cppArgumentTypes;
     }
     resolution = resolution + 1;
   }
@@ -8484,7 +8485,7 @@ function inferCxxOverloadedMethodCall(
     `${ownerType}.${methodName}`, callable, Array<NativeValueBinding>(),
     method.ownerModuleIndex, method.ownerSymbolIndex, "method", inout evidence
   );
-  recordCxxMethodCall(tree, callIndex, method.cppNativeName, inout evidence);
+  recordCxxMethodCall(tree, callIndex, method, inout evidence);
   if (receiverAccess == "move") {
     try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType, true,
       inout bindings);
@@ -17856,7 +17857,7 @@ function inferExpressionNodeKind(
               evidence
             );
             if (method.cppNativeName.byteLength > 0) {
-              recordCxxMethodCall(tree, index, method.cppNativeName, inout evidence);
+              recordCxxMethodCall(tree, index, method, inout evidence);
             }
             if (method.objectiveCSelector.byteLength > 0) {
               recordResolvedObjCCallFacts(

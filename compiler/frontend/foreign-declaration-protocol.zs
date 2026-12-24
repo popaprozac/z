@@ -101,7 +101,8 @@ export struct RawForeignParameter {
   name: Option<String>;
   nativeType: String;
   canonicalNativeType: Option<String>;
-  // A function-pointer parameter's signature with each typedef resolved.
+  // With each typedef resolved: a function-pointer parameter's signature, or
+  // a C++ member parameter's type.
   resolvedNativeType: Option<String> = Option<String>.none;
 }
 
@@ -840,6 +841,7 @@ function appendCxxMemberParameter(
   const name = try readOptionalText(inout cursor);
   const nativeType = try readText(inout cursor);
   const canonicalNativeType = try readOptionalText(inout cursor);
+  const resolvedNativeType = Option.some(try readText(inout cursor));
   module.cxxMemberParameters.push(RawForeignParameter({
     functionIndex: typeIndex,
     overloadIndex: memberIndex,
@@ -847,6 +849,7 @@ function appendCxxMemberParameter(
     name,
     nativeType,
     canonicalNativeType,
+    resolvedNativeType,
   }));
   try endRecord(inout cursor);
 }
@@ -1599,7 +1602,7 @@ export function decodeRawForeignDeclarations(
   try expectLiteral(inout cursor, "ZFDCL");
   let module = emptyRawForeignModule();
   module.version = try readHexUsize(inout cursor);
-  if (module.version != 18) {
+  if (module.version != 19) {
     throw `unsupported foreign declaration stream version ${module.version}`;
   }
   try endRecord(inout cursor);

@@ -1616,6 +1616,7 @@ function collectCxxValueCallables(
           return {
             name: parameter.name ?? null,
             type: mapForeignType(spelling, undefined, "parameter", new Map(), namedTypes, canonical),
+            resolvedNativeType: canonical ?? spelling,
           };
         });
         if (returnType.kind !== "unsupported" && !parameters.some((parameter) => parameter.type.kind === "unsupported")) {
@@ -1663,6 +1664,7 @@ function collectCxxValueCallables(
       return {
         name: parameter.name ?? null,
         type: mapForeignType(spelling, undefined, "parameter", new Map(), namedTypes, canonical),
+        resolvedNativeType: canonical ?? spelling,
       };
     });
     if (returnType.kind === "unsupported" || parameters.some((parameter) => parameter.type.kind === "unsupported")) continue;

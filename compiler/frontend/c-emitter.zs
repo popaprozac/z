@@ -6881,6 +6881,15 @@ function appendExpression(
     }
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.cxxIntegerArgument) {
+    if (declaration.expressions[index].children.length != 1) {
+      throw "native C emission received a malformed C++ integer argument";
+    }
+    output.append(`(${declaration.expressions[index].value})(`);
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append(")");
+    return;
+  }
   if (declaration.expressions[index].kind == LoweredExpressionKind.saturatingInteger) {
     if (declaration.expressions[index].children.length != 2 || declaration.expressions[index].labels.length != 1) {
       throw "native C emission received malformed saturating arithmetic";
@@ -34385,6 +34394,8 @@ function emitLoweredC(
         if (foreign.arguments[argumentIndex].kind == "fixed") {
           output.append(foreign.arguments[argumentIndex].value);
         } else {
+          const cxxType = view foreign.arguments[argumentIndex].cxxType;
+          if (cxxType.byteLength > 0) output.append(`(${cxxType})`);
           output.append("parameter_");
           output.append(`${foreign.arguments[argumentIndex].source}`);
         }

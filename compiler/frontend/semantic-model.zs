@@ -428,6 +428,8 @@ export struct ModuleCallResolution {
   objectiveCSelector: String = "";
   // A C++ value-type method call: the member called on the receiver.
   cppMethodName: String = "";
+  // The C++ integer type of each argument, or empty where Z's own is exact.
+  cppArgumentTypes: Array<String> = Array<String>();
   objectiveCReceiverNativeType: String = "";
   objectiveCNativeReturnType: String = "";
   objectiveCReceiverHandoff: boolean = false;
@@ -451,6 +453,8 @@ export struct ModuleForeignArgument {
   adapter: String = "";
   // The string argument that chooses this declaration of the function.
   literal: String = "";
+  // The C++ integer type the call gives this argument, when it must say so.
+  cxxType: String = "";
 }
 
 export enum ModuleSymbolKind {
@@ -610,6 +614,8 @@ export struct ModuleMethodSignature {
   objectiveCAsyncErrorParameter: Option<usize> = Option<usize>.none;
   // A C++ value-type method: the member called on the receiver, directly.
   cppNativeName: String = "";
+  // As ModuleCallResolution.cppArgumentTypes.
+  cppArgumentTypes: Array<String> = Array<String>();
   // Another C++ method shares this name; calls select by arguments.
   cppOverloaded: boolean = false;
 }
