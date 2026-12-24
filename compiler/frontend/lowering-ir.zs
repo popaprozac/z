@@ -559,6 +559,9 @@ export struct LoweredExpression {
   objectiveCOwnedPayload: boolean = false;
   // Builds a C++-payload enum: emitted as its `make_<case>` factory.
   cxxEnumFactory: boolean = false;
+  // A borrowed temporary holding a C++ value: constructed in place in raw
+  // storage, because its type may allow neither a default nor a move.
+  cxxStorage: boolean = false;
   objectiveCReceiverHandoff: boolean = false;
   objectiveCHandoffReturnType: String = "";
   objectiveCHandoffParameterTypes: Array<String> = Array<String>();
@@ -9377,12 +9380,21 @@ function markCxxEnumStorage(
     }
     assignmentFunction = assignmentFunction + 1;
   }
-  if (cxxEnumNames.length == 0) return;
+  let cxxHolders = copy cxxEnumNames;
+  for (const declaration of structs) {
+    if (loweredTypeHoldsCxx(cxxValueNames, structs, enums,
+      LoweredType({ kind: LoweredTypeKind.structType, name: copy declaration.name }), 0)) {
+      cxxHolders.push(copy declaration.name);
+    }
+  }
   let functionIndex: usize = 0;
   while (functionIndex < functions.length) {
     let expressionIndex: usize = 0;
     while (expressionIndex < functions[functionIndex].expressions.length) {
       const kind = functions[functionIndex].expressions[expressionIndex].kind;
+      if (kind == LoweredExpressionKind.borrowedTemporary
+        && containsString(cxxHolders, functions[functionIndex].expressions[expressionIndex].value)
+      ) functions[functionIndex].expressions[expressionIndex].cxxStorage = true;
       if (
         (kind == LoweredExpressionKind.enumValue || kind == LoweredExpressionKind.enumPayloadValue)
         && containsString(cxxEnumNames, functions[functionIndex].expressions[expressionIndex].value)

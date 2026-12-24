@@ -3502,11 +3502,11 @@ test("materializes populated Array temporaries for native call-scoped borrows", 
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z___z_Array_i32 _z_stage1_borrow_\d+ = Z___z_Array_i32_from/,
+    /Z___z_Array_i32 _z_stage1_borrow_\d+;/,
   );
   assert.match(
     emission.stdout,
-    /sum\(&\(_z_stage1_borrow_\d+\)\)/,
+    /sum\(&\(\(\*\((_z_stage1_borrow_\d+) = Z___z_Array_i32_from[^;]*, &\1\)\)\)\)/,
   );
   assert.match(
     emission.stdout,
