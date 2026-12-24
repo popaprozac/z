@@ -5535,29 +5535,11 @@ function appendConsoleCall(
 // The address of a borrowed value. A plain enum case is a C constant with no
 // storage, so it is held in a compound literal for the borrow. A string
 // literal borrows static storage: a compound literal is a temporary in C++.
-// `(held = open(3), held)`: a C handle or record made for one call, kept in the
-// statement's storage so it is released after.
-function appendForeignTemporary(
-  inout output: TextBuffer,
-  in declaration: LoweredFunction,
-  index: usize,
-  in prefix: String
-): void throws String {
-  output.append(`(_z_stage1_borrow_${index} = `);
-  try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
-  output.append(`, ${prefix}_z_stage1_borrow_${index})`);
-}
-
 function appendAddressOf(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   value: usize
 ): void throws String {
-  if (declaration.expressions[value].kind == LoweredExpressionKind.borrowedTemporary
-    && labelsContain(declaration.expressions[value].labels, "foreign")) {
-    try appendForeignTemporary(inout output, declaration, value, "&");
-    return;
-  }
   if (declaration.expressions[value].kind == LoweredExpressionKind.stringValue) {
     output.append("Z_STRING_LITERAL_ADDRESS(");
     appendCStringLiteral(inout output, declaration.expressions[value].value);
@@ -7206,11 +7188,20 @@ function appendExpression(
       output.append("}[0])");
       return;
     }
-    if (labelsContain(declaration.expressions[index].labels, "foreign")) {
-      try appendForeignTemporary(inout output, declaration, index, "");
+    if (declaration.expressions[index].children.length != 1) {
+      throw "native C emission received a malformed borrowed temporary";
+    }
+    // Made where it is used, so the statement keeps its written order. The
+    // storage is the statement's, which releases it afterward.
+    if (declaration.expressions[index].cxxStorage) {
+      output.append(`_z_stage1_borrow_${index}.make([&] { return `);
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+      output.append("; })");
       return;
     }
-    output.append(`_z_stage1_borrow_${index}`);
+    output.append(`(*(_z_stage1_borrow_${index} = `);
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append(`, &_z_stage1_borrow_${index}))`);
     return;
   }
   if (
@@ -8865,23 +8856,15 @@ function appendBorrowedTemporaryInitializers(
     throw "native C emission received a malformed borrowed temporary";
   }
   appendIndent(inout output, depth);
-  if (labelsContain(declaration.expressions[index].labels, "foreign")) {
-    // Made where the call uses it, so the statement keeps its order.
-    output.append(`${declaration.expressions[index].value} _z_stage1_borrow_${index};\n`);
+  if (declaration.expressions[index].cxxStorage) {
+    output.append(`Z_HeldCxx<Z_${declaration.expressions[index].value}> _z_stage1_borrow_${index};\n`);
     return;
   }
-  output.append("Z_");
+  // A header's type keeps the header's name.
+  if (!labelsContain(declaration.expressions[index].labels, "foreign")) output.append("Z_");
   output.append(declaration.expressions[index].value);
   output.append(labelsContain(declaration.expressions[index].labels, "class") ? " *" : " ");
-  output.append(`_z_stage1_borrow_${index}`);
-  output.append(" = ");
-  const initializer = declaration.expressions[index].children[0];
-  try appendExpression(
-    inout output,
-    declaration,
-    initializer
-  );
-  output.append(";\n");
+  output.append(`_z_stage1_borrow_${index};\n`);
 }
 
 function appendBorrowedTemporaryCleanups(
@@ -8919,6 +8902,7 @@ function appendBorrowedTemporaryCleanups(
       output.append("_deinit(&");
     }
     output.append(`_z_stage1_borrow_${index}`);
+    if (declaration.expressions[index].cxxStorage) output.append(".get()");
     output.append(");\n");
   }
   let child = declaration.expressions[index].children.length;
@@ -33564,6 +33548,8 @@ function emitLoweredC(
     // An async frame is calloc'd: a C++ value it holds is raw storage that
     // the frame constructs at initialization and destroys with the frame.
     output.append("template <typename T> struct Z_FrameCxx {\n  alignas(T) unsigned char storage[sizeof(T)];\n  bool constructed;\n  T &get() { return *std::launder(reinterpret_cast<T *>(storage)); }\n  template <typename U> void init(U &&value) {\n    reset();\n    ::new (static_cast<void *>(storage)) T(std::forward<U>(value));\n    constructed = true;\n  }\n  void reset() {\n    if (!constructed) return;\n    constructed = false;\n    std::destroy_at(&get());\n  }\n  // Takes a finished child's result: take_result constructs it in raw storage.\n  template <typename F, typename A> static T take(F take_result, A *task) {\n    Z_FrameCxx slot = {};\n    take_result(task, static_cast<void *>(slot.storage));\n    slot.constructed = true;\n    T value(std::move(slot.get()));\n    slot.reset();\n    return value;\n  }\n};\n");
+    // A value lent for one statement: made where it is used, destroyed with the scope.
+    output.append("template <typename T> struct Z_HeldCxx : Z_FrameCxx<T> {\n  Z_HeldCxx() { this->constructed = false; }\n  ~Z_HeldCxx() { this->reset(); }\n  template <typename F> T &make(F value) {\n    ::new (static_cast<void *>(this->storage)) T(value());\n    this->constructed = true;\n    return this->get();\n  }\n};\n");
     output.append("#endif\n");
   }
   if (usesObjectiveCDataCopy || usesObjectiveCDataBorrow) {

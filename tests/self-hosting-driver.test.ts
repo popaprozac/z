@@ -3724,6 +3724,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "3 4", "5 -1", "checked 7", "pens 7", "picked 1", "made 8", "pens 10",
     "child 2", "1 2 3 4", "ink 5", "pens 11 nodes 0 inks 2", "",
   ].join("\n"));
+  // A value made for a call runs in its own place among the arguments.
+  const argumentOrder = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-argument-order.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(argumentOrder.status, 0, argumentOrder.stderr);
+  assert.equal(argumentOrder.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "").replaceAll("\n", " "), [
+    "arguments 1 2 3 4 5 6 7 8 9 nested 1 2 3 4 members 1 2 3 4 5 6",
+    "operators 1 2 3 4 5 6 7 8 9 10 operators 142 throwing 1 2 3 async 1 2 3 ",
+  ].join(" "));
   // Whatever would store it, free it, or lend it to a Z function names one type.
   const lentRefused = resolve(directory, "foreign-lent-handles");
   cpSync(lentHandles, lentRefused, { recursive: true, filter: (path) => !path.includes(".z-cache") });
@@ -6180,6 +6189,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     // C++-payload enums elide a staged replacement move Stage 0 performs.
     ["examples/interop/cpp/cpp-move-only-enum.zs", /^enum answer=42, moves=[1-9][0-9]*, live=0\n$/],
     ["tests/fixtures/native-cpp-array-values.zs", /^len=1 copies=3 drops=5 live=1\n$/],
+    ["tests/fixtures/native-cpp-argument-order.zs", /^1\n2\n3\n4\n5\n6\n7\nlive=0 0\n$/],
     // C++ moves, C++-payload enums and trait checks only in class bodies.
     ["tests/fixtures/native-cpp-class-body-passes.zs", /^made 40 41 true false\ndeinit 50 51 false\nlive=0\n$/],
   ] as const) {

@@ -1642,7 +1642,8 @@ handle or record that the argument itself makes, as in
 `pen_width(pen_open(3))`, and its release runs after the call. A Z function
 needs such a value bound to a `const` first.
 
-The temporary is destroyed exactly once after the call, including when the call
+Arguments run left to right, and the temporary is made at its own place among
+them. It is destroyed exactly once after the call, including when the call
 throws. An operand that `&&`, `||`, or `?:` skips creates no temporary. This
 applies to function, method, and constructor calls and to calls through
 function values. A directly awaited call keeps the temporary in the task frame
