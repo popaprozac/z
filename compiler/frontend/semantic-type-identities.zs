@@ -1098,6 +1098,66 @@ export function equivalentTypes(
     == semanticTypeIdentity(modules, moduleIndex, right);
 }
 
+// How C may spell the pointer a handle is; empty for any other type. Its release
+// is left out: this says which C type it points to, not who frees it. With
+// `pointee`, also the pointer C takes for a struct whose fields the header
+// shows, unless the contract releases that struct.
+function foreignHandlePointers(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String,
+  pointee: boolean
+): Array<String> {
+  let spellings = Array<String>();
+  const transparent = transparentTypeName(modules, moduleIndex, name);
+  const location = match (typeSymbolLocation(modules, moduleIndex, transparent)) {
+    some(found) => found;
+    none => return spellings;
+  };
+  match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+    some(signature) => {
+      const shown = pointee && signature.foreignResourceRelease.byteLength == 0
+        && (signature.foreignKind == "record" || signature.foreignKind == "viewRecord");
+      if (shown) {
+        spellings.push(`${signature.foreignNativeName} *`);
+        spellings.push(`struct ${signature.foreignCanonicalNativeName} *`);
+      } else if (signature.foreignKind == "handle") {
+        spellings.push(copy signature.foreignNativeName);
+        if (signature.foreignCanonicalNativeName.byteLength > 0) {
+          spellings.push(copy signature.foreignCanonicalNativeName);
+        }
+      }
+    }
+    none => {}
+  }
+  return spellings;
+}
+
+// Whether a header function's `in` parameter takes `actual`, a handle another
+// import may free differently: the call neither keeps nor frees it, so only
+// the C type has to match. A nullable argument still needs a nullable
+// parameter.
+export function lendsForeignHandle(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in expected: String,
+  in actual: String
+): boolean {
+  const nullable = nullableTargetType(expected);
+  const parameter = nullable.byteLength > 0 ? copy nullable : copy expected;
+  const argument = stringStartsWith(actual, "view ")
+    ? actual.copyBytes(5, actual.byteLength) : copy actual;
+  const lent = foreignHandlePointers(modules, moduleIndex, argument, false);
+  if (lent.length == 0) return false;
+  const accepted = foreignHandlePointers(modules, moduleIndex, parameter, true);
+  for (const wanted of accepted) {
+    for (const spelling of lent) {
+      if (spelling == wanted) return true;
+    }
+  }
+  return false;
+}
+
 // The T of `Iterator<T>` from std/iteration, as `traitName` spells it, or ""
 // for any other trait.
 export function iteratorTraitElement(

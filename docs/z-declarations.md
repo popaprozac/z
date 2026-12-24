@@ -792,12 +792,27 @@ on raylib's `Texture` therefore governs signatures spelled `Texture2D` or
 that reach one C struct, enum, or handle name one type, so a value made through
 one import passes to the other's functions. A record resource or handle stays
 two types unless both contracts name the same `deinit`, `share`, and `sink`
-functions, so a handle that only one of them releases does not pass to the
-other. Resource types have
-no implicit ownership default, and an unclassified producer or parameter is
-withheld from checked Z. A producer return cannot simultaneously be a status
-projection and an `owned`/`borrowed` resource channel; status plus an owned
-`out` parameter remains the supported two-channel form.
+functions. In the native compiler a header function's `in` parameter still
+borrows a handle of either type for the call, since the call neither keeps nor
+frees it:
+
+```z
+import video from "SDL3/SDL_video.h";   // SDL_CreateWindow { deinit SDL_DestroyWindow; }
+import render from "SDL3/SDL_render.h"; // SDL_CreateRenderer(in window: _, ...)
+
+const window = video.SDL_CreateWindow("Z", 800, 450, 0);
+if (window == null) return 1;
+const renderer = render.SDL_CreateRenderer(window, null); // borrowed for the call
+```
+
+Storing it, returning it, or passing it to `move` or to a Z function still needs
+the one type that names its release. The borrow works the same when the header
+shows the struct's fields, as C's `FILE` does on macOS.
+
+Resource types have no implicit ownership default, and an unclassified producer
+or parameter is withheld from checked Z. A producer return cannot simultaneously
+be a status projection and an `owned`/`borrowed` resource channel; status plus
+an owned `out` parameter remains the supported two-channel form.
 
 Ownership remains a behavioral contract rather than a property inferred from
 layout. All-scalar records such as GPU texture IDs can be just as move-only as

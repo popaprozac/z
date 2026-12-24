@@ -21543,6 +21543,13 @@ function lowerExpressionNode(
           some(argumentType) => {
             if (stringStartsWith(argumentType, "view ")) {
               callLabels[argument - 1] = "view";
+            } else if (foreignTarget.byteLength > 0 && parameterTypes.length >= argument) {
+              // C takes a struct it shows by address, and a handle already is one.
+              const parameterType = try lowerModuleTypeName(program, importedTypes, parameterTypes[argument - 1]);
+              if (parameterType.kind == LoweredTypeKind.foreignStructType) {
+                const lentType = try lowerModuleTypeName(program, importedTypes, argumentType);
+                if (lentType.kind == LoweredTypeKind.foreignHandleType) callLabels[argument - 1] = "inValue";
+              }
             }
           }
           none => {}
@@ -21704,6 +21711,10 @@ function lowerExpressionNode(
           continue;
         }
         nativeChildren.push(children[nativeArgument.source + 1]);
+        if (callLabels.length > nativeArgument.source && callLabels[nativeArgument.source] == "inValue") {
+          nativeLabels.push("inValue");
+          continue;
+        }
         nativeLabels.push(nativeArgument.mode.copyBytes(
           0,
           nativeArgument.mode.byteLength

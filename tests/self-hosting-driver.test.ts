@@ -3705,6 +3705,38 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(releaseMismatchCheck.status, 1, releaseMismatchCheck.stderr);
   assert.ok(releaseMismatchCheck.stderr.includes(`${releaseMismatch}:8:25: error: expected b.ZRes, found a.ZRes`), releaseMismatchCheck.stderr);
+  // Three contracts on one opaque C type: two free it differently and one never
+  // does. A header function's `in` parameter borrows it from any of them, and
+  // each owner closes its own once.
+  const lentHandles = resolve(projectRoot, "tests/fixtures/foreign-lent-handles");
+  const lentHandleRun = spawnSync(driver, ["run", resolve(lentHandles, "main.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(lentHandleRun.status, 0, lentHandleRun.stderr);
+  assert.equal(lentHandleRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 21 5\ncanvas 4 4\nfound 7\nclosed 12 1\n");
+  // Whatever would store it, free it, or lend it to a Z function names one type.
+  const lentRefused = resolve(directory, "foreign-lent-handles");
+  cpSync(lentHandles, lentRefused, { recursive: true, filter: (path) => !path.includes(".z-cache") });
+  for (const [body, message] of [
+    ["  let items = Array<render.ZWindow>();\n  items.push(video.video_open(1));", "expected render.ZWindow, found video.ZWindow"],
+    ["  const window = video.video_open(1);\n  pipe.pipe_close(move window);", "expected pipe.ZWindow, found video.ZWindow"],
+    ["  const window: render.ZWindow = video.video_open(1);", "expected render.ZWindow, found video.ZWindow"],
+    ["  const look = (in window: pipe.ZWindow): void => {};\n  const window = video.video_open(1);\n  look(in window);", "expected pipe.ZWindow, found video.ZWindow"],
+    ["  const window = video.video_find(1);\n  render.render_width(in window);", "expected render.ZWindow, found video.ZWindow | null"],
+  ]) {
+    const source = resolve(lentRefused, "refused.zs");
+    writeFileSync(source, [
+      'import video from "./video.h";',
+      'import pipe from "./pipe.h";',
+      'import render from "./render.h";',
+      `function main(): i32 {\n${body}\n  return 0;\n}\n`,
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", source], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(refused.status, 1, body);
+    assert.ok(refused.stderr.includes(message!), refused.stderr);
+  }
   // Two that take a reference differently stay two as well, and two overloads
   // naming one C type through two imports are one overload written twice.
   for (const [file, message] of [

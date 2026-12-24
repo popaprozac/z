@@ -1,0 +1,7 @@
+declare module "pipe.h" {
+  export function pipe_open(width: _): _ {
+    deinit pipe_close;
+  }
+  export function pipe_width(in window: _): _;
+  export function pipe_close(move window: _): _;
+}

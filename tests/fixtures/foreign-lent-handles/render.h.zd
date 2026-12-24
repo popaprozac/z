@@ -1,0 +1,8 @@
+declare module "render.h" {
+  export function render_size(in canvas: _): _;
+  export function render_check(in canvas: _, size: _): void throws _ {
+    success 0;
+  }
+  export function render_width(in window: _): _;
+  export function render_width_or(in window: _ | null, other: _): _;
+}
