@@ -303,3 +303,10 @@ change lands, run `bun run test` and keep generated native code readable enough
 to inspect with `bun run z emit <file.zs | project-directory | z.json>`.
 
 Browse the categorized runnable index in [`examples/README.md`](examples/README.md).
+
+## License
+
+Copyright 2026 Zach Botterman. Z is licensed under the
+[Apache License 2.0 with LLVM Exceptions](LICENSE). The exception lets you ship
+programs built with Z without carrying Z's license or notices, although they
+contain Z's runtime code.
