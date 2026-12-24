@@ -93,9 +93,13 @@ This is a compile-time name binding. Calls still lower directly to
 
 Functions and named types follow the same rule: if two namespaces export the
 same leaf name, Z omits the short alias and requires the qualified path. Every
-overload retains its own full contract and source location. `Z0803` reports
-calls for which no candidate is viable or more than one best candidate remains;
-declaration order is never a tiebreaker.
+overload retains its own full contract and source location. A call chooses
+among them by the [rules for Z overloads](language-reference.md#overloading),
+comparing one argument at a time, with two differences: the type the result
+must have doesn't count, as in C++, and a function with a fixed parameter count
+beats a variadic one. `Z0803` reports calls for which no candidate is viable or
+more than one best candidate remains, with a note for each; declaration order
+is never a tiebreaker.
 
 Opaque C++ values can carry an adjacent lifecycle contract without repeating
 their native layout:

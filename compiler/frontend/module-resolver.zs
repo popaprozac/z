@@ -7486,6 +7486,7 @@ struct OverloadCandidate {
   ranks: Array<usize>;
   parameterTypes: Array<String>;
   generic: boolean;
+  variadic: boolean;
   usesDefaults: boolean;
 }
 
@@ -7558,6 +7559,7 @@ function overloadCandidateBeats(
     if (overloadBoundsSuperset(modules, moduleIndex, firstSignature, secondSignature)) return true;
     if (overloadBoundsSuperset(modules, moduleIndex, secondSignature, firstSignature)) return false;
   }
+  if (first.variadic != second.variadic) return !first.variadic;
   return !first.usesDefaults && second.usesDefaults;
 }
 
@@ -7693,7 +7695,9 @@ function selectOverloadMember(
     literals.push(literal);
     argumentTypes.push(argumentType);
   }
-  const expected = contextualExpectedType(bindings, tree, callIndex);
+  // C++ never chooses by the result.
+  const cxx = modules[members[0].moduleIndex].symbols[members[0].symbolIndex].foreignHeader.byteLength > 0;
+  const expected = cxx ? "" : contextualExpectedType(bindings, tree, callIndex);
   let candidates = Array<OverloadCandidate>();
   let notes = Array<ModuleResolveNote>();
   // When every member fails the same way, as when an argument is a moved
@@ -7751,6 +7755,7 @@ function selectOverloadMember(
             ranks,
             parameterTypes,
             generic: member.callable.typeParameters.length > 0,
+            variadic: member.callable.variadic,
             usesDefaults: argumentNodes.length < member.callable.parameterTypes.length,
           }));
           notes.push(overloadNote(modules, owner, member.line, member.column, display));
@@ -8507,9 +8512,9 @@ function requireCxxMutableReceiver(
   );
 }
 
-// C++ method overloads of one name and arity: check each candidate against a
-// copy of the call state and keep the unique best Stage 0 score. Returns none
-// when the owner has no such C++ method, leaving the caller's diagnostics.
+// The C++ method of one name and arity a call chooses, as an overload set of
+// Z methods does. Returns none when the owner has fewer than two, leaving the
+// caller's diagnostics.
 function selectCxxMethodOverload(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -8523,111 +8528,42 @@ function selectCxxMethodOverload(
   in ownerType: String,
   in methodName: String
 ): Option<NativeMethodCallShape> throws ModuleResolveError {
-  let best = Option<NativeMethodCallShape>.none;
-  let candidates: usize = 0;
-  let matched = false;
-  let tied = false;
-  let bestScore: usize = 0;
-  let ownerName = "";
-  let candidate: usize = 0;
+  let methods = Array<NativeMethodCallShape>();
   let searching = true;
   while (searching) {
     const shape = cxxMethodCallShape(
-      modules, moduleIndex, ownerType, methodName, argumentNodes.length, candidate
+      modules, moduleIndex, ownerType, methodName, argumentNodes.length, methods.length
     );
-    candidate = candidate + 1;
     match (shape) {
-      some(method) => {
-        candidates = candidates + 1;
-        ownerName = copy method.ownerName;
-        const callable = methodCallableSignature(method);
-        let trialBindings = copyValueBindings(bindings);
-        let trialEvidence = emptySemanticEvidence();
-        const outcome = attempt inferSignatureCallType(
-          module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
-          argumentNodes, inout trialBindings, "", "", method.name, callable,
-          Array<NativeValueBinding>(), method.ownerModuleIndex,
-          method.ownerSymbolIndex, "method", inout trialEvidence
-        );
-        let accepted = false;
-        match (outcome) {
-          success(_) => accepted = true;
-          failure(_) => {}
-        }
-        if (accepted) {
-          const score = foreignOverloadScore(
-            modules, moduleIndex, tree, argumentNodes, callable, trialBindings
-          );
-          if (!matched || score > bestScore) {
-            matched = true;
-            tied = false;
-            bestScore = score;
-            best = Option.some(move method);
-          } else if (score == bestScore) tied = true;
-        }
-      }
+      some(method) => methods.push(move method);
       none => searching = false;
     }
   }
-  if (candidates < 2) return Option<NativeMethodCallShape>.none;
+  if (methods.length < 2) return Option<NativeMethodCallShape>.none;
+  const ownerName = view methods[0].ownerName;
   const relative = ownerName.copyBytes(namespaceRootLength(ownerName), ownerName.byteLength);
-  if (!matched) throw codedModuleResolutionError(
-    ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-    `no overload of native method "${relative}.${methodName}" accepts these arguments`,
-    tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1
-  );
-  if (tied) throw codedModuleResolutionError(
-    ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-    `call to native method "${relative}.${methodName}" is ambiguous`,
-    tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1
-  );
-  return best;
-}
-
-// Stage 0's foreignOverloadScore: exact literal shapes and exactly typed
-// arguments outrank conversions, and fixed-arity overloads outrank variadic.
-function foreignOverloadScore(
-  in modules: Array<ResolvedModule>,
-  moduleIndex: usize,
-  in tree: ExpressionTree,
-  in argumentNodes: Array<usize>,
-  in signature: ModuleFunctionSignature,
-  in bindings: Array<NativeValueBinding>
-): usize {
-  let score: usize = signature.variadic ? 0 : 2;
-  let argument: usize = 0;
-  while (argument < argumentNodes.length && argument < signature.parameterTypes.length) {
-    const node = argumentNodes[argument];
-    const expected = transparentTypeName(modules, moduleIndex, signature.parameterTypes[argument]);
-    argument = argument + 1;
-    if (tree.nodes[node].kind == ExpressionKind.numberExpression && isNumericTypeName(expected)) {
-      const literal = view tree.nodes[node].value;
-      let floating = false;
-      let byte: usize = 0;
-      while (byte < literal.byteLength) {
-        const code = literal.byteAt(byte);
-        if (code == 46 || code == 101 || code == 69) floating = true;
-        byte = byte + 1;
-      }
-      if (!floating) {
-        score = score + (expected == "i32" ? 8 : isIntegerTypeName(expected) ? 5 : 1);
-      } else {
-        score = score + (expected == "f64" ? 8 : expected == "f32" ? 5 : 0);
-      }
-      continue;
-    }
-    // The trial check accepted this argument; only a known differing type
-    // (an accepted conversion) scores lower.
-    const actual = storagePathTypeName(modules, moduleIndex, tree, node, bindings);
-    if (actual.byteLength == 0 || transparentTypeName(modules, moduleIndex, actual) == expected) {
-      score = score + 8;
-    } else score = score + 1;
+  const name = `${relative}.${methodName}`;
+  let members = Array<OverloadMember>();
+  for (const method of methods) {
+    const owner = view modules[method.ownerModuleIndex].symbols[method.ownerSymbolIndex];
+    members.push(OverloadMember({
+      moduleIndex: method.ownerModuleIndex,
+      symbolIndex: method.ownerSymbolIndex,
+      line: owner.line,
+      column: owner.column,
+      display: overloadDisplay(name, method.signature),
+      callable: methodCallableSignature(method),
+      substitutions: Array<NativeValueBinding>(),
+    }));
   }
-  return score;
+  const chosen = try selectOverloadMember(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+    argumentNodes, bindings, "method", name, name, methodName, members);
+  return Option.some(copy methods[chosen]);
 }
 
-// A C++ overload set: check each overload against a copy of the call's state,
-// then keep the unique best score, as Stage 0 does (Z0803 otherwise).
+// The member of a header's overload set a call chooses, as a set of Z
+// functions does. A declaration chosen by a string argument, such as a signal
+// name, counts only when the call passes that literal.
 function selectForeignOverload(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -8643,110 +8579,72 @@ function selectForeignOverload(
   const owner = found.moduleIndex;
   const name = view modules[owner].symbols[found.symbolIndex].name;
   const qualifiedName = view modules[owner].symbols[found.symbolIndex].foreignOverloadName;
-  let matched = false;
-  let tied = false;
-  let bestScore: usize = 0;
-  let bestIndex = modules[owner].symbols.length;
-  // Declarations chosen by a string argument, such as a signal name: the
-  // literals they take, and the one this call's literal chose.
+  let members = Array<OverloadMember>();
   let literals = Array<String>();
   let literalChosen = false;
-  let literalError = Option<ModuleResolveError>.none;
   let literalNode = callIndex;
   let candidateIndex: usize = 0;
   while (candidateIndex < modules[owner].symbols.length) {
     const candidate = view modules[owner].symbols[candidateIndex];
-    if (candidate.foreignOverloadName.byteLength == 0 || candidate.name != name) {
-      candidateIndex = candidateIndex + 1;
-      continue;
-    }
-    let literalMatches = true;
-    let literalCandidate = false;
-    for (const argument of candidate.foreignArguments) {
-      if (argument.literal.byteLength == 0) continue;
-      literalCandidate = true;
-      literals.push(argument.literal.copyBytes(0, argument.literal.byteLength));
-      if (argument.source < argumentNodes.length) literalNode = argumentNodes[argument.source];
-      if (
-        argument.source >= argumentNodes.length
-        || tree.nodes[argumentNodes[argument.source]].kind != ExpressionKind.stringExpression
-        || tree.nodes[argumentNodes[argument.source]].value != argument.literal
-      ) literalMatches = false;
-    }
-    if (!literalMatches) {
-      candidateIndex = candidateIndex + 1;
-      continue;
-    }
-    if (literalCandidate) literalChosen = true;
-    match (in candidate.functionSignature) {
-      some(signature) => {
-        const callable = rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature);
-        let trialBindings = copyValueBindings(bindings);
-        let trialEvidence = emptySemanticEvidence();
-        const outcome = attempt inferSignatureCallType(
-          module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
-          argumentNodes, inout trialBindings, "", "", candidate.importedName,
-          callable, Array<NativeValueBinding>(), owner, candidateIndex,
-          "foreign", inout trialEvidence
-        );
-        match (outcome) {
-          success(_) => {
-            const score = foreignOverloadScore(
-              modules, moduleIndex, tree, argumentNodes, callable, trialBindings
-            );
-            if (!matched || score > bestScore) {
-              matched = true;
-              tied = false;
-              bestScore = score;
-              bestIndex = candidateIndex;
-            } else if (score == bestScore) tied = true;
-          }
-          failure(error) => {
-            if (literalCandidate) literalError = Option.some(error);
-          }
-        }
+    let considered = candidate.foreignOverloadName.byteLength > 0 && candidate.name == name;
+    if (considered) {
+      let literalCandidate = false;
+      for (const argument of candidate.foreignArguments) {
+        if (argument.literal.byteLength == 0) continue;
+        literalCandidate = true;
+        literals.push(copy argument.literal);
+        if (argument.source < argumentNodes.length) literalNode = argumentNodes[argument.source];
+        if (
+          argument.source >= argumentNodes.length
+          || tree.nodes[argumentNodes[argument.source]].kind != ExpressionKind.stringExpression
+          || tree.nodes[argumentNodes[argument.source]].value != argument.literal
+        ) considered = false;
       }
-      none => {}
+      if (considered && literalCandidate) literalChosen = true;
+    }
+    if (considered) {
+      match (in candidate.functionSignature) {
+        some(signature) => members.push(OverloadMember({
+          moduleIndex: owner,
+          symbolIndex: candidateIndex,
+          line: candidate.line,
+          column: candidate.column,
+          display: overloadDisplay(qualifiedName, signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature),
+          substitutions: Array<NativeValueBinding>(),
+        }));
+        none => {}
+      }
     }
     candidateIndex = candidateIndex + 1;
   }
-  if (!matched && literals.length > 0) {
-    match (literalError) {
-      some(error) => throw error;
-      none => {}
-    }
-    if (!literalChosen) {
-      let declared = TextBuffer();
-      let first = true;
-      for (const literal of literals) {
-        if (!first) declared.append(", ");
-        first = false;
-        const quoted = `"${literal}"`;
-        declared.append(quoted);
-      }
-      const choices = declared.finish();
-      throw codedModuleResolutionError(
-        ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-        `a call to "${qualifiedName}" chooses its declaration by a string literal: one of ${choices}`,
-        tree.nodes[literalNode].line, tree.nodes[literalNode].column, 1
-      );
+  // The call itself reports what is wrong with the one a literal chose.
+  if (members.length == 1 && literalChosen) {
+    return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: members[0].symbolIndex });
+  }
+  if (members.length > 0) {
+    const chosen = attempt selectOverloadMember(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
+      argumentNodes, bindings, "foreign", modules[owner].symbols[found.symbolIndex].importedName, qualifiedName,
+      tree.nodes[calleeIndex].value, members);
+    match (chosen) {
+      success(member) => return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: members[member].symbolIndex });
+      failure(error) => if (literals.length == 0 || literalChosen) throw error;
     }
   }
-  const role = view modules[owner].symbols[found.symbolIndex].foreignMemberRole;
-  const subject = role == "constructor"
-    ? "native constructor"
-    : role == "static" ? "native static method" : "foreign function";
-  if (!matched) throw codedModuleResolutionError(
+  let declared = TextBuffer();
+  let first = true;
+  for (const literal of literals) {
+    if (!first) declared.append(", ");
+    first = false;
+    const quoted = `"${literal}"`;
+    declared.append(quoted);
+  }
+  const choices = declared.finish();
+  throw codedModuleResolutionError(
     ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-    `no overload of ${subject} "${qualifiedName}" accepts these arguments`,
-    tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1
+    `a call to "${qualifiedName}" chooses its declaration by a string literal: one of ${choices}`,
+    tree.nodes[literalNode].line, tree.nodes[literalNode].column, 1
   );
-  if (tied) throw codedModuleResolutionError(
-    ModuleResolveErrorKind.typeMismatch, "Z0803", module.path,
-    `call to ${subject} "${qualifiedName}" is ambiguous`,
-    tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1
-  );
-  return ModuleSymbolLocation({ moduleIndex: owner, symbolIndex: bestIndex });
 }
 
 function asyncBorrowNamesStorage(in tree: ExpressionTree, index: usize): boolean {

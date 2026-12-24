@@ -675,6 +675,7 @@ function foreignFunctionSignature(
   in namespace: String
 ): ModuleFunctionSignature {
   let parameterModes = Array<String>();
+  let parameterNames = Array<String>();
   let parameterTypes = Array<String>();
   let nativeToVisible = Array<usize>();
   let visibleIndex: usize = 0;
@@ -703,6 +704,7 @@ function foreignFunctionSignature(
       0,
       parameter.capability.byteLength
     ));
+    parameterNames.push(copy parameter.name);
     parameterTypes.push(move parameterType);
     visibleIndex = visibleIndex + 1;
   }
@@ -757,6 +759,7 @@ function foreignFunctionSignature(
     typeParameters: Array<String>(),
     typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
     parameterModes,
+    parameterNames,
     parameterTypes,
     nonEscapingParameters,
     viewParameter,

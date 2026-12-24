@@ -123,7 +123,7 @@ function sameNames(in left: Array<String>, in right: Array<String>): boolean {
   return true;
 }
 
-function samePrefix(in left: Array<String>, in right: Array<String>, count: usize): boolean {
+export function samePrefix(in left: Array<String>, in right: Array<String>, count: usize): boolean {
   let index: usize = 0;
   while (index < count) {
     if (left[index] != right[index]) return false;

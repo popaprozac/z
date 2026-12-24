@@ -16,8 +16,9 @@ import { iterationModulePath, iterationModuleSource, normalizedModulePath } from
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
 import { functionSymbolIndexAt, moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
-import { staticMethodValueAt } from "../frontend/semantic-evidence.zs";
-import { declaredMethodName } from "../frontend/semantic-overloads.zs";
+import { staticMethodValueAt, symbolVisibleToModule } from "../frontend/semantic-evidence.zs";
+import { resolvedMember } from "../frontend/program-metadata.zs";
+import { declaredMethodName, samePrefix } from "../frontend/semantic-overloads.zs";
 import {
   ModuleCallResolution, ModuleFunctionSignature, ModuleGraph, ModuleResolveNote, ModuleSymbol, ModuleSymbolKind,
 } from "../frontend/semantic-model.zs";
@@ -155,6 +156,14 @@ struct SourceSite {
 struct Answer {
   markdown: String;
   definition: Option<SourceSite>;
+  // The rest of an overload set, when the name stands for all of it.
+  others: Array<SourceSite> = Array<SourceSite>();
+}
+
+// A declaration as written, on one line, and the comments above it.
+struct DeclarationText {
+  code: String;
+  comment: String;
 }
 
 // The identifier under the cursor.
@@ -586,6 +595,22 @@ function receiverWord(in text: String, in word: Word): Option<Word> {
   return wordBetween(text, start, index);
 }
 
+// Where `new` is, when the word is the class it builds.
+function newExpression(in text: String, in word: Word): Option<usize> {
+  let start = word.startByte;
+  match (receiverWord(text, word)) {
+    some(receiver) => start = receiver.startByte;
+    none => {}
+  }
+  let end = start;
+  while (end > 0 && isSpaceByte(text.byteAt(end - 1))) {
+    end = end - 1;
+  }
+  if (end == start || end < 3 || text.copyBytes(end - 3, end) != "new") return Option<usize>.none;
+  if (end > 3 && isIdentifierByte(text.byteAt(end - 4))) return Option<usize>.none;
+  return Option.some(utf16Between(text, 0, end - 3));
+}
+
 // --- declaration text --------------------------------------------------
 
 function trimmedText(in text: String, start: usize, end: usize): String {
@@ -642,7 +667,7 @@ function attributesOnly(in line: String): boolean {
   return attributes > 0;
 }
 
-function declarationMarkdown(in text: String, line: usize, column: usize, stopAtValue: boolean): String {
+function declarationText(in text: String, line: usize, column: usize, stopAtValue: boolean): DeclarationText {
   const lineStart = lineStartByte(text, line);
   const at = byteIndexAt(text, line, column);
   let first = lineStart;
@@ -741,24 +766,24 @@ function declarationMarkdown(in text: String, line: usize, column: usize, stopAt
       cursor = cursor + length;
     }
   }
-  let markdown = TextBuffer();
-  markdown.append("```z\n");
-  markdown.append(signature.finish());
-  markdown.append("\n```");
-  if (comments.length > 0) {
-    markdown.append("\n\n");
-    let comment = comments.length;
-    while (comment > 0) {
-      comment = comment - 1;
-      markdown.append(comments[comment]);
-      if (comment > 0) markdown.append(" ");
-    }
+  let comment = TextBuffer();
+  index = comments.length;
+  while (index > 0) {
+    index = index - 1;
+    comment.append(comments[index]);
+    if (index > 0) comment.append(" ");
   }
-  return markdown.finish();
+  return DeclarationText({ code: signature.finish(), comment: comment.finish() });
 }
 
 function codeMarkdown(in code: String): String {
   return `\`\`\`z\n${code}\n\`\`\``;
+}
+
+function declarationMarkdown(in text: String, line: usize, column: usize, stopAtValue: boolean): String {
+  const declaration = declarationText(text, line, column, stopAtValue);
+  const code = codeMarkdown(declaration.code);
+  return declaration.comment.byteLength > 0 ? `${code}\n\n${declaration.comment}` : code;
 }
 
 // --- what a check knows ------------------------------------------------
@@ -867,6 +892,62 @@ function symbolAnswer(in cache: SourceCache, in graph: ModuleGraph, in target: S
     });
   }
   return declarationAnswer(cache, path, symbol.line, symbol.column, symbol.name, false);
+}
+
+// A name with no call or type to choose by, as an import has: every member of
+// an overload set, or the one declaration.
+function nameAnswer(in cache: SourceCache, in graph: ModuleGraph, moduleIndex: usize, in target: SymbolTarget): Answer {
+  if (target.reexport || !graph.modules[target.moduleIndex].symbols[target.symbolIndex].overloaded) {
+    return symbolAnswer(cache, graph, target);
+  }
+  const owner = view graph.modules[target.moduleIndex];
+  const name = view owner.symbols[target.symbolIndex].name;
+  const text = sourceOf(cache, owner.path);
+  let code = TextBuffer();
+  let sites = Array<SourceSite>();
+  for (const symbol of owner.symbols) {
+    if (!symbol.overloaded || symbol.name != name) continue;
+    if (target.moduleIndex != moduleIndex
+      && !symbolVisibleToModule(graph.modules, target.moduleIndex, moduleIndex, symbol)) continue;
+    if (sites.length > 0) code.append("\n");
+    const declared = declarationText(text, symbol.line, symbol.column, false);
+    code.append(declared.code);
+    sites.push(nameSite(text, owner.path, symbol.line, symbol.column, name));
+  }
+  if (sites.length < 2) return symbolAnswer(cache, graph, target);
+  const listed = code.finish();
+  const members = codeMarkdown(listed);
+  const markdown = `${members}\n\n${sites.length} overloads`;
+  const first = copy sites[0];
+  let others = Array<SourceSite>();
+  let index: usize = 1;
+  while (index < sites.length) {
+    others.push(copy sites[index]);
+    index = index + 1;
+  }
+  return Answer({ markdown, definition: Option.some(first), others });
+}
+
+// A name read as a value: the member of its overload set its type chose.
+function valueAnswer(
+  in cache: SourceCache,
+  in graph: ModuleGraph,
+  moduleIndex: usize,
+  in target: SymbolTarget,
+  offset: usize
+): Answer {
+  const chosen = graph.modules[moduleIndex].semanticEvidence.overloadValueChoices.get(offset);
+  match (in chosen) {
+    some(member) => {
+      if (!target.reexport && graph.modules[target.moduleIndex].symbols[target.symbolIndex].overloaded) {
+        return symbolAnswer(cache, graph, SymbolTarget({
+          moduleIndex: target.moduleIndex, symbolIndex: member, reexport: false,
+        }));
+      }
+    }
+    none => {}
+  }
+  return nameAnswer(cache, graph, moduleIndex, target);
 }
 
 // A field, method or variant of a type declared in a module. `chosen` ends
@@ -1057,19 +1138,26 @@ function contractFunctionSite(
   return Option<SourceSite>.none;
 }
 
-function foreignParameterNames(in project: NativeProject, in header: String, in name: String): Array<String> {
-  let names = Array<String>();
-  for (const foreign of project.foreignModules) {
-    if (foreign.contracts.moduleSpecifier != header) continue;
-    for (const declared of foreign.contracts.functions) {
-      if (declared.name != name) continue;
-      for (const parameter of declared.parameters) {
-        names.push(copy parameter.name);
-      }
-      return names;
-    }
+// The names a header gives the parameters of the function or C++ method a
+// call reached; overloads differ in their parameter types.
+function foreignParameterNames(in symbol: ModuleSymbol, in resolution: ModuleCallResolution, in name: String): Array<String> {
+  match (in symbol.functionSignature) {
+    some(signature) => return copy signature.parameterNames;
+    none => {}
   }
-  return names;
+  match (in symbol.typeSignature) {
+    some(signature) => {
+      for (const method of signature.methods) {
+        const types = view method.signature.parameterTypes;
+        if (method.name == name && types.length == resolution.parameterTypes.length
+          && samePrefix(types, resolution.parameterTypes, types.length)) {
+          return copy method.signature.parameterNames;
+        }
+      }
+    }
+    none => {}
+  }
+  return Array<String>();
 }
 
 function callAnswer(
@@ -1081,12 +1169,14 @@ function callAnswer(
 ): Answer {
   const graph = view project.graph;
   let header = copy resolution.foreignHeader;
+  let parameterNames = Array<String>();
   if (
     resolution.targetModuleIndex < graph.modules.length
     && resolution.targetSymbolIndex < graph.modules[resolution.targetModuleIndex].symbols.length
   ) {
     const symbol = view graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
     if (header.byteLength == 0) header = copy symbol.foreignHeader;
+    if (header.byteLength > 0) parameterNames = foreignParameterNames(symbol, resolution, word.text);
     if (header.byteLength == 0 && resolution.kind != "standard" && resolution.kind != "intrinsic") {
       // A member of an overload set is the one the call reached, not the
       // last declaration of its name.
@@ -1100,7 +1190,10 @@ function callAnswer(
       match (resolved) {
         some(target) => {
           const declared = symbolAt(graph, target);
-          if (declared.name == word.text) return symbolAnswer(cache, graph, target);
+          // The word is the function's own name or an import's name for it.
+          if (declared.name == word.text || declared.kind == ModuleSymbolKind.functionSymbol) {
+            return symbolAnswer(cache, graph, target);
+          }
           match (memberAnswer(cache, project, target.moduleIndex, declared.name, word.text, resolution.targetName)) {
             some(answer) => return answer;
             none => {}
@@ -1111,7 +1204,6 @@ function callAnswer(
     }
   }
   if (header.byteLength > 0) {
-    const parameterNames = foreignParameterNames(project, header, word.text);
     return Answer({
       markdown: resolutionMarkdown(graph, moduleIndex, resolution, parameterNames, word.text),
       definition: contractFunctionSite(cache, project, moduleIndex, header, word.text),
@@ -1125,6 +1217,27 @@ function callAnswer(
   });
 }
 
+// The overloaded constructor a `new` expression at `offset` runs.
+function constructorAnswer(in cache: SourceCache, in graph: ModuleGraph, moduleIndex: usize, offset: usize): Option<Answer> {
+  const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  const recorded = evidence.callResolutionIndices.get(offset);
+  const index: usize = match (in recorded) {
+    some(found) => found;
+    none => return Option<Answer>.none;
+  };
+  const resolution = view evidence.callResolutions[index];
+  if (resolution.kind != "constructor" || resolution.targetModuleIndex >= graph.modules.length) return Option<Answer>.none;
+  const owner = view graph.modules[resolution.targetModuleIndex];
+  if (resolution.targetSymbolIndex >= owner.symbols.length) return Option<Answer>.none;
+  match (resolvedMember(owner.symbols[resolution.targetSymbolIndex], resolution)) {
+    some(member) => {
+      if (!member.overloaded) return Option<Answer>.none;
+      return Option.some(declarationAnswer(cache, owner.path, member.line, member.column, "constructor", false));
+    }
+    none => return Option<Answer>.none;
+  }
+}
+
 // The word names a declaration where it is declared.
 function declaredHereAnswer(in cache: SourceCache, in project: NativeProject, moduleIndex: usize, in word: Word): Option<Answer> {
   const graph = view project.graph;
@@ -1133,7 +1246,7 @@ function declaredHereAnswer(in cache: SourceCache, in project: NativeProject, mo
     for (const binding of declaration.bindings) {
       if (binding.line != word.line || binding.localName != word.text) continue;
       match (declaredSymbol(graph, moduleIndex, binding.localName)) {
-        some(target) => return Option.some(symbolAnswer(cache, graph, target));
+        some(target) => return Option.some(nameAnswer(cache, graph, moduleIndex, target));
         none => return Option.some(Answer({
           markdown: codeMarkdown(`import { ${binding.importedName} } from "${declaration.header}"`),
           definition: Option<SourceSite>.none,
@@ -1145,7 +1258,7 @@ function declaredHereAnswer(in cache: SourceCache, in project: NativeProject, mo
     for (const binding of declaration.bindings) {
       if (binding.line != word.line || binding.localName != word.text) continue;
       match (declaredSymbol(graph, moduleIndex, binding.localName)) {
-        some(target) => return Option.some(symbolAnswer(cache, graph, target));
+        some(target) => return Option.some(nameAnswer(cache, graph, moduleIndex, target));
         none => {}
       }
     }
@@ -1327,7 +1440,7 @@ function memberAccessAnswer(
   match (in symbol.targetModule) {
     some(target) => {
       match (declaredSymbol(graph, target, word.text)) {
-        some(declared) => return Option.some(symbolAnswer(cache, graph, declared));
+        some(declared) => return Option.some(valueAnswer(cache, graph, moduleIndex, declared, word.offset));
         none => {}
       }
     }
@@ -1440,6 +1553,15 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
   const graph = view project.graph;
   const evidence = view graph.modules[moduleIndex].semanticEvidence;
   const path = copy graph.modules[moduleIndex].path;
+  match (newExpression(text, word)) {
+    some(offset) => {
+      match (constructorAnswer(cache, graph, moduleIndex, offset)) {
+        some(answer) => return Option.some(answer);
+        none => {}
+      }
+    }
+    none => {}
+  }
   match (callParenthesis(text, word)) {
     some(offset) => {
       match (evidence.callResolutionIndices.get(offset)) {
@@ -1485,18 +1607,7 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
   }
   match (declaredSymbol(graph, moduleIndex, word.text)) {
     some(target) => {
-      // A name of an overload set read as a value is the member its type chose.
-      let answered = SymbolTarget({ moduleIndex: target.moduleIndex, symbolIndex: target.symbolIndex, reexport: target.reexport });
-      const chosen = evidence.overloadValueChoices.get(word.offset);
-      match (in chosen) {
-        some(member) => {
-          if (!target.reexport && graph.modules[target.moduleIndex].symbols[target.symbolIndex].overloaded) {
-            answered.symbolIndex = member;
-          }
-        }
-        none => {}
-      }
-      return Option.some(symbolAnswer(cache, graph, answered));
+      return Option.some(valueAnswer(cache, graph, moduleIndex, target, word.offset));
     }
     none => {}
   }
@@ -3145,11 +3256,25 @@ function hoverResult(in answer: Answer, in word: Word): String {
   return `{"contents":{"kind":"markdown","value":${quoted(answer.markdown)}},"range":${range}}`;
 }
 
+function locationJson(in state: ServerState, in site: SourceSite): String {
+  const uri = uriForPath(state, site.path);
+  return `{"uri":${quoted(uri)},"range":${rangeJson(site.line, site.column, site.length)}}`;
+}
+
 function definitionResult(in state: ServerState, in answer: Answer): String {
   match (in answer.definition) {
     some(site) => {
-      const uri = uriForPath(state, site.path);
-      return `{"uri":${quoted(uri)},"range":${rangeJson(site.line, site.column, site.length)}}`;
+      const first = locationJson(state, site);
+      if (answer.others.length == 0) return first;
+      let locations = TextBuffer();
+      locations.append("[");
+      locations.append(first);
+      for (const other of answer.others) {
+        locations.append(",");
+        locations.append(locationJson(state, other));
+      }
+      locations.append("]");
+      return locations.finish();
     }
     none => return "null";
   }
