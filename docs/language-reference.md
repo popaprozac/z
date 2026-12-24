@@ -2570,9 +2570,10 @@ against the chosen member.
 Inside a generic function, a generic type's methods, or a closure in either,
 a call's member is chosen once, when the generic body is checked. Its type
 parameters are opaque there: a `T` argument matches a generic member's type
-parameter when `T`'s bounds satisfy that parameter's bounds, and no other
-parameter type, such as `i32`. Every instance of the body calls the member
-chosen there, even where its concrete types would choose another:
+parameter when `T`'s bounds satisfy that parameter's bounds, a parameter of a
+trait that bounds `T` (rank 4), and no other parameter type, such as `i32`.
+Every instance of the body calls the member chosen there, even where its
+concrete types would choose another:
 
 ```z
 struct Signal<T> { value: T; }
@@ -4295,6 +4296,11 @@ for (const child of children) { total = total + child.measure(width); }
 - An implementor becomes a trait value wherever the trait is expected: an
   initializer, an assignment, an argument, a return, or an element. It must name
   the trait in `implements`.
+- In a generic body, a value of a type parameter becomes a value of any trait
+  that bounds it, type arguments included: `T: Source<i32>` gives a
+  `Source<i32>`. The rules here apply to the type each caller chooses, so a
+  caller that chooses a `@thread(main)` type for a trait that isn't gets the
+  error, with a note where the body converts the value.
 - A trait value owns what it holds. It moves by default and cannot be copied
   with `copy`; dropping it runs the implementor's cleanup.
 - A stored implementor passed to an `in` parameter of the trait type is lent

@@ -334,7 +334,9 @@ export function requireGenericConstraints(
   }
 }
 
-function activeTypeParameterSatisfiesTrait(
+// Whether `parameter` is a type parameter of the body being checked that
+// `requiredTrait` bounds.
+export function activeTypeParameterSatisfiesTrait(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in bindings: Array<NativeValueBinding>,

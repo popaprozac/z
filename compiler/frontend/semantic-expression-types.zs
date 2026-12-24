@@ -1,5 +1,6 @@
 import { requireSettledExpressionType } from "./semantic-call-contracts.zs";
 import { integerLiteralFits } from "./numeric-literal.zs";
+import { activeTypeParameterSatisfiesTrait } from "./semantic-generic-inference.zs";
 import {
   expressionStorageRootName,
   requireOwnedClosureEnvironment,
@@ -495,6 +496,24 @@ export function implementorTraitWidening(
   };
 }
 
+// `implementorTraitWidening`, and in a generic body a type parameter `actual`
+// that `expected` bounds "widens" too. Which executor its type is bound to is
+// known only where an instance names it, so the instance's check decides that.
+export function traitValueWidening(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in expected: String,
+  in actual: String,
+  in bindings: Array<NativeValueBinding>
+): String {
+  const traitName = transparentTypeName(modules, moduleIndex, expected);
+  if (
+    typeIsZTrait(modules, moduleIndex, traitName)
+    && activeTypeParameterSatisfiesTrait(modules, moduleIndex, bindings, actual, traitName)
+  ) return "widens";
+  return implementorTraitWidening(modules, moduleIndex, expected, actual);
+}
+
 export function requireExpressionType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -502,7 +521,8 @@ export function requireExpressionType(
   in tree: ExpressionTree,
   index: usize,
   in expected: String,
-  in actual: String
+  in actual: String,
+  in bindings: Array<NativeValueBinding>
 ): void throws ModuleResolveError {
   try requireSettledExpressionType(module, tree, index, actual);
   if (isContextualNumericLiteral(tree, index)) {
@@ -544,18 +564,20 @@ export function requireExpressionType(
       actual
     )
   ) return;
-  const traitWidening = implementorTraitWidening(modules, moduleIndex, expected, actual);
+  const traitWidening = traitValueWidening(modules, moduleIndex, expected, actual, bindings);
   if (traitWidening == "widens") return;
   if (traitWidening == "affinity") {
     const traitDisplay = sourceTypeDisplayName(modules, moduleIndex, expected);
     const implementorDisplay = sourceTypeDisplayName(modules, moduleIndex, actual);
-    throw moduleResolutionError(
+    let error = moduleResolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
       `${implementorDisplay} is bound to thread.main, so it can become a ${traitDisplay} value only if ${traitDisplay} is marked \`@thread(main)\``,
       tree.nodes[index].line,
       tree.nodes[index].column
     );
+    error.instanceNote = `the ${implementorDisplay} becomes a ${traitDisplay} value here`;
+    throw error;
   }
   if (nativeObjectiveCReferenceAssignable(
     modules,
@@ -688,7 +710,8 @@ export function requireExpressionSyntaxType(
   moduleIndex: usize,
   in expression: ExpressionSyntax,
   in expected: String,
-  in actual: String
+  in actual: String,
+  in bindings: Array<NativeValueBinding>
 ): void throws ModuleResolveError {
   match (in expression.tree) {
     some(tree) => {
@@ -700,7 +723,8 @@ export function requireExpressionSyntaxType(
         tree,
         root,
         expected,
-        actual
+        actual,
+        bindings
       );
     }
     none => {}

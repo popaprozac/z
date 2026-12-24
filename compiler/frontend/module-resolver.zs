@@ -221,6 +221,7 @@ import {
 } from "./semantic-expression-ownership.zs";
 import {
   implementorTraitWidening,
+  traitValueWidening,
   isContextualNumericLiteral,
   isContextualNumericOperand,
   nativeObjectiveCStringConversionCopiesSource,
@@ -2907,7 +2908,8 @@ function inferMatchArmStatementType(
             moduleIndex,
             expression,
             expectedType,
-            typeName
+            typeName,
+            bindings
           );
           valueType = expectedType.copyBytes(0, expectedType.byteLength);
         } else if (stringStartsWith(typeName, "view ")) {
@@ -3643,7 +3645,8 @@ function inferContextualObjectExpressionNode(
           tree,
           children[childIndex],
           consumedFieldType,
-          actual
+          actual,
+          bindings
         );
         if (typeIsClassReference(
           module,
@@ -5542,7 +5545,7 @@ function inferFallbackExpressionType(
     const fallbackView = stringStartsWith(fallback, "view ");
     if (lent) {
       const fallbackValue = fallbackView ? fallback.copyBytes(5, fallback.byteLength) : copy fallback;
-      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallbackValue);
+      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallbackValue, bindings);
       if (tree.nodes[fallbackNode].kind != ExpressionKind.stringExpression) {
         // The result may be the fallback, so its owner is the result's too.
         const fallbackRoot = expressionStorageRootName(tree, fallbackNode);
@@ -5561,7 +5564,7 @@ function inferFallbackExpressionType(
           `\`??\` takes the payload its left side made, so its fallback must be an owned ${payloadValue} too, found ${fallback}`,
           tree.nodes[fallbackNode].line, tree.nodes[fallbackNode].column);
       }
-      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallback);
+      try requireExpressionType(module, modules, moduleIndex, tree, fallbackNode, payloadValue, fallback, bindings);
       try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, fallbackNode, payloadValue, false,
         inout fallbackBindings);
     }
@@ -7733,7 +7736,7 @@ function selectOverloadMember(
         }
         let fits = true;
         if (expected.byteLength > 0 && returnType.byteLength > 0 && !stringStartsWith(expected, "__z_native_")) {
-          match (attempt requireExpressionType(module, modules, moduleIndex, tree, callIndex, expected, returnType)) {
+          match (attempt requireExpressionType(module, modules, moduleIndex, tree, callIndex, expected, returnType, bindings)) {
             success => {}
             failure(_) => fits = false;
           }
@@ -9934,7 +9937,7 @@ function inferSignatureCallType(
     // The callee may store a different implementor through an inout trait
     // parameter, so a concrete argument does not widen there.
     const inoutWidening = signature.parameterModes[parameterIndex] == "inout"
-      ? implementorTraitWidening(modules, moduleIndex, requiredExpected, argumentTypes[parameterIndex])
+      ? traitValueWidening(modules, moduleIndex, requiredExpected, argumentTypes[parameterIndex], bindings)
       : "";
     if (inoutWidening.byteLength > 0) {
       const traitDisplay = sourceTypeDisplayName(modules, moduleIndex, requiredExpected);
@@ -9954,7 +9957,8 @@ function inferSignatureCallType(
       tree,
       argumentNodes[parameterIndex],
       requiredExpected,
-      argumentTypes[parameterIndex]
+      argumentTypes[parameterIndex],
+      bindings
     );
     parameterIndex = parameterIndex + 1;
   }
@@ -11918,7 +11922,8 @@ function inferExpressionNodeKind(
               tree,
               children[1],
               requiredPayload,
-              actual
+              actual,
+              bindings
             );
             if (typeIsClassReference(
               module,
@@ -13042,7 +13047,8 @@ function inferExpressionNodeKind(
         tree,
         children[0],
         "boolean",
-        condition
+        condition,
+        bindings
       );
       // An awaited condition runs ahead of the `if` into a frame slot of
       // this type.
@@ -13177,7 +13183,8 @@ function inferExpressionNodeKind(
         tree,
         children[0],
         "boolean",
-        condition
+        condition,
+        bindings
       );
     }
     const expectedType = contextualExpectedType(bindings, tree, index);
@@ -13337,7 +13344,7 @@ function inferExpressionNodeKind(
     const condition = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[0], inout bindings, inout evidence);
     try requireSettledExpressionType(module, tree, children[0], condition);
     if (condition.byteLength > 0) {
-      try requireExpressionType(module, modules, moduleIndex, tree, children[0], "boolean", condition);
+      try requireExpressionType(module, modules, moduleIndex, tree, children[0], "boolean", condition, bindings);
     }
     let thenBindings = copyValueBindings(bindings);
     let elseBindings = copyValueBindings(bindings);
@@ -13445,7 +13452,7 @@ function inferExpressionNodeKind(
               child, expectedShape.elementType, inout bindings, inout evidence);
             try requireSettledExpressionType(module, tree, child, candidate);
             if (candidate.byteLength == 0) return "";
-            try requireExpressionType(module, modules, moduleIndex, tree, child, expectedShape.elementType, candidate);
+            try requireExpressionType(module, modules, moduleIndex, tree, child, expectedShape.elementType, candidate, bindings);
             if (typeIsClassReference(module, modules, moduleIndex, expectedShape.elementType)) {
               try invalidateLocallyContainedClassNode(module, tree, child, inout bindings);
             }
@@ -13483,7 +13490,7 @@ function inferExpressionNodeKind(
       const candidate = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[childIndex], inout bindings, inout evidence);
       try requireSettledExpressionType(module, tree, children[childIndex], candidate);
       if (candidate.byteLength == 0) return "";
-      try requireExpressionType(module, modules, moduleIndex, tree, children[childIndex], elementType, candidate);
+      try requireExpressionType(module, modules, moduleIndex, tree, children[childIndex], elementType, candidate, bindings);
       if (typeIsClassReference(module, modules, moduleIndex, elementType)) {
         try invalidateLocallyContainedClassNode(
           module,
@@ -13933,7 +13940,8 @@ function inferExpressionNodeKind(
             tree,
             child,
             returnType,
-            actual
+            actual,
+            bindings
           );
         }
         try consumeOwnedExpressionNode(
@@ -13991,7 +13999,7 @@ function inferExpressionNodeKind(
       }
       const messageType = try inferExpressionNodeType(module, modules, moduleIndex, arena,
         tree, messageInput, inout bindings, inout evidence);
-      try requireExpressionType(module, modules, moduleIndex, tree, messageInput, "String", messageType);
+      try requireExpressionType(module, modules, moduleIndex, tree, messageInput, "String", messageType, bindings);
       return "void";
     }
     // The matcher call below reads `expect(value)` itself, so one inferred
@@ -14211,7 +14219,8 @@ function inferExpressionNodeKind(
             tree,
             payloadIndex,
             requiredPayload,
-            payloadType
+            payloadType,
+            bindings
           );
         } else {
           expectedPayload = payloadType.copyBytes(0, payloadType.byteLength);
@@ -14326,7 +14335,8 @@ function inferExpressionNodeKind(
               tree,
               children[1],
               requiredPayload,
-              actual
+              actual,
+              bindings
             );
             let storedViewVisiting = Array<String>();
             const storedViewPayload = typeContainsStoredView(
@@ -14776,7 +14786,8 @@ function inferExpressionNodeKind(
             tree,
             capacity,
             "usize",
-            actual
+            actual,
+            bindings
           );
         }
         return copiedString(base);
@@ -15030,7 +15041,8 @@ function inferExpressionNodeKind(
             tree,
             argument,
             valueType,
-            actual
+            actual,
+            bindings
           );
         }
         if (!mutexPayloadSupported(valueType)) {
@@ -15135,7 +15147,8 @@ function inferExpressionNodeKind(
                   tree,
                   argument,
                   elementType,
-                  actual
+                  actual,
+                  bindings
                 );
                 if (storedViewElement) {
                   const elementOwner = storedViewOwnerForExpression(
@@ -18371,7 +18384,8 @@ function inferStatement(
             moduleIndex,
             expression,
             type.name,
-            inferred
+            inferred,
+            bindings
           );
           none => {}
         }
@@ -18560,7 +18574,8 @@ function inferStatement(
             moduleIndex,
             expression,
             sourceType,
-            inferred
+            inferred,
+            bindings
           );
         } else {
           sourceType = inferred.copyBytes(0, inferred.byteLength);
@@ -19142,7 +19157,8 @@ function inferStatement(
             moduleIndex,
             value,
             expected,
-            actual
+            actual,
+            bindings
           );
         }
         if (narrowedAssignment.byteLength > 0 && actual != narrowedAssignment) {
@@ -19335,7 +19351,8 @@ function inferStatement(
           moduleIndex,
           expression,
           expectedError,
-          actual
+          actual,
+          bindings
         );
         try consumeOwnedExpressionSyntax(
           module,
@@ -19372,7 +19389,8 @@ function inferStatement(
             moduleIndex,
             expression,
             expectedYield,
-            actual
+            actual,
+            bindings
           );
         }
         try consumeOwnedExpressionSyntax(
@@ -19608,7 +19626,8 @@ function inferStatement(
               moduleIndex,
               expression,
               contextualExpected,
-              actual
+              actual,
+              bindings
             );
           }
         }
@@ -20713,7 +20732,8 @@ function inferStatementCondition(
           moduleIndex,
           condition,
           "boolean",
-          actual
+          actual,
+          bindings
         );
       }
     }
@@ -21383,7 +21403,7 @@ function inferFieldDefault(
       }
       const inferred = try inferExpressionTypeExpected(module, modules, moduleIndex,
         field.defaultStatements, expression, field.type.name, inout bindings, inout evidence);
-      try requireExpressionSyntaxType(module, modules, moduleIndex, expression, field.type.name, inferred);
+      try requireExpressionSyntaxType(module, modules, moduleIndex, expression, field.type.name, inferred, bindings);
     }
     none => {}
   }
@@ -21434,7 +21454,7 @@ function inferParameterDefaults(
         }
         const inferred = try inferExpressionTypeExpected(module, modules, moduleIndex,
           parameter.defaultStatements, expression, parameter.type.name, inout bindings, inout evidence);
-        try requireExpressionSyntaxType(module, modules, moduleIndex, expression, parameter.type.name, inferred);
+        try requireExpressionSyntaxType(module, modules, moduleIndex, expression, parameter.type.name, inferred, bindings);
       }
       none => if (defaulted) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
         `parameter "${parameter.name}" needs a default value because a parameter before it has one`,
