@@ -35147,12 +35147,14 @@ function lowerStatementCore(
             importedTypes,
             typeName
           );
-          // A type that implements Iterator<T>: the checker left the type of
+          // A type that implements Iterator<T>, or the trait itself, whose
+          // `next` calls through the value: the checker left the type of
           // its `next` under the loop's step key. A generator reached through
           // an Iterator<T> bound has one too, and steps as any generator.
           const stepped = evidenceResolutionAt(evidence, iteratorStepKey(arena.nodes[index].offset));
           const steps = stepped < evidence.expressionResolutions.length
-            && (iterableType.kind == LoweredTypeKind.structType || iterableType.kind == LoweredTypeKind.classType);
+            && (iterableType.kind == LoweredTypeKind.structType || iterableType.kind == LoweredTypeKind.classType
+              || iterableType.kind == LoweredTypeKind.traitType);
           if (
             !steps
             && iterableType.kind != LoweredTypeKind.arrayType

@@ -22188,16 +22188,86 @@ export function resolveParsedModules(
   );
 }
 
+// A call that gives a trait value to a type parameter its trait bounds. The
+// generic body may await any of the trait's requirements through that value,
+// which only the instance, checked later, would show.
+function collectBoundTraitDispatches(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in resolution: ModuleCallResolution,
+  inout dispatches: Array<String>
+): void {
+  if (
+    resolution.targetModuleIndex >= modules.length
+    || resolution.targetSymbolIndex >= modules[resolution.targetModuleIndex].symbols.length
+  ) return;
+  let position: usize = 0;
+  while (position < resolution.typeArguments.length && position < resolution.typeParameters.length) {
+    const argument = copy resolution.typeArguments[position];
+    const parameter = copy resolution.typeParameters[position];
+    position = position + 1;
+    if (!typeIsZTrait(modules, moduleIndex, argument)) continue;
+    const target = view modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
+    if (!symbolBoundsTypeParameter(target, parameter)) continue;
+    const traitName = transparentTypeName(modules, moduleIndex, argument);
+    match (typeSymbolLocation(modules, moduleIndex, traitName)) {
+      some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+        some(signature) => {
+          for (const method of signature.methods) {
+            if (method.signature.asynchronous) {
+              dispatches.push(`${location.moduleIndex}:${location.symbolIndex}:${method.name}`);
+            }
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+}
+
+// Whether a generic function, a generic type, or one of the type's methods
+// bounds a type parameter of this name.
+function symbolBoundsTypeParameter(in symbol: ModuleSymbol, in parameter: String): boolean {
+  match (in symbol.functionSignature) {
+    some(signature) => {
+      for (const constraint of signature.typeParameterConstraints) {
+        if (constraint.parameter == parameter) return true;
+      }
+    }
+    none => {}
+  }
+  match (in symbol.typeSignature) {
+    some(signature) => {
+      for (const constraint of signature.typeParameterConstraints) {
+        if (constraint.parameter == parameter) return true;
+      }
+      for (const method of signature.methods) {
+        for (const constraint of method.signature.typeParameterConstraints) {
+          if (constraint.parameter == parameter) return true;
+        }
+      }
+    }
+    none => {}
+  }
+  return false;
+}
+
 // Marks, in its own module, each overload-set member that satisfies a trait's
 // requirement, which a trait value's vtable then calls. A requirement awaited
 // through a trait value in any module also marks each method that implements
 // it: those methods run in their general frames, which the vtable starts.
 function markTraitMethods(in parsed: Array<ParsedModule>, inout modules: Array<ResolvedModule>): void {
   let dispatches = Array<String>();
-  for (const module of modules) {
-    for (const dispatch of module.semanticEvidence.traitAsyncDispatches) {
+  let consumer: usize = 0;
+  while (consumer < modules.length) {
+    for (const dispatch of modules[consumer].semanticEvidence.traitAsyncDispatches) {
       dispatches.push(copy dispatch);
     }
+    for (const resolution of modules[consumer].semanticEvidence.callResolutions) {
+      collectBoundTraitDispatches(modules, consumer, resolution, inout dispatches);
+    }
+    consumer = consumer + 1;
   }
   let moduleIndex: usize = 0;
   while (moduleIndex < parsed.length && moduleIndex < modules.length) {

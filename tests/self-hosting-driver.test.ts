@@ -4012,6 +4012,59 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(refused.status, 1, members);
     assert.match(refused.stderr, expected);
   }
+  // A trait value meets a bound on its own trait, whose body then calls
+  // through the value; a value of type Iterator<T> steps in a loop.
+  const selfBoundProgram = resolve(directory, "trait-self-bound");
+  const selfBoundBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-trait-self-bound.zs"), selfBoundProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(selfBoundBuild.status, 0, selfBoundBuild.stderr);
+  const sanitizedSelfBound = resolve(directory, "trait-self-bound-sanitized");
+  const sanitizedSelfBoundBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${selfBoundProgram}.c`, "-o", sanitizedSelfBound,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedSelfBoundBuild.status, 0, sanitizedSelfBoundBuild.stderr);
+  for (const program of [selfBoundProgram, sanitizedSelfBound]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "lent 3",
+      "drop abc",
+      "owned 3",
+      "grown 9",
+      "outer 6",
+      "total 15",
+      "explicit 25",
+      "word",
+      "shelf 8",
+      "disk 42",
+      "sum 6",
+      "step 2",
+      "step 1",
+      "drop shelf",
+      "drop zz",
+      "",
+    ].join("\n"));
+  }
+  // A requirement a trait value cannot call keeps the trait from meeting its
+  // own bound, and the error names it.
+  const selfBoundRefusal = resolve(directory, "trait-self-bound-refusal.zs");
+  for (const [members, expected] of [
+    ["trait Mapped { function size(): i32; function map<U>(x: U): U; }\n"
+      + "class Shelf<T: Mapped> { constructor() {} }\n"
+      + "function g(in x: Shelf<Mapped>): i32 { return 1; }",
+      /Mapped does not satisfy Mapped for T in "Shelf"; its requirement "map" cannot be called through a trait value/],
+    ["trait Source<T> { function get(): T; }\n"
+      + "function f<S: Source<i32>>(in x: S): i32 { return x.get(); }\n"
+      + "function g(in x: Source<String>): i32 { return f(x); }",
+      /Source<String> does not satisfy Source<i32> for S in "f"\n/],
+  ] as const) {
+    writeFileSync(selfBoundRefusal, `${members}\nfunction main(): i32 { return 0; }\n`);
+    const refused = spawnSync(driver, ["check", selfBoundRefusal], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(refused.status, 1, members);
+    assert.match(refused.stderr, expected);
+  }
   // A function type nested in an unused declaration's optional, Array, or
   // function type gets its own C definition (native emitted the wrapper
   // around an undefined function type before).
