@@ -1114,6 +1114,13 @@ export function cxxMethodCallShape(
               seen = seen + 1;
               continue;
             }
+            let signature = rebaseModuleFunctionSignature(
+              modules,
+              location.moduleIndex,
+              moduleIndex,
+              method.signature
+            );
+            signature.parameterNames = copy method.signature.parameterNames;
             const shape = NativeMethodCallShape({
               name: method.name.copyBytes(0, method.name.byteLength),
               ownerName: modules[location.moduleIndex].symbols[location.symbolIndex].name.copyBytes(
@@ -1128,12 +1135,7 @@ export function cxxMethodCallShape(
               ownerTypeParameters: Array<String>(),
               ownerTypeArguments: Array<String>(),
               ownerTypeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
-              signature: rebaseModuleFunctionSignature(
-                modules,
-                location.moduleIndex,
-                moduleIndex,
-                method.signature
-              ),
+              signature,
               objectiveCSelector: "",
               objectiveCReturnsInstanceType: false,
               objectiveCNativeReturnType: "",

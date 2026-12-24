@@ -13,6 +13,8 @@ inline double widen(double value) { return value * 2.5; }
 inline long long pick(long long value) { return value - 1; }
 inline unsigned long long pick(unsigned long long value) { return value + 1; }
 inline long span(long value) { return value * 3; }
+inline int mix(int first, long long second, long long third) { return first + (int)(second + third); }
+inline int mix(long long first, int second, int third) { return (int)first - second - third; }
 
 namespace inner {
 inline int depth(int value) { return value + 100; }

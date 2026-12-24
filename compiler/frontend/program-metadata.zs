@@ -288,7 +288,7 @@ function appendMemberLocation(inout output: TextBuffer, in member: ModuleMethodS
 }
 
 // The method or constructor a checked call names, when its type declares it.
-function resolvedMember(in symbol: ModuleSymbol, in resolution: ModuleCallResolution): Option<ModuleMethodSignature> {
+export function resolvedMember(in symbol: ModuleSymbol, in resolution: ModuleCallResolution): Option<ModuleMethodSignature> {
   match (in symbol.typeSignature) {
     some(signature) => {
       if (resolution.kind == "constructor") {

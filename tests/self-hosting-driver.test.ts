@@ -6126,8 +6126,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   copyFileSync(resolve(dirname(cppNamespaces), "shapes.hpp"), resolve(directory, "shapes.hpp"));
   const cppNamespaceVariant = resolve(directory, "cpp-namespace-variant.zs");
   for (const [from, to, message] of [
-    ["shapes.geometry.pick(u64(5))", "shapes.geometry.pick(5)", '11:45: error[Z0803]: call to foreign function "geometry.pick" is ambiguous'],
-    ['g.widen(2.0)', 'g.widen("x")', '9:28: error[Z0803]: no overload of foreign function "geometry.widen" accepts these arguments'],
+    ["shapes.geometry.pick(u64(5))", "shapes.geometry.pick(5)", '11:41: error[Z0803]: call to "geometry.pick" is ambiguous'],
+    // One member wins an argument and loses two: neither beats the other.
+    ["g.inner.depth(2)", "g.mix(1, 2, 3)", '12:51: error[Z0803]: call to "geometry.mix" is ambiguous'],
+    ['g.widen(2.0)', 'g.widen("x")', '9:23: error[Z0803]: no overload of "geometry.widen" accepts (String)'],
     ["labels.Point({ id: 4 })", "shapes.Point({ id: 4 })", '7:24: error: native type "Point" is ambiguous across C++ namespaces'],
     ["labels.Point({ id: 4 })", 'labels.Point({ id: "x" })', "7:36: error: expected i32, found String"],
     ["const point: shapes.geometry.Point", "const point: shapes.labels.Point", "6:59: error: expected shapes.labels.Point, found shapes.geometry.Point"],
@@ -6154,7 +6156,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   for (const [from, to, expected] of [
     ["copied.value.value()", "copied.value.plus(0)", "answer=42, copies=2, drops=3, live=0\n"],
     ["copied.value.value()", "copied.value.plus(2.5) > 1.0 ? 1 : 0", "answer=1, copies=2, drops=3, live=0\n"],
-    ["copied.value.value()", 'copied.value.plus("no")', '13:27: error[Z0803]: no overload of native method "zcpp.ManagedValue.plus" accepts these arguments'],
+    ["copied.value.value()", 'copied.value.plus("no")', '13:23: error[Z0803]: no overload of "zcpp.ManagedValue.plus" accepts (String)'],
     ["let copied = owner;", "const copied = owner;", '12:10: error: mutable native method "add" requires addressable let storage'],
     ["struct NativeOwner {", "class NativeOwner {", '10:9: error[Z1000]: C++ value "zcpp::ManagedValue" stored in a class, Option, Result, enum payload, or collection is not executable in the native compiler yet'],
   ]) {
@@ -12956,7 +12958,7 @@ test("reads `@thread(main)` in declaration files in both compilers", () => {
 // including a generic member instantiated from another module, and calls in
 // generic code, whose member is chosen once for every instance.
 test("checks and runs overloaded functions through the standalone native driver", async () => {
-  const { directory, driver } = standaloneDriver();
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
   const program = resolve(directory, "overloading");
   const build = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-overloading/main.zs"), program], {
     encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
@@ -13245,7 +13247,7 @@ test("checks and runs overloaded functions through the standalone native driver"
   ]);
 
   // Hover and definition follow the member a call reached, or a value chose.
-  const server = startLanguageServer(driver, process.env);
+  const server = startLanguageServer(driver, foreignAdapterEnvironment);
   try {
     await server.request("initialize", { processId: null, capabilities: {} });
     server.notify("initialized", {});
@@ -13267,6 +13269,41 @@ test("checks and runs overloaded functions through the standalone native driver"
       textDocument: { uri }, position: lspPosition(metadataText, "show", 5),
     });
     assert.deepEqual(valueDefinition.result.range.start, lspPosition(metadataText, "show", 2));
+
+    // An imported name is the whole set until a call or a type chooses; a
+    // renamed import, a namespace, and a C++ header keep the member's own text.
+    const importer = resolve(directory, "overloading-importer.zs");
+    const importerText = [
+      'import { show, show as display } from "./overloading-metadata.zs";',
+      'import metadata from "./overloading-metadata.zs";',
+      'import shapes from "shapes.hpp";',
+      "export function use(): f64 {",
+      "  const a = display(3);",
+      "  const f: (value: i32) => String = metadata.show;",
+      "  return shapes.geometry.widen(2.0);",
+      "}",
+      "",
+    ].join("\n");
+    copyFileSync(resolve(projectRoot, "tests/fixtures/native-cpp-namespaces/shapes.hpp"), resolve(directory, "shapes.hpp"));
+    writeFileSync(importer, importerText);
+    const importerUri = `file://${realpathSync(importer)}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: importerUri, languageId: "z", version: 1, text: importerText } });
+    assert.deepEqual(await server.diagnosticsFor(importerUri), []);
+    const asked = async (method: string, needle: string, occurrence: number) => (await server.request(method, {
+      textDocument: { uri: importerUri }, position: lspPosition(importerText, needle, occurrence),
+    })).result;
+    const both = "```z\nexport overload function show(value: i32): String\nexport overload function show(value: String): String\n```\n\n2 overloads";
+    assert.equal((await asked("textDocument/hover", "show", 1)).contents.value, both);
+    assert.equal((await asked("textDocument/hover", "display", 1)).contents.value, both);
+    assert.deepEqual((await asked("textDocument/definition", "show", 1)).map((site: any) => [site.uri, site.range.start]),
+      [[uri, lspPosition(metadataText, "show", 1)], [uri, lspPosition(metadataText, "show", 2)]]);
+    for (const [needle, occurrence] of [["display", 2], ["show", 3]] as const) {
+      assert.equal((await asked("textDocument/hover", needle, occurrence)).contents.value,
+        "```z\nexport overload function show(value: i32): String\n```", needle);
+      assert.deepEqual((await asked("textDocument/definition", needle, occurrence)).range.start,
+        lspPosition(metadataText, "show", 1), needle);
+    }
+    assert.equal((await asked("textDocument/hover", "widen", 1)).contents.value, "```z\nfunction widen(value: f64): f64\n```");
     assert.equal((await server.request("shutdown", null)).result, null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
@@ -13538,6 +13575,12 @@ test("checks and runs overloaded methods and constructors through the standalone
       textDocument: { uri }, position: lspPosition(metadataText, "add", 5),
     });
     assert.equal(hovered.result.contents.value, "```z\noverload function add(x: String): i32\n```");
+    // `new C(...)` answers with the constructor it runs.
+    const built = { textDocument: { uri }, position: lspPosition(metadataText, 'C("a")') };
+    assert.equal((await server.request("textDocument/hover", built)).result.contents.value,
+      "```z\noverload constructor(name: String)\n```");
+    assert.deepEqual((await server.request("textDocument/definition", built)).result.range.start,
+      lspPosition(metadataText, "constructor", 2));
     assert.equal((await server.request("shutdown", null)).result, null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
