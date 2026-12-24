@@ -367,6 +367,7 @@ export const selfHostEmitFixtureClassifications: Readonly<
   "self-host-emit-thread-any-deinit.zs": focusedPositive,
   "self-host-emit-thread-main-callable.zs": focusedPositive,
   "self-host-emit-thread-cancel-main-match.zs": focusedPositive,
+  "self-host-emit-thread-cancel-main-race.zs": focusedPositive,
   "self-host-emit-thread-cancel-main-while.zs": focusedPositive,
   "self-host-emit-thread-cancel-main.zs": focusedPositive,
   "self-host-emit-thread-cancel.zs": focusedPositive,
