@@ -5401,6 +5401,40 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(directCallbackRun.status, 0, directCallbackRun.stderr);
+  // A closure written in a call from main-thread code runs on that thread when
+  // C calls it during the call or its contract says `thread caller`, so it may
+  // use main-thread state. No other closure may.
+  const mainCallbackRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/callbacks-main-thread.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mainCallbackRun.status, 0, mainCallbackRun.stderr);
+  assert.equal(mainCallbackRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "kept 4 7 7\nduring 24 24\ndirect 11\n");
+  const anyThreadHeader = resolve(projectRoot, "tests/fixtures/callbacks-any-thread.h");
+  for (const [name, start] of [
+    ["a caller off main", "function start(counter: Counter): void { callbacks.z_register_context_callback(move (value: i32): i32 => counter.read()); }"],
+    ["a nested closure", "@thread(main)\nfunction start(counter: Counter): void { callbacks.z_register_context_callback(move (value: i32): i32 => { const later = move (): i32 => counter.read(); return later(); }); }"],
+    ["a stored closure", "@thread(main)\nfunction start(counter: Counter): void { const read = move (value: i32): i32 => counter.read(); callbacks.z_register_context_callback(move read); }"],
+    ["thread any", "@thread(main)\nfunction start(counter: Counter): void { any.z_start_any_thread_callback(1, move (value: i32): i32 => zero()); }"],
+  ] as const) {
+    writeFileSync(directCallback, `
+      import callbacks from "${callbackHeader}";
+      import any from "${anyThreadHeader}";
+      import { thread } from "std/thread";
+      @thread(main)
+      class Counter { count: i32; function read(): i32 { return this.count; } }
+      @thread(main)
+      function zero(): i32 { return 0; }
+      ${start}
+      @thread(main)
+      function main(): i32 { start(new Counter({ count: 0 })); return 0; }
+    `);
+    const refused = spawnSync(driver, ["check", directCallback], {
+      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(refused.status, 1, `${name}: ${refused.stderr}`);
+    assert.match(refused.stderr, /error\[Z0711\]: (?:method "Counter\.read"|function "zero") requires thread\.main executor context/, name);
+  }
   // A C callback with a context receives opaque handles as borrowed views,
   // enums, and its context anywhere, including through a typedef such as
   // GLib's gpointer; the adapter takes the header's exact signature.
