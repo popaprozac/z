@@ -48,6 +48,9 @@ export struct ModuleResolveError {
   notes: Array<ModuleResolveNote> = Array<ModuleResolveNote>();
   // A fix to suggest, printed last with no location; empty for none.
   help: String = "";
+  // For a fault in the type a generic's caller chose: what the body does here.
+  // An instance reports the error at that call, with this as a note.
+  instanceNote: String = "";
 }
 
 export function moduleResolutionError(

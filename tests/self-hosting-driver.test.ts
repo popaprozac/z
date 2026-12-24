@@ -3939,6 +3939,79 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout, "5 33 square;label abc;square;square;label z;\npieces 3\n");
   }
+  // A generic body's `T: Shape` value becomes a `Shape` value, and a named
+  // value moved or copied into one is boxed (native emitted C that did not
+  // compile before).
+  const boundedValuesProgram = resolve(directory, "trait-bounded-values");
+  const boundedValuesBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-trait-bounded-values.zs"), boundedValuesProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(boundedValuesBuild.status, 0, boundedValuesBuild.stderr);
+  const sanitizedBoundedValues = resolve(directory, "trait-bounded-values-sanitized");
+  const sanitizedBoundedValuesBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${boundedValuesProgram}.c`, "-o", sanitizedBoundedValues,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedBoundedValuesBuild.status, 0, sanitizedBoundedValuesBuild.stderr);
+  for (const program of [boundedValuesProgram, sanitizedBoundedValues]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "drop a",
+      "argument 2 6",
+      "drop bb",
+      "initializer 2",
+      "drop ccc",
+      "assignment 3",
+      "drop first",
+      "returned 6",
+      "elements 12 9",
+      "payload 16",
+      "field 25",
+      "square",
+      "square",
+      "collect 4",
+      "word",
+      "later 36",
+      "shelf 5",
+      "drop dd",
+      "drop eee",
+      "moved 2 3 1",
+      "drop second",
+      "",
+    ].join("\n"));
+  }
+  // What the bound does not give. A main-thread type is refused at the call
+  // that chose it, with a note at the conversion.
+  const boundedRefusal = resolve(directory, "trait-bounded-refusal.zs");
+  for (const [members, expected] of [
+    ["function f<T: Shape>(inout x: T): void { change(inout x); }",
+      /:8:49: error: inout parameter of trait type Shape needs a Shape binding, found T/],
+    ["function f<T>(x: T): f64 { return boxed(move x); }", /:8:41: error: expected Shape, found T/],
+    ["function f<S: Source<String>>(x: S): i32 { return number(move x); }",
+      /:8:58: error: expected Source<i32>, found S/],
+    ["function f<T: Shape>(x: T): f64 { return boxed(x); }\n@thread(main) function area(): f64 { return f(new Pane()); }",
+      /:9:46: error: Pane is bound to thread\.main.*\(in specialization f<T = Pane>\)\n.*:8:48: note: the Pane becomes a Shape value here/],
+    ["struct Tool { function f<T: Shape>(x: T): f64 { return boxed(x); } }\n"
+      + "@thread(main) function area(): f64 { return Tool({}).f(new Pane()); }",
+      /:9:55: error: Pane is bound to thread\.main.*\(in specialization f<T = Pane>\)\n.*:8:62: note: the Pane becomes a Shape value here/],
+  ] as const) {
+    writeFileSync(boundedRefusal, [
+      "trait Shape { function area(): f64; }",
+      "trait Source<T> { function get(): T; }",
+      "@thread(main) class Pane implements Shape { constructor() {} function area(): f64 { return 9.0; } }",
+      "struct Square implements Shape { side: f64; function area(): f64 { return this.side; } }",
+      "function boxed(shape: Shape): f64 { return shape.area(); }",
+      "function change(inout shape: Shape): void { shape = Square({ side: 1.0 }); }",
+      "function number(source: Source<i32>): i32 { return source.get(); }",
+      members,
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", boundedRefusal], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(refused.status, 1, members);
+    assert.match(refused.stderr, expected);
+  }
   // A function type nested in an unused declaration's optional, Array, or
   // function type gets its own C definition (native emitted the wrapper
   // around an undefined function type before).

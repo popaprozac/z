@@ -56,6 +56,7 @@ import {
   ModuleResolveErrorKind,
   moduleResolutionError,
   ModuleResolveError,
+  ModuleResolveNote,
   ModuleGraph,
   ModuleCallResolution,
   ModuleDefaultArguments,
@@ -1271,6 +1272,10 @@ struct LoweredGenericMethodUse {
   allTypeArgumentIdentities: Array<String>;
   typeArgumentModules: Array<usize>;
   typeArgumentSymbols: Array<usize>;
+  // The first call that asked for this instance.
+  requestModuleIndex: usize;
+  requestLine: usize;
+  requestColumn: usize;
 }
 
 struct LoweredGenericFunctionUse {
@@ -3203,6 +3208,7 @@ function collectGenericFunctionUses(
 function collectGenericMethodUseForSignature(
   in graph: ModuleGraph,
   consumerModuleIndex: usize,
+  requestModuleIndex: usize,
   in resolution: ModuleCallResolution,
   in sourceArguments: Array<String>,
   in ownerName: String,
@@ -3295,12 +3301,16 @@ function collectGenericMethodUseForSignature(
     allTypeArgumentIdentities: move allArgumentIdentities,
     typeArgumentModules: move argumentModules,
     typeArgumentSymbols: move argumentSymbols,
+    requestModuleIndex,
+    requestLine: resolution.line,
+    requestColumn: resolution.column,
   }));
 }
 
 function appendGenericMethodUseForResolution(
   in graph: ModuleGraph,
   consumerModuleIndex: usize,
+  requestModuleIndex: usize,
   in resolution: ModuleCallResolution,
   in sourceArguments: Array<String>,
   inout uses: Array<LoweredGenericMethodUse>
@@ -3317,6 +3327,7 @@ function appendGenericMethodUseForResolution(
     some(signature) => try collectGenericMethodUseForSignature(
       graph,
       consumerModuleIndex,
+      requestModuleIndex,
       resolution,
       sourceArguments,
       symbol.name,
@@ -3377,6 +3388,7 @@ function collectGenericMethodUses(
       )) continue;
       try appendGenericMethodUseForResolution(
         graph,
+        consumerModuleIndex,
         consumerModuleIndex,
         resolution,
         resolution.typeArguments,
@@ -3468,7 +3480,8 @@ function closeGenericMethodDemandGraph(
   for (const call of instanceBodyCalls) {
     const resolution = view graph.modules[call.ownerModuleIndex].semanticEvidence.callResolutions[call.resolutionIndex];
     if (resolution.kind != "method" && resolution.kind != "staticMethod") continue;
-    try appendGenericMethodUseForResolution(graph, call.consumerModuleIndex, resolution, call.arguments,
+    try appendGenericMethodUseForResolution(graph, call.consumerModuleIndex, call.ownerModuleIndex,
+      resolution, call.arguments,
       inout methodUses);
   }
   for (const functionUse of functionUses) {
@@ -3523,6 +3536,7 @@ function closeGenericMethodDemandGraph(
       try appendGenericMethodUseForResolution(
         graph,
         functionUse.consumerModuleIndex,
+        ownerModuleIndex,
         resolution,
         concreteArguments,
         inout methodUses
@@ -3624,6 +3638,7 @@ function closeGenericMethodDemandGraph(
       try appendGenericMethodUseForResolution(
         graph,
         methodConsumerModuleIndex,
+        ownerModuleIndex,
         resolution,
         concreteArguments,
         inout methodUses
@@ -22831,6 +22846,13 @@ function traitImplementorType(
   in tree: ExpressionTree,
   index: usize
 ): Option<LoweredType> {
+  // `move x` and `copy x` widen from what `x` is: checking may record the
+  // widened type for the whole operand, or nothing.
+  if (
+    tree.nodes[index].kind == ExpressionKind.unaryExpression
+    && tree.nodes[index].children.length == 1
+    && (tree.nodes[index].value == "move" || tree.nodes[index].value == "copy")
+  ) return traitImplementorType(program, importedTypes, evidence, tree, tree.nodes[index].children[0]);
   // A call's own result type: checking records the widened type for the call.
   let actualType = Option<String>.none;
   if (tree.nodes[index].kind == ExpressionKind.callExpression) actualType = resolvedCallReturnTypeName(evidence, tree, index);
@@ -45080,6 +45102,34 @@ function genericDemandError(
   return annotated;
 }
 
+// `genericDemandError`, except that a fault in the type the caller chose is
+// reported at the call that chose it, with a note where the body meets it.
+function genericRequestError(
+  in parsed: Array<ParsedModule>,
+  in error: ModuleResolveError,
+  in callableName: String,
+  in parameters: Array<String>,
+  in arguments: Array<String>,
+  requestModuleIndex: usize,
+  requestLine: usize,
+  requestColumn: usize
+): ModuleResolveError {
+  let annotated = genericDemandError(error, callableName, parameters, arguments);
+  if (error.instanceNote.byteLength == 0 || requestModuleIndex >= parsed.length) return annotated;
+  annotated.notes.push(ModuleResolveNote({
+    path: copy error.path,
+    line: error.line,
+    column: error.column,
+    length: error.length,
+    message: copy error.instanceNote,
+  }));
+  annotated.path = copy parsed[requestModuleIndex].path;
+  annotated.line = requestLine;
+  annotated.column = requestColumn;
+  annotated.length = 1;
+  return annotated;
+}
+
 // A source diagnostic as the lowering phase reports one.
 function genericDemandMessage(in error: ModuleResolveError): String {
   let message = TextBuffer();
@@ -45358,7 +45408,8 @@ function validateGenericDemandExpressions(
           appendModuleEvidence(inout merged, graph.modules[use.ownerModuleIndex].semanticEvidence);
           checkedEvidence = move merged;
         }
-        failure(error) => throw genericDemandError(error, declaration.name, use.typeParameters, use.typeArguments);
+        failure(error) => throw genericRequestError(parsed, error, declaration.name, use.typeParameters,
+          use.typeArguments, use.requestModuleIndex, use.requestLine, use.requestColumn);
       }
       const result = attempt validateSpecializedExpressions(parsed[use.ownerModuleIndex], graph.modules,
         use.ownerModuleIndex, declaration, use.typeParameters, use.typeArguments,
@@ -45405,7 +45456,8 @@ function validateGenericDemandExpressions(
             appendModuleEvidence(inout merged, graph.modules[use.ownerModuleIndex].semanticEvidence);
             checkedEvidence = move merged;
           }
-          failure(error) => throw genericDemandError(error, method.name, parameters, use.allTypeArguments);
+          failure(error) => throw genericRequestError(parsed, error, method.name, parameters,
+            use.allTypeArguments, use.requestModuleIndex, use.requestLine, use.requestColumn);
         }
         const result = attempt validateSpecializedExpressions(parsed[use.ownerModuleIndex], graph.modules,
           use.ownerModuleIndex, method, parameters, use.allTypeArguments,
