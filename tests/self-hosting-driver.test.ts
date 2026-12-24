@@ -3714,6 +3714,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(lentHandleRun.status, 0, lentHandleRun.stderr);
   assert.equal(lentHandleRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 21 5\ncanvas 4 4\nfound 7\nclosed 12 1\n");
+  // A handle or record made inside a header call's arguments is released once,
+  // after the call, and the statement keeps its order.
+  const madeHandles = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-handle-temporaries/main.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(madeHandles.status, 0, madeHandles.stderr);
+  assert.equal(madeHandles.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "3 4", "5 -1", "checked 7", "pens 7", "picked 1", "made 8", "pens 10",
+    "child 2", "1 2 3 4", "ink 5", "pens 11 nodes 0 inks 2", "",
+  ].join("\n"));
   // Whatever would store it, free it, or lend it to a Z function names one type.
   const lentRefused = resolve(directory, "foreign-lent-handles");
   cpSync(lentHandles, lentRefused, { recursive: true, filter: (path) => !path.includes(".z-cache") });

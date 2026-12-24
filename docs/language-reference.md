@@ -1637,6 +1637,11 @@ const size = measure(Options({ title: "Import", tags: Array<String>("json") }));
 So does a function passed by its own name, as in `call(eight)`. In the native
 compiler an async call needs a function value bound to a `const` first (`Z0704`).
 
+In the native compiler a header function's `in` parameter also borrows a C
+handle or record that the argument itself makes, as in
+`pen_width(pen_open(3))`, and its release runs after the call. A Z function
+needs such a value bound to a `const` first.
+
 The temporary is destroyed exactly once after the call, including when the call
 throws. An operand that `&&`, `||`, or `?:` skips creates no temporary. This
 applies to function, method, and constructor calls and to calls through
