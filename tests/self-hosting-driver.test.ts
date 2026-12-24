@@ -11606,6 +11606,36 @@ test("reads native handle addresses with usize.addressOf natively", () => {
   }
 }, 300_000);
 
+test("runs only the requested tests when one project runs several at once natively", async () => {
+  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const project = resolve(directory, "parallel-tests");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(project, "z.json"), JSON.stringify({ target: { name: "parallel-tests", entry: "one.test.zs" } }));
+  for (const name of ["one", "two"]) {
+    writeFileSync(
+      resolve(project, `${name}.test.zs`),
+      `import { expect } from "std/test";\n\ntest "${name}" {\n  expect(1 + 1).toEqual(2);\n}\n`,
+    );
+  }
+  // Every run used to build .z-cache/test/tests, so one could start the
+  // program another had just written and report its tests as passed.
+  const runs = await Promise.all(["one", "two", "one", "two", "one", "two"].map((name) =>
+    new Promise<{ name: string; status: number | null; output: string }>((done) => {
+      const child = spawn(driver, ["test", `${name}.test.zs`], { cwd: project, env: foreignAdapterEnvironment });
+      let output = "";
+      child.stdout.on("data", (chunk) => { output += chunk; });
+      child.stderr.on("data", (chunk) => { output += chunk; });
+      child.on("close", (status) => done({ name, status, output }));
+    })));
+  for (const { name, status, output } of runs) {
+    assert.equal(status, 0, output);
+    assert.match(output, new RegExp(`^test ${name} \\.\\.\\. ok$`, "m"));
+    assert.ok(!output.includes(`test ${name === "one" ? "two" : "one"} `), output);
+  }
+  // Only the last run's program and C stay.
+  assert.deepEqual(readdirSync(resolve(project, ".z-cache/test")).sort(), ["tests", "tests.c"]);
+}, 300_000);
+
 test("compiles a multi-module Z application through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   const applicationSource = resolve(

@@ -292,6 +292,9 @@ bodies, for generators that run before the generated bodies check: declaration
 errors are listed in its JSON `diagnostics`, and it exits 0 whenever it writes
 JSON. See [the native driver](../compiler/driver/README.md) for the schema. `build`
 retains generated C in its cache while publishing the requested native output.
+Several `z test` runs can go side by side in one project: each builds in a
+directory of its own, and the last to finish leaves its program and C in
+`.z-cache/test`. On Windows they take turns.
 Native `run` uses the project-local
 `.z-cache/run` and skips Clang when emitted C, target/toolchain settings,
 foreign evidence, and resolved library bytes are unchanged. Header contracts

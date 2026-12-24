@@ -1,5 +1,10 @@
 import console from "std/console";
-import { compilerHostPlatform, compilerHostUsesMinGW } from "./host-platform.zs";
+import {
+  compilerFileOlderThan,
+  compilerHostPlatform,
+  compilerHostUsesMinGW,
+  compilerTemporaryDirectory,
+} from "./host-platform.zs";
 import { Set } from "std/collections";
 import fs from "std/fs";
 import process from "std/process";
@@ -406,17 +411,14 @@ function buildProject(
   return try buildLoadedProject(project, outputPath, release);
 }
 
-function testProject(
-  in entryPath: String,
-  in generatedPath: Option<String>
+// Builds and runs a project's tests in `directory`, which no other run may be
+// using.
+function runTestsIn(
+  in project: NativeProject,
+  in emitted: String,
+  in directory: String
 ): i32 throws String {
-  const input = try resolveCommandInput(entryPath);
-  try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath, false);
-  const emitted = try emitTestModulesC(project.modules, project.graph);
-  const outputDirectory = `${project.config.directory}/.z-cache/test`;
-  try fs.createDirectories(outputDirectory);
-  const outputPath = hostExecutablePath(`${outputDirectory}/tests`);
+  const outputPath = hostExecutablePath(`${directory}/tests`);
   const compilationExitCode = try compileEmittedProject(
     project,
     emitted,
@@ -427,6 +429,55 @@ function testProject(
   if (compilationExitCode != 0) return compilationExitCode;
   const arguments = Array<String>();
   return try process.run(outputPath, arguments);
+}
+
+// Removes the directories that interrupted test runs left, a day later.
+function removeInterruptedTests(in outputDirectory: String): void throws String {
+  const names = try fs.list(outputDirectory);
+  for (const name of names) {
+    if (!name.startsWith(".run-") || name.byteLength != 11) continue;
+    const path = `${outputDirectory}/${name}`;
+    if (compilerFileOlderThan(path, 24)) try fs.deleteTree(path);
+  }
+}
+
+// Moves a finished run's program and C to `outputDirectory`, where a debugger
+// can find the last ones, and removes the run's directory.
+function keepFinishedTests(in directory: String, in outputDirectory: String): void throws String {
+  const names = try fs.list(directory);
+  for (const name of names) {
+    try fs.replace(`${directory}/${name}`, `${outputDirectory}/${name}`);
+  }
+  try fs.deleteTree(directory);
+}
+
+function testProject(
+  in entryPath: String,
+  in generatedPath: Option<String>
+): i32 throws String {
+  const input = try resolveCommandInput(entryPath);
+  try validateGeneratedProjectInput(input, generatedPath);
+  const project = try loadProject(input.entryPath, generatedPath, false);
+  const emitted = try emitTestModulesC(project.modules, project.graph);
+  const outputDirectory = `${project.config.directory}/.z-cache/test`;
+  try fs.createDirectories(outputDirectory);
+  // Runs side by side in one project must not run each other's program.
+  const directory = compilerTemporaryDirectory(`${outputDirectory}/.run-`);
+  if (directory.byteLength == 0) {
+    // Windows makes no such directory, so runs there take turns.
+    const turn = try fs.lock(`${outputDirectory}/tests.lock`);
+    const turnExitCode = try runTestsIn(project, emitted, outputDirectory);
+    turn.unlock();
+    return turnExitCode;
+  }
+  const outcome = attempt runTestsIn(project, emitted, directory);
+  // What cannot be moved or removed never changes the tests' result.
+  const kept = attempt keepFinishedTests(directory, outputDirectory);
+  const removed = attempt removeInterruptedTests(outputDirectory);
+  return match (outcome) {
+    success(exitCode) => exitCode;
+    failure(message) => throw message;
+  };
 }
 
 function hasNativeCExport(in project: NativeProject): boolean {
