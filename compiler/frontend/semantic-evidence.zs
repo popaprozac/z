@@ -610,6 +610,7 @@ export function recordForeignCallFacts(
             mode: argument.mode.copyBytes(0, argument.mode.byteLength),
             thread: argument.thread.copyBytes(0, argument.thread.byteLength),
             adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
+            cxxType: copy argument.cxxType,
           })
         );
         if (

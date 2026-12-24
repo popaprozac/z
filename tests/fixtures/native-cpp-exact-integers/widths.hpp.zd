@@ -1,0 +1,6 @@
+declare module "widths.hpp" {
+  export type widths.Counter {
+    copy;
+    deinit;
+  }
+}

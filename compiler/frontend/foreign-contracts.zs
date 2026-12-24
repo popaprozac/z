@@ -143,6 +143,8 @@ export struct NativeForeignParameterContract {
   fixedValue: String;
   // The string argument a call must pass to choose this declaration.
   literal: String = "";
+  // The C++ integer type a call gives this argument; see exactCxxInteger.
+  cxxType: String = "";
 }
 
 export struct NativeForeignFunctionContract {
@@ -2810,6 +2812,29 @@ function foreignCxxValueTypeIndex(
   };
 }
 
+// C++ chooses an overload again from the call Z writes, and one Z type stands
+// for several C++ ones: `long` and `long long` are both `i64`, and an `i8`
+// literal is written as an `int`. So a C++ call names each integer argument's
+// type. Empty for `int`, which is what Z writes for an `i32`, and outside C++.
+function exactCxxInteger(
+  in declarations: RawForeignModuleDeclarations,
+  in rawParameter: RawForeignParameter,
+  in typeName: String
+): String {
+  if (!declarations.cPlusPlus) return "";
+  if (!isIntegerTypeName(typeName) && typeName != "usize" && typeName != "isize") return "";
+  let spelling = copy rawParameter.nativeType;
+  match (in rawParameter.resolvedNativeType) {
+    some(resolved) => spelling = copy resolved;
+    none => match (in rawParameter.canonicalNativeType) {
+      some(canonical) => spelling = copy canonical;
+      none => {}
+    }
+  }
+  if (stringStartsWith(spelling, "const ")) spelling = spelling.copyBytes(6, spelling.byteLength);
+  return spelling == "int" ? "" : spelling;
+}
+
 // A header parameter: a C++ `const T &` lends `T` (Z `in`); other spellings
 // are values. Mutable and rvalue references are a later tier.
 function foreignInferredParameter(
@@ -2860,6 +2885,7 @@ function foreignInferredParameter(
   let abiMode = "value";
   if (capability == "in") abiMode = "inValue";
   else if (capability == "inout") abiMode = "reference";
+  const cxxType = capability == "value" ? exactCxxInteger(declarations, rawParameter, typeName) : "";
   return NativeForeignParameterContract({
     name: parameterName,
     capability,
@@ -2867,6 +2893,7 @@ function foreignInferredParameter(
     typeName,
     nullOnly: false,
     fixedValue: "",
+    cxxType,
   });
 }
 
@@ -5991,6 +6018,9 @@ export function normalizeForeignContracts(
           none => throw `native Z declaration record parameter "${contract.parameters[parameterIndex].name}" requires a scalar-field struct layout`;
         }
       }
+      const cxxType = capability == "value" && abiMode == "value"
+        ? exactCxxInteger(declarations, declarations.parameters[rawParameterIndex], typeName)
+        : "";
       parameters.push(NativeForeignParameterContract({
         name: contract.parameters[parameterIndex].name.copyBytes(
           0,
@@ -6001,6 +6031,7 @@ export function normalizeForeignContracts(
         typeName,
         nullOnly: false,
         fixedValue: "",
+        cxxType,
       }));
       parameterIndex = parameterIndex + 1;
     }

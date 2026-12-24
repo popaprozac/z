@@ -326,6 +326,9 @@ export enum LoweredExpressionKind {
   checkedShiftRightInteger,
   checkedNegateInteger,
   integerConversion,
+  // An integer argument of a C++ call, given the parameter's exact type (value)
+  // so that C++ chooses the overload Z did.
+  cxxIntegerArgument,
   numericBitReinterpretation,
   // `usize.addressOf(in handle)`: the one child is the borrowed native pointer.
   nativeHandleAddress,
@@ -9992,6 +9995,14 @@ function resolvedCxxMethodName(
   return copy evidence.callResolutions[resolutionIndex].cppMethodName;
 }
 
+// The argument, given its exact C++ integer type when the call must say it.
+function exactCxxArgument(inout output: Array<LoweredExpression>, value: usize, in cxxType: String): usize {
+  if (cxxType.byteLength == 0) return value;
+  let children = Array<usize>();
+  children.push(value);
+  return pushExpression(inout output, LoweredExpressionKind.cxxIntegerArgument, cxxType, children, Array<String>());
+}
+
 // A C++ method on a C++ value: the receiver and arguments pass as C++ binds
 // them (by value or reference); C++ runs any copy the call needs.
 function lowerCxxMethodCall(
@@ -10029,6 +10040,7 @@ function lowerCxxMethodCall(
   labels.push(receiverLabel);
   const parameterModes = resolvedCallParameterModes(program, evidence, tree, index);
   const parameterTypes = resolvedCallParameterTypes(program, evidence, tree, index);
+  const argumentTypes = copy evidence.callResolutions[resolvedCallResolutionIndex(evidence, tree, index)].cppArgumentTypes;
   let argument: usize = 1;
   while (argument < tree.nodes[index].children.length) {
     const argumentInput = tree.nodes[index].children[argument];
@@ -10039,7 +10051,8 @@ function lowerCxxMethodCall(
       program, importedTypes, evidence, tree, argumentInput,
       parameterTypes[argument - 1], inout output
     );
-    children.push(value);
+    const cxxType = argumentTypes.length >= argument ? copy argumentTypes[argument - 1] : "";
+    children.push(exactCxxArgument(inout output, value, cxxType));
     labels.push(parameterModes.length >= argument
       ? copy parameterModes[argument - 1]
       : "value");
@@ -10543,6 +10556,7 @@ function resolvedForeignArguments(
       mode: argument.mode.copyBytes(0, argument.mode.byteLength),
       thread: argument.thread.copyBytes(0, argument.thread.byteLength),
       adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
+      cxxType: copy argument.cxxType,
     }));
   }
   return arguments;
@@ -10668,6 +10682,7 @@ function collectForeignLowering(
         mode: argument.mode.copyBytes(0, argument.mode.byteLength),
         thread: argument.thread.copyBytes(0, argument.thread.byteLength),
         adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
+        cxxType: copy argument.cxxType,
       }));
     }
     functions.push(LoweredForeignFunction({
@@ -21761,7 +21776,7 @@ function lowerExpressionNode(
           nativeLabels.push("value");
           continue;
         }
-        nativeChildren.push(children[nativeArgument.source + 1]);
+        nativeChildren.push(exactCxxArgument(inout output, children[nativeArgument.source + 1], nativeArgument.cxxType));
         if (callLabels.length > nativeArgument.source && callLabels[nativeArgument.source] == "inValue") {
           nativeLabels.push("inValue");
           continue;

@@ -172,7 +172,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     cPlusPlus: false,
   };
   const encoded = encodeForeignFunctionDeclarationStream(declarations, 8);
-  assert.match(encoded, /^ZFDCL0000000000000012\nM/);
+  assert.match(encoded, /^ZFDCL0000000000000013\nM/);
   assert.equal(
     encodeForeignFunctionDeclarationStream({
       ...declarations,
@@ -300,7 +300,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
     [directory],
   ).get("native");
   assert.ok(objcStream);
-  assert.match(objcStream, /^ZFDCL0000000000000012\nM/);
+  assert.match(objcStream, /^ZFDCL0000000000000013\nM/);
   assert.match(objcStream, /\nQ/);
   assert.match(objcStream, /\nI/);
   assert.match(objcStream, /\nJ/);
@@ -6192,6 +6192,8 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     ["examples/interop/cpp/cpp-move-only-enum.zs", /^enum answer=42, moves=[1-9][0-9]*, live=0\n$/],
     ["tests/fixtures/native-cpp-array-values.zs", /^len=1 copies=3 drops=5 live=1\n$/],
     ["tests/fixtures/native-cpp-argument-order.zs", /^1\n2\n3\n4\n5\n6\n7\nlive=0 0\n$/],
+    // C++ runs the overload Z chose, for each kind of call and integer width.
+    ["tests/fixtures/native-cpp-exact-integers/main.zs", /^1 2\n3 4\n5 6\n7 8\n9 11\n20 21\n22 23\n24 25\n30 31\n$/],
     // C++ moves, C++-payload enums and trait checks only in class bodies.
     ["tests/fixtures/native-cpp-class-body-passes.zs", /^made 40 41 true false\ndeinit 50 51 false\nlive=0\n$/],
   ] as const) {

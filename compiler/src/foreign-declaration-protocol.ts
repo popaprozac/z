@@ -9,7 +9,7 @@ import type {
 } from "./foreign-ir.ts";
 import { objcParameterNativeSpelling } from "./foreign-type-spelling.ts";
 
-export const foreignDeclarationProtocolVersion = 18;
+export const foreignDeclarationProtocolVersion = 19;
 
 function hexNumber(value: number): string {
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -111,6 +111,7 @@ function cxxValueMembers(type: ForeignNamedType): CxxMemberRecord[] {
 
 /**
  * Versioned bootstrap wire format for producer-facing foreign declarations.
+ * Version 19 adds a C++ member parameter's native type with typedefs resolved.
  * Version 16 carries the target's C `long` width and C++ value types: their
  * copy/move/deinit and thread facts, and their constructors, static methods,
  * and methods (with receiver access) as native spellings.
@@ -252,6 +253,7 @@ export function encodeForeignFunctionDeclarationStream(
           optionalText(parameter.name),
           text(parameter.type.cName),
           optionalText(cxxCanonicalSpelling(parameter.type)),
+          text(parameter.resolvedNativeType ?? parameter.type.cName),
         ].join(""));
       }
       for (let availabilityIndex = 0; availabilityIndex < overload.metadata.availability.length; availabilityIndex += 1) {
