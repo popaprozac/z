@@ -2498,6 +2498,9 @@ function qualifyNativeTypeSpelling(
   const pointer = /^(.+?)\s*\*$/.exec(normalized);
   const base = stripValueQualifiers(reference?.[1] ?? pointer?.[1] ?? normalized);
   if (namedTypes.has(base)) return retainedSpelling;
+  // The standard library's integer names, such as std::int8_t, are the C ones.
+  const integer = /^std::((?:u?int(?:(?:_fast|_least)?\d+|ptr|max)|size|ptrdiff)_t)$/.exec(base)?.[1];
+  if (integer && namedTypes.has(integer)) return retainedSpelling.replace(base, integer);
   for (let depth = namespacePath.length; depth > 0; depth -= 1) {
     const qualified = `${namespacePath.slice(0, depth).join("::")}::${base}`;
     if (!namedTypes.has(qualified)) continue;

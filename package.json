@@ -1,6 +1,7 @@
 {
   "name": "z-lang-bootstrap",
   "private": true,
+  "license": "Apache-2.0 WITH LLVM-exception",
   "type": "module",
   "packageManager": "bun@1.3.14",
   "scripts": {

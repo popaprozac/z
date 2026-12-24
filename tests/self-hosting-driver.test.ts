@@ -6320,6 +6320,8 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     ["tests/fixtures/native-cpp-argument-order.zs", /^1\n2\n3\n4\n5\n6\n7\nlive=0 0\n$/],
     // C++ runs the overload Z chose, for each kind of call and integer width.
     ["tests/fixtures/native-cpp-exact-integers/main.zs", /^1 2\n3 4\n5 6\n7 8\n9 11\n20 21\n22 23\n24 25\n30 31\n$/],
+    // `std::int8_t` and the rest are the C names, in members and functions.
+    ["tests/fixtures/native-cpp-std-integers/main.zs", /^42 40 2 84\n$/],
     // C++ moves, C++-payload enums and trait checks only in class bodies.
     ["tests/fixtures/native-cpp-class-body-passes.zs", /^made 40 41 true false\ndeinit 50 51 false\nlive=0\n$/],
   ] as const) {
