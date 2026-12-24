@@ -102,6 +102,8 @@ more than one best candidate remains, with a note for each; declaration order
 is never a tiebreaker. The generated call gives each integer argument the
 parameter's exact C++ type, so C++ runs the overload Z chose even where one Z
 type stands for several, as `i64` does for `long` and `long long`.
+The standard library's integer names, such as `std::int8_t` and `std::size_t`,
+mean the same as the C names without `std::`.
 
 Opaque C++ values can carry an adjacent lifecycle contract without repeating
 their native layout:
