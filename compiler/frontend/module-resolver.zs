@@ -5410,6 +5410,33 @@ function isNativeObjectiveCObjectType(
   };
 }
 
+// Whether `typeName` is a Z class that extends an Objective-C class, or a
+// nullable one.
+function isNativeObjCSubclassType(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): boolean {
+  const target = nullableTargetType(typeName);
+  const className = target.byteLength > 0 ? copy target : copy typeName;
+  const base = nativeObjCSubclassBase(modules, moduleIndex, className);
+  return base.byteLength > 0;
+}
+
+// Whether `fieldName` is one of the fields a Z class that extends an
+// Objective-C class declares itself, not a property it inherits.
+function isNativeSubclassStoredField(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in ownerType: String,
+  in fieldName: String
+): boolean {
+  return match (aggregateFieldShape(modules, moduleIndex, ownerType, fieldName)) {
+    some(field) => field.nativeSubclassStorage;
+    none => false;
+  };
+}
+
 function optionalReceiverPayloadType(in typeName: String): Option<String> {
   match (genericTypeShape(typeName)) {
     some(generic) => {
@@ -12638,6 +12665,7 @@ function inferExpressionNodeKind(
       if (
         left.byteLength > 0
         && !isNativeObjectiveCObjectType(modules, moduleIndex, left)
+        && !isNativeObjCSubclassType(modules, moduleIndex, left)
       ) {
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
@@ -13747,7 +13775,8 @@ function inferExpressionNodeKind(
       }
       const captureType = valueBindingType(bindings, capture);
       if (valueBindingIsInstanceNarrowed(bindings, capture)
-        && !isNativeObjectiveCObjectType(modules, moduleIndex, captureType)) {
+        && !isNativeObjectiveCObjectType(modules, moduleIndex, captureType)
+        && !isNativeObjCSubclassType(modules, moduleIndex, captureType)) {
         // The trait value's storage keeps its box; a capture would need the
         // implementor in place, which closures do not take yet.
         throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
@@ -18973,7 +19002,9 @@ function inferStatement(
                   inout bindings, inout evidence
                 );
                 receiverType = boundObjectiveCClass(modules, moduleIndex, bindings, receiverType);
-                importedObjectReceiver = isNativeObjectiveCObjectType(modules, moduleIndex, receiverType);
+                importedObjectReceiver = isNativeObjectiveCObjectType(modules, moduleIndex, receiverType)
+                  || (isNativeObjCSubclassType(modules, moduleIndex, receiverType)
+                    && !isNativeSubclassStoredField(modules, moduleIndex, receiverType, tree.nodes[root].value));
                 // The hybrid source-only graph has no Clang type metadata.
                 // Defer this identity-vs-value decision to its Stage 0 check,
                 // but never exempt a known native record or a Z value type.

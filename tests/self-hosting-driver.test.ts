@@ -5584,6 +5584,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/native-objc-instanceof-subclasses.zs", [
         "panel 1, view, toggle 3, button", "panel 1, none, none", "true false false true false true false", "",
       ].join("\n")],
+      // An inherited property of a Z class that extends an Objective-C one, set
+      // through a field and an `in` parameter; `instanceof` with such a value
+      // on the left; and a capture narrowed to such a class. Each was refused,
+      // though an imported object in the same place was not.
+      ["tests/fixtures/native-objc-subclass-properties.zs", "true renamed false\ntrue false false\n4 false\n"],
       // A type parameter that an Objective-C class bounds: no type met such a
       // bound, and the body could call methods on it but not read properties.
       ["tests/fixtures/native-objc-class-bounds.zs", [
@@ -5902,6 +5907,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "expected AppKit.NSTextField, found V"],
       ["@thread(main)\nfunction use<V: AppKit.NSView>(view: AppKit.NSView): V { return view; }",
         "expected V, found AppKit.NSView"],
+      // The class's own stored field, unlike a property it inherits.
+      ["@thread(main)\nclass Late extends AppKit.NSView {\n  private count: i32;\n"
+        + "  constructor(frame: AppKit.NSRect) { super.initWithFrame(frame); this.count = 0; }\n"
+        + "  function reset(in other: Late): void { other.count = 0; }\n}",
+        'cannot mutate storage through immutable binding "other"'],
     ] as const) {
       writeFileSync(classBound, 'import AppKit from "AppKit/AppKit.h";\nimport { thread } from "std/thread";\n'
         + `${members}\nfunction main(): i32 { return 0; }\n`);
