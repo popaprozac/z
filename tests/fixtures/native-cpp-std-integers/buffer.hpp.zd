@@ -1,0 +1,6 @@
+declare module "buffer.hpp" {
+  export type bytes.Buffer {
+    copy;
+    deinit;
+  }
+}
