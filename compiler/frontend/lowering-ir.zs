@@ -9127,6 +9127,40 @@ function lendTemporaryArgument(
   return value;
 }
 
+// A C handle or record made inside a header call's arguments, as in
+// `width(open(3))`: a header parameter borrows it, so the caller holds it for
+// the call and runs the release its contract names. A view is not the caller's.
+function holdForeignTemporary(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (heldByPreludeLocal(output, value)) return value;
+  if (output[value].kind == LoweredExpressionKind.borrowedTemporary) return value;
+  const made = tree.nodes[argumentInput].kind == ExpressionKind.argumentReferenceExpression
+    && tree.nodes[argumentInput].children.length == 1
+    ? tree.nodes[argumentInput].children[0]
+    : argumentInput;
+  // `c ? a : b` moves the name it picks, so its value is the caller's too.
+  if (tree.nodes[made].kind != ExpressionKind.callExpression
+    && tree.nodes[made].kind != ExpressionKind.conditionalExpression) return value;
+  const typeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, made)) {
+    some(name) => name;
+    none => return value;
+  };
+  if (stringStartsWith(typeName, "view ")) return value;
+  const type = try lowerModuleTypeName(program, importedTypes, typeName);
+  if (type.kind != LoweredTypeKind.foreignHandleType && type.kind != LoweredTypeKind.foreignStructType) return value;
+  if (!moduleTypeNeedsCleanup(program, importedTypes, type)) return value;
+  const owned = wrapOwnedStorageType(program, importedTypes, tree, made, type, value, inout output);
+  return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+    type.name, Array<usize>(owned), Array<String>("foreign"));
+}
+
 // `fill(inout values, 7)` where the parameter is a Slice and `values` an
 // array: the array's storage is lent as a Slice the caller holds for the
 // call, so the callee writes the array's own elements. Any other `inout`
@@ -21524,6 +21558,11 @@ function lowerExpressionNode(
         parameterModes.length >= argument
         && parameterModes[argument - 1] == "in"
       ) value = try lendTemporaryArgument(program, importedTypes, tree, argumentInput, value, inout output);
+      // A header call's recorded mode is `inValue` where C takes the handle itself.
+      if (foreignTarget.byteLength > 0 && parameterModes.length >= argument
+        && (parameterModes[argument - 1] == "in" || parameterModes[argument - 1] == "inValue")) {
+        value = try holdForeignTemporary(program, importedTypes, evidence, tree, argumentInput, value, inout output);
+      }
       if (
         callLabels.length >= argument
         && callLabels[argument - 1] == "in"

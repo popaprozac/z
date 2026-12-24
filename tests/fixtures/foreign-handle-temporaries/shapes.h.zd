@@ -1,0 +1,32 @@
+declare module "shapes.h" {
+  export type ZNode {
+    share node_ref;
+    deinit node_unref;
+  }
+  export type ZInk {
+    move;
+    deinit ink_free;
+  }
+  export function pen_open(width: _): _ {
+    deinit pen_close;
+  }
+  export function pen_find(width: _): _ | null {
+    deinit pen_close;
+  }
+  export function pen_close(move pen: _): _;
+  export function pen_width(in pen: _ | null): _;
+  export function pen_check(in pen: _, width: _): void throws _ {
+    success 0;
+  }
+  export function node_new(value: _): _ {
+    owned;
+  }
+  export function node_add(in parent: _, in child: _): _;
+  export function node_child(in parent: _): _;
+  export function ink_new(length: _): _ {
+    owned;
+  }
+  export function ink_free(move ink: _): _;
+  export function ink_length(in ink: _): _;
+  export function ink_length_at(in ink: _): _;
+}

@@ -809,6 +809,10 @@ Storing it, returning it, or passing it to `move` or to a Z function still needs
 the one type that names its release. The borrow works the same when the header
 shows the struct's fields, as C's `FILE` does on macOS.
 
+A handle made inside the call's arguments, as in `pen_width(pen_open(3))`, is
+released right after the call. Bind it to a `const` when C keeps the pointer, as
+a renderer keeps its window: the `const` then lives to the end of its scope.
+
 Resource types have no implicit ownership default, and an unclassified producer
 or parameter is withheld from checked Z. A producer return cannot simultaneously
 be a status projection and an `owned`/`borrowed` resource channel; status plus

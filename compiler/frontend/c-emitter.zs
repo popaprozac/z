@@ -5535,11 +5535,29 @@ function appendConsoleCall(
 // The address of a borrowed value. A plain enum case is a C constant with no
 // storage, so it is held in a compound literal for the borrow. A string
 // literal borrows static storage: a compound literal is a temporary in C++.
+// `(held = open(3), held)`: a C handle or record made for one call, kept in the
+// statement's storage so it is released after.
+function appendForeignTemporary(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize,
+  in prefix: String
+): void throws String {
+  output.append(`(_z_stage1_borrow_${index} = `);
+  try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+  output.append(`, ${prefix}_z_stage1_borrow_${index})`);
+}
+
 function appendAddressOf(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   value: usize
 ): void throws String {
+  if (declaration.expressions[value].kind == LoweredExpressionKind.borrowedTemporary
+    && labelsContain(declaration.expressions[value].labels, "foreign")) {
+    try appendForeignTemporary(inout output, declaration, value, "&");
+    return;
+  }
   if (declaration.expressions[value].kind == LoweredExpressionKind.stringValue) {
     output.append("Z_STRING_LITERAL_ADDRESS(");
     appendCStringLiteral(inout output, declaration.expressions[value].value);
@@ -7188,6 +7206,10 @@ function appendExpression(
       output.append("}[0])");
       return;
     }
+    if (labelsContain(declaration.expressions[index].labels, "foreign")) {
+      try appendForeignTemporary(inout output, declaration, index, "");
+      return;
+    }
     output.append(`_z_stage1_borrow_${index}`);
     return;
   }
@@ -8834,7 +8856,8 @@ function appendBorrowedTemporaryInitializers(
     && !(declaration.expressions[index].labels.length == 1
       && (declaration.expressions[index].labels[0] == "discarded"
         || declaration.expressions[index].labels[0] == "cleanup-free"
-        || declaration.expressions[index].labels[0] == "class"))
+        || declaration.expressions[index].labels[0] == "class"
+        || declaration.expressions[index].labels[0] == "foreign"))
   ) {
     throw "native C emission received an unsupported borrowed temporary type";
   }
@@ -8842,6 +8865,11 @@ function appendBorrowedTemporaryInitializers(
     throw "native C emission received a malformed borrowed temporary";
   }
   appendIndent(inout output, depth);
+  if (labelsContain(declaration.expressions[index].labels, "foreign")) {
+    // Made where the call uses it, so the statement keeps its order.
+    output.append(`${declaration.expressions[index].value} _z_stage1_borrow_${index};\n`);
+    return;
+  }
   output.append("Z_");
   output.append(declaration.expressions[index].value);
   output.append(labelsContain(declaration.expressions[index].labels, "class") ? " *" : " ");
