@@ -7,6 +7,8 @@ import {
 import {
   equivalentTypes,
   sourceTypeDisplayName,
+  traitValueBoundProblem,
+  traitValueMeetsBound,
   typeSatisfiesTrait,
 } from "./semantic-type-identities.zs";
 import { substituteGenericType } from "./semantic-type-ownership.zs";
@@ -314,6 +316,7 @@ export function requireGenericConstraints(
         argument,
         requiredTrait
       )
+      || traitValueMeetsBound(modules, moduleIndex, argument, requiredTrait)
     ) continue;
     const displayedArgument = sourceTypeDisplayName(
       modules,
@@ -325,11 +328,12 @@ export function requireGenericConstraints(
       moduleIndex,
       requiredTrait
     );
+    const problem = traitValueBoundProblem(modules, moduleIndex, argument, requiredTrait);
     throw genericCallError(
       module,
       tree,
       index,
-      `${displayedArgument} does not satisfy ${displayedTrait} for ${constraint.parameter} in "${functionName}"`
+      `${displayedArgument} does not satisfy ${displayedTrait} for ${constraint.parameter} in "${functionName}"${problem}`
     );
   }
 }

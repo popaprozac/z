@@ -33,6 +33,8 @@ import {
   sourceTypeDisplayName,
   symbolIsZTrait,
   transparentTypeName,
+  traitValueBoundProblem,
+  traitValueMeetsBound,
   typeSatisfiesTrait,
   typeSymbolLocation,
   weakTargetTypeSupported,
@@ -391,6 +393,7 @@ function validateGenericTypeConstraints(
         argument,
         requiredTrait
       )
+      || traitValueMeetsBound(modules, moduleIndex, argument, requiredTrait)
     ) continue;
     const displayedArgument = sourceTypeDisplayName(
       modules,
@@ -402,10 +405,11 @@ function validateGenericTypeConstraints(
       moduleIndex,
       requiredTrait
     );
+    const problem = traitValueBoundProblem(modules, moduleIndex, argument, requiredTrait);
     throw validationError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
-      `${displayedArgument} does not satisfy ${displayedTrait} for ${constraint.parameter} in "${generic.base}"`,
+      `${displayedArgument} does not satisfy ${displayedTrait} for ${constraint.parameter} in "${generic.base}"${problem}`,
       line,
       column
     );

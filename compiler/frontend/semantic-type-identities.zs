@@ -1188,8 +1188,8 @@ export function generatorIteratorElement(in typeName: String): String {
   };
 }
 
-// What a `for` loop reads from a type that implements `Iterator<T>`: the
-// element type T, or "" when the type does not declare it.
+// What a `for` loop reads from a type that implements `Iterator<T>`, or from a
+// value of that trait: the element type T, or "" for any other type.
 export function iteratorElementType(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -1200,6 +1200,8 @@ export function iteratorElementType(
     none => return "";
   };
   const transparent = transparentTypeName(modules, moduleIndex, typeName);
+  const stepped = iteratorTraitElement(modules, moduleIndex, transparent);
+  if (stepped.byteLength > 0) return stepped;
   const arguments = match (genericTypeShape(transparent)) {
     some(shape) => copy shape.arguments;
     none => Array<String>();
@@ -1285,6 +1287,53 @@ export function typeSatisfiesTrait(
     }
     none => false;
   };
+}
+
+// Whether `argument` is the trait `requiredTrait` itself. A value of it meets
+// a bound on it: a generic body calls the requirements through the value.
+export function traitValueMeetsBound(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in argument: String,
+  in requiredTrait: String
+): boolean {
+  if (
+    !typeIsZTrait(modules, moduleIndex, argument)
+    || !equivalentTypes(modules, moduleIndex, argument, requiredTrait)
+  ) return false;
+  const problem = traitValueBoundProblem(modules, moduleIndex, argument, requiredTrait);
+  return problem.byteLength == 0;
+}
+
+// Why a value of the trait `requiredTrait` does not meet a bound on it, as the
+// end of the error that says so: its first requirement that a trait value has
+// no entry for, such as one with type parameters. "" when `argument` is any
+// other type.
+export function traitValueBoundProblem(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in argument: String,
+  in requiredTrait: String
+): String {
+  if (
+    !typeIsZTrait(modules, moduleIndex, argument)
+    || !equivalentTypes(modules, moduleIndex, argument, requiredTrait)
+  ) return "";
+  const traitName = transparentTypeName(modules, moduleIndex, argument);
+  const location = match (typeSymbolLocation(modules, moduleIndex, traitName)) {
+    some(found) => found;
+    none => return "";
+  };
+  match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+    some(signature) => {
+      for (const method of signature.methods) {
+        if (!method.staticMethod && method.signature.typeParameters.length == 0) continue;
+        return `; its requirement "${method.name}" cannot be called through a trait value`;
+      }
+    }
+    none => {}
+  }
+  return "";
 }
 
 // An imported Objective-C protocol, then every protocol it extends,

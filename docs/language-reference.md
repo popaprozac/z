@@ -3620,6 +3620,9 @@ let countdown = Countdown({ current: 3 });
 const total = sum(inout countdown); // 6
 ```
 
+A trait value, as in `let steps: Iterator<i32> = Countdown({ current: 3 });`,
+is stepped the same way, by a loop or as the argument of `sum`.
+
 Built-in arrays, slices, maps, and sets keep the borrowed collection semantics
 described above and reject `of inout`. Consuming iteration, mutable element
 access, cleanup-bearing object-pattern extraction, move-only foreign iterator
@@ -4259,7 +4262,8 @@ function inspect<T: Source<i32>>(inout source: T): i32 {
 Generic traits remain statically dispatched. The fixed-point compiler
 specializes a constrained generic for its concrete argument and emits a direct
 call to that concrete method; it does not allocate a trait object or consult a
-vtable. The concrete demand may originate in another module, including a
+vtable, unless the argument is itself a [trait value](#trait-values). The
+concrete demand may originate in another module, including a
 private downstream type: the specialization remains owned by the generic's
 declaring module while its semantic type identity and cleanup contract come
 from the consumer. This works for generic free functions and independently
@@ -4301,6 +4305,12 @@ for (const child of children) { total = total + child.measure(width); }
   `Source<i32>`. The rules here apply to the type each caller chooses, so a
   caller that chooses a `@thread(main)` type for a trait that isn't gets the
   error, with a note where the body converts the value.
+- A trait value meets a bound on its own trait: the type parameter is then the
+  trait, and the body calls through the value. With
+  `function total<V: View>(in views: Array<V>): f64`, `total(children)` takes
+  the `Array<View>` above. A trait with a requirement that has type parameters
+  does not meet its own bound, because a trait value cannot call it; the error
+  names the requirement.
 - A trait value owns what it holds. It moves by default and cannot be copied
   with `copy`; dropping it runs the implementor's cleanup.
 - A stored implementor passed to an `in` parameter of the trait type is lent
