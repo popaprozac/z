@@ -268,6 +268,7 @@ import {
   unaryOperatorType,
 } from "./semantic-operators.zs";
 import {
+  lendsForeignHandle,
   ModuleSymbolLocation,
   equivalentTypes,
   rebaseTypeName,
@@ -10007,6 +10008,14 @@ function inferSignatureCallType(
           );
         }
       }
+    }
+    if (
+      callKind == "foreign"
+      && signature.parameterModes[parameterIndex] == "in"
+      && lendsForeignHandle(modules, moduleIndex, expected, argumentTypes[parameterIndex])
+    ) {
+      parameterIndex = parameterIndex + 1;
+      continue;
     }
     if (
       callKind == "foreign"

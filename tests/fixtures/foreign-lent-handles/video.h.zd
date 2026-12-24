@@ -1,0 +1,13 @@
+declare module "video.h" {
+  export function video_open(width: _): _ {
+    deinit video_close;
+  }
+  export function video_find(width: _): _ | null {
+    deinit video_close;
+  }
+  export function video_canvas(size: _): _ {
+    deinit video_canvas_free;
+  }
+  export function video_canvas_free(move canvas: _): _;
+  export function video_close(move window: _): _;
+}
