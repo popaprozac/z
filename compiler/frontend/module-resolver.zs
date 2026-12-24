@@ -246,6 +246,7 @@ import {
   isForeignUnionType,
   isActiveTypeParameter,
   boundIteratorElementType,
+  boundObjectiveCClass,
   typeMentionsActiveTypeParameter,
   isKnownMatchVariant,
   matchShape,
@@ -12245,6 +12246,7 @@ function inferExpressionNodeKind(
     if (node.optionalAccess || receiverWasView) try requireNonnullableMemberReceiver(
       module, modules, moduleIndex, tree, children[0], receiverValueType
     );
+    receiverValueType = boundObjectiveCClass(modules, moduleIndex, bindings, receiverValueType);
     if (memberName == "length" || memberName == "capacity") {
       const lengthOwnerType = transparentTypeName(modules, moduleIndex, receiverValueType);
       let fixedLength = false;
@@ -12617,6 +12619,7 @@ function inferExpressionNodeKind(
         inout bindings, inout evidence);
     }
     if (value == "instanceof") {
+      left = boundObjectiveCClass(modules, moduleIndex, bindings, left);
       if (tree.nodes[children[0]].kind == ExpressionKind.identifierExpression) {
         const checkedName = identifierLookupName(tree.nodes[children[0]].value);
         const narrowedFrom = valueBindingNarrowedFrom(bindings, checkedName);
@@ -12777,6 +12780,8 @@ function inferExpressionNodeKind(
       recordExpressionResolution(modules, moduleIndex, tree, children[1], right, inout evidence);
       return "boolean";
     }
+    left = boundObjectiveCClass(modules, moduleIndex, bindings, left);
+    right = boundObjectiveCClass(modules, moduleIndex, bindings, right);
     const result = try binaryOperatorType(
       module,
       modules,
@@ -17986,6 +17991,16 @@ function inferExpressionNodeKind(
               );
               if (cxxCallType.byteLength > 0) return cxxCallType;
             }
+            const receiverClass = boundObjectiveCClass(modules, moduleIndex, bindings, ownerType);
+            if (receiverClass != ownerType) {
+              throw resolutionError(
+                ModuleResolveErrorKind.unknownMember,
+                module.path,
+                `type ${receiverClass} has no method ${methodName}`,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
+            }
             if (isActiveTypeParameter(bindings, ownerType)) {
               throw resolutionError(
                 ModuleResolveErrorKind.unknownMember,
@@ -18925,6 +18940,7 @@ function inferStatement(
                 let receiverType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree,
                   receiver, inout bindings, inout evidence);
                 if (stringStartsWith(receiverType, "view ")) receiverType = receiverType.copyBytes(5, receiverType.byteLength);
+                receiverType = boundObjectiveCClass(modules, moduleIndex, bindings, receiverType);
                 let receiverVisiting = Array<String>();
                 if (!typeIsNativeObjCReference(modules, moduleIndex, receiverType)
                   && typeHasCleanup(modules, moduleIndex, receiverType, receiverVisiting)) {
@@ -18939,7 +18955,8 @@ function inferStatement(
               module, modules, moduleIndex, tree, root, bindings, false
             );
             if (mutationRoot.byteLength > 0) {
-              const rootType = valueBindingType(bindings, mutationRoot);
+              const declaredRootType = valueBindingType(bindings, mutationRoot);
+              const rootType = boundObjectiveCClass(modules, moduleIndex, bindings, declaredRootType);
               const storageType = transparentTypeName(modules, moduleIndex, rootType);
               const mutableClassIdentity = typeIsClassReference(module, modules, moduleIndex, storageType)
                 && !valueBindingIsBorrowed(bindings, mutationRoot);
@@ -18951,10 +18968,11 @@ function inferStatement(
                 // aggregate or its deinit owns the slot. Readonly properties
                 // and assignments to the slot itself are still checked below.
                 const receiverIndex = tree.nodes[root].children[0];
-                const receiverType = try inferExpressionNodeType(
+                let receiverType = try inferExpressionNodeType(
                   module, modules, moduleIndex, arena, tree, receiverIndex,
                   inout bindings, inout evidence
                 );
+                receiverType = boundObjectiveCClass(modules, moduleIndex, bindings, receiverType);
                 importedObjectReceiver = isNativeObjectiveCObjectType(modules, moduleIndex, receiverType);
                 // The hybrid source-only graph has no Clang type metadata.
                 // Defer this identity-vs-value decision to its Stage 0 check,
@@ -19049,7 +19067,7 @@ function inferStatement(
               && tree.nodes[root].children.length == 1
             ) {
               const receiverIndex = tree.nodes[root].children[0];
-              const receiverType = try inferExpressionNodeType(
+              let receiverType = try inferExpressionNodeType(
                 module,
                 modules,
                 moduleIndex,
@@ -19059,6 +19077,7 @@ function inferStatement(
                 inout bindings,
                 inout evidence
               );
+              receiverType = boundObjectiveCClass(modules, moduleIndex, bindings, receiverType);
               assignmentObjectiveCProperty = isNativeObjectiveCObjectType(
                 modules,
                 moduleIndex,

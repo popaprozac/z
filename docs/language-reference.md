@@ -4242,6 +4242,21 @@ Multiple nominal constraints use intersections:
 function describe<T: Measured & Named>(in value: T): String { ... }
 ```
 
+A bound may also be an imported Objective-C class. The class and its
+subclasses meet it, imported or written in Z. In the body, a value of the type
+parameter has that class's members, works with `instanceof`, and converts to the
+class and to the classes it extends:
+
+```z
+@thread(main)
+function hide<V: AppKit.NSView>(view: V): V {
+  view.hidden = true;
+  return view;
+}
+
+hide(closeButton).setTitle("Close");   // the result is still an NSButton
+```
+
 Traits may also be generic. `trait Source<T>` describes a family of nominal
 contracts, and `implements Source<i32>` is checked against that concrete
 specialization. A constraint may name the same specialization:

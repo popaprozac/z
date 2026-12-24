@@ -5584,6 +5584,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/native-objc-instanceof-subclasses.zs", [
         "panel 1, view, toggle 3, button", "panel 1, none, none", "true false false true false true false", "",
       ].join("\n")],
+      // A type parameter that an Objective-C class bounds: no type met such a
+      // bound, and the body could call methods on it but not read properties.
+      ["tests/fixtures/native-objc-class-bounds.zs", [
+        "first second third true", "40 60", "returned false", "plain secure", "true false false",
+        "40 -1", "35 true", "21", "row 30 true true", "false true", "4 4 18", "",
+      ].join("\n")],
       // The same narrowing through a closure's capture, and a captured `let`
       // a closure assigns. The capture was passed as the storage's class
       // where the closure took the proved one, a narrowed read through it
@@ -5878,6 +5884,33 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(adapterCallCheck.stderr.includes(
       "type objc.Adapter<AppKit.NSMenuDelegate> has no method menuNeedsUpdate",
     ), adapterCallCheck.stderr);
+    // A class bound takes that class and its subclasses, and gives the body
+    // that class's members and conversions, no more.
+    const classBound = resolve(directory, "class-bound.zs");
+    for (const [members, message] of [
+      ["@thread(main)\nfunction name<F: AppKit.NSTextField>(in field: F): boolean { return field.hidden; }\n"
+        + "@thread(main)\nfunction use(in view: AppKit.NSView): boolean { return name(view); }",
+        'AppKit.NSView does not satisfy AppKit.NSTextField for F in "name"'],
+      ["@thread(main)\nclass Row<F: AppKit.NSTextField> { constructor() {} }\n"
+        + "@thread(main)\nfunction use(in row: Row<AppKit.NSView>): i32 { return 0; }",
+        'AppKit.NSView does not satisfy AppKit.NSTextField for F in "Row"'],
+      ["@thread(main)\nfunction use<V: AppKit.NSView>(in view: V): void { view.selectText(null); }",
+        "type AppKit.NSView has no method selectText"],
+      ["@thread(main)\nfunction use<V: AppKit.NSView>(in view: V): boolean { return view.editable; }",
+        "type AppKit.NSView has no field editable"],
+      ["@thread(main)\nfunction use<V: AppKit.NSView>(view: V): AppKit.NSTextField { return view; }",
+        "expected AppKit.NSTextField, found V"],
+      ["@thread(main)\nfunction use<V: AppKit.NSView>(view: AppKit.NSView): V { return view; }",
+        "expected V, found AppKit.NSView"],
+    ] as const) {
+      writeFileSync(classBound, 'import AppKit from "AppKit/AppKit.h";\nimport { thread } from "std/thread";\n'
+        + `${members}\nfunction main(): i32 { return 0; }\n`);
+      const refused = spawnSync(driver, ["check", classBound], {
+        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(refused.status, 1, members);
+      assert.ok(refused.stderr.includes(message), refused.stderr);
+    }
     // objc.bind has Stage 0's Z0810 rules and words. Native reports an
     // object-literal entry at its value: the parser keeps no key position yet.
     const bindHeader = resolve(projectRoot, "tests/fixtures/native-objc-bind.h");

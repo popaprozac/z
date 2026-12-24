@@ -1,6 +1,7 @@
 import { requireSettledExpressionType } from "./semantic-call-contracts.zs";
 import { integerLiteralFits } from "./numeric-literal.zs";
 import { activeTypeParameterSatisfiesTrait } from "./semantic-generic-inference.zs";
+import { boundObjectiveCClass } from "./semantic-member-lookups.zs";
 import {
   expressionStorageRootName,
   requireOwnedClosureEnvironment,
@@ -8,6 +9,7 @@ import {
 import {
   equivalentTypes,
   isUnresolvedExternalType,
+  objectiveCClassExtends,
   rebaseTypeName,
   sourceTypeDisplayName,
   typeIsZTrait,
@@ -390,41 +392,7 @@ export function nativeObjectiveCReferenceAssignable(
     none => return false;
   }
 
-  let current = actual.copyBytes(0, actual.byteLength);
-  let visiting = Array<String>();
-  while (current.byteLength > 0) {
-    if (equivalentTypes(modules, moduleIndex, expected, current)) return true;
-    match (typeSymbolLocation(modules, moduleIndex, current)) {
-      some(location) => {
-        const identity = `${location.moduleIndex}:${location.symbolIndex}`;
-        for (const visited of visiting) {
-          if (visited == identity) return false;
-        }
-        visiting.push(identity);
-        match (
-          in modules[location.moduleIndex].symbols[
-            location.symbolIndex
-          ].typeSignature
-        ) {
-          some(signature) => {
-            if (
-              (signature.foreignKind != "objcInterface" && signature.foreignKind != "objcSubclass")
-              || signature.foreignObjCSuperName.byteLength == 0
-            ) return false;
-            current = rebaseTypeName(
-              modules,
-              location.moduleIndex,
-              moduleIndex,
-              signature.foreignObjCSuperName
-            );
-          }
-          none => return false;
-        }
-      }
-      none => return false;
-    }
-  }
-  return false;
+  return objectiveCClassExtends(modules, moduleIndex, actual, expected);
 }
 
 function nativeObjectiveCAdapterAssignable(
@@ -579,11 +547,12 @@ export function requireExpressionType(
     error.instanceNote = `the ${implementorDisplay} becomes a ${traitDisplay} value here`;
     throw error;
   }
+  const actualClass = boundObjectiveCClass(modules, moduleIndex, bindings, actual);
   if (nativeObjectiveCReferenceAssignable(
     modules,
     moduleIndex,
     expected,
-    actual
+    actualClass
   )) return;
   const adapterExpected = transparentTypeName(modules, moduleIndex, expected);
   const adapterActual = transparentTypeName(modules, moduleIndex, actual);
