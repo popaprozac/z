@@ -9377,6 +9377,26 @@ function inferSignatureCallType(
       }
     }
   }
+  // So does one given to a C function that calls it during the call, or whose
+  // contract says `thread caller`: it runs and is released on this thread.
+  if (
+    callerExecutor.byteLength > 0
+    && targetModuleIndex < modules.length
+    && targetSymbolIndex < modules[targetModuleIndex].symbols.length
+    && modules[targetModuleIndex].symbols[targetSymbolIndex].foreignHeader.byteLength > 0
+  ) {
+    for (const argument of modules[targetModuleIndex].symbols[targetSymbolIndex].foreignArguments) {
+      if (argument.source >= argumentNodes.length || argument.source >= signature.parameterModes.length) continue;
+      const staysHere = argument.kind == "callbackAdapter"
+        ? argument.thread == "caller"
+        : argument.kind == "callbackDirect" && signature.parameterModes[argument.source] == "in";
+      if (staysHere && tree.nodes[argumentNodes[argument.source]].kind == ExpressionKind.closureExpression) {
+        addValueBinding(inout bindings,
+          `__z_native_inherited_callback_executor_${tree.nodes[argumentNodes[argument.source]].offset}`,
+          callerExecutor);
+      }
+    }
+  }
   let substitutions = copyValueBindings(initialSubstitutions);
   let explicitTypeArguments = false;
   match (explicitCallTypeArguments(tree, calleeIndex)) {

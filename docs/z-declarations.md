@@ -304,7 +304,7 @@ still use the Stage-0 compiler.
 | `project bytes: Slice<u8> { data buffer; length size * count; }` in a callback body | Project native callback byte parameters into one named borrowed `Slice<u8>` callback argument | Every named callback parameter and its native type are checked against the typedef |
 | `failure N;` in a callback body | Return numeric native value `N` if the Z callback throws | Checked against the nested callback's native return type, not the enclosing foreign function return |
 | `failure CONSTANT;` in a callback body | Return a header-defined native failure value if the Z callback throws | The constant must exist and be compatible with the callback return type; the thrown Z payload is destroyed at the boundary |
-| `thread caller;` | Callback invocation and release remain on the registering thread | Escaping closure environment uses ordinary thread-local ownership |
+| `thread caller;` | Callback invocation and release remain on the registering thread | Escaping closure environment uses ordinary thread-local ownership; a closure written in a call made from `@thread(main)` code may use main-thread state |
 | `thread any;` | Callback invocation and release may occur on arbitrary threads, including overlapping invocations | Escaping closure environment uses atomic ownership, every capture must satisfy Z's conservative concurrent-shareability rules, and C/Objective-C adapters enter the active Z runtime for bounded invocation and release |
 | `copy;` | Native value has usable copy construction | Enables `copy value` and copying aggregate storage that contains it |
 | `move;` | Native value has usable move construction | Enables ownership transfer and `std::move` lowering |

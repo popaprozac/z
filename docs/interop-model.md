@@ -809,6 +809,21 @@ callbacks only on the registering thread, call release exactly once after the
 final invocation, and never invoke the callback afterward. Those requirements
 are a trusted foreign contract, just like pointer ownership API notes.
 
+Since the callback stays on the registering thread, a closure written in a call
+made from `@thread(main)` code may use `@thread(main)` functions and classes, as
+a window procedure or a signal handler needs to:
+
+```z
+@thread(main)
+function listen(): void {
+  let counter = new Counter({ count: 0 });
+  native.on_event(move (kind) => counter.add(kind));
+}
+```
+
+So may a closure lent to a C function that calls it only during the call. A
+closure stored in a variable first, or nested in the one passed, does not.
+
 An API that may invoke or release the callback from arbitrary native threads
 uses the stronger contract:
 
