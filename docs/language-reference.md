@@ -4257,6 +4257,19 @@ function hide<V: AppKit.NSView>(view: V): V {
 hide(closeButton).setTitle("Close");   // the result is still an NSButton
 ```
 
+A class can extend such a type parameter, which gives several Objective-C
+classes one subclass body. Each instance is an Objective-C class of its own:
+
+```z
+@thread(main)
+class Tracked<Base: AppKit.NSWindow> extends Base { ... }
+
+const main = new Tracked<AppKit.NSWindow>(frame);
+const hud = new Tracked<AppKit.NSPanel>(frame);
+```
+
+See [One body for several superclasses](objc-subclass-design.md#one-body-for-several-superclasses).
+
 Traits may also be generic. `trait Source<T>` describes a family of nominal
 contracts, and `implements Source<i32>` is checked against that concrete
 specialization. A constraint may name the same specialization:
@@ -4308,7 +4321,7 @@ trait View {
 
 let children = Array<View>();
 children.push(Split({ ratio: 0.5 }));   // a struct moves into a box
-children.push(pane);                    // a class reference is shared
+children.push(pane);                    // a class reference or object is shared
 for (const child of children) { total = total + child.measure(width); }
 ```
 
@@ -4354,7 +4367,8 @@ if (child instanceof Label) {
 }
 ```
 
-- `Type` must be a struct or class that names the trait in `implements`, with
+- `Type` must be a struct or class, an Objective-C subclass written in Z
+  included, that names the trait in `implements`, with
   its type arguments (`child instanceof Box<i32>`); any other type is an error,
   because the check could never be true. The value must be in storage.
 - The narrowed binding reads, borrows, and (through `let`) mutates the held

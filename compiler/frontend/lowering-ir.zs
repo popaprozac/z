@@ -74,6 +74,7 @@ import {
   ModuleSymbolKind,
   ModuleTypeIdentity,
   ModuleTypeSignature,
+  ResolvedModule,
   parameterDefaultHelperName,
 } from "./semantic-model.zs";
 import {
@@ -100,8 +101,10 @@ import {
 import {
   ModuleSymbolLocation,
   collectTypeIdentities,
+  objectiveCSuperclass,
   rebaseTypeName,
   semanticTypeIdentity,
+  symbolTypeIdentity,
   sourceTypeDisplayName,
   symbolIsZTrait,
   transparentTypeName,
@@ -109,7 +112,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey, staticMethodValueAt } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -125,7 +128,7 @@ import fs from "std/fs";
 import { TextBuffer } from "std/text";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
-import { checkGenericAggregateInstance, checkGenericInstance } from "./module-resolver.zs";
+import { checkGenericAggregateInstance, checkGenericInstance, checkNativeObjCSubclassInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
 import { asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
@@ -559,6 +562,7 @@ export struct LoweredExpression {
   // reference (a class). The local's storage keeps the trait value.
   traitNarrowedImplementor: String = "";
   traitNarrowedClass: boolean = false;
+  traitNarrowedObject: boolean = false;
   objectiveCReceiverNativeType: String = "";
   objectiveCOwnedPayload: boolean = false;
   // Builds a C++-payload enum: emitted as its `make_<case>` factory.
@@ -1257,6 +1261,11 @@ struct LoweredGenericStructUse {
   referenceType: boolean;
   executorBound: boolean;
   traitInstance: boolean = false;
+  // An instance of a generic class that extends an Objective-C one: its actual
+  // superclass, and the methods only Z calls.
+  nativeSubclass: boolean = false;
+  nativeSuperclass: String = "";
+  nativeHelpers: Array<ModuleObjCSubclassHelper> = Array<ModuleObjCSubclassHelper>();
 }
 
 struct LoweredGenericMethodUse {
@@ -1478,6 +1487,11 @@ function encodedGenericStructName(
 ): String {
   let output = TextBuffer();
   output.append(`__z_mono_${ownerModuleIndex}_${ownerSymbolIndex}_`);
+  appendHexIdentity(identity, inout output);
+  return output.finish();
+}
+
+function appendHexIdentity(in identity: String, inout output: TextBuffer): void {
   let index: usize = 0;
   while (index < identity.byteLength) {
     const byte = identity.byteAt(index);
@@ -1485,7 +1499,55 @@ function encodedGenericStructName(
     output.appendAscii(functionIdentityHexDigit(byte & 15));
     index = index + 1;
   }
-  return output.finish();
+}
+
+// The emitted name of the instance `typeName` of the generic type at a symbol,
+// whose arguments `identities` resolves. A class that extends an Objective-C
+// one is an Objective-C class itself, named as an ordinary subclass is.
+function genericInstanceName(
+  in graph: ModuleGraph,
+  ownerModuleIndex: usize,
+  ownerSymbolIndex: usize,
+  in typeName: String,
+  in identities: Array<ModuleTypeIdentity>,
+  in path: String
+): String {
+  const canonical = canonicalGenericTypeIdentity(graph.modules, typeName, identities, path);
+  match (in graph.modules[ownerModuleIndex].symbols[ownerSymbolIndex].typeSignature) {
+    some(signature) => {
+      if (signature.foreignKind == "objcSubclass") {
+        let output = TextBuffer();
+        output.append(`${signature.foreignNativeName}__`);
+        appendHexIdentity(canonical, inout output);
+        return output.finish();
+      }
+    }
+    none => {}
+  }
+  return encodedGenericStructName(ownerModuleIndex, ownerSymbolIndex, canonical);
+}
+
+// The fields an instance stores itself. A class that extends an Objective-C one
+// also lists the properties it inherits, which are not its storage.
+function instanceStoredFields(in signature: ModuleTypeSignature): Array<ModuleFieldSignature> {
+  if (signature.foreignKind != "objcSubclass") return copy signature.fields;
+  let stored = Array<ModuleFieldSignature>();
+  for (const field of signature.fields) {
+    if (field.objectiveCGetter.byteLength == 0 && field.objectiveCSetter.byteLength == 0) stored.push(copy field);
+  }
+  return stored;
+}
+
+function nativeSubclassHelpers(in signature: ModuleTypeSignature): Array<ModuleObjCSubclassHelper> {
+  let helpers = Array<ModuleObjCSubclassHelper>();
+  if (signature.foreignKind != "objcSubclass") return helpers;
+  for (const method of signature.methods) {
+    if (method.objectiveCImplementationSelector.byteLength > 0) continue;
+    helpers.push(ModuleObjCSubclassHelper({
+      offset: method.offset, sourceName: overloadMethodName(method), receiverMode: copy method.receiverMode,
+    }));
+  }
+  return helpers;
 }
 
 function genericCallableSpecializationSuffix(
@@ -1528,7 +1590,16 @@ function typeIdentityAtPath(
   return Option<ModuleTypeIdentity>.none;
 }
 
+// The type itself, not the symbol that names it: files that import one header
+// separately each have their own symbol for its types.
+function declaredTypeIdentity(in modules: Array<ResolvedModule>, in identity: ModuleTypeIdentity): String {
+  return symbolTypeIdentity(modules, ModuleSymbolLocation({
+    moduleIndex: identity.targetModuleIndex, symbolIndex: identity.targetSymbolIndex,
+  }));
+}
+
 function canonicalGenericTypeIdentity(
+  in modules: Array<ResolvedModule>,
   in typeName: String,
   in identities: Array<ModuleTypeIdentity>,
   in path: String
@@ -1537,9 +1608,10 @@ function canonicalGenericTypeIdentity(
     some(generic) => {
       let output = TextBuffer();
       match (typeIdentityAtPath(identities, path)) {
-        some(identity) => output.append(
-          `@${identity.targetModuleIndex}:${identity.targetSymbolIndex}`
-        );
+        some(identity) => {
+          const declared = declaredTypeIdentity(modules, identity);
+          output.append(declared);
+        }
         none => output.append(generic.base);
       }
       output.append("<");
@@ -1551,6 +1623,7 @@ function canonicalGenericTypeIdentity(
           `${argumentIndex}`
         );
         const argument = canonicalGenericTypeIdentity(
+          modules,
           generic.arguments[argumentIndex],
           identities,
           childPath
@@ -1567,6 +1640,7 @@ function canonicalGenericTypeIdentity(
   if (nullable.byteLength > 0) {
     const childPath = genericTypeIdentityPath(path, "0");
     const target = canonicalGenericTypeIdentity(
+      modules,
       nullable,
       identities,
       childPath
@@ -1577,6 +1651,7 @@ function canonicalGenericTypeIdentity(
     const targetName = typeName.copyBytes(5, typeName.byteLength);
     const childPath = genericTypeIdentityPath(path, "0");
     const target = canonicalGenericTypeIdentity(
+      modules,
       targetName,
       identities,
       childPath
@@ -1587,6 +1662,7 @@ function canonicalGenericTypeIdentity(
     const targetName = typeName.copyBytes(9, typeName.byteLength);
     const childPath = genericTypeIdentityPath(path, "0");
     const target = canonicalGenericTypeIdentity(
+      modules,
       targetName,
       identities,
       childPath
@@ -1597,6 +1673,7 @@ function canonicalGenericTypeIdentity(
     some(array) => {
       const childPath = genericTypeIdentityPath(path, "0");
       const element = canonicalGenericTypeIdentity(
+        modules,
         array.elementType,
         identities,
         childPath
@@ -1619,6 +1696,7 @@ function canonicalGenericTypeIdentity(
           `p${parameterIndex}`
         );
         const parameterType = canonicalGenericTypeIdentity(
+          modules,
           signature.parameterTypes[parameterIndex],
           identities,
           parameterPath
@@ -1629,6 +1707,7 @@ function canonicalGenericTypeIdentity(
       output.append(")=>");
       const returnPath = genericTypeIdentityPath(path, "r");
       const returnType = canonicalGenericTypeIdentity(
+        modules,
         signature.returnType,
         identities,
         returnPath
@@ -1638,6 +1717,7 @@ function canonicalGenericTypeIdentity(
         output.append(" throws ");
         const errorPath = genericTypeIdentityPath(path, "e");
         const errorType = canonicalGenericTypeIdentity(
+          modules,
           signature.errorType,
           identities,
           errorPath
@@ -1653,8 +1733,7 @@ function canonicalGenericTypeIdentity(
     none => {}
   }
   match (typeIdentityAtPath(identities, path)) {
-    some(identity) => return
-      `@${identity.targetModuleIndex}:${identity.targetSymbolIndex}`;
+    some(identity) => return declaredTypeIdentity(modules, identity);
     none => {}
   }
   return typeName.copyBytes(0, typeName.byteLength);
@@ -2099,22 +2178,25 @@ function collectGenericStructUseFromType(
                 );
                 ownerParameterIndex = ownerParameterIndex + 1;
               }
+              const storedFields = instanceStoredFields(signature);
+              const nativeSubclass = signature.foreignKind == "objcSubclass";
+              const declaredAt = ModuleSymbolLocation({
+                moduleIndex: identity.targetModuleIndex, symbolIndex: identity.targetSymbolIndex,
+              });
               const fields = genericStructFields(
                 graph,
                 identity.targetModuleIndex,
                 consumerModuleIndex,
-                signature.fields,
+                storedFields,
                 substitutions
               );
-              const canonicalIdentity = canonicalGenericTypeIdentity(
+              const emittedName = genericInstanceName(
+                graph,
+                identity.targetModuleIndex,
+                identity.targetSymbolIndex,
                 typeName,
                 identities,
                 path
-              );
-              const emittedName = encodedGenericStructName(
-                identity.targetModuleIndex,
-                identity.targetSymbolIndex,
-                canonicalIdentity
               );
               let argumentModules = Array<usize>();
               let argumentSymbols = Array<usize>();
@@ -2142,7 +2224,7 @@ function collectGenericStructUseFromType(
               // containing aggregate so its completed ABI is available while
               // lowering the outer fields. Consumers then reuse that ABI;
               // they do not need to import private nested implementation types.
-              for (const field of signature.fields) {
+              for (const field of storedFields) {
                 const ownerFieldType = substituteGenericType(
                   field.typeName,
                   ownerSubstitutions
@@ -2208,9 +2290,11 @@ function collectGenericStructUseFromType(
                   graph,
                   identity.targetModuleIndex,
                   identity.targetModuleIndex,
-                  signature.fields,
+                  storedFields,
                   ownerSubstitutions
                 );
+                const ownerSuperclass = nativeSubclass
+                  ? objectiveCSuperclass(graph.modules, identity.targetModuleIndex, ownerSourceName, declaredAt) : "";
                 uses.push(LoweredGenericStructUse({
                   consumerModuleIndex: identity.targetModuleIndex,
                   ownerModuleIndex: identity.targetModuleIndex,
@@ -2234,6 +2318,9 @@ function collectGenericStructUseFromType(
                   executorBound: symbol.kind == ModuleSymbolKind.classSymbol
                     && signature.executorAffinity.byteLength > 0,
                   traitInstance: symbol.kind == ModuleSymbolKind.traitSymbol,
+                  nativeSubclass,
+                  nativeSuperclass: move ownerSuperclass,
+                  nativeHelpers: nativeSubclassHelpers(signature),
                 }));
               }
               if (!containsGenericStructUse(
@@ -2264,6 +2351,10 @@ function collectGenericStructUseFromType(
                   executorBound: symbol.kind == ModuleSymbolKind.classSymbol
                     && signature.executorAffinity.byteLength > 0,
                   traitInstance: symbol.kind == ModuleSymbolKind.traitSymbol,
+                  nativeSubclass,
+                  nativeSuperclass: nativeSubclass
+                    ? objectiveCSuperclass(graph.modules, consumerModuleIndex, typeName, declaredAt) : "",
+                  nativeHelpers: nativeSubclassHelpers(signature),
                 }));
               }
             }
@@ -15420,7 +15511,11 @@ function lowerExpressionNode(
     if (narrowed < evidence.expressionResolutions.length) {
       const proved = try lowerModuleTypeName(program, importedTypes,
         evidence.expressionResolutions[narrowed].typeName);
-      if (proved.kind == LoweredTypeKind.foreignObjCType) {
+      const heldTrait = evidenceResolutionAt(evidence, narrowedTraitKey(tree.nodes[index].offset));
+      if (proved.kind == LoweredTypeKind.foreignObjCType && heldTrait < evidence.expressionResolutions.length) {
+        output[read].traitNarrowedImplementor = copy proved.name;
+        output[read].traitNarrowedObject = true;
+      } else if (proved.kind == LoweredTypeKind.foreignObjCType) {
         output[read].objectiveCNarrowedClass = copy proved.name;
       } else if (proved.kind == LoweredTypeKind.structType || proved.kind == LoweredTypeKind.classType) {
         // Only a trait value narrows to a Z struct or class.
@@ -22838,7 +22933,8 @@ function expectedTraitType(
 }
 
 // The struct or class a value widens from when it becomes a trait value; none
-// when it is already a value of the trait.
+// when it is already a value of the trait. A Z class that extends an
+// Objective-C one is a class too, held as an Objective-C object.
 function traitImplementorType(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22906,6 +23002,11 @@ function traitImplementorType(
         if (actual.kind == LoweredTypeKind.structType || actual.kind == LoweredTypeKind.classType) {
           return Option.some(actual);
         }
+        if (actual.kind == LoweredTypeKind.foreignObjCType) {
+          for (const imported of importedTypes) {
+            if (imported.nativeObjCSubclass && imported.nativeTypeName == actual.name) return Option.some(actual);
+          }
+        }
       }
       failure(_) => {}
     }
@@ -22924,13 +23025,16 @@ function pushTraitValue(
   let labels = Array<String>();
   labels.push(copy implementor.name);
   labels.push(copy mode);
-  labels.push(implementor.kind == LoweredTypeKind.classType ? "class" : "struct");
+  if (implementor.kind == LoweredTypeKind.foreignObjCType) labels.push("object");
+  else labels.push(implementor.kind == LoweredTypeKind.classType ? "class" : "struct");
   return pushExpression(inout output, LoweredExpressionKind.traitValue, traitType.name,
     Array<usize>(value), labels);
 }
 
 // A stored implementor lent to an `in` parameter of trait type: a view of its
 // storage with its vtable, which the callee never drops. `value` otherwise.
+// ARC may release a local after its last use, which the view would be, so an
+// Objective-C object is retained by a trait value the caller holds instead.
 function lendTraitView(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22943,7 +23047,14 @@ function lendTraitView(
 ): usize {
   match (expectedTraitType(program, importedTypes, parameterTypeName)) {
     some(traitType) => match (traitImplementorType(program, importedTypes, evidence, tree, argumentInput)) {
-      some(implementor) => return pushTraitValue(traitType, implementor, "view", value, inout output);
+      some(implementor) => {
+        if (implementor.kind != LoweredTypeKind.foreignObjCType) {
+          return pushTraitValue(traitType, implementor, "view", value, inout output);
+        }
+        const held = pushTraitValue(traitType, implementor, "owned", value, inout output);
+        return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary, traitType.name,
+          Array<usize>(held), Array<String>());
+      }
       none => {}
     }
     none => {}
@@ -39267,6 +39378,48 @@ function genericTraitInstanceType(in use: LoweredGenericStructUse): LoweredImpor
   });
 }
 
+function nativeSubclassInstanceType(in use: LoweredGenericStructUse, in localName: String): LoweredImportedType {
+  return LoweredImportedType({
+    localName: copy localName,
+    targetName: copy use.emittedName,
+    nativeTypeName: copy use.emittedName,
+    kind: LoweredTypeKind.foreignObjCType,
+    nativeObjCSubclass: true,
+    nativeObjCZMethods: copy use.nativeHelpers,
+    executorBound: true,
+    threadShareable: false,
+    workerDestructible: false,
+    needsDeinit: false,
+    resourceRelease: "",
+    fields: Array<LoweredField>(),
+    variants: Array<LoweredVariant>(),
+    payloadBearing: false,
+    underlyingType: "",
+  });
+}
+
+// What an instance of a generic native subclass stores, then the properties of
+// the superclass it extends.
+function nativeSubclassInstanceFields(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in use: LoweredGenericStructUse
+): Array<LoweredField> throws String {
+  let fields = Array<LoweredField>();
+  for (const field of use.fields) {
+    fields.push(LoweredField({
+      name: copy field.name,
+      type: try lowerModuleTypeName(program, importedTypes, field.typeName),
+      optionalField: false, borrowedView: false, defaultTarget: "",
+    }));
+  }
+  const superclass = try lowerModuleTypeName(program, importedTypes, use.nativeSuperclass);
+  for (const imported of importedTypes) {
+    if (imported.nativeTypeName != superclass.name || imported.fields.length == 0) continue;
+    for (const field of imported.fields) { fields.push(copy field); }
+    break;
+  }
+  return fields;
+}
+
 function appendConcreteGenericStructs(
   in program: Program,
   in uses: Array<LoweredGenericStructUse>,
@@ -39280,6 +39433,8 @@ function appendConcreteGenericStructs(
   // any field is lowered, and the entries are completed at the end.
   let pending = Array<usize>();
   let slots = Array<usize>();
+  let nativePending = Array<usize>();
+  let nativeSlots = Array<usize>();
   let useIndex: usize = 0;
   for (const use of uses) {
     const current = useIndex;
@@ -39296,6 +39451,13 @@ function appendConcreteGenericStructs(
     // A trait instance has no fields; its layout comes from appendLoweredTraits.
     if (use.traitInstance) {
       importedTypes.push(genericTraitInstanceType(use));
+      continue;
+    }
+    // A native subclass is an Objective-C object, not a Z record.
+    if (use.nativeSubclass) {
+      nativePending.push(current);
+      nativeSlots.push(importedTypes.length);
+      importedTypes.push(nativeSubclassInstanceType(use, use.sourceName));
       continue;
     }
     pending.push(current);
@@ -39317,6 +39479,12 @@ function appendConcreteGenericStructs(
       payloadBearing: false,
       underlyingType: "",
     }));
+  }
+  let nativePosition: usize = 0;
+  while (nativePosition < nativePending.length) {
+    const nativeFields = try nativeSubclassInstanceFields(program, importedTypes, uses[nativePending[nativePosition]]);
+    importedTypes[nativeSlots[nativePosition]].fields = move nativeFields;
+    nativePosition = nativePosition + 1;
   }
   // An instance another module already lowered is taken as it is, flags
   // included; the fields of the rest are lowered here.
@@ -39493,6 +39661,7 @@ function genericMethodImportedTypes(
       (
         imported.kind == LoweredTypeKind.structType
         || imported.kind == LoweredTypeKind.classType
+        || use.nativeSubclass
       )
       && imported.targetName == use.emittedName
     ) {
@@ -39802,6 +39971,14 @@ function appendDeferredGenericAliasType(
     if (use.traitInstance) {
       let type = genericTraitInstanceType(use);
       type.localName = copy localName;
+      types.push(move type);
+      return true;
+    }
+    if (use.nativeSubclass) {
+      let type = nativeSubclassInstanceType(use, localName);
+      for (const known of types) {
+        if (known.nativeTypeName == use.emittedName && known.fields.length > 0) type.fields = copy known.fields;
+      }
       types.push(move type);
       return true;
     }
@@ -40168,6 +40345,12 @@ function indexedImportedType(
   }
 }
 
+// A generic class that extends an Objective-C one has no native type of its
+// own: each instance is an Objective-C class (nativeSubclassInstanceType).
+function genericNativeSubclass(in signature: ModuleTypeSignature): boolean {
+  return signature.foreignKind == "objcSubclass" && signature.typeParameters.length > 0;
+}
+
 // Carry the declaring module's checked Z-method proof with the canonical
 // native type. A consuming module has no local subclass plan of its own.
 function nativeZMethodsForType(
@@ -40227,6 +40410,7 @@ function graphObjectiveCTypesForLowering(
       ) continue;
       match (in symbol.typeSignature) {
         some(signature) => {
+          if (genericNativeSubclass(signature)) continue;
           const objcInterface = (signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass")
             && symbol.kind == ModuleSymbolKind.classSymbol;
           const objcProtocol = signature.foreignKind == "objcProtocol"
@@ -40395,6 +40579,7 @@ function importedTypesForModule(
     ) continue;
     match (in symbol.typeSignature) {
       some(signature) => {
+        if (genericNativeSubclass(signature)) continue;
         const objcInterface = (signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass")
           && symbol.kind == ModuleSymbolKind.classSymbol;
         const objcProtocol = signature.foreignKind == "objcProtocol"
@@ -40689,6 +40874,7 @@ function importedTypesForModule(
     if (targetSymbol >= graph.modules[targetModule].symbols.length) continue;
     match (in graph.modules[targetModule].symbols[targetSymbol].typeSignature) {
       some(signature) => {
+        if (genericNativeSubclass(signature)) continue;
         if (signature.foreignKind == "objcSubclass") {
           let alias = Option<LoweredImportedType>.none;
           for (const type of types) {
@@ -40812,7 +40998,7 @@ function importedTypesForModule(
   for (const symbol of graph.modules[moduleIndex].symbols) {
     match (in symbol.typeSignature) {
       some(signature) => {
-        if (signature.foreignKind != "objcSubclass") continue;
+        if (signature.foreignKind != "objcSubclass" || genericNativeSubclass(signature)) continue;
         let fields = Array<LoweredField>();
         for (const field of signature.fields) {
           fields.push(LoweredField({
@@ -41694,7 +41880,8 @@ function appendGenericDemandArgumentTypes(
     // its graph-wide foreign entry, found by native name: never as a Z
     // aggregate under its source spelling (`Card`, `AppKit.NSView`).
     const objcNativeName = match (in symbol.typeSignature) {
-      some(signature) => signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass"
+      some(signature) => !genericNativeSubclass(signature)
+        && (signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass")
         ? copy signature.foreignNativeName : "";
       none => "";
     };
@@ -41723,8 +41910,7 @@ function appendGenericDemandArgumentTypes(
       some(_) => {
         let identities = Array<ModuleTypeIdentity>();
         collectTypeIdentities(graph.modules, moduleIndex, sourceName, "", inout identities);
-        const canonical = canonicalGenericTypeIdentity(sourceName, identities, "");
-        instanceName = encodedGenericStructName(targetModuleIndex, targetSymbolIndex, canonical);
+        instanceName = genericInstanceName(graph, targetModuleIndex, targetSymbolIndex, sourceName, identities, "");
       }
       none => {}
     }
@@ -42764,6 +42950,9 @@ function appendLoweredTraits(
   // module from the instance its owner-spelled arguments name.
   for (const use of genericStructUses) {
     if (!use.traitInstance || use.consumerModuleIndex != moduleIndex || use.ownerModuleIndex != moduleIndex) continue;
+    let known = false;
+    for (const lowered of traits) { if (lowered.name == use.emittedName) known = true; }
+    if (known) continue;
     let substitutions = Array<NativeValueBinding>();
     let index: usize = 0;
     while (index < use.typeParameters.length && index < use.typeArguments.length) {
@@ -43012,6 +43201,85 @@ function appendLoweredProgram(
     inout maps, inout sets, inout functionTypes, inout structs, inout enums, inout functions);
 }
 
+// The Objective-C entries of one class that extends an Objective-C one: its
+// constructor, deinit, and methods, lowered from the evidence and types of the
+// class itself or of one instance of a generic one.
+function appendNativeSubclassFunctions(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in plan: ModuleObjCSubclassPlan,
+  in aggregate: AggregateDeclaration,
+  in sourcePath: String,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functions: Array<LoweredFunction>
+): void throws String {
+  const className = view plan.nativeName;
+  if (aggregate.constructors.length != 1) throw "native subclass lowering lost its constructor";
+  let constructed = try lowerConstructor(program, importedTypes, evidence,
+    sourcePath, aggregate.name, className, aggregate.constructors[0]);
+  constructed.name = `${className}___initializer`;
+  constructed.receiverType = Option.some(LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: copy className }));
+  constructed.nativeObjCClass = copy className;
+  constructed.nativeObjCEntry = Option.some(copy plan.initializer);
+  constructed.compilerIntrinsic = "objcInitializer";
+  rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout constructed);
+  functions.push(move constructed);
+  match (in aggregate.deinitializer) {
+    some(source) => {
+      let body = try lowerDeinitializer(program, importedTypes, evidence, sourcePath, aggregate.name, source.body);
+      body.name = `${className}___deinitializer`;
+      body.receiverType = Option.some(LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: copy className }));
+      body.receiverMode = LoweredParameterMode.input;
+      body.nativeObjCClass = copy className;
+      body.compilerIntrinsic = "objcDeinitializer";
+      body.nativeObjCEntry = Option.some(ModuleObjCSubclassEntry({ sourceIndex: 0,
+        offset: source.offset, sourceName: "deinit", selector: "dealloc", nativeReturnType: "void",
+        nativeParameterTypes: Array<String>(), parameterNames: Array<String>() }));
+      rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout body);
+      functions.push(move body);
+    }
+    none => {}
+  }
+  for (const method of aggregate.methods) {
+    const ownerName = semanticMethodOwnerName(aggregate.name, method.name);
+    const outcome = attempt lowerFunction(program, importedTypes, evidence, method, ownerName, sourcePath,
+      className, LoweredTypeKind.foreignObjCType, method.receiverMode);
+    let loweredMethod = match (outcome) {
+      success(lowered) => lowered;
+      failure(message) => throw `method ${plan.sourceName}.${method.name}: ${message}`;
+    };
+    loweredMethod.name = userMethodTarget(className, method.name, "");
+    loweredMethod.nativeCExportName = "";
+    loweredMethod.nativeObjCClass = copy className;
+    const expected = loweredMethod.receiverMode == LoweredParameterMode.inputOutput ? "inout" : "in";
+    for (const helper of plan.helpers) {
+      if (helper.offset != method.offset) continue;
+      if (helper.sourceName != method.name || helper.receiverMode != expected
+        || method.objectiveCSelector.byteLength > 0 || method.overrideMethod) {
+        throw "native subclass lowering lost checked Z-only method evidence";
+      }
+      loweredMethod.compilerIntrinsic = "objcZMethod";
+    }
+    for (const entry of plan.methods) {
+      if (entry.offset == method.offset) loweredMethod.nativeObjCEntry = Option.some(copy entry);
+    }
+    match (in loweredMethod.nativeObjCEntry) {
+      some(entry) => {
+        if (entry.receiverMode != expected) throw "native subclass lowering lost checked receiver access evidence";
+        if (entry.overridesInherited != method.overrideMethod) throw "native subclass lowering lost checked lifecycle dispatch evidence";
+      }
+      none => {
+        if (loweredMethod.compilerIntrinsic != "objcZMethod") throw "native subclass lowering lost its checked override entry";
+      }
+    }
+    rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout loweredMethod);
+    functions.push(move loweredMethod);
+  }
+}
+
 function appendLoweredProgramBody(
   in program: Program,
   in sourcePath: String,
@@ -43042,6 +43310,7 @@ function appendLoweredProgramBody(
   // Even manually assembled graphs must not send a native subclass through
   // the ordinary Z ARC record path while native body emission is incomplete.
   for (const aggregate of program.aggregates) {
+    if (aggregate.typeParameters.length > 0) continue;
     match (in aggregate.nativeBase) {
       some(_) => {
         let planned = false;
@@ -43396,6 +43665,8 @@ function appendLoweredProgramBody(
     }
   }
 
+  // Two files' names for one imported type argument make two uses of one instance.
+  let loweredInstances = Set<String>();
   let structUseIndex: usize = 0;
   while (structUseIndex < genericStructUses.length) {
     const use = view genericStructUses[structUseIndex];
@@ -43405,7 +43676,9 @@ function appendLoweredProgramBody(
       use.consumerModuleIndex != moduleIndex
       || use.ownerModuleIndex != moduleIndex
       || use.traitInstance
+      || loweredInstances.has(use.emittedName)
     ) continue;
+    loweredInstances.add(copy use.emittedName);
     let aggregateIndex = program.aggregates.length;
     let candidateIndex: usize = 0;
     while (candidateIndex < program.aggregates.length) {
@@ -43474,6 +43747,11 @@ function appendLoweredProgramBody(
       const methodPosition = typedMethodIndex;
       typedMethodIndex = typedMethodIndex + 1;
       if (method.typeParameters.length > 0) continue;
+      if (use.nativeSubclass && useIndex < structInstances.length) {
+        try collectInstanceFunctionTypes(program, methodImportedTypes, method,
+          structInstances[useIndex].lifecycle, structInstances[useIndex].inferredTypes, inout functionTypes);
+        continue;
+      }
       // The instance's own check settles what the method's body calls, such
       // as `await this.load()`, which starts through that callable's type.
       if (
@@ -43521,6 +43799,7 @@ function appendLoweredProgramBody(
         inout enums,
         inout structs
       );
+      if (use.nativeSubclass) continue;
       let loweredInitializer = try lowerInstanceConstructor(
         program,
         methodImportedTypes,
@@ -43567,39 +43846,41 @@ function appendLoweredProgramBody(
           inout enums,
           inout structs
         );
-        let loweredDeinitializer = try lowerInstanceDeinitializer(
-          program,
-          methodImportedTypes,
-          structInstances,
-          useIndex,
-          evidence,
-          sourcePath,
-          aggregate.name,
-          source.body
-        );
-        loweredDeinitializer.name = `Z_${use.emittedName}___deinitializer`;
-        rewriteModuleCallTargets(
-          program,
-          nativeCExportNames,
-          moduleIndex,
-          entryIndex,
-          inout loweredDeinitializer
-        );
-        let structIndex: usize = 0;
-        let installed = false;
-        while (structIndex < structs.length) {
-          if (structs[structIndex].name == use.emittedName) {
-            structs[structIndex].needsDeinit = true;
-            structs[structIndex].deinitializer = Option.some(
-              move loweredDeinitializer
-            );
-            installed = true;
-            break;
+        if (!use.nativeSubclass) {
+          let loweredDeinitializer = try lowerInstanceDeinitializer(
+            program,
+            methodImportedTypes,
+            structInstances,
+            useIndex,
+            evidence,
+            sourcePath,
+            aggregate.name,
+            source.body
+          );
+          loweredDeinitializer.name = `Z_${use.emittedName}___deinitializer`;
+          rewriteModuleCallTargets(
+            program,
+            nativeCExportNames,
+            moduleIndex,
+            entryIndex,
+            inout loweredDeinitializer
+          );
+          let structIndex: usize = 0;
+          let installed = false;
+          while (structIndex < structs.length) {
+            if (structs[structIndex].name == use.emittedName) {
+              structs[structIndex].needsDeinit = true;
+              structs[structIndex].deinitializer = Option.some(
+                move loweredDeinitializer
+              );
+              installed = true;
+              break;
+            }
+            structIndex = structIndex + 1;
           }
-          structIndex = structIndex + 1;
-        }
-        if (!installed) {
-          throw `native generic deinit lowering lost ${use.sourceName}`;
+          if (!installed) {
+            throw `native generic deinit lowering lost ${use.sourceName}`;
+          }
         }
       }
       none => {}
@@ -43645,6 +43926,7 @@ function appendLoweredProgramBody(
         inout enums,
         inout structs
       );
+      if (use.nativeSubclass) continue;
       const ownerName = semanticMethodOwnerName(
         aggregate.name,
         method.name
@@ -43689,6 +43971,14 @@ function appendLoweredProgramBody(
         inout loweredMethod
       );
       functions.push(move loweredMethod);
+    }
+    if (use.nativeSubclass) {
+      if (useIndex >= structInstances.length) throw `native subclass lowering lost the checked instance ${use.sourceName}`;
+      const instance = view structInstances[useIndex].lifecycle;
+      for (const plan of instance.objectiveCSubclasses) {
+        try appendNativeSubclassFunctions(program, methodImportedTypes, instance, plan, aggregate, sourcePath,
+          nativeCExportNames, moduleIndex, entryIndex, inout functions);
+      }
     }
   }
 
@@ -43746,48 +44036,18 @@ function appendLoweredProgramBody(
 
   for (const aggregate of program.aggregates) {
     if (aggregate.typeParameters.length > 0) continue;
-    let nativePlan = Option<ModuleObjCSubclassPlan>.none;
+    let nativeSubclass = false;
     for (const plan of evidence.objectiveCSubclasses) {
-      if (plan.sourceName == aggregate.name) nativePlan = Option.some(copy plan);
+      if (plan.sourceName != aggregate.name) continue;
+      nativeSubclass = true;
+      try appendNativeSubclassFunctions(program, importedTypes, evidence, plan, aggregate, sourcePath,
+        nativeCExportNames, moduleIndex, entryIndex, inout functions);
     }
-    let emittedName = privateTypeNeedsMangle(privateTypeCollisionNames, aggregate.name)
+    if (nativeSubclass) continue;
+    const emittedName = privateTypeNeedsMangle(privateTypeCollisionNames, aggregate.name)
       ? emittedPrivateTypeName(moduleIndex, aggregate.name) : copy aggregate.name;
-    let receiverKind = aggregate.kind == DeclarationKind.classDeclaration
+    const receiverKind = aggregate.kind == DeclarationKind.classDeclaration
       ? LoweredTypeKind.classType : LoweredTypeKind.structType;
-    match (in nativePlan) {
-      some(plan) => {
-        emittedName = copy plan.nativeName;
-        receiverKind = LoweredTypeKind.foreignObjCType;
-        if (aggregate.constructors.length != 1) throw "native subclass lowering lost its constructor";
-        let constructed = try lowerConstructor(program, importedTypes, evidence,
-          sourcePath, aggregate.name, emittedName, aggregate.constructors[0]);
-        constructed.name = `${emittedName}___initializer`;
-        constructed.receiverType = Option.some(LoweredType({kind: LoweredTypeKind.foreignObjCType, name: copy emittedName}));
-        constructed.nativeObjCClass = copy emittedName;
-        constructed.nativeObjCEntry = Option.some(copy plan.initializer);
-        constructed.compilerIntrinsic = "objcInitializer";
-        rewriteModuleCallTargets(program, nativeCExportNames,
-          moduleIndex, entryIndex, inout constructed);
-        functions.push(move constructed);
-        match (in aggregate.deinitializer) {
-          some(source) => {
-            let body = try lowerDeinitializer(program, importedTypes, evidence, sourcePath, aggregate.name, source.body);
-            body.name = `${emittedName}___deinitializer`;
-            body.receiverType = Option.some(LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: copy emittedName }));
-            body.receiverMode = LoweredParameterMode.input;
-            body.nativeObjCClass = copy emittedName;
-            body.compilerIntrinsic = "objcDeinitializer";
-            body.nativeObjCEntry = Option.some(ModuleObjCSubclassEntry({ sourceIndex: 0,
-              offset: source.offset, sourceName: "deinit", selector: "dealloc", nativeReturnType: "void",
-              nativeParameterTypes: Array<String>(), parameterNames: Array<String>() }));
-            rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout body);
-            functions.push(move body);
-          }
-          none => {}
-        }
-      }
-      none => {}
-    }
     for (const method of aggregate.methods) {
       const ownerName = semanticMethodOwnerName(
         aggregate.name,
@@ -43820,34 +44080,6 @@ function appendLoweredProgramBody(
       };
       loweredMethod.name = userMethodTarget(emittedName, method.name, "");
       loweredMethod.nativeCExportName = "";
-      match (in nativePlan) {
-        some(plan) => {
-          loweredMethod.nativeObjCClass = copy plan.nativeName;
-          for (const helper of plan.helpers) {
-            if (helper.offset != method.offset) continue;
-            const expected = loweredMethod.receiverMode == LoweredParameterMode.inputOutput ? "inout" : "in";
-            if (helper.sourceName != method.name || helper.receiverMode != expected
-              || method.objectiveCSelector.byteLength > 0 || method.overrideMethod) {
-              throw "native subclass lowering lost checked Z-only method evidence";
-            }
-            loweredMethod.compilerIntrinsic = "objcZMethod";
-          }
-          for (const entry of plan.methods) {
-            if (entry.offset == method.offset) loweredMethod.nativeObjCEntry = Option.some(copy entry);
-          }
-          match (in loweredMethod.nativeObjCEntry) {
-            some(entry) => {
-              const expected = loweredMethod.receiverMode == LoweredParameterMode.inputOutput ? "inout" : "in";
-              if (entry.receiverMode != expected) throw "native subclass lowering lost checked receiver access evidence";
-              if (entry.overridesInherited != method.overrideMethod) throw "native subclass lowering lost checked lifecycle dispatch evidence";
-            }
-            none => {
-              if (loweredMethod.compilerIntrinsic != "objcZMethod") throw "native subclass lowering lost its checked override entry";
-            }
-          }
-        }
-        none => {}
-      }
       rewriteModuleCallTargets(
         program,
         nativeCExportNames,
@@ -45308,6 +45540,27 @@ function requireDerivedJsonTarget(
   throw moduleResolutionError(ModuleResolveErrorKind.typeMismatch, path, problem, use.requestLine, use.requestColumn);
 }
 
+// One generic aggregate instance's constructor and deinit; for a class that
+// extends an Objective-C one, its methods and emission plan too.
+function checkAggregateDemand(
+  in parsed: Array<ParsedModule>, in graph: ModuleGraph, in use: LoweredGenericStructUse,
+  in aggregate: AggregateDeclaration, sourceIndex: usize, in ownerType: String, in ownerArguments: Array<String>
+): ModuleSemanticEvidence throws ModuleResolveError {
+  const owner = view parsed[use.ownerModuleIndex];
+  if (!use.nativeSubclass) {
+    return try checkGenericAggregateInstance(owner, graph.modules, use.ownerModuleIndex, aggregate, ownerType,
+      use.typeParameters, ownerArguments);
+  }
+  const evidence = try checkNativeObjCSubclassInstance(owner, graph.modules, use.ownerModuleIndex, aggregate,
+    sourceIndex, ownerType, use.emittedName, use.typeParameters, ownerArguments);
+  for (const method of aggregate.methods) {
+    try requireNativeInstanceCopies(owner.path, graph, use.ownerModuleIndex, method.body, evidence);
+    try validateSpecializedExpressions(owner, graph.modules, use.ownerModuleIndex, method, use.typeParameters,
+      use.typeArguments, use.typeArgumentModules, use.typeArgumentSymbols);
+  }
+  return evidence;
+}
+
 function validateGenericDemandExpressions(
   in parsed: Array<ParsedModule>, in graph: ModuleGraph, in demands: LoweredGenericDemands,
   inout instances: LoweredGenericInstanceEvidence
@@ -45319,13 +45572,15 @@ function validateGenericDemandExpressions(
       methods: Array<ModuleSemanticEvidence>(),
       inferredTypes: Array<String>(),
     });
+    let aggregateIndex: usize = 0;
     for (const aggregate of parsed[use.ownerModuleIndex].program.aggregates) {
+      const sourceIndex = aggregateIndex;
+      aggregateIndex = aggregateIndex + 1;
       if (aggregate.name != use.ownerName) continue;
       structEvidence.checked = true;
       const ownerArguments = ownerSpelledArguments(graph, use.consumerModuleIndex, use.ownerModuleIndex, use.typeArguments);
       const ownerType = genericInstanceOwnerType(aggregate.name, ownerArguments);
-      const lifecycle = attempt checkGenericAggregateInstance(parsed[use.ownerModuleIndex], graph.modules,
-        use.ownerModuleIndex, aggregate, ownerType, use.typeParameters, ownerArguments);
+      const lifecycle = attempt checkAggregateDemand(parsed, graph, use, aggregate, sourceIndex, ownerType, ownerArguments);
       match (lifecycle) {
         success(lifecycleEvidence) => {
           for (const initializer of aggregate.constructors) {
@@ -45354,6 +45609,7 @@ function validateGenericDemandExpressions(
         }
         failure(error) => throw genericDemandError(error, aggregate.name, use.typeParameters, use.typeArguments);
       }
+      if (use.nativeSubclass) continue;
       for (const method of aggregate.methods) {
         if (method.typeParameters.length > 0) {
           structEvidence.methods.push(emptySemanticEvidence());
@@ -45577,6 +45833,15 @@ function lowerModulesIncludingTests(
   let objectiveCSubclasses = Array<ModuleObjCSubclassPlan>();
   for (const module of graph.modules) {
     for (const plan of module.semanticEvidence.objectiveCSubclasses) {
+      objectiveCSubclasses.push(copy plan);
+    }
+  }
+  // An instance is demanded by each module that uses it and is one class.
+  let instanceClasses = Set<String>();
+  for (const instance of instances.structs) {
+    for (const plan of instance.lifecycle.objectiveCSubclasses) {
+      if (instanceClasses.has(plan.nativeName)) continue;
+      instanceClasses.add(copy plan.nativeName);
       objectiveCSubclasses.push(copy plan);
     }
   }

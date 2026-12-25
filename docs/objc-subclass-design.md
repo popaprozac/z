@@ -159,11 +159,12 @@ This is a contract guard, not an implicit executor hop.
 
 The first tier deliberately rejects:
 
-- ordinary Z inheritance, generic subclasses, missing main affinity, and
-  imported classes that forbid subclassing;
+- ordinary Z inheritance, missing main affinity, and imported classes that
+  forbid subclassing (Stage 0 also rejects generic subclasses);
 - public stored fields, storage beyond scalars/plain native values/owned `String`,
   strong imported Objective-C references, and weak class handles; escaping
-  field loans and protocol/trait composition;
+  field loans and `implements` with an Objective-C protocol (Stage 0 also
+  rejects it with a Z trait);
 - asynchronous, throwing, consuming, static, generic, block-receiving, or
   object-returning overrides, plus variadic native signatures;
 - native lifecycle/runtime overrides, direct (`objc_direct`) methods, consuming
@@ -300,6 +301,57 @@ An actual AppKit subclass with a borrowed `CADisplayLink` callback also passes
 compile-only validation. The
 [smooth-window example](../examples/interop/objc/smooth-window/README.md) runs a
 live display link.
+
+### One body for several superclasses
+
+```zs
+@thread(main)
+class Tracked<Base: AppKit.NSWindow> extends Base {
+  private keys: i32;
+  constructor(frame: AppKit.NSRect, style: AppKit.NSWindowStyleMask) {
+    super.initWithContentRect(frame, styleMask: style,
+      backing: AppKit.NSBackingStoreBuffered, defer: true);
+    this.keys = 0;
+  }
+  override function keyDown(inout this, in event: AppKit.NSEvent): void as "keyDown:" {
+    this.keys = this.keys + 1;
+    super.keyDown(event);
+  }
+  function keyCount(): i32 { return this.keys; }
+}
+
+const main = new Tracked<AppKit.NSWindow>(frame, AppKit.NSWindowStyleMaskTitled);
+const hud = new Tracked<AppKit.NSPanel>(frame, AppKit.NSWindowStyleMaskHUDWindow);
+```
+
+In the native compiler, a subclass can extend its own type parameter when an
+imported Objective-C class bounds it. The body is checked once against the
+bound: overrides, `super` calls, and `super.init...` must exist there. Each
+instance is then checked against its actual superclass, under the rules an
+ordinary subclass follows. Its entries take that class's native signatures.
+
+Each instance is its own Objective-C class with its own storage and entries.
+It has its superclass's members (`hud.floatingPanel`), converts to that class,
+and `window instanceof Tracked<AppKit.NSPanel>` tells instances apart, whichever
+file created them.
+
+### Z traits
+
+```zs
+@thread(main)
+trait WindowTracking { function keyCount(): i32; }
+
+@thread(main)
+class Tracked<Base: AppKit.NSWindow> extends Base implements WindowTracking { ... }
+
+const windows = Array<WindowTracking>();   // holds either instance above
+```
+
+In the native compiler, a subclass can implement Z traits. A trait that will
+hold its objects is `@thread(main)`, as the class is. The trait value retains
+the object and releases it when dropped. A call through it runs the class's Z
+method, or sends the message when the method has an `as "selector:"`. The
+requirements stay synchronous and non-throwing, as the class's methods are.
 
 ## State and lifecycle
 

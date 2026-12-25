@@ -2,12 +2,13 @@ import { TextBuffer } from "std/text";
 import { requireNumericLiteralRange } from "./semantic-expression-types.zs";
 import { validateWrappingShiftCount } from "./semantic-numeric-constants.zs";
 import { requireNativeAvailability, requireNativeReferenceAvailability } from "./semantic-native-availability.zs";
-import { planNativeObjCSubclasses } from "./semantic-objc-subclass-plans.zs";
+import { planNativeObjCSubclass, planNativeObjCSubclasses } from "./semantic-objc-subclass-plans.zs";
 import { prepareObjCSelectorReferences, resolveObjCActionReference, validateObjCSelectorTargets } from "./semantic-objc-selectors.zs";
 import { validateNativeObjCSubclassRawAccess } from "./semantic-objc-subclass-hygiene.zs";
 import {
   nativeObjCSubclassBase,
   prepareNativeObjCSubclassTypes,
+  validateNativeObjCSubclassDeclaration,
   validateNativeObjCSubclassDeclarations,
   validateNativeObjCSubclassStorage,
 } from "./semantic-objc-subclasses.zs";
@@ -85,6 +86,7 @@ import {
   operandTypeKey,
   iteratorStepKey,
   narrowedReadKey,
+  narrowedTraitKey,
   constructedTypeKey,
   recordForeignValueResolution,
   valueSymbolTargetName,
@@ -121,6 +123,7 @@ import {
 } from "./semantic-intrinsics.zs";
 import { NativeStandardCallShape, namespaceHeader, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
 import {
+  substituteAggregateDeclaration,
   substituteConstructorDeclaration,
   substituteDeinitDeclaration,
   substituteFunctionDeclaration,
@@ -5902,6 +5905,39 @@ function applyConditionNarrowing(
   }
 }
 
+function requireInstanceTypeArguments(
+  in module: ParsedModule, in symbol: ModuleSymbol, in tree: ExpressionTree, targetIndex: usize
+): void throws ModuleResolveError {
+  const target = typeExpressionName(tree, targetIndex);
+  const generic = match (in symbol.typeSignature) {
+    some(signature) => signature.typeParameters.length > 0;
+    none => false;
+  };
+  const spellsArguments = match (genericTypeShape(target)) {
+    some(_) => true;
+    none => false;
+  };
+  if (generic && !spellsArguments) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `instanceof needs the type arguments of ${target}, as in ${target}<...>`,
+      tree.nodes[targetIndex].line, tree.nodes[targetIndex].column);
+  }
+}
+
+// An instance that only `instanceof` names still needs its type: lowering
+// finds the instances a program uses among these records.
+function recordInstanceTarget(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in tree: ExpressionTree, targetIndex: usize,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  const target = typeExpressionName(tree, targetIndex);
+  const expanded = transparentTypeName(modules, moduleIndex, target);
+  match (genericTypeShape(expanded)) {
+    some(_) => recordExpressionResolution(modules, moduleIndex, tree, targetIndex, expanded, inout evidence);
+    none => {}
+  }
+}
+
 // `value instanceof T` on a Z trait value: the value is in storage, and `T` is
 // a struct or class that lists the trait, type arguments included, so the
 // check can be true.
@@ -5935,18 +5971,7 @@ function requireTraitInstanceTarget(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `instanceof on a ${traitDisplay} value expects a struct or class that implements ${traitDisplay}`, line, column);
   }
-  const generic = match (in symbol.typeSignature) {
-    some(signature) => signature.typeParameters.length > 0;
-    none => false;
-  };
-  const spellsArguments = match (genericTypeShape(target)) {
-    some(_) => true;
-    none => false;
-  };
-  if (generic && !spellsArguments) {
-    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-      `instanceof needs the type arguments of ${target}, as in ${target}<...>`, line, column);
-  }
+  try requireInstanceTypeArguments(module, symbol, tree, targetIndex);
   const targetDisplay = sourceTypeDisplayName(modules, moduleIndex, target);
   const widening = implementorTraitWidening(modules, moduleIndex, traitType, target);
   if (widening == "affinity") {
@@ -11228,6 +11253,11 @@ function inferExpressionNodeKind(
       ) {
         recordValueResolutionAt(modules, moduleIndex, narrowedReadKey(tree.nodes[index].offset),
           tree.nodes[index].line, tree.nodes[index].column, bindingType, inout evidence);
+        const held = valueBindingNarrowedFrom(bindings, lookup);
+        if (held.byteLength > 0 && typeIsZTrait(modules, moduleIndex, held)) {
+          recordValueResolutionAt(modules, moduleIndex, narrowedTraitKey(tree.nodes[index].offset),
+            tree.nodes[index].line, tree.nodes[index].column, held, inout evidence);
+        }
       }
       return bindingType;
     }
@@ -12678,6 +12708,7 @@ function inferExpressionNodeKind(
       }
       if (left.byteLength > 0 && typeIsZTrait(modules, moduleIndex, left)) {
         try requireTraitInstanceTarget(module, modules, moduleIndex, tree, children[0], children[1], left);
+        recordInstanceTarget(modules, moduleIndex, tree, children[1], inout evidence);
         recordExpressionResolution(modules, moduleIndex, tree, children[0], left, inout evidence);
         recordExpressionResolution(modules, moduleIndex, tree, index, "boolean", inout evidence);
         return "boolean";
@@ -12706,6 +12737,9 @@ function inferExpressionNodeKind(
               match (in symbol.typeSignature) {
                 some(signature) => {
                   // A Z class that extends an Objective-C class is one too.
+                  if (signature.foreignKind == "objcSubclass") {
+                    try requireInstanceTypeArguments(module, symbol, tree, children[1]);
+                  }
                   targetIsObjectiveCClass = signature.foreignKind == "objcInterface"
                     || signature.foreignKind == "objcSubclass";
                 }
@@ -12730,6 +12764,7 @@ function inferExpressionNodeKind(
           tree.nodes[children[1]].column
         );
       }
+      recordInstanceTarget(modules, moduleIndex, tree, children[1], inout evidence);
       recordExpressionResolution(
         modules,
         moduleIndex,
@@ -21848,53 +21883,86 @@ export function validateNativeObjCSubclassBodyTypes(
       validatedTypes = true;
     }
     try resolveAggregateNames(module, modules[moduleIndex].symbols, aggregate);
-    for (const initializer of aggregate.constructors) {
-      let bindings = functionValueBindings(initializer.parameters);
-      addValueBinding(inout bindings, "__z_native_function_name", "constructor");
-      addValueBinding(inout bindings, "__z_native_return_type", "void");
-      addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
-      addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
-      addValueBinding(inout bindings, "__z_native_objc_subclass_base", base);
-      addBorrowedValueBinding(inout bindings, "this", aggregate.name, true);
-      let fieldIndex: usize = 0;
-      while (fieldIndex < aggregate.fields.length && fieldIndex + 1 < initializer.body.roots.length) {
-        const assignment = view initializer.body.nodes[initializer.body.roots[fieldIndex + 1]];
-        addValueBinding(inout bindings, `__z_native_field_init_${assignment.offset}`, "true");
-        fieldIndex = fieldIndex + 1;
-      }
-      addBorrowedValueBinding(inout bindings, "super", base, false);
-      const alias = localClassAliasIdentity(initializer.offset);
-      setValueBindingClassAlias(inout bindings, "this", alias);
-      setValueBindingClassAlias(inout bindings, "super", alias);
-      const first = view initializer.body.nodes[initializer.body.roots[0]];
-      match (in first.expression) {
-        some(expression) => match (in expression.tree) {
-          some(tree) => addValueBinding(inout bindings, "__z_native_objc_initializer_offset", `${tree.nodes[tree.root].offset}`);
-          none => {}
-        }
+    try inferNativeObjCSubclassBodies(module, modules, moduleIndex, aggregate, aggregate.name, noInstance, inout evidence);
+  }
+  return evidence;
+}
+
+// The constructor, methods, and deinit of one subclass, whose `this` has the
+// type `ownerType`: the declaration's name, or an instance of a generic one.
+function inferNativeObjCSubclassBodies(
+  in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize,
+  in aggregate: AggregateDeclaration, in ownerType: String, in instanceArguments: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const base = nativeObjCSubclassBase(modules, moduleIndex, ownerType);
+  for (const initializer of aggregate.constructors) {
+    let bindings = functionValueBindings(initializer.parameters);
+    addValueBinding(inout bindings, "__z_native_function_name", "constructor");
+    addValueBinding(inout bindings, "__z_native_return_type", "void");
+    addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
+    addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
+    addValueBinding(inout bindings, "__z_native_objc_subclass_base", base);
+    addBorrowedValueBinding(inout bindings, "this", ownerType, true);
+    let fieldIndex: usize = 0;
+    while (fieldIndex < aggregate.fields.length && fieldIndex + 1 < initializer.body.roots.length) {
+      const assignment = view initializer.body.nodes[initializer.body.roots[fieldIndex + 1]];
+      addValueBinding(inout bindings, `__z_native_field_init_${assignment.offset}`, "true");
+      fieldIndex = fieldIndex + 1;
+    }
+    addBorrowedValueBinding(inout bindings, "super", base, false);
+    const alias = localClassAliasIdentity(initializer.offset);
+    setValueBindingClassAlias(inout bindings, "this", alias);
+    setValueBindingClassAlias(inout bindings, "super", alias);
+    const first = view initializer.body.nodes[initializer.body.roots[0]];
+    match (in first.expression) {
+      some(expression) => match (in expression.tree) {
+        some(tree) => addValueBinding(inout bindings, "__z_native_objc_initializer_offset", `${tree.nodes[tree.root].offset}`);
         none => {}
-      }
-      try inferStatementSequence(module, modules, moduleIndex, initializer.body,
-        initializer.body.roots, inout bindings, inout evidence, "void");
-    }
-    for (const method of aggregate.methods) {
-      try inferFunctionExpressions(module, modules, moduleIndex, method,
-        aggregate.name, aggregate.executorAffinity, aggregate.typeParameters, noInstance, inout evidence);
-    }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => {
-        let bindings = Array<NativeValueBinding>();
-        addValueBinding(inout bindings, "__z_native_function_name", "deinit");
-        addValueBinding(inout bindings, "__z_native_return_type", "void");
-        addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
-        addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
-        addBorrowedValueBinding(inout bindings, "this", aggregate.name, false);
-        try inferStatementSequence(module, modules, moduleIndex, deinitializer.body,
-          deinitializer.body.roots, inout bindings, inout evidence, "void");
       }
       none => {}
     }
+    addTypeParameterBindings(inout bindings, aggregate.typeParameters);
+    for (const argument of instanceArguments) { bindings.push(copy argument); }
+    try inferStatementSequence(module, modules, moduleIndex, initializer.body,
+      initializer.body.roots, inout bindings, inout evidence, "void");
   }
+  for (const method of aggregate.methods) {
+    try inferFunctionExpressions(module, modules, moduleIndex, method,
+      ownerType, aggregate.executorAffinity, aggregate.typeParameters, instanceArguments, inout evidence);
+  }
+  match (in aggregate.deinitializer) {
+    some(deinitializer) => {
+      let bindings = Array<NativeValueBinding>();
+      addValueBinding(inout bindings, "__z_native_function_name", "deinit");
+      addValueBinding(inout bindings, "__z_native_return_type", "void");
+      addValueBinding(inout bindings, "__z_native_owner_type", aggregate.name);
+      addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
+      addBorrowedValueBinding(inout bindings, "this", ownerType, false);
+      addTypeParameterBindings(inout bindings, aggregate.typeParameters);
+      for (const argument of instanceArguments) { bindings.push(copy argument); }
+      try inferStatementSequence(module, modules, moduleIndex, deinitializer.body,
+        deinitializer.body.roots, inout bindings, inout evidence, "void");
+    }
+    none => {}
+  }
+}
+
+// One instance of a generic subclass, checked as the ordinary subclass it
+// becomes: against its own superclass, then its bodies, then its plan.
+export function checkNativeObjCSubclassInstance(
+  in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize,
+  in aggregate: AggregateDeclaration, sourceIndex: usize, in ownerType: String, in nativeName: String,
+  in parameters: Array<String>, in arguments: Array<String>
+): ModuleSemanticEvidence throws ModuleResolveError {
+  const instance = substituteAggregateDeclaration(aggregate, parameters, arguments);
+  try validateNativeObjCSubclassDeclaration(module, modules, moduleIndex, instance);
+  const instanceArguments = instanceTypeArguments(parameters, arguments);
+  let evidence = emptySemanticEvidence();
+  try inferNativeObjCSubclassBodies(module, modules, moduleIndex, instance, ownerType, instanceArguments, inout evidence);
+  const plan = try planNativeObjCSubclass(module, modules, moduleIndex, instance, sourceIndex, ownerType, nativeName,
+    parameters, arguments, evidence);
+  evidence.objectiveCSubclasses.push(move plan);
   return evidence;
 }
 

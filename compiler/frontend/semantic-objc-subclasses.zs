@@ -1,7 +1,8 @@
 import { requireNativeAvailability } from "./semantic-native-availability.zs";
+import { substituteAggregateDeclaration } from "./semantic-generic-instances.zs";
 import {
   AggregateDeclaration, DeclarationKind, ExpressionKind, ExpressionTree,
-  FunctionDeclaration, ParameterMode, ReceiverMode, StatementKind, Visibility,
+  FunctionDeclaration, ParameterMode, ReceiverMode, StatementKind, TypeParameter, Visibility,
 } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import {
@@ -9,8 +10,8 @@ import {
   ResolvedModule, codedModuleResolutionError,
 } from "./semantic-model.zs";
 import {
-  ModuleSymbolLocation, equivalentTypes, isUnresolvedExternalType, rebaseTypeName,
-  sourceTypeDisplayName, transparentTypeName, typeSymbolLocation, weakTargetTypeSupported,
+  ModuleSymbolLocation, equivalentTypes, isUnresolvedExternalType, objectiveCClassExtends, objectiveCSuperclass, rebaseTypeName,
+  sourceTypeDisplayName, transparentTypeName, typeIsZTrait, typeSymbolLocation, weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
 import { objcMethodLabelsMatch, rebaseModuleFunctionSignature } from "./semantic-member-lookups.zs";
 import {
@@ -232,7 +233,7 @@ function validateOverrideShape(
     method.line, method.column);
 }
 
-function newEntryABI(
+export function newEntryABI(
   in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize,
   in sourceName: String, result: boolean, line: usize, column: usize
 ): String throws ModuleResolveError {
@@ -458,7 +459,35 @@ function validateSuperclassCallContract(
   }
 }
 
-function validateNativeObjCSubclassDeclaration(
+// The Objective-C class that bounds a type parameter; "" if none does.
+function objectiveCClassBound(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in parameter: TypeParameter
+): String {
+  for (const constraint of parameter.constraints) {
+    if (objectiveCClassExtends(modules, moduleIndex, constraint.name, constraint.name)) return copy constraint.name;
+  }
+  return "";
+}
+
+// A generic subclass's superclass, overrides, and storage are checked once
+// against its bounds: a parameter stands for the class that bounds it.
+function nativeSubclassOnBounds(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in aggregate: AggregateDeclaration
+): AggregateDeclaration {
+  let parameters = Array<String>();
+  let bounds = Array<String>();
+  for (const parameter of aggregate.typeParameters) {
+    const bound = objectiveCClassBound(modules, moduleIndex, parameter);
+    if (bound.byteLength == 0) continue;
+    parameters.push(copy parameter.name);
+    bounds.push(copy bound);
+  }
+  return substituteAggregateDeclaration(aggregate, parameters, bounds);
+}
+
+// Checks one subclass declaration, or one instance of a generic one with its
+// type arguments in place.
+export function validateNativeObjCSubclassDeclaration(
   in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize,
   in aggregate: AggregateDeclaration
 ): void throws ModuleResolveError {
@@ -474,8 +503,20 @@ function validateNativeObjCSubclassDeclaration(
   };
   if (aggregate.kind != DeclarationKind.classDeclaration || aggregate.nativeCLayout) throw subclassError(module,
     "`extends` requires a native Objective-C class declaration", aggregate.line, aggregate.column);
-  if (aggregate.typeParameters.length > 0) throw subclassError(module,
-    "generic native subclasses are not supported in the first tier", aggregate.line, aggregate.column);
+  if (aggregate.typeParameters.length > 0) {
+    for (const parameter of aggregate.typeParameters) {
+      if (parameter.name != base.name) continue;
+      const bound = objectiveCClassBound(modules, moduleIndex, parameter);
+      if (bound.byteLength > 0) continue;
+      let error = subclassError(module,
+        `\`extends ${base.name}\` needs an Objective-C class as the bound of ${base.name}`, base.line, base.column);
+      error.help = `name the class every superclass shares, as in <${base.name}: AppKit.NSWindow>`;
+      throw error;
+    }
+    const bounded = nativeSubclassOnBounds(modules, moduleIndex, aggregate);
+    try validateNativeObjCSubclassDeclaration(module, modules, moduleIndex, bounded);
+    return;
+  }
   if (aggregate.executorAffinity != "thread.main") throw subclassError(module,
     "a native subclass must be marked `@thread(main)`", aggregate.line, aggregate.column);
   for (const field of aggregate.fields) {
@@ -492,9 +533,15 @@ function validateNativeObjCSubclassDeclaration(
           "native stored fields currently support owned String, scalars, plain native value records, strong imported Objective-C references, and Weak<T> or Option<Weak<T>> of a class or an Objective-C protocol", field.line, field.column);
     }
   }
-  if (aggregate.implementedTraits.length > 0) throw subclassError(module,
-    "native subclass protocol and trait conformance is not supported in the first tier",
-    aggregate.line, aggregate.column);
+  for (const implemented of aggregate.implementedTraits) {
+    if (typeIsZTrait(modules, moduleIndex, implemented.name)) continue;
+    match (typeSymbolLocation(modules, moduleIndex, implemented.name)) {
+      some(_) => throw subclassError(module,
+        "a native subclass can implement Z traits; Objective-C protocol conformance is not supported in the first tier",
+        implemented.line, implemented.column);
+      none => {} // The ordinary check names the unknown type.
+    }
+  }
   const initializer = try firstSuperclassCall(module, aggregate);
   for (const declaration of aggregate.constructors) {
     match (in declaration.errorType) {
@@ -587,8 +634,9 @@ export function validateNativeObjCSubclassStorage(
 ): void throws ModuleResolveError {
   let moduleIndex: usize = 0;
   for (const module of parsed) {
-    for (const aggregate of module.program.aggregates) {
-      match (in aggregate.nativeBase) { some(_) => {} none => continue; }
+    for (const declaration of module.program.aggregates) {
+      match (in declaration.nativeBase) { some(_) => {} none => continue; }
+      const aggregate = nativeSubclassOnBounds(modules, moduleIndex, declaration);
       for (const field of aggregate.fields) {
         const name = transparentTypeName(modules, moduleIndex, field.type.name);
         if (field.type.name == "String" || plainNativeValue(modules, moduleIndex, name)) continue;
@@ -612,12 +660,17 @@ export function prepareNativeObjCSubclassTypes(
   let moduleIndex: usize = 0;
   while (moduleIndex < parsed.length) {
     const module = view parsed[moduleIndex];
-    for (const aggregate of module.program.aggregates) {
+    for (const declaration of module.program.aggregates) {
+      const declaredBase = match (in declaration.nativeBase) {
+        some(base) => copy base.name;
+        none => "";
+      };
+      if (declaredBase.byteLength == 0) continue;
+      const aggregate = nativeSubclassOnBounds(modules, moduleIndex, declaration);
       const baseName = match (in aggregate.nativeBase) {
         some(base) => copy base.name;
         none => "";
       };
-      if (baseName.byteLength == 0) continue;
       const baseLocation = match (typeSymbolLocation(modules, moduleIndex, baseName)) {
         some(location) => location;
         none => throw subclassError(module,
@@ -676,12 +729,12 @@ export function prepareNativeObjCSubclassTypes(
         if (!inherited) {
           let method = copy sourceMethods[methodIndex];
           method.objectiveCSelector = copy selector;
-          method.objectiveCNativeReturnType = try newEntryABI(module, modules, moduleIndex,
-            method.signature.returnType, true, aggregate.line, aggregate.column);
           method.objectiveCNativeResultType = copy method.signature.returnType;
           method.objectiveCParameterNativeTypes = Array<String>();
           for (const sourceMethod of aggregate.methods) {
             if (sourceMethod.offset != method.offset) continue;
+            method.objectiveCNativeReturnType = try newEntryABI(module, modules, moduleIndex,
+              sourceMethod.returnType.name, true, aggregate.line, aggregate.column);
             for (const parameter of sourceMethod.parameters) {
               method.objectiveCParameterNativeTypes.push(try newEntryABI(module, modules, moduleIndex,
                 parameter.type.name, false, parameter.line, parameter.column));
@@ -721,7 +774,7 @@ export function prepareNativeObjCSubclassTypes(
         foreignDiscriminantType: copy signature.foreignDiscriminantType,
         foreignUnionVariants: copy signature.foreignUnionVariants,
         foreignFallbackVariant: copy signature.foreignFallbackVariant,
-        foreignObjCSuperName: copy baseName,
+        foreignObjCSuperName: move declaredBase,
         foreignObjCSubclassingRestricted: signature.foreignObjCSubclassingRestricted,
         foreignObjCAvailability: copy signature.foreignObjCAvailability,
         foreignObjCUnrepresentableMethods: copy signature.foreignObjCUnrepresentableMethods,
@@ -741,7 +794,7 @@ export function nativeObjCSubclassBase(
     some(location) => {
       return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
         some(signature) => signature.foreignKind == "objcSubclass"
-          ? rebaseTypeName(modules, location.moduleIndex, moduleIndex, signature.foreignObjCSuperName) : "";
+          ? objectiveCSuperclass(modules, moduleIndex, name, location) : "";
         none => "";
       };
     }

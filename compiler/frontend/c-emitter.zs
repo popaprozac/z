@@ -5720,7 +5720,8 @@ function appendTraitNarrowedRead(
   throughPointer: boolean
 ): void {
   const implementor = view declaration.expressions[index].traitNarrowedImplementor;
-  if (declaration.expressions[index].traitNarrowedClass) output.append(`((Z_${implementor} *)(`);
+  if (declaration.expressions[index].traitNarrowedObject) output.append(`((__bridge ${implementor} *)(`);
+  else if (declaration.expressions[index].traitNarrowedClass) output.append(`((Z_${implementor} *)(`);
   else output.append(`(*(Z_${implementor} *)(`);
   if (throughPointer) output.append("*");
   appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
@@ -29470,13 +29471,15 @@ function appendFunctionTypeHelpers(
   }
 }
 
-// A trait value: `data` is a class reference or a boxed struct the value
-// owns (or, lent to an `in` parameter, a place it views), and `vtable` holds
-// its implementor's drop and one entry per callable requirement.
+// A trait value: `data` is a class reference, a retained Objective-C object,
+// or a boxed struct the value owns (or, lent to an `in` parameter, a place it
+// views), and `vtable` holds its implementor's drop and one entry per callable
+// requirement.
 struct TraitImplementationUse {
   traitName: String;
   implementor: String;
   classImplementor: boolean;
+  objectImplementor: boolean;
 }
 
 function traitParameterCType(in parameter: LoweredParameter): String throws String {
@@ -29551,6 +29554,7 @@ function collectTraitImplementations(in program: LoweredProgram): Array<TraitImp
         traitName: copy expression.value,
         implementor: copy expression.labels[0],
         classImplementor: expression.labels[2] == "class",
+        objectImplementor: expression.labels[2] == "object",
       }));
     }
   }
@@ -29644,6 +29648,51 @@ function requirementTarget(
   return userMethodTarget(implementor, requirement.name, "");
 }
 
+// A trait's entry for a Z class that extends an Objective-C one: a call of its
+// Z method, or a message when Objective-C calls that method too.
+function appendTraitObjectThunkCall(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in requirement: LoweredTraitRequirement,
+  in use: TraitImplementationUse
+): void throws String {
+  const target = requirementTarget(program, use.implementor, requirement);
+  let selector = "";
+  let found = false;
+  for (const candidate of program.functions) {
+    if (candidate.name != target || candidate.nativeObjCClass != use.implementor) continue;
+    found = true;
+    match (in candidate.nativeObjCEntry) { some(entry) => selector = copy entry.selector; none => {} }
+  }
+  if (!found) throw `native C emission found no method ${use.implementor}.${requirement.name} for trait ${use.traitName}`;
+  if (selector.byteLength == 0) {
+    output.append(`${target}((__bridge ${use.implementor} *)data, NULL`);
+    appendTraitForwardedArguments(inout output, requirement);
+    output.append(")");
+    return;
+  }
+  output.append(`[(__bridge ${use.implementor} *)data `);
+  let argument: usize = 0;
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index < selector.byteLength) {
+    if (selector.byteAt(index) == 58) {
+      if (argument >= requirement.parameters.length) throw `native C emission lost the arguments of ${use.implementor}.${requirement.name}`;
+      const parameter = view requirement.parameters[argument];
+      const lent = parameter.mode == LoweredParameterMode.input && parameter.type.kind != LoweredTypeKind.foreignObjCType;
+      const label = selector.copyBytes(start, index + 1);
+      if (argument > 0) output.append(" ");
+      output.append(label);
+      output.append(lent ? `*p${argument}` : `p${argument}`);
+      argument = argument + 1;
+      start = index + 1;
+    }
+    index = index + 1;
+  }
+  if (argument == 0) output.append(selector);
+  output.append("]");
+}
+
 function appendTraitImplementation(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -29653,7 +29702,9 @@ function appendTraitImplementation(
   const prefix = `Z_${use.traitName}__${use.implementor}`;
   const implementorType = `Z_${use.implementor}`;
   output.append(`static void ${prefix}_drop(void *data) {\n`);
-  if (use.classImplementor) {
+  if (use.objectImplementor) {
+    output.append("  CFRelease(data);\n");
+  } else if (use.classImplementor) {
     output.append(`  ${implementorType}_release((${implementorType} *)data);\n`);
   } else {
     const valueType = LoweredType({ kind: LoweredTypeKind.structType, name: copy use.implementor });
@@ -29673,6 +29724,12 @@ function appendTraitImplementation(
     output.append(`static ${returnType} ${prefix}_${requirement.name}(${traitReceiverCType(requirement)}data`);
     try appendTraitParameterDeclarations(inout output, requirement);
     output.append(") {\n");
+    if (use.objectImplementor) {
+      output.append(`  ${returns}`);
+      try appendTraitObjectThunkCall(inout output, program, requirement, use);
+      output.append(";\n}\n\n");
+      continue;
+    }
     if (requirement.receiverMode == LoweredParameterMode.value) {
       if (use.classImplementor) {
         throw `native C emission cannot dispatch the consuming requirement ${use.traitName}.${requirement.name} to class ${use.implementor}`;
@@ -29691,7 +29748,7 @@ function appendTraitImplementation(
     if (traitRequirementHasSlot(program, use.traitName, requirement)) output.append(`, ${prefix}_${requirement.name}`);
   }
   output.append(" };\n\n");
-  if (use.classImplementor) return;
+  if (use.classImplementor || use.objectImplementor) return;
   // Zeroed storage, then an assignment: under ARC the box retains the struct's
   // object fields before the parameter's copy releases them.
   output.append(`static __attribute__((unused)) Z_${use.traitName} ${prefix}_box(${implementorType} value) {\n`);
@@ -29754,6 +29811,13 @@ function appendTraitValue(inout output: TextBuffer, in declaration: LoweredFunct
   const prefix = `Z_${expression.value}__${expression.labels[0]}`;
   const owned = expression.labels[1] == "owned";
   const classImplementor = expression.labels[2] == "class";
+  if (expression.labels[2] == "object") {
+    if (!owned) throw "native C emission received an Objective-C trait value that holds no reference";
+    output.append(`((Z_${expression.value}){ (void *)CFBridgingRetain(`);
+    try appendExpression(inout output, declaration, expression.children[0]);
+    output.append(`), &${prefix}_vtable })`);
+    return;
+  }
   if (owned && !classImplementor) {
     output.append(`${prefix}_box(`);
     try appendExpression(inout output, declaration, expression.children[0]);

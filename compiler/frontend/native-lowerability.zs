@@ -5197,10 +5197,7 @@ function validateNativeAggregate(
   in aggregate: AggregateDeclaration
 ): void throws ModuleResolveError {
   const typeParameters = declaredTypeParameterNames(Array<String>(), aggregate.typeParameters);
-  let nativeSubclass = false;
-  for (const plan of graph.modules[moduleIndex].semanticEvidence.objectiveCSubclasses) {
-    if (plan.sourceName == aggregate.name) nativeSubclass = true;
-  }
+  const nativeSubclass = match (in aggregate.nativeBase) { some(_) => true; none => false; };
   for (const initializer of aggregate.constructors) {
     if (aggregate.kind != DeclarationKind.classDeclaration) {
       throw loweringBoundary(

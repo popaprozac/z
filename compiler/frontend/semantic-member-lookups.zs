@@ -7,6 +7,7 @@ import {
   ModuleSymbolLocation,
   inferredTypeSymbolLocation,
   objectiveCClassExtends,
+  objectiveCSuperclass,
   rebaseTypeName,
   transparentTypeName,
   typeSymbolLocation,
@@ -513,7 +514,12 @@ export function aggregateFieldShape(
             );
             typeIndex = typeIndex + 1;
           }
+          const genericSubclass = signature.foreignKind == "objcSubclass" && signature.typeParameters.length > 0;
           for (const field of signature.fields) {
+            // A generic subclass lists its bound's properties, but an instance
+            // has its superclass's: NSPanel makes writable one that NSWindow
+            // only reads.
+            if (genericSubclass && field.objectiveCGetter.byteLength > 0) continue;
             if (field.name == fieldName && !field.classProperty) {
               const fieldType = rebaseTypeName(
                 modules,
@@ -559,6 +565,10 @@ export function aggregateFieldShape(
                 objectiveCAvailability: copy field.objectiveCAvailability,
               }));
             }
+          }
+          if (genericSubclass) {
+            const superclass = objectiveCSuperclass(modules, moduleIndex, ownerType, location);
+            return aggregateFieldShape(modules, moduleIndex, superclass, fieldName);
           }
         }
         none => {}
@@ -1015,6 +1025,17 @@ export function methodCallShapeWithOptional(
         in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature
       ) {
         some(typeSignature) => {
+          if (ownerArguments.length == 0 && typeSignature.typeParameters.length > 0) {
+            // As for fields, a transparent alias supplies its target's type
+            // arguments: `type Ints = Pair<i32>`.
+            const target = transparentTypeName(modules, moduleIndex, ownerType);
+            match (genericTypeShape(target)) {
+              some(generic) => {
+                for (const argument of generic.arguments) { ownerArguments.push(copy argument); }
+              }
+              none => {}
+            }
+          }
           let matched = Option<NativeMethodCallShape>.none;
           let matchCount: usize = 0;
           let methodIndex: usize = 0;
@@ -1043,12 +1064,7 @@ export function methodCallShapeWithOptional(
             matchCount == 0
             && typeSignature.foreignObjCSuperName.byteLength > 0
           ) {
-            const superType = rebaseTypeName(
-              modules,
-              location.moduleIndex,
-              moduleIndex,
-              typeSignature.foreignObjCSuperName
-            );
+            const superType = objectiveCSuperclass(modules, moduleIndex, ownerType, location);
             const inherited = methodCallShapeWithOptional(
               modules,
               moduleIndex,

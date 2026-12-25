@@ -7,6 +7,7 @@ import {
   requireOwnedClosureEnvironment,
 } from "./semantic-expression-ownership.zs";
 import {
+  extendsTypeParameter,
   equivalentTypes,
   isUnresolvedExternalType,
   objectiveCClassExtends,
@@ -357,6 +358,7 @@ export function nativeObjectiveCReferenceAssignable(
   if (expectedTarget.byteLength > 0) expected = move expectedTarget;
   const actualTarget = nullableTargetType(actualType);
   if (actualTarget.byteLength > 0) actual = move actualTarget;
+  if (extendsTypeParameter(modules, moduleIndex, actual, expected)) return true;
 
   if (expected == nativeObjCObjectTypeName) {
     return match (typeSymbolLocation(modules, moduleIndex, actual)) {

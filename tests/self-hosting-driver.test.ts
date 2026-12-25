@@ -3726,6 +3726,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "3 4", "5 -1", "checked 7", "pens 7", "picked 1", "made 8", "pens 10",
     "child 2", "1 2 3 4", "ink 5", "pens 11 nodes 0 inks 2", "",
   ].join("\n"));
+  // An alias of a generic instance supplies its type arguments to a method
+  // call, as it did to a field: the call had no types, or no async frame.
+  const aliasMethods = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-alias-methods.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(aliasMethods.status, 0, aliasMethods.stderr);
+  assert.equal(aliasMethods.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "b 4 5\n5 7\n");
   // A value made for a call runs in its own place among the arguments.
   const argumentOrder = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-argument-order.zs")], {
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
@@ -4312,7 +4319,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   const traitInstanceBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-instanceof/main.zs"),
     traitInstanceProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(traitInstanceBuild.status, 0, traitInstanceBuild.stderr);
-  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\nloops 12\n13\n";
+  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false false\nloops 12\n13\n";
   const sanitizedTraitInstance = resolve(directory, "trait-instanceof-sanitized");
   const sanitizedTraitInstanceBuild = spawnSync("clang", [
     "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
@@ -5631,6 +5638,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "first second third true", "40 60", "returned false", "plain secure", "true false false",
         "40 -1", "35 true", "21", "row 30 true true", "false true", "4 4 18", "",
       ].join("\n")],
+      // A class that extends its type parameter, used from three files: each
+      // instance is one Objective-C class with its own overrides and storage.
+      ["tests/fixtures/native-objc-generic-subclasses/main.zs", [
+        "2 1 true", "password:1", "press typed true false", "3 4 6 8", "-2", "7",
+        "true false true", "true 1", "true true false", "true true false", "password:1", "28", "4",
+        "false true", "gone 9", "",
+      ].join("\n")],
+      // Such a class implementing a Z trait: a trait value retains the object,
+      // calls its Z methods, and sends the message for one Objective-C calls.
+      ["tests/fixtures/native-objc-subclass-traits/main.zs", [
+        "n1", "236 103 true", "true false false", "press 6", "nplain 3",
+        "gone 1", "nresponder 3", "nresponder 3", "gone 4", "gone 3", "end", "gone 7", "",
+      ].join("\n")],
+      // Generics over an imported type, used from two files: the instance was
+      // named by the importing file, so one type became two and clang refused.
+      ["tests/fixtures/native-imported-type-arguments/main.zs", "1 1 5\n2 6 7 4\n3\n8\n1 9\n"],
       // The same narrowing through a closure's capture, and a captured `let`
       // a closure assigns. The capture was passed as the storage's class
       // where the closure took the proved one, a narrowed read through it
@@ -5948,6 +5971,38 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         + "  constructor(frame: AppKit.NSRect) { super.initWithFrame(frame); this.count = 0; }\n"
         + "  function reset(in other: Late): void { other.count = 0; }\n}",
         'cannot mutate storage through immutable binding "other"'],
+      // A class that extends its type parameter: the bound says what every
+      // superclass has, and each instance is a class of its own.
+      ["@thread(main)\nclass T<Base> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}",
+        "error[Z0814]: `extends Base` needs an Objective-C class as the bound of Base"],
+      ["@thread(main)\nclass T<Base: AppKit.NSControl> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(): void { const t = new T<AppKit.NSView>(); }",
+        'AppKit.NSView does not satisfy AppKit.NSControl for Base in "T"'],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n  function go(): void { this.setStringValue(\"a\"); }\n}",
+        "type T<Base> has no method setStringValue"],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n  override function hide(value: boolean): void as \"setHiddn:\" {}\n}",
+        'error[Z0814]: no inherited Objective-C instance selector "setHiddn:"'],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(): void { const t: T<AppKit.NSView> = new T<AppKit.NSButton>(); }",
+        "expected T<AppKit.NSView>, found T<AppKit.NSButton>"],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nclass Card extends AppKit.NSView { constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); } }\n@thread(main)\nfunction use(): void { const t = new T<Card>(); }",
+        "ordinary Z inheritance is not supported"],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(in view: AppKit.NSView): boolean { return view instanceof T; }",
+        "instanceof needs the type arguments of T, as in T<...>"],
+      ["@thread(main)\nclass T<Base: AppKit.NSControl> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(in view: AppKit.NSView): boolean { return view instanceof T<AppKit.NSBox>; }",
+        'AppKit.NSBox does not satisfy AppKit.NSControl for Base in "T"'],
+      // Z traits on such a class: Objective-C protocols still wait, and a
+      // trait that isn't bound to the main thread can't hold its objects.
+      ["@thread(main)\nclass T extends AppKit.NSView implements AppKit.NSWindowDelegate {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}",
+        "a native subclass can implement Z traits; Objective-C protocol conformance is not supported in the first tier"],
+      ["@thread(main)\nclass T extends AppKit.NSView implements Nope {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}",
+        "error: unknown type Nope"],
+      ["trait Named { function name(): i32; }\n@thread(main)\nclass T extends AppKit.NSView implements Named {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n  function name(): i32 { return 1; }\n}"
+        + "\n@thread(main)\nfunction use(): void { const n: Named = new T(); }",
+        "T is bound to thread.main, so it can become a Named value only if Named is marked `@thread(main)`"],
     ] as const) {
       writeFileSync(classBound, 'import AppKit from "AppKit/AppKit.h";\nimport { thread } from "std/thread";\n'
         + `${members}\nfunction main(): i32 { return 0; }\n`);
