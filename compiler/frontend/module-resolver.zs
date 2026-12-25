@@ -86,6 +86,7 @@ import {
   operandTypeKey,
   iteratorStepKey,
   narrowedReadKey,
+  narrowedTraitKey,
   constructedTypeKey,
   recordForeignValueResolution,
   valueSymbolTargetName,
@@ -11252,6 +11253,11 @@ function inferExpressionNodeKind(
       ) {
         recordValueResolutionAt(modules, moduleIndex, narrowedReadKey(tree.nodes[index].offset),
           tree.nodes[index].line, tree.nodes[index].column, bindingType, inout evidence);
+        const held = valueBindingNarrowedFrom(bindings, lookup);
+        if (held.byteLength > 0 && typeIsZTrait(modules, moduleIndex, held)) {
+          recordValueResolutionAt(modules, moduleIndex, narrowedTraitKey(tree.nodes[index].offset),
+            tree.nodes[index].line, tree.nodes[index].column, held, inout evidence);
+        }
       }
       return bindingType;
     }

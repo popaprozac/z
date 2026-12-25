@@ -5643,6 +5643,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "true false true", "true 1", "true true false", "true true false", "password:1", "28", "4",
         "false true", "gone 9", "",
       ].join("\n")],
+      // Such a class implementing a Z trait: a trait value retains the object,
+      // calls its Z methods, and sends the message for one Objective-C calls.
+      ["tests/fixtures/native-objc-subclass-traits/main.zs", [
+        "n1", "236 103 true", "true false false", "press 6", "nplain 3",
+        "gone 1", "nresponder 3", "nresponder 3", "gone 4", "gone 3", "end", "gone 7", "",
+      ].join("\n")],
       // Generics over an imported type, used from two files: the instance was
       // named by the importing file, so one type became two and clang refused.
       ["tests/fixtures/native-imported-type-arguments/main.zs", "1 1 5\n2 6 7 4\n3\n8\n1 9\n"],
@@ -5986,6 +5992,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["@thread(main)\nclass T<Base: AppKit.NSControl> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
         + "\n@thread(main)\nfunction use(in view: AppKit.NSView): boolean { return view instanceof T<AppKit.NSBox>; }",
         'AppKit.NSBox does not satisfy AppKit.NSControl for Base in "T"'],
+      // Z traits on such a class: Objective-C protocols still wait, and a
+      // trait that isn't bound to the main thread can't hold its objects.
+      ["@thread(main)\nclass T extends AppKit.NSView implements AppKit.NSWindowDelegate {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}",
+        "a native subclass can implement Z traits; Objective-C protocol conformance is not supported in the first tier"],
+      ["@thread(main)\nclass T extends AppKit.NSView implements Nope {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}",
+        "error: unknown type Nope"],
+      ["trait Named { function name(): i32; }\n@thread(main)\nclass T extends AppKit.NSView implements Named {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n  function name(): i32 { return 1; }\n}"
+        + "\n@thread(main)\nfunction use(): void { const n: Named = new T(); }",
+        "T is bound to thread.main, so it can become a Named value only if Named is marked `@thread(main)`"],
     ] as const) {
       writeFileSync(classBound, 'import AppKit from "AppKit/AppKit.h";\nimport { thread } from "std/thread";\n'
         + `${members}\nfunction main(): i32 { return 0; }\n`);

@@ -163,7 +163,8 @@ The first tier deliberately rejects:
   forbid subclassing (Stage 0 also rejects generic subclasses);
 - public stored fields, storage beyond scalars/plain native values/owned `String`,
   strong imported Objective-C references, and weak class handles; escaping
-  field loans and protocol/trait composition;
+  field loans and `implements` with an Objective-C protocol (Stage 0 also
+  rejects it with a Z trait);
 - asynchronous, throwing, consuming, static, generic, block-receiving, or
   object-returning overrides, plus variadic native signatures;
 - native lifecycle/runtime overrides, direct (`objc_direct`) methods, consuming
@@ -333,6 +334,24 @@ Each instance is its own Objective-C class with its own storage and entries.
 It has its superclass's members (`hud.floatingPanel`), converts to that class,
 and `window instanceof Tracked<AppKit.NSPanel>` tells instances apart, whichever
 file created them.
+
+### Z traits
+
+```zs
+@thread(main)
+trait WindowTracking { function keyCount(): i32; }
+
+@thread(main)
+class Tracked<Base: AppKit.NSWindow> extends Base implements WindowTracking { ... }
+
+const windows = Array<WindowTracking>();   // holds either instance above
+```
+
+In the native compiler, a subclass can implement Z traits. A trait that will
+hold its objects is `@thread(main)`, as the class is. The trait value retains
+the object and releases it when dropped. A call through it runs the class's Z
+method, or sends the message when the method has an `as "selector:"`. The
+requirements stay synchronous and non-throwing, as the class's methods are.
 
 ## State and lifecycle
 

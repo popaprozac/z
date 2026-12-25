@@ -744,6 +744,13 @@ export function narrowedReadKey(offset: usize): usize {
   return 4503599627370496 + offset;
 }
 
+// Where such a read records the trait whose value the local holds, if it does:
+// the proved class is then read out of the trait value, not cast to. Between
+// the narrowed-read and the operand keys, and exact as they are.
+export function narrowedTraitKey(offset: usize): usize {
+  return 5629499534213120 + offset;
+}
+
 // Where an object literal that builds a generic instance records the
 // instance: the literal's offset, lifted above any source offset and below
 // the narrowed-read keys, and exact for the Stage 0 bridge as they are. A

@@ -112,7 +112,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, operandTypeKey, staticMethodValueAt } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -562,6 +562,7 @@ export struct LoweredExpression {
   // reference (a class). The local's storage keeps the trait value.
   traitNarrowedImplementor: String = "";
   traitNarrowedClass: boolean = false;
+  traitNarrowedObject: boolean = false;
   objectiveCReceiverNativeType: String = "";
   objectiveCOwnedPayload: boolean = false;
   // Builds a C++-payload enum: emitted as its `make_<case>` factory.
@@ -15510,7 +15511,11 @@ function lowerExpressionNode(
     if (narrowed < evidence.expressionResolutions.length) {
       const proved = try lowerModuleTypeName(program, importedTypes,
         evidence.expressionResolutions[narrowed].typeName);
-      if (proved.kind == LoweredTypeKind.foreignObjCType) {
+      const heldTrait = evidenceResolutionAt(evidence, narrowedTraitKey(tree.nodes[index].offset));
+      if (proved.kind == LoweredTypeKind.foreignObjCType && heldTrait < evidence.expressionResolutions.length) {
+        output[read].traitNarrowedImplementor = copy proved.name;
+        output[read].traitNarrowedObject = true;
+      } else if (proved.kind == LoweredTypeKind.foreignObjCType) {
         output[read].objectiveCNarrowedClass = copy proved.name;
       } else if (proved.kind == LoweredTypeKind.structType || proved.kind == LoweredTypeKind.classType) {
         // Only a trait value narrows to a Z struct or class.
@@ -22928,7 +22933,8 @@ function expectedTraitType(
 }
 
 // The struct or class a value widens from when it becomes a trait value; none
-// when it is already a value of the trait.
+// when it is already a value of the trait. A Z class that extends an
+// Objective-C one is a class too, held as an Objective-C object.
 function traitImplementorType(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -22996,6 +23002,11 @@ function traitImplementorType(
         if (actual.kind == LoweredTypeKind.structType || actual.kind == LoweredTypeKind.classType) {
           return Option.some(actual);
         }
+        if (actual.kind == LoweredTypeKind.foreignObjCType) {
+          for (const imported of importedTypes) {
+            if (imported.nativeObjCSubclass && imported.nativeTypeName == actual.name) return Option.some(actual);
+          }
+        }
       }
       failure(_) => {}
     }
@@ -23014,13 +23025,16 @@ function pushTraitValue(
   let labels = Array<String>();
   labels.push(copy implementor.name);
   labels.push(copy mode);
-  labels.push(implementor.kind == LoweredTypeKind.classType ? "class" : "struct");
+  if (implementor.kind == LoweredTypeKind.foreignObjCType) labels.push("object");
+  else labels.push(implementor.kind == LoweredTypeKind.classType ? "class" : "struct");
   return pushExpression(inout output, LoweredExpressionKind.traitValue, traitType.name,
     Array<usize>(value), labels);
 }
 
 // A stored implementor lent to an `in` parameter of trait type: a view of its
 // storage with its vtable, which the callee never drops. `value` otherwise.
+// ARC may release a local after its last use, which the view would be, so an
+// Objective-C object is retained by a trait value the caller holds instead.
 function lendTraitView(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -23033,7 +23047,14 @@ function lendTraitView(
 ): usize {
   match (expectedTraitType(program, importedTypes, parameterTypeName)) {
     some(traitType) => match (traitImplementorType(program, importedTypes, evidence, tree, argumentInput)) {
-      some(implementor) => return pushTraitValue(traitType, implementor, "view", value, inout output);
+      some(implementor) => {
+        if (implementor.kind != LoweredTypeKind.foreignObjCType) {
+          return pushTraitValue(traitType, implementor, "view", value, inout output);
+        }
+        const held = pushTraitValue(traitType, implementor, "owned", value, inout output);
+        return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary, traitType.name,
+          Array<usize>(held), Array<String>());
+      }
       none => {}
     }
     none => {}
