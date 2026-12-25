@@ -5595,6 +5595,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "first second third true", "40 60", "returned false", "plain secure", "true false false",
         "40 -1", "35 true", "21", "row 30 true true", "false true", "4 4 18", "",
       ].join("\n")],
+      // Generics over an imported type, used from two files: the instance was
+      // named by the importing file, so one type became two and clang refused.
+      ["tests/fixtures/native-imported-type-arguments/main.zs", "1 1 5\n2 6 7 4\n3\n8\n1 9\n"],
       // The same narrowing through a closure's capture, and a captured `let`
       // a closure assigns. The capture was passed as the storage's class
       // where the closure took the proved one, a narrowed read through it

@@ -920,7 +920,7 @@ export function transparentTypeName(
   return transparentTypeNameAtDepth(modules, moduleIndex, name, 0);
 }
 
-function symbolTypeIdentity(
+export function symbolTypeIdentity(
   in modules: Array<ResolvedModule>,
   in location: ModuleSymbolLocation
 ): String {

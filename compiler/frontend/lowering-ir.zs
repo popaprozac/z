@@ -74,6 +74,7 @@ import {
   ModuleSymbolKind,
   ModuleTypeIdentity,
   ModuleTypeSignature,
+  ResolvedModule,
   parameterDefaultHelperName,
 } from "./semantic-model.zs";
 import {
@@ -102,6 +103,7 @@ import {
   collectTypeIdentities,
   rebaseTypeName,
   semanticTypeIdentity,
+  symbolTypeIdentity,
   sourceTypeDisplayName,
   symbolIsZTrait,
   transparentTypeName,
@@ -1528,7 +1530,16 @@ function typeIdentityAtPath(
   return Option<ModuleTypeIdentity>.none;
 }
 
+// The type itself, not the symbol that names it: files that import one header
+// separately each have their own symbol for its types.
+function declaredTypeIdentity(in modules: Array<ResolvedModule>, in identity: ModuleTypeIdentity): String {
+  return symbolTypeIdentity(modules, ModuleSymbolLocation({
+    moduleIndex: identity.targetModuleIndex, symbolIndex: identity.targetSymbolIndex,
+  }));
+}
+
 function canonicalGenericTypeIdentity(
+  in modules: Array<ResolvedModule>,
   in typeName: String,
   in identities: Array<ModuleTypeIdentity>,
   in path: String
@@ -1537,9 +1548,10 @@ function canonicalGenericTypeIdentity(
     some(generic) => {
       let output = TextBuffer();
       match (typeIdentityAtPath(identities, path)) {
-        some(identity) => output.append(
-          `@${identity.targetModuleIndex}:${identity.targetSymbolIndex}`
-        );
+        some(identity) => {
+          const declared = declaredTypeIdentity(modules, identity);
+          output.append(declared);
+        }
         none => output.append(generic.base);
       }
       output.append("<");
@@ -1551,6 +1563,7 @@ function canonicalGenericTypeIdentity(
           `${argumentIndex}`
         );
         const argument = canonicalGenericTypeIdentity(
+          modules,
           generic.arguments[argumentIndex],
           identities,
           childPath
@@ -1567,6 +1580,7 @@ function canonicalGenericTypeIdentity(
   if (nullable.byteLength > 0) {
     const childPath = genericTypeIdentityPath(path, "0");
     const target = canonicalGenericTypeIdentity(
+      modules,
       nullable,
       identities,
       childPath
@@ -1577,6 +1591,7 @@ function canonicalGenericTypeIdentity(
     const targetName = typeName.copyBytes(5, typeName.byteLength);
     const childPath = genericTypeIdentityPath(path, "0");
     const target = canonicalGenericTypeIdentity(
+      modules,
       targetName,
       identities,
       childPath
@@ -1587,6 +1602,7 @@ function canonicalGenericTypeIdentity(
     const targetName = typeName.copyBytes(9, typeName.byteLength);
     const childPath = genericTypeIdentityPath(path, "0");
     const target = canonicalGenericTypeIdentity(
+      modules,
       targetName,
       identities,
       childPath
@@ -1597,6 +1613,7 @@ function canonicalGenericTypeIdentity(
     some(array) => {
       const childPath = genericTypeIdentityPath(path, "0");
       const element = canonicalGenericTypeIdentity(
+        modules,
         array.elementType,
         identities,
         childPath
@@ -1619,6 +1636,7 @@ function canonicalGenericTypeIdentity(
           `p${parameterIndex}`
         );
         const parameterType = canonicalGenericTypeIdentity(
+          modules,
           signature.parameterTypes[parameterIndex],
           identities,
           parameterPath
@@ -1629,6 +1647,7 @@ function canonicalGenericTypeIdentity(
       output.append(")=>");
       const returnPath = genericTypeIdentityPath(path, "r");
       const returnType = canonicalGenericTypeIdentity(
+        modules,
         signature.returnType,
         identities,
         returnPath
@@ -1638,6 +1657,7 @@ function canonicalGenericTypeIdentity(
         output.append(" throws ");
         const errorPath = genericTypeIdentityPath(path, "e");
         const errorType = canonicalGenericTypeIdentity(
+          modules,
           signature.errorType,
           identities,
           errorPath
@@ -1653,8 +1673,7 @@ function canonicalGenericTypeIdentity(
     none => {}
   }
   match (typeIdentityAtPath(identities, path)) {
-    some(identity) => return
-      `@${identity.targetModuleIndex}:${identity.targetSymbolIndex}`;
+    some(identity) => return declaredTypeIdentity(modules, identity);
     none => {}
   }
   return typeName.copyBytes(0, typeName.byteLength);
@@ -2107,6 +2126,7 @@ function collectGenericStructUseFromType(
                 substitutions
               );
               const canonicalIdentity = canonicalGenericTypeIdentity(
+                graph.modules,
                 typeName,
                 identities,
                 path
@@ -41723,7 +41743,7 @@ function appendGenericDemandArgumentTypes(
       some(_) => {
         let identities = Array<ModuleTypeIdentity>();
         collectTypeIdentities(graph.modules, moduleIndex, sourceName, "", inout identities);
-        const canonical = canonicalGenericTypeIdentity(sourceName, identities, "");
+        const canonical = canonicalGenericTypeIdentity(graph.modules, sourceName, identities, "");
         instanceName = encodedGenericStructName(targetModuleIndex, targetSymbolIndex, canonical);
       }
       none => {}
@@ -42764,6 +42784,9 @@ function appendLoweredTraits(
   // module from the instance its owner-spelled arguments name.
   for (const use of genericStructUses) {
     if (!use.traitInstance || use.consumerModuleIndex != moduleIndex || use.ownerModuleIndex != moduleIndex) continue;
+    let known = false;
+    for (const lowered of traits) { if (lowered.name == use.emittedName) known = true; }
+    if (known) continue;
     let substitutions = Array<NativeValueBinding>();
     let index: usize = 0;
     while (index < use.typeParameters.length && index < use.typeArguments.length) {
@@ -43396,6 +43419,8 @@ function appendLoweredProgramBody(
     }
   }
 
+  // Two files' names for one imported type argument make two uses of one instance.
+  let loweredInstances = Set<String>();
   let structUseIndex: usize = 0;
   while (structUseIndex < genericStructUses.length) {
     const use = view genericStructUses[structUseIndex];
@@ -43405,7 +43430,9 @@ function appendLoweredProgramBody(
       use.consumerModuleIndex != moduleIndex
       || use.ownerModuleIndex != moduleIndex
       || use.traitInstance
+      || loweredInstances.has(use.emittedName)
     ) continue;
+    loweredInstances.add(copy use.emittedName);
     let aggregateIndex = program.aggregates.length;
     let candidateIndex: usize = 0;
     while (candidateIndex < program.aggregates.length) {
