@@ -27,8 +27,9 @@ There are three separate milestones, not a time limit on Stage 0:
 | Developers can use native `z` for every supported language feature | In progress: the native driver runs real programs, but some features still require Stage 0 |
 | The compiler/toolchain no longer contains TypeScript implementation dependencies | Not complete: Stage 0 remains the parity authority, and foreign metadata/Swift preparation still use TypeScript tools |
 
-The packaged `z-foreign-adapter` is currently built from TypeScript with Bun's
-standalone compilation. Not needing a separately installed Bun is therefore
+The compiler reads C headers itself. The packaged `z-foreign-adapter`, which
+reads C++, Objective-C and Swift headers, is currently built from TypeScript
+with Bun's standalone compilation. Not needing a separately installed Bun is therefore
 different from having eliminated TypeScript and its runtime from the toolchain.
 Ordinary generated Z applications do not embed that compiler runtime.
 

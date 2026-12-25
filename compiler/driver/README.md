@@ -130,17 +130,23 @@ the entry, manifest, generated overlay, profile, and target identity, it checks
 an atomic input record before loading or checking the module graph. That record
 hashes the compiler executable, every reachable Z source and manifest, the
 generated overlay, explicitly resolved native libraries, and the complete
-transitive header and adjacent `.zd` dependency set reported by the foreign
-adapter. A valid record with all expected output artifacts returns immediately;
+transitive header and adjacent `.zd` dependency set recorded when each header
+was read. A valid record with all expected output artifacts returns immediately;
 changing any recorded input performs the complete build and replaces the record
 only after successful publication. This is whole-project reuse rather than
 incremental compilation: a changed source still reloads and rebuilds the graph.
 The current debug profile uses Clang `-O0`; `--release` uses `-O2 -DNDEBUG`.
 
 For the first function-only scalar/status tier, the driver discovers the same
-optional adjacent or include-directory `.zd` shapes as Stage 0, prefers the
-packaged `z-foreign-adapter` beside its own executable and otherwise searches `PATH`,
-then decodes its versioned Clang declaration stream. Header-derived types,
+optional adjacent or include-directory `.zd` shapes as Stage 0. It reads a C
+header itself: `c-reader.zs` runs `clang` twice, for the macros and for the
+declarations, and `c-header.zs` and `c-macros.zs` write what they find as a
+versioned declaration stream. C++, Objective-C and Swift headers take the
+packaged `z-foreign-adapter` beside its own executable, or the one on `PATH`,
+which writes the same stream. A header is C unless its name ends in `.hpp`,
+`.hh`, `.hxx`, `.h++` or `-Swift.h`, the macOS SDK has a framework with its
+first path component's name, or one of its lines starts with `@interface`,
+`@protocol`, `@class` or `#import`. Header-derived types,
 constants, records, plain value-ABI functions, and Objective-C declarations
 remain usable without an empty sidecar; when a `.zd` is present the driver
 normalizes its extra facts in Z. The driver supplies only checked callables to
@@ -148,9 +154,10 @@ native semantic analysis. Artifacts live under the owning
 project's `.z-cache/foreign`, or in a machine-wide cache that projects read in
 place; their driver identity includes the importing
 module, header, contract contents, include directories, and target settings.
-The adapter metadata additionally hashes Clang's preprocessed header view, so a
-cache hit skips the AST producer while changes in transitive headers invalidate
-the evidence. A missing adapter, malformed producer stream, unsupported
+Each artifact records every file that clang read for it, so a cache hit runs
+neither clang nor the adapter, while changes in transitive headers invalidate
+the evidence. A contract that disagrees with its header is reported at its own
+line in the `.zd`. A missing adapter, malformed producer stream, unsupported
 declaration category, or unimplemented contract fact fails at the boundary. An
 absent `.zd` fails only when source uses a C function whose pointer, ownership,
 error, or other semantics prevent safe inference. Version 6 of the producer
@@ -182,7 +189,7 @@ it receives no cleanup and cannot escape or become owned `Option` storage. C++,
 Objective-C, Swift, unions, callbacks, owner-tied borrowed provenance, and richer
 `.zd` facts remain with Stage 0 until their raw records and
 normalized FIIR cross together.
-After a load that ran the adapter, at most once a day for each cache
+After a load that read a header, at most once a day for each cache
 directory, the driver removes foreign artifacts whose recorded inputs changed;
 see [the Foreign Interface IR](../../docs/foreign-interface-ir.md).
 Foreign-cache locking remains toolchain hardening.

@@ -1,0 +1,253 @@
+// How C spells types, as clang prints them.
+
+import { Map } from "std/collections";
+import { TextBuffer } from "std/text";
+import {
+  bareNativeSpelling,
+  nativeCallbackSpellings,
+  nativeIdentifierByte,
+  nativeSpellingHasWord,
+  trimmedNativeSpelling
+} from "../frontend/foreign-contracts.zs";
+
+// What each typedef resolves to.
+export struct Typedefs {
+  indices: Map<String, usize> = Map<String, usize>();
+  targets: Array<String> = Array<String>();
+}
+
+function typedefIndex(in typedefs: Typedefs, in name: String): usize {
+  return match (typedefs.indices.get(name)) {
+    some(index) => index;
+    none => typedefs.targets.length;
+  };
+}
+
+export function setTypedef(inout typedefs: Typedefs, in name: String, target: String): void {
+  const index = typedefIndex(typedefs, name);
+  if (index < typedefs.targets.length) {
+    typedefs.targets[index] = target;
+    return;
+  }
+  typedefs.indices.set(copy name, index);
+  typedefs.targets.push(target);
+}
+
+export function typedefTarget(in typedefs: Typedefs, in name: String): String {
+  const index = typedefIndex(typedefs, name);
+  return index < typedefs.targets.length ? copy typedefs.targets[index] : "";
+}
+
+export function isSpace(byte: u8): boolean {
+  return byte == 32 || (byte >= 9 && byte <= 13);
+}
+
+export function skipSpaces(in text: String, start: usize): usize {
+  let index = start;
+  while (index < text.byteLength && isSpace(text.byteAt(index))) {
+    index = index + 1;
+  }
+  return index;
+}
+
+// The end of the identifier or number at `start`.
+export function wordEnd(in text: String, start: usize): usize {
+  let index = start;
+  while (index < text.byteLength && nativeIdentifierByte(text.byteAt(index))) {
+    index = index + 1;
+  }
+  return index;
+}
+
+// The text after `prefix`, or an empty string when `text` doesn't start with it.
+export function textAfter(in text: String, in prefix: String): String {
+  if (!text.startsWith(prefix)) return "";
+  return text.copyBytes(prefix.byteLength, text.byteLength);
+}
+
+export function withoutQualifiers(in spelling: String): String {
+  let start = skipSpaces(spelling, 0);
+  while (true) {
+    const end = wordEnd(spelling, start);
+    const word = spelling.copyBytes(start, end);
+    const next = skipSpaces(spelling, end);
+    if ((word != "const" && word != "volatile") || next == end) break;
+    start = next;
+  }
+  return trimmedNativeSpelling(spelling, start, spelling.byteLength);
+}
+
+// A type without nullability, with one space before each `*` and none after.
+export function plainSpelling(in spelling: String): String {
+  const bare = bareNativeSpelling(spelling);
+  let output = TextBuffer();
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index < bare.byteLength) {
+    if (bare.byteAt(index) != 42) {
+      index = index + 1;
+      continue;
+    }
+    const end = index > start && bare.byteAt(index - 1) == 32 ? index - 1 : index;
+    output.appendBytes(bare, start, end);
+    output.append(" *");
+    index = skipSpaces(bare, index + 1);
+    start = index;
+  }
+  output.appendBytes(bare, start, bare.byteLength);
+  const text = output.finish();
+  return trimmedNativeSpelling(text, 0, text.byteLength);
+}
+
+// A type as a function declares it. Nullability tells the compiler something,
+// so a spelling that has it is kept as written.
+export function declaredSpelling(in spelling: String): String {
+  if (
+    nativeSpellingHasWord(spelling, "_Nullable")
+    || nativeSpellingHasWord(spelling, "_Nonnull")
+    || nativeSpellingHasWord(spelling, "_Null_unspecified")
+  ) return trimmedNativeSpelling(spelling, 0, spelling.byteLength);
+  return plainSpelling(spelling);
+}
+
+// The Z type of a C builtin type, `void` included, or an empty string.
+export function builtinTypeName(in spelling: String, longWidth: usize): String {
+  const name = withoutQualifiers(spelling);
+  if (name == "void") return "void";
+  if (name == "float") return "f32";
+  if (name == "double") return "f64";
+  if (name == "signed char") return "i8";
+  if (name == "unsigned char") return "u8";
+  if (name == "short" || name == "short int" || name == "signed short" || name == "signed short int") return "i16";
+  if (name == "unsigned short" || name == "unsigned short int") return "u16";
+  if (name == "int" || name == "signed int") return "i32";
+  if (name == "unsigned" || name == "unsigned int") return "u32";
+  if (name == "long" || name == "long int" || name == "signed long" || name == "signed long int") {
+    return longWidth == 8 ? "i64" : "i32";
+  }
+  if (name == "unsigned long" || name == "unsigned long int") return longWidth == 8 ? "u64" : "u32";
+  if (
+    name == "long long" || name == "long long int"
+    || name == "signed long long" || name == "signed long long int"
+  ) return "i64";
+  if (name == "unsigned long long" || name == "unsigned long long int") return "u64";
+  if (name == "_Bool" || name == "bool") return "boolean";
+  return "";
+}
+
+// The Z type of a typedef that names a C builtin type. The standard names keep
+// their meaning, so `size_t` is `usize`, when the target gives them that width.
+export function typedefTypeName(
+  in name: String,
+  in spelling: String,
+  longWidth: usize,
+  pointerWidth: usize
+): String {
+  const underlying = builtinTypeName(spelling, longWidth);
+  const signed = pointerWidth == 8 ? "i64" : "i32";
+  const unsigned = pointerWidth == 8 ? "u64" : "u32";
+  if (underlying == signed && (name == "intptr_t" || name == "ptrdiff_t")) return "isize";
+  if (underlying == unsigned && (name == "uintptr_t" || name == "size_t")) return "usize";
+  return underlying;
+}
+
+function pointersOnly(in text: String, start: usize): boolean {
+  let index = skipSpaces(text, start);
+  while (index < text.byteLength) {
+    if (text.byteAt(index) != 42) return false;
+    index = skipSpaces(text, index + 1);
+    const end = wordEnd(text, index);
+    if (end > index) {
+      const word = text.copyBytes(index, end);
+      if (word != "const") return false;
+      index = skipSpaces(text, end);
+    }
+  }
+  return true;
+}
+
+// A spelling with the typedef it names replaced by its target, repeatedly.
+function resolvedSpelling(in typedefs: Typedefs, in spelling: String): String {
+  let current = trimmedNativeSpelling(spelling, 0, spelling.byteLength);
+  let depth: usize = 0;
+  while (depth < 16) {
+    let start: usize = 0;
+    while (true) {
+      const end = wordEnd(current, start);
+      const word = current.copyBytes(start, end);
+      const next = skipSpaces(current, end);
+      if ((word != "const" && word != "volatile") || next == end) break;
+      start = next;
+    }
+    const end = wordEnd(current, start);
+    if (end == start || !pointersOnly(current, end)) return current;
+    const name = current.copyBytes(start, end);
+    const target = typedefTarget(typedefs, name);
+    if (target.byteLength == 0) return current;
+    const replaced = `${current.copyBytes(0, start)}${target}${current.copyBytes(end, current.byteLength)}`;
+    current = trimmedNativeSpelling(replaced, 0, replaced.byteLength);
+    depth = depth + 1;
+  }
+  return current;
+}
+
+// What a parameter's type resolves to, or each part of a callback's signature.
+export function resolvedParameterSpelling(
+  in typedefs: Typedefs,
+  in spelling: String
+): String {
+  const bare = bareNativeSpelling(spelling);
+  const signature = nativeCallbackSpellings(bare);
+  match (in signature) {
+    some(parts) => {
+      if (parts[0].byteLength > 0) {
+        let output = TextBuffer();
+        const returned = resolvedSpelling(typedefs, parts[0]);
+        output.append(returned);
+        output.append(" (*)(");
+        if (parts.length == 1) output.append("void");
+        let index: usize = 1;
+        while (index < parts.length) {
+          if (index > 1) output.append(", ");
+          const parameter = resolvedSpelling(typedefs, parts[index]);
+          output.append(parameter);
+          index = index + 1;
+        }
+        output.append(")");
+        return output.finish();
+      }
+    }
+    none => {}
+  }
+  return resolvedSpelling(typedefs, spelling);
+}
+
+// The struct pointer behind a typedef such as `CFStringRef`, or behind a
+// pointer to one. Clang resolves only the outermost typedef by itself.
+export function handleSpelling(in typedefs: Typedefs, in spelling: String): Option<String> {
+  const bare = bareNativeSpelling(spelling);
+  const nameEnd = wordEnd(bare, 0);
+  if (nameEnd == 0) return Option.none;
+  const pointer = skipSpaces(bare, nameEnd);
+  const indirect = pointer < bare.byteLength;
+  if (indirect && (bare.byteAt(pointer) != 42 || pointer + 1 != bare.byteLength)) return Option.none;
+  const name = bare.copyBytes(0, nameEnd);
+  const target = typedefTarget(typedefs, name);
+  const unqualified = textAfter(target, "const ");
+  const structure = unqualified.byteLength > 0
+    ? textAfter(unqualified, "struct ")
+    : textAfter(target, "struct ");
+  const structEnd = wordEnd(structure, 0);
+  if (structEnd == 0) return Option.none;
+  const star = skipSpaces(structure, structEnd);
+  if (star + 1 != structure.byteLength || structure.byteAt(star) != 42) return Option.none;
+  return Option.some(indirect ? `${target}*` : copy target);
+}
+
+export function returnSpelling(in signature: String): String {
+  let end: usize = 0;
+  while (end < signature.byteLength && signature.byteAt(end) != 40) {
+    end = end + 1;
+  }
+  return trimmedNativeSpelling(signature, 0, end);
+}

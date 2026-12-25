@@ -107,6 +107,15 @@ function compilerFileStep(operation: i32, byte: u8): cstring {
     return now - (long long)dated.st_mtime >= byte * 3600LL ? "older" : "";
   }
 #if defined(_WIN32)
+  if (operation != 4 || length < 6) return "";
+  static unsigned long made = 0;
+  for (int tries = 0; tries < 100; tries += 1) {
+    made += 1;
+    snprintf(path + length - 6, 7, "%06lx",
+      (GetCurrentProcessId() * 2654435761UL + GetTickCount() + made * 7919UL) & 0xFFFFFFUL);
+    if (CreateDirectoryA(path, NULL)) return path;
+    if (GetLastError() != ERROR_ALREADY_EXISTS) return "";
+  }
   return "";
 #else
   if (operation == 4) return mkdtemp(path) == NULL ? "" : path;
@@ -155,7 +164,7 @@ export function compilerFileOlderThan(in path: String, hours: u8): boolean {
 }
 
 // Creates a directory no other process has, named `prefix` and six more
-// characters, and answers its path, or "" when it cannot, as on Windows.
+// characters, and answers its path, or "" when it cannot.
 export function compilerTemporaryDirectory(in prefix: String): String {
   compilerFilePath(`${prefix}XXXXXX`);
   return String.from(compilerFileStep(4, 0));

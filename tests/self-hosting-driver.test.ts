@@ -37,6 +37,8 @@ import type {
 import { createHash } from "node:crypto";
 import { exerciseGeneratedAdapterLinking } from "./support/generated-adapter-linking.ts";
 import { sharedTemporaryDirectory } from "./support/temporary-directories.ts";
+import { moduleImports } from "../compiler/src/foreign-adapter.ts";
+import { resolveForeignFunctionDeclarationStream } from "../compiler/src/foreign.ts";
 import { attributeMisuse } from "./support/attribute-misuse.ts";
 
 test("decodes versioned raw foreign function declarations in native Z", () => {
@@ -5536,6 +5538,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     [connect(""), /error: callback "handler" on "z_tl_connect" erases its signature; state it with `type \(\.\.\.\) => \.\.\.;` in the callback block/],
     [connect("type (in button: _, data: _) => z_tl_boolean;"), /error: the callback type for "[^"]+" must name the type of "button", because the header erases its signature/],
     [connect("type (button: Unknown, data: _) => z_tl_boolean;"), /error: callback type "Unknown" is not a scalar, enum, text, or handle type this module's declarations use/],
+    [visit("thread caller;"), /\.h\.zd:3:19: error: call-scoped native callback "visit" cannot declare a thread/],
     [visit("type (in item: _) => _;"), /error: the callback type lists 1 parameters; the header's "[^"]+" takes 2/],
     [visit("type (in item: _, data: _ | null) => _;"), /error: only a handle callback parameter can be `_ \| null`, found "data"/],
   ] as const) {
@@ -6487,6 +6490,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   for (const [facts, message] of [
     ["move;\n    deinit;\n    thread {\n      transfer;\n      deinit;\n    }", ""],
     ["copy;\n    copy;\n    deinit;", '4:5: error[Z0801]: foreign type "zcpp.UniqueValue" cannot declare copy more than once'],
+    ["move;\n    deinit;\n  }\n  export type zcpp.UniqueValue {\n    move;\n    deinit;", '6:15: error[Z0801]: foreign type "zcpp.UniqueValue" is declared more than once'],
     ["move;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare deterministic deinit'],
     ["deinit;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare copy or move'],
     ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
@@ -6873,34 +6877,24 @@ test("validates generated dispatch and foreign declaration streams through the s
     unsupportedNativeContractInspection.stderr,
     /native function "z_foreign_add" declares owned but its result is not a classified C value resource/,
   );
-  const incompleteNativeStatusContract = resolve(
-    directory,
-    "incomplete-native-status.zd",
-  );
-  writeFileSync(
-    incompleteNativeStatusContract,
-    [
-      'declare module "foreign-functions-only.h" {',
-      "  export function z_foreign_status(code: _): void throws _ {}",
-      "}",
-      "",
-    ].join("\n"),
-  );
-  const incompleteNativeStatusInspection = spawnSync(
-    driver,
-    [
-      "foreign-contract-inspect",
-      foreignAdapterStream,
-      "foreign-functions-only.h",
-      incompleteNativeStatusContract,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(incompleteNativeStatusInspection.status, 1);
-  assert.match(
-    incompleteNativeStatusInspection.stderr,
-    /incomplete-native-status\.zd:2:\d+: error\[Z0801\]: a native status contract requires at least one success value/,
-  );
+  for (const [facts, message] of [
+    ["", /native-status\.zd:2:\d+: error\[Z0801\]: a native status contract requires at least one success value/],
+    [" success Z_FOREIGN_OK; success Z_FOREIGN_OK; ",
+      /native-status\.zd:2:\d+: error\[Z0801\]: foreign function "z_foreign_status" cannot declare success status Z_FOREIGN_OK more than once/],
+  ] as const) {
+    const contract = resolve(directory, "native-status.zd");
+    writeFileSync(
+      contract,
+      `declare module "foreign-functions-only.h" {\n  export function z_foreign_status(code: _): void throws _ {${facts}}\n}\n`,
+    );
+    const inspection = spawnSync(
+      driver,
+      ["foreign-contract-inspect", foreignAdapterStream, "foreign-functions-only.h", contract],
+      { encoding: "utf8" },
+    );
+    assert.equal(inspection.status, 1, facts);
+    assert.match(inspection.stderr, message);
+  }
 }, 300_000);
 
 test("lowers native callback contexts through the standalone native driver", () => {
@@ -8321,21 +8315,24 @@ test("builds and caches a foreign-header project through the standalone native d
       },
     }, null, 2)}\n`,
   );
-  const missingForeignAdapter = spawnSync(
-    driver,
-    ["check", foreignProjectSource],
-    {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        PATH: "/usr/bin:/bin",
-      },
-    },
+  // The compiler reads a C header itself; a C++ one takes the adapter.
+  const withoutAdapter = { encoding: "utf8", env: { ...process.env, PATH: "/usr/bin:/bin" } } as const;
+  const cHeaderCheck = spawnSync(driver, ["check", foreignProjectSource], withoutAdapter);
+  assert.equal(cHeaderCheck.status, 0, cHeaderCheck.stderr);
+  const cppProject = resolve(directory, "foreign-cpp-project");
+  mkdirSync(cppProject);
+  writeFileSync(resolve(cppProject, "answer.hpp"), "inline int z_cpp_answer() { return 42; }\n");
+  const cppSource = resolve(cppProject, "main.zs");
+  writeFileSync(cppSource, 'import native from "./answer.hpp";\nfunction main(): i32 { return native.z_cpp_answer() - 42; }\n');
+  writeFileSync(
+    resolve(cppProject, "z.json"),
+    `${JSON.stringify({ target: { name: "foreign-cpp-project", entry: "main.zs" } })}\n`,
   );
+  const missingForeignAdapter = spawnSync(driver, ["check", cppSource], withoutAdapter);
   assert.equal(missingForeignAdapter.status, 1);
   assert.match(
     missingForeignAdapter.stderr,
-    /:1:1: error: could not launch z-foreign-adapter for "\.\/foreign-functions-only\.h":/,
+    /:1:1: error: could not launch z-foreign-adapter for "\.\/answer\.hpp":/,
   );
   const adjacentAdapter = resolve(directory, "z-foreign-adapter");
   writeFileSync(adjacentAdapter, `#!${process.execPath}\nimport ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))};\n`);
@@ -8640,15 +8637,15 @@ test("builds and caches a foreign-header project through the standalone native d
 
   // A helper-only update must invalidate the outer executable cache even when
   // neither the Z driver binary nor the application/header sources changed.
+  const buildCpp = () => {
+    const built = spawnSync(driver, ["build", cppProject], { encoding: "utf8", env: foreignAdapterEnvironment });
+    assert.equal(built.status, 0, built.stderr);
+    return built.stdout;
+  };
+  buildCpp();
+  assert.match(buildCpp(), /cache hit:/);
   writeFileSync(adjacentAdapter, readFileSync(adjacentAdapter, "utf8") + "// updated producer entry\n");
-  const producerInvalidatedForeignBuild = spawnSync(
-    driver,
-    ["build", foreignProject],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
-  );
-  assert.equal(producerInvalidatedForeignBuild.status, 0, producerInvalidatedForeignBuild.stderr);
-  assert.doesNotMatch(producerInvalidatedForeignBuild.stdout, /cache hit:/);
-  assert.ok(statSync(builtForeignApplication).mtimeMs > 0);
+  assert.doesNotMatch(buildCpp(), /cache hit:/);
 
   writeFileSync(
     foreignProjectDependency,
@@ -8686,6 +8683,145 @@ test("builds and caches a foreign-header project through the standalone native d
   assert.equal(foreignExecution.status, 42, foreignExecution.stderr);
 }, 300_000);
 
+test("reads C headers as the TypeScript reader does", () => {
+  const { directory, driver } = standaloneDriver();
+  mkdirSync(resolve(directory, "c-reader-project"));
+  // The driver records real paths, and the temporary directory is a link.
+  const project = realpathSync(resolve(directory, "c-reader-project"));
+  writeFileSync(resolve(project, "included.h"), "typedef unsigned int z_flags;\n#define Z_FROM_INCLUDE 9\n");
+  writeFileSync(resolve(project, "forms.h"), `#include "included.h"
+#include <stddef.h>
+#include <stdint.h>
+typedef struct ZOpaque ZOpaque;
+typedef struct ZPoint { int32_t x, y; } ZPoint;
+typedef struct { ZPoint origin; const char *title; double size[2]; } ZShape;
+typedef union ZValue { int32_t number; float real; ZPoint point; } ZValue;
+typedef enum ZColor { Z_RED = 3, Z_GREEN, Z_BLUE = -1 } ZColor;
+enum ZNamed { Z_NAMED_ONE = 1, Z_NAMED_BIG = 0x7fffffff };
+enum { Z_ANONYMOUS = 5 };
+typedef int (*z_visit)(const ZPoint *point, void *context);
+typedef void (*z_release)(void *context);
+typedef z_flags z_more_flags;
+extern int z_counter;
+ZOpaque *z_open(const char *name, z_more_flags flags);
+const ZOpaque *_Nullable z_find(ZOpaque *_Nonnull owner, size_t index);
+void z_close(ZOpaque *value);
+int z_each(ZOpaque *value, z_visit visit, void *context, z_release release);
+void z_sort(void *items, size_t count, int (*compare)(const void *, const void *));
+ZShape z_shape(ZPoint origin, ZColor color, enum ZNamed named);
+int z_print(const char *format, ...);
+unsigned long long z_wide(long value, unsigned char byte, int8_t small, uint64_t large, _Bool flag);
+void z_out(int32_t *number, char buffer[16], const uint8_t *restrict bytes);
+static inline int z_inline(int value) { return value + 1; }
+#define API_AVAILABLE(...)
+#define Z_MARKED(count)
+int z_since(int value) API_AVAILABLE(macos(10.10), ios(8.0));
+int z_since_marked(int value) API_AVAILABLE(macos(10.10), ios(8.0)) Z_MARKED(2);
+#define Z_DECIMAL 42
+#define Z_HEX 0xFFFFFFFF
+#define Z_OCTAL 0755
+#define Z_UNSIGNED 7u
+#define Z_LONG 7L
+#define Z_LONG_LONG 9223372036854775807LL
+#define Z_LARGEST 18446744073709551615ULL
+#define Z_TOO_LARGE 18446744073709551616
+#define Z_NEGATIVE (-12)
+#define Z_EXPRESSION ((1 << 4) | Z_DECIMAL % 5 ^ ~0 & 0xF0)
+#define Z_SHIFTED (-9 >> 1)
+#define Z_DIVIDED (-9 / 2 - -9 % 2)
+#define Z_BY_ZERO (1 / 0)
+#define Z_OVERFLOW (0xFFFFFFFFFFFFFFFF * 2)
+#define Z_ITSELF (Z_ITSELF + 1)
+#define Z_CAST ((z_flags)3)
+#define Z_NOT_A_NUMBER "text"
+#define Z_FLOAT 1.5
+#define Z_CALL(value) ((value) + 1)
+#define Z_SPLIT \\
+  (Z_DECIMAL + \\
+   1)
+#define Z_AGAIN 1
+#undef Z_AGAIN
+#define Z_AGAIN 2
+#define Z_RED_COPY Z_RED
+`);
+  // Not UTF-8: a Latin-1 copyright sign, and half a character.
+  writeFileSync(resolve(project, "old.h"), Buffer.from(
+    '#define Z_NOTICE "\xa9 1995"\n#define Z_HALF "\xe2\x82"\n#define Z_AFTER 4\ntypedef struct ZOld { int size; } ZOld;\n'
+      + '/* \xa9 */ int z_after(int count) __attribute__((deprecated("\xa9")));\n',
+    "latin1",
+  ));
+  writeFileSync(resolve(project, "accents.h"), `/* “quoted” */ int z_quoted(int naïf, const char *é);
+int z_café(void) __attribute__((deprecated("usé")));
+#define Z_EURO /* € */ 4
+#define Z_EUROS (4 € 4)
+typedef struct ZAccent { int size; /* é */ int width; } ZAccent;
+`);
+  const headers = [
+    "./forms.h",
+    "./old.h",
+    "./accents.h",
+    ...["foreign-functions-only.h", "native-shared-handles.h", "native-typedef-handles.h", "native-union.h", "value-resource.h"].map(
+      (name) => resolve(projectRoot, "tests/fixtures", name).replaceAll("\\", "/"),
+    ),
+    "stdio.h",
+    "stdlib.h",
+    "math.h",
+    ...(process.platform === "win32" ? [] : ["sys/stat.h", "pthread.h"]),
+  ];
+  const source = resolve(project, "main.zs");
+  const program = `${headers.map((header, index) => `import header${index} from "${header}";`).join("\n")}\nfunction main(): i32 { return 0; }\n`;
+  writeFileSync(source, program);
+  // No adapter on PATH or beside the driver could have read these.
+  const result = spawnSync(driver, ["check", source], {
+    encoding: "utf8",
+    env: { ...process.env, Z_CACHE_DIR: "off" },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const foreign = resolve(project, ".z-cache/foreign");
+  // Windows spells a path either way, and only the length is recorded.
+  const spelled = (text: string) => text.replaceAll("\\", "/");
+  const read = new Map(readdirSync(foreign).filter((name) => name.endsWith(".zfdcl")).map((name) => {
+    const text = spelled(readFileSync(resolve(foreign, name), "utf8"));
+    return [/(header\d+)\./.exec(text)?.[1], text];
+  }));
+  assert.equal(read.size, headers.length);
+  for (const declaration of moduleImports(program, source)) {
+    const expected = spelled(resolveForeignFunctionDeclarationStream(declaration, source));
+    const actual = read.get(declaration.moduleName);
+    if (actual === expected) continue;
+    const lines = (actual ?? "").split("\n");
+    const line = expected.split("\n").findIndex((text, index) => text !== lines[index]);
+    assert.fail(`${declaration.header} line ${line + 1}: expected ${expected.split("\n")[line]}, read ${lines[line]}`);
+  }
+  assert.deepEqual(readdirSync(foreign).filter((name) => /^\.staged|\.errors$|\.make$/.test(name)), []);
+
+  // The driver doesn't open such a path on Windows yet.
+  const accent = process.platform === "win32" ? "e" : "é";
+  const accentedProject = resolve(directory, `c-reader-projet-${accent}`);
+  mkdirSync(accentedProject);
+  const accentedSource = resolve(accentedProject, "main.zs");
+  writeFileSync(resolve(accentedProject, `caf${accent}.h`), `typedef struct Naïve { int size; } Naïve;
+typedef unsigned Größe;
+enum Café { Z_UN = 1 };
+#define Z_DEUX 2
+int z_use(Naïve *value, Größe size, enum Café which, int (*visité)(Naïve *value, void *donnée), void *donnée);
+`);
+  writeFileSync(accentedSource, `import types from "./caf${accent}.h";\nfunction main(): i32 { return types.Z_DEUX - types.Z_UN - 1; }\n`);
+  const accented = spawnSync(driver, ["check", accentedSource], { encoding: "utf8" });
+  assert.equal(accented.status, 0, accented.stderr);
+
+  writeFileSync(source, 'import missing from "./missing.h";\nfunction main(): i32 { return 0; }\n');
+  const missing = spawnSync(driver, ["check", source], { encoding: "utf8" });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /main\.zs:1:1: error: could not import header "\.\/missing\.h": .*'\.\/missing\.h' file not found/);
+  writeFileSync(resolve(project, "missing.h"), "int z_broken(;\n");
+  const broken = spawnSync(driver, ["check", source], { encoding: "utf8" });
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /could not import header "\.\/missing\.h": .*missing\.h:1:14: error: expected parameter declarator/);
+}, 300_000);
+
+// The next tests count how often a header is read by counting runs of the
+// adapter, so their headers are C++: the compiler reads C headers itself.
 test("reuses a foreign-header contract across runs until a recorded input changes", () => {
   const { directory, driver } = standaloneDriver();
   // A driver of its own, so the adapter beside it is this test's wrapper,
@@ -8725,17 +8861,17 @@ test("reuses a foreign-header contract across runs until a recorded input change
   writeAdapter(resolve(pathTools, "z-foreign-adapter"), "path");
   const writeSource = (projectDirectory: string, body: string) => writeFileSync(
     resolve(projectDirectory, "main.zs"),
-    `import native from "./api.h";\nfunction main(): i32 { return ${body}; }\n`,
+    `import native from "./api.hpp";\nfunction main(): i32 { return ${body}; }\n`,
   );
   for (const projectDirectory of [project, edited]) {
     writeFileSync(resolve(projectDirectory, "types.h"), "#define STAMP_INT int\n");
-    writeFileSync(resolve(projectDirectory, "api.h"), '#include "types.h"\nSTAMP_INT stamp_value(void);\n');
+    writeFileSync(resolve(projectDirectory, "api.hpp"), '#include "types.h"\nSTAMP_INT stamp_value(void);\n');
     writeSource(projectDirectory, "native.stamp_value()");
     writeFileSync(
       resolve(projectDirectory, "z.json"),
       `${JSON.stringify({ target: { name: "stamp", entry: "main.zs" } })}\n`,
     );
-    settle(resolve(projectDirectory, "types.h"), resolve(projectDirectory, "api.h"));
+    settle(resolve(projectDirectory, "types.h"), resolve(projectDirectory, "api.hpp"));
   }
   settle(adjacentAdapter, resolve(pathTools, "z-foreign-adapter"));
   const environment: Record<string, string | undefined> = {
@@ -8852,14 +8988,14 @@ function machineCacheFixture(name: string) {
   chmodSync(adapter, 0o755);
   // The angle-bracket include is searched in the importing module's
   // directory before the SDK.
-  writeFileSync(resolve(sdk, "machine.h"), "#include <machine-types.h>\nMACHINE_INT machine_value(void);\n");
+  writeFileSync(resolve(sdk, "machine.hpp"), "#include <machine-types.h>\nMACHINE_INT machine_value(void);\n");
   writeFileSync(resolve(sdk, "machine-types.h"), "#define MACHINE_INT int\n");
-  writeFileSync(resolve(sdk, "other.h"), "int other_value(void);\n");
+  writeFileSync(resolve(sdk, "other.hpp"), "int other_value(void);\n");
   // See the stamp test: inputs written just before a check would withhold its stamp.
   const past = new Date("2001-01-01T00:00:00Z");
   const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
-  settle(adapter, ...["machine.h", "machine-types.h", "other.h"].map((file) => resolve(sdk, file)));
-  const project = (projectName: string, body = "native.machine_value()", header = "machine.h", headerText?: string) => {
+  settle(adapter, ...["machine.hpp", "machine-types.h", "other.hpp"].map((file) => resolve(sdk, file)));
+  const project = (projectName: string, body = "native.machine_value()", header = "machine.hpp", headerText?: string) => {
     const projectDirectory = resolve(root, projectName);
     mkdirSync(projectDirectory, { recursive: true });
     if (headerText !== undefined) {
@@ -8955,9 +9091,9 @@ test("shares a foreign-header contract between projects through the machine-wide
   assert.deepEqual(projectSuffixes(shadowed), [artifactSuffixes]);
   assert.equal(readdirSync(resolve(shadowed, ".z-cache/foreign/shared")).length, 1);
   runCheck(shadowed, 2);
-  const local = project("local", "native.local_value()", "./local.h");
-  writeFileSync(resolve(local, "local.h"), "int local_value(void);\n");
-  settle(resolve(local, "local.h"));
+  const local = project("local", "native.local_value()", "./local.hpp");
+  writeFileSync(resolve(local, "local.hpp"), "int local_value(void);\n");
+  settle(resolve(local, "local.hpp"));
   runCheck(local, 3);
   assert.equal(entries().length, 1);
 
@@ -8973,7 +9109,7 @@ test("shares a foreign-header contract between projects through the machine-wide
   // `off` neither reads nor publishes.
   const off = { ...environment, Z_CACHE_DIR: "off" };
   runCheck(project("off-hit"), 5, off);
-  runCheck(project("off-publish", "native.other_value()", "other.h"), 6, off);
+  runCheck(project("off-publish", "native.other_value()", "other.hpp"), 6, off);
   assert.equal(entries().length, 1);
 
   // Without Z_CACHE_DIR the cache lives under the home directory.
@@ -9027,7 +9163,7 @@ test("keeps what the machine-wide cache refused in the project, with the adapter
   writeFileSync(main, `import { other } from "./other.zs";\n${readFileSync(main, "utf8")}`);
   writeFileSync(
     resolve(project, "other.zs"),
-    'import native from "machine.h";\nexport function other(): i32 { return native.machine_value(); }\n',
+    'import native from "machine.hpp";\nexport function other(): i32 { return native.machine_value(); }\n',
   );
   f.runCheck(project, 2);
   assert.deepEqual(f.entries(), []);
@@ -9043,8 +9179,8 @@ test("keeps what the machine-wide cache refused in the project, with the adapter
 
 test("runs and builds a project whose foreign contract is read in place", () => {
   const f = machineCacheFixture("machine-cache-run");
-  f.runCheck(f.project("publisher", "native.MACHINE_ANSWER", "answer.h", "#define MACHINE_ANSWER 7\n"), 1);
-  const project = f.project("runner", "native.MACHINE_ANSWER", "answer.h");
+  f.runCheck(f.project("publisher", "native.MACHINE_ANSWER", "answer.hpp", "#define MACHINE_ANSWER 7\n"), 1);
+  const project = f.project("runner", "native.MACHINE_ANSWER", "answer.hpp");
   const run = () => {
     const result = spawnSync(f.localDriver, ["run", resolve(project, "main.zs")], { encoding: "utf8", env: f.environment });
     assert.equal(result.stderr, "");
@@ -9057,8 +9193,8 @@ test("runs and builds a project whose foreign contract is read in place", () => 
   assert.match(run().stdout, /cache hit/);
   assert.equal(f.launches(), 1);
   assert.deepEqual(projectSuffixes(project), [recordSuffixes]);
-  writeFileSync(resolve(f.sdk, "answer.h"), "#define MACHINE_ANSWER 18\n");
-  f.settle(resolve(f.sdk, "answer.h"));
+  writeFileSync(resolve(f.sdk, "answer.hpp"), "#define MACHINE_ANSWER 18\n");
+  f.settle(resolve(f.sdk, "answer.hpp"));
   assert.equal(run().status, 18);
   assert.equal(f.launches(), 2);
 }, 300_000);
@@ -9110,16 +9246,16 @@ test("reads a machine-wide entry by the adapter's contents, wherever it is", () 
   const [other] = f.entries().filter((name) => name !== entry);
   assert.deepEqual(f.entries(), [entry, other].sort());
   removeMarkers();
-  f.runCheck(f.project("second-header", "native.other_value()", "other.h"), 3);
+  f.runCheck(f.project("second-header", "native.other_value()", "other.hpp"), 3);
   assert.equal(f.entries().length, 3);
   f.runCheck(a, 3);
 
   // Once that one is gone, so are its entries and its hash.
   rmSync(otherBin, { recursive: true });
   removeMarkers();
-  writeFileSync(resolve(f.sdk, "third.h"), "int third_value(void);\n");
-  f.settle(resolve(f.sdk, "third.h"));
-  f.runCheck(f.project("third-header", "native.third_value()", "third.h"), 4);
+  writeFileSync(resolve(f.sdk, "third.hpp"), "int third_value(void);\n");
+  f.settle(resolve(f.sdk, "third.hpp"));
+  f.runCheck(f.project("third-header", "native.third_value()", "third.hpp"), 4);
   assert.ok(f.entries().includes(entry!));
   assert.ok(!f.entries().includes(other!));
   assert.equal(f.entries().length, 3);
@@ -9205,12 +9341,12 @@ test("shares a declared foreign-header contract between projects whose .zd text 
   const { machine, project, settle, runCheck, entries, entryFiles } = f;
   const declared = (projectName: string, contract: string) => {
     const projectDirectory = project(projectName);
-    const contractPath = resolve(projectDirectory, "machine.h.zd");
+    const contractPath = resolve(projectDirectory, "machine.hpp.zd");
     writeFileSync(contractPath, contract);
     settle(contractPath);
     return projectDirectory;
   };
-  const contract = 'declare module "machine.h" {\n  export function machine_value(): _;\n}\n';
+  const contract = 'declare module "machine.hpp" {\n  export function machine_value(): _;\n}\n';
   const projectDependencies = (projectDirectory: string) => {
     const foreign = resolve(projectDirectory, ".z-cache/foreign");
     const deps = readdirSync(foreign).filter((name) => name.endsWith(".zfdcl.deps"));
@@ -9227,13 +9363,13 @@ test("shares a declared foreign-header contract between projects whose .zd text 
   assert.ok(!entryDependencies.includes(".zd"), entryDependencies);
   const b = declared("declared-b", contract);
   runCheck(b, 1);
-  assert.ok(projectDependencies(b).includes(realpathSync(resolve(b, "machine.h.zd"))));
+  assert.ok(projectDependencies(b).includes(realpathSync(resolve(b, "machine.hpp.zd"))));
   runCheck(b, 1);
 
   // Other text is another entry, and editing a project's `.zd` leaves the one
   // it read.
-  writeFileSync(resolve(b, "machine.h.zd"), `${contract}\n`);
-  settle(resolve(b, "machine.h.zd"));
+  writeFileSync(resolve(b, "machine.hpp.zd"), `${contract}\n`);
+  settle(resolve(b, "machine.hpp.zd"));
   runCheck(b, 2);
   assert.equal(entries().length, 2);
   runCheck(declared("declared-c", `${contract}\n`), 2);
@@ -9272,8 +9408,8 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   const foreign = resolve(machine, "foreign");
   const marker = resolve(foreign, ".evicted");
   for (const name of ["live", "late", "locked"]) {
-    writeFileSync(resolve(sdk, `${name}.h`), `int ${name}_value(void);\n`);
-    settle(resolve(sdk, `${name}.h`));
+    writeFileSync(resolve(sdk, `${name}.hpp`), `int ${name}_value(void);\n`);
+    settle(resolve(sdk, `${name}.hpp`));
   }
   const stampPath = (entry: string) => resolve(foreign, entry, "contract.zfdcl.stamp");
 
@@ -9284,11 +9420,11 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   const oldAdapter = fileStamp(f.adapter);
   writeFileSync(f.adapter, `${readFileSync(f.adapter, "utf8")}# another build\n`);
   settle(f.adapter);
-  const other = project("other", "native.other_value()", "other.h");
+  const other = project("other", "native.other_value()", "other.hpp");
   runCheck(other, 2);
   const [current] = entries().filter((name) => name !== rebuilt);
   const stamp = readFileSync(stampPath(current!), "utf8");
-  const missing = stamp.replace(resolve(sdk, "other.h"), resolve(sdk, "gone.h"));
+  const missing = stamp.replace(resolve(sdk, "other.hpp"), resolve(sdk, "gone.hpp"));
   assert.notEqual(missing, stamp);
 
   // Copies of the current entry, each with a stamp of its own.
@@ -9349,7 +9485,7 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   assert.deepEqual(entries(), all);
 
   // Within a day of the last eviction nothing is removed.
-  runCheck(project("late", "native.late_value()", "late.h"), 3);
+  runCheck(project("late", "native.late_value()", "late.hpp"), 3);
   const [late] = entries().filter((name) => !all.includes(name));
   kept.push(late!);
   assert.deepEqual(entries(), [...evicted, ...kept].sort());
@@ -9358,9 +9494,9 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   // warm, or one that takes a machine-wide entry.
   settle(marker);
   runCheck(other, 3);
-  runCheck(project("other-again", "native.other_value()", "other.h"), 3);
+  runCheck(project("other-again", "native.other_value()", "other.hpp"), 3);
   // Nor by z lsp, even when it starts the adapter.
-  const live = realpathSync(project("live", "native.live_value()", "live.h"));
+  const live = realpathSync(project("live", "native.live_value()", "live.hpp"));
   const uri = `file://${resolve(live, "main.zs")}`;
   const server = startLanguageServer(f.localDriver, f.environment as NodeJS.ProcessEnv);
   try {
@@ -9380,7 +9516,7 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   // Failing to remove anything fails no command.
   chmodSync(foreign, 0o555);
   try {
-    runCheck(project("locked", "native.locked_value()", "locked.h"), 5);
+    runCheck(project("locked", "native.locked_value()", "locked.hpp"), 5);
   } finally {
     chmodSync(foreign, 0o755);
   }
@@ -9388,7 +9524,7 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   settle(marker);
 
   // The next run that starts the adapter evicts, a failed check included.
-  const failing = project("failing", "native.locked_value() + missing", "locked.h");
+  const failing = project("failing", "native.locked_value() + missing", "locked.hpp");
   const failed = spawnSync(f.localDriver, ["check", resolve(failing, "main.zs")], { encoding: "utf8", env: f.environment });
   assert.equal(failed.status, 1, failed.stderr);
   assert.equal(f.launches(), 6);
@@ -9406,7 +9542,7 @@ test("evicts a project's stale artifacts and the adapter copies no artifact name
   const shared = resolve(foreign, "shared");
   const own = readdirSync(foreign).find((name) => name.endsWith(".zfdcl"))!;
   const stamp = readFileSync(resolve(foreign, `${own}.stamp`), "utf8");
-  const missing = stamp.replace(resolve(f.sdk, "machine.h"), resolve(f.sdk, "gone.h"));
+  const missing = stamp.replace(resolve(f.sdk, "machine.hpp"), resolve(f.sdk, "gone.hpp"));
   assert.notEqual(missing, stamp);
   const siblings = ["", ".deps", ".meta"];
   // An artifact with a metadata key, and an adapter copy, of its own.
@@ -9513,7 +9649,7 @@ test("evicts a project's copies of machine-wide entries", () => {
     writeFileSync(resolve(project, "main.zs"), `import native from "${header}";\nfunction main(): i32 { return ${source}; }\n`);
     f.runCheck(project, launches);
   };
-  evict(2, "native.other_value()", "other.h");
+  evict(2, "native.other_value()", "other.hpp");
   assert.deepEqual(copied.filter((path) => existsSync(path)), []);
   assert.equal(existsSync(resolve(foreign, "shared", `${key}.json`)), false);
   for (const path of [...recent, ...other]) assert.ok(existsSync(path), path);
@@ -9537,7 +9673,7 @@ test("evicts from both header caches in runs that race", async () => {
     const entry = resolve(machineForeign, hexName(`${index}`, 64));
     cpSync(resolve(machineForeign, current!), entry, { recursive: true });
     const stamp = resolve(entry, "contract.zfdcl.stamp");
-    writeFileSync(stamp, readFileSync(stamp, "utf8").replace(resolve(f.sdk, "machine.h"), resolve(f.sdk, "gone.h")));
+    writeFileSync(stamp, readFileSync(stamp, "utf8").replace(resolve(f.sdk, "machine.hpp"), resolve(f.sdk, "gone.hpp")));
     const artifact = resolve(projectForeign, `${hexName(`${index}`, 16)}.zfdcl`);
     for (const suffix of ["", ".deps", ".meta"]) copyFileSync(resolve(machineForeign, current!, `contract.zfdcl${suffix}`), `${artifact}${suffix}`);
     f.settle(`${artifact}.deps`);
@@ -10832,7 +10968,7 @@ function main(): i32 {
   assert.equal(invalidHandleRelease.status, 1);
   assert.match(
     invalidHandleRelease.stderr,
-    /API notes for "z_owned_handle_open" require "z_owned_handle_read" to consume exactly one ZOwnedHandle \*/,
+    /owned-handle-native\.h\.zd:2:19: error: "z_owned_handle_open" releases its result with "z_owned_handle_read", which must consume one ZOwnedHandle \*/,
   );
 }, 300_000);
 
@@ -11804,22 +11940,22 @@ test("owns typedef handles with untyped releases and keyword-named native parame
         "  export function z_typedef_released_count(): _;",
         "  export function z_typedef_released_count(): _;\n  export function z_typedef_release(move value: _): _;",
       ),
-      /main\.zs:2:1: error: native Z declaration move parameter "value" of "z_typedef_release" is an untyped C pointer; name a release like this with deinit and leave it undeclared/,
+      /native-typedef-handles\.h\.zd:\d+:\d+: error: native Z declaration move parameter "value" of "z_typedef_release" is an untyped C pointer; name a release like this with deinit and leave it undeclared/,
     ],
     [
       // `void *` would drop the handle's const.
       contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_buffer_free;"),
-      /main\.zs:2:1: error: native handle deinit "z_typedef_buffer_free" consumes void \*, expected ZTypedefTextRef/,
+      /native-typedef-handles\.h\.zd:\d+:\d+: error: native handle deinit "z_typedef_buffer_free" consumes void \*, expected ZTypedefTextRef/,
     ],
     [
       // A `void *` typedef drops it too.
       contractSource.replace("deinit z_typedef_release;", "deinit z_typedef_object_unref;"),
-      /main\.zs:2:1: error: native handle deinit "z_typedef_object_unref" consumes ZTypedefPointer, expected ZTypedefTextRef/,
+      /native-typedef-handles\.h\.zd:\d+:\d+: error: native handle deinit "z_typedef_object_unref" consumes ZTypedefPointer, expected ZTypedefTextRef/,
     ],
     [
       // A typed release must be declared `move`; the error shows the line.
       contractSource.replace("  export function z_typedef_node_free(move node: _): _;\n", ""),
-      /require "z_typedef_node_free" to consume exactly one ZTypedefNode \*; declare its parameter `move` to state that it does: export function z_typedef_node_free\(move node: _\): _;/,
+      /native-typedef-handles\.h\.zd:\d+:\d+: error: "\w+" releases its result with "z_typedef_node_free", which must consume one ZTypedefNode \*; declare its parameter `move` to state that it does: export function z_typedef_node_free\(move node: _\): _;/,
     ],
   ] as const) {
     writeFileSync(contractPath, contract);
