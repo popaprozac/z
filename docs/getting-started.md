@@ -260,15 +260,14 @@ release mode. It refuses publication unless generation-two C is byte-identical
 to the seed emission. The resulting executable is named `z`, retains its
 generated `.c` sidecar for inspection, and packages a standalone
 `z-foreign-adapter` plus the source-backed standard library beside it. `z`
-discovers both relative to its own executable path, so modules such as
-`std/json`, ordinary commands, and currently supported native-header imports do
-not require Bun on `PATH`.
+finds the library relative to its own executable path, so modules such as
+`std/json`, ordinary commands, and native-header imports do not require Bun on
+`PATH`.
 
 This is a reproducible local bootstrap procedure, not a versioned compiler
 distribution. Bun remains necessary to create the first generation and package
-the adapter. The adapter is still a trusted TypeScript/Clang component
-internally; compiling it as a standalone executable removes the user's runtime
-dependency without pretending Z has reimplemented Clang. A future release will
+the adapter, Stage 0's header reader. `z` doesn't run it: it reads headers with
+the `clang` it finds. A future release will
 ship trusted platform artifacts so end users do not perform this seed ceremony.
 
 The bootstrapped native command accepts the same project-directory forms for

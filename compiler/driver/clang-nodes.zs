@@ -22,6 +22,8 @@ export struct ClangNode {
   written: String = "";
   canonical: String = "";
   tag: String = "";
+  // What a C++ `public:` or `private:` gives the members after it.
+  access: String = "";
   storage: String = "";
   variadic: boolean = false;
   // The id of the enum that a typedef's type declares.
@@ -37,8 +39,8 @@ export struct ClangNode {
   expanded: boolean = false;
   // Where the declaration starts, outside any macro.
   start: Option<usize> = Option<usize>.none;
-  // What clang says is true of an Objective-C method or property, such as
-  // `instance` or `readonly`.
+  // What clang says is true of a class's member, such as `instance`,
+  // `readonly` or `explicitlyDeleted`.
   facts: Array<String> = Array<String>();
   // The superclass of an Objective-C class, or the class a category extends.
   parent: String = "";
@@ -297,7 +299,18 @@ function readName(inout input: JsonInput, first: u8): String throws String {
 }
 
 function isMember(in node: ClangNode): boolean {
-  return node.kind == "ObjCMethodDecl" || node.kind == "ObjCPropertyDecl";
+  return node.kind == "ObjCMethodDecl"
+    || node.kind == "ObjCPropertyDecl"
+    || node.kind == "CXXMethodDecl"
+    || node.kind == "CXXConstructorDecl"
+    || node.kind == "CXXDestructorDecl";
+}
+
+export function hasFact(in node: ClangNode, in fact: String): boolean {
+  for (const known of node.facts) {
+    if (known == fact) return true;
+  }
+  return false;
 }
 
 function isKept(in node: ClangNode): boolean {
@@ -317,6 +330,8 @@ function isKept(in node: ClangNode): boolean {
     || node.kind == "ObjCInterfaceDecl"
     || node.kind == "ObjCCategoryDecl"
     || node.kind == "ObjCProtocolDecl"
+    || node.kind == "CXXRecordDecl"
+    || node.kind == "AccessSpecDecl"
     || isMember(node)
     || node.kind == "ObjCDesignatedInitializerAttr"
     || node.kind == "ObjCRequiresSuperAttr"
@@ -346,6 +361,8 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
       nodes[index].name = try readText(inout input);
     } else if (key == "tagUsed") {
       nodes[index].tag = try readText(inout input);
+    } else if (key == "access") {
+      nodes[index].access = try readText(inout input);
     } else if (key == "storageClass") {
       nodes[index].storage = try readText(inout input);
     } else if (key == "variadic") {
@@ -417,7 +434,7 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
         if (name.byteLength > 0) nodes[index].protocols.push(name);
       }
     } else {
-      if (first == 116 && isMember(nodes[index])) nodes[index].facts.push(copy key);
+      if (first == 116 && (isMember(nodes[index]) || key == "isImplicit")) nodes[index].facts.push(copy key);
       try skipValue(inout input, first);
     }
   }

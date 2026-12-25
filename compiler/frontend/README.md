@@ -515,9 +515,7 @@ independent project. Native build/run also distinguish debuggable `-O0` output
 from explicit `--release` output built with `-O2 -DNDEBUG`. The standalone
 driver does not treat the resolver's intentionally opaque foreign symbols as
 verified. For its first function/record tier, it discovers an optional adjacent `.zd`,
-prefers the packaged `z-foreign-adapter` beside its own executable and otherwise
-searches `PATH`, decodes the real
-Clang-produced `ZFDCL` artifact, and normalizes inferred scalar, decimal
+reads the header with `clang`, decodes the resulting `ZFDCL` artifact, and normalizes inferred scalar, decimal
 integer-status, and recursively copyable record value/pointer contracts before
 native semantic analysis. Header-derived types, constants, records, plain
 value-ABI functions, and Objective-C declarations require no empty sidecar;
@@ -534,10 +532,9 @@ generated C11 wrapper that invokes the native function once and constructs
 `Result<void, E>` from the checked success set.
 Producer artifacts, or records of the machine-wide ones a project reads in
 place, live in `.z-cache/foreign` under an identity derived from
-the importing module, header, contract, include paths, and target. The adapter
-stores a SHA-256 metadata key over Clang's preprocessed header view and the
-contract, so unchanged checks reuse the declaration stream while transitive
-header changes regenerate it. Missing contracts/adapters and contracts that
+the importing module, header, contract, include paths, and target. Unchanged
+checks reuse the declaration stream while transitive header changes regenerate
+it. Missing contracts and contracts that
 require unsupported unions, richer records, or facts fail at the source import. Exact
 status-literal range checks,
 richer declaration facts and foreign-cache locking remain;

@@ -19,7 +19,7 @@ import {
   nodeSource
 } from "./c-header.zs";
 import { skipSpaces, wordEnd } from "./c-spelling.zs";
-import { ClangNode } from "./clang-nodes.zs";
+import { ClangNode, hasFact } from "./clang-nodes.zs";
 import { headerSource, sourceText } from "./header-sources.zs";
 import { trimmedNativeSpelling } from "../frontend/foreign-contracts.zs";
 import { ObjCType, objcType, protocolQualifiers, statesNullability } from "./objc-spelling.zs";
@@ -44,13 +44,6 @@ struct ObjCMembers {
   optional: Array<boolean> = Array<boolean>();
   indices: Map<String, usize> = Map<String, usize>();
   protocols: Map<String, usize> = Map<String, usize>();
-}
-
-function hasFact(in node: ClangNode, in fact: String): boolean {
-  for (const known of node.facts) {
-    if (known == fact) return true;
-  }
-  return false;
 }
 
 function nameIndex(in names: ObjCNames, in name: String): usize {
@@ -107,12 +100,14 @@ export function collectObjectiveC(inout header: CHeader): ObjCHeader {
 }
 
 function nodeType(in header: CHeader, in classes: ObjCNames, in receiver: String, index: usize): ObjCType {
+  const node = view header.nodes[index];
   return objcType(
     header,
     classes.indices,
     receiver,
-    header.nodes[index].written,
-    header.nodes[index].canonical
+    node.written,
+    node.canonical,
+    node.kind == "ParmVarDecl"
   );
 }
 
