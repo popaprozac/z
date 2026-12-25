@@ -4321,7 +4321,7 @@ trait View {
 
 let children = Array<View>();
 children.push(Split({ ratio: 0.5 }));   // a struct moves into a box
-children.push(pane);                    // a class reference is shared
+children.push(pane);                    // a class reference or object is shared
 for (const child of children) { total = total + child.measure(width); }
 ```
 
@@ -4367,7 +4367,8 @@ if (child instanceof Label) {
 }
 ```
 
-- `Type` must be a struct or class that names the trait in `implements`, with
+- `Type` must be a struct or class, an Objective-C subclass written in Z
+  included, that names the trait in `implements`, with
   its type arguments (`child instanceof Box<i32>`); any other type is an error,
   because the check could never be true. The value must be in storage.
 - The narrowed binding reads, borrows, and (through `let`) mutates the held

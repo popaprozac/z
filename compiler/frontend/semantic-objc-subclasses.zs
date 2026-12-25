@@ -11,7 +11,7 @@ import {
 } from "./semantic-model.zs";
 import {
   ModuleSymbolLocation, equivalentTypes, isUnresolvedExternalType, objectiveCClassExtends, objectiveCSuperclass, rebaseTypeName,
-  sourceTypeDisplayName, transparentTypeName, typeSymbolLocation, weakTargetTypeSupported,
+  sourceTypeDisplayName, transparentTypeName, typeIsZTrait, typeSymbolLocation, weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
 import { objcMethodLabelsMatch, rebaseModuleFunctionSignature } from "./semantic-member-lookups.zs";
 import {
@@ -533,9 +533,15 @@ export function validateNativeObjCSubclassDeclaration(
           "native stored fields currently support owned String, scalars, plain native value records, strong imported Objective-C references, and Weak<T> or Option<Weak<T>> of a class or an Objective-C protocol", field.line, field.column);
     }
   }
-  if (aggregate.implementedTraits.length > 0) throw subclassError(module,
-    "native subclass protocol and trait conformance is not supported in the first tier",
-    aggregate.line, aggregate.column);
+  for (const implemented of aggregate.implementedTraits) {
+    if (typeIsZTrait(modules, moduleIndex, implemented.name)) continue;
+    match (typeSymbolLocation(modules, moduleIndex, implemented.name)) {
+      some(_) => throw subclassError(module,
+        "a native subclass can implement Z traits; Objective-C protocol conformance is not supported in the first tier",
+        implemented.line, implemented.column);
+      none => {} // The ordinary check names the unknown type.
+    }
+  }
   const initializer = try firstSuperclassCall(module, aggregate);
   for (const declaration of aggregate.constructors) {
     match (in declaration.errorType) {
