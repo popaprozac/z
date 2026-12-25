@@ -3724,6 +3724,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "3 4", "5 -1", "checked 7", "pens 7", "picked 1", "made 8", "pens 10",
     "child 2", "1 2 3 4", "ink 5", "pens 11 nodes 0 inks 2", "",
   ].join("\n"));
+  // An alias of a generic instance supplies its type arguments to a method
+  // call, as it did to a field: the call had no types, or no async frame.
+  const aliasMethods = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-alias-methods.zs")], {
+    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(aliasMethods.status, 0, aliasMethods.stderr);
+  assert.equal(aliasMethods.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "b 4 5\n5 7\n");
   // A value made for a call runs in its own place among the arguments.
   const argumentOrder = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-argument-order.zs")], {
     encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",

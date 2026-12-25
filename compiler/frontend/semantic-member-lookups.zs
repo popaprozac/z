@@ -1015,6 +1015,17 @@ export function methodCallShapeWithOptional(
         in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature
       ) {
         some(typeSignature) => {
+          if (ownerArguments.length == 0 && typeSignature.typeParameters.length > 0) {
+            // As for fields, a transparent alias supplies its target's type
+            // arguments: `type Ints = Pair<i32>`.
+            const target = transparentTypeName(modules, moduleIndex, ownerType);
+            match (genericTypeShape(target)) {
+              some(generic) => {
+                for (const argument of generic.arguments) { ownerArguments.push(copy argument); }
+              }
+              none => {}
+            }
+          }
           let matched = Option<NativeMethodCallShape>.none;
           let matchCount: usize = 0;
           let methodIndex: usize = 0;
