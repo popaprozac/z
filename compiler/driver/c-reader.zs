@@ -1,0 +1,329 @@
+// Reads the C header an import names: runs clang on it and writes the
+// declaration file, with the files it came from and its cache key beside it.
+
+import fs from "std/fs";
+import { TextBuffer } from "std/text";
+import { RawForeignContractSet, nativeIdentifierByte } from "../frontend/foreign-contracts.zs";
+import { directoryName, normalizedModulePath } from "../frontend/module-paths.zs";
+import { lowercase } from "./c-availability.zs";
+import { CHeader, collectDeclarations, encodeDeclarations } from "./c-header.zs";
+import { collectMacros, readMacros } from "./c-macros.zs";
+import { isSpace, wordEnd } from "./c-spelling.zs";
+import { readClangNodes } from "./clang-nodes.zs";
+import { sha256, stringBytes } from "./content-hash.zs";
+import { compilerHostPlatform } from "./host-platform.zs";
+import { finishProgram, programOutput, startProgram } from "./program-output.zs";
+import { NativeProjectConfig } from "./project-manifest.zs";
+
+function startsWithAt(in bytes: Array<u8>, start: usize, in word: String): boolean {
+  if (start + word.byteLength > bytes.length) return false;
+  let index: usize = 0;
+  while (index < word.byteLength) {
+    if (bytes[start + index] != word.byteAt(index)) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
+// Whether a line of the header starts an Objective-C declaration or import.
+function declaresObjectiveC(in path: String): boolean {
+  const read = attempt fs.readBytes(path);
+  const bytes = match (read) {
+    success(contents) => contents;
+    failure(_) => return false;
+  };
+  let lineStart = true;
+  let index: usize = 0;
+  while (index < bytes.length) {
+    const byte = bytes[index];
+    if (lineStart && !isSpace(byte)) {
+      lineStart = false;
+      if (
+        byte == 64
+        && (
+          startsWithAt(bytes, index, "@interface")
+          || startsWithAt(bytes, index, "@protocol")
+          || startsWithAt(bytes, index, "@class")
+        )
+      ) return true;
+      if (byte == 35 && startsWithAt(bytes, index, "#import")) {
+        const end = index + 7;
+        if (end == bytes.length || !nativeIdentifierByte(bytes[end])) return true;
+      }
+    }
+    if (byte == 10) lineStart = true;
+    index = index + 1;
+  }
+  return false;
+}
+
+// The framework `header` would come from, as `AppKit` in `AppKit/AppKit.h`,
+// or an empty string.
+function frameworkPrefix(in header: String): String {
+  const end = wordEnd(header, 0);
+  if (end == 0 || end == header.byteLength || header.byteAt(end) != 47) return "";
+  if (header.byteAt(0) >= 48 && header.byteAt(0) <= 57) return "";
+  return header.copyBytes(0, end);
+}
+
+// The macOS SDK clang uses, or "none".
+function readSdkDirectory(): String {
+  const options = Array<String>("--show-sdk-path");
+  startProgram("xcrun", options, "/dev/null", false);
+  let output = TextBuffer();
+  while (true) {
+    const part = programOutput();
+    if (part.byteLength == 0) break;
+    output.append(part);
+  }
+  if (finishProgram() != 0) return "none";
+  const text = output.finish();
+  let end = text.byteLength;
+  while (end > 0 && isSpace(text.byteAt(end - 1))) {
+    end = end - 1;
+  }
+  return end > 0 ? text.copyBytes(0, end) : "none";
+}
+
+// Whether `header`, found at `resolved` unless only clang finds it, is C
+// rather than C++, Objective-C or Swift. `sdkDirectory` keeps the SDK's path.
+export function isCHeader(in header: String, in resolved: String, inout sdkDirectory: String): boolean {
+  const name = lowercase(header);
+  if (
+    name.endsWith(".hh")
+    || name.endsWith(".hpp")
+    || name.endsWith(".hxx")
+    || name.endsWith(".h++")
+    || name.endsWith("-swift.h")
+  ) return false;
+  const framework = frameworkPrefix(header);
+  if (framework.byteLength > 0 && compilerHostPlatform() == "macos") {
+    if (sdkDirectory.byteLength == 0) sdkDirectory = readSdkDirectory();
+    if (fs.exists(`${sdkDirectory}/System/Library/Frameworks/${framework}.framework`)) return false;
+  }
+  return !declaresObjectiveC(resolved);
+}
+
+// clang's first error, or its first message.
+function clangProblem(in errorPath: String, status: i32): String {
+  if (status == 127) return "clang was not found; install it or add it to PATH";
+  const read = attempt fs.readText(errorPath);
+  const text = match (read) {
+    success(contents) => contents;
+    failure(_) => "";
+  };
+  let first = "";
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index <= text.byteLength) {
+    if (index < text.byteLength && text.byteAt(index) != 10) {
+      index = index + 1;
+      continue;
+    }
+    const line = text.copyBytes(start, index);
+    if (holds(line, "error:")) return line;
+    if (first.byteLength == 0) first = line;
+    index = index + 1;
+    start = index;
+  }
+  return first.byteLength > 0 ? first : `clang stopped with exit code ${status}`;
+}
+
+function holds(in text: String, in part: String): boolean {
+  let start: usize = 0;
+  while (start + part.byteLength <= text.byteLength) {
+    let matched: usize = 0;
+    while (matched < part.byteLength && text.byteAt(start + matched) == part.byteAt(matched)) {
+      matched = matched + 1;
+    }
+    if (matched == part.byteLength) return true;
+    start = start + 1;
+  }
+  return false;
+}
+
+// The files clang's `-MD` lists, each ended by NUL. It writes a makefile rule:
+// names are split by spaces, and a backslash joins lines or keeps a space.
+function listedDependencies(in rule: String): String {
+  let output = TextBuffer();
+  let index: usize = 0;
+  // The rule's target ends at the first colon that a space follows.
+  while (index + 1 < rule.byteLength && !(rule.byteAt(index) == 58 && isSpace(rule.byteAt(index + 1)))) {
+    index = index + 1;
+  }
+  index = index + 1;
+  let name = TextBuffer();
+  let length: usize = 0;
+  while (index <= rule.byteLength) {
+    const ended = index == rule.byteLength;
+    const next = index + 1 < rule.byteLength ? rule.byteAt(index + 1) : u8(10);
+    if (!ended && rule.byteAt(index) == 92 && (next == 32 || next == 35)) {
+      name.appendAscii(next);
+      length = length + 1;
+      index = index + 2;
+      continue;
+    }
+    const joins = !ended && rule.byteAt(index) == 92 && (next == 10 || next == 13);
+    if (ended || joins || isSpace(rule.byteAt(index))) {
+      if (length > 0) {
+        const written = name.finish();
+        const path = normalizedModulePath(written);
+        // Clang also lists its empty main file.
+        if (path != "-" && fs.exists(path)) {
+          output.append(path);
+          output.appendAscii(0);
+        }
+        name = TextBuffer();
+        length = 0;
+      }
+      index = index + 1;
+      continue;
+    }
+    name.appendBytes(rule, index, index + 1);
+    length = length + 1;
+    index = index + 1;
+  }
+  return output.finish();
+}
+
+function cleanedUpRecords(in contracts: RawForeignContractSet): Array<String> {
+  let names = Array<String>();
+  for (const contract of contracts.types) {
+    if (contract.share.byteLength > 0) continue;
+    if (contract.copyable || contract.movable || contract.deinitDeclared) names.push(copy contract.name);
+  }
+  return names;
+}
+
+function clangArguments(
+  in modulePath: String,
+  in included: String,
+  in config: NativeProjectConfig
+): Array<String> {
+  let arguments = Array<String>("-x", "c");
+  match (in config.platform) {
+    some(platform) => match (in config.minimumVersion) {
+      some(version) => {
+        if (platform == "macos") arguments.push(`-mmacosx-version-min=${version}`);
+      }
+      none => {}
+    }
+    none => {}
+  }
+  for (const define of config.defines) {
+    arguments.push(`-D${define}`);
+  }
+  const moduleDirectory = directoryName(modulePath);
+  arguments.push("-I");
+  arguments.push(copy moduleDirectory);
+  for (const directory of config.includeDirectories) {
+    if (directory == moduleDirectory) continue;
+    arguments.push("-I");
+    arguments.push(copy directory);
+  }
+  // Clang looks for an -include in its working directory first, so an SDK
+  // header is searched for from the importing module.
+  arguments.push("-working-directory");
+  arguments.push(moduleDirectory);
+  arguments.push("-include");
+  arguments.push(copy included);
+  return arguments;
+}
+
+// Writes `<outputPath>`, `.deps` and `.meta` for the import of `header` by the
+// module at `modulePath`, in a directory that only this run uses. `resolved` is
+// the header's path, or an empty string when only clang finds it, and
+// `producer` is this compiler's own.
+export function readCHeader(
+  in modulePath: String,
+  in moduleName: String,
+  in header: String,
+  in resolved: String,
+  in config: NativeProjectConfig,
+  in contracts: RawForeignContractSet,
+  in contractPath: String,
+  in contractSource: String,
+  in producer: String,
+  in outputPath: String
+): void throws String {
+  const errorPath = `${outputPath}.errors`;
+  const rulePath = `${outputPath}.deps.make`;
+  const read = attempt headerDeclarations(
+    modulePath,
+    moduleName,
+    header,
+    resolved,
+    config,
+    contracts,
+    errorPath,
+    rulePath
+  );
+  const rule = attempt fs.readText(rulePath);
+  const declarations = match (read) {
+    success(text) => text;
+    failure(message) => throw `could not import header "${header}": ${message}`;
+  };
+  let dependencies = TextBuffer();
+  match (rule) {
+    success(text) => { dependencies.append(listedDependencies(text)); }
+    failure(message) => throw message;
+  }
+  if (contractPath.byteLength > 0) {
+    dependencies.append(contractPath);
+    dependencies.appendAscii(0);
+  }
+  dependencies.append(producer);
+  dependencies.appendAscii(0);
+  const keyed = `z-c-header-v1\n${header}\n${contractPath}\n${contractSource}\n${declarations}`;
+  const keyedBytes = stringBytes(keyed);
+  const listed = dependencies.finish();
+  try fs.writeText(`${outputPath}.deps`, listed);
+  try fs.writeText(outputPath, declarations);
+  try fs.writeText(`${outputPath}.meta`, `${sha256(keyedBytes)}\n`);
+}
+
+function headerDeclarations(
+  in modulePath: String,
+  in moduleName: String,
+  in header: String,
+  in resolved: String,
+  in config: NativeProjectConfig,
+  in contracts: RawForeignContractSet,
+  in errorPath: String,
+  in rulePath: String
+): String throws String {
+  const windows = compilerHostPlatform() == "windows";
+  const included = resolved.byteLength > 0 ? copy resolved : copy header;
+  let macroArguments = clangArguments(modulePath, included, config);
+  const macroOptions = Array<String>("-E", "-dD", "-MD", "-MF", copy rulePath, "-");
+  for (const option of macroOptions) {
+    macroArguments.push(copy option);
+  }
+  startProgram("clang", macroArguments, errorPath, windows);
+  let macros = readMacros(resolved, header);
+  const preprocessed = finishProgram();
+  if (preprocessed != 0) throw clangProblem(errorPath, preprocessed);
+  let nodeArguments = clangArguments(modulePath, included, config);
+  const nodeOptions = Array<String>("-Xclang", "-ast-dump=json", "-fsyntax-only", "-");
+  for (const option of nodeOptions) {
+    nodeArguments.push(copy option);
+  }
+  startProgram("clang", nodeArguments, errorPath, windows);
+  const read = attempt readClangNodes();
+  const parsed = finishProgram();
+  if (parsed != 0) throw clangProblem(errorPath, parsed);
+  const nodes = match (read) {
+    success(found) => found;
+    failure(message) => throw message;
+  };
+  let declared = CHeader({
+    nodes,
+    longWidth: macros.longWidth,
+    pointerWidth: macros.pointerWidth,
+    moduleName: copy moduleName,
+    resources: cleanedUpRecords(contracts),
+  });
+  collectDeclarations(inout declared);
+  collectMacros(inout declared, inout macros);
+  return encodeDeclarations(inout declared);
+}

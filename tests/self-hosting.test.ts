@@ -9659,12 +9659,13 @@ test("bootstraps a fixed-point native z executable for local use", () => {
   }
   // Beside a header import: the foreign adapter reads the module's imports
   // only, so the rest may use syntax Stage 0 does not parse.
-  writeFileSync(resolve(directory, "answer.h"), "#define Z_ANSWER 42\n");
+  // The adapter reads C++ headers.
+  writeFileSync(resolve(directory, "answer.hpp"), "#define Z_ANSWER 42\n");
   const headerTestFile = resolve(directory, "main-thread-header-test.zs");
   writeFileSync(headerTestFile, [
     "import { expect } from \"std/test\";",
     "import { thread } from \"std/thread\";",
-    "import answers from \"./answer.h\";",
+    "import answers from \"./answer.hpp\";",
     "",
     "@thread(main)",
     "test \"beside a header\" {",

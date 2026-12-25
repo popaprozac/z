@@ -6,7 +6,8 @@ import {
   decodeRawForeignDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
 import {
-  normalizeForeignContracts,
+  ContractPlace,
+  normalizeForeignContractsAt,
   NativeForeignContractSet,
   parseForeignContracts,
   RawForeignContractSet,
@@ -22,6 +23,7 @@ import {
   NativeForeignModuleContract,
 } from "../frontend/semantic-foreign.zs";
 import { ModuleSource } from "../frontend/semantic-model.zs";
+import { isCHeader, readCHeader } from "./c-reader.zs";
 import { sha256, stringBytes } from "./content-hash.zs";
 import {
   sourceDiagnostic,
@@ -65,8 +67,8 @@ export struct CachedParse {
 // are unchanged. `fileStamps` holds each foreign dependency's stamp for one
 // load, at its path's index, so header imports that share system headers
 // stat them once; `toolchainStamp` is taken once per load as well.
-// `adapterHash` is the adapter's, once a load needed it. `adapterProject` is
-// the project a load ran the adapter for, else "", and `unsharedEntries` the
+// `sdkDirectory` is the macOS SDK's, once a load needed it. `adapterProject`
+// is the project a load read a header for, else "", and `unsharedEntries` the
 // machine entries it could not publish.
 export struct SourceCache {
   overlay: Array<OverlayText> = Array<OverlayText>();
@@ -77,7 +79,7 @@ export struct SourceCache {
   fileStampIndices: Map<String, usize> = Map<String, usize>();
   fileStamps: Array<String> = Array<String>();
   toolchainStamp: String = "";
-  adapterHash: String = "";
+  sdkDirectory: String = "";
   adapterProject: String = "";
   unsharedEntries: Set<String> = Set<String>();
 }
@@ -212,6 +214,14 @@ function adjacentForeignAdapter(in executablePath: String): String {
   );
   if (fs.exists(adjacentWindows)) return adjacentWindows;
   return "z-foreign-adapter";
+}
+
+// This compiler, which reads C headers itself.
+function compilerProgram(): String {
+  return match (attempt process.executablePath()) {
+    success(path) => path;
+    failure(_) => "z";
+  };
 }
 
 function foreignAdapterProgram(): String {
@@ -405,7 +415,7 @@ export function forgetStamps(inout cache: SourceCache): void {
   cache.fileStampIndices = Map<String, usize>();
   cache.fileStamps = Array<String>();
   cache.toolchainStamp = "";
-  cache.adapterHash = "";
+  cache.sdkDirectory = "";
 }
 
 // Each file's stamp, taken once per load.
@@ -637,20 +647,13 @@ function machineCacheDirectory(): String {
 // that path is read; it also tells eviction which adapters are installed.
 // "" as well when it cannot be kept, which would mean reading it every time.
 function adapterContentHash(inout cache: SourceCache, in root: String, in adapterProgram: String): String {
-  if (cache.adapterHash.byteLength > 0) return copy cache.adapterHash;
   if (!isAbsolutePath(adapterProgram)) return "";
   const stamp = fileStamp(inout cache, adapterProgram);
   if (stamp.byteLength == 0) return "";
   const path = adapterRecordPath(root, adapterProgram);
   const rest = ` ${stamp} ${adapterProgram}\n`;
-  const recorded = attempt fs.readText(path);
-  match (recorded) {
-    success(text) => {
-      if (isHexName(text, 64, rest)) cache.adapterHash = text.copyBytes(0, 64);
-    }
-    failure(_) => {}
-  }
-  if (cache.adapterHash.byteLength > 0) return copy cache.adapterHash;
+  const recorded = storedText(path);
+  if (isHexName(recorded, 64, rest)) return recorded.copyBytes(0, 64);
   const read = attempt fs.readBytes(adapterProgram);
   const bytes = match (read) {
     success(contents) => contents;
@@ -663,7 +666,6 @@ function adapterContentHash(inout cache: SourceCache, in root: String, in adapte
     success => {}
     failure(_) => return "";
   }
-  cache.adapterHash = copy hash;
   return hash;
 }
 
@@ -1063,8 +1065,9 @@ function keepInProject(in staged: String, in recorded: String, in artifactPath: 
   const declarations = try fs.readText(output);
   const projectForeign = directoryName(artifactPath);
   const shared = `${projectForeign}/shared`;
-  try fs.createDirectories(shared);
-  if (isHexName(metadata, 64, "\n")) {
+  // Only the adapter keeps a copy for other imports.
+  if (fs.isDirectory(`${staged}/shared`) && isHexName(metadata, 64, "\n")) {
+    try fs.createDirectories(shared);
     const name = `${metadata.copyBytes(0, 64)}.json`;
     const moved = attempt fs.replace(`${staged}/shared/${name}`, `${shared}/${name}`);
     match (moved) {
@@ -1198,12 +1201,11 @@ function recordedAdapter(in root: String, in name: String, in text: String): Str
   return adapterRecordPath(root, adapterProgram) == `${root}/${name}` ? adapterProgram : "";
 }
 
-// The hashes of the adapters whose machine entries stay: this load's, and
-// each one last run from a path that still exists. A new build at a path
-// takes its place there when it first runs, and another compiler's stays.
-function installedAdapters(in cache: SourceCache, in root: String, in names: Array<String>): Set<String> {
+// The hashes of the adapters whose machine entries stay: each one last run
+// from a path that still exists. A new build at a path takes its place there
+// when it first runs, and another compiler's stays.
+function installedAdapters(in root: String, in names: Array<String>): Set<String> {
   let hashes = Set<String>();
-  if (cache.adapterHash.byteLength > 0) hashes.add(copy cache.adapterHash);
   for (const name of names) {
     if (!isHexName(name, 64, ".adapter")) continue;
     const text = storedText(`${root}/${name}`);
@@ -1313,7 +1315,7 @@ function evictMachineCache(inout cache: SourceCache, in root: String): void {
   // An adapter is recorded before its first entry, so listing both at once
   // finds the adapter of every entry found.
   const names = listedNames(root);
-  const installed = installedAdapters(cache, root, names);
+  const installed = installedAdapters(root, names);
   for (const name of names) {
     const path = `${root}/${name}`;
     if (isTemporaryName(name)) {
@@ -1361,7 +1363,7 @@ function machineCacheHolds(
 function evictProjectCache(inout cache: SourceCache, in directory: String, in machineRoot: String): void {
   if (!claimEviction(directory)) return;
   const machineNames = machineRoot.byteLength > 0 ? listedNames(machineRoot) : Array<String>();
-  const installed = installedAdapters(cache, machineRoot, machineNames);
+  const installed = installedAdapters(machineRoot, machineNames);
   // Windows stamps nothing, so no artifact there can be told to be stale.
   const stamped = compilerHostPlatform() != "windows";
   let sharedNames = Set<String>();
@@ -1490,6 +1492,75 @@ function runForeignAdapter(
   }
 }
 
+// Writes the header's artifact in `staged`, or as the project's own when that
+// is "".
+function readHeader(
+  readsC: boolean,
+  in adapterProgram: String,
+  in modulePath: String,
+  in moduleSource: String,
+  in moduleName: String,
+  in header: String,
+  in resolvedHeader: String,
+  line: usize,
+  column: usize,
+  in config: NativeProjectConfig,
+  in contracts: RawForeignContractSet,
+  in contractPath: String,
+  in contractSource: String,
+  in staged: String,
+  in artifactPath: String
+): void throws String {
+  if (!readsC) {
+    const outputPath = staged.byteLength > 0 ? `${staged}/contract.zfdcl` : copy artifactPath;
+    try runForeignAdapter(
+      adapterProgram,
+      modulePath,
+      moduleSource,
+      header,
+      line,
+      column,
+      config,
+      outputPath
+    );
+    return;
+  }
+  const projectForeign = directoryName(artifactPath);
+  const directory = staged.byteLength > 0 ? copy staged : stagedDirectory(projectForeign);
+  if (directory.byteLength == 0) throw `could not create a directory in "${projectForeign}"`;
+  const read = attempt readCHeader(
+    modulePath,
+    moduleName,
+    header,
+    resolvedHeader,
+    config,
+    contracts,
+    contractPath,
+    contractSource,
+    adapterProgram,
+    `${directory}/contract.zfdcl`
+  );
+  match (read) {
+    success => {}
+    failure(message) => {
+      if (staged.byteLength == 0) removeStaged(directory);
+      throw sourceDiagnostic(modulePath, line, column, message, moduleSource);
+    }
+  }
+  if (staged.byteLength > 0) return;
+  const kept = attempt keepStaged(directory, artifactPath);
+  removeStaged(directory);
+  match (kept) {
+    success => {}
+    failure(message) => throw message;
+  }
+}
+
+function keepStaged(in staged: String, in artifactPath: String): void throws String {
+  const recorded = try fs.readText(`${staged}/contract.zfdcl.deps`);
+  try keepInProject(staged, recorded, artifactPath);
+}
+
 // The place of a contract this load already normalized, or the number of them.
 function sharedContractIndex(in keys: Array<String>, in key: String): usize {
   let index: usize = 0;
@@ -1589,7 +1660,12 @@ function loadCurrentContract(
   const artifactPath = normalizedModulePath(
     `${config.directory}/.z-cache/foreign/${identity}.zfdcl`
   );
-  const adapterProgram = foreignAdapterProgram();
+  let resolvedHeader = resolvedForeignHeader(modulePath, header, config);
+  if (!fs.exists(resolvedHeader)) resolvedHeader = "";
+  const readsC = isCHeader(header, resolvedHeader, inout cache.sdkDirectory);
+  // What reads the header: this compiler, or the adapter for the languages
+  // the compiler doesn't read yet.
+  const adapterProgram = readsC ? compilerProgram() : foreignAdapterProgram();
   // The machine-wide entry the import is read from, or "" for the project's
   // own artifact.
   let entry = "";
@@ -1655,16 +1731,22 @@ function loadCurrentContract(
       && !cache.unsharedEntries.has(entry)
       && contractUnchanged(contractPath, contractSource)
     ) staged = stagedDirectory(machineRoot);
-    const outputPath = staged.byteLength > 0 ? `${staged}/contract.zfdcl` : copy artifactPath;
-    const ran = attempt runForeignAdapter(
+    const ran = attempt readHeader(
+      readsC,
       adapterProgram,
       modulePath,
       moduleSource,
+      moduleName,
       header,
+      resolvedHeader,
       line,
       column,
       config,
-      outputPath
+      contracts,
+      contractPath,
+      contractSource,
+      staged,
+      artifactPath
     );
     compilerRemoveFile(marker);
     match (ran) {
@@ -1768,21 +1850,21 @@ function loadCurrentContract(
     }
     contracts.moduleSpecifier = header.copyBytes(0, header.byteLength);
   }
-  const normalizedOutcome = attempt normalizeForeignContracts(
+  let place = ContractPlace({});
+  const normalizedOutcome = attempt normalizeForeignContractsAt(
     contracts,
     declarations,
-    header
+    header,
+    inout place
   );
   const normalized = match (normalizedOutcome) {
     success(value) => value;
-    // Contract checks name the declaration; the import says where it came from.
-    failure(message) => throw sourceDiagnostic(
-      modulePath,
-      line,
-      column,
-      message,
-      moduleSource
-    );
+    failure(message) => {
+      if (place.line > 0 && contractPath.byteLength > 0) {
+        throw sourceDiagnostic(contractPath, place.line, place.column, message, contractSource);
+      }
+      throw sourceDiagnostic(modulePath, line, column, message, moduleSource);
+    }
   };
   sharedContractKeys.push(move sharedContractKey);
   sharedContracts.push(normalized);

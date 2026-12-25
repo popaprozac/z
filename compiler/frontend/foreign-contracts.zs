@@ -127,6 +127,13 @@ export struct RawForeignUnionVariant {
   values: Array<String>;
 }
 
+// The declaration a contract check was at when it failed, in the `.zd`. Line 0
+// means the failure isn't about one declaration.
+export struct ContractPlace {
+  line: usize = 0;
+  column: usize = 0;
+}
+
 export struct RawForeignContractSet {
   moduleSpecifier: String;
   lifetimes: Array<String>;
@@ -2092,14 +2099,14 @@ function compactNativeType(in nativeType: String): String {
   return output.finish();
 }
 
-function nativeIdentifierByte(byte: u8): boolean {
+export function nativeIdentifierByte(byte: u8): boolean {
   return (byte >= 48 && byte <= 57)
     || (byte >= 65 && byte <= 90)
     || (byte >= 97 && byte <= 122)
     || byte == 95;
 }
 
-function trimmedNativeSpelling(in text: String, start: usize, end: usize): String {
+export function trimmedNativeSpelling(in text: String, start: usize, end: usize): String {
   let first = start;
   let last = end;
   while (first < last && (text.byteAt(first) == 32 || text.byteAt(first) == 9)) {
@@ -2113,7 +2120,7 @@ function trimmedNativeSpelling(in text: String, start: usize, end: usize): Strin
 
 // `R (*)(A, B)` as written: the return spelling, then each parameter's, split
 // at top-level commas. A literal `(void)` list has no parameters.
-function nativeCallbackSpellings(in nativeType: String): Option<Array<String>> {
+export function nativeCallbackSpellings(in nativeType: String): Option<Array<String>> {
   let index: usize = 0;
   while (index < nativeType.byteLength) {
     if (nativeType.byteAt(index) != 40) {
@@ -2173,7 +2180,7 @@ function nativeCallbackSpellings(in nativeType: String): Option<Array<String>> {
 
 // A spelling with its nullability and restrict qualifiers removed and its
 // spaces collapsed, for matching C types.
-function bareNativeSpelling(in spelling: String): String {
+export function bareNativeSpelling(in spelling: String): String {
   let output = TextBuffer();
   let written: usize = 0;
   let pendingSpace = false;
@@ -2215,7 +2222,7 @@ function bareNativeSpelling(in spelling: String): String {
   return output.finish();
 }
 
-function nativeSpellingHasWord(in spelling: String, in word: String): boolean {
+export function nativeSpellingHasWord(in spelling: String, in word: String): boolean {
   let index: usize = 0;
   while (index < spelling.byteLength) {
     if (!nativeIdentifierByte(spelling.byteAt(index))) {
@@ -2337,9 +2344,11 @@ function registerCallbackHandleTypes(
 function collectCallbackHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
-  inout types: Array<NativeForeignTypeContract>
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.functions) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (contract.callbacks.length == 0) continue;
     if (rawObjCMethodContractExists(declarations, contract)) continue;
     const functionIndex = try findRawFunction(declarations, contract.name);
@@ -2368,9 +2377,11 @@ function collectCallbackHandleTypes(
 function collectParameterHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
-  inout types: Array<NativeForeignTypeContract>
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.functions) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (rawObjCMethodContractExists(declarations, contract)) continue;
     const functionIndex = try findRawFunction(declarations, contract.name);
     if (declarations.functions[functionIndex].overloadCount != 1) continue;
@@ -3409,9 +3420,11 @@ function rawObjCMethodContractExists(
 // against the header, as Stage 0's collectNamedTypes.
 function validateValueLifecycleContracts(
   in contracts: RawForeignContractSet,
-  in declarations: RawForeignModuleDeclarations
+  in declarations: RawForeignModuleDeclarations,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.types) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (!contract.copyable && !contract.movable && !contract.deinitDeclared) continue;
     // A shared handle is a pointer identity; collectSharedHandleTypes checks it.
     if (contract.share.byteLength > 0) continue;
@@ -3439,10 +3452,15 @@ function validateValueLifecycleContracts(
 function validateResourceContracts(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
-  in types: Array<NativeForeignTypeContract>
+  in types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   let contractIndex: usize = 0;
   while (contractIndex < contracts.types.length) {
+    place = ContractPlace({
+      line: contracts.types[contractIndex].line,
+      column: contracts.types[contractIndex].column,
+    });
     if (
       contracts.types[contractIndex].discriminantMember.byteLength > 0
       || contracts.types[contractIndex].release.byteLength == 0
@@ -3803,6 +3821,32 @@ function validateHandleRelease(
   }
 }
 
+// A release whose parameter has the handle's own type looks like any function
+// that reads the handle, so the contract states that it consumes it.
+function validateReleaseConsumes(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  in producer: String,
+  in nativeType: String,
+  in release: String
+): void throws String {
+  const releaseIndex = try findRawFunction(declarations, release);
+  const overload = view declarations.overloads[declarations.functions[releaseIndex].overloadStart];
+  if (overload.parameterCount != 1) return;
+  const parameter = view declarations.parameters[overload.parameterStart];
+  const canonical = optionalNativeType(parameter.canonicalNativeType);
+  const released = canonical.byteLength > 0 ? bareNativeSpelling(canonical) : bareNativeSpelling(parameter.nativeType);
+  if (released == "void *" || released == "const void *") return;
+  for (const contract of contracts.functions) {
+    if (contract.name == release && contract.parameters.length == 1 && contract.parameters[0].capability == "move") return;
+  }
+  const name = match (in parameter.name) {
+    some(written) => copy written;
+    none => "handle";
+  };
+  throw `"${producer}" releases its result with "${release}", which must consume one ${bareNativeSpelling(nativeType)}; declare its parameter \`move\` to state that it does: export function ${release}(move ${name}: _): _;`;
+}
+
 function appendOwnedHandleType(
   in declarations: RawForeignModuleDeclarations,
   in nativeType: String,
@@ -3872,9 +3916,11 @@ function sharedHandleSpelling(
 function collectSharedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
-  inout types: Array<NativeForeignTypeContract>
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.types) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (contract.share.byteLength == 0) continue;
     let nativeType = "";
     let canonicalNativeType = "";
@@ -3939,9 +3985,11 @@ function sharedHandleTypeIndex(
 function collectOwnedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
-  inout types: Array<NativeForeignTypeContract>
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.functions) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (rawObjCMethodContractExists(declarations, contract)) continue;
     const functionIndex = try findRawFunction(declarations, contract.name);
     if (declarations.functions[functionIndex].overloadCount != 1) {
@@ -3962,6 +4010,13 @@ function collectOwnedHandleTypes(
         returnCanonical,
         contract.resultRelease,
         inout types
+      );
+      try validateReleaseConsumes(
+        contracts,
+        declarations,
+        contract.name,
+        overload.returnNativeType,
+        contract.resultRelease
       );
     }
     let parameterIndex: usize = 0;
@@ -4048,9 +4103,11 @@ function appendBorrowedHandleType(
 function collectBorrowedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
-  inout types: Array<NativeForeignTypeContract>
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.functions) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (rawObjCMethodContractExists(declarations, contract)) continue;
     if (contract.resultOwnership != "borrowed") continue;
     const functionIndex = try findRawFunction(declarations, contract.name);
@@ -4234,9 +4291,11 @@ function attachDiscriminatedUnionContracts(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
   in constants: Array<NativeForeignConstantContract>,
-  inout types: Array<NativeForeignTypeContract>
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.types) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (contract.discriminantMember.byteLength == 0) continue;
     const declarationIndex = try foreignTypeContractDeclarationIndex(
       declarations,
@@ -4356,9 +4415,11 @@ function foreignLifetimeExists(
 function attachFieldProjectionContracts(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
-  inout types: Array<NativeForeignTypeContract>
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
 ): void throws String {
   for (const contract of contracts.types) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (contract.fieldProjections.length == 0) continue;
     const declarationIndex = try foreignTypeContractDeclarationIndex(
       declarations,
@@ -5249,6 +5310,17 @@ export function normalizeForeignContracts(
   in declarations: RawForeignModuleDeclarations,
   in expectedModuleSpecifier: String
 ): NativeForeignContractSet throws String {
+  let place = ContractPlace({});
+  return try normalizeForeignContractsAt(contracts, declarations, expectedModuleSpecifier, inout place);
+}
+
+// As normalizeForeignContracts, leaving in `place` the declaration that failed.
+export function normalizeForeignContractsAt(
+  contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  in expectedModuleSpecifier: String,
+  inout place: ContractPlace
+): NativeForeignContractSet throws String {
   if (contracts.moduleSpecifier != expectedModuleSpecifier) {
     throw `Z declaration module "${contracts.moduleSpecifier}" does not match imported header "${expectedModuleSpecifier}"`;
   }
@@ -5356,14 +5428,14 @@ export function normalizeForeignContracts(
     types[cxxValueIndex].members = move members;
     cxxValueIndex = cxxValueIndex + 1;
   }
-  try validateValueLifecycleContracts(contracts, declarations);
-  try validateResourceContracts(contracts, declarations, types);
-  try collectSharedHandleTypes(contracts, declarations, inout types);
-  try collectOwnedHandleTypes(contracts, declarations, inout types);
-  try collectBorrowedHandleTypes(contracts, declarations, inout types);
-  try collectCallbackHandleTypes(contracts, declarations, inout types);
-  try collectParameterHandleTypes(contracts, declarations, inout types);
-  try attachFieldProjectionContracts(contracts, declarations, inout types);
+  try validateValueLifecycleContracts(contracts, declarations, inout place);
+  try validateResourceContracts(contracts, declarations, types, inout place);
+  try collectSharedHandleTypes(contracts, declarations, inout types, inout place);
+  try collectOwnedHandleTypes(contracts, declarations, inout types, inout place);
+  try collectBorrowedHandleTypes(contracts, declarations, inout types, inout place);
+  try collectCallbackHandleTypes(contracts, declarations, inout types, inout place);
+  try collectParameterHandleTypes(contracts, declarations, inout types, inout place);
+  try attachFieldProjectionContracts(contracts, declarations, inout types, inout place);
   // Carbon alone has some 22,000 constants, so look their types up by name
   // rather than scanning every type for each one. The first match wins.
   let constantTypeIndices = Map<String, usize>();
@@ -5444,10 +5516,12 @@ export function normalizeForeignContracts(
     contracts,
     declarations,
     constants,
-    inout types
+    inout types,
+    inout place
   );
   let functions = Array<NativeForeignFunctionContract>();
   for (const contract of contracts.functions) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
     if (rawObjCMethodContractExists(declarations, contract)) {
       try validateSelectorMethodTarget(declarations, contract);
       continue;
@@ -6328,6 +6402,7 @@ export function normalizeForeignContracts(
       executorAffinity: foreignAffinity(contract.executorAffinity, declarations.overloads[overloadIndex].executorAffinity),
     }));
   }
+  place = ContractPlace({});
   try markLiteralOverloads(inout functions);
   for (const declaration of declarations.functions) {
     if (rawContractFunctionExists(contracts, declaration.qualifiedName)) continue;
