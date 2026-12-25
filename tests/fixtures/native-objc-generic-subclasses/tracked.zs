@@ -1,5 +1,4 @@
 import AppKit from "AppKit/AppKit.h";
-import console from "std/console";
 import { thread } from "std/thread";
 
 @thread(main)
@@ -52,6 +51,4 @@ export class Tracked<Base: AppKit.NSControl> extends Base {
 
   // A new Objective-C method whose parameter is the superclass.
   function follow(in other: Base): void as "followControl:" { other.setHidden(true); }
-
-  deinit { console.log(`gone ${this.size.width}`); }
 }
