@@ -5538,6 +5538,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     [connect(""), /error: callback "handler" on "z_tl_connect" erases its signature; state it with `type \(\.\.\.\) => \.\.\.;` in the callback block/],
     [connect("type (in button: _, data: _) => z_tl_boolean;"), /error: the callback type for "[^"]+" must name the type of "button", because the header erases its signature/],
     [connect("type (button: Unknown, data: _) => z_tl_boolean;"), /error: callback type "Unknown" is not a scalar, enum, text, or handle type this module's declarations use/],
+    [visit("thread caller;"), /\.h\.zd:3:19: error: call-scoped native callback "visit" cannot declare a thread/],
     [visit("type (in item: _) => _;"), /error: the callback type lists 1 parameters; the header's "[^"]+" takes 2/],
     [visit("type (in item: _, data: _ | null) => _;"), /error: only a handle callback parameter can be `_ \| null`, found "data"/],
   ] as const) {
@@ -6489,6 +6490,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   for (const [facts, message] of [
     ["move;\n    deinit;\n    thread {\n      transfer;\n      deinit;\n    }", ""],
     ["copy;\n    copy;\n    deinit;", '4:5: error[Z0801]: foreign type "zcpp.UniqueValue" cannot declare copy more than once'],
+    ["move;\n    deinit;\n  }\n  export type zcpp.UniqueValue {\n    move;\n    deinit;", '6:15: error[Z0801]: foreign type "zcpp.UniqueValue" is declared more than once'],
     ["move;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare deterministic deinit'],
     ["deinit;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare copy or move'],
     ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
@@ -6875,34 +6877,24 @@ test("validates generated dispatch and foreign declaration streams through the s
     unsupportedNativeContractInspection.stderr,
     /native function "z_foreign_add" declares owned but its result is not a classified C value resource/,
   );
-  const incompleteNativeStatusContract = resolve(
-    directory,
-    "incomplete-native-status.zd",
-  );
-  writeFileSync(
-    incompleteNativeStatusContract,
-    [
-      'declare module "foreign-functions-only.h" {',
-      "  export function z_foreign_status(code: _): void throws _ {}",
-      "}",
-      "",
-    ].join("\n"),
-  );
-  const incompleteNativeStatusInspection = spawnSync(
-    driver,
-    [
-      "foreign-contract-inspect",
-      foreignAdapterStream,
-      "foreign-functions-only.h",
-      incompleteNativeStatusContract,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(incompleteNativeStatusInspection.status, 1);
-  assert.match(
-    incompleteNativeStatusInspection.stderr,
-    /incomplete-native-status\.zd:2:\d+: error\[Z0801\]: a native status contract requires at least one success value/,
-  );
+  for (const [facts, message] of [
+    ["", /native-status\.zd:2:\d+: error\[Z0801\]: a native status contract requires at least one success value/],
+    [" success Z_FOREIGN_OK; success Z_FOREIGN_OK; ",
+      /native-status\.zd:2:\d+: error\[Z0801\]: foreign function "z_foreign_status" cannot declare success status Z_FOREIGN_OK more than once/],
+  ] as const) {
+    const contract = resolve(directory, "native-status.zd");
+    writeFileSync(
+      contract,
+      `declare module "foreign-functions-only.h" {\n  export function z_foreign_status(code: _): void throws _ {${facts}}\n}\n`,
+    );
+    const inspection = spawnSync(
+      driver,
+      ["foreign-contract-inspect", foreignAdapterStream, "foreign-functions-only.h", contract],
+      { encoding: "utf8" },
+    );
+    assert.equal(inspection.status, 1, facts);
+    assert.match(inspection.stderr, message);
+  }
 }, 300_000);
 
 test("lowers native callback contexts through the standalone native driver", () => {

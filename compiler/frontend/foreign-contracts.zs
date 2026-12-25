@@ -874,6 +874,11 @@ function parseFunction(
       }
       cursor.index = cursor.index + 1;
       const successValue = try parseStatusValue(inout cursor);
+      for (const earlier of successValues) {
+        if (earlier == successValue) {
+          throw contractError(cursor, `foreign function "${name}" cannot declare success status ${successValue} more than once`);
+        }
+      }
       successValues.push(successValue);
       try expectText(inout cursor, ";");
     }
@@ -1850,6 +1855,16 @@ export function parseForeignContracts(
     }
     if (cursor.tokens[cursor.index + 1].text == "type") {
       const declaration = try parseType(inout cursor, executorAffinity);
+      for (const earlier of types) {
+        if (earlier.name == declaration.name) {
+          throw contractErrorAt(
+            cursor,
+            declaration.line,
+            declaration.column,
+            `foreign type "${declaration.name}" is declared more than once`
+          );
+        }
+      }
       types.push(declaration);
     } else if (cursor.tokens[cursor.index + 1].text == "function") {
       const declaration = try parseFunction(inout cursor, lifetimes, executorAffinity);
@@ -2652,6 +2667,7 @@ function nativeReleaseAdapter(
 function nativeCallbackShape(
   in declarations: RawForeignModuleDeclarations,
   in types: Array<NativeForeignTypeContract>,
+  in name: String,
   in nativeType: String,
   in resolvedNativeType: String,
   in thread: String,
@@ -2675,7 +2691,7 @@ function nativeCallbackShape(
     }
     none => {
       if (requireContext && erased) {
-        throw `native callback "${compactNativeType(nativeType)}" erases its signature; state it with \`type (...) => ...;\` in the callback block`;
+        throw `${name} erases its signature; state it with \`type (...) => ...;\` in the callback block`;
       }
     }
   }
@@ -5574,6 +5590,9 @@ export function normalizeForeignContractsAt(
         if (callbackParameter.capability != "in") {
           throw `call-scoped native callback "${callback.parameter}" requires the in capability`;
         }
+        if (callback.thread.byteLength > 0) {
+          throw `call-scoped native callback "${callback.parameter}" cannot declare a thread; it runs during the call, on the caller's thread`;
+        }
       }
       const overload = view declarations.overloads[overloadIndex];
       const rawCallback = view declarations.parameters[
@@ -5584,6 +5603,7 @@ export function normalizeForeignContractsAt(
       const callbackShape = try nativeCallbackShape(
         declarations,
         types,
+        `callback "${callback.parameter}" on "${contract.name}"`,
         rawCallbackType,
         rawCallbackTypeResolved,
         callback.thread,
@@ -5775,6 +5795,7 @@ export function normalizeForeignContractsAt(
       const directCallback = attempt nativeCallbackShape(
         declarations,
         types,
+        "",
         rawDirectCallbackType,
         rawDirectCallbackTypeResolved,
         "",
