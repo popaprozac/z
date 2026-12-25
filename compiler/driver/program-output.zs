@@ -57,6 +57,30 @@ function programStep(operation: i32, byte: u8): cstring {
         memcpy(held, output + whole, held_count);
       }
     }
+    // A String holds only UTF-8, and older headers can hold anything: a byte
+    // that isn't part of a character becomes a question mark.
+    size_t index = 0;
+    while (index < whole) {
+      const unsigned char *at = (const unsigned char *)output + index;
+      const size_t left = whole - index;
+      size_t width = 0;
+      if (at[0] >= 0x01 && at[0] < 0x80) width = 1;
+      else if (at[0] >= 0xC2 && at[0] < 0xE0) width = 2;
+      else if (at[0] >= 0xE0 && at[0] < 0xF0) width = 3;
+      else if (at[0] >= 0xF0 && at[0] < 0xF5) width = 4;
+      bool valid = width > 0 && width <= left;
+      for (size_t next = 1; valid && next < width; next += 1) valid = (at[next] & 0xC0) == 0x80;
+      if (valid && width == 3) {
+        valid = !(at[0] == 0xE0 && at[1] < 0xA0) && !(at[0] == 0xED && at[1] >= 0xA0);
+      } else if (valid && width == 4) {
+        valid = !(at[0] == 0xF0 && at[1] < 0x90) && !(at[0] == 0xF4 && at[1] >= 0x90);
+      }
+      if (!valid) {
+        output[index] = '?';
+        width = 1;
+      }
+      index += width;
+    }
     output[whole] = 0;
     return output;
   }

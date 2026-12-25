@@ -3,6 +3,7 @@
 
 import fs from "std/fs";
 import { Map } from "std/collections";
+import { TextBuffer } from "std/text";
 
 export struct HeaderSources {
   indices: Map<String, usize> = Map<String, usize>();
@@ -25,12 +26,23 @@ export function headerSource(inout sources: HeaderSources, in path: String): usi
   return index;
 }
 
-// Bytes `start` to `end`, or an empty string when they aren't text. Clang
-// counts bytes, and older system headers aren't all UTF-8.
+// Bytes `start` to `end`, or an empty string outside the header. Clang counts
+// bytes, and older headers aren't all UTF-8: there, a byte that isn't ASCII
+// becomes a question mark.
 export function sourceText(in sources: HeaderSources, source: usize, start: usize, end: usize): String {
   if (start >= end || end > sources.texts[source].length) return "";
   return match (attempt String.fromBytes(sources.texts[source].slice(start, end))) {
     success(text) => text;
-    failure(_) => "";
+    failure(_) => asciiText(sources.texts[source], start, end);
   };
+}
+
+function asciiText(in bytes: Array<u8>, start: usize, end: usize): String {
+  let output = TextBuffer();
+  let index = start;
+  while (index < end) {
+    output.appendAscii(bytes[index] < 128 ? bytes[index] : u8(63));
+    index = index + 1;
+  }
+  return output.finish();
 }

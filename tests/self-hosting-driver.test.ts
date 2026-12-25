@@ -8740,8 +8740,14 @@ static inline int z_inline(int value) { return value + 1; }
 #define Z_AGAIN 2
 #define Z_RED_COPY Z_RED
 `);
+  // Not UTF-8: a Latin-1 copyright sign, and half a character.
+  writeFileSync(resolve(project, "old.h"), Buffer.from(
+    '#define Z_NOTICE "\xa9 1995"\n#define Z_HALF "\xe2\x82"\n/* \xa9 */ #define Z_AFTER 4\nint z_after(int count);\n',
+    "latin1",
+  ));
   const headers = [
     "./forms.h",
+    "./old.h",
     ...["foreign-functions-only.h", "native-shared-handles.h", "native-typedef-handles.h", "native-union.h", "value-resource.h"].map(
       (name) => resolve(projectRoot, "tests/fixtures", name).replaceAll("\\", "/"),
     ),
