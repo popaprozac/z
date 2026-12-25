@@ -33,8 +33,22 @@ export struct ClangNode {
   // The first and last token, where a macro spells them.
   begin: ClangLocation = ClangLocation({});
   last: ClangLocation = ClangLocation({});
+  // Whether a macro spells the location.
+  expanded: boolean = false;
+  // Where the declaration starts, outside any macro.
+  start: Option<usize> = Option<usize>.none;
+  // What clang says is true of an Objective-C method or property, such as
+  // `instance` or `readonly`.
+  facts: Array<String> = Array<String>();
+  // The superclass of an Objective-C class, or the class a category extends.
+  parent: String = "";
+  protocols: Array<String> = Array<String>();
+  getter: String = "";
+  setter: String = "";
   // The file clang was reading.
   file: String = "";
+  // How many children clang lists, those left out here included.
+  children: usize = 0;
   // The index after this node's last descendant.
   end: usize = 0;
 }
@@ -266,6 +280,26 @@ function readType(inout input: JsonInput): ClangType throws String {
   }
 }
 
+// The name in a reference to another declaration.
+function readName(inout input: JsonInput, first: u8): String throws String {
+  let name = "";
+  if (first != 123) {
+    try skipValue(inout input, first);
+    return name;
+  }
+  while (true) {
+    const key = try nextKey(inout input);
+    if (key.byteLength == 0) return name;
+    const value = try nextToken(inout input);
+    if (key == "name") name = try readText(inout input);
+    else try skipValue(inout input, value);
+  }
+}
+
+function isMember(in node: ClangNode): boolean {
+  return node.kind == "ObjCMethodDecl" || node.kind == "ObjCPropertyDecl";
+}
+
 function isKept(in node: ClangNode): boolean {
   return node.kind == "TypedefDecl"
     || node.kind == "RecordDecl"
@@ -280,6 +314,16 @@ function isKept(in node: ClangNode): boolean {
     || node.kind == "UnavailableAttr"
     || node.kind == "SwiftAttrAttr"
     || node.kind == "FlagEnumAttr"
+    || node.kind == "ObjCInterfaceDecl"
+    || node.kind == "ObjCCategoryDecl"
+    || node.kind == "ObjCProtocolDecl"
+    || isMember(node)
+    || node.kind == "ObjCDesignatedInitializerAttr"
+    || node.kind == "ObjCRequiresSuperAttr"
+    || node.kind == "ObjCDirectAttr"
+    || node.kind == "ObjCSubclassingRestrictedAttr"
+    || node.kind == "NSConsumesSelfAttr"
+    || node.kind == "NSConsumedAttr"
     || node.ownedEnum.byteLength > 0;
 }
 
@@ -307,7 +351,7 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
     } else if (key == "variadic") {
       nodes[index].variadic = first == 116;
       try skipValue(inout input, first);
-    } else if (key == "type") {
+    } else if (key == "type" || key == "returnType") {
       const type_ = try readType(inout input);
       nodes[index].written = copy type_.written;
       nodes[index].canonical = copy type_.canonical;
@@ -330,6 +374,7 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
         filePlaced = true;
       }
       nodes[index].location = expandedLocation(place);
+      nodes[index].expanded = match (in place.expansion) { some(_) => true; none => false; };
     } else if (key == "range") {
       while (true) {
         const side = try nextKey(inout input);
@@ -340,6 +385,8 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
           const file = placeFile(place);
           if (!filePlaced && file.byteLength > 0) input.file = copy file;
           nodes[index].begin = spelledLocation(place);
+          const start = expandedLocation(place);
+          nodes[index].start = start.offset;
         } else {
           nodes[index].last = spelledLocation(place);
         }
@@ -350,9 +397,27 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
       while (true) {
         const child = try nextToken(inout input);
         if (child == 93) break;
-        if (child == 123) try readNode(inout input, inout nodes);
+        if (child == 123) {
+          nodes[index].children = nodes[index].children + 1;
+          try readNode(inout input, inout nodes);
+        }
+      }
+    } else if (key == "super" || key == "interface") {
+      nodes[index].parent = try readName(inout input, first);
+    } else if (key == "getter") {
+      nodes[index].getter = try readName(inout input, first);
+    } else if (key == "setter") {
+      nodes[index].setter = try readName(inout input, first);
+    } else if (key == "protocols" && first == 91) {
+      while (true) {
+        const next = try nextToken(inout input);
+        if (next == 93) break;
+        if (next != 123) continue;
+        const name = try readName(inout input, next);
+        if (name.byteLength > 0) nodes[index].protocols.push(name);
       }
     } else {
+      if (first == 116 && isMember(nodes[index])) nodes[index].facts.push(copy key);
       try skipValue(inout input, first);
     }
   }

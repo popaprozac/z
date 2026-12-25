@@ -2449,15 +2449,16 @@ function attributeText(attribute: ClangNode, fallbackFile: string | null): strin
   const fileName = resolve(rawFile);
   if (!existsSync(fileName)) return null;
   const source = foreignSourceText(fileName);
-  return source.slice(begin.offset, end.offset + (end.tokLen ?? 1));
+  return Buffer.from(source.slice(begin.offset, end.offset + (end.tokLen ?? 1)), "latin1").toString("utf8");
 }
 
+// The header with one character per byte, as clang's offsets count bytes.
 function foreignSourceText(fileName: string): string {
   const stat = statSync(fileName);
   const freshness = `${stat.mtimeMs}:${stat.size}`;
   const cached = foreignSourceCache.get(fileName);
   if (cached?.freshness === freshness) return cached.source;
-  const source = readFileSync(fileName, "utf8");
+  const source = readFileSync(fileName, "latin1");
   foreignSourceCache.set(fileName, { freshness, source });
   return source;
 }

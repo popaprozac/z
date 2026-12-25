@@ -23,7 +23,7 @@ import {
   NativeForeignModuleContract,
 } from "../frontend/semantic-foreign.zs";
 import { ModuleSource } from "../frontend/semantic-model.zs";
-import { isCHeader, readCHeader } from "./c-reader.zs";
+import { HeaderLanguage, headerLanguage, readClangHeader } from "./c-reader.zs";
 import { sha256, stringBytes } from "./content-hash.zs";
 import {
   sourceDiagnostic,
@@ -1495,7 +1495,7 @@ function runForeignAdapter(
 // Writes the header's artifact in `staged`, or as the project's own when that
 // is "".
 function readHeader(
-  readsC: boolean,
+  in language: HeaderLanguage,
   in adapterProgram: String,
   in modulePath: String,
   in moduleSource: String,
@@ -1511,7 +1511,7 @@ function readHeader(
   in staged: String,
   in artifactPath: String
 ): void throws String {
-  if (!readsC) {
+  if (language.cPlusPlus) {
     const outputPath = staged.byteLength > 0 ? `${staged}/contract.zfdcl` : copy artifactPath;
     try runForeignAdapter(
       adapterProgram,
@@ -1528,11 +1528,12 @@ function readHeader(
   const projectForeign = directoryName(artifactPath);
   const directory = staged.byteLength > 0 ? copy staged : stagedDirectory(projectForeign);
   if (directory.byteLength == 0) throw `could not create a directory in "${projectForeign}"`;
-  const read = attempt readCHeader(
+  const read = attempt readClangHeader(
     modulePath,
     moduleName,
     header,
     resolvedHeader,
+    language,
     config,
     contracts,
     contractPath,
@@ -1662,10 +1663,9 @@ function loadCurrentContract(
   );
   let resolvedHeader = resolvedForeignHeader(modulePath, header, config);
   if (!fs.exists(resolvedHeader)) resolvedHeader = "";
-  const readsC = isCHeader(header, resolvedHeader, inout cache.sdkDirectory);
-  // What reads the header: this compiler, or the adapter for the languages
-  // the compiler doesn't read yet.
-  const adapterProgram = readsC ? compilerProgram() : foreignAdapterProgram();
+  const language = headerLanguage(header, resolvedHeader, inout cache.sdkDirectory);
+  // What reads the header: this compiler, or the adapter for C++.
+  const adapterProgram = language.cPlusPlus ? foreignAdapterProgram() : compilerProgram();
   // The machine-wide entry the import is read from, or "" for the project's
   // own artifact.
   let entry = "";
@@ -1732,7 +1732,7 @@ function loadCurrentContract(
       && contractUnchanged(contractPath, contractSource)
     ) staged = stagedDirectory(machineRoot);
     const ran = attempt readHeader(
-      readsC,
+      language,
       adapterProgram,
       modulePath,
       moduleSource,

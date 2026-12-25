@@ -4,7 +4,7 @@
 import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
 import { normalizedModulePath } from "../frontend/module-paths.zs";
-import { declarationAvailability, runsOnMain } from "./c-availability.zs";
+import { CAvailability, declarationAvailability, runsOnMain } from "./c-availability.zs";
 import {
   Typedefs,
   builtinTypeName,
@@ -36,7 +36,7 @@ export struct CConstant {
   source: CSource;
 }
 
-struct CNamedType {
+export struct CNamedType {
   kind: String;
   name: String;
   // The Z type of a scalar, or of an enum's values.
@@ -44,6 +44,8 @@ struct CNamedType {
   flags: boolean = false;
   layout: String = "";
   canonicalRecord: String = "";
+  // Whether a struct has a field without a Z type.
+  partial: boolean = false;
   // The enum or record that a typedef names, and the typedef itself.
   definition: usize = 0;
   node: usize;
@@ -78,7 +80,7 @@ function indexOf(in indices: Map<String, usize>, in name: String, missing: usize
   };
 }
 
-function nodeSource(in node: ClangNode): CSource {
+export function nodeSource(in node: ClangNode): CSource {
   const named = node.location.file.byteLength > 0 && node.location.file.byteAt(0) != 60;
   const file = named ? copy node.location.file : copy node.file;
   if (file.byteLength == 0 || node.location.line == 0 || node.location.column == 0) return CSource({});
@@ -94,7 +96,7 @@ function nodeSource(in node: ClangNode): CSource {
   });
 }
 
-function hasChild(in nodes: Array<ClangNode>, index: usize, in kind: String): boolean {
+export function hasChild(in nodes: Array<ClangNode>, index: usize, in kind: String): boolean {
   let child = index + 1;
   while (child < nodes[index].end) {
     if (nodes[child].kind == kind) return true;
@@ -220,21 +222,39 @@ function isResource(in header: CHeader, in type_: CNamedType): boolean {
   return false;
 }
 
+// Whether a type can be passed by value without a contract that says how.
+export function isUsableValue(in header: CHeader, index: usize): boolean {
+  return header.types[index].kind != "record"
+    || !header.types[index].partial && !isResource(header, header.types[index]);
+}
+
 // Drops the records in which no field has a Z type.
 function dropUnusableRecords(inout header: CHeader): void {
   let kept = Array<CNamedType>();
   for (const type_ of header.types) {
-    let usable = type_.kind != "record" || isResource(header, type_);
+    if (type_.kind != "record") {
+      kept.push(copy type_);
+      continue;
+    }
+    let usable: usize = 0;
+    let fields: usize = 0;
     let field = type_.definition + 1;
-    while (!usable && field < header.nodes[type_.definition].end) {
-      if (header.nodes[field].kind == "FieldDecl" && header.nodes[field].name.byteLength > 0) {
+    while (field < header.nodes[type_.definition].end) {
+      if (header.nodes[field].kind == "FieldDecl") {
+        fields = fields + 1;
         const spelling = withoutQualifiers(header.nodes[field].written);
         const builtin = builtinTypeName(spelling, header.longWidth);
-        usable = header.typeIndices.has(spelling) || (builtin.byteLength > 0 && builtin != "void");
+        if (
+          header.nodes[field].name.byteLength > 0
+          && (header.typeIndices.has(spelling) || (builtin.byteLength > 0 && builtin != "void"))
+        ) usable = usable + 1;
       }
       field = header.nodes[field].end;
     }
-    if (usable) kept.push(copy type_);
+    if (usable == 0 && !isResource(header, type_)) continue;
+    let record = copy type_;
+    record.partial = record.layout == "struct" && usable < fields;
+    kept.push(record);
   }
   header.typeIndices = Map<String, usize>();
   let index: usize = 0;
@@ -336,7 +356,7 @@ export function collectDeclarations(inout header: CHeader): void {
   collectConstants(inout header);
 }
 
-function appendNumber(inout output: TextBuffer, value: usize): void {
+export function appendNumber(inout output: TextBuffer, value: usize): void {
   let shift: usize = 64;
   while (shift > 0) {
     shift = shift - 4;
@@ -345,12 +365,12 @@ function appendNumber(inout output: TextBuffer, value: usize): void {
   }
 }
 
-function appendText(inout output: TextBuffer, in text: String): void {
+export function appendText(inout output: TextBuffer, in text: String): void {
   appendNumber(inout output, text.byteLength);
   output.append(text);
 }
 
-function appendOptional(inout output: TextBuffer, in text: Option<String>): void {
+export function appendOptional(inout output: TextBuffer, in text: Option<String>): void {
   match (in text) {
     some(value) => {
       output.append("1");
@@ -360,11 +380,11 @@ function appendOptional(inout output: TextBuffer, in text: Option<String>): void
   }
 }
 
-function appendFlag(inout output: TextBuffer, value: boolean): void {
+export function appendFlag(inout output: TextBuffer, value: boolean): void {
   output.append(value ? "1" : "0");
 }
 
-function appendSource(inout output: TextBuffer, in source: CSource): void {
+export function appendSource(inout output: TextBuffer, in source: CSource): void {
   if (source.line == 0) output.append("0");
   else {
     output.append("1");
@@ -373,6 +393,33 @@ function appendSource(inout output: TextBuffer, in source: CSource): void {
   appendNumber(inout output, source.line);
   appendNumber(inout output, source.column);
   appendNumber(inout output, source.length);
+}
+
+// A name, or that there is none.
+export function appendName(inout output: TextBuffer, in name: String): void {
+  output.append(name.byteLength > 0 ? "1" : "0");
+  if (name.byteLength > 0) appendText(inout output, name);
+}
+
+export function appendAvailability(inout output: TextBuffer, in item: CAvailability): void {
+  appendOptional(inout output, item.platform);
+  appendOptional(inout output, item.introduced);
+  appendFlag(inout output, item.deprecated);
+  appendOptional(inout output, item.deprecatedVersion);
+  appendOptional(inout output, item.obsoleted);
+  appendFlag(inout output, item.unavailable);
+  appendOptional(inout output, item.message);
+}
+
+// The thread that a declaration, written in `file`, belongs to.
+export function appendThread(
+  inout output: TextBuffer,
+  inout header: CHeader,
+  index: usize,
+  in file: String
+): void {
+  if (runsOnMain(inout header.sources, header.nodes, index, file)) appendName(inout output, "main");
+  else output.append("0");
 }
 
 function appendType(inout output: TextBuffer, in header: CHeader, index: usize): void {
@@ -442,7 +489,7 @@ function appendConstants(inout output: TextBuffer, in header: CHeader): void {
   }
 }
 
-function functionParameters(in nodes: Array<ClangNode>, index: usize): Array<usize> {
+export function functionParameters(in nodes: Array<ClangNode>, index: usize): Array<usize> {
   let parameters = Array<usize>();
   let child = index + 1;
   while (child < nodes[index].end) {
@@ -485,12 +532,7 @@ function appendOverload(
   appendFlag(inout output, header.nodes[index].variadic);
   appendText(inout output, signature);
   appendSource(inout output, source);
-  if (runsOnMain(inout header.sources, header.nodes, index, file)) {
-    output.append("1");
-    appendText(inout output, "main");
-  } else {
-    output.append("0");
-  }
+  appendThread(inout output, inout header, index, file);
   appendNumber(inout output, parameters.length);
   appendNumber(inout output, availability.length);
   output.append("\n");
@@ -507,12 +549,7 @@ function appendOverload(
     appendNumber(inout output, functionIndex);
     appendNumber(inout output, overloadIndex);
     appendNumber(inout output, position);
-    if (header.nodes[parameter].name.byteLength > 0) {
-      output.append("1");
-      appendText(inout output, header.nodes[parameter].name);
-    } else {
-      output.append("0");
-    }
+    appendName(inout output, header.nodes[parameter].name);
     appendText(inout output, native);
     appendOptional(inout output, canonical);
     if (resolved == native) output.append("0");
@@ -529,13 +566,7 @@ function appendOverload(
     appendNumber(inout output, functionIndex);
     appendNumber(inout output, overloadIndex);
     appendNumber(inout output, position);
-    appendOptional(inout output, item.platform);
-    appendOptional(inout output, item.introduced);
-    appendFlag(inout output, item.deprecated);
-    appendOptional(inout output, item.deprecatedVersion);
-    appendOptional(inout output, item.obsoleted);
-    appendFlag(inout output, item.unavailable);
-    appendOptional(inout output, item.message);
+    appendAvailability(inout output, item);
     output.append("\n");
     position = position + 1;
   }
@@ -566,15 +597,22 @@ function collectFunctions(in nodes: Array<ClangNode>): Array<CFunction> {
   return functions;
 }
 
-// The declaration file's text, once `collectDeclarations` and the macros ran.
-export function encodeDeclarations(inout header: CHeader): String {
-  let output = TextBuffer();
+// Writes the start of the declaration file, once `collectDeclarations` and the
+// macros ran: all of it but Objective-C's classes and protocols, and its end.
+export function appendDeclarations(
+  inout output: TextBuffer,
+  inout header: CHeader,
+  in framework: String,
+  objectiveC: boolean
+): void {
   output.append("ZFDCL");
   appendNumber(inout output, 19);
   output.append("\nM");
   appendText(inout output, "clang");
-  // No framework, not Objective-C, not C++.
-  output.append("000");
+  appendName(inout output, framework);
+  appendFlag(inout output, objectiveC);
+  // Not C++.
+  output.append("0");
   appendNumber(inout output, header.longWidth);
   output.append("\n");
   let index: usize = 0;
@@ -600,6 +638,4 @@ export function encodeDeclarations(inout header: CHeader): String {
     }
     index = index + 1;
   }
-  output.append("E\n");
-  return output.finish();
 }
