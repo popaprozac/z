@@ -8685,9 +8685,11 @@ test("builds and caches a foreign-header project through the standalone native d
 
 test("reads C headers as the TypeScript reader does", () => {
   const { directory, driver } = standaloneDriver();
-  mkdirSync(resolve(directory, "c-reader-project"));
+  // The driver doesn't open such a path on Windows yet.
+  const folder = resolve(directory, process.platform === "win32" ? "c-reader-project" : "c-reader-projet-é");
+  mkdirSync(folder);
   // The driver records real paths, and the temporary directory is a link.
-  const project = realpathSync(resolve(directory, "c-reader-project"));
+  const project = realpathSync(folder);
   writeFileSync(resolve(project, "included.h"), "typedef unsigned int z_flags;\n#define Z_FROM_INCLUDE 9\n");
   writeFileSync(resolve(project, "forms.h"), `#include "included.h"
 #include <stddef.h>
@@ -8742,12 +8744,19 @@ static inline int z_inline(int value) { return value + 1; }
 `);
   // Not UTF-8: a Latin-1 copyright sign, and half a character.
   writeFileSync(resolve(project, "old.h"), Buffer.from(
-    '#define Z_NOTICE "\xa9 1995"\n#define Z_HALF "\xe2\x82"\n/* \xa9 */ #define Z_AFTER 4\nint z_after(int count);\n',
+    '#define Z_NOTICE "\xa9 1995"\n#define Z_HALF "\xe2\x82"\n#define Z_AFTER 4\n'
+      + '/* \xa9 */ int z_after(int count) __attribute__((deprecated("\xa9")));\n',
     "latin1",
   ));
+  writeFileSync(resolve(project, "accents.h"), `/* “quoted” */ int z_quoted(int naïf, const char *é);
+int z_café(void) __attribute__((deprecated("usé")));
+#define Z_EURO /* € */ 4
+#define Z_EUROS (4 € 4)
+`);
   const headers = [
     "./forms.h",
     "./old.h",
+    "./accents.h",
     ...["foreign-functions-only.h", "native-shared-handles.h", "native-typedef-handles.h", "native-union.h", "value-resource.h"].map(
       (name) => resolve(projectRoot, "tests/fixtures", name).replaceAll("\\", "/"),
     ),
@@ -8782,6 +8791,15 @@ static inline int z_inline(int value) { return value + 1; }
     assert.fail(`${declaration.header} line ${line + 1}: expected ${expected.split("\n")[line]}, read ${lines[line]}`);
   }
   assert.deepEqual(readdirSync(foreign).filter((name) => /^\.staged|\.errors$|\.make$/.test(name)), []);
+
+  writeFileSync(resolve(project, "types.h"), `typedef struct Naïve { int size; } Naïve;
+typedef unsigned Größe;
+enum Café { Z_UN = 1 };
+int z_use(Naïve *value, Größe size, enum Café which, int (*visité)(Naïve *value, void *donnée), void *donnée);
+`);
+  writeFileSync(source, 'import types from "./types.h";\nfunction main(): i32 { return types.Z_UN - 1; }\n');
+  const accented = spawnSync(driver, ["check", source], { encoding: "utf8" });
+  assert.equal(accented.status, 0, accented.stderr);
 
   writeFileSync(source, 'import missing from "./missing.h";\nfunction main(): i32 { return 0; }\n');
   const missing = spawnSync(driver, ["check", source], { encoding: "utf8" });

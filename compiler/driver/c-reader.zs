@@ -179,9 +179,14 @@ function listedDependencies(in rule: String): String {
       index = index + 1;
       continue;
     }
-    name.appendBytes(rule, index, index + 1);
+    // The bytes of a character outside ASCII go together.
+    let end = index + 1;
+    while (end < rule.byteLength && rule.byteAt(index) >= 128 && rule.byteAt(end) >= 128) {
+      end = end + 1;
+    }
+    name.appendBytes(rule, index, end);
     length = length + 1;
-    index = index + 1;
+    index = end;
   }
   return output.finish();
 }

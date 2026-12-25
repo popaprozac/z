@@ -2098,27 +2098,25 @@ struct NativeCallbackShape {
 
 function compactNativeType(in nativeType: String): String {
   let output = TextBuffer();
+  let start: usize = 0;
   let index: usize = 0;
-  while (index < nativeType.byteLength) {
-    const byte = nativeType.byteAt(index);
-    if (
-      byte != 9
-      && byte != 10
-      && byte != 11
-      && byte != 12
-      && byte != 13
-      && byte != 32
-    ) output.appendAscii(byte);
+  while (index <= nativeType.byteLength) {
+    if (index == nativeType.byteLength || nativeType.byteAt(index) <= 32) {
+      output.appendBytes(nativeType, start, index);
+      start = index + 1;
+    }
     index = index + 1;
   }
   return output.finish();
 }
 
+// C allows letters outside ASCII in names, and those have only bytes from 128.
 export function nativeIdentifierByte(byte: u8): boolean {
   return (byte >= 48 && byte <= 57)
     || (byte >= 65 && byte <= 90)
     || (byte >= 97 && byte <= 122)
-    || byte == 95;
+    || byte == 95
+    || byte >= 128;
 }
 
 export function trimmedNativeSpelling(in text: String, start: usize, end: usize): String {
@@ -3113,12 +3111,9 @@ function unqualifiedObjCNativeType(in nativeType: String): String {
   let index: usize = 0;
   while (index < nativeType.byteLength) {
     const byte = nativeType.byteAt(index);
-    if ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95) {
+    if (nativeIdentifierByte(byte)) {
       const start = index;
-      index = index + 1;
-      while (index < nativeType.byteLength) {
-        const next = nativeType.byteAt(index);
-        if (!((next >= 65 && next <= 90) || (next >= 97 && next <= 122) || (next >= 48 && next <= 57) || next == 95)) break;
+      while (index < nativeType.byteLength && nativeIdentifierByte(nativeType.byteAt(index))) {
         index = index + 1;
       }
       const word = nativeType.copyBytes(start, index);
@@ -3701,12 +3696,7 @@ function opaqueHandleName(in pointerType: String): String throws String {
   }
   const wordEnd = end;
   while (end > 0) {
-    const byte = pointerType.byteAt(end - 1);
-    const identifier = (byte >= 48 && byte <= 57)
-      || (byte >= 65 && byte <= 90)
-      || (byte >= 97 && byte <= 122)
-      || byte == 95;
-    if (!identifier) break;
+    if (!nativeIdentifierByte(pointerType.byteAt(end - 1))) break;
     end = end - 1;
   }
   if (end == wordEnd) {

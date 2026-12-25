@@ -61,8 +61,7 @@ export function wordEnd(in text: String, start: usize): usize {
 
 // The text after `prefix`, or an empty string when `text` doesn't start with it.
 export function textAfter(in text: String, in prefix: String): String {
-  if (text.byteLength <= prefix.byteLength) return "";
-  if (text.copyBytes(0, prefix.byteLength) != prefix) return "";
+  if (!text.startsWith(prefix)) return "";
   return text.copyBytes(prefix.byteLength, text.byteLength);
 }
 
