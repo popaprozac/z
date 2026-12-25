@@ -6,6 +6,7 @@ import {
 } from "./semantic-flow-state.zs";
 import {
   equivalentTypes,
+  objectiveCClassExtends,
   sourceTypeDisplayName,
   traitValueBoundProblem,
   traitValueMeetsBound,
@@ -317,6 +318,7 @@ export function requireGenericConstraints(
         requiredTrait
       )
       || traitValueMeetsBound(modules, moduleIndex, argument, requiredTrait)
+      || objectiveCClassExtends(modules, moduleIndex, argument, requiredTrait)
     ) continue;
     const displayedArgument = sourceTypeDisplayName(
       modules,
@@ -339,7 +341,7 @@ export function requireGenericConstraints(
 }
 
 // Whether `parameter` is a type parameter of the body being checked that
-// `requiredTrait` bounds.
+// `requiredTrait` bounds, or an Objective-C class it descends from does.
 export function activeTypeParameterSatisfiesTrait(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -370,6 +372,7 @@ export function activeTypeParameterSatisfiesTrait(
           bindings[index].typeName,
           requiredTrait
         )
+        || objectiveCClassExtends(modules, moduleIndex, bindings[index].typeName, requiredTrait)
       ) return true;
     }
     index = index + 1;

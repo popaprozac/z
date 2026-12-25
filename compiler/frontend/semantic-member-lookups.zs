@@ -6,6 +6,7 @@ import {
 import {
   ModuleSymbolLocation,
   inferredTypeSymbolLocation,
+  objectiveCClassExtends,
   rebaseTypeName,
   transparentTypeName,
   typeSymbolLocation,
@@ -14,6 +15,7 @@ import {
 import {
   genericTypeShape,
   isNullableTypeName,
+  nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import { overloadMethodName } from "./semantic-overloads.zs";
@@ -1220,6 +1222,26 @@ export function boundIteratorElementType(
     if (element.byteLength > 0) return element;
   }
   return "";
+}
+
+// The Objective-C class a value of `typeName` is used as. In a generic body a
+// type parameter that a class bounds has that class's members and converts to
+// it; nullable when `typeName` is. Any other type stands for itself.
+export function boundObjectiveCClass(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in typeName: String
+): String {
+  const target = nullableTargetType(typeName);
+  const nullable = target.byteLength > 0;
+  const parameter = nullable ? copy target : copy typeName;
+  const constraints = typeParameterConstraintTraits(bindings, parameter);
+  for (const constraint of constraints) {
+    if (!objectiveCClassExtends(modules, moduleIndex, constraint, constraint)) continue;
+    return nullable ? `${constraint} | null` : copy constraint;
+  }
+  return copy typeName;
 }
 
 // Whether `typeName` names a type parameter of the body being checked: a

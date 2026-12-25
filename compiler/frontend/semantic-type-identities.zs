@@ -1289,6 +1289,38 @@ export function typeSatisfiesTrait(
   };
 }
 
+// Whether `actual` is the imported Objective-C class `expected`, or a class,
+// imported or written in Z, that descends from it.
+export function objectiveCClassExtends(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in actual: String,
+  in expected: String
+): boolean {
+  let current = transparentTypeName(modules, moduleIndex, actual);
+  let visited = Array<String>();
+  while (current.byteLength > 0) {
+    const location = match (typeSymbolLocation(modules, moduleIndex, current)) {
+      some(found) => found;
+      none => return false;
+    };
+    const identity = `${location.moduleIndex}:${location.symbolIndex}`;
+    for (const seen of visited) {
+      if (seen == identity) return false;
+    }
+    visited.push(identity);
+    match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => {
+        if (signature.foreignKind != "objcInterface" && signature.foreignKind != "objcSubclass") return false;
+        if (equivalentTypes(modules, moduleIndex, expected, current)) return true;
+        current = rebaseTypeName(modules, location.moduleIndex, moduleIndex, signature.foreignObjCSuperName);
+      }
+      none => return false;
+    }
+  }
+  return false;
+}
+
 // Whether `argument` is the trait `requiredTrait` itself. A value of it meets
 // a bound on it: a generic body calls the requirements through the value.
 export function traitValueMeetsBound(

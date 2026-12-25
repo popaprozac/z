@@ -28,6 +28,7 @@ import {
 import {
   equivalentTypes,
   objcProtocolChain,
+  objectiveCClassExtends,
   rebaseTypeName,
   semanticTypeIdentity,
   sourceTypeDisplayName,
@@ -327,7 +328,7 @@ function typeParameterSatisfiesTrait(
     bindingIndex = bindingIndex - 1;
     if (bindings[bindingIndex].name != parameter) continue;
     for (const constraint of bindings[bindingIndex].constraints) {
-      if (constraint == requiredTrait) return true;
+      if (constraint == requiredTrait || objectiveCClassExtends(modules, moduleIndex, constraint, requiredTrait)) return true;
       match (typeSymbolLocation(modules, moduleIndex, constraint)) {
         some(location) => {
           if (
@@ -394,6 +395,7 @@ function validateGenericTypeConstraints(
         requiredTrait
       )
       || traitValueMeetsBound(modules, moduleIndex, argument, requiredTrait)
+      || objectiveCClassExtends(modules, moduleIndex, argument, requiredTrait)
     ) continue;
     const displayedArgument = sourceTypeDisplayName(
       modules,
