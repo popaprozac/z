@@ -146,8 +146,8 @@ export function typedefTypeName(
   const underlying = builtinTypeName(spelling, longWidth);
   const signed = pointerWidth == 8 ? "i64" : "i32";
   const unsigned = pointerWidth == 8 ? "u64" : "u32";
-  if (underlying == signed && (name == "intptr_t" || name == "ptrdiff_t")) return "isize";
-  if (underlying == unsigned && (name == "uintptr_t" || name == "size_t")) return "usize";
+  if (underlying == signed && (name == "intptr_t" || name == "ptrdiff_t" || name == "NSInteger")) return "isize";
+  if (underlying == unsigned && (name == "uintptr_t" || name == "size_t" || name == "NSUInteger")) return "usize";
   return underlying;
 }
 

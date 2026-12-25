@@ -6,12 +6,13 @@ import { TextBuffer } from "std/text";
 import { RawForeignContractSet, nativeIdentifierByte } from "../frontend/foreign-contracts.zs";
 import { directoryName, normalizedModulePath } from "../frontend/module-paths.zs";
 import { lowercase } from "./c-availability.zs";
-import { CHeader, collectDeclarations, encodeDeclarations } from "./c-header.zs";
+import { CHeader, appendDeclarations, collectDeclarations } from "./c-header.zs";
 import { collectMacros, readMacros } from "./c-macros.zs";
 import { isSpace, wordEnd } from "./c-spelling.zs";
 import { readClangNodes } from "./clang-nodes.zs";
 import { sha256, stringBytes } from "./content-hash.zs";
 import { compilerHostPlatform } from "./host-platform.zs";
+import { appendObjectiveC, collectObjectiveC } from "./objc-header.zs";
 import { finishProgram, programOutput, startProgram } from "./program-output.zs";
 import { NativeProjectConfig } from "./project-manifest.zs";
 
@@ -85,23 +86,36 @@ function readSdkDirectory(): String {
   return end > 0 ? text.copyBytes(0, end) : "none";
 }
 
-// Whether `header`, found at `resolved` unless only clang finds it, is C
-// rather than C++, Objective-C or Swift. `sdkDirectory` keeps the SDK's path.
-export function isCHeader(in header: String, in resolved: String, inout sdkDirectory: String): boolean {
+export struct HeaderLanguage {
+  cPlusPlus: boolean = false;
+  objectiveC: boolean = false;
+  // The framework the header comes from, or an empty string.
+  framework: String = "";
+}
+
+// The language of `header`, found at `resolved` unless only clang finds it.
+// `sdkDirectory` keeps the SDK's path.
+export function headerLanguage(
+  in header: String,
+  in resolved: String,
+  inout sdkDirectory: String
+): HeaderLanguage {
   const name = lowercase(header);
   if (
     name.endsWith(".hh")
     || name.endsWith(".hpp")
     || name.endsWith(".hxx")
     || name.endsWith(".h++")
-    || name.endsWith("-swift.h")
-  ) return false;
+  ) return HeaderLanguage({ cPlusPlus: true });
   const framework = frameworkPrefix(header);
   if (framework.byteLength > 0 && compilerHostPlatform() == "macos") {
     if (sdkDirectory.byteLength == 0) sdkDirectory = readSdkDirectory();
-    if (fs.exists(`${sdkDirectory}/System/Library/Frameworks/${framework}.framework`)) return false;
+    if (fs.exists(`${sdkDirectory}/System/Library/Frameworks/${framework}.framework`)) {
+      return HeaderLanguage({ objectiveC: true, framework: framework });
+    }
   }
-  return !declaresObjectiveC(resolved);
+  // Swift writes `<Module>-Swift.h` for Objective-C.
+  return HeaderLanguage({ objectiveC: name.endsWith("-swift.h") || declaresObjectiveC(resolved) });
 }
 
 // clang's first error, or its first message.
@@ -203,9 +217,16 @@ function cleanedUpRecords(in contracts: RawForeignContractSet): Array<String> {
 function clangArguments(
   in modulePath: String,
   in included: String,
+  objectiveC: boolean,
   in config: NativeProjectConfig
 ): Array<String> {
-  let arguments = Array<String>("-x", "c");
+  let arguments = Array<String>("-x");
+  if (objectiveC) {
+    arguments.push("objective-c");
+    arguments.push("-fobjc-arc");
+  } else {
+    arguments.push("c");
+  }
   match (in config.platform) {
     some(platform) => match (in config.minimumVersion) {
       some(version) => {
@@ -235,15 +256,31 @@ function clangArguments(
   return arguments;
 }
 
+// Runs clang. On macOS, Objective-C headers need Apple's, which `xcrun` finds
+// even when another clang comes first on PATH.
+function startClang(objectiveC: boolean, in arguments: Array<String>, in errorPath: String): void {
+  const host = compilerHostPlatform();
+  if (!objectiveC || host != "macos") {
+    startProgram("clang", arguments, errorPath, host == "windows");
+    return;
+  }
+  let options = Array<String>("clang");
+  for (const argument of arguments) {
+    options.push(copy argument);
+  }
+  startProgram("xcrun", options, errorPath, false);
+}
+
 // Writes `<outputPath>`, `.deps` and `.meta` for the import of `header` by the
 // module at `modulePath`, in a directory that only this run uses. `resolved` is
 // the header's path, or an empty string when only clang finds it, and
 // `producer` is this compiler's own.
-export function readCHeader(
+export function readClangHeader(
   in modulePath: String,
   in moduleName: String,
   in header: String,
   in resolved: String,
+  in language: HeaderLanguage,
   in config: NativeProjectConfig,
   in contracts: RawForeignContractSet,
   in contractPath: String,
@@ -258,6 +295,7 @@ export function readCHeader(
     moduleName,
     header,
     resolved,
+    language,
     config,
     contracts,
     errorPath,
@@ -279,7 +317,7 @@ export function readCHeader(
   }
   dependencies.append(producer);
   dependencies.appendAscii(0);
-  const keyed = `z-c-header-v1\n${header}\n${contractPath}\n${contractSource}\n${declarations}`;
+  const keyed = `z-c-header-v2\n${header}\n${contractPath}\n${contractSource}\n${declarations}`;
   const keyedBytes = stringBytes(keyed);
   const listed = dependencies.finish();
   try fs.writeText(`${outputPath}.deps`, listed);
@@ -292,28 +330,28 @@ function headerDeclarations(
   in moduleName: String,
   in header: String,
   in resolved: String,
+  in language: HeaderLanguage,
   in config: NativeProjectConfig,
   in contracts: RawForeignContractSet,
   in errorPath: String,
   in rulePath: String
 ): String throws String {
-  const windows = compilerHostPlatform() == "windows";
   const included = resolved.byteLength > 0 ? copy resolved : copy header;
-  let macroArguments = clangArguments(modulePath, included, config);
+  let macroArguments = clangArguments(modulePath, included, language.objectiveC, config);
   const macroOptions = Array<String>("-E", "-dD", "-MD", "-MF", copy rulePath, "-");
   for (const option of macroOptions) {
     macroArguments.push(copy option);
   }
-  startProgram("clang", macroArguments, errorPath, windows);
+  startClang(language.objectiveC, macroArguments, errorPath);
   let macros = readMacros(resolved, header);
   const preprocessed = finishProgram();
   if (preprocessed != 0) throw clangProblem(errorPath, preprocessed);
-  let nodeArguments = clangArguments(modulePath, included, config);
+  let nodeArguments = clangArguments(modulePath, included, language.objectiveC, config);
   const nodeOptions = Array<String>("-Xclang", "-ast-dump=json", "-fsyntax-only", "-");
   for (const option of nodeOptions) {
     nodeArguments.push(copy option);
   }
-  startProgram("clang", nodeArguments, errorPath, windows);
+  startClang(language.objectiveC, nodeArguments, errorPath);
   const read = attempt readClangNodes();
   const parsed = finishProgram();
   if (parsed != 0) throw clangProblem(errorPath, parsed);
@@ -328,7 +366,17 @@ function headerDeclarations(
     moduleName: copy moduleName,
     resources: cleanedUpRecords(contracts),
   });
+  let output = TextBuffer();
   collectDeclarations(inout declared);
-  collectMacros(inout declared, inout macros);
-  return encodeDeclarations(inout declared);
+  if (!language.objectiveC) {
+    collectMacros(inout declared, inout macros);
+    appendDeclarations(inout output, inout declared, "", false);
+  } else {
+    const objects = collectObjectiveC(inout declared);
+    collectMacros(inout declared, inout macros);
+    appendDeclarations(inout output, inout declared, language.framework, true);
+    appendObjectiveC(inout output, inout declared, objects);
+  }
+  output.append("E\n");
+  return output.finish();
 }

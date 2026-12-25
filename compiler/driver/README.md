@@ -138,15 +138,16 @@ incremental compilation: a changed source still reloads and rebuilds the graph.
 The current debug profile uses Clang `-O0`; `--release` uses `-O2 -DNDEBUG`.
 
 For the first function-only scalar/status tier, the driver discovers the same
-optional adjacent or include-directory `.zd` shapes as Stage 0. It reads a C
-header itself: `c-reader.zs` runs `clang` twice, for the macros and for the
-declarations, and `c-header.zs` and `c-macros.zs` write what they find as a
-versioned declaration stream. C++, Objective-C and Swift headers take the
-packaged `z-foreign-adapter` beside its own executable, or the one on `PATH`,
-which writes the same stream. A header is C unless its name ends in `.hpp`,
-`.hh`, `.hxx`, `.h++` or `-Swift.h`, the macOS SDK has a framework with its
-first path component's name, or one of its lines starts with `@interface`,
-`@protocol`, `@class` or `#import`. Header-derived types,
+optional adjacent or include-directory `.zd` shapes as Stage 0. It reads C and
+Objective-C headers itself: `c-reader.zs` runs `clang` twice, for the macros
+and for the declarations, and `c-header.zs`, `c-macros.zs` and `objc-header.zs`
+write what they find as a versioned declaration stream. C++ headers, whose
+names end in `.hpp`, `.hh`, `.hxx` or `.h++`, take the packaged
+`z-foreign-adapter` beside its own executable, or the one on `PATH`, which
+writes the same stream. A header is Objective-C when its name ends in
+`-Swift.h`, the macOS SDK has a framework with its first path component's name,
+or one of its lines starts with `@interface`, `@protocol`, `@class` or
+`#import`; any other is C. Header-derived types,
 constants, records, plain value-ABI functions, and Objective-C declarations
 remain usable without an empty sidecar; when a `.zd` is present the driver
 normalizes its extra facts in Z. The driver supplies only checked callables to

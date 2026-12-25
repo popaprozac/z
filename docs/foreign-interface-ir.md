@@ -205,9 +205,9 @@ not become interchangeable.
 
 The same producer/decoder seam is now exposed across standalone processes.
 Stage 0's internal command and the `z-foreign-adapter` executable share one
-header-addressed producer. The native driver has its own for C headers, in
-[`c-reader.zs`](../compiler/driver/c-reader.zs), which writes the same artifact;
-the rest of this section describes the other languages. The self-emitted native
+header-addressed producer. The native driver has its own for C and Objective-C
+headers, in [`c-reader.zs`](../compiler/driver/c-reader.zs), which writes the
+same artifact; the rest of this section describes C++. The self-emitted native
 driver finds the adjacent `.zd`, prefers an adapter packaged beside its own executable and otherwise
 invokes one from `PATH`, decodes its artifact from the project's
 `.z-cache/foreign` or a machine-wide cache, and performs contract normalization itself without

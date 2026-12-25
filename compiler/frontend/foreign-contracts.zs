@@ -3436,7 +3436,12 @@ function validateValueLifecycleContracts(
 ): void throws String {
   for (const contract of contracts.types) {
     place = ContractPlace({ line: contract.line, column: contract.column });
-    if (!contract.copyable && !contract.movable && !contract.deinitDeclared) continue;
+    if (!contract.copyable && !contract.movable && !contract.deinitDeclared) {
+      if (contract.executorAffinity.byteLength > 0 && contract.share.byteLength == 0 && !declaresForeignType(declarations, contract.name)) {
+        throw `declaration names unknown foreign type "${contract.name}"`;
+      }
+      continue;
+    }
     // A shared handle is a pointer identity; collectSharedHandleTypes checks it.
     if (contract.share.byteLength > 0) continue;
     let record = false;
@@ -4269,6 +4274,16 @@ function foreignTypeContractDeclarationIndex(
   throw `declaration names unknown foreign type "${name}"`;
 }
 
+function declaresForeignType(in declarations: RawForeignModuleDeclarations, in name: String): boolean {
+  for (const object of declarations.objectiveCInterfaces) {
+    if (object.exportName == name) return true;
+  }
+  return match (attempt foreignTypeContractDeclarationIndex(declarations, name)) {
+    success(_) => true;
+    failure(_) => false;
+  };
+}
+
 function nativeForeignFieldIndex(
   in fields: Array<NativeForeignFieldContract>,
   in name: String
@@ -4762,31 +4777,101 @@ function selectorMethodParametersMatch(
   return true;
 }
 
-function validateSelectorMethodTarget(
-  in declarations: RawForeignModuleDeclarations, in contract: RawForeignFunctionContract
+// A contract refines the one method with its name and parameter names. Each
+// block it takes needs a callback contract, and only an object can be borrowed.
+function validateObjCMethodContract(
+  in declarations: RawForeignModuleDeclarations, in contract: RawForeignFunctionContract, inout place: ContractPlace
 ): void throws String {
-  let selectorContract = false;
-  for (const callback of contract.callbacks) {
-    if (callback.target.byteLength > 0) selectorContract = true;
-    match (in callback.selectorSignature) { some(_) => selectorContract = true; none => {} }
-  }
-  if (!selectorContract) return;
   let count: usize = 0;
+  let found: usize = 0;
   for (const object of declarations.objectiveCInterfaces) {
     let index: usize = 0;
     while (index < object.methodCount) {
       const method = view declarations.objectiveCMethods[object.methodStart + index];
-      if (contract.name == `${object.exportName}.${method.baseName}` && selectorMethodParametersMatch(declarations, method, contract)) count = count + 1;
+      if (contract.name == `${object.exportName}.${method.baseName}` && selectorMethodParametersMatch(declarations, method, contract)) {
+        found = object.methodStart + index;
+        count = count + 1;
+      }
       index = index + 1;
     }
   }
-  if (count == 0) throw `declaration does not match an Objective-C method "${contract.name}" with these native parameter names`;
+  if (count == 0) {
+    let names = "";
+    for (const parameter of contract.parameters) {
+      names = names.byteLength == 0 ? copy parameter.name : `${names}, ${parameter.name}`;
+    }
+    throw `declaration does not match an Objective-C method "${contract.name}" with parameters (${names})`;
+  }
   if (count != 1) throw `declaration is ambiguous across Objective-C selectors for "${contract.name}"`;
+  for (const callback of contract.callbacks) {
+    let known = false;
+    for (const parameter of contract.parameters) {
+      if (parameter.name == callback.parameter) known = true;
+    }
+    if (known) continue;
+    place = ContractPlace({ line: callback.line, column: callback.column });
+    throw `callback contract names unknown parameter "${callback.parameter}" on "${contract.name}"`;
+  }
+  const method = view declarations.objectiveCMethods[found];
+  let index: usize = 0;
+  for (const parameter of contract.parameters) {
+    const native = view declarations.objectiveCParameters[method.parameterStart + index];
+    index = index + 1;
+    let refined = false;
+    // normalizedSelectorCallbacks checks a selector and its target.
+    let selector = false;
+    for (const callback of contract.callbacks) {
+      if (callback.target == parameter.name) selector = true;
+      if (callback.parameter != parameter.name) continue;
+      refined = true;
+      const typed = match (in callback.selectorSignature) { some(_) => true; none => false; };
+      if (callback.target.byteLength > 0 || typed) {
+        selector = true;
+      } else if (native.nativeType == "SEL") {
+        place = ContractPlace({ line: callback.line, column: callback.column });
+        throw "a selector callback requires both target <parameter>; and an inline type @thread(main) (...) => ...;";
+      } else {
+        try validateObjCBlockCallback(callback, native, inout place);
+      }
+    }
+    place = ContractPlace({ line: parameter.line, column: parameter.column });
+    if (selector) continue;
+    if (isObjCBlock(native)) {
+      if (!refined) {
+        throw `Objective-C block parameter "${parameter.name}" requires a callback contract, such as \`callback ${parameter.name} { thread any; invoked once; }\``;
+      }
+      // clang's type for a parameter leaves out NS_NOESCAPE.
+      if (parameter.capability != "move") throw `escaping Objective-C block "${parameter.name}" requires move`;
+      continue;
+    }
+    const borrowed = parameter.capability == "in" && selectorCallbackObject(declarations, native.typeName);
+    if (parameter.capability != "value" && !borrowed) {
+      throw `Objective-C parameter "${parameter.name}" cannot use ${parameter.capability} with native type "${native.nativeType}"`;
+    }
+  }
+}
+
+function isObjCBlock(in parameter: RawForeignObjCParameter): boolean {
+  return match (nativeFunctionSignature(parameter.typeName)) { some(_) => true; none => false; };
+}
+
+function validateObjCBlockCallback(
+  in callback: RawForeignCallbackContract, in native: RawForeignObjCParameter, inout place: ContractPlace
+): void throws String {
+  place = ContractPlace({ line: callback.line, column: callback.column });
+  if (!isObjCBlock(native)) throw `callback contract parameter "${callback.parameter}" is not an Objective-C block`;
+  if (callback.context.byteLength > 0 || callback.release.byteLength > 0) {
+    throw `Objective-C block "${callback.parameter}" is ARC-owned and cannot declare context or deinit parameters`;
+  }
+  if (callback.thread.byteLength == 0) {
+    throw `Objective-C block "${callback.parameter}" requires an explicit thread guarantee: \`thread caller;\` or \`thread any;\``;
+  }
 }
 
 function normalizedSelectorCallbacks(
   in declarations: RawForeignModuleDeclarations, in method: RawForeignObjCMethod,
-  in ownerType: String, in contracts: RawForeignContractSet
+  in ownerType: String, in contracts: RawForeignContractSet,
+  inout place: ContractPlace
 ): Array<ModuleObjCSelectorCallbackSignature> throws String {
   let result = Array<ModuleObjCSelectorCallbackSignature>();
   for (const contract of contracts.functions) {
@@ -4796,6 +4881,7 @@ function normalizedSelectorCallbacks(
       let hasSignature = false;
       match (in callback.selectorSignature) { some(_) => hasSignature = true; none => {} }
       if (callback.target.byteLength == 0 && !hasSignature) continue;
+      place = ContractPlace({ line: callback.line, column: callback.column });
       const selectorIndex = try contractParameterIndex(contract.parameters, callback.parameter);
       const selector = view declarations.objectiveCParameters[method.parameterStart + selectorIndex];
       if (selector.nativeType != "SEL") throw `selector callback "${callback.parameter}" requires a native SEL parameter`;
@@ -4851,9 +4937,10 @@ function normalizedObjCMethod(
   in declarations: RawForeignModuleDeclarations,
   in method: RawForeignObjCMethod,
   in ownerType: String,
-  in contracts: RawForeignContractSet
+  in contracts: RawForeignContractSet,
+  inout place: ContractPlace
 ): NativeForeignObjCMethodContract throws String {
-  const selectorCallbacks = try normalizedSelectorCallbacks(declarations, method, ownerType, contracts);
+  const selectorCallbacks = try normalizedSelectorCallbacks(declarations, method, ownerType, contracts, inout place);
   let parameters = Array<NativeForeignObjCParameterContract>();
   // Paired selector evidence is validated at the call, not erased into SEL.
   let representable = method.returnTypeName.byteLength > 0;
@@ -4904,6 +4991,7 @@ function normalizedObjCMethod(
       || contract.parameters.length != method.parameterCount
       || contract.asyncCallback.byteLength == 0
     ) continue;
+    place = ContractPlace({ line: contract.line, column: contract.column });
     let callbackIndex = method.parameterCount;
     let contractParameterIndex: usize = 0;
     while (contractParameterIndex < contract.parameters.length) {
@@ -5079,7 +5167,8 @@ function normalizedObjCMethods(
   methodStart: usize,
   methodCount: usize,
   in ownerType: String,
-  in contracts: RawForeignContractSet
+  in contracts: RawForeignContractSet,
+  inout place: ContractPlace
 ): Array<NativeForeignObjCMethodContract> throws String {
   let methods = Array<NativeForeignObjCMethodContract>();
   let methodIndex: usize = 0;
@@ -5088,7 +5177,8 @@ function normalizedObjCMethods(
       declarations,
       declarations.objectiveCMethods[methodStart + methodIndex],
       ownerType,
-      contracts
+      contracts,
+      inout place
     ));
     methodIndex = methodIndex + 1;
   }
@@ -5190,7 +5280,8 @@ function contractExecutorAffinity(
 
 function normalizedObjCInterfaces(
   in declarations: RawForeignModuleDeclarations,
-  in contracts: RawForeignContractSet
+  in contracts: RawForeignContractSet,
+  inout place: ContractPlace
 ): Array<NativeForeignObjCInterfaceContract> throws String {
   let interfaces = Array<NativeForeignObjCInterfaceContract>();
   for (const declaration of declarations.objectiveCInterfaces) {
@@ -5245,7 +5336,8 @@ function normalizedObjCInterfaces(
         declaration.methodStart,
         declaration.methodCount,
         declaration.exportName,
-        contracts
+        contracts,
+        inout place
       ),
       properties: normalizedObjCProperties(
         declarations,
@@ -5259,7 +5351,8 @@ function normalizedObjCInterfaces(
 
 function normalizedObjCProtocols(
   in declarations: RawForeignModuleDeclarations,
-  in contracts: RawForeignContractSet
+  in contracts: RawForeignContractSet,
+  inout place: ContractPlace
 ): Array<NativeForeignObjCProtocolContract> throws String {
   let protocols = Array<NativeForeignObjCProtocolContract>();
   for (const declaration of declarations.objectiveCProtocols) {
@@ -5304,7 +5397,8 @@ function normalizedObjCProtocols(
         declaration.methodStart,
         declaration.methodCount,
         declaration.exportName,
-        contracts
+        contracts,
+        inout place
       ),
     }));
   }
@@ -5529,7 +5623,7 @@ export function normalizeForeignContractsAt(
   for (const contract of contracts.functions) {
     place = ContractPlace({ line: contract.line, column: contract.column });
     if (rawObjCMethodContractExists(declarations, contract)) {
-      try validateSelectorMethodTarget(declarations, contract);
+      try validateObjCMethodContract(declarations, contract, inout place);
       continue;
     }
     const functionIndex = try findRawFunction(declarations, contract.name);
@@ -6490,11 +6584,13 @@ export function normalizeForeignContractsAt(
   }
   const objectiveCInterfaces = try normalizedObjCInterfaces(
     declarations,
-    contracts
+    contracts,
+    inout place
   );
   const objectiveCProtocols = try normalizedObjCProtocols(
     declarations,
-    contracts
+    contracts,
+    inout place
   );
   let framework = "";
   match (in declarations.framework) {

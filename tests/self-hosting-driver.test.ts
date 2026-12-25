@@ -8683,6 +8683,38 @@ test("builds and caches a foreign-header project through the standalone native d
   assert.equal(foreignExecution.status, 42, foreignExecution.stderr);
 }, 300_000);
 
+// Checks that the compiler reads each header as the TypeScript reader does, and
+// returns the path of the module in `project` that imports them.
+function assertReadersAgree(driver: string, project: string, headers: readonly string[]): string {
+  const source = resolve(project, "main.zs");
+  const program = `${headers.map((header, index) => `import header${index} from "${header}";`).join("\n")}\nfunction main(): i32 { return 0; }\n`;
+  writeFileSync(source, program);
+  // No adapter on PATH or beside the driver could have read these.
+  const result = spawnSync(driver, ["check", source], {
+    encoding: "utf8",
+    env: { ...process.env, Z_CACHE_DIR: "off" },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const foreign = resolve(project, ".z-cache/foreign");
+  // Windows spells a path either way, and only the length is recorded.
+  const spelled = (text: string) => text.replaceAll("\\", "/");
+  const read = new Map(readdirSync(foreign).filter((name) => name.endsWith(".zfdcl")).map((name) => {
+    const text = spelled(readFileSync(resolve(foreign, name), "utf8"));
+    return [/(header\d+)\./.exec(text)?.[1], text];
+  }));
+  assert.equal(read.size, headers.length);
+  for (const declaration of moduleImports(program, source)) {
+    const expected = spelled(resolveForeignFunctionDeclarationStream(declaration, source));
+    const actual = read.get(declaration.moduleName);
+    if (actual === expected) continue;
+    const lines = (actual ?? "").split("\n");
+    const line = expected.split("\n").findIndex((text, index) => text !== lines[index]);
+    assert.fail(`${declaration.header} line ${line + 1}: expected ${expected.split("\n")[line]}, read ${lines[line]}`);
+  }
+  assert.deepEqual(readdirSync(foreign).filter((name) => /^\.staged|\.errors$|\.make$/.test(name)), []);
+  return source;
+}
+
 test("reads C headers as the TypeScript reader does", () => {
   const { directory, driver } = standaloneDriver();
   mkdirSync(resolve(directory, "c-reader-project"));
@@ -8768,32 +8800,7 @@ typedef struct ZAccent { int size; /* é */ int width; } ZAccent;
     "math.h",
     ...(process.platform === "win32" ? [] : ["sys/stat.h", "pthread.h"]),
   ];
-  const source = resolve(project, "main.zs");
-  const program = `${headers.map((header, index) => `import header${index} from "${header}";`).join("\n")}\nfunction main(): i32 { return 0; }\n`;
-  writeFileSync(source, program);
-  // No adapter on PATH or beside the driver could have read these.
-  const result = spawnSync(driver, ["check", source], {
-    encoding: "utf8",
-    env: { ...process.env, Z_CACHE_DIR: "off" },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const foreign = resolve(project, ".z-cache/foreign");
-  // Windows spells a path either way, and only the length is recorded.
-  const spelled = (text: string) => text.replaceAll("\\", "/");
-  const read = new Map(readdirSync(foreign).filter((name) => name.endsWith(".zfdcl")).map((name) => {
-    const text = spelled(readFileSync(resolve(foreign, name), "utf8"));
-    return [/(header\d+)\./.exec(text)?.[1], text];
-  }));
-  assert.equal(read.size, headers.length);
-  for (const declaration of moduleImports(program, source)) {
-    const expected = spelled(resolveForeignFunctionDeclarationStream(declaration, source));
-    const actual = read.get(declaration.moduleName);
-    if (actual === expected) continue;
-    const lines = (actual ?? "").split("\n");
-    const line = expected.split("\n").findIndex((text, index) => text !== lines[index]);
-    assert.fail(`${declaration.header} line ${line + 1}: expected ${expected.split("\n")[line]}, read ${lines[line]}`);
-  }
-  assert.deepEqual(readdirSync(foreign).filter((name) => /^\.staged|\.errors$|\.make$/.test(name)), []);
+  const source = assertReadersAgree(driver, project, headers);
 
   // The driver doesn't open such a path on Windows yet.
   const accent = process.platform === "win32" ? "e" : "é";
@@ -8820,8 +8827,109 @@ int z_use(Naïve *value, Größe size, enum Café which, int (*visité)(Naïve *
   assert.match(broken.stderr, /could not import header "\.\/missing\.h": .*missing\.h:1:14: error: expected parameter declarator/);
 }, 300_000);
 
+test("reads Objective-C headers as the TypeScript reader does", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  mkdirSync(resolve(directory, "objc-reader-project"));
+  const project = realpathSync(resolve(directory, "objc-reader-project"));
+  writeFileSync(resolve(project, "dock.h"), `#import <Foundation/Foundation.h>
+/* “quoted”, before every offset that follows */
+@class ZDock, ZElsewhere;
+extern NSString * const ZDockName;
+extern NSErrorDomain const ZDockDomain;
+typedef void (^ZDockVisit)(ZDock *_Nonnull dock, NSInteger index);
+typedef NS_ENUM(NSInteger, ZDockEdge) { ZDockEdgeLeft = 1, ZDockEdgeRight };
+typedef struct ZDockSize { double width; id owner; } ZDockSize;
+
+@protocol ZDockBase
+- (void)base:(int)value;
+@end
+@protocol ZDockDelegate <NSObject, ZDockBase>
+- (void)dock:(ZDock *_Nonnull)dock movedTo:(ZDockEdge)edge;
+@property (nonatomic, readonly) int required;
+@optional
+- (BOOL)dockShouldMove:(ZDock *_Nonnull)dock API_AVAILABLE(macos(11.0));
+@property (nonatomic) int optional;
+@required
+- (nullable id<NSCopying>)keyForDock:(nonnull ZDock *)dock;
+@end
+
+NS_ASSUME_NONNULL_BEGIN
+API_AVAILABLE(macos(10.15), ios(13.0)) NS_SWIFT_UI_ACTOR
+@interface ZDock<Item : id<NSCopying>> : NSObject <ZDockDelegate, NSCoding>
+@property (nonatomic, weak, nullable) id<ZDockDelegate> delegate;
+@property (nonatomic, copy, getter=isTitled, setter=changeTitle:) NSString *title;
+@property (class, nonatomic, readonly, strong) ZDock *shared;
+@property (nonatomic, assign) ZDockEdge edge API_DEPRECATED("use “side”", macos(10.15, 12.0));
+@property (nonatomic, unsafe_unretained, nullable) Item item;
+@property (null_resettable, copy) NSArray<NSString *> *names;
+@property (nonatomic, copy, nullable) void (^changed)(int, NSString *_Nullable);
+- (instancetype)initWithTitle:(NSString *)title edge:(ZDockEdge)edge NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
++ (nullable instancetype)dockNamed:(NSString *)name error:(NSError **)error;
+- (void)visit:(void (NS_NOESCAPE ^)(ZDock *dock, BOOL last))block;
+- (void)scan:(void (NS_NOESCAPE ^)(ZDock *dock, BOOL *stop))block;
+- (void)visitAll:(ZDockVisit)visit then:(void (^_Nullable)(void))done;
+- (void)load:(void (^)(NSDictionary<NSString *, id> *_Nullable values, NSError *_Nullable error))completion;
+- (void)fetch:(void (^)(NSString *_Nullable value, NSError *_Nullable error))completion;
+- (void)setTarget:(nullable id)target action:(nullable SEL)action;
+- (void)take:(NS_RELEASES_ARGUMENT id)object;
+- (void)log:(NSString *)format, ... NS_FORMAT_FUNCTION(1, 2);
+- (void)close NS_REQUIRES_SUPER;
+- (Class)itemClass;
+- (ZDockSize)sizeFor:(const char *)name into:(ZDockSize *)size;
+- (void)later:(int)value API_AVAILABLE(macos(11.0)) NS_SWIFT_NAME(later(_:));
+@end
+NS_ASSUME_NONNULL_END
+
+@interface ZDock (Extra) <NSCopying>
+- (void)extra;
+@property (readonly) unsigned long long total;
+@end
+__attribute__((objc_subclassing_restricted))
+@interface ZFinalDock : ZDock
+- (void)fold __attribute__((objc_direct));
+@end
+`);
+  assertReadersAgree(driver, project, [
+    "./dock.h",
+    ...["objc-blocks.h", "objc-selector.h", "objc-subclass.h", "executor-affinity.h"].map(
+      (name) => resolve(projectRoot, "tests/fixtures", name),
+    ),
+    "Foundation/Foundation.h",
+    "CoreText/CoreText.h",
+  ]);
+
+  // A contract that disagrees with its class is reported where it's written.
+  const contractSource = resolve(project, "contract.zs");
+  writeFileSync(contractSource, 'import dock from "./dock.h";\nfunction main(): i32 { return 0; }\n');
+  const once = "callback done { thread any; invoked once; }";
+  for (const [contract, message] of [
+    ["export function ZDock.visit(move block: _): _ { callback block { thread caller; invoked repeatedly; } }", null],
+    ["export function ZDock.setTarget(in target: _, action: _): _;", null],
+    ["@thread(main) export type ZDock;", null],
+    ["export function ZDock.visit(move handler: _): _;",
+      /dock\.h\.zd:2:17: error: declaration does not match an Objective-C method "ZDock\.visit" with parameters \(handler\)/],
+    ["export function ZDock.visit(move block: _): _;", /2:34: error: Objective-C block parameter "block" requires a callback contract/],
+    ["export function ZDock.visit(move block: _): _ { callback block { invoked repeatedly; } }",
+      /2:58: error: Objective-C block "block" requires an explicit thread guarantee/],
+    ["export function ZDock.visitAll(visit: _, done: _): _ { callback visit { thread any; invoked repeatedly; } }",
+      /2:32: error: escaping Objective-C block "visit" requires move/],
+    ["export function ZDock.fetch(move completion: _): _ { callback completion { thread any; invoked once; } async completion; }",
+      /2:17: error: an async Objective-C projection currently supports zero or one callback value, found 2/],
+    [`export function ZDock.later(value: _): _ { ${once} }`, /2:53: error: callback contract names unknown parameter "done" on "ZDock\.later"/],
+    ["export function ZDock.later(move value: _): _;", /2:34: error: Objective-C parameter "value" cannot use move with native type "int"/],
+    ["@thread(main) export type ZDocks;", /2:27: error: declaration names unknown foreign type "ZDocks"/],
+  ] as const) {
+    writeFileSync(resolve(project, "dock.h.zd"), `declare module "dock.h" {\n${contract}\n}\n`);
+    const checked = spawnSync(driver, ["check", contractSource], { encoding: "utf8" });
+    if (message === null) assert.equal(checked.status, 0, checked.stderr);
+    else assert.match(checked.stderr, message);
+  }
+}, 300_000);
+
 // The next tests count how often a header is read by counting runs of the
-// adapter, so their headers are C++: the compiler reads C headers itself.
+// adapter, so their headers are C++: the compiler reads the others itself.
 test("reuses a foreign-header contract across runs until a recorded input changes", () => {
   const { directory, driver } = standaloneDriver();
   // A driver of its own, so the adapter beside it is this test's wrapper,
