@@ -4317,7 +4317,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   const traitInstanceBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-trait-instanceof/main.zs"),
     traitInstanceProgram], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(traitInstanceBuild.status, 0, traitInstanceBuild.stderr);
-  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false\nloops 12\n13\n";
+  const traitInstanceExpected = "in place 2 16 note\n17 false false\nmoved/3\nline back bound\nguarded true\ncopies 8 4 4\n8 line\nsecond second second\n41 10 false false\nloops 12\n13\n";
   const sanitizedTraitInstance = resolve(directory, "trait-instanceof-sanitized");
   const sanitizedTraitInstanceBuild = spawnSync("clang", [
     "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",

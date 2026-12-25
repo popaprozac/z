@@ -5902,6 +5902,39 @@ function applyConditionNarrowing(
   }
 }
 
+function requireInstanceTypeArguments(
+  in module: ParsedModule, in symbol: ModuleSymbol, in tree: ExpressionTree, targetIndex: usize
+): void throws ModuleResolveError {
+  const target = typeExpressionName(tree, targetIndex);
+  const generic = match (in symbol.typeSignature) {
+    some(signature) => signature.typeParameters.length > 0;
+    none => false;
+  };
+  const spellsArguments = match (genericTypeShape(target)) {
+    some(_) => true;
+    none => false;
+  };
+  if (generic && !spellsArguments) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `instanceof needs the type arguments of ${target}, as in ${target}<...>`,
+      tree.nodes[targetIndex].line, tree.nodes[targetIndex].column);
+  }
+}
+
+// An instance that only `instanceof` names still needs its type: lowering
+// finds the instances a program uses among these records.
+function recordInstanceTarget(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in tree: ExpressionTree, targetIndex: usize,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  const target = typeExpressionName(tree, targetIndex);
+  const expanded = transparentTypeName(modules, moduleIndex, target);
+  match (genericTypeShape(expanded)) {
+    some(_) => recordExpressionResolution(modules, moduleIndex, tree, targetIndex, expanded, inout evidence);
+    none => {}
+  }
+}
+
 // `value instanceof T` on a Z trait value: the value is in storage, and `T` is
 // a struct or class that lists the trait, type arguments included, so the
 // check can be true.
@@ -5935,18 +5968,7 @@ function requireTraitInstanceTarget(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `instanceof on a ${traitDisplay} value expects a struct or class that implements ${traitDisplay}`, line, column);
   }
-  const generic = match (in symbol.typeSignature) {
-    some(signature) => signature.typeParameters.length > 0;
-    none => false;
-  };
-  const spellsArguments = match (genericTypeShape(target)) {
-    some(_) => true;
-    none => false;
-  };
-  if (generic && !spellsArguments) {
-    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-      `instanceof needs the type arguments of ${target}, as in ${target}<...>`, line, column);
-  }
+  try requireInstanceTypeArguments(module, symbol, tree, targetIndex);
   const targetDisplay = sourceTypeDisplayName(modules, moduleIndex, target);
   const widening = implementorTraitWidening(modules, moduleIndex, traitType, target);
   if (widening == "affinity") {
@@ -12658,6 +12680,7 @@ function inferExpressionNodeKind(
       }
       if (left.byteLength > 0 && typeIsZTrait(modules, moduleIndex, left)) {
         try requireTraitInstanceTarget(module, modules, moduleIndex, tree, children[0], children[1], left);
+        recordInstanceTarget(modules, moduleIndex, tree, children[1], inout evidence);
         recordExpressionResolution(modules, moduleIndex, tree, children[0], left, inout evidence);
         recordExpressionResolution(modules, moduleIndex, tree, index, "boolean", inout evidence);
         return "boolean";
