@@ -74,11 +74,15 @@ async function main(): i32 {
   const { sender, receiver } = Channel<TaskScope>.bounded(1);
   const worker = thread.spawn(async move (): i32 => await hand(move sender));
   let counts = Counts({ runs: 0, parked: 0, cancelled: 0 });
+  let handed = 0;
   match (await receiver.receive()) {
-    some(tasks) => counts = race(tasks);
+    some(tasks) => {
+      counts = race(tasks);
+      // Letting go of the scope here would cancel what has not run yet.
+      handed = await worker;
+    }
     none => {}
   }
-  const handed = await worker;
   const settled = tally(0, 0) == counts.runs && counts.cancelled == counts.parked
     && tally(2, 0) == tally(1, 0) && tally(1, 0) <= counts.parked;
   console.log(`handed ${handed}, every accepted operation ran or unwound ${settled}`);
