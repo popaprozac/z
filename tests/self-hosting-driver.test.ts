@@ -5602,6 +5602,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "first second third true", "40 60", "returned false", "plain secure", "true false false",
         "40 -1", "35 true", "21", "row 30 true true", "false true", "4 4 18", "",
       ].join("\n")],
+      // A class that extends its type parameter, used from three files: each
+      // instance is one Objective-C class with its own overrides and storage.
+      ["tests/fixtures/native-objc-generic-subclasses/main.zs", [
+        "2 1 true", "password:1", "press typed true false", "3 4 6 8", "-2", "7",
+        "true false true", "true 1", "true true false", "true true false", "password:1", "28", "4",
+        "false true", "gone 9", "",
+      ].join("\n")],
       // Generics over an imported type, used from two files: the instance was
       // named by the importing file, so one type became two and clang refused.
       ["tests/fixtures/native-imported-type-arguments/main.zs", "1 1 5\n2 6 7 4\n3\n8\n1 9\n"],
@@ -5922,6 +5929,29 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         + "  constructor(frame: AppKit.NSRect) { super.initWithFrame(frame); this.count = 0; }\n"
         + "  function reset(in other: Late): void { other.count = 0; }\n}",
         'cannot mutate storage through immutable binding "other"'],
+      // A class that extends its type parameter: the bound says what every
+      // superclass has, and each instance is a class of its own.
+      ["@thread(main)\nclass T<Base> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}",
+        "error[Z0814]: `extends Base` needs an Objective-C class as the bound of Base"],
+      ["@thread(main)\nclass T<Base: AppKit.NSControl> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(): void { const t = new T<AppKit.NSView>(); }",
+        'AppKit.NSView does not satisfy AppKit.NSControl for Base in "T"'],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n  function go(): void { this.setStringValue(\"a\"); }\n}",
+        "type T<Base> has no method setStringValue"],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n  override function hide(value: boolean): void as \"setHiddn:\" {}\n}",
+        'error[Z0814]: no inherited Objective-C instance selector "setHiddn:"'],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(): void { const t: T<AppKit.NSView> = new T<AppKit.NSButton>(); }",
+        "expected T<AppKit.NSView>, found T<AppKit.NSButton>"],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nclass Card extends AppKit.NSView { constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); } }\n@thread(main)\nfunction use(): void { const t = new T<Card>(); }",
+        "ordinary Z inheritance is not supported"],
+      ["@thread(main)\nclass T<Base: AppKit.NSView> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(in view: AppKit.NSView): boolean { return view instanceof T; }",
+        "instanceof needs the type arguments of T, as in T<...>"],
+      ["@thread(main)\nclass T<Base: AppKit.NSControl> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
+        + "\n@thread(main)\nfunction use(in view: AppKit.NSView): boolean { return view instanceof T<AppKit.NSBox>; }",
+        'AppKit.NSBox does not satisfy AppKit.NSControl for Base in "T"'],
     ] as const) {
       writeFileSync(classBound, 'import AppKit from "AppKit/AppKit.h";\nimport { thread } from "std/thread";\n'
         + `${members}\nfunction main(): i32 { return 0; }\n`);

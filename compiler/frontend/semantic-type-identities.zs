@@ -24,6 +24,7 @@ import {
   ModuleSymbolKind,
   ModuleTypeParameterConstraint,
   ResolvedModule,
+  ModuleTypeSignature,
 } from "./semantic-model.zs";
 
 export struct ModuleSymbolLocation {
@@ -1289,6 +1290,77 @@ export function typeSatisfiesTrait(
   };
 }
 
+// The type argument a generic Z class extends, as `Base` in the type
+// `Tracked<Base>` of a class that `extends Base`; "" for any other type.
+function superclassArgument(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in signature: ModuleTypeSignature, in typeName: String
+): String {
+  let parameter: usize = 0;
+  while (parameter < signature.typeParameters.length) {
+    if (signature.typeParameters[parameter] == signature.foreignObjCSuperName) {
+      const target = transparentTypeName(modules, moduleIndex, typeName);
+      return match (genericTypeShape(target)) {
+        some(generic) => parameter < generic.arguments.length ? copy generic.arguments[parameter] : "";
+        none => "";
+      };
+    }
+    parameter = parameter + 1;
+  }
+  return "";
+}
+
+// Whether `typeName` is a generic Z class that extends the type parameter
+// `parameter`: in a generic body, `Tracked<Base>` is a `Base`.
+export function extendsTypeParameter(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String, in parameter: String
+): boolean {
+  return match (typeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => {
+        if (signature.foreignKind != "objcSubclass") return false;
+        const argument = superclassArgument(modules, moduleIndex, signature, typeName);
+        select argument == parameter;
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
+// The superclass of the Objective-C class `typeName`, declared at `location`,
+// as `moduleIndex` spells it; "" for a root class. A generic Z class extends
+// the class its type argument names. Where that is a type parameter too, or
+// the declaration is checked without arguments, its bound stands in.
+export function objectiveCSuperclass(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String,
+  in location: ModuleSymbolLocation
+): String {
+  return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+    some(signature) => {
+      let superclass = rebaseTypeName(modules, location.moduleIndex, moduleIndex, signature.foreignObjCSuperName);
+      for (const constraint of signature.typeParameterConstraints) {
+        if (constraint.parameter != signature.foreignObjCSuperName) continue;
+        const bound = rebaseTypeName(modules, location.moduleIndex, moduleIndex, constraint.traitName);
+        if (!objectiveCClassExtends(modules, moduleIndex, bound, bound)) continue;
+        superclass = copy bound;
+        break;
+      }
+      const named = superclassArgument(modules, moduleIndex, signature, typeName);
+      if (named.byteLength > 0) {
+        const argument = transparentTypeName(modules, moduleIndex, named);
+        match (typeSymbolLocation(modules, moduleIndex, argument)) {
+          some(_) => superclass = copy argument;
+          none => {}
+        }
+      }
+      select superclass;
+    }
+    none => "";
+  };
+}
+
 // Whether `actual` is the imported Objective-C class `expected`, or a class,
 // imported or written in Z, that descends from it.
 export function objectiveCClassExtends(
@@ -1313,7 +1385,7 @@ export function objectiveCClassExtends(
       some(signature) => {
         if (signature.foreignKind != "objcInterface" && signature.foreignKind != "objcSubclass") return false;
         if (equivalentTypes(modules, moduleIndex, expected, current)) return true;
-        current = rebaseTypeName(modules, location.moduleIndex, moduleIndex, signature.foreignObjCSuperName);
+        current = objectiveCSuperclass(modules, moduleIndex, current, location);
       }
       none => return false;
     }

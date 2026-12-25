@@ -3,7 +3,7 @@ import {
   ModuleObjCAvailabilitySignature, ModuleResolveError, ModuleResolveErrorKind,
   ResolvedModule, codedModuleResolutionError,
 } from "./semantic-model.zs";
-import { rebaseTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
+import { objectiveCSuperclass, typeSymbolLocation } from "./semantic-type-identities.zs";
 
 function platformName(in name: String): String {
   if (name == "darwin" || name == "macosx") return "macos";
@@ -98,7 +98,7 @@ export function requireNativeReferenceAvailability(
     match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
       some(signature) => {
         try requireNativeAvailability(module, signature.foreignObjCAvailability, current, line, column);
-        current = rebaseTypeName(modules, location.moduleIndex, moduleIndex, signature.foreignObjCSuperName);
+        current = objectiveCSuperclass(modules, moduleIndex, current, location);
       }
       none => return;
     }

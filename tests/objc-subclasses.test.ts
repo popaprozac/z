@@ -135,7 +135,7 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
     const cases: [string, string, RegExp][] = [
       ["ordinary base", nativeBaseline.replace("native.ZWireBase", "Parent").replace("@thread(main)\nclass Counter", "class Parent {}\n@thread(main)\nclass Counter"), /imported Objective-C class/],
       ["struct", nativeBaseline.replace("class Counter", "struct Counter"), /native Objective-C class declaration/],
-      ["generic", nativeBaseline.replace("class Counter", "class Counter<T>"), /generic native subclasses/],
+      ["unbounded superclass", nativeBaseline.replace("class Counter", "class Counter<T>").replace("extends native.ZWireBase", "extends T"), /needs an Objective-C class as the bound of T/],
       ["affinity", nativeBaseline.replace("@thread(main)\nclass Counter", "class Counter"), /must be marked `@thread\(main\)`/],
       ["state", nativeBaseline.replace("constructor(value", "stored: i32; constructor(value"), /must be private/],
       ["dying receiver", nativeBaseline.replace("constructor(value", "deinit { const alias = this; } constructor(value"), /dying receiver/],

@@ -4257,6 +4257,19 @@ function hide<V: AppKit.NSView>(view: V): V {
 hide(closeButton).setTitle("Close");   // the result is still an NSButton
 ```
 
+A class can extend such a type parameter, which gives several Objective-C
+classes one subclass body. Each instance is an Objective-C class of its own:
+
+```z
+@thread(main)
+class Tracked<Base: AppKit.NSWindow> extends Base { ... }
+
+const main = new Tracked<AppKit.NSWindow>(frame);
+const hud = new Tracked<AppKit.NSPanel>(frame);
+```
+
+See [One body for several superclasses](objc-subclass-design.md#one-body-for-several-superclasses).
+
 Traits may also be generic. `trait Source<T>` describes a family of nominal
 contracts, and `implements Source<i32>` is checked against that concrete
 specialization. A constraint may name the same specialization:

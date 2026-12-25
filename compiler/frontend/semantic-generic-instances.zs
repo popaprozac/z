@@ -4,6 +4,7 @@
 // real types, as DESIGN.md's monomorphize-before-checking model asks.
 import { TextBuffer } from "std/text";
 import {
+  AggregateDeclaration,
   ConstructorDeclaration,
   DeinitDeclaration,
   ExpressionKind,
@@ -212,3 +213,45 @@ export function substituteDeinitDeclaration(
   return substituted;
 }
 
+// `aggregate` as the instance with `arguments` for `parameters`. It keeps the
+// declaration's name; `Box<String>` is only how its type is spelled.
+export function substituteAggregateDeclaration(
+  in aggregate: AggregateDeclaration,
+  in parameters: Array<String>,
+  in arguments: Array<String>
+): AggregateDeclaration {
+  let substituted = copy aggregate;
+  substituted.typeParameters = Array<TypeParameter>();
+  match (in aggregate.nativeBase) {
+    some(base) => substituted.nativeBase = Option.some(substituteTypeReference(base, parameters, arguments));
+    none => {}
+  }
+  let index: usize = 0;
+  while (index < aggregate.implementedTraits.length) {
+    substituted.implementedTraits[index] = substituteTypeReference(
+      aggregate.implementedTraits[index], parameters, arguments);
+    index = index + 1;
+  }
+  index = 0;
+  while (index < aggregate.fields.length) {
+    substituted.fields[index].type = substituteTypeReference(aggregate.fields[index].type, parameters, arguments);
+    index = index + 1;
+  }
+  index = 0;
+  while (index < aggregate.constructors.length) {
+    substituted.constructors[index] = substituteConstructorDeclaration(
+      aggregate.constructors[index], parameters, arguments);
+    index = index + 1;
+  }
+  index = 0;
+  while (index < aggregate.methods.length) {
+    substituted.methods[index] = substituteFunctionDeclaration(aggregate.methods[index], parameters, arguments);
+    index = index + 1;
+  }
+  match (in aggregate.deinitializer) {
+    some(deinitializer) => substituted.deinitializer = Option.some(
+      substituteDeinitDeclaration(deinitializer, parameters, arguments));
+    none => {}
+  }
+  return substituted;
+}
