@@ -42,6 +42,12 @@ struct Fixed<T> implements Source<T> {
   function next(inout this): T { return this.value; }
 }
 
+// Only an `instanceof` names an instance of this one.
+struct Echo<T> implements Source<i32> {
+  value: T;
+  function next(inout this): i32 { return 0; }
+}
+
 function width(in note: Note): i32 { return note.count * 2; }
 function takeNote(note: Note): String { return `${note.text}/${note.count}`; }
 function keepBadge(badge: Badge): String { return copy badge.label; }
@@ -135,7 +141,7 @@ function generic(): void {
   const counterFixed = counter instanceof Fixed<i32>;
   const first = counter.next();
   const second = fixed.next();
-  console.log(`${first} ${second} ${counterFixed}`);
+  console.log(`${first} ${second} ${counterFixed} ${counter instanceof Echo<String>}`);
 }
 
 // A negated check that continues or breaks keeps its proof for the rest of

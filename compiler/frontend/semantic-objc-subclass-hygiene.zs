@@ -1,6 +1,7 @@
 import { FunctionDeclaration } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import { ModuleResolveError, ModuleResolveErrorKind, ResolvedModule, codedModuleResolutionError } from "./semantic-model.zs";
+import { stringStartsWith } from "./semantic-type-shapes.zs";
 import { Set } from "std/collections";
 
 function identifierStart(byte: u8): boolean {
@@ -9,16 +10,24 @@ function identifierStart(byte: u8): boolean {
 
 // Match generated identities, not a reserved prefix: Z_OK and other legitimate
 // native names remain available. This is ABI hygiene, not a raw-code sandbox.
+// A generic subclass's instances share a prefix that only they use.
 function checkRawFunction(
-  in module: ParsedModule, in declaration: FunctionDeclaration, in names: Set<String>
+  in module: ParsedModule, in declaration: FunctionDeclaration, in names: Set<String>, in instancePrefixes: Array<String>
 ): void throws ModuleResolveError {
   if (declaration.rawLanguage.byteLength > 0) {
-    try checkRawSource(module, declaration.rawSource, declaration.rawLine, declaration.rawColumn, names);
+    try checkRawSource(module, declaration.rawSource, declaration.rawLine, declaration.rawColumn, names, instancePrefixes);
   }
 }
 
+function compilerOwned(in name: String, in names: Set<String>, in instancePrefixes: Array<String>): boolean {
+  if (names.has(name)) return true;
+  for (const prefix of instancePrefixes) { if (stringStartsWith(name, prefix)) return true; }
+  return false;
+}
+
 function checkRawSource(
-  in module: ParsedModule, in source: String, firstLine: usize, firstColumn: usize, in names: Set<String>
+  in module: ParsedModule, in source: String, firstLine: usize, firstColumn: usize, in names: Set<String>,
+  in instancePrefixes: Array<String>
 ): void throws ModuleResolveError {
   let offset: usize = 0;
   let line = firstLine;
@@ -49,7 +58,7 @@ function checkRawSource(
         end = end + 1;
       }
       const name = source.copyBytes(offset, end);
-      if (names.has(name)) throw codedModuleResolutionError(
+      if (compilerOwned(name, names, instancePrefixes)) throw codedModuleResolutionError(
         ModuleResolveErrorKind.typeMismatch, "Z0820", module.path,
         `raw native source cannot reference compiler-owned symbol "${name}"`,
         line, column, end - offset
@@ -67,6 +76,17 @@ export function validateNativeObjCSubclassRawAccess(
   in parsed: Array<ParsedModule>, in modules: Array<ResolvedModule>
 ): void throws ModuleResolveError {
   let names = Set<String>();
+  let instancePrefixes = Array<String>();
+  let moduleIndex: usize = 0;
+  for (const module of parsed) {
+    for (const aggregate of module.program.aggregates) {
+      match (in aggregate.nativeBase) { some(_) => {} none => continue; }
+      if (aggregate.typeParameters.length == 0) continue;
+      instancePrefixes.push(`ZNative_${moduleIndex}_${aggregate.name}__`);
+      for (const field of aggregate.fields) { names.add(`_z_native_field_${field.name}`); }
+    }
+    moduleIndex = moduleIndex + 1;
+  }
   for (const module of modules) {
     for (const plan of module.semanticEvidence.objectiveCSubclasses) {
       names.add(copy plan.nativeName);
@@ -74,7 +94,7 @@ export function validateNativeObjCSubclassRawAccess(
       for (const field of plan.fields) { names.add(`_z_native_field_${field.name}`); }
     }
   }
-  if (names.length == 0) return;
+  if (names.length == 0 && instancePrefixes.length == 0) return;
   names.add("_z_native_subclass_ready");
   names.add("_z_native_subclass_access");
   names.add("_z_native_subclass_access_guard");
@@ -89,11 +109,11 @@ export function validateNativeObjCSubclassRawAccess(
   names.add("_z_native_subclass_loan");
   for (const module of parsed) {
     for (const declaration of module.program.functions) {
-      try checkRawFunction(module, declaration, names);
+      try checkRawFunction(module, declaration, names, instancePrefixes);
     }
     for (const aggregate of module.program.aggregates) {
       for (const declaration of aggregate.methods) {
-        try checkRawFunction(module, declaration, names);
+        try checkRawFunction(module, declaration, names, instancePrefixes);
       }
     }
   }

@@ -17,6 +17,7 @@ import {
   StatementKind,
   TraitDeclaration,
   TypeParameter,
+  TypeNameReference,
   TypeReference,
 } from "./parser.zs";
 import {
@@ -813,6 +814,17 @@ function validateExpressionTypes(
             type,
             allowInferredGeneric
           );
+        }
+        // The parser keeps only the arguments of `instanceof Box<i32>` as
+        // types; the whole type has bounds to meet too.
+        if (tree.nodes[nodeIndex].value == "instanceof" && tree.nodes[nodeIndex].children.length == 2) {
+          const target = view tree.nodes[tree.nodes[nodeIndex].children[1]];
+          if (target.typeReferences.length > 0) {
+            try validateTypeReference(module, modules, moduleIndex, typeBindings, TypeReference({
+              name: copy target.value, references: Array<TypeNameReference>(), offset: target.offset,
+              line: target.line, column: target.column,
+            }));
+          }
         }
         nodeIndex = nodeIndex + 1;
       }
