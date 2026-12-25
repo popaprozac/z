@@ -8748,7 +8748,7 @@ int z_since_marked(int value) API_AVAILABLE(macos(10.10), ios(8.0)) Z_MARKED(2);
 `);
   // Not UTF-8: a Latin-1 copyright sign, and half a character.
   writeFileSync(resolve(project, "old.h"), Buffer.from(
-    '#define Z_NOTICE "\xa9 1995"\n#define Z_HALF "\xe2\x82"\n#define Z_AFTER 4\n'
+    '#define Z_NOTICE "\xa9 1995"\n#define Z_HALF "\xe2\x82"\n#define Z_AFTER 4\ntypedef struct ZOld { int size; } ZOld;\n'
       + '/* \xa9 */ int z_after(int count) __attribute__((deprecated("\xa9")));\n',
     "latin1",
   ));
@@ -8756,6 +8756,7 @@ int z_since_marked(int value) API_AVAILABLE(macos(10.10), ios(8.0)) Z_MARKED(2);
 int z_café(void) __attribute__((deprecated("usé")));
 #define Z_EURO /* € */ 4
 #define Z_EUROS (4 € 4)
+typedef struct ZAccent { int size; /* é */ int width; } ZAccent;
 `);
   const headers = [
     "./forms.h",
