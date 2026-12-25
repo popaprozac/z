@@ -48,23 +48,40 @@ function baseName(in path: String): String {
   return path.copyBytes(start, path.byteLength);
 }
 
+function isOctal(byte: u8): boolean {
+  return byte >= 48 && byte <= 55;
+}
+
 // The file in a line such as `# 12 "/usr/include/stdio.h" 1`, or an empty
 // string for one of clang's own sections.
 function markedFile(in line: String, start: usize): String {
   if (start == line.byteLength || line.byteAt(start) != 34) return "";
-  let file = TextBuffer();
+  let bytes = Array<u8>();
   let index = start + 1;
-  let from_ = index;
   while (index < line.byteLength && line.byteAt(index) != 34) {
-    if (line.byteAt(index) == 92) {
-      file.appendBytes(line, from_, index);
-      index = index + 1;
-      from_ = index;
-    }
+    let byte = line.byteAt(index);
     index = index + 1;
+    if (byte == 92 && index < line.byteLength) {
+      byte = line.byteAt(index);
+      index = index + 1;
+      // clang writes each byte outside ASCII as three octal digits.
+      if (
+        byte >= 48
+        && byte <= 51
+        && index + 1 < line.byteLength
+        && isOctal(line.byteAt(index))
+        && isOctal(line.byteAt(index + 1))
+      ) {
+        byte = (byte - 48) * 64 + (line.byteAt(index) - 48) * 8 + (line.byteAt(index + 1) - 48);
+        index = index + 2;
+      }
+    }
+    bytes.push(byte);
   }
-  file.appendBytes(line, from_, index);
-  const path = file.finish();
+  const path = match (attempt String.fromBytes(bytes)) {
+    success(text) => text;
+    failure(_) => "";
+  };
   if (path.byteLength == 0 || path.byteAt(0) == 60) return "";
   return normalizedModulePath(path);
 }

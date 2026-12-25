@@ -8685,11 +8685,9 @@ test("builds and caches a foreign-header project through the standalone native d
 
 test("reads C headers as the TypeScript reader does", () => {
   const { directory, driver } = standaloneDriver();
-  // The driver doesn't open such a path on Windows yet.
-  const folder = resolve(directory, process.platform === "win32" ? "c-reader-project" : "c-reader-projet-é");
-  mkdirSync(folder);
+  mkdirSync(resolve(directory, "c-reader-project"));
   // The driver records real paths, and the temporary directory is a link.
-  const project = realpathSync(folder);
+  const project = realpathSync(resolve(directory, "c-reader-project"));
   writeFileSync(resolve(project, "included.h"), "typedef unsigned int z_flags;\n#define Z_FROM_INCLUDE 9\n");
   writeFileSync(resolve(project, "forms.h"), `#include "included.h"
 #include <stddef.h>
@@ -8797,13 +8795,19 @@ typedef struct ZAccent { int size; /* é */ int width; } ZAccent;
   }
   assert.deepEqual(readdirSync(foreign).filter((name) => /^\.staged|\.errors$|\.make$/.test(name)), []);
 
-  writeFileSync(resolve(project, "types.h"), `typedef struct Naïve { int size; } Naïve;
+  // The driver doesn't open such a path on Windows yet.
+  const accent = process.platform === "win32" ? "e" : "é";
+  const accentedProject = resolve(directory, `c-reader-projet-${accent}`);
+  mkdirSync(accentedProject);
+  const accentedSource = resolve(accentedProject, "main.zs");
+  writeFileSync(resolve(accentedProject, `caf${accent}.h`), `typedef struct Naïve { int size; } Naïve;
 typedef unsigned Größe;
 enum Café { Z_UN = 1 };
+#define Z_DEUX 2
 int z_use(Naïve *value, Größe size, enum Café which, int (*visité)(Naïve *value, void *donnée), void *donnée);
 `);
-  writeFileSync(source, 'import types from "./types.h";\nfunction main(): i32 { return types.Z_UN - 1; }\n');
-  const accented = spawnSync(driver, ["check", source], { encoding: "utf8" });
+  writeFileSync(accentedSource, `import types from "./caf${accent}.h";\nfunction main(): i32 { return types.Z_DEUX - types.Z_UN - 1; }\n`);
+  const accented = spawnSync(driver, ["check", accentedSource], { encoding: "utf8" });
   assert.equal(accented.status, 0, accented.stderr);
 
   writeFileSync(source, 'import missing from "./missing.h";\nfunction main(): i32 { return 0; }\n');
