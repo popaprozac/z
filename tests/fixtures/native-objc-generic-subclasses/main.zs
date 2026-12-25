@@ -25,8 +25,18 @@ class Framed<Base: AppKit.NSWindow> extends Base {
   }
 }
 
+// AppKit autoreleases controls while it sets them up, on some systems and not
+// others. A responder goes when its last holder does.
+@thread(main)
+class Quiet<Base: AppKit.NSResponder> extends Base {
+  private id: i32;
+  constructor(id: i32) { super.init(); this.id = id; }
+  deinit { console.log(`gone ${this.id}`); }
+}
+
 @thread(main)
 function main(): i32 {
+  const quiet = new Quiet<AppKit.NSResponder>(9);
   {
     const button = makeButton(3);
     const field = new Tracked<AppKit.NSSecureTextField>(button, 4);
