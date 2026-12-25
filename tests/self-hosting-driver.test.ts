@@ -8715,6 +8715,10 @@ int z_print(const char *format, ...);
 unsigned long long z_wide(long value, unsigned char byte, int8_t small, uint64_t large, _Bool flag);
 void z_out(int32_t *number, char buffer[16], const uint8_t *restrict bytes);
 static inline int z_inline(int value) { return value + 1; }
+#define API_AVAILABLE(...)
+#define Z_MARKED(count)
+int z_since(int value) API_AVAILABLE(macos(10.10), ios(8.0));
+int z_since_marked(int value) API_AVAILABLE(macos(10.10), ios(8.0)) Z_MARKED(2);
 #define Z_DECIMAL 42
 #define Z_HEX 0xFFFFFFFF
 #define Z_OCTAL 0755

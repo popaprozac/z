@@ -195,7 +195,8 @@ function writtenAvailability(
       const version = skipSpaces(text, paren + 1);
       const versionLast = versionEnd(text, version);
       const after = skipSpaces(text, versionLast);
-      if (versionLast == version || after == text.byteLength || text.byteAt(after) != 41) continue;
+      // The last `)` ends the whole text, as in `API_AVAILABLE(...) OTHER(2)`.
+      if (versionLast == version || after + 1 >= close || text.byteAt(after) != 41) continue;
       result.push(CAvailability({
         platform: Option.some(lowercase(platform)),
         introduced: Option.some(text.copyBytes(version, versionLast)),
