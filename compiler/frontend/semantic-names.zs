@@ -12,10 +12,12 @@ import {
 } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import {
+  ErrorReport,
   ModuleResolveError,
   ModuleResolveErrorKind,
   ModuleSymbol,
   moduleResolutionError,
+  reportUnresolved,
 } from "./semantic-model.zs";
 
 export function isPublicCAbiReservedWord(in name: String): boolean {
@@ -219,17 +221,18 @@ function requireKnownName(
   in bindings: Array<String>,
   in name: String,
   line: usize,
-  column: usize
+  column: usize,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   if (hasName(bindings, symbols, name)) return;
   const lookup = identifierLookupName(name);
-  throw moduleResolutionError(
+  try reportUnresolved(moduleResolutionError(
     ModuleResolveErrorKind.unknownName,
     module.path,
     `unknown name ${lookup}`,
     line,
     column
-  );
+  ), inout report);
 }
 
 function addMatchBindings(
@@ -255,7 +258,8 @@ function resolveExpressionNode(
   in arena: StatementArena,
   in tree: ExpressionTree,
   index: usize,
-  in bindings: Array<String>
+  in bindings: Array<String>,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   const kind = tree.nodes[index].kind;
   const value = tree.nodes[index].value.copyBytes(0, tree.nodes[index].value.byteLength);
@@ -267,7 +271,7 @@ function resolveExpressionNode(
     kind == ExpressionKind.identifierExpression
     || kind == ExpressionKind.argumentBindingExpression
   ) {
-    try requireKnownName(module, symbols, bindings, value, line, column);
+    try requireKnownName(module, symbols, bindings, value, line, column, inout report);
     return;
   }
   if (
@@ -276,7 +280,7 @@ function resolveExpressionNode(
   ) {
     const typeName = identifierLookupName(value);
     const typeRoot = qualifiedTypeBase(typeName);
-    try requireKnownName(module, symbols, bindings, typeRoot, line, column);
+    try requireKnownName(module, symbols, bindings, typeRoot, line, column, inout report);
   }
   if (kind == ExpressionKind.closureExpression) {
     let closureBindings = copyBindings(bindings);
@@ -289,21 +293,21 @@ function resolveExpressionNode(
     }
     for (const child of children) {
       if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) continue;
-      try resolveExpressionNode(module, symbols, arena, tree, child, closureBindings);
+      try resolveExpressionNode(module, symbols, arena, tree, child, closureBindings, inout report);
     }
-    try resolveStatementSequence(module, symbols, arena, statements, closureBindings);
+    try resolveStatementSequence(module, symbols, arena, statements, closureBindings, inout report);
     return;
   }
   if (kind == ExpressionKind.asyncScopeExpression) {
     // The handle of a named scope is a name inside its block only.
     let scopeBindings = copyBindings(bindings);
     if (value.byteLength > 0) scopeBindings.push(value.copyBytes(0, value.byteLength));
-    try resolveStatementSequence(module, symbols, arena, statements, scopeBindings);
+    try resolveStatementSequence(module, symbols, arena, statements, scopeBindings, inout report);
     return;
   }
   if (kind == ExpressionKind.matchExpression) {
     if (children.length > 0) {
-      try resolveExpressionNode(module, symbols, arena, tree, children[0], bindings);
+      try resolveExpressionNode(module, symbols, arena, tree, children[0], bindings, inout report);
     }
     let childIndex: usize = 1;
     while (childIndex < children.length) {
@@ -314,31 +318,33 @@ function resolveExpressionNode(
       for (const pattern of patterns) {
         addMatchBindings(tree, pattern, inout armBindings);
       }
-      try resolveStatementSequence(module, symbols, arena, armStatements, armBindings);
+      try resolveStatementSequence(module, symbols, arena, armStatements, armBindings, inout report);
       childIndex = childIndex + 1;
     }
     return;
   }
   if (kind == ExpressionKind.whileExpression && children.length == 3) {
-    try resolveExpressionNode(module, symbols, arena, tree, children[0], bindings);
+    try resolveExpressionNode(module, symbols, arena, tree, children[0], bindings, inout report);
     try resolveStatementSequence(
       module,
       symbols,
       arena,
       tree.nodes[children[1]].statements,
-      bindings
+      bindings,
+      inout report
     );
     try resolveStatementSequence(
       module,
       symbols,
       arena,
       tree.nodes[children[2]].statements,
-      bindings
+      bindings,
+      inout report
     );
     return;
   }
   if (kind == ExpressionKind.forExpression && children.length == 4) {
-    try resolveExpressionNode(module, symbols, arena, tree, children[1], bindings);
+    try resolveExpressionNode(module, symbols, arena, tree, children[1], bindings, inout report);
     let loopBindings = copyBindings(bindings);
     addMatchBindings(tree, children[0], inout loopBindings);
     try resolveStatementSequence(
@@ -346,14 +352,16 @@ function resolveExpressionNode(
       symbols,
       arena,
       tree.nodes[children[2]].statements,
-      loopBindings
+      loopBindings,
+      inout report
     );
     try resolveStatementSequence(
       module,
       symbols,
       arena,
       tree.nodes[children[3]].statements,
-      bindings
+      bindings,
+      inout report
     );
     return;
   }
@@ -366,9 +374,9 @@ function resolveExpressionNode(
     || kind == ExpressionKind.variantMarkerExpression
   ) return;
   for (const child of children) {
-    try resolveExpressionNode(module, symbols, arena, tree, child, bindings);
+    try resolveExpressionNode(module, symbols, arena, tree, child, bindings, inout report);
   }
-  try resolveStatementSequence(module, symbols, arena, statements, bindings);
+  try resolveStatementSequence(module, symbols, arena, statements, bindings, inout report);
 }
 
 function resolveExpression(
@@ -376,12 +384,13 @@ function resolveExpression(
   in symbols: Array<ModuleSymbol>,
   in arena: StatementArena,
   in expression: ExpressionSyntax,
-  in bindings: Array<String>
+  in bindings: Array<String>,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   match (in expression.tree) {
     some(tree) => {
       const root = tree.root;
-      try resolveExpressionNode(module, symbols, arena, tree, root, bindings);
+      try resolveExpressionNode(module, symbols, arena, tree, root, bindings, inout report);
     }
     none => {}
   }
@@ -392,10 +401,11 @@ function resolveOptionalExpression(
   in symbols: Array<ModuleSymbol>,
   in arena: StatementArena,
   in expression: Option<ExpressionSyntax>,
-  in bindings: Array<String>
+  in bindings: Array<String>,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   match (in expression) {
-    some(value) => try resolveExpression(module, symbols, arena, value, bindings);
+    some(value) => try resolveExpression(module, symbols, arena, value, bindings, inout report);
     none => {}
   }
 }
@@ -405,10 +415,14 @@ function resolveStatement(
   in symbols: Array<ModuleSymbol>,
   in arena: StatementArena,
   index: usize,
-  inout bindings: Array<String>
+  inout bindings: Array<String>,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
-  try resolveOptionalExpression(module, symbols, arena, arena.nodes[index].expression, bindings);
-  try resolveOptionalExpression(module, symbols, arena, arena.nodes[index].secondExpression, bindings);
+  const enclosing = report.place;
+  report.place = arena.nodes[index].offset;
+  try resolveOptionalExpression(module, symbols, arena, arena.nodes[index].expression, bindings, inout report);
+  try resolveOptionalExpression(module, symbols, arena, arena.nodes[index].secondExpression, bindings, inout report);
+  report.place = enclosing;
 
   if (arena.nodes[index].kind == StatementKind.variableStatement) {
     bindings.push(arena.nodes[index].name.copyBytes(0, arena.nodes[index].name.byteLength));
@@ -437,7 +451,7 @@ function resolveStatement(
     for (const binding of arena.nodes[index].objectBindings) {
       loopBindings.push(binding.bindingName.copyBytes(0, binding.bindingName.byteLength));
     }
-    try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, loopBindings);
+    try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, loopBindings, inout report);
     return;
   }
   if (arena.nodes[index].kind == StatementKind.asyncScopeStatement) {
@@ -445,15 +459,15 @@ function resolveStatement(
     if (arena.nodes[index].name.byteLength > 0) {
       scopeBindings.push(arena.nodes[index].name.copyBytes(0, arena.nodes[index].name.byteLength));
     }
-    try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, scopeBindings);
+    try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, scopeBindings, inout report);
     return;
   }
   if (arena.nodes[index].kind == StatementKind.unsafeStatement) {
     let unsafeBindings = copyBindings(bindings);
-    try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, unsafeBindings);
+    try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, unsafeBindings, inout report);
     return;
   }
-  try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, bindings);
+  try resolveStatementSequence(module, symbols, arena, arena.nodes[index].children, bindings, inout report);
 }
 
 function resolveStatementSequence(
@@ -461,11 +475,12 @@ function resolveStatementSequence(
   in symbols: Array<ModuleSymbol>,
   in arena: StatementArena,
   in indices: Array<usize>,
-  in inherited: Array<String>
+  in inherited: Array<String>,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   let bindings = copyBindings(inherited);
   for (const index of indices) {
-    try resolveStatement(module, symbols, arena, index, inout bindings);
+    try resolveStatement(module, symbols, arena, index, inout bindings, inout report);
   }
 }
 
@@ -482,36 +497,41 @@ function resolveFunctionNames(
   in symbols: Array<ModuleSymbol>,
   in declaration: FunctionDeclaration,
   includeThis: boolean,
-  includeSuper: boolean
+  includeSuper: boolean,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   // A parameter default runs in the caller's call, before the body: it sees
   // no parameters and no `this`, as a field default sees no fields.
   const noBindings = Array<String>();
   for (const parameter of declaration.parameters) {
-    try resolveOptionalExpression(module, symbols, parameter.defaultStatements, parameter.defaultValue, noBindings);
+    report.place = parameter.offset;
+    try resolveOptionalExpression(module, symbols, parameter.defaultStatements, parameter.defaultValue, noBindings,
+      inout report);
   }
   let bindings = parameterBindings(declaration.parameters);
   if (includeThis && !declaration.staticMethod) bindings.push("this");
   if (includeSuper && !declaration.staticMethod) bindings.push("super");
-  try resolveStatementSequence(module, symbols, declaration.body, declaration.body.roots, bindings);
+  try resolveStatementSequence(module, symbols, declaration.body, declaration.body.roots, bindings, inout report);
 }
 
 function resolveConstructorNames(
   in module: ParsedModule,
   in symbols: Array<ModuleSymbol>,
   in declaration: ConstructorDeclaration,
-  includeSuper: boolean
+  includeSuper: boolean,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   let bindings = parameterBindings(declaration.parameters);
   bindings.push("this");
   if (includeSuper) bindings.push("super");
-  try resolveStatementSequence(module, symbols, declaration.body, declaration.body.roots, bindings);
+  try resolveStatementSequence(module, symbols, declaration.body, declaration.body.roots, bindings, inout report);
 }
 
 function resolveDeinitNames(
   in module: ParsedModule,
   in symbols: Array<ModuleSymbol>,
-  in declaration: DeinitDeclaration
+  in declaration: DeinitDeclaration,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   // The arena includes nested statement/expression blocks, including
   // unreachable ones. A deinitializer must always finish its cleanup body.
@@ -521,48 +541,56 @@ function resolveDeinitNames(
     else if (statement.kind == StatementKind.throwStatement) forbidden = "throw";
     else if (statement.kind == StatementKind.yieldStatement) forbidden = "yield";
     else if (statement.kind == StatementKind.selectStatement) forbidden = "select";
-    if (forbidden.byteLength > 0) throw moduleResolutionError(
+    if (forbidden.byteLength == 0) continue;
+    report.place = statement.offset;
+    try reportUnresolved(moduleResolutionError(
       ModuleResolveErrorKind.typeMismatch, module.path,
       `deinit cannot contain "${forbidden}"`, statement.line, statement.column
-    );
+    ), inout report);
   }
   let bindings = Array<String>();
   bindings.push("this");
-  try resolveStatementSequence(module, symbols, declaration.body, declaration.body.roots, bindings);
+  try resolveStatementSequence(module, symbols, declaration.body, declaration.body.roots, bindings, inout report);
 }
 
 export function resolveAggregateNames(
   in module: ParsedModule,
   in symbols: Array<ModuleSymbol>,
-  in declaration: AggregateDeclaration
+  in declaration: AggregateDeclaration,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   const nativeSubclass = match (in declaration.nativeBase) { some(_) => true; none => false; };
   // A field default has no locals in scope, not even sibling fields: it runs
   // wherever the aggregate is built.
   const noBindings = Array<String>();
   for (const field of declaration.fields) {
-    try resolveOptionalExpression(module, symbols, field.defaultStatements, field.defaultValue, noBindings);
+    report.place = field.offset;
+    try resolveOptionalExpression(module, symbols, field.defaultStatements, field.defaultValue, noBindings,
+      inout report);
   }
   for (const initializer of declaration.constructors) {
-    try resolveConstructorNames(module, symbols, initializer, nativeSubclass);
+    try resolveConstructorNames(module, symbols, initializer, nativeSubclass, inout report);
   }
   for (const method of declaration.methods) {
-    try resolveFunctionNames(module, symbols, method, true, nativeSubclass);
+    try resolveFunctionNames(module, symbols, method, true, nativeSubclass, inout report);
   }
   match (in declaration.deinitializer) {
-    some(deinitializer) => try resolveDeinitNames(module, symbols, deinitializer);
+    some(deinitializer) => try resolveDeinitNames(module, symbols, deinitializer, inout report);
     none => {}
   }
 }
 
+// Checks every name in the module's bodies and defaults. An error in one is
+// recorded in a report that collects, and thrown otherwise.
 export function validateModuleNames(
   in module: ParsedModule,
-  in symbols: Array<ModuleSymbol>
+  in symbols: Array<ModuleSymbol>,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   for (const declaration of module.program.functions) {
-    try resolveFunctionNames(module, symbols, declaration, false, false);
+    try resolveFunctionNames(module, symbols, declaration, false, false, inout report);
   }
   for (const declaration of module.program.aggregates) {
-    try resolveAggregateNames(module, symbols, declaration);
+    try resolveAggregateNames(module, symbols, declaration, inout report);
   }
 }

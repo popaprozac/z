@@ -2486,6 +2486,305 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(narrowingRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "");
 }, 600_000);
 
+test("reports each error a check finds natively", () => {
+  const { directory, driver } = standaloneDriver();
+  rmSync(resolve(directory, "several-errors"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "several-errors"), { recursive: true });
+  const project = realpathSync(resolve(directory, "several-errors"));
+  const check = (file: string) => spawnSync(driver, ["check", resolve(project, file)], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  // Every `path:line:column: error` line, the path relative to the project.
+  const errorsOf = (stderr: string) => stderr.split("\n")
+    .filter((line) => line.startsWith(project) && / error(\[|:)/.test(line))
+    .map((line) => line.slice(project.length + 1));
+  const programs: Record<string, { source: string[]; expected: string[] }> = {
+    // One per statement, in functions and methods. `total` has no known type,
+    // so what uses it is quiet; `count` has the type it was declared with.
+    "statements.zs": {
+      source: [
+        'import console from "std/console";',
+        "struct Point { x: i32; y: i32; }",
+        "class Counter {",
+        "  count: i32;",
+        "  constructor(start: i32) { this.count = start; }",
+        "  function add(inout this, amount: i32): void { this.count = this.count + amoun; }",
+        '  function reset(inout this): void { this.count = "none"; }',
+        "}",
+        "function distance(in point: Point): i32 { return point.x + point.z; }",
+        "function main(): i32 {",
+        '  const count: i32 = "three";',
+        "  const point = Point({ x: 1, y: 2 });",
+        "  const total = missing(point);",
+        "  const twice = total * 2;",
+        "  console.log(`${twice} ${total}`);",
+        "  if (count > 2) { console.log(countt); }",
+        "  return distance(point);",
+        "}",
+      ],
+      expected: [
+        "statements.zs:6:75: error: unknown name amoun",
+        "statements.zs:7:51: error: expected i32, found String",
+        "statements.zs:9:66: error: type Point has no field z",
+        "statements.zs:11:22: error: expected i32, found String",
+        "statements.zs:13:17: error: unknown name missing",
+        "statements.zs:16:32: error: unknown name countt",
+      ],
+    },
+    // An error in a header leaves the body checked, with the names a `for`
+    // header declares unknown.
+    "headers.zs": {
+      source: [
+        "struct Point { x: i32; y: i32; }",
+        "function sums(in points: Array<Point>, limit: i32): i32 {",
+        "  let sum = 0;",
+        '  if (limit > "a") { sum = "b"; } else if (missing) { sum = "c"; }',
+        '  while (limit + 1) { sum = "d"; }',
+        "  for (const point of pointz) {",
+        "    sum = sum + point.x;",
+        '    sum = "e";',
+        "  }",
+        "  for (const { x, z } of points) {",
+        "    sum = sum + x + z;",
+        '    sum = "f";',
+        "  }",
+        '  if (sum > 1) sum = "g"; else sum = "h";',
+        "  return sum;",
+        "}",
+        "function main(): i32 { return sums(Array<Point>(), 1); }",
+      ],
+      expected: [
+        "headers.zs:4:13: error: operator > requires matching numeric operands",
+        "headers.zs:4:28: error: expected i32, found String",
+        "headers.zs:4:44: error: unknown name missing",
+        "headers.zs:4:61: error: expected i32, found String",
+        "headers.zs:5:16: error: expected boolean, found i32",
+        "headers.zs:5:29: error: expected i32, found String",
+        "headers.zs:6:23: error: unknown name pointz",
+        "headers.zs:8:11: error: expected i32, found String",
+        'headers.zs:10:19: error[Z0220]: Point has no field "z"',
+        "headers.zs:12:11: error: expected i32, found String",
+        "headers.zs:14:22: error: expected i32, found String",
+        "headers.zs:14:38: error: expected i32, found String",
+      ],
+    },
+    // Each arm, in a match statement and in one that gives a value. After a
+    // subject that is not known, what the arms set counts as set.
+    "arms.zs": {
+      source: [
+        'import console from "std/console";',
+        "enum Shape { word String, size i32, none }",
+        "function show(in shape: Shape): i32 {",
+        "  match (in shape) {",
+        "    word(text) => { const a: i32 = text; console.log(text.nope()); }",
+        "    size(value) => { const b: String = value; }",
+        "    none => console.log(missing);",
+        "  }",
+        "  const area = match (in shape) { word(text) => text + 1; size(value) => value; none => 0; };",
+        "  const doubled = area * 2;",
+        "  const wrong: String = 5;",
+        "  return doubled;",
+        "}",
+        "function later(in shape: Shape): i32 {",
+        "  let total: i32;",
+        "  match (in shapee) {",
+        "    word(text) => { total = 1; const z = other; }",
+        "    size(value) => { total = 2; }",
+        "    none => { total = 3; }",
+        "  }",
+        "  return total;",
+        "}",
+        "function main(): i32 { const shape = Shape.size(2); return show(shape) + later(shape); }",
+      ],
+      expected: [
+        "arms.zs:5:36: error: expected i32, found String",
+        'arms.zs:5:59: error: String has no method "nope"',
+        "arms.zs:6:40: error: expected String, found i32",
+        "arms.zs:7:25: error: unknown name missing",
+        "arms.zs:9:54: error: operator + requires matching numeric operands",
+        "arms.zs:11:25: error: expected String, found i32",
+        "arms.zs:16:13: error: unknown name shapee",
+        "arms.zs:17:42: error: unknown name other",
+      ],
+    },
+    // A failed statement leaves what it uses set and not moved: only the
+    // moves and paths of statements that check count.
+    "flow.zs": {
+      source: [
+        'import console from "std/console";',
+        "struct Name { text: String; }",
+        "function keep(name: Name): void { console.log(name.text); }",
+        "function moved(): void {",
+        '  const name = Name({ text: "a" });',
+        "  keep(move name, 1);",
+        "  console.log(name.text);",
+        '  const other = Name({ text: "b" });',
+        "  keep(move other);",
+        "  console.log(other.text);",
+        "  console.log(other.text);",
+        "}",
+        "function unset(flag: boolean): i32 {",
+        "  let value: i32;",
+        '  value = "x";',
+        "  let second: i32;",
+        "  if (flag) second = 2;",
+        "  return value + second;",
+        "}",
+        "function closures(): i32 {",
+        '  const twice = (value: i32): i32 => { const w: i32 = "s"; return value * 2; };',
+        "  const bad = (value: i32): i32 => { return valuee * 2; };",
+        "  const three = bad(3) + twice(2);",
+        "  const four: String = three;",
+        "  return three;",
+        "}",
+        "function main(): i32 { moved(); return unset(true) + closures(); }",
+      ],
+      expected: [
+        "flow.zs:6:3: error: keep expects 1 argument(s), received 2",
+        'flow.zs:10:15: error[Z0201]: use of moved value "other"',
+        "flow.zs:15:11: error: expected i32, found String",
+        'flow.zs:18:18: error: value "second" may be uninitialized on another control-flow path',
+        "flow.zs:21:55: error: expected i32, found String",
+        "flow.zs:22:45: error: unknown name valuee",
+      ],
+    },
+    // Defaults, constructors, and deinits.
+    "members.zs": {
+      source: [
+        'struct Settings { size: i32 = "a"; name: String = missing; ok: i32 = 2; }',
+        "class Holder {",
+        "  value: i32;",
+        "  constructor(value: i32) { this.value = valu; }",
+        '  function read(plus: i32 = nowhere, times: i32 = "b"): i32 { return this.value + "c"; }',
+        "  deinit { return; }",
+        "}",
+        'function add(a: i32, b: i32 = "d"): i32 { return a + "e"; }',
+        "function main(): i32 { const settings = Settings({}); return add(1) + settings.size; }",
+      ],
+      expected: [
+        "members.zs:1:31: error: expected i32, found String",
+        "members.zs:1:51: error: unknown name missing",
+        "members.zs:4:42: error: unknown name valu",
+        "members.zs:5:29: error: unknown name nowhere",
+        "members.zs:5:51: error: expected i32, found String",
+        "members.zs:5:81: error: operator + requires matching numeric operands",
+        'members.zs:6:12: error: deinit cannot contain "return"',
+        "members.zs:8:31: error: expected i32, found String",
+        "members.zs:8:52: error: operator + requires matching numeric operands",
+      ],
+    },
+    // A type a body writes that is not known: each statement that writes one,
+    // and nothing for what uses its local.
+    "types.zs": {
+      source: [
+        'import console from "std/console";',
+        "struct Point { x: i32; }",
+        "function make(): Point { return Point({ x: 1 }); }",
+        "function one(): i32 {",
+        "  const a: Missing = make();",
+        "  const b: i32 = a;",
+        "  console.log(`${a.x}`);",
+        '  const c: i32 = "c";',
+        "  return a.x + 1;",
+        "}",
+        "function two(): i32 {",
+        "  let list = Array<Pont>();",
+        "  list.push(make());",
+        "  const read = (value: Nope): i32 => value.x;",
+        "  return read(make()) + i32(list.length);",
+        "}",
+        'function main(): i32 { const d: i32 = "d"; return one() + two(); }',
+      ],
+      expected: [
+        "types.zs:5:12: error: unknown type Missing",
+        "types.zs:8:18: error: expected i32, found String",
+        "types.zs:12:20: error: unknown type Pont",
+        "types.zs:14:24: error: unknown type Nope",
+        "types.zs:17:39: error: expected i32, found String",
+      ],
+    },
+    // Every module's bodies.
+    "bodies.zs": {
+      source: [
+        "export struct Good { x: i32; }",
+        'export function fine(value: i32): i32 { return "x"; }',
+      ],
+      expected: ["bodies.zs:2:48: error: expected i32, found String"],
+    },
+    "uses-bodies.zs": {
+      source: [
+        'import { Good, fine } from "./bodies.zs";',
+        "function main(): i32 {",
+        '  const good = Good({ x: "z" });',
+        "  return fine(notHere);",
+        "}",
+      ],
+      expected: [
+        "uses-bodies.zs:3:26: error: expected i32, found String",
+        "uses-bodies.zs:4:15: error: unknown name notHere",
+        "bodies.zs:2:48: error: expected i32, found String",
+      ],
+    },
+    // The types in a body wait for those the declarations it can see give.
+    "declared.zs": {
+      source: ["export struct Broken { x: Missing; }", "export function fine(value: i32): i32 { return value; }"],
+      expected: ["declared.zs:1:27: error: unknown type Missing"],
+    },
+    "uses-declared.zs": {
+      source: [
+        'import { Broken, fine } from "./declared.zs";',
+        "function main(): i32 {",
+        '  const text: i32 = "s";',
+        "  return fine(notHere);",
+        "}",
+      ],
+      expected: [
+        "uses-declared.zs:4:15: error: unknown name notHere",
+        "declared.zs:1:27: error: unknown type Missing",
+      ],
+    },
+  };
+  for (const [name, { source }] of Object.entries(programs)) writeFileSync(resolve(project, name), `${source.join("\n")}\n`);
+  for (const [name, { expected }] of Object.entries(programs)) {
+    const checked = check(name);
+    assert.equal(checked.status, 1, `${name}: ${checked.stderr}`);
+    assert.deepEqual(errorsOf(checked.stderr), expected, `${name}: ${checked.stderr}`);
+    // Nothing is built from a program with an error.
+    const emitted = spawnSync(driver, ["emit", resolve(project, name)], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(emitted.status, 1, name);
+    assert.equal(emitted.stdout, "", name);
+  }
+
+  // Each with its source line, a blank line between them; the first 20, then
+  // how many are left.
+  const wrong = (count: number) => [
+    "function main(): i32 {",
+    ...Array.from({ length: count }, (_, index) => `  const v${index}: i32 = "x";`),
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(resolve(project, "two.zs"), wrong(2));
+  assert.equal(check("two.zs").stderr, [
+    `${project}/two.zs:2:19: error: expected i32, found String`,
+    '2 |   const v0: i32 = "x";',
+    "  |                   ^",
+    "",
+    `${project}/two.zs:3:19: error: expected i32, found String`,
+    '3 |   const v1: i32 = "x";',
+    "  |                   ^",
+    "",
+  ].join("\n"));
+  for (const [count, last] of [[20, undefined], [21, "and 1 more error"], [34, "and 14 more errors"]] as const) {
+    writeFileSync(resolve(project, "many.zs"), wrong(count));
+    const checked = check("many.zs");
+    assert.equal(errorsOf(checked.stderr).length, 20);
+    const lines = checked.stderr.trimEnd().split("\n");
+    if (last) assert.deepEqual(lines.slice(-2), ["", last]);
+    else assert.match(lines.at(-1)!, /\^$/);
+  }
+}, 300_000);
+
 test("refuses unknown static members of built-in and std types natively", () => {
   const { directory, driver } = standaloneDriver();
   const native = (command: string, file: string) => spawnSync(driver, [command, file], {
@@ -7496,11 +7795,12 @@ test("lists declarations without checking bodies under native metadata --declara
     return spawnSync(driver, ["metadata", main, ...flags], { encoding: "utf8" });
   };
 
-  // A body error fails full metadata; declarations are still listed.
+  // Body errors fail full metadata; declarations are still listed.
   const bodyError = [
     'import { Props } from "./props.zs";',
     "export function view(props: Props): i32 {",
-    "  return missing(props);",
+    "  const made: Unmade = missing(props);",
+    "  return made;",
     "}",
   ];
   assert.equal(metadata(bodyError).status, 1);
@@ -14618,6 +14918,86 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
     server.notify("textDocument/didClose", { textDocument: { uri: shapesUri } });
 
     assert.equal((await server.request("shutdown", null)).result, null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("answers in a file with errors through z lsp", async () => {
+  const { directory, driver } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-errors"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-errors"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-errors"));
+  const shapesPath = resolve(project, "shapes.zs");
+  const shapes = [
+    "// Doubles a value.",
+    "export function twice(value: i32): i32 { return value * 2; }",
+    'export function wrong(): i32 { return "text"; }',
+    "",
+  ].join("\n");
+  writeFileSync(shapesPath, shapes);
+  const mainPath = resolve(project, "main.zs");
+  const errors = Array.from({ length: 25 }, (_, index) => `  const v${index}: i32 = "x";`);
+  const main = [
+    'import { twice, wrong } from "./shapes.zs";',
+    "function main(): i32 {",
+    "  const local = twice(21);",
+    "  const lost = missing(local);",
+    "  const later = lost + 1;",
+    '  const typed: i32 = "text";',
+    ...errors,
+    "  return local + typed;",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(mainPath, main);
+  const server = startLanguageServer(driver);
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    const uri = `file://${mainPath}`;
+    const shapesUri = `file://${shapesPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text: main } });
+    // All of them, past what a command prints, each file's on that file.
+    const published = await server.diagnosticsFor(uri);
+    assert.deepEqual(published.map((diagnostic) => [diagnostic.range.start.line, diagnostic.message]), [
+      [3, "unknown name missing"],
+      [5, "expected i32, found String"],
+      ...errors.map((_, index) => [6 + index, "expected i32, found String"]),
+    ]);
+    const imported = await server.diagnosticsFor(shapesUri);
+    assert.deepEqual(imported.map((diagnostic) => diagnostic.range.start), [lspPosition(shapes, '"text"')]);
+
+    const ask = async (method: string, needle: string, occurrence = 1) => (await server.request(method, {
+      textDocument: { uri }, position: lspPosition(main, needle, occurrence),
+    })).result;
+    const hover = async (needle: string, occurrence = 1) => (await ask("textDocument/hover", needle, occurrence))?.contents.value;
+    assert.equal(await hover("local"), "```z\nconst local: i32\n```");
+    assert.equal(await hover("local", 3), "```z\nconst local: i32\n```");
+    assert.equal(await hover("typed", 2), "```z\nconst typed: i32\n```");
+    assert.equal(await hover("twice", 2), "```z\nexport function twice(value: i32): i32\n```\n\nDoubles a value.");
+    assert.equal((await ask("textDocument/definition", "twice", 2)).uri, shapesUri);
+    assert.deepEqual((await ask("textDocument/definition", "local", 3)).range.start, lspPosition(main, "local"));
+    // No type is known here, so none is shown.
+    assert.equal(await hover("lost"), undefined);
+    assert.equal(await hover("later"), undefined);
+
+    const colors = async (text: string) => decodedTokens(text, (await server.request("textDocument/semanticTokens/full", {
+      textDocument: { uri },
+    })).result.data, initialized.result.capabilities.semanticTokensProvider.legend).map((token) => `${token.text} ${token.type}`);
+    const colored = await colors(main);
+    assert.ok(colored.includes("twice function") && colored.includes("typed variable"), colored.join(", "));
+
+    // Fixing one error leaves the others; fixing the last clears the file.
+    server.drain();
+    const fewer = main.replace("missing(local)", "twice(local)");
+    server.notify("textDocument/didChange", { textDocument: { uri, version: 2 }, contentChanges: [{ text: fewer }] });
+    assert.equal((await server.diagnosticsFor(uri)).length, 26);
+    const clean = fewer.replaceAll('"x"', "1").replace('"text"', "2");
+    server.notify("textDocument/didChange", { textDocument: { uri, version: 3 }, contentChanges: [{ text: clean }] });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());
   } finally {

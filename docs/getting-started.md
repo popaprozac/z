@@ -531,18 +531,19 @@ Hover, definitions, diagnostics, and semantic highlighting come from `z lsp`, th
 language server, which the extension starts from the `z.compilerPath` setting,
 then `z` on `PATH`, then the repository's `.z-cache/bootstrap/z`. `z lsp`
 checks the editor's unsaved text: once edits pause for 200 ms, it re-checks
-the open modules the edit reaches and reports the first error on the file that
+the open modules the edit reaches and reports each error on the file that
 has it, which may be an imported module. Hover shows a binding's checked type,
 or a declaration's signature with its attributes and the comment above it;
 definitions go to Z declarations in any module or package, and to `.zd`
-declarations of header imports. Both need the module's last check to succeed:
-while it has an error they answer nothing. Highlighting colors each name by
+declarations of header imports. Both work in a file with errors, outside the
+statements that have one. After a syntax error or an import that cannot be
+loaded, they answer nothing. Highlighting colors each name by
 what the check resolved it to, with Stage 0's token legend: types, classes,
 traits, enums and their members, functions, methods, fields, parameters,
 locals, type parameters, namespaces, and compiler attributes. A name the check
-did not resolve gets no token, so the TextMate grammar colors it. While a file
-has an error, or before an edit's check finishes, keywords and attributes are
-colored from the text and names keep the last successful check's colors
+did not resolve gets no token, so the TextMate grammar colors it. Before an
+edit's check finishes, and for names a check with errors leaves out, keywords
+and attributes are colored from the text and names keep their earlier colors
 outside the text edited since; each finished check refreshes them. Completion
 still comes from Stage 0, so code that only the native compiler accepts can
 lose it. When `z lsp` cannot start, the extension says so once

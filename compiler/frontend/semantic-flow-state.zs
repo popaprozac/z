@@ -113,6 +113,9 @@ export struct NativeValueBinding {
   // An owned local holding Arena views. It is a view binding only for its
   // provenance, so it can still move into its Arena; a borrow in place clears it.
   ownedViewBearing: boolean = false;
+  // Declared by a statement with an error, so its type is not known: an error
+  // in what uses it follows from that one.
+  failed: boolean = false;
 }
 
 // Where a binding's value moved, as NativeValueBinding records it.
@@ -152,6 +155,7 @@ export function copyValueBindings(
       movedLength: binding.movedLength,
       outputParameter: binding.outputParameter,
       ownedViewBearing: binding.ownedViewBearing,
+      failed: binding.failed,
     }));
   }
   return copied;
@@ -613,6 +617,7 @@ export function setValueBindingClassAlias(
       movedLength: bindings[index].movedLength,
       outputParameter: bindings[index].outputParameter,
       ownedViewBearing: bindings[index].ownedViewBearing,
+      failed: bindings[index].failed,
     });
     return;
   }
@@ -648,6 +653,7 @@ function replaceBindingClassAliasContained(
     movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
+    failed: bindings[index].failed,
   });
 }
 
@@ -845,6 +851,7 @@ function replaceBindingInitialization(
     movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
+    failed: bindings[index].failed,
   });
 }
 
@@ -893,6 +900,7 @@ function replaceBindingType(
     movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
+    failed: bindings[index].failed,
   });
 }
 
@@ -929,6 +937,7 @@ function replaceBindingViewOwner(
     movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
+    failed: bindings[index].failed,
   });
 }
 
@@ -965,6 +974,7 @@ function replaceBindingViewPath(
     movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
+    failed: bindings[index].failed,
   });
 }
 
@@ -1004,6 +1014,7 @@ function replaceBindingViewLive(
     movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
+    failed: bindings[index].failed,
   });
 }
 
@@ -1158,6 +1169,7 @@ function replaceBindingOwnership(
     movedLength: bindings[index].movedLength,
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
+    failed: bindings[index].failed,
   });
 }
 
@@ -1420,6 +1432,7 @@ export function copyBindingFlowStates(
       movedLength: source[index].movedLength,
       outputParameter: target[index].outputParameter,
       ownedViewBearing: target[index].ownedViewBearing,
+      failed: target[index].failed,
     });
     index = index + 1;
   }

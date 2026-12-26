@@ -350,6 +350,7 @@ import {
   typeContainsMoveOnlyNative,
 } from "./semantic-type-ownership.zs";
 import {
+  ErrorReport,
   ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleForeignUnionMatch,
@@ -2874,7 +2875,46 @@ function armSelectsEarly(in arena: StatementArena, armStatement: usize): boolean
   return false;
 }
 
+// Checks the statement that ends an arm or block and gives its value's type,
+// going on past an error in it as inferStatement does, with no type.
 function inferMatchArmStatementType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  statementIndex: usize,
+  in expectedType: String,
+  releaseBindingIndex: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const declared = bindings.length;
+  const firstFailure = evidence.report.failures;
+  const firstExit = evidence.loopExits.length;
+  const known = statementErrorIsKnown(arena, statementIndex, false, bindings, evidence.report);
+  const outcome = attempt checkMatchArmStatement(module, modules, moduleIndex, arena, tree, statementIndex,
+    expectedType, releaseBindingIndex, inout bindings, inout evidence);
+  match (outcome) {
+    success(type) => {
+      if (known) {
+        evidence.report.failures = evidence.report.failures + 1;
+        if (arena.nodes[statementIndex].children.length == 0) {
+          recoverFlow(modules, moduleIndex, arena, statementIndex, declared, inout bindings);
+        }
+      }
+      return type;
+    }
+    failure(error) => {
+      try reportError(error, known, firstFailure, inout evidence);
+      while (evidence.loopExits.length > firstExit) { const dropped = evidence.loopExits.pop(); }
+      recoverBindings(modules, moduleIndex, arena, statementIndex, declared, inout bindings, inout evidence);
+      return "";
+    }
+  }
+}
+
+function checkMatchArmStatement(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -18309,7 +18349,213 @@ function inferExpressionType(
   );
 }
 
+function offsetIsUnresolved(in report: ErrorReport, offset: usize): boolean {
+  for (const unresolved of report.unresolved) {
+    if (unresolved == offset) return true;
+  }
+  return false;
+}
+
+function syntaxUsesBinding(in arena: StatementArena, in syntax: Option<ExpressionSyntax>, in name: String): boolean {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        const root = tree.root;
+        return expressionUsesBinding(arena, tree, root, name);
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return false;
+}
+
+// Whether an error in the statement at `index`, or only in its header, follows
+// from one already reported: a name in it did not resolve, or it uses a local
+// whose own statement failed.
+function statementErrorIsKnown(
+  in arena: StatementArena,
+  index: usize,
+  header: boolean,
+  in bindings: Array<NativeValueBinding>,
+  in report: ErrorReport
+): boolean {
+  if (offsetIsUnresolved(report, arena.nodes[index].offset)) return true;
+  for (const binding of bindings) {
+    if (!binding.failed) continue;
+    if (header) {
+      if (syntaxUsesBinding(arena, arena.nodes[index].expression, binding.name)) return true;
+    } else if (statementUsesBinding(arena, index, binding.name)) return true;
+  }
+  return false;
+}
+
+// Records an error, or throws it when the check stops at its first. One that
+// is known, or that comes after another inside what failed, counted from
+// `firstFailure`, follows from an error already reported and is not itself.
+function reportError(
+  error: ModuleResolveError,
+  known: boolean,
+  firstFailure: usize,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  if (!known && evidence.report.failures == firstFailure) {
+    if (!evidence.report.collects) throw error;
+    evidence.report.errors.push(error);
+  }
+  evidence.report.failures = evidence.report.failures + 1;
+}
+
+// As reportError, for a declaration's check: an error that leaves it is its
+// own, not one of its statements'.
+function reportOutcome(
+  outcome: Result<void, ModuleResolveError>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  match (outcome) {
+    success => {}
+    failure(error) => {
+      const failures = evidence.report.failures;
+      try reportError(error, false, failures, inout evidence);
+    }
+  }
+}
+
+function markFailed(first: usize, inout bindings: Array<NativeValueBinding>): void {
+  let position = first;
+  while (position < bindings.length) {
+    bindings[position].failed = true;
+    position = position + 1;
+  }
+}
+
+// The names the statement at `index` declares, their types unknown.
+function declareFailedNames(in arena: StatementArena, index: usize, inout bindings: Array<NativeValueBinding>): void {
+  const first = bindings.length;
+  if (arena.nodes[index].name.byteLength > 0) {
+    addMutableValueBinding(inout bindings, arena.nodes[index].name, "");
+  }
+  for (const binding of arena.nodes[index].objectBindings) {
+    addMutableValueBinding(inout bindings, binding.bindingName, "");
+  }
+  for (const binding of arena.nodes[index].arrayBindings) {
+    if (binding.bindingName.byteLength > 0) addMutableValueBinding(inout bindings, binding.bindingName, "");
+  }
+  markFailed(first, inout bindings);
+}
+
+// Takes each earlier local the statement at `index` uses as set and not moved,
+// since how far its check got is not known. Nor is what one that stores views
+// now borrows from, so an error in what uses it follows from this one.
+function recoverFlow(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  declared: usize,
+  inout bindings: Array<NativeValueBinding>
+): void {
+  let position: usize = 0;
+  while (position < declared) {
+    if (
+      (bindings[position].initialization != NativeInitializationState.initialized
+        || bindings[position].ownership != NativeOwnershipState.available)
+      && statementUsesBinding(arena, index, bindings[position].name)
+    ) {
+      bindings[position].initialization = NativeInitializationState.initialized;
+      bindings[position].ownership = NativeOwnershipState.available;
+    }
+    const visiting = Array<String>();
+    if (
+      typeContainsStoredView(modules, moduleIndex, bindings[position].typeName, visiting)
+      && statementUsesBinding(arena, index, bindings[position].name)
+    ) bindings[position].failed = true;
+    position = position + 1;
+  }
+}
+
+// The type the declaration at `index` writes, empty when it writes none or one
+// that did not resolve.
+function writtenType(in arena: StatementArena, index: usize, in report: ErrorReport): String {
+  match (in arena.nodes[index].typeAnnotation) {
+    some(type) => return offsetIsUnresolved(report, type.offset) ? "" : copy type.name;
+    none => return "";
+  }
+}
+
+// Leaves the bindings as the failed statement at `index` was meant to: what it
+// declares is declared, a local with a written type keeping it.
+function recoverBindings(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  declared: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  while (bindings.length > declared) { const dropped = bindings.pop(); }
+  recoverFlow(modules, moduleIndex, arena, index, declared, inout bindings);
+  const kind = arena.nodes[index].kind;
+  if (kind != StatementKind.variableStatement && kind != StatementKind.destructureStatement) return;
+  const typeName = writtenType(arena, index, evidence.report);
+  if (typeName.byteLength == 0) {
+    declareFailedNames(arena, index, inout bindings);
+    return;
+  }
+  const name = copy arena.nodes[index].name;
+  const mutableBinding = arena.nodes[index].mutableBinding;
+  addMutableValueBinding(inout bindings, name, typeName);
+  bindings[bindings.length - 1].mutableBinding = mutableBinding;
+  recordBindingResolution(modules, moduleIndex, arena.nodes[index].nameOffset, arena.nodes[index].nameLine,
+    arena.nodes[index].nameColumn, name, mutableBinding, typeName, inout evidence);
+}
+
+// Checks one statement, and whether what follows it is reached. When the
+// evidence collects errors, one in the statement is recorded and the check
+// goes on after it.
 function inferStatement(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence,
+  in expectedReturn: String
+): boolean throws ModuleResolveError {
+  const declared = bindings.length;
+  const firstFailure = evidence.report.failures;
+  const firstExit = evidence.loopExits.length;
+  const known = statementErrorIsKnown(arena, index, false, bindings, evidence.report);
+  const outcome = attempt checkStatement(module, modules, moduleIndex, arena, index, inout bindings,
+    inout evidence, expectedReturn);
+  match (outcome) {
+    success(continues) => {
+      if (!known && evidence.report.failures == firstFailure) return continues;
+      if (known) {
+        evidence.report.failures = evidence.report.failures + 1;
+        // Its expression may have been left at the part that is not known.
+        if (arena.nodes[index].children.length == 0) {
+          recoverFlow(modules, moduleIndex, arena, index, declared, inout bindings);
+        }
+      }
+      const written = writtenType(arena, index, evidence.report);
+      if (written.byteLength == 0) markFailed(declared, inout bindings);
+      return continues;
+    }
+    failure(error) => {
+      try reportError(error, known, firstFailure, inout evidence);
+      while (evidence.loopExits.length > firstExit) { const dropped = evidence.loopExits.pop(); }
+      recoverBindings(modules, moduleIndex, arena, index, declared, inout bindings, inout evidence);
+      const kind = arena.nodes[index].kind;
+      return kind != StatementKind.returnStatement && kind != StatementKind.throwStatement
+        && kind != StatementKind.breakStatement && kind != StatementKind.continueStatement;
+    }
+  }
+}
+
+function checkStatement(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -19823,19 +20069,9 @@ function inferStatement(
     return false;
   }
   if (kind == StatementKind.ifStatement) {
+    const firstFailure = evidence.report.failures;
     try inferStatementCondition(module, modules, moduleIndex, arena, index, inout bindings, inout evidence);
-  }
-  if (kind == StatementKind.ifStatement && arena.nodes[index].compileTime) {
-    match (in arena.nodes[index].expression) {
-      some(condition) => match (in condition.tree) {
-        some(tree) => try requireCompileTimeCondition(module, modules, moduleIndex, tree, tree.root, bindings);
-        none => {}
-      }
-      none => {}
-    }
-    evidence.compileTimeBranches = true;
-  }
-  if (kind == StatementKind.ifStatement) {
+    if (arena.nodes[index].compileTime) evidence.compileTimeBranches = true;
     let thenBindings = copyValueBindings(bindings);
     let elseBindings = copyValueBindings(bindings);
     markRegionControlFlow(inout thenBindings, "branch");
@@ -19860,6 +20096,11 @@ function inferStatement(
         none => {}
       }
       none => {}
+    }
+    if (evidence.report.failures > firstFailure) {
+      // What a condition with an error proves about a local is not known.
+      distrustNarrowing(bindings, inout thenBindings);
+      distrustNarrowing(bindings, inout elseBindings);
     }
     let thenContinues = true;
     let elseContinues = true;
@@ -19978,113 +20219,18 @@ function inferStatement(
     let loopBindings = copyValueBindings(bindings);
     preserveLoopViewBindings(inout loopBindings);
     markRegionControlFlow(inout loopBindings, "loop");
-    let elementType = "";
-    let iterableType = "";
-    match (in arena.nodes[index].expression) {
-      some(iterable) => {
-        iterableType = try inferExpressionType(module, modules, moduleIndex, arena, iterable, inout bindings, inout evidence);
-        elementType = iterationElementType(iterableType);
-        // The collection stays borrowed for the complete iteration body, even
-        // when an individual scalar element is copied into its loop binding.
-        if (collectionHasLength(iterableType)) {
-          match (in iterable.tree) {
-            some(tree) => {
-              const rootIndex = tree.root;
-              const root = expressionStorageRootName(tree, rootIndex);
-              if (root.byteLength > 0) borrowValueBindingInPlace(inout loopBindings, root);
-              let shared = false;
-              const placeType = storagePlaceType(module, modules, moduleIndex, tree, rootIndex, bindings, inout shared);
-              const asyncContext = valueBindingType(bindings, "__z_native_async_context");
-              if (shared && root.byteLength > 0 && asyncContext.byteLength > 0) {
-                addValueBinding(inout loopBindings, sharedLoopRootBinding, root);
-              }
-            }
-            none => {}
-          }
-        }
+    const declared = loopBindings.length;
+    const firstFailure = evidence.report.failures;
+    const known = statementErrorIsKnown(arena, index, true, bindings, evidence.report);
+    match (attempt checkLoopHeader(module, modules, moduleIndex, arena, index, inout bindings, inout loopBindings,
+      inout evidence)) {
+      success => {
+        if (known || evidence.report.failures > firstFailure) markFailed(declared, inout loopBindings);
       }
-      none => {}
-    }
-    let steppedLoop = false;
-    if (kind == StatementKind.forStatement) {
-      const stepped = try iteratorLoopElementType(module, modules, moduleIndex, arena, index, iterableType,
-        bindings, inout evidence);
-      if (stepped.byteLength > 0) {
-        elementType = move stepped;
-        steppedLoop = true;
-      }
-    }
-    if (arena.nodes[index].name.byteLength > 0) {
-      try requireFreshLocal(module, loopBindings, arena.nodes[index].name,
-        arena.nodes[index].nameLine, arena.nodes[index].nameColumn);
-      if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, elementType, false)) {
-        addBorrowedValueBinding(inout loopBindings, arena.nodes[index].name, elementType, false);
-      } else {
-        addValueBinding(inout loopBindings, arena.nodes[index].name, elementType);
-      }
-      if (elementType.byteLength > 0) {
-        const bindingName = arena.nodes[index].name.copyBytes(
-          0,
-          arena.nodes[index].name.byteLength
-        );
-        const bindingOffset = arena.nodes[index].nameOffset;
-        const bindingLine = arena.nodes[index].nameLine;
-        const bindingColumn = arena.nodes[index].nameColumn;
-        recordBindingResolution(
-          modules,
-          moduleIndex,
-          bindingOffset,
-          bindingLine,
-          bindingColumn,
-          bindingName,
-          false,
-          elementType,
-          inout evidence
-        );
-      }
-    }
-    for (const binding of arena.nodes[index].objectBindings) {
-      const fieldType = iterationObjectFieldType(
-        modules,
-        moduleIndex,
-        iterableType,
-        binding.fieldName
-      );
-      // A pattern names fields of a struct element. Stage 0 has both rules,
-      // in these words.
-      if (kind == StatementKind.forStatement && !steppedLoop && fieldType.byteLength == 0
-        && elementType.byteLength > 0) {
-        if (!typeIsAggregate(module, modules, moduleIndex, elementType)) {
-          throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
-            `object iteration pattern requires struct elements, found ${elementType}`,
-            arena.nodes[index].line, arena.nodes[index].column, 3);
-        }
-        throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
-          `${elementType} has no field "${binding.fieldName}"`,
-          binding.fieldLine, binding.fieldColumn, binding.fieldName.byteLength);
-      }
-      try requireFreshLocal(module, loopBindings, binding.bindingName, binding.bindingLine, binding.bindingColumn);
-      if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, fieldType, true)) {
-        addBorrowedValueBinding(inout loopBindings, binding.bindingName, fieldType, false);
-      } else {
-        addValueBinding(inout loopBindings, binding.bindingName, fieldType);
-      }
-      if (fieldType.byteLength > 0) {
-        const bindingName = binding.bindingName.copyBytes(
-          0,
-          binding.bindingName.byteLength
-        );
-        recordBindingResolution(
-          modules,
-          moduleIndex,
-          binding.bindingOffset,
-          binding.bindingLine,
-          binding.bindingColumn,
-          bindingName,
-          false,
-          fieldType,
-          inout evidence
-        );
+      failure(error) => {
+        try reportError(error, known, firstFailure, inout evidence);
+        while (loopBindings.length > declared) { const dropped = loopBindings.pop(); }
+        declareFailedNames(arena, index, inout loopBindings);
       }
     }
     const bodyEntry = copyValueBindings(loopBindings);
@@ -20176,6 +20322,130 @@ function inferStatement(
   );
   if (nestedContinues) copyBindingFlowStates(inout bindings, nestedBindings);
   return nestedContinues;
+}
+
+// Checks what a `for` loop iterates over and declares its names in the
+// bindings its body starts with.
+function checkLoopHeader(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout loopBindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const kind = arena.nodes[index].kind;
+  let elementType = "";
+  let iterableType = "";
+  match (in arena.nodes[index].expression) {
+    some(iterable) => {
+      iterableType = try inferExpressionType(module, modules, moduleIndex, arena, iterable, inout bindings, inout evidence);
+      elementType = iterationElementType(iterableType);
+      // The collection stays borrowed for the complete iteration body, even
+      // when an individual scalar element is copied into its loop binding.
+      if (collectionHasLength(iterableType)) {
+        match (in iterable.tree) {
+          some(tree) => {
+            const rootIndex = tree.root;
+            const root = expressionStorageRootName(tree, rootIndex);
+            if (root.byteLength > 0) borrowValueBindingInPlace(inout loopBindings, root);
+            let shared = false;
+            const placeType = storagePlaceType(module, modules, moduleIndex, tree, rootIndex, bindings, inout shared);
+            const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+            if (shared && root.byteLength > 0 && asyncContext.byteLength > 0) {
+              addValueBinding(inout loopBindings, sharedLoopRootBinding, root);
+            }
+          }
+          none => {}
+        }
+      }
+    }
+    none => {}
+  }
+  let steppedLoop = false;
+  if (kind == StatementKind.forStatement) {
+    const stepped = try iteratorLoopElementType(module, modules, moduleIndex, arena, index, iterableType,
+      bindings, inout evidence);
+    if (stepped.byteLength > 0) {
+      elementType = move stepped;
+      steppedLoop = true;
+    }
+  }
+  if (arena.nodes[index].name.byteLength > 0) {
+    try requireFreshLocal(module, loopBindings, arena.nodes[index].name,
+      arena.nodes[index].nameLine, arena.nodes[index].nameColumn);
+    if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, elementType, false)) {
+      addBorrowedValueBinding(inout loopBindings, arena.nodes[index].name, elementType, false);
+    } else {
+      addValueBinding(inout loopBindings, arena.nodes[index].name, elementType);
+    }
+    if (elementType.byteLength > 0) {
+      const bindingName = arena.nodes[index].name.copyBytes(
+        0,
+        arena.nodes[index].name.byteLength
+      );
+      const bindingOffset = arena.nodes[index].nameOffset;
+      const bindingLine = arena.nodes[index].nameLine;
+      const bindingColumn = arena.nodes[index].nameColumn;
+      recordBindingResolution(
+        modules,
+        moduleIndex,
+        bindingOffset,
+        bindingLine,
+        bindingColumn,
+        bindingName,
+        false,
+        elementType,
+        inout evidence
+      );
+    }
+  }
+  for (const binding of arena.nodes[index].objectBindings) {
+    const fieldType = iterationObjectFieldType(
+      modules,
+      moduleIndex,
+      iterableType,
+      binding.fieldName
+    );
+    // A pattern names fields of a struct element. Stage 0 has both rules,
+    // in these words.
+    if (kind == StatementKind.forStatement && !steppedLoop && fieldType.byteLength == 0
+      && elementType.byteLength > 0) {
+      if (!typeIsAggregate(module, modules, moduleIndex, elementType)) {
+        throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+          `object iteration pattern requires struct elements, found ${elementType}`,
+          arena.nodes[index].line, arena.nodes[index].column, 3);
+      }
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+        `${elementType} has no field "${binding.fieldName}"`,
+        binding.fieldLine, binding.fieldColumn, binding.fieldName.byteLength);
+    }
+    try requireFreshLocal(module, loopBindings, binding.bindingName, binding.bindingLine, binding.bindingColumn);
+    if (iterationBindingIsBorrowed(modules, moduleIndex, iterableType, fieldType, true)) {
+      addBorrowedValueBinding(inout loopBindings, binding.bindingName, fieldType, false);
+    } else {
+      addValueBinding(inout loopBindings, binding.bindingName, fieldType);
+    }
+    if (fieldType.byteLength > 0) {
+      const bindingName = binding.bindingName.copyBytes(
+        0,
+        binding.bindingName.byteLength
+      );
+      recordBindingResolution(
+        modules,
+        moduleIndex,
+        binding.bindingOffset,
+        binding.bindingLine,
+        binding.bindingColumn,
+        bindingName,
+        false,
+        fieldType,
+        inout evidence
+      );
+    }
+  }
 }
 
 function expressionUsesBinding(
@@ -20868,8 +21138,36 @@ function checkLaterLoopValueIteration(
     expectedReturn, inout iteration, inout exit);
 }
 
-// Checks the boolean condition of an `if` or `while` statement.
+function distrustNarrowing(in declared: Array<NativeValueBinding>, inout narrowed: Array<NativeValueBinding>): void {
+  let index: usize = 0;
+  while (index < declared.length) {
+    if (narrowed[index].typeName != declared[index].typeName) narrowed[index].failed = true;
+    index = index + 1;
+  }
+}
+
+// Checks the boolean condition of an `if` or `while` statement. An error in it
+// leaves the body to be checked all the same.
 function inferStatementCondition(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  index: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const firstFailure = evidence.report.failures;
+  match (attempt checkStatementCondition(module, modules, moduleIndex, arena, index, inout bindings, inout evidence)) {
+    success => {}
+    failure(error) => {
+      const known = statementErrorIsKnown(arena, index, true, bindings, evidence.report);
+      try reportError(error, known, firstFailure, inout evidence);
+    }
+  }
+}
+
+function checkStatementCondition(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -20891,6 +21189,11 @@ function inferStatementCondition(
           actual,
           bindings
         );
+      }
+      if (!arena.nodes[index].compileTime) return;
+      match (in condition.tree) {
+        some(tree) => try requireCompileTimeCondition(module, modules, moduleIndex, tree, tree.root, bindings);
+        none => {}
       }
     }
     none => {}
@@ -20980,6 +21283,7 @@ function inferFunctionExpressions(
     setValueBindingClassAlias(inout bindings, "super", localClassAliasIdentity(declaration.offset));
     addValueBinding(inout bindings, "__z_native_objc_subclass_base", nativeBase);
   }
+  const firstFailure = evidence.report.failures;
   const continues = try inferStatementSequence(
     module,
     modules,
@@ -20990,6 +21294,7 @@ function inferFunctionExpressions(
     inout evidence,
     bodyReturnType
   );
+  if (evidence.report.failures > firstFailure) return;
   if (nativeBase.byteLength > 0 && bodyReturnType != "void" && continues) {
     throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0814", module.path,
       "a native override must return a value on every continuing path",
@@ -21054,6 +21359,7 @@ function inferAggregateConstructor(
   }
   addTypeParameterBindings(inout bindings, typeParameters);
   for (const argument of instanceArguments) { bindings.push(copy argument); }
+  const firstFailure = evidence.report.failures;
   try inferStatementSequence(
     module,
     modules,
@@ -21064,6 +21370,7 @@ function inferAggregateConstructor(
     inout evidence,
     "void"
   );
+  if (evidence.report.failures > firstFailure) return;
   try requireInitializedOutputParameters(
     module,
     initializer.line,
@@ -21550,6 +21857,7 @@ function inferFieldDefault(
   in field: FieldDeclaration,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
+  if (offsetIsUnresolved(evidence.report, field.offset)) return;
   match (in field.defaultValue) {
     some(expression) => {
       let bindings = Array<NativeValueBinding>();
@@ -21604,6 +21912,7 @@ function inferParameterDefaults(
             `parameter "${parameter.name}" cannot have a default value; its type names type parameter "${typeParameter.name}"`,
             parameter.line, parameter.column);
         }
+        if (offsetIsUnresolved(evidence.report, parameter.offset)) continue;
         let bindings = Array<NativeValueBinding>();
         if (declaration.executorAffinity == "thread.main" || ownerExecutorAffinity == "thread.main") {
           addValueBinding(inout bindings, "__z_native_executor_context", "thread.main");
@@ -21792,13 +22101,48 @@ function rejectDuplicateMembers(in module: ParsedModule): void throws ModuleReso
   }
 }
 
+// A function or method: its marks, its body, and, when the body has no error,
+// what only a whole body can break.
+function checkFunction(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in declaration: FunctionDeclaration,
+  in ownerType: String,
+  in ownerExecutorAffinity: String,
+  in ownerTypeParameters: Array<TypeParameter>,
+  in memberName: String,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  try requireOptimizationMarkRules(module, declaration, ownerType.byteLength > 0);
+  const firstCall = evidence.callResolutions.length;
+  const firstFailure = evidence.report.failures;
+  const noInstance = Array<NativeValueBinding>();
+  try inferFunctionExpressions(
+    module,
+    modules,
+    moduleIndex,
+    declaration,
+    ownerType,
+    ownerExecutorAffinity,
+    ownerTypeParameters,
+    noInstance,
+    inout evidence
+  );
+  if (evidence.report.failures > firstFailure) return;
+  if (memberName.byteLength > 0) {
+    try rejectInlineMemberSelfCall(module, moduleIndex, declaration, memberName, evidence, firstCall);
+  }
+  try requireDispatchLoopRules(module, modules, moduleIndex, declaration, evidence);
+}
+
 function validateExpressionTypesAndLocals(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
-  moduleIndex: usize
-): ModuleSemanticEvidence throws ModuleResolveError {
+  moduleIndex: usize,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
   try rejectDuplicateMembers(module);
-  let evidence = emptySemanticEvidence();
   for (const aggregate of module.program.aggregates) {
     if (aggregate.kind == DeclarationKind.classDeclaration) {
       for (const field of aggregate.fields) {
@@ -21826,94 +22170,88 @@ function validateExpressionTypesAndLocals(
       }
     }
   }
+  let nativeSubclasses = false;
   for (const aggregate of module.program.aggregates) {
     match (in aggregate.nativeBase) {
-      some(_) => {
-        evidence = try validateNativeObjCSubclassBodyTypes(module, modules, moduleIndex);
-        evidence.objectiveCSubclasses = try planNativeObjCSubclasses(module, modules, moduleIndex, evidence);
-        break;
-      }
+      some(_) => nativeSubclasses = true;
       none => {}
+    }
+  }
+  if (nativeSubclasses) {
+    try inferNativeObjCSubclasses(module, modules, moduleIndex, inout evidence);
+    if (evidence.report.errors.length == 0) {
+      match (attempt planNativeObjCSubclasses(module, modules, moduleIndex, evidence)) {
+        success(planned) => evidence.objectiveCSubclasses = planned;
+        failure(error) => evidence.report.errors.push(error);
+      }
     }
   }
   const noTypeParameters = Array<TypeParameter>();
   const noInstance = Array<NativeValueBinding>();
   for (const declaration of module.program.functions) {
-    try inferParameterDefaults(module, modules, moduleIndex, declaration, "", noTypeParameters, inout evidence);
+    const outcome = attempt inferParameterDefaults(module, modules, moduleIndex, declaration, "", noTypeParameters,
+      inout evidence);
+    try reportOutcome(outcome, inout evidence);
   }
   for (const aggregate of module.program.aggregates) {
     for (const initializer of aggregate.constructors) {
-      try rejectParameterDefaults(module, initializer.parameters, "a constructor");
+      const outcome = attempt rejectParameterDefaults(module, initializer.parameters, "a constructor");
+      try reportOutcome(outcome, inout evidence);
     }
     for (const method of aggregate.methods) {
-      try inferParameterDefaults(module, modules, moduleIndex, method, aggregate.executorAffinity,
+      const outcome = attempt inferParameterDefaults(module, modules, moduleIndex, method, aggregate.executorAffinity,
         aggregate.typeParameters, inout evidence);
+      try reportOutcome(outcome, inout evidence);
     }
   }
   for (const declaration of module.program.traits) {
     for (const requirement of declaration.methods) {
-      try rejectParameterDefaults(module, requirement.parameters, `trait requirement "${declaration.name}.${requirement.name}"`);
+      const outcome = attempt rejectParameterDefaults(module, requirement.parameters,
+        `trait requirement "${declaration.name}.${requirement.name}"`);
+      try reportOutcome(outcome, inout evidence);
     }
   }
   for (const declaration of module.program.functions) {
-    try requireOptimizationMarkRules(module, declaration, false);
-    const firstCall = evidence.callResolutions.length;
-    try inferFunctionExpressions(
-      module,
-      modules,
-      moduleIndex,
-      declaration,
-      "",
-      "",
-      noTypeParameters,
-      noInstance,
-      inout evidence
-    );
+    let memberName = "";
     const symbolIndex = functionSymbolIndexAt(modules[moduleIndex], declaration.name, declaration.offset);
     if (symbolIndex < modules[moduleIndex].symbols.length) {
-      const memberName = overloadMemberName(modules[moduleIndex].symbols[symbolIndex]);
-      try rejectInlineMemberSelfCall(module, moduleIndex, declaration, memberName, evidence, firstCall);
+      memberName = overloadMemberName(modules[moduleIndex].symbols[symbolIndex]);
     }
-    try requireDispatchLoopRules(module, modules, moduleIndex, declaration, evidence);
+    const outcome = attempt checkFunction(module, modules, moduleIndex, declaration, "", "", noTypeParameters,
+      memberName, inout evidence);
+    try reportOutcome(outcome, inout evidence);
   }
   for (const aggregate of module.program.aggregates) {
     match (in aggregate.nativeBase) { some(_) => continue; none => {} }
-    try validateThreadOptOuts(module, modules, moduleIndex, aggregate);
+    const optOuts = attempt validateThreadOptOuts(module, modules, moduleIndex, aggregate);
+    try reportOutcome(optOuts, inout evidence);
     // Bound by its own declaration or through a field, as construction is.
     const defaultAffinity = typeHasMainExecutorLifecycle(modules, moduleIndex, aggregate.name) ? "thread.main" : "";
     for (const field of aggregate.fields) {
-      try inferFieldDefault(module, modules, moduleIndex, defaultAffinity, aggregate.typeParameters,
+      const outcome = attempt inferFieldDefault(module, modules, moduleIndex, defaultAffinity, aggregate.typeParameters,
         field, inout evidence);
+      try reportOutcome(outcome, inout evidence);
     }
     for (const initializer of aggregate.constructors) {
-      try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
+      const outcome = attempt inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer,
         aggregate.name, aggregate.typeParameters, noInstance, inout evidence);
+      try reportOutcome(outcome, inout evidence);
     }
     for (const method of aggregate.methods) {
-      try requireOptimizationMarkRules(module, method, true);
-      const firstCall = evidence.callResolutions.length;
-      try inferFunctionExpressions(
-        module,
-        modules,
-        moduleIndex,
-        method,
-        aggregate.name,
-        aggregate.executorAffinity,
-        aggregate.typeParameters,
-        noInstance,
-        inout evidence
-      );
       const memberName = `${aggregate.name}.${declaredMethodName(modules[moduleIndex], aggregate.name, method)}`;
-      try rejectInlineMemberSelfCall(module, moduleIndex, method, memberName, evidence, firstCall);
-      try requireDispatchLoopRules(module, modules, moduleIndex, method, evidence);
+      const outcome = attempt checkFunction(module, modules, moduleIndex, method, aggregate.name,
+        aggregate.executorAffinity, aggregate.typeParameters, memberName, inout evidence);
+      try reportOutcome(outcome, inout evidence);
     }
     match (in aggregate.deinitializer) {
-      some(deinitializer) => try inferAggregateDeinit(module, modules, moduleIndex, aggregate, deinitializer,
-        aggregate.name, aggregate.typeParameters, noInstance, inout evidence);
+      some(deinitializer) => {
+        const outcome = attempt inferAggregateDeinit(module, modules, moduleIndex, aggregate, deinitializer,
+          aggregate.name, aggregate.typeParameters, noInstance, inout evidence);
+        try reportOutcome(outcome, inout evidence);
+      }
       none => {}
     }
   }
-  return evidence;
 }
 
 // Uses the ordinary expression/call/loan checker, but never the ordinary Z
@@ -21922,21 +22260,29 @@ function validateExpressionTypesAndLocals(
 export function validateNativeObjCSubclassBodyTypes(
   in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize
 ): ModuleSemanticEvidence throws ModuleResolveError {
-  const noInstance = Array<NativeValueBinding>();
   let evidence = emptySemanticEvidence();
-  let validatedTypes = false;
+  try validateModuleTypes(module, modules, moduleIndex, inout evidence.report);
+  for (const aggregate of module.program.aggregates) {
+    match (in aggregate.nativeBase) { some(_) => {} none => continue; }
+    try resolveAggregateNames(module, modules[moduleIndex].symbols, aggregate, inout evidence.report);
+  }
+  try inferNativeObjCSubclasses(module, modules, moduleIndex, inout evidence);
+  return evidence;
+}
+
+// The bodies of the module's native subclasses, its names and declared types
+// checked before.
+function inferNativeObjCSubclasses(
+  in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const noInstance = Array<NativeValueBinding>();
   for (const aggregate of module.program.aggregates) {
     match (in aggregate.nativeBase) { some(_) => {} none => continue; }
     const base = nativeObjCSubclassBase(modules, moduleIndex, aggregate.name);
     if (base.byteLength == 0) continue;
-    if (!validatedTypes) {
-      try validateModuleTypes(module, modules, moduleIndex);
-      validatedTypes = true;
-    }
-    try resolveAggregateNames(module, modules[moduleIndex].symbols, aggregate);
     try inferNativeObjCSubclassBodies(module, modules, moduleIndex, aggregate, aggregate.name, noInstance, inout evidence);
   }
-  return evidence;
 }
 
 // The constructor, methods, and deinit of one subclass, whose `this` has the
@@ -21979,8 +22325,9 @@ function inferNativeObjCSubclassBodies(
       initializer.body.roots, inout bindings, inout evidence, "void");
   }
   for (const method of aggregate.methods) {
-    try inferFunctionExpressions(module, modules, moduleIndex, method,
+    const outcome = attempt inferFunctionExpressions(module, modules, moduleIndex, method,
       ownerType, aggregate.executorAffinity, aggregate.typeParameters, instanceArguments, inout evidence);
+    try reportOutcome(outcome, inout evidence);
   }
   match (in aggregate.deinitializer) {
     some(deinitializer) => {
@@ -22512,7 +22859,62 @@ function memberSatisfiesTrait(
   };
 }
 
+// Whether each module, and every one it imports, declares its types without an
+// error. A body that uses one that failed would only repeat it.
+function modulesWithSoundTypes(in modules: Array<ResolvedModule>, in declared: Array<boolean>): Array<boolean> {
+  let sound = copy declared;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    let index: usize = 0;
+    while (index < modules.length) {
+      for (const dependency of modules[index].dependencies) {
+        if (sound[index] && !sound[dependency]) {
+          sound[index] = false;
+          changed = true;
+        }
+      }
+      index = index + 1;
+    }
+  }
+  return sound;
+}
+
+function errorComesBefore(in left: ModuleResolveError, in right: ModuleResolveError): boolean {
+  return left.line < right.line || (left.line == right.line && left.column < right.column);
+}
+
+// Adds a module's errors by place. Two that came one after the other at one
+// place keep that order.
+function appendErrorsByPlace(in found: Array<ModuleResolveError>, inout errors: Array<ModuleResolveError>): void {
+  const first = errors.length;
+  for (const error of found) {
+    errors.push(copy error);
+    let position = errors.length - 1;
+    while (position > first && errorComesBefore(errors[position], errors[position - 1])) {
+      const later = copy errors[position - 1];
+      errors[position - 1] = copy errors[position];
+      errors[position] = later;
+      position = position - 1;
+    }
+  }
+}
+
+// As checkParsedModules, stopping with the first error.
 export function resolveParsedModulesWithForeignContracts(
+  in parsed: Array<ParsedModule>,
+  in entryPath: String,
+  in foreignContracts: Array<NativeForeignModuleContract>
+): ModuleGraph throws ModuleResolveError {
+  const graph = try checkParsedModules(parsed, entryPath, foreignContracts);
+  if (graph.errors.length > 0) throw copy graph.errors[0];
+  return graph;
+}
+
+// Resolves and checks every module. An error in a body is recorded in the
+// graph and the check goes on; one in what a body needs first, as an import or
+// a header's contract, is thrown.
+export function checkParsedModules(
   in parsed: Array<ParsedModule>,
   in entryPath: String,
   in foreignContracts: Array<NativeForeignModuleContract>
@@ -22535,22 +22937,50 @@ export function resolveParsedModulesWithForeignContracts(
   try validateNativeCLayouts(parsed, modules);
   try validateOverloadSets(parsed, modules);
   try validateNativeCExports(parsed, modules);
+  let declared = Array<boolean>();
+  let reports = Array<ErrorReport>();
+  for (const module of parsed) {
+    const index = reports.length;
+    let report = ErrorReport({ collects: true });
+    match (attempt validateModuleTypes(module, modules, index, inout report)) {
+      success => declared.push(true);
+      failure(error) => {
+        declared.push(false);
+        report.errors.push(error);
+      }
+    }
+    try validateModuleNames(module, modules[index].symbols, inout report);
+    reports.push(report);
+  }
+  const sound = modulesWithSoundTypes(modules, declared);
+  let errors = Array<ModuleResolveError>();
   let index: usize = 0;
   while (index < parsed.length) {
-    try validateModuleTypes(parsed[index], modules, index);
-    try validateModuleNames(parsed[index], modules[index].symbols);
+    let evidence = emptySemanticEvidence();
+    evidence.report = copy reports[index];
+    if (sound[index]) {
+      match (attempt validateExpressionTypesAndLocals(parsed[index], modules, index, inout evidence)) {
+        success => {}
+        failure(error) => evidence.report.errors.push(error);
+      }
+    }
+    appendErrorsByPlace(evidence.report.errors, inout errors);
+    evidence.report = ErrorReport({});
+    modules[index].semanticEvidence = evidence;
     index = index + 1;
   }
-  index = 0;
-  while (index < parsed.length) {
-    modules[index].semanticEvidence = try validateExpressionTypesAndLocals(parsed[index], modules, index);
-    index = index + 1;
+  const dependencyOrder = match (attempt resolveModuleOrder(parsed, modules, entry)) {
+    success(order) => order;
+    failure(error) => {
+      errors.push(error);
+      select Array<usize>();
+    }
+  };
+  if (errors.length == 0) {
+    markTraitMethods(parsed, inout modules);
+    try validateNativeObjCSubclassRawAccess(parsed, modules);
   }
-  markTraitMethods(parsed, inout modules);
-
-  try validateNativeObjCSubclassRawAccess(parsed, modules);
-  const dependencyOrder = try resolveModuleOrder(parsed, modules, entry);
-  return ModuleGraph({ modules, dependencyOrder, entry });
+  return ModuleGraph({ modules, dependencyOrder, entry, errors });
 }
 
 // The graph's declarations without its bodies: imports and declaration
@@ -22593,7 +23023,9 @@ export function resolveModuleDeclarations(
   }
   let index: usize = 0;
   while (index < parsed.length) {
-    match (attempt validateModuleTypes(parsed[index], modules, index)) {
+    // Holds the errors in bodies, which are not listed.
+    let report = ErrorReport({ collects: true });
+    match (attempt validateModuleTypes(parsed[index], modules, index, inout report)) {
       success => {}
       failure(error) => errors.push(error);
     }
