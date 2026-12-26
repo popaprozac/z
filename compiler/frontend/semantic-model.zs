@@ -182,6 +182,33 @@ export struct ModuleStaticMethodValue {
   name: String;
 }
 
+// The errors of a check that goes on past them. Only a module's own evidence
+// collects: a trial's, a later loop iteration's, and an instance's stop at
+// their first error.
+export struct ErrorReport {
+  collects: boolean = false;
+  errors: Array<ModuleResolveError> = Array<ModuleResolveError>();
+  // The offset of the statement, field, or parameter whose names are being
+  // resolved, and of each with one that did not: the check of its types reports
+  // nothing more on those. A local's written type has its own.
+  place: usize = 0;
+  unresolved: Array<usize> = Array<usize>();
+  // Counts each error the type check met, reported or not: a count that moved
+  // while something was checked means it holds one.
+  failures: usize = 0;
+}
+
+// Records the first error in the statement, field, or parameter being checked,
+// or throws it when the check stops at its first.
+export function reportUnresolved(error: ModuleResolveError, inout report: ErrorReport): void throws ModuleResolveError {
+  if (!report.collects) throw error;
+  for (const offset of report.unresolved) {
+    if (offset == report.place) return;
+  }
+  report.errors.push(error);
+  report.unresolved.push(report.place);
+}
+
 export struct ModuleSemanticEvidence {
   callResolutions: Array<ModuleCallResolution>;
   // Derived lookup state; callResolutions remains the protocol truth.
@@ -256,6 +283,7 @@ export struct ModuleSemanticEvidence {
   // loops being checked, innermost last. Each loop takes its own when its
   // body is checked.
   loopExits: Array<NativeLoopExit> = Array<NativeLoopExit>();
+  report: ErrorReport = ErrorReport({});
 }
 
 // Source-owned native classes are not Z ARC aggregates or protocol adapters.
@@ -761,4 +789,7 @@ export struct ModuleGraph {
   modules: Array<ResolvedModule>;
   dependencyOrder: Array<usize>;
   entry: usize;
+  // In module order, and by place within each. A graph with errors answers
+  // questions about its source; only one without them can be lowered.
+  errors: Array<ModuleResolveError> = Array<ModuleResolveError>();
 }

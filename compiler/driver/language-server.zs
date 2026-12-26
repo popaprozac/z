@@ -100,13 +100,13 @@ struct OpenDocument {
   text: String;
   // A `.zd` contract: checked through the Z modules that import its header.
   contract: boolean;
-  // The tokens the last clean check classified, and the text they describe;
-  // while a check fails, those outside the edited span still apply.
+  // The tokens the last check classified, and the text they describe; until
+  // the next one finishes, those outside the edited span still apply.
   tokenText: String = "";
   tokens: Array<SemanticToken> = Array<SemanticToken>();
 }
 
-// The first error a check reports, on the file it names.
+// An error a check reports, on the file it names.
 struct FileDiagnostic {
   path: String;
   line: usize;
@@ -123,8 +123,10 @@ struct FileDiagnostic {
 struct CheckedEntry {
   entryPath: String;
   stale: boolean;
+  // Kept with its errors, so a file that has one still answers; none when it
+  // could not be loaded.
   project: Option<NativeProject>;
-  diagnostic: Option<FileDiagnostic>;
+  diagnostics: Array<FileDiagnostic>;
   // What the last check read, so an edit to one of them marks this stale.
   modulePaths: Array<String>;
   contractPaths: Array<String>;
@@ -1831,11 +1833,22 @@ function parsedDiagnostic(in message: String, in entryPath: String): FileDiagnos
   return FileDiagnostic({ path: copy entryPath, line: 1, column: 1, length: 1, code: "", message: copy message });
 }
 
-// What `z check` does for one entry module, keeping the checked project.
+// What `z check` does for one entry module, keeping the checked project with
+// its errors.
 function checkedProject(in entryPath: String, inout cache: SourceCache): NativeProject throws String {
-  const project = try loadCachedProject(entryPath, Option<String>.none, false, inout cache);
-  try validateExecutableEntry(project, false);
-  const checkedLowering = try lowerModules(project.modules, project.graph);
+  let project = try loadCachedProject(entryPath, Option<String>.none, false, inout cache);
+  if (project.errors.length > 0) return project;
+  match (attempt validateExecutableEntry(project, false)) {
+    success => {}
+    failure(message) => {
+      project.errors.push(message);
+      return project;
+    }
+  }
+  match (attempt lowerModules(project.modules, project.graph)) {
+    success(_) => {}
+    failure(message) => project.errors.push(message);
+  }
   return project;
 }
 
@@ -1865,49 +1878,45 @@ function rangeJson(line: usize, column: usize, length: usize): String {
   return `{"start":{"line":${startLine},"character":${startCharacter}},"end":{"line":${startLine},"character":${startCharacter + length}}}`;
 }
 
-// Every entry's error on `path`, once each.
+// Every entry's errors on `path`, once each.
 function diagnosticsJson(in state: ServerState, in path: String): String {
   let output = TextBuffer();
   output.append("[");
   let written = Array<String>();
   for (const entry of state.entries) {
-    match (in entry.diagnostic) {
-      some(diagnostic) => {
-        if (diagnostic.path == path) {
-          let item = `{"range":${rangeJson(diagnostic.line, diagnostic.column, diagnostic.length)},"severity":1,"source":"z"`;
-          if (diagnostic.code.byteLength > 0) item = `${item},"code":${quoted(diagnostic.code)}`;
-          // As Stage 0's server: the help follows the message, and is data too.
-          if (diagnostic.help.byteLength > 0) {
-            const shown = `${diagnostic.message}\nhelp: ${diagnostic.help}`;
-            item = `${item},"message":${quoted(shown)}`;
-            item = `${item},"data":{"helps":[${quoted(diagnostic.help)}]}`;
-          } else {
-            item = `${item},"message":${quoted(diagnostic.message)}`;
-          }
-          if (diagnostic.notes.length > 0) {
-            let related = TextBuffer();
-            let separator = "";
-            for (const note of diagnostic.notes) {
-              related.append(separator);
-              separator = ",";
-              const noteUri = uriForPath(state, note.path);
-              related.append(`{"location":{"uri":${quoted(noteUri)},"range":${rangeJson(note.line, note.column, note.length)}},"message":${quoted(note.message)}}`);
-            }
-            item = `${item},"relatedInformation":[${related.finish()}]`;
-          }
-          item = `${item}}`;
-          let repeated = false;
-          for (const previous of written) {
-            if (previous == item) repeated = true;
-          }
-          if (!repeated) {
-            if (written.length > 0) output.append(",");
-            output.append(item);
-            written.push(move item);
-          }
-        }
+    for (const diagnostic of entry.diagnostics) {
+      if (diagnostic.path != path) continue;
+      let item = `{"range":${rangeJson(diagnostic.line, diagnostic.column, diagnostic.length)},"severity":1,"source":"z"`;
+      if (diagnostic.code.byteLength > 0) item = `${item},"code":${quoted(diagnostic.code)}`;
+      // As Stage 0's server: the help follows the message, and is data too.
+      if (diagnostic.help.byteLength > 0) {
+        const shown = `${diagnostic.message}\nhelp: ${diagnostic.help}`;
+        item = `${item},"message":${quoted(shown)}`;
+        item = `${item},"data":{"helps":[${quoted(diagnostic.help)}]}`;
+      } else {
+        item = `${item},"message":${quoted(diagnostic.message)}`;
       }
-      none => {}
+      if (diagnostic.notes.length > 0) {
+        let related = TextBuffer();
+        let separator = "";
+        for (const note of diagnostic.notes) {
+          related.append(separator);
+          separator = ",";
+          const noteUri = uriForPath(state, note.path);
+          related.append(`{"location":{"uri":${quoted(noteUri)},"range":${rangeJson(note.line, note.column, note.length)}},"message":${quoted(note.message)}}`);
+        }
+        item = `${item},"relatedInformation":[${related.finish()}]`;
+      }
+      item = `${item}}`;
+      let repeated = false;
+      for (const previous of written) {
+        if (previous == item) repeated = true;
+      }
+      if (!repeated) {
+        if (written.length > 0) output.append(",");
+        output.append(item);
+        written.push(move item);
+      }
     }
   }
   output.append("]");
@@ -1927,11 +1936,8 @@ function publishFor(in state: ServerState, in path: String): void throws String 
     `{"uri":${quoted(uri)},"diagnostics":${diagnosticsJson(state, path)}}`);
 }
 
-function diagnosedPath(in entry: CheckedEntry): String {
-  match (in entry.diagnostic) {
-    some(diagnostic) => return copy diagnostic.path;
-    none => return "";
-  }
+function addDiagnosedPaths(inout paths: Array<String>, in entry: CheckedEntry): void {
+  for (const diagnostic of entry.diagnostics) { addPath(inout paths, diagnostic.path); }
 }
 
 // The `.zd` paths a project's header imports read.
@@ -1948,7 +1954,10 @@ function contractPathsOf(in project: NativeProject): Array<String> {
 
 function checkEntry(inout state: ServerState, at: usize): void throws String {
   const entryPath = copy state.entries[at].entryPath;
-  const previousPath = diagnosedPath(state.entries[at]);
+  // The files that had an error, those that have one, and each open file the
+  // check read.
+  let paths = Array<String>();
+  addDiagnosedPaths(inout paths, state.entries[at]);
   state.entries[at].stale = false;
   const outcome = attempt checkedProject(entryPath, inout state.cache);
   match (outcome) {
@@ -1959,22 +1968,21 @@ function checkEntry(inout state: ServerState, at: usize): void throws String {
       }
       state.entries[at].modulePaths = move modulePaths;
       state.entries[at].contractPaths = contractPathsOf(project);
-      state.entries[at].diagnostic = Option<FileDiagnostic>.none;
+      let diagnostics = Array<FileDiagnostic>();
+      for (const message of project.errors) { diagnostics.push(parsedDiagnostic(message, entryPath)); }
+      state.entries[at].diagnostics = diagnostics;
       state.entries[at].project = Option.some(project);
     }
     failure(message) => {
-      // The paths the last good check read are kept: an edit to one of them
-      // may fix this.
-      state.entries[at].diagnostic = Option.some(parsedDiagnostic(message, entryPath));
+      // The paths the last check that loaded read are kept: an edit to one of
+      // them may fix this.
+      let diagnostics = Array<FileDiagnostic>();
+      diagnostics.push(parsedDiagnostic(message, entryPath));
+      state.entries[at].diagnostics = diagnostics;
       state.entries[at].project = Option<NativeProject>.none;
     }
   }
-  // The file with the error, the one that had it, and each open file the
-  // check read.
-  let paths = Array<String>();
-  const newPath = diagnosedPath(state.entries[at]);
-  if (newPath.byteLength > 0) paths.push(copy newPath);
-  if (previousPath.byteLength > 0) addPath(inout paths, previousPath);
+  addDiagnosedPaths(inout paths, state.entries[at]);
   addPath(inout paths, entryPath);
   for (const document of state.documents) {
     if (!document.contract && readsModule(state.entries[at], document.modulePath)) addPath(inout paths, document.path);
@@ -1991,7 +1999,7 @@ function addPath(inout paths: Array<String>, in path: String): void {
   paths.push(copy path);
 }
 
-// Whether the entry's last good check read the module.
+// Whether the entry's last check that loaded read the module.
 function readsModule(in entry: CheckedEntry, in modulePath: String): boolean {
   if (normalizedModulePath(entry.entryPath) == modulePath) return true;
   for (const path of entry.modulePaths) {
@@ -2004,12 +2012,7 @@ function readsModule(in entry: CheckedEntry, in modulePath: String): boolean {
 // its own.
 function coveredModule(in state: ServerState, in modulePath: String): boolean {
   for (const entry of state.entries) {
-    match (in entry.project) {
-      some(_) => {
-        if (readsModule(entry, modulePath)) return true;
-      }
-      none => {}
-    }
+    if (entrySucceeded(entry) && readsModule(entry, modulePath)) return true;
   }
   return false;
 }
@@ -2043,21 +2046,18 @@ function dropCoveredEntries(inout state: ServerState): void {
   let index: usize = 0;
   while (index < state.entries.length) {
     let covered = false;
-    match (in state.entries[index].project) {
-      some(_) => {
-        const modulePath = normalizedModulePath(state.entries[index].entryPath);
-        let other: usize = 0;
-        while (other < state.entries.length && !covered) {
-          if (other != index && kept[other] && entrySucceeded(state.entries[other]) && readsModule(state.entries[other], modulePath)) {
-            covered = true;
-            for (const contract of state.entries[index].contractPaths) {
-              if (!coversContract(state.entries[other], contract)) covered = false;
-            }
+    if (entrySucceeded(state.entries[index])) {
+      const modulePath = normalizedModulePath(state.entries[index].entryPath);
+      let other: usize = 0;
+      while (other < state.entries.length && !covered) {
+        if (other != index && kept[other] && entrySucceeded(state.entries[other]) && readsModule(state.entries[other], modulePath)) {
+          covered = true;
+          for (const contract of state.entries[index].contractPaths) {
+            if (!coversContract(state.entries[other], contract)) covered = false;
           }
-          other = other + 1;
         }
+        other = other + 1;
       }
-      none => {}
     }
     if (covered) kept[index] = false;
     index = index + 1;
@@ -2086,6 +2086,7 @@ function dropCoveredEntries(inout state: ServerState): void {
 }
 
 function entrySucceeded(in entry: CheckedEntry): boolean {
+  if (entry.diagnostics.length > 0) return false;
   match (in entry.project) {
     some(_) => return true;
     none => return false;
@@ -2133,7 +2134,7 @@ function addEntry(inout state: ServerState, in entryPath: String): void {
     entryPath: copy entryPath,
     stale: true,
     project: Option<NativeProject>.none,
-    diagnostic: Option<FileDiagnostic>.none,
+    diagnostics: Array<FileDiagnostic>(),
     modulePaths: Array<String>(),
     contractPaths: Array<String>(),
   }));
@@ -2168,7 +2169,7 @@ function addDocumentEntries(inout state: ServerState): void {
 }
 
 // An edit to `modulePath` reaches every entry whose check read it, and every
-// entry whose last check failed.
+// entry that could not be loaded.
 function markDependentsStale(inout state: ServerState, in modulePath: String): void {
   let index: usize = 0;
   while (index < state.entries.length) {
@@ -3061,9 +3062,10 @@ function classifiedOf(in table: TokenTable): Array<SemanticToken> {
   return classified;
 }
 
-// Classifies a document's names from a clean check that read it: its own
-// module's check, else any; false when none holds it.
-function classifyChecked(in state: ServerState, at: usize, inout table: TokenTable): boolean {
+// Classifies a document's names from a check that read it, its own module's
+// or else any, and gives whether that check was clean: one with errors leaves
+// some names out. None when no check holds the document.
+function classifyChecked(in state: ServerState, at: usize, inout table: TokenTable): Option<boolean> {
   const document = view state.documents[at];
   let order = Array<usize>();
   const own = entryIndex(state, document.path);
@@ -3111,7 +3113,7 @@ function classifyChecked(in state: ServerState, at: usize, inout table: TokenTab
               }
               token = token + 1;
             }
-            return true;
+            return Option.some(entrySucceeded(state.entries[entry]));
           }
           none => {}
         }
@@ -3119,7 +3121,7 @@ function classifyChecked(in state: ServerState, at: usize, inout table: TokenTab
       none => {}
     }
   }
-  return false;
+  return Option<boolean>.none;
 }
 
 // Two token lists in document order as one; at a shared start, the first's.
@@ -3206,10 +3208,11 @@ function encodedTokens(in text: String, in tokens: Array<SemanticToken>): String
   return output.finish();
 }
 
-// A document's tokens, without waiting for a check: from the last clean check
-// when it is current, else the keywords and attributes of the text with the
-// last clean tokens outside what was edited since. Each finished check
-// publishes diagnostics, after which the editor asks again.
+// A document's tokens, without waiting for a check: from the last check when
+// it is current, else the keywords and attributes of the text. Unless that
+// check was clean, the earlier tokens outside what was edited since fill in
+// the rest. Each finished check publishes diagnostics, after which the editor
+// asks again.
 function semanticTokensResult(inout state: ServerState, in body: String): String throws String {
   const message = match (attempt json.decode<LspCloseMessage>(body)) {
     success(decoded) => decoded;
@@ -3225,19 +3228,26 @@ function semanticTokensResult(inout state: ServerState, in body: String): String
       let table = tokenTable(text, tokens);
       classifyAttributes(inout table);
       classifyKeywords(inout table);
-      let checked = false;
+      let checked = Option<boolean>.none;
       if (state.documents[at].contract) {
         classifyContractDeclarations(inout table);
-        checked = true;
+        checked = Option.some(true);
       } else if (!hasStaleEntries(state)) {
         checked = classifyChecked(state, at, inout table);
       }
       fresh = classifiedOf(table);
-      if (checked) {
-        const result = encodedTokens(text, fresh);
-        state.documents[at].tokenText = copy text;
-        state.documents[at].tokens = fresh;
-        return result;
+      match (checked) {
+        some(clean) => {
+          if (!clean) {
+            const earlier = keptTokens(state.documents[at].tokenText, text, state.documents[at].tokens);
+            fresh = mergedTokens(fresh, earlier);
+          }
+          const result = encodedTokens(text, fresh);
+          state.documents[at].tokenText = copy text;
+          state.documents[at].tokens = fresh;
+          return result;
+        }
+        none => {}
       }
     }
     failure(_) => {}
@@ -3462,7 +3472,7 @@ function closeDocument(inout state: ServerState, in body: String): void throws S
         if (entryNeeded(state.documents, entry)) {
           state.entries.push(move entry);
         } else {
-          dropped.push(diagnosedPath(entry));
+          addDiagnosedPaths(inout dropped, entry);
         }
       }
       none => draining = false;
@@ -3472,7 +3482,7 @@ function closeDocument(inout state: ServerState, in body: String): void throws S
   addDocumentEntries(inout state);
   try notify("textDocument/publishDiagnostics", `{"uri":${quoted(message.params.textDocument.uri)},"diagnostics":[]}`);
   for (const droppedPath of dropped) {
-    if (droppedPath.byteLength > 0 && droppedPath != path && droppedPath != modulePath) try publishFor(state, droppedPath);
+    if (droppedPath != path && droppedPath != modulePath) try publishFor(state, droppedPath);
   }
   markDependentsStale(inout state, modulePath);
 }

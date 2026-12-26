@@ -1,6 +1,7 @@
 import fs from "std/fs";
 import process from "std/process";
 import { Set } from "std/collections";
+import { TextBuffer } from "std/text";
 import { compilerHostArchitecture, compilerHostPlatform } from "./host-platform.zs";
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
@@ -17,8 +18,8 @@ import {
   sourceStandardModuleRelativePath,
 } from "../frontend/module-paths.zs";
 import {
+  checkParsedModules,
   resolveModuleDeclarations,
-  resolveParsedModulesWithForeignContracts,
 } from "../frontend/module-resolver.zs";
 import { ParsedModule } from "../frontend/module-symbols.zs";
 import {
@@ -53,6 +54,9 @@ export struct NativeProject {
   modules: Array<ParsedModule>;
   foreignModules: Array<NativeForeignModuleContract>;
   graph: ModuleGraph;
+  // Each error the check found, as `z check` prints it. A project with any
+  // answers questions about its source; only one without can be built.
+  errors: Array<String> = Array<String>();
 }
 
 // A project's declarations, its bodies unchecked, with each declaration error
@@ -334,12 +338,48 @@ export function loadProject(
   // Not in loadCachedProject, which `z lsp` checks with on every edit.
   evictForeignCaches(inout cache);
   return match (loaded) {
-    success(project) => project;
+    success(project) => {
+      if (project.errors.length > 0) throw errorList(project.errors);
+      select project;
+    }
     failure(message) => throw message;
   };
 }
 
-// As loadProject, reading through `cache` and keeping what it can reuse.
+// How many errors a command prints; `z lsp` publishes them all.
+const PRINTED_ERRORS: usize = 20;
+
+function errorList(in errors: Array<String>): String {
+  let output = TextBuffer();
+  let index: usize = 0;
+  while (index < errors.length && index < PRINTED_ERRORS) {
+    if (index > 0) output.append("\n\n");
+    output.append(errors[index]);
+    index = index + 1;
+  }
+  const rest = errors.length - index;
+  if (rest > 0) output.append(`\n\nand ${rest} more ${rest == 1 ? "error" : "errors"}`);
+  return output.finish();
+}
+
+// The error with its source line, read through `cache`.
+function errorMessage(in cache: SourceCache, in error: ModuleResolveError): String {
+  return match (attempt readSourceText(cache, error.path)) {
+    success(source) => diagnosticMessage(error, source);
+    failure(_) => error.code.byteLength > 0
+      ? `${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`
+      : `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
+  };
+}
+
+function errorMessages(in cache: SourceCache, in errors: Array<ModuleResolveError>): Array<String> {
+  let messages = Array<String>();
+  for (const error of errors) { messages.push(errorMessage(cache, error)); }
+  return messages;
+}
+
+// As loadProject, reading through `cache` and keeping what it can reuse. A
+// project whose check found errors is returned with them, not ready to lower.
 export function loadCachedProject(
   in entryPath: String,
   in generatedPath: Option<String>,
@@ -377,22 +417,19 @@ export function loadCachedProject(
   );
   try loadIterationModule(inout modules);
 
-  const baseGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
+  const baseGraphOutcome = attempt checkParsedModules(
     modules,
     canonicalEntry,
     foreignModules
   );
   let graph = match (baseGraphOutcome) {
     success(graph) => graph;
-    failure(error) => {
-      const sourceOutcome = attempt readSourceText(cache, error.path);
-      const message = match (sourceOutcome) {
-        success(source) => diagnosticMessage(error, source);
-        failure(_) => `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
-      };
-      throw message;
-    }
+    failure(error) => throw errorMessage(cache, error);
   };
+  if (graph.errors.length > 0) {
+    const errors = errorMessages(cache, graph.errors);
+    return NativeProject({ entryPath: canonicalEntry, config, modules, foreignModules, graph, errors });
+  }
   if (config.generatedCallAdapters.length > 0) {
     let generatedPaths = Array<String>();
     {
@@ -423,34 +460,27 @@ export function loadCachedProject(
     }
     try loadIterationModule(inout modules);
     try requireSingleAdapterExports(modules, config);
-    const adaptedGraphOutcome = attempt resolveParsedModulesWithForeignContracts(
+    const adaptedGraphOutcome = attempt checkParsedModules(
       modules,
       canonicalEntry,
       foreignModules
     );
     const adaptedGraph = match (adaptedGraphOutcome) {
       success(adapted) => adapted;
-      failure(error) => {
-        const sourceOutcome = attempt readSourceText(cache, error.path);
-        const message = match (sourceOutcome) {
-          success(source) => diagnosticMessage(error, source);
-          failure(_) => `${error.path}:${error.line}:${error.column}: error: ${error.message}`;
-        };
-        throw message;
-      }
+      failure(error) => throw errorMessage(cache, error);
     };
     graph = adaptedGraph;
+    if (graph.errors.length > 0) {
+      const errors = errorMessages(cache, graph.errors);
+      return NativeProject({ entryPath: canonicalEntry, config, modules, foreignModules, graph, errors });
+    }
   }
-  const preparedOutcome = attempt prepareCheckedModules(inout modules, graph, release);
-  match (preparedOutcome) {
+  match (attempt prepareCheckedModules(inout modules, graph, release)) {
     success => {}
     failure(error) => {
-      const sourceOutcome = attempt readSourceText(cache, error.path);
-      const message = match (sourceOutcome) {
-        success(source) => diagnosticMessage(error, source);
-        failure(_) => `${error.path}:${error.line}:${error.column}: error[${error.code}]: ${error.message}`;
-      };
-      throw message;
+      let errors = Array<String>();
+      errors.push(errorMessage(cache, error));
+      return NativeProject({ entryPath: canonicalEntry, config, modules, foreignModules, graph, errors });
     }
   }
   // A framework header links its framework, as in Stage 0, so a single-file

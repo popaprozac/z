@@ -57,6 +57,7 @@ import {
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import {
+  ErrorReport,
   ModuleResolveError,
   ModuleResolveErrorKind,
   ModuleMethodSignature,
@@ -65,6 +66,7 @@ import {
   ResolvedModule,
   codedModuleResolutionError,
   moduleResolutionError,
+  reportUnresolved,
 } from "./semantic-model.zs";
 import {
   typeContainsMoveOnlyNative,
@@ -833,38 +835,50 @@ function validateExpressionTypes(
   }
 }
 
+// The types a statement writes, its own and those in its expressions.
+function validateStatementTypes(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeBindings: Array<NativeTypeParameterBinding>,
+  in arena: StatementArena,
+  index: usize,
+  inout report: ErrorReport
+): void throws ModuleResolveError {
+  match (in arena.nodes[index].typeAnnotation) {
+    some(type) => match (attempt validateTypeReference(module, modules, moduleIndex, typeBindings, type)) {
+      success => {}
+      failure(error) => {
+        report.unresolved.push(type.offset);
+        throw error;
+      }
+    }
+    none => {}
+  }
+  match (in arena.nodes[index].expression) {
+    some(expression) => try validateExpressionTypes(module, modules, moduleIndex, typeBindings, expression);
+    none => {}
+  }
+  match (in arena.nodes[index].secondExpression) {
+    some(expression) => try validateExpressionTypes(module, modules, moduleIndex, typeBindings, expression);
+    none => {}
+  }
+}
+
 function validateArenaTypes(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in typeBindings: Array<NativeTypeParameterBinding>,
-  in arena: StatementArena
+  in arena: StatementArena,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   let index: usize = 0;
   while (index < arena.nodes.length) {
-    match (in arena.nodes[index].typeAnnotation) {
-      some(type) => try validateTypeReference(module, modules, moduleIndex, typeBindings, type);
-      none => {}
-    }
-    match (in arena.nodes[index].expression) {
-      some(expression) => try validateExpressionTypes(
-        module,
-        modules,
-        moduleIndex,
-        typeBindings,
-        expression
-      );
-      none => {}
-    }
-    match (in arena.nodes[index].secondExpression) {
-      some(expression) => try validateExpressionTypes(
-        module,
-        modules,
-        moduleIndex,
-        typeBindings,
-        expression
-      );
-      none => {}
+    report.place = arena.nodes[index].offset;
+    match (attempt validateStatementTypes(module, modules, moduleIndex, typeBindings, arena, index, inout report)) {
+      success => {}
+      failure(error) => try reportUnresolved(error, inout report);
     }
     index = index + 1;
   }
@@ -974,7 +988,8 @@ function validateFunctionTypes(
   in declaration: FunctionDeclaration,
   method: boolean,
   valueStructMethod: boolean,
-  in ownerAffinity: String
+  in ownerAffinity: String,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   if (declaration.threadContract.byteLength > 0) {
     if (declaration.threadContract != "thread.any") throw validationError(
@@ -1191,7 +1206,7 @@ function validateFunctionTypes(
     some(error) => try validateTypeReference(module, modules, moduleIndex, bindings, error);
     none => {}
   }
-  try validateArenaTypes(module, modules, moduleIndex, bindings, declaration.body);
+  try validateArenaTypes(module, modules, moduleIndex, bindings, declaration.body, inout report);
 }
 
 function validateConstructorTypes(
@@ -1199,7 +1214,8 @@ function validateConstructorTypes(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   in typeBindings: Array<NativeTypeParameterBinding>,
-  in declaration: ConstructorDeclaration
+  in declaration: ConstructorDeclaration,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   try requireDistinctParameters(module, declaration.parameters);
   for (const parameter of declaration.parameters) {
@@ -1231,7 +1247,7 @@ function validateConstructorTypes(
     some(error) => try validateTypeReference(module, modules, moduleIndex, typeBindings, error);
     none => {}
   }
-  try validateArenaTypes(module, modules, moduleIndex, typeBindings, declaration.body);
+  try validateArenaTypes(module, modules, moduleIndex, typeBindings, declaration.body, inout report);
 }
 
 // A trait requirement, after the trait's type parameters take the
@@ -1490,7 +1506,8 @@ function validateAggregateTypes(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
-  in declaration: AggregateDeclaration
+  in declaration: AggregateDeclaration,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   let empty = Array<NativeTypeParameterBinding>();
   const bindings = try validateTypeParameters(
@@ -1660,7 +1677,7 @@ function validateAggregateTypes(
     }
   }
   for (const initializer of declaration.constructors) {
-    try validateConstructorTypes(module, modules, moduleIndex, bindings, initializer);
+    try validateConstructorTypes(module, modules, moduleIndex, bindings, initializer, inout report);
   }
   for (const method of declaration.methods) {
     // A borrowed struct receiver cannot stay live in a suspended task frame
@@ -1682,7 +1699,8 @@ function validateAggregateTypes(
       method,
       true,
       declaration.kind == DeclarationKind.structDeclaration,
-      declaration.executorAffinity
+      declaration.executorAffinity,
+      inout report
     );
     try validateViewReturn(
       module,
@@ -1718,7 +1736,7 @@ function validateAggregateTypes(
           }
         }
       }
-      try validateArenaTypes(module, modules, moduleIndex, bindings, deinitializer.body);
+      try validateArenaTypes(module, modules, moduleIndex, bindings, deinitializer.body, inout report);
     }
     none => {}
   }
@@ -1728,7 +1746,8 @@ function validateTraitTypes(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
-  in declaration: TraitDeclaration
+  in declaration: TraitDeclaration,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   let empty = Array<NativeTypeParameterBinding>();
   const bindings = try validateTypeParameters(
@@ -1739,7 +1758,7 @@ function validateTraitTypes(
     declaration.typeParameters
   );
   for (const method of declaration.methods) {
-    try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false, "");
+    try validateFunctionTypes(module, modules, moduleIndex, bindings, method, true, false, "", inout report);
     let returnViewVisiting = Array<String>();
     if (typeContainsStoredView(
       modules,
@@ -2224,10 +2243,13 @@ function requireFiniteValueLayout(
   }
 }
 
+// Checks the types a module writes. An error in a declaration is thrown; one
+// in a statement goes to the report.
 export function validateModuleTypes(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
-  moduleIndex: usize
+  moduleIndex: usize,
+  inout report: ErrorReport
 ): void throws ModuleResolveError {
   let empty = Array<NativeTypeParameterBinding>();
   for (const declaration of module.program.typeAliases) {
@@ -2246,14 +2268,14 @@ export function validateModuleTypes(
     inout empty
   );
   for (const declaration of module.program.functions) {
-    try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false, "");
+    try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false, "", inout report);
     try validateViewReturn(module, modules, moduleIndex, declaration, false, false);
   }
   for (const declaration of module.program.aggregates) {
-    try validateAggregateTypes(module, modules, moduleIndex, declaration);
+    try validateAggregateTypes(module, modules, moduleIndex, declaration, inout report);
   }
   for (const declaration of module.program.traits) {
-    try validateTraitTypes(module, modules, moduleIndex, declaration);
+    try validateTraitTypes(module, modules, moduleIndex, declaration, inout report);
   }
   for (const declaration of module.program.enums) {
     try validateEnumTypes(module, modules, moduleIndex, declaration);

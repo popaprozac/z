@@ -22,6 +22,33 @@ control-flow path (`Z0202`), notes where it moved; when a loop reaches its own
 move again, the note says the move was in an earlier iteration. The help
 suggests `copy` only when the value's type can be copied.
 
+The native compiler goes on past an error in a function, method, constructor,
+or default value, and reports each one it finds, by module and then by place:
+
+```text
+counts.zs:4:22: error: expected i32, found String
+4 |   const count: i32 = "three";
+  |                      ^
+
+counts.zs:5:17: error: unknown name missing
+5 |   const total = missing(count);
+  |                 ^
+```
+
+- A statement reports one error. An `if` or a loop reports one for its header,
+  and its body is checked all the same.
+- What follows from an error already reported is not reported. A local whose
+  declaration has an error has no known type, so a statement that uses it
+  reports nothing. One declared with a type, as `count` above, keeps it.
+- An error in a module's declared types is reported with the unknown names in
+  its bodies. The types in its bodies, and in those of the modules that import
+  it, are checked once it is fixed.
+- A command prints the first 20 errors and how many are left. The language
+  server publishes them all.
+
+A syntax error, and one in an import or a header's contract, still stops the
+check. So does one that only lowering finds, once no other is left.
+
 The bootstrap reserves these code families:
 
 | Range | Area |

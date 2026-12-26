@@ -198,8 +198,10 @@ Foreign-cache locking remains toolchain hardening.
 command before native emission. Lexer, parser, and semantic failures render
 their canonical Z path, line and column, source line, and caret without
 round-tripping through Stage 0, then each note in the same shape and an
-optional `help:` line. `z lsp` reads that output back: notes become the
-diagnostic's related information and the help follows its message.
+optional `help:` line. The check goes on past an error in a body, and a command
+prints the first 20; see [Z diagnostics](../../docs/diagnostics.md). `z lsp`
+reads each one back: notes become the diagnostic's related information and the
+help follows its message.
 
 The bootstrap regression first emits this driver through the trusted Stage-0
 seed, then asks that native executable to build `main.zs` again. The
