@@ -501,7 +501,7 @@ test("reports an unresolved capacity argument without an empty found type", () =
       const bytes = Array<u8>.withCapacity(value.capacity);
     }
     function main(): i32 { return 0; }
-  `, /capacity/, /argument type could not be resolved/);
+  `, /capacity/, /type Slice<u8> has no field capacity/);
 }, 240_000);
 
 test("does not give ordinary immutable receivers teardown privileges", () => {

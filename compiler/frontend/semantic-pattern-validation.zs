@@ -157,6 +157,19 @@ export function requireVisibleField(
       module.path, "native stored fields require direct this access inside a guarded receiver body",
       node.line, node.column);
   }
+  try requireVisibleFieldAt(module, modules, moduleIndex, bindings, field, tree.nodes[index].line, tree.nodes[index].column);
+}
+
+// As requireVisibleField, for a field named at a place outside an expression.
+export function requireVisibleFieldAt(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in field: NativeFieldShape,
+  line: usize,
+  column: usize
+): void throws ModuleResolveError {
   if (field.visibility == "public") return;
   if (field.visibility == "private" && activeOwnerMatches(modules, moduleIndex, bindings, field)) return;
   if (
@@ -175,16 +188,16 @@ export function requireVisibleField(
       ModuleResolveErrorKind.unknownMember,
       module.path,
       `field "${field.name}" is internal to its package`,
-      tree.nodes[index].line,
-      tree.nodes[index].column
+      line,
+      column
     );
   }
   throw moduleResolutionError(
     ModuleResolveErrorKind.unknownMember,
     module.path,
     `field "${field.name}" is private to ${ownerKind} "${field.ownerName}"`,
-    tree.nodes[index].line,
-    tree.nodes[index].column
+    line,
+    column
   );
 }
 

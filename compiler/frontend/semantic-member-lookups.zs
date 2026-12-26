@@ -397,7 +397,8 @@ export function aggregateFieldShape(
   in ownerType: String,
   in fieldName: String
 ): Option<NativeFieldShape> {
-  if (ownerType == "__z_std_text_Utf8Error" && fieldName == "byteOffset") {
+  if (fieldName == "byteOffset"
+    && transparentTypeName(modules, moduleIndex, ownerType) == "__z_std_text_Utf8Error") {
     return Option.some(NativeFieldShape({ name: "byteOffset",
       ownerName: copy ownerType, ownerModuleIndex: moduleIndex, ownerSymbolIndex: 0,
       typeName: "usize", executorAffinity: "", visibility: "public",
