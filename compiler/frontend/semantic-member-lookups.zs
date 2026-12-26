@@ -591,7 +591,7 @@ export function objectiveCClassPropertyShape(
         location.symbolIndex
       ].typeSignature) {
         some(signature) => {
-          if (signature.foreignKind != "objcInterface") {
+          if (signature.foreignKind != "objcInterface" && signature.foreignKind != "objcSubclass") {
             return Option<NativeFieldShape>.none;
           }
           for (const field of signature.fields) {

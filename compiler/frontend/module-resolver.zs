@@ -290,6 +290,7 @@ import {
   typeIsZTrait,
   typeSymbolLocation,
   weakTargetTypeSupported,
+  objectiveCSuperclass,
 } from "./semantic-type-identities.zs";
 import {
   NativeFixedArrayShape,
@@ -10490,6 +10491,55 @@ function requireFunctionValueContext(
   }
 }
 
+// `Type.m` read as a value where `Type` is an Objective-C class, imported or
+// written in Z, and `m` is not a class property: a method named without its
+// call, or no member at all.
+function requireObjectiveCClassValue(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize
+): void throws ModuleResolveError {
+  const typeName = typeExpressionName(tree, tree.nodes[index].children[0]);
+  const name = identifierLookupName(tree.nodes[index].value);
+  const spelled = `${typeName}.${name}`;
+  let objectiveC = false;
+  let owner = copy typeName;
+  while (owner.byteLength > 0) {
+    let superclass = "";
+    match (inferredTypeSymbolLocation(modules, moduleIndex, owner)) {
+      some(location) => {
+        const kind = match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+          some(signature) => copy signature.foreignKind;
+          none => "";
+        };
+        if (kind == "objcInterface" || kind == "objcSubclass") {
+          objectiveC = true;
+          superclass = objectiveCSuperclass(modules, moduleIndex, owner, location);
+        }
+      }
+      none => {}
+    }
+    if (!objectiveC) return;
+    const methods = namedMethodShapes(modules, moduleIndex, owner, name, true, false);
+    if (methods.length > 0) {
+      let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `${spelled} is a class method and has to be called`, tree.nodes[index].line, tree.nodes[index].column);
+      error.help = `call it: ${spelled}(...)`;
+      for (const method of methods) {
+        if (method.signature.parameterTypes.length == 0) error.help = `call it: ${spelled}()`;
+      }
+      throw error;
+    }
+    owner = move superclass;
+  }
+  if (typeName.byteLength > 0) {
+    throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+      `type ${typeName} has no class property ${name}`, tree.nodes[index].line, tree.nodes[index].column);
+  }
+}
+
 // `Type.m` read as a value: a static method's function type, with an overload
 // set's member chosen by the expected type. "" when the name before the dot is
 // not a struct or class written in Z.
@@ -12296,6 +12346,7 @@ function inferExpressionNodeKind(
       const staticMethod = try inferStaticMethodValueType(module, modules, moduleIndex, tree, index, bindings,
         inout evidence);
       if (staticMethod.byteLength > 0) return staticMethod;
+      try requireObjectiveCClassValue(module, modules, moduleIndex, tree, index);
       try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
       try requireBareVariantContext(module, modules, moduleIndex, tree, index, memberName, bindings);
       return "";
