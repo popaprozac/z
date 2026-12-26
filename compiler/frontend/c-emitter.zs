@@ -32286,6 +32286,27 @@ static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tr
     output.append("}\n\n");
   }
   if (usesProcessRun) {
+    output.append("#if defined(_WIN32)\n");
+    output.append("// A Windows program receives one command line and splits it itself. An argument\n");
+    output.append("// with a space, a quote, or nothing in it is quoted by the rules it splits with.\n");
+    output.append("static char *z_stage1_process_quoted_argument(const char *text) {\n");
+    output.append("  const size_t length = strlen(text);\n");
+    output.append("  if (length > (SIZE_MAX - 3) / 2) abort();\n");
+    output.append("  char *quoted = (__typeof__(quoted))malloc(length * 2 + 3);\n");
+    output.append("  if (quoted == NULL) abort();\n");
+    output.append("  if (length > 0 && strpbrk(text, \" \\t\\n\\v\\\"\") == NULL) { memcpy(quoted, text, length + 1); return quoted; }\n");
+    output.append("  size_t written = 0; size_t slashes = 0;\n");
+    output.append("  quoted[written++] = '\"';\n");
+    output.append("  for (size_t index = 0; index < length; index += 1) {\n");
+    output.append("    if (text[index] == '\"') for (slashes += 1; slashes > 0; slashes -= 1) quoted[written++] = '\\\\';\n");
+    output.append("    slashes = text[index] == '\\\\' ? slashes + 1 : 0;\n");
+    output.append("    quoted[written++] = text[index];\n");
+    output.append("  }\n");
+    output.append("  for (; slashes > 0; slashes -= 1) quoted[written++] = '\\\\';\n");
+    output.append("  quoted[written++] = '\"'; quoted[written] = '\\0';\n");
+    output.append("  return quoted;\n");
+    output.append("}\n");
+    output.append("#endif\n");
     output.append("static __attribute__((unused)) Z___z_Result_i32_String z_stage1_process_run(const Z_String *program, Z___z_Slice_String arguments) {\n");
     output.append("  if (program == NULL || (program->length > 0 && memchr(program->data, '\\0', program->length) != NULL)) {\n");
     output.append("    return (Z___z_Result_i32_String){ .tag = Z___z_Result_i32_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"program contains an embedded null byte\") } };\n");
@@ -32299,12 +32320,12 @@ static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tr
     output.append("  native_argv[0] = (char *)(program->data != NULL ? program->data : \"\");\n");
     output.append("  for (size_t index = 0; index < arguments.length; index += 1) native_argv[index + 1] = (char *)(items[index].data != NULL ? items[index].data : \"\");\n");
     output.append("#if defined(_WIN32)\n");
-    output.append("  const intptr_t status = _spawnvp(_P_WAIT, native_argv[0], (const char * const *)native_argv);\n");
-    output.append("  if (status == -1) {\n");
-    output.append("    const int code = errno; free(native_argv);\n");
-    output.append("    return (Z___z_Result_i32_String){ .tag = Z___z_Result_i32_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(code)) } };\n");
-    output.append("  }\n");
+    output.append("  for (size_t index = 0; index <= arguments.length; index += 1) native_argv[index] = z_stage1_process_quoted_argument(native_argv[index]);\n");
+    output.append("  const intptr_t status = _spawnvp(_P_WAIT, program->data != NULL ? program->data : \"\", (const char * const *)native_argv);\n");
+    output.append("  const int code = errno;\n");
+    output.append("  for (size_t index = 0; index <= arguments.length; index += 1) free(native_argv[index]);\n");
     output.append("  free(native_argv);\n");
+    output.append("  if (status == -1) return (Z___z_Result_i32_String){ .tag = Z___z_Result_i32_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(code)) } };\n");
     output.append("  return (Z___z_Result_i32_String){ .tag = Z___z_Result_i32_StringTag_success, .payload = { .success = (int32_t)status } };\n");
     output.append("#else\n");
     output.append("  int error_pipe[2];\n");

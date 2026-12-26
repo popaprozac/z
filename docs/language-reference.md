@@ -5017,6 +5017,10 @@ borrows a stored fixed array or `Array<String>` as a non-escaping
 `Slice<String>`, launches the executable directly without a shell, inherits the
 parent standard streams, and returns its exit code. Failure to launch or wait is
 a typed failure; a child program's nonzero exit is a successful `i32` result.
+A Windows program receives one command line and splits it itself, so there the
+arguments are quoted by the C runtime's rules and arrive as given. A program
+with rules of its own, such as `cmd.exe` or a batch file, may read them
+differently.
 `process.executablePath()` returns the canonical absolute UTF-8 path of the
 currently running executable or throws a typed operating-system `String`
 failure. It is intended for locating resources and helper tools distributed

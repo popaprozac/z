@@ -251,6 +251,26 @@ jobs:
           (cd tests/fixtures/native-package-project && "$z" check framework && "$z" run application | tr -d '\r' | tee "$RUNNER_TEMP/packages.txt")
           grep -qx "total 42" "$RUNNER_TEMP/packages.txt"
 
+          # In a directory with a space in its name, Clang and the program get
+          # their arguments whole, and the program starts itself the same way.
+          mkdir "$RUNNER_TEMP/my app"
+          cp tests/fixtures/native-process-arguments.zs "$RUNNER_TEMP/my app/main.zs"
+          (cd "$RUNNER_TEMP/my app" && "$z" run main.zs | tr -d '\r' | tee "$RUNNER_TEMP/arguments.txt")
+          cat > "$RUNNER_TEMP/arguments-expected.txt" <<'EXPECTED'
+          [plain]
+          []
+          [two words]
+          [tab	here]
+          [say "hi"]
+          [quote"]
+          [back\slash]
+          [ends in \]
+          [\\share\a b\\]
+          [\"]
+          [last]
+          EXPECTED
+          grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/arguments.txt" | diff "$RUNNER_TEMP/arguments-expected.txt" -
+
           # Main's work runs inside a loop that owns the main thread: a Win32
           # message loop on Windows, the wake descriptor and drainMain on Linux.
           (cd tests/fixtures && timeout 60 "$z" run native-main-host-loop.zs | tr -d '\r' | tee "$RUNNER_TEMP/host-loop.txt")
