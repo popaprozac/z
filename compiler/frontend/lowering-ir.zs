@@ -34897,12 +34897,13 @@ function lowerStatementCore(
           match (in source.tree) {
             some(tree) => {
               const root = tree.root;
-              loweredValue = wrapImplicitOwnedTransfer(
-                tree,
-                root,
-                loweredValue,
-                inout expressions
-              );
+              // The value leaves as a returned one does: a conditional gives
+              // up only the arm it selects, and a stored reference is shared.
+              match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, root)) {
+                some(typeName) => loweredValue = try wrapOwnedStorage(program, importedTypes, tree, root,
+                  typeName, loweredValue, inout expressions);
+                none => loweredValue = wrapImplicitOwnedTransfer(tree, root, loweredValue, inout expressions);
+              }
             }
             none => {}
           }
