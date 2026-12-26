@@ -592,6 +592,7 @@ function pruneModuleChains(
   const traits = visibleItems(program, decided, live, 7, program.traits.length);
   const enums = visibleItems(program, decided, live, 8, program.enums.length);
   let pruned = Program({
+    syntaxErrors: copy program.syntaxErrors,
     declarations: Array<Declaration>(),
     imports: Array<ImportDeclaration>(),
     reexports: Array<ImportDeclaration>(),

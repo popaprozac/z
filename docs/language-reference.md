@@ -2974,6 +2974,15 @@ to the nearest unmatched `if`. Conditions are always `boolean`; nullable pointer
 and references require an explicit comparison with `null` rather than
 truthiness.
 
+A member name may be on the line after its `.`, unless that line starts with a
+keyword that begins a statement, such as `const`, `if`, or `return`. The name is
+then missing, which is an error at the `.`:
+
+```zs
+names.                      // error: expected a member name after `.`
+const count = names.length;
+```
+
 Imported Objective-C object identity additionally supports the runtime nominal
 check `value instanceof NativeClass`. The right operand must be an imported
 Objective-C class or a Z class that extends one (Stage 0 accepts only an

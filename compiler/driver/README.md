@@ -65,12 +65,12 @@ such as an unknown type in a signature, an imported name that is not exported,
 or a duplicate declaration, are listed in the top-level `diagnostics` list,
 each with `path`, `line`, `column`, `code` (`null` when the error has none),
 and `message`. A module's signatures are checked up to its first error, so a
-module lists at most one such error. Errors inside bodies are not reported.
+module lists at most one such error. Of the errors inside bodies, only syntax
+errors are listed, before the others.
 The command exits 0 whenever it writes JSON, so a consumer reads `diagnostics`
 rather than the exit status; it exits 1 with nothing on stdout only when
-nothing can be written: a lexer or parser error in any module, since the
-parser does not recover, or an entry, module, or foreign import that cannot be
-loaded. Without the flag, any error fails the command with exit 1, so
+nothing can be written: a lexer error or a syntax error outside a body in any
+module, or an entry, module, or foreign import that cannot be loaded. Without the flag, any error fails the command with exit 1, so
 `diagnostics` is always empty.
 
 This is still narrower than the Stage-0 compiler in language and foreign

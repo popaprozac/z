@@ -108,6 +108,10 @@ export function renderProgram(in path: String, in source: String): String throws
     success(program) => program;
     failure(error) => throw `parser error at ${error.line}:${error.column}: ${error.message}`;
   };
+  if (program.syntaxErrors.length > 0) {
+    const error = copy program.syntaxErrors[0].error;
+    throw `parser error at ${error.line}:${error.column}: ${error.message}`;
+  }
 
   let output = TextBuffer();
   output.append("file");

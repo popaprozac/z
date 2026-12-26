@@ -2914,6 +2914,159 @@ test("reports each error a check finds natively", () => {
         "declared.zs:1:27: error: unknown type Missing",
       ],
     },
+    // A statement that does not parse reports that, and the check goes on after
+    // it. Its names are declared, one with a written type with that type.
+    "syntax.zs": {
+      source: [
+        'import console from "std/console";',
+        "class Meter {",
+        "  private count: i32;",
+        "  constructor(start: i32) { this.count = ; }",
+        "  function next(inout this): i32 { const a = ; return missing1; }",
+        "  deinit { const b = ; }",
+        "}",
+        "function pick(value: Option<i32>): i32 {",
+        "  return match (value) { some(v) => { const c = ; select v; } none => 0; };",
+        "}",
+        "function take(text: String): void {}",
+        "function main(): i32 {",
+        "  const add = (value: i32): i32 => { const d = ; return value; };",
+        "  const { left, inner: right } = ;",
+        "  const [first, second] = ;",
+        "  let kept: String = 1 +;",
+        "  console.log(`${left} ${right} ${first} ${second} ${kept}`);",
+        "  take(move kept);",
+        '  kept = "again";',
+        "  const number: i32 = kept;",
+        "  return pick(1;",
+        "}",
+        'test "a" { const e = ; missing2(); }',
+      ],
+      expected: [
+        "syntax.zs:4:42: error: expected an assignment value",
+        "syntax.zs:5:46: error: expected a variable initializer",
+        "syntax.zs:5:55: error: unknown name missing1",
+        "syntax.zs:6:22: error: expected a variable initializer",
+        "syntax.zs:9:49: error: expected a variable initializer",
+        "syntax.zs:13:48: error: expected a variable initializer",
+        "syntax.zs:14:34: error: expected a variable initializer",
+        "syntax.zs:15:27: error: expected a variable initializer",
+        "syntax.zs:16:25: error: expected a primary expression",
+        "syntax.zs:20:23: error: expected i32, found String",
+        "syntax.zs:21:10: error: unterminated a return value",
+        "syntax.zs:23:22: error: expected a variable initializer",
+        "syntax.zs:23:24: error: unknown name missing2",
+      ],
+    },
+    // It goes on after the statement's `;` or block, or at a line that starts
+    // the next one.
+    "syntax-blocks.zs": {
+      source: [
+        'import console from "std/console";',
+        "function main(): i32 {",
+        "  const x = 1",
+        '  const y: i32 = "two";',
+        "  if (x == ) { missing1(); }",
+        "  else { missing2(); }",
+        "  while (x < 2 { missing3(); }",
+        "  if (x == 1) {",
+        "    const inner = ;",
+        "    missing4();",
+        "  }",
+        "  for (const z of ) { missing5(); }",
+        "  missing6();",
+        "  return 0;",
+        "}",
+      ],
+      expected: [
+        "syntax-blocks.zs:4:3: error: expected `;`, found const",
+        "syntax-blocks.zs:4:18: error: expected i32, found String",
+        "syntax-blocks.zs:5:12: error: expected a primary expression",
+        "syntax-blocks.zs:7:10: error: unterminated a while condition",
+        "syntax-blocks.zs:9:19: error: expected a variable initializer",
+        "syntax-blocks.zs:10:5: error: unknown name missing4",
+        "syntax-blocks.zs:12:19: error: expected a primary expression",
+        "syntax-blocks.zs:13:3: error: unknown name missing6",
+      ],
+    },
+    // A line that starts a statement is not the member's name.
+    "dot.zs": {
+      source: [
+        "struct Box { value: i32; function next(): Box { return Box({ value: this.value + 1 }); } }",
+        "function main(): i32 {",
+        "  const box = Box({ value: 1 });",
+        "  const later = box",
+        "    .next().",
+        "    next();",
+        "  box.match();",
+        "  box.",
+        '  const wrong: i32 = "one";',
+        "  if (later.value == 3) { box. }",
+        "  return 0;",
+        "}",
+      ],
+      expected: [
+        "dot.zs:7:7: error: type Box has no method match",
+        "dot.zs:8:6: error: expected a member name after `.`",
+        "dot.zs:9:22: error: expected i32, found String",
+        "dot.zs:10:30: error: expected a member name after `.`",
+      ],
+    },
+    // Also in a branch this program does not take.
+    "syntax-branches.zs": {
+      source: [
+        'import { target } from "std/target";',
+        "@if(!target.macos && target.macos)",
+        "function other(): void { const a = ; }",
+        "function main(): i32 { return missing; }",
+      ],
+      expected: [
+        "syntax-branches.zs:3:36: error: expected a variable initializer",
+        "syntax-branches.zs:4:31: error: unknown name missing",
+      ],
+    },
+    // What still stops the check does not hide one before it.
+    "syntax-import.zs": {
+      source: [
+        'import { x } from "./nowhere.zs";',
+        "function main(): i32 { const a = ; return 0; }",
+      ],
+      expected: [
+        "syntax-import.zs:2:34: error: expected a variable initializer",
+      ],
+    },
+    "syntax-condition.zs": {
+      source: [
+        "@if(1 == 1)",
+        "function other(): void { const a = ; }",
+        "function main(): i32 { return 0; }",
+      ],
+      expected: [
+        "syntax-condition.zs:2:36: error: expected a variable initializer",
+      ],
+    },
+    "syntax-declaration.zs": {
+      source: [
+        "function first(): void { const a = ; }",
+        "function second(: void {}",
+        "function main(): i32 { return 0; }",
+      ],
+      expected: [
+        "syntax-declaration.zs:1:36: error: expected a variable initializer",
+      ],
+    },
+    "syntax-unclosed.zs": {
+      source: [
+        "function main(): i32 {",
+        "  const a = ;",
+        "  if (true) {",
+        "  return 0;",
+        "}",
+      ],
+      expected: [
+        "syntax-unclosed.zs:2:13: error: expected a variable initializer",
+      ],
+    },
   };
   for (const [name, { source }] of Object.entries(programs)) writeFileSync(resolve(project, name), `${source.join("\n")}\n`);
   for (const [name, { expected }] of Object.entries(programs)) {
@@ -8025,7 +8178,14 @@ test("lists declarations without checking bodies under native metadata --declara
     { ...at(2, "Missing"), message: "unknown type Missing" },
   ]);
 
-  // The parser has no recovery, so a parse error still writes nothing.
+  // So is a syntax error in a body.
+  const unparsed = metadata(["export function view(): i32 {", "  const a = ;", "  return a;", "}"], "--declarations");
+  assert.equal(unparsed.status, 0, unparsed.stderr);
+  assert.deepEqual((JSON.parse(unparsed.stdout) as Document).diagnostics, [
+    { path: `${canonicalProject}/main.zs`, line: 2, column: 13, code: null, message: "expected a variable initializer" },
+  ]);
+
+  // The parse ends at any other, which writes nothing.
   const parseError = metadata(["export function view(: i32 {", "}"], "--declarations");
   assert.equal(parseError.status, 1);
   assert.equal(parseError.stdout, "");
@@ -15624,15 +15784,34 @@ test("colors names from the native check through z lsp", async () => {
     assert.equal(classOf(declared, "value"), "parameter/1");
     assert.equal(classOf(declared, "value", 2), "parameter/0");
 
-    // While an edit fails to parse, names outside it keep their last colors,
-    // keywords come from the text, and the new names get none.
+    // A statement that does not parse colors the name it declares.
     server.drain();
     const broken = main.replace("  return pick(", "  const fresh = oops\n  return pick(");
     server.notify("textDocument/didChange", {
       textDocument: { uri: mainUri, version: 2 }, contentChanges: [{ text: broken }],
     });
     assert.equal((await server.diagnosticsFor(mainUri)).length, 1);
-    const kept = await tokensOf(mainUri, broken);
+    const partial = await tokensOf(mainUri, broken);
+    assert.equal(classOf(partial, "fresh"), "variable/3");
+    assert.equal(classOf(partial, "oops"), "none");
+    assert.equal(classOf(partial, "pick", 2), "function/0");
+    assert.equal(partial.length, colored.length + 2);
+
+    // While an edit ends the parse, names outside it keep their last colors,
+    // keywords come from the text, and the new names get none.
+    server.drain();
+    server.notify("textDocument/didChange", {
+      textDocument: { uri: mainUri, version: 3 }, contentChanges: [{ text: main }],
+    });
+    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
+    assert.deepEqual(await tokensOf(mainUri, main), colored);
+    server.drain();
+    const ended = `${main}const fresh: = oops;\n`;
+    server.notify("textDocument/didChange", {
+      textDocument: { uri: mainUri, version: 4 }, contentChanges: [{ text: ended }],
+    });
+    assert.equal((await server.diagnosticsFor(mainUri)).length, 1);
+    const kept = await tokensOf(mainUri, ended);
     assert.equal(classOf(kept, "fresh"), "none");
     assert.equal(classOf(kept, "oops"), "none");
     assert.equal(classOf(kept, "pick"), "function/1");

@@ -6,7 +6,7 @@ import { compilerHostArchitecture, compilerHostPlatform } from "./host-platform.
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
 import { prepareCheckedModules } from "../frontend/lowering-ir.zs";
-import { addIterationModule, parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
+import { addIterationModule, moduleSyntaxErrors, parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
 import {
   canonicalModulePath,
   importedModulePath,
@@ -145,6 +145,8 @@ function sourcePackageIdentity(
   return selected;
 }
 
+// Loads the module at `path` and what it imports. The errors in statements that
+// did not parse are added to `errors`; any other ends the load.
 function loadModule(
   in path: String,
   in config: NativeProjectConfig,
@@ -156,7 +158,7 @@ function loadModule(
   inout sharedForeignContracts: Array<NativeForeignContractSet>,
   inout cache: SourceCache,
   collectErrors: boolean,
-  inout declarationErrors: Array<ModuleResolveError>
+  inout errors: Array<ModuleResolveError>
 ): void throws String {
   const normalized = normalizedModulePath(path);
   const canonical = try canonicalModulePath(normalized);
@@ -202,6 +204,8 @@ function loadModule(
       };
     }
   };
+  const syntaxErrors = moduleSyntaxErrors(parsed);
+  for (const error of syntaxErrors) { errors.push(copy error); }
   // With `collectErrors`, a parsed module whose declarations clash is kept
   // and its error recorded.
   if (!reused) {
@@ -211,7 +215,7 @@ function loadModule(
       }
       failure(error) => {
         if (!collectErrors) throw diagnosticMessage(error, moduleSource.source);
-        declarationErrors.push(error);
+        errors.push(error);
       }
     }
   }
@@ -313,7 +317,7 @@ function loadModule(
       inout sharedForeignContracts,
       inout cache,
       collectErrors,
-      inout declarationErrors
+      inout errors
     );
   }
 }
@@ -401,8 +405,8 @@ export function loadCachedProject(
   let foreignModules = Array<NativeForeignModuleContract>();
   let sharedForeignContractKeys = Array<String>();
   let sharedForeignContracts = Array<NativeForeignContractSet>();
-  let declarationErrors = Array<ModuleResolveError>();
-  try loadModule(
+  let syntaxErrors = Array<ModuleResolveError>();
+  const loadOutcome = attempt loadModule(
     canonicalEntry,
     config,
     inout loaded,
@@ -413,8 +417,15 @@ export function loadCachedProject(
     inout sharedForeignContracts,
     inout cache,
     false,
-    inout declarationErrors
+    inout syntaxErrors
   );
+  match (loadOutcome) {
+    success => {}
+    failure(message) => {
+      if (syntaxErrors.length > 0) throw errorMessage(cache, syntaxErrors[0]);
+      throw message;
+    }
+  }
   try loadIterationModule(inout modules);
 
   const baseGraphOutcome = attempt checkParsedModules(
@@ -424,7 +435,10 @@ export function loadCachedProject(
   );
   let graph = match (baseGraphOutcome) {
     success(graph) => graph;
-    failure(error) => throw errorMessage(cache, error);
+    failure(error) => {
+      if (syntaxErrors.length > 0) throw errorMessage(cache, syntaxErrors[0]);
+      throw errorMessage(cache, error);
+    }
   };
   if (graph.errors.length > 0) {
     const errors = errorMessages(cache, graph.errors);
@@ -455,7 +469,7 @@ export function loadCachedProject(
         inout sharedForeignContracts,
         inout cache,
         false,
-        inout declarationErrors
+        inout syntaxErrors
       );
     }
     try loadIterationModule(inout modules);

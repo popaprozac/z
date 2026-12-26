@@ -287,8 +287,8 @@ z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 the two-path bootstrap compatibility form writes the requested file.
 `metadata --declarations` lists the program's declarations without checking
 bodies, for generators that run before the generated bodies check: declaration
-errors are listed in its JSON `diagnostics`, and it exits 0 whenever it writes
-JSON. See [the native driver](../compiler/driver/README.md) for the schema. `build`
+errors, and syntax errors in bodies, are listed in its JSON `diagnostics`, and
+it exits 0 whenever it writes JSON. See [the native driver](../compiler/driver/README.md) for the schema. `build`
 retains generated C in its cache while publishing the requested native output.
 Several `z test` runs can go side by side in one project: each builds in a
 directory of its own, and the last to finish leaves its program and C in
@@ -536,8 +536,8 @@ has it, which may be an imported module. Hover shows a binding's checked type,
 or a declaration's signature with its attributes and the comment above it;
 definitions go to Z declarations in any module or package, and to `.zd`
 declarations of header imports. Both work in a file with errors, outside the
-statements that have one. After a syntax error or an import that cannot be
-loaded, they answer nothing. Highlighting colors each name by
+statements that have one. After a syntax error outside a body or an import
+that cannot be loaded, they answer nothing. Highlighting colors each name by
 what the check resolved it to, with Stage 0's token legend: types, classes,
 traits, enums and their members, functions, methods, fields, parameters,
 locals, type parameters, namespaces, and compiler attributes. A name the check
