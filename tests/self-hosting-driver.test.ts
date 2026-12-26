@@ -2564,6 +2564,37 @@ function countLiveChannels(source: string): string {
     + "\n__attribute__((destructor)) static void z_test_verify_channels(void) { const long live = __atomic_load_n(&z_test_live_channels, __ATOMIC_RELAXED); if (live != 0) { fprintf(stderr, \"%ld channels live at exit\\n\", live); abort(); } }\n";
 }
 
+test("gives up a thrown or yielded value once natively", () => {
+  const { directory, driver } = standaloneDriver();
+  // Once freed twice: a conditional's owned arm, and a reference read from a
+  // field. Stage 0 cannot build a generator that yields such a conditional.
+  const source = resolve(projectRoot, "tests/fixtures/native-thrown-value-ownership.zs");
+  const program = resolve(directory, "thrown-value-ownership");
+  const built = spawnSync(driver, ["build", source, program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(built.status, 0, built.stderr);
+  const sanitized = resolve(directory, "thrown-value-ownership-sanitized");
+  const sanitizedBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${program}.c`, "-o", sanitized,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedBuild.status, 0, sanitizedBuild.stderr);
+  const expected = [
+    "first: text first", "second: text second", "neither: neither text first", "parameter: text given",
+    "literal: literal", "again kept: text first", "again new: again text first", "generic: text two",
+    "released other", "node kept: kept", "released kept", "released kept", "node other: other",
+    "released other", "field: held", "still held", "struct: text reason, inside", "released inside",
+    "released inside", "struct: text fresh, fresh", "released fresh", "async kept: text later",
+    "async new: much text later", "yielded text own", "yielded not text own", "yielded lent", "released lent",
+    "yielded made", "released spare", "released made", "yielded spare", "released spare", "released made",
+    "done", "released held", "",
+  ].join("\n");
+  for (const executable of [program, sanitized]) {
+    const run = spawnSync(executable, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, expected);
+  }
+}, 300_000);
+
 test("lists and deletes files and directories natively", () => {
   const { directory, driver } = standaloneDriver();
   const strict = ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror"];
