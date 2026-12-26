@@ -1981,7 +1981,8 @@ function attachModuleContract(
       );
     }
   }
-  if (!matched) {
+  // An import left out for an error leaves its contract without one.
+  if (!matched && parsed[moduleIndex].program.failedNames.length == 0) {
     throw moduleResolutionError(
       ModuleResolveErrorKind.missingModule,
       parsed[moduleIndex].path,

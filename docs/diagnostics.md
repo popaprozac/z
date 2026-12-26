@@ -22,8 +22,8 @@ control-flow path (`Z0202`), notes where it moved; when a loop reaches its own
 move again, the note says the move was in an earlier iteration. The help
 suggests `copy` only when the value's type can be copied.
 
-The native compiler goes on past an error in a function, method, constructor,
-or default value, and reports each one it finds, by module and then by place:
+The native compiler goes on past an error, and reports each one it finds, by
+module and then by place:
 
 ```text
 counts.zs:4:22: error: expected i32, found String
@@ -37,20 +37,23 @@ counts.zs:5:17: error: unknown name missing
 
 - A statement reports one error. An `if` or a loop reports one for its header,
   and its body is checked all the same.
-- In a body, a statement that does not parse reports its syntax error, and the
-  check goes on with the statement after it.
+- A statement or declaration that does not parse reports its syntax error, and
+  the check goes on with the one after it. A string without an end stops with
+  its line. A missing `}` is reported where the next declaration begins.
+- A declaration reports one error, and so does an import whose module or header
+  cannot be loaded. The rest is checked without it.
 - What follows from an error already reported is not reported. A local whose
   declaration has an error has no known type, so a statement that uses it
   reports nothing. One declared with a type, as `count` above, keeps it.
-- An error in a module's declared types is reported with the unknown names in
-  its bodies. The types in its bodies, and in those of the modules that import
-  it, are checked once it is fixed.
+- A statement that uses a function, type, or import with an error of its own
+  reports nothing, in any module. A declaration that names such a type is not
+  checked further, and what uses it is quiet too. Of the bodies in either, only
+  unknown names are reported.
 - A command prints the first 20 errors and how many are left. The language
   server publishes them all.
 
-A syntax error outside a body, and one in an import or a header's contract,
-still stops the check. So does one that only lowering finds, once no other is
-left.
+An error that only lowering finds is reported alone, once no other is left. An
+entry module or a `z.json` that cannot be read stops the command.
 
 The bootstrap reserves these code families:
 

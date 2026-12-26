@@ -10,7 +10,7 @@ import json from "std/json";
 import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
 import { parseForeignContracts } from "../frontend/foreign-contracts.zs";
-import { Token, TokenKind, keywordKind, tokenize } from "../frontend/lexer.zs";
+import { Token, TokenKind, keywordKind, tokenizeAll } from "../frontend/lexer.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
 import { canonicalModulePath, iterationModulePath, iterationModuleSource, normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
@@ -3221,36 +3221,30 @@ function semanticTokensResult(inout state: ServerState, in body: String): String
   const at = documentIndex(state, message.params.textDocument.uri);
   if (at >= state.documents.length) return "{\"data\":[]}";
   const text = copy state.documents[at].text;
-  let fresh = Array<SemanticToken>();
-  const lexed = attempt tokenize(text);
-  match (lexed) {
-    success(tokens) => {
-      let table = tokenTable(text, tokens);
-      classifyAttributes(inout table);
-      classifyKeywords(inout table);
-      let checked = Option<boolean>.none;
-      if (state.documents[at].contract) {
-        classifyContractDeclarations(inout table);
-        checked = Option.some(true);
-      } else if (!hasStaleEntries(state)) {
-        checked = classifyChecked(state, at, inout table);
+  const tokens = tokenizeAll(text);
+  let table = tokenTable(text, tokens);
+  classifyAttributes(inout table);
+  classifyKeywords(inout table);
+  let checked = Option<boolean>.none;
+  if (state.documents[at].contract) {
+    classifyContractDeclarations(inout table);
+    checked = Option.some(true);
+  } else if (!hasStaleEntries(state)) {
+    checked = classifyChecked(state, at, inout table);
+  }
+  let fresh = classifiedOf(table);
+  match (checked) {
+    some(clean) => {
+      if (!clean) {
+        const earlier = keptTokens(state.documents[at].tokenText, text, state.documents[at].tokens);
+        fresh = mergedTokens(fresh, earlier);
       }
-      fresh = classifiedOf(table);
-      match (checked) {
-        some(clean) => {
-          if (!clean) {
-            const earlier = keptTokens(state.documents[at].tokenText, text, state.documents[at].tokens);
-            fresh = mergedTokens(fresh, earlier);
-          }
-          const result = encodedTokens(text, fresh);
-          state.documents[at].tokenText = copy text;
-          state.documents[at].tokens = fresh;
-          return result;
-        }
-        none => {}
-      }
+      const result = encodedTokens(text, fresh);
+      state.documents[at].tokenText = copy text;
+      state.documents[at].tokens = fresh;
+      return result;
     }
-    failure(_) => {}
+    none => {}
   }
   const kept = keptTokens(state.documents[at].tokenText, text, state.documents[at].tokens);
   const merged = mergedTokens(fresh, kept);

@@ -4,6 +4,8 @@ export enum TokenKind {
   identifier,
   number,
   string,
+  // Text that is no token; its message is the token's text.
+  invalid,
   rawBody,
   templateStart,
   templateText,
@@ -156,15 +158,8 @@ function isRadixDigit(byte: u8, radix: u8): boolean {
   return isDigit(byte) || (radix == 16 && ((byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)));
 }
 
-function scanNumberDigits(
-  in source: String,
-  inout offset: usize,
-  inout column: usize,
-  radix: u8,
-  tokenOffset: usize,
-  tokenLine: usize,
-  tokenColumn: usize
-): void throws LexerError {
+// Whether each separator is between two digits.
+function scanNumberDigits(in source: String, inout offset: usize, inout column: usize, radix: u8): boolean {
   // Numeric spellings contain only ASCII; byte and source columns advance alike.
   while (offset < source.byteLength && isRadixDigit(source.byteAt(offset), radix)) {
     offset = offset + 1;
@@ -172,11 +167,56 @@ function scanNumberDigits(
     if (offset < source.byteLength && source.byteAt(offset) == 95) {
       offset = offset + 1;
       column = column + 1;
-      if (offset >= source.byteLength || !isRadixDigit(source.byteAt(offset), radix)) {
-        throw LexerError({ message: "a numeric separator must occur between digits", offset: tokenOffset, line: tokenLine, column: tokenColumn });
-      }
+      if (offset >= source.byteLength || !isRadixDigit(source.byteAt(offset), radix)) return false;
     }
   }
+  return true;
+}
+
+const SEPARATOR_ERROR: String = "a numeric separator must occur between digits";
+
+// Scans the number at `offset`: what is wrong with it, or "".
+function scanNumber(in source: String, inout offset: usize, inout column: usize): String {
+  if (source.byteAt(offset) == 48 && offset + 1 < source.byteLength) {
+    const prefix = source.byteAt(offset + 1);
+    if (prefix == 120 || prefix == 88 || prefix == 98 || prefix == 66) {
+      let radix: u8 = 2;
+      let label = "binary";
+      if (prefix == 120 || prefix == 88) {
+        radix = 16;
+        label = "hexadecimal";
+      }
+      offset = offset + 2;
+      column = column + 2;
+      if (offset >= source.byteLength || !isRadixDigit(source.byteAt(offset), radix)) {
+        return `a ${label} literal requires at least one digit`;
+      }
+      if (!scanNumberDigits(source, inout offset, inout column, radix)) return copy SEPARATOR_ERROR;
+      if (offset < source.byteLength && isIdentifierContinue(source.byteAt(offset))) {
+        return `invalid digit in a ${label} literal`;
+      }
+      return "";
+    }
+  }
+  if (!scanNumberDigits(source, inout offset, inout column, 10)) return copy SEPARATOR_ERROR;
+  if (offset + 1 < source.byteLength && source.byteAt(offset) == 46 && isDigit(source.byteAt(offset + 1))) {
+    offset = offset + 1;
+    column = column + 1;
+    if (!scanNumberDigits(source, inout offset, inout column, 10)) return copy SEPARATOR_ERROR;
+  }
+  if (offset < source.byteLength && (source.byteAt(offset) == 101 || source.byteAt(offset) == 69)) {
+    offset = offset + 1;
+    column = column + 1;
+    if (offset < source.byteLength && (source.byteAt(offset) == 43 || source.byteAt(offset) == 45)) {
+      offset = offset + 1;
+      column = column + 1;
+    }
+    if (offset >= source.byteLength || !isDigit(source.byteAt(offset))) {
+      return "a numeric exponent requires at least one digit";
+    }
+    if (!scanNumberDigits(source, inout offset, inout column, 10)) return copy SEPARATOR_ERROR;
+  }
+  return "";
 }
 
 function isWhitespace(byte: u8): boolean {
@@ -289,6 +329,55 @@ function pushToken(
   tokens.push(Token({ kind, text, offset, line, column }));
 }
 
+// Records an error in the text at the token being read, and leaves a token that
+// says so in place of it and of what was read of it since `kept` tokens.
+function pushInvalid(
+  inout tokens: Array<Token>,
+  inout errors: Array<LexerError>,
+  kept: usize,
+  error: LexerError
+): void {
+  while (tokens.length > kept) { const unused = tokens.pop(); }
+  tokens.push(Token({
+    kind: TokenKind.invalid, text: copy error.message, offset: error.offset, line: error.line, column: error.column,
+  }));
+  errors.push(error);
+}
+
+// Skips the rest of the line.
+function skipLine(
+  in source: String,
+  inout offset: usize,
+  inout byteSurplus: usize,
+  inout line: usize,
+  inout column: usize
+): void {
+  while (offset < source.byteLength && source.byteAt(offset) != 10) {
+    advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
+  }
+}
+
+// From the end of a line whose string has none, goes back to before what ends
+// a statement there, as `");` or `"; }` would: that much was not its text. A
+// bracket that closes one in the text is text.
+function returnToLineEnding(in source: String, start: usize, inout offset: usize, inout column: usize): void {
+  let open: usize = 0;
+  let ending = offset;
+  let index = start;
+  while (index < offset) {
+    const byte = source.byteAt(index);
+    const closes = byte == 41 || byte == 93 || byte == 125;
+    const ends = open == 0 && (closes || byte == 44 || byte == 59 || isWhitespace(byte));
+    if (!ends) ending = offset;
+    else if (ending == offset) ending = index;
+    if (byte == 40 || byte == 91 || byte == 123) open = open + 1;
+    if (closes && open > 0) open = open - 1;
+    index = index + 1;
+  }
+  column = column - (offset - ending);
+  offset = ending;
+}
+
 function advanceSource(
   in source: String,
   inout offset: usize,
@@ -317,6 +406,7 @@ function advanceSource(
   column = column + utf16Width;
 }
 
+// Skips a block comment. One without an end takes the rest of the source.
 function skipBlockComment(
   in source: String,
   baseOffset: usize,
@@ -324,7 +414,7 @@ function skipBlockComment(
   inout byteSurplus: usize,
   inout line: usize,
   inout column: usize
-): void throws LexerError {
+): Option<LexerError> {
   const commentOffset = offset - byteSurplus;
   const commentLine = line;
   const commentColumn = column;
@@ -338,26 +428,30 @@ function skipBlockComment(
     ) {
       offset = offset + 2;
       column = column + 2;
-      return;
+      return Option<LexerError>.none;
     }
     advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
   }
-  throw LexerError({
+  return Option.some(LexerError({
     message: "unterminated block comment",
     offset: baseOffset + commentOffset,
     line: commentLine,
     column: commentColumn,
-  });
+  }));
 }
 
+// Adds the tokens of `source`. Text that is no token becomes an `invalid` one;
+// after a comment or raw body without an end, the `eof` token holds the error.
 function tokenizeInto(
   inout tokens: Array<Token>,
+  inout errors: Array<LexerError>,
   in source: String,
   baseOffset: usize,
   baseLine: usize,
   baseColumn: usize,
   emitEof: boolean
-): void throws LexerError {
+): void {
+  let ended = Option<LexerError>.none;
   let offset: usize = 0;
   let byteSurplus: usize = 0;
   let line = baseLine;
@@ -387,11 +481,17 @@ function tokenizeInto(
     }
 
     if (byte == 47 && offset + 1 < source.byteLength && source.byteAt(offset + 1) == 42) {
-      try skipBlockComment(source, baseOffset, inout offset, inout byteSurplus, inout line, inout column);
+      ended = skipBlockComment(source, baseOffset, inout offset, inout byteSurplus, inout line, inout column);
       continue;
     }
 
     if (byte == 96) {
+      const kept = tokens.length;
+      const startSurplus = byteSurplus;
+      // The first error in the template, and whether it hides where it ends.
+      let fault = Option<LexerError>.none;
+      let faulty = false;
+      let unended = false;
       pushToken(inout tokens, TokenKind.templateStart, "`", baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
       offset = offset + 1;
       column = column + 1;
@@ -410,15 +510,21 @@ function tokenizeInto(
           decoded.appendBytes(source, chunkStart, offset);
           advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
           if (offset >= source.byteLength) {
-            throw LexerError({ message: "unterminated template escape", offset: baseOffset + escapeCoordinateOffset, line: escapeLine, column: escapeColumn });
+            if (!faulty) {
+              fault = Option.some(LexerError({ message: "unterminated template escape", offset: baseOffset + escapeCoordinateOffset, line: escapeLine, column: escapeColumn }));
+            }
+            faulty = true;
+            unended = true;
+            break;
           }
           const escaped = source.byteAt(offset);
           if (escaped == 110) decoded.appendAscii(10);
           else if (escaped == 114) decoded.appendAscii(13);
           else if (escaped == 116) decoded.appendAscii(9);
           else if (escaped == 92 || escaped == 96 || escaped == 36) decoded.appendAscii(escaped);
-          else {
-            throw LexerError({ message: "unknown template escape", offset: baseOffset + escapeCoordinateOffset, line: escapeLine, column: escapeColumn });
+          else if (!faulty) {
+            fault = Option.some(LexerError({ message: "unknown template escape", offset: baseOffset + escapeCoordinateOffset, line: escapeLine, column: escapeColumn }));
+            faulty = true;
           }
           advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
           chunkStart = offset;
@@ -428,6 +534,7 @@ function tokenizeInto(
         if (templateByte == 36 && offset + 1 < source.byteLength && source.byteAt(offset + 1) == 123) {
           decoded.appendBytes(source, chunkStart, offset);
           const text = decoded.finish();
+          decoded = TextBuffer();
           if (!text.isEmpty) {
             pushToken(inout tokens, TokenKind.templateText, text, baseOffset + textCoordinateOffset, textLine, textColumn);
           }
@@ -467,7 +574,13 @@ function tokenizeInto(
               continue;
             }
             if (expressionByte == 47 && offset + 1 < source.byteLength && source.byteAt(offset + 1) == 42) {
-              try skipBlockComment(source, baseOffset, inout offset, inout byteSurplus, inout line, inout column);
+              match (skipBlockComment(source, baseOffset, inout offset, inout byteSurplus, inout line, inout column)) {
+                some(error) => if (!faulty) {
+                  fault = Option.some(error);
+                  faulty = true;
+                }
+                none => {}
+              }
               continue;
             }
             if (expressionByte == 123) {
@@ -487,10 +600,15 @@ function tokenizeInto(
           }
 
           if (offset >= source.byteLength) {
-            throw LexerError({ message: "unterminated template interpolation", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
+            if (!faulty) {
+              fault = Option.some(LexerError({ message: "unterminated template interpolation", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn }));
+            }
+            faulty = true;
+            unended = true;
+            break;
           }
           const expressionSource = source.copyBytes(expressionOffset, offset);
-          try tokenizeInto(inout tokens, expressionSource, baseOffset + expressionCoordinateOffset, expressionLine, expressionColumn, false);
+          tokenizeInto(inout tokens, inout errors, expressionSource, baseOffset + expressionCoordinateOffset, expressionLine, expressionColumn, false);
           pushToken(inout tokens, TokenKind.templateExpressionEnd, "}", baseOffset + offset - byteSurplus, line, column);
           offset = offset + 1;
           column = column + 1;
@@ -498,15 +616,31 @@ function tokenizeInto(
           textLine = line;
           textColumn = column;
           chunkStart = offset;
-          decoded = TextBuffer();
           continue;
         }
 
         advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
       }
 
-      if (offset >= source.byteLength) {
-        throw LexerError({ message: "unterminated template literal", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
+      if (offset >= source.byteLength && !unended) {
+        fault = Option.some(LexerError({ message: "unterminated template literal", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn }));
+        unended = true;
+      }
+      if (unended) {
+        // The line it starts on is the most it can be known to hold.
+        offset = tokenOffset;
+        byteSurplus = startSurplus;
+        line = tokenLine;
+        column = tokenColumn;
+        skipLine(source, inout offset, inout byteSurplus, inout line, inout column);
+      }
+      match (fault) {
+        some(error) => {
+          pushInvalid(inout tokens, inout errors, kept, error);
+          if (!unended) advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
+          continue;
+        }
+        none => {}
       }
       decoded.appendBytes(source, chunkStart, offset);
       const text = decoded.finish();
@@ -548,42 +682,15 @@ function tokenizeInto(
     }
 
     if (isDigit(byte)) {
-      if (byte == 48 && offset + 1 < source.byteLength) {
-        const prefix = source.byteAt(offset + 1);
-        if (prefix == 120 || prefix == 88 || prefix == 98 || prefix == 66) {
-          let radix: u8 = 2;
-          let label = "binary";
-          if (prefix == 120 || prefix == 88) {
-            radix = 16;
-            label = "hexadecimal";
-          }
-          offset = offset + 2;
-          column = column + 2;
-          if (offset >= source.byteLength || !isRadixDigit(source.byteAt(offset), radix)) {
-            throw LexerError({ message: `a ${label} literal requires at least one digit`, offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
-          }
-          try scanNumberDigits(source, inout offset, inout column, radix, baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-          if (offset < source.byteLength && isIdentifierContinue(source.byteAt(offset))) {
-            throw LexerError({ message: `invalid digit in a ${label} literal`, offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
-          }
-          pushToken(inout tokens, TokenKind.number, source.copyBytes(tokenOffset, offset), baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-          continue;
-        }
-      }
-      try scanNumberDigits(source, inout offset, inout column, 10, baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-      if (offset + 1 < source.byteLength && source.byteAt(offset) == 46 && isDigit(source.byteAt(offset + 1))) {
-        advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
-        try scanNumberDigits(source, inout offset, inout column, 10, baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
-      }
-      if (offset < source.byteLength && (source.byteAt(offset) == 101 || source.byteAt(offset) == 69)) {
-        advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
-        if (offset < source.byteLength && (source.byteAt(offset) == 43 || source.byteAt(offset) == 45)) {
+      const fault = scanNumber(source, inout offset, inout column);
+      if (fault.byteLength > 0) {
+        while (offset < source.byteLength && isIdentifierContinue(source.byteAt(offset))) {
           advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
         }
-        if (offset >= source.byteLength || !isDigit(source.byteAt(offset))) {
-          throw LexerError({ message: "a numeric exponent requires at least one digit", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
-        }
-        try scanNumberDigits(source, inout offset, inout column, 10, baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
+        pushInvalid(inout tokens, inout errors, tokens.length, LexerError({
+          message: fault, offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn,
+        }));
+        continue;
       }
       pushToken(inout tokens, TokenKind.number, source.copyBytes(tokenOffset, offset), baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
       continue;
@@ -592,14 +699,14 @@ function tokenizeInto(
     if (byte == 34 || byte == 39) {
       const quote = byte;
       let decoded = TextBuffer();
+      let fault = Option<LexerError>.none;
+      let faulty = false;
       advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
       let chunkStart = offset;
 
       while (offset < source.byteLength && source.byteAt(offset) != quote) {
         const quotedByte = source.byteAt(offset);
-        if (quotedByte == 10) {
-          throw LexerError({ message: "unterminated string literal", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
-        }
+        if (quotedByte == 10) break;
         if (quotedByte != 92) {
           advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
           continue;
@@ -611,22 +718,38 @@ function tokenizeInto(
         const escapeColumn = column;
         advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
         if (offset >= source.byteLength) {
-          throw LexerError({ message: "unterminated string escape", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
+          if (!faulty) {
+            fault = Option.some(LexerError({ message: "unterminated string escape", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn }));
+          }
+          faulty = true;
+          break;
         }
         const escaped = source.byteAt(offset);
         if (escaped == 110) decoded.appendAscii(10);
         else if (escaped == 114) decoded.appendAscii(13);
         else if (escaped == 116) decoded.appendAscii(9);
         else if (escaped == 92 || escaped == 34 || escaped == 39) decoded.appendAscii(escaped);
-        else {
-          throw LexerError({ message: "unknown string escape", offset: baseOffset + escapeCoordinateOffset, line: escapeLine, column: escapeColumn });
+        else if (!faulty) {
+          fault = Option.some(LexerError({ message: "unknown string escape", offset: baseOffset + escapeCoordinateOffset, line: escapeLine, column: escapeColumn }));
+          faulty = true;
         }
-        advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
+        if (escaped != 10) advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
         chunkStart = offset;
       }
 
-      if (offset >= source.byteLength) {
-        throw LexerError({ message: "unterminated string literal", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn });
+      // One without an end stops with its line.
+      const closed = offset < source.byteLength && source.byteAt(offset) == quote;
+      if (!closed && !faulty) {
+        fault = Option.some(LexerError({ message: "unterminated string literal", offset: baseOffset + tokenCoordinateOffset, line: tokenLine, column: tokenColumn }));
+      }
+      match (fault) {
+        some(error) => {
+          pushInvalid(inout tokens, inout errors, tokens.length, error);
+          if (closed) advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
+          else returnToLineEnding(source, tokenOffset + 1, inout offset, inout column);
+          continue;
+        }
+        none => {}
       }
       decoded.appendBytes(source, chunkStart, offset);
       advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
@@ -683,14 +806,11 @@ function tokenizeInto(
               const bodyColumn = column;
               let depth: usize = 0;
               let quote: u8 = 0;
+              let unended = false;
               while (true) {
                 if (offset >= source.byteLength) {
-                  throw LexerError({
-                    message: "unterminated raw native body",
-                    offset: baseOffset + tokenCoordinateOffset,
-                    line: tokenLine,
-                    column: tokenColumn,
-                  });
+                  unended = true;
+                  break;
                 }
                 const bodyByte = source.byteAt(offset);
                 if (quote != 0) {
@@ -725,14 +845,7 @@ function tokenizeInto(
                   && offset + 1 < source.byteLength
                   && source.byteAt(offset + 1) == 42
                 ) {
-                  try skipBlockComment(
-                    source,
-                    baseOffset,
-                    inout offset,
-                    inout byteSurplus,
-                    inout line,
-                    inout column
-                  );
+                  ended = skipBlockComment(source, baseOffset, inout offset, inout byteSurplus, inout line, inout column);
                   continue;
                 }
                 if (bodyByte == 123) {
@@ -747,6 +860,18 @@ function tokenizeInto(
                   continue;
                 }
                 advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
+              }
+              if (unended) {
+                const commentError = match (in ended) { some(_) => true; none => false; };
+                if (!commentError) {
+                  ended = Option.some(LexerError({
+                    message: "unterminated raw native body",
+                    offset: baseOffset + tokenCoordinateOffset,
+                    line: tokenLine,
+                    column: tokenColumn,
+                  }));
+                }
+                continue;
               }
               pushToken(
                 inout tokens,
@@ -775,25 +900,46 @@ function tokenizeInto(
             pushToken(inout tokens, kind, source.copyBytes(tokenOffset, offset), baseOffset + tokenCoordinateOffset, tokenLine, tokenColumn);
             rawHeaderState = rawHeaderAfterSymbol(rawHeaderState, kind);
           }
-          none => throw LexerError({
-            message: `unexpected source byte ${byte}`,
-            offset: baseOffset + tokenCoordinateOffset,
-            line: tokenLine,
-            column: tokenColumn,
-          });
+          none => {
+            pushInvalid(inout tokens, inout errors, tokens.length, LexerError({
+              message: `unexpected source byte ${byte}`,
+              offset: baseOffset + tokenCoordinateOffset,
+              line: tokenLine,
+              column: tokenColumn,
+            }));
+            advanceSource(source, inout offset, inout byteSurplus, inout line, inout column);
+          }
         }
       }
     }
   }
 
+  match (ended) {
+    some(error) => {
+      pushToken(inout tokens, TokenKind.eof, copy error.message, error.offset, error.line, error.column);
+      errors.push(error);
+      return;
+    }
+    none => {}
+  }
   if (emitEof) {
     pushToken(inout tokens, TokenKind.eof, "", baseOffset + offset - byteSurplus, line, column);
   }
 }
 
+// The tokens of a source that may hold errors: see `tokenizeInto`.
+export function tokenizeAll(in source: String): Array<Token> {
+  let tokens = Array<Token>();
+  let errors = Array<LexerError>();
+  tokenizeInto(inout tokens, inout errors, source, 0, 1, 1, true);
+  return tokens;
+}
+
 export function tokenize(in source: String): Array<Token> throws LexerError {
   let tokens = Array<Token>();
-  try tokenizeInto(inout tokens, source, 0, 1, 1, true);
+  let errors = Array<LexerError>();
+  tokenizeInto(inout tokens, inout errors, source, 0, 1, 1, true);
+  if (errors.length > 0) throw copy errors[0];
   return tokens;
 }
 
@@ -802,6 +948,7 @@ export function tokenKindName(kind: TokenKind): String {
     identifier => "identifier";
     number => "number";
     string => "string";
+    invalid => "invalid";
     rawBody => "rawBody";
     templateStart => "templateStart";
     templateText => "templateText";

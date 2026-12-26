@@ -1,3 +1,4 @@
+import { dependentDeclarations, hasFailedName, leaveOut, placeOfError } from "./failed-declarations.zs";
 import { TextBuffer } from "std/text";
 import { requireNumericLiteralRange } from "./semantic-expression-types.zs";
 import { validateWrappingShiftCount } from "./semantic-numeric-constants.zs";
@@ -16,7 +17,7 @@ import {
   buildResolvedModules,
   findEntryModule,
   isStandardValueExport,
-  moduleSyntaxErrors,
+  moduleLoadErrors,
   parseModuleSources,
   resolveModuleOrder,
 } from "./module-graph.zs";
@@ -318,6 +319,7 @@ import {
 import {
   traitRequirementMethods,
   typeHasMainExecutorLifecycle,
+  moduleTypeFailures,
   validateModuleTypes,
 } from "./semantic-type-validation.zs";
 import {
@@ -352,6 +354,7 @@ import {
   typeContainsMoveOnlyNative,
 } from "./semantic-type-ownership.zs";
 import {
+  DeclarationFailure,
   ErrorReport,
   ModuleCallResolution,
   ModuleFunctionSignature,
@@ -3009,8 +3012,11 @@ function inferMatchArmStatementType(
   const firstFailure = evidence.report.failures;
   const firstExit = evidence.loopExits.length;
   const known = statementErrorIsKnown(arena, statementIndex, false, bindings, evidence.report);
+  const outer = evidence.report.inKnownError;
+  evidence.report.inKnownError = outer || known;
   const outcome = attempt checkMatchArmStatement(module, modules, moduleIndex, arena, tree, statementIndex,
     expectedType, releaseBindingIndex, inout bindings, inout evidence);
+  evidence.report.inKnownError = outer;
   match (outcome) {
     success(type) => {
       if (known) {
@@ -4326,6 +4332,7 @@ function inferMatchExpressionNodeType(
         inout armBindings,
         inout evidence
       );
+    if (usesFailedBinding(arena, tree, subjectIndex, bindings)) markFailed(armBindingIndex, inout armBindings);
     const statements = copyIndices(tree.nodes[armIndex].statements);
     let armType = "";
     // A value match's arm written as a block is a value block: a `select`
@@ -6306,9 +6313,11 @@ function requireNamespaceMember(
         if (packageOnly) throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "", module.path,
           `declaration ${memberName} is internal to its package`,
           tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
-        throw codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
+        let error = codedModuleResolutionError(ModuleResolveErrorKind.missingExport, "Z0602", module.path,
           `module "${namespaceName}" has no export "${memberName}"`,
           tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, memberName.byteLength);
+        error.dependent = hasFailedName(modules[target].failedNames, memberName);
+        throw error;
       }
       none => {}
     }
@@ -14129,7 +14138,8 @@ function inferExpressionNodeKind(
             );
           }
           markValueBindingMoved(inout bindings, capture, node.line, node.column, 1);
-          if (!runsOnce) {
+          // What takes the closure is not known when its statement has an error.
+          if (!runsOnce && !evidence.report.inKnownError) {
             borrowClosureBindingInPlace(inout closureBindings, capture);
             const lentCapture = lentCaptureBindingName(capture);
             addValueBinding(inout closureBindings, lentCapture, "true");
@@ -18634,8 +18644,11 @@ function inferStatement(
   const firstFailure = evidence.report.failures;
   const firstExit = evidence.loopExits.length;
   const known = statementErrorIsKnown(arena, index, false, bindings, evidence.report);
+  const outer = evidence.report.inKnownError;
+  evidence.report.inKnownError = known;
   const outcome = attempt checkStatement(module, modules, moduleIndex, arena, index, inout bindings,
     inout evidence, expectedReturn);
+  evidence.report.inKnownError = outer;
   match (outcome) {
     success(continues) => {
       if (!known && evidence.report.failures == firstFailure) return continues;
@@ -20593,6 +20606,19 @@ function expressionUsesBinding(
   }
   for (const statement of tree.nodes[index].statements) {
     if (statementUsesBinding(arena, statement, name)) return true;
+  }
+  return false;
+}
+
+// Whether the expression uses a local whose declaration has an error.
+function usesFailedBinding(
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  for (const binding of bindings) {
+    if (binding.failed && expressionUsesBinding(arena, tree, index, binding.name)) return true;
   }
   return false;
 }
@@ -22985,27 +23011,6 @@ function memberSatisfiesTrait(
   };
 }
 
-// Whether each module, and every one it imports, declares its types without an
-// error. A body that uses one that failed would only repeat it.
-function modulesWithSoundTypes(in modules: Array<ResolvedModule>, in declared: Array<boolean>): Array<boolean> {
-  let sound = copy declared;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    let index: usize = 0;
-    while (index < modules.length) {
-      for (const dependency of modules[index].dependencies) {
-        if (sound[index] && !sound[dependency]) {
-          sound[index] = false;
-          changed = true;
-        }
-      }
-      index = index + 1;
-    }
-  }
-  return sound;
-}
-
 function errorComesBefore(in left: ModuleResolveError, in right: ModuleResolveError): boolean {
   return left.line < right.line || (left.line == right.line && left.column < right.column);
 }
@@ -23015,6 +23020,7 @@ function errorComesBefore(in left: ModuleResolveError, in right: ModuleResolveEr
 function appendErrorsByPlace(in found: Array<ModuleResolveError>, inout errors: Array<ModuleResolveError>): void {
   const first = errors.length;
   for (const error of found) {
+    if (error.dependent) continue;
     errors.push(copy error);
     let position = errors.length - 1;
     while (position > first && errorComesBefore(errors[position], errors[position - 1])) {
@@ -23032,24 +23038,46 @@ export function resolveParsedModulesWithForeignContracts(
   in entryPath: String,
   in foreignContracts: Array<NativeForeignModuleContract>
 ): ModuleGraph throws ModuleResolveError {
-  const graph = try checkParsedModules(parsed, entryPath, foreignContracts);
+  let remaining = Array<ParsedModule>();
+  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining);
   if (graph.errors.length > 0) throw copy graph.errors[0];
   return graph;
 }
 
-// Resolves and checks every module. An error in a body is recorded in the
-// graph and the check goes on; one in what a body needs first, as an import or
-// a header's contract, is thrown.
-export function checkParsedModules(
+// One try at the declarations of every module.
+struct DeclarationRound {
+  // By module, what keeps a declaration from being checked further.
+  failures: Array<Array<DeclarationFailure>>;
+  failed: boolean = false;
+  // An error that belongs to no declaration: the check cannot go on.
+  stray: Option<ModuleResolveError> = Option<ModuleResolveError>.none;
+}
+
+function addFailure(in parsed: Array<ParsedModule>, error: ModuleResolveError, inout round: DeclarationRound): void {
+  round.failed = true;
+  let index: usize = 0;
+  while (index < parsed.length) {
+    if (parsed[index].path == error.path) {
+      match (placeOfError(parsed[index].program, error.line, error.column)) {
+        some(offset) => {
+          round.failures[index].push(DeclarationFailure({ offset, error }));
+          return;
+        }
+        none => {}
+      }
+    }
+    index = index + 1;
+  }
+  round.stray = Option.some(error);
+}
+
+// What the checks of single declarations build on. Each step needs the one
+// before it.
+function prepareDeclarations(
   in parsed: Array<ParsedModule>,
-  in entryPath: String,
-  in foreignContracts: Array<NativeForeignModuleContract>
-): ModuleGraph throws ModuleResolveError {
-  const entry = try findEntryModule(parsed, entryPath);
-  let importErrors = Array<ModuleResolveError>();
-  let modules = buildResolvedModules(parsed, inout importErrors);
-  if (importErrors.length > 0) throw copy importErrors[0];
-  markCompileTimeConstants(parsed, inout modules);
+  in foreignContracts: Array<NativeForeignModuleContract>,
+  inout modules: Array<ResolvedModule>
+): void throws ModuleResolveError {
   // Foreign types participate in ordinary type validation, including
   // Objective-C protocol conformance. Attach their checked semantic contracts
   // before validating source declarations rather than relying on Stage 0
@@ -23063,33 +23091,145 @@ export function checkParsedModules(
   try validateNativeCLayouts(parsed, modules);
   try validateOverloadSets(parsed, modules);
   try validateNativeCExports(parsed, modules);
-  let declared = Array<boolean>();
-  let reports = Array<ErrorReport>();
-  for (const module of parsed) {
-    const index = reports.length;
-    let report = ErrorReport({ collects: true, errors: moduleSyntaxErrors(module) });
-    for (const found of module.program.syntaxErrors) { report.unresolved.push(found.statement); }
-    match (attempt validateModuleTypes(module, modules, index, inout report)) {
-      success => declared.push(true);
-      failure(error) => {
-        declared.push(false);
-        report.errors.push(error);
+}
+
+// Checks the declarations of every module. The errors in statements, of names
+// and written types, go to `reports`; a place has one, however many rounds.
+function checkDeclarations(
+  in parsed: Array<ParsedModule>,
+  in foreignContracts: Array<NativeForeignModuleContract>,
+  inout modules: Array<ResolvedModule>,
+  inout reports: Array<ErrorReport>
+): DeclarationRound throws ModuleResolveError {
+  let importErrors = Array<ModuleResolveError>();
+  modules = buildResolvedModules(parsed, inout importErrors);
+  markCompileTimeConstants(parsed, inout modules);
+  let round = DeclarationRound({ failures: Array<Array<DeclarationFailure>>() });
+  let index: usize = 0;
+  while (index < parsed.length) {
+    let failures = Array<DeclarationFailure>();
+    if (modules[index].failedNames.length > 0 || importsFailedNames(modules, index)) {
+      const dependents = dependentDeclarations(parsed[index].program, modules, index);
+      for (const offset of dependents) {
+        failures.push(DeclarationFailure({ offset, error: followingError(parsed[index].path) }));
+        round.failed = true;
       }
     }
-    try validateModuleNames(module, modules[index].symbols, inout report);
+    round.failures.push(failures);
+    index = index + 1;
+  }
+  for (const error of importErrors) { addFailure(parsed, copy error, inout round); }
+  if (!round.failed) {
+    match (attempt prepareDeclarations(parsed, foreignContracts, inout modules)) {
+      success => {}
+      failure(error) => addFailure(parsed, error, inout round);
+    }
+  }
+  if (!round.failed) {
+    index = 0;
+    while (index < parsed.length) {
+      let report = copy reports[index];
+      const failures = moduleTypeFailures(parsed[index], modules, index, inout report);
+      try validateModuleNames(parsed[index], modules[index].symbols, inout report);
+      if (failures.length > 0) round.failed = true;
+      round.failures[index] = failures;
+      reports[index] = report;
+      index = index + 1;
+    }
+  }
+  return round;
+}
+
+function importsFailedNames(in modules: Array<ResolvedModule>, index: usize): boolean {
+  for (const dependency of modules[index].dependencies) {
+    if (modules[dependency].failedNames.length > 0) return true;
+  }
+  return false;
+}
+
+function followingError(in path: String): ModuleResolveError {
+  let error = moduleResolutionError(ModuleResolveErrorKind.unknownType, path, "", 1, 1);
+  error.dependent = true;
+  return error;
+}
+
+// Leaves the failed declarations out of `parsed` and reports their errors.
+// Whether any could be left out.
+function leaveOutFailures(
+  in round: DeclarationRound,
+  inout parsed: Array<ParsedModule>,
+  inout reports: Array<ErrorReport>
+): boolean {
+  let changed = false;
+  let index: usize = 0;
+  while (index < parsed.length) {
+    let offsets = Array<usize>();
+    for (const failure of round.failures[index]) {
+      offsets.push(failure.offset);
+      if (!failure.error.dependent) reports[index].errors.push(copy failure.error);
+    }
+    if (offsets.length > 0) {
+      let program = copy parsed[index].program;
+      if (leaveOut(inout program, offsets)) changed = true;
+      parsed[index].program = program;
+    }
+    index = index + 1;
+  }
+  return changed;
+}
+
+// Resolves and checks every module. Each error is recorded in the graph, and
+// the check goes on without the declaration it is in: `remaining` is then the
+// modules that the graph describes, and otherwise stays empty.
+export function checkParsedModules(
+  in parsed: Array<ParsedModule>,
+  in entryPath: String,
+  in foreignContracts: Array<NativeForeignModuleContract>,
+  inout remaining: Array<ParsedModule>
+): ModuleGraph throws ModuleResolveError {
+  const entry = try findEntryModule(parsed, entryPath);
+  let reports = Array<ErrorReport>();
+  for (const module of parsed) {
+    let report = ErrorReport({ collects: true, errors: moduleLoadErrors(module) });
+    for (const found of module.program.syntaxErrors) { report.unresolved.push(found.statement); }
     reports.push(report);
   }
-  const sound = modulesWithSoundTypes(modules, declared);
+  let modules = Array<ResolvedModule>();
+  let round = try checkDeclarations(parsed, foreignContracts, inout modules, inout reports);
+  if (!round.failed) return checkBodies(parsed, modules, reports, entry);
+  remaining = copy parsed;
+  while (round.failed) {
+    const changed = leaveOutFailures(round, inout remaining, inout reports);
+    if (!changed) {
+      let errors = Array<ModuleResolveError>();
+      for (const report of reports) { appendErrorsByPlace(report.errors, inout errors); }
+      match (in round.stray) {
+        some(error) => errors.push(copy error);
+        none => {}
+      }
+      return ModuleGraph({ modules, dependencyOrder: Array<usize>(), entry, errors });
+    }
+    round = try checkDeclarations(remaining, foreignContracts, inout modules, inout reports);
+  }
+  return checkBodies(remaining, modules, reports, entry);
+}
+
+// Checks the bodies of modules whose declarations are.
+function checkBodies(
+  in parsed: Array<ParsedModule>,
+  checked: Array<ResolvedModule>,
+  in reports: Array<ErrorReport>,
+  entry: usize
+): ModuleGraph {
+  let modules = move checked;
   let errors = Array<ModuleResolveError>();
   let index: usize = 0;
   while (index < parsed.length) {
     let evidence = emptySemanticEvidence();
     evidence.report = copy reports[index];
-    if (sound[index]) {
-      match (attempt validateExpressionTypesAndLocals(parsed[index], modules, index, inout evidence)) {
-        success => {}
-        failure(error) => evidence.report.errors.push(error);
-      }
+    match (attempt validateExpressionTypesAndLocals(parsed[index], modules, index, inout evidence)) {
+      success => {}
+      failure(error) => evidence.report.errors.push(error);
     }
     appendErrorsByPlace(evidence.report.errors, inout errors);
     evidence.report = ErrorReport({});
@@ -23105,7 +23245,10 @@ export function checkParsedModules(
   };
   if (errors.length == 0) {
     markTraitMethods(parsed, inout modules);
-    try validateNativeObjCSubclassRawAccess(parsed, modules);
+    match (attempt validateNativeObjCSubclassRawAccess(parsed, modules)) {
+      success => {}
+      failure(error) => errors.push(error);
+    }
   }
   return ModuleGraph({ modules, dependencyOrder, entry, errors });
 }
@@ -23152,9 +23295,9 @@ export function resolveModuleDeclarations(
   while (index < parsed.length) {
     // Holds the errors in bodies, which are not listed.
     let report = ErrorReport({ collects: true });
-    match (attempt validateModuleTypes(parsed[index], modules, index, inout report)) {
-      success => {}
-      failure(error) => errors.push(error);
+    const failures = moduleTypeFailures(parsed[index], modules, index, inout report);
+    for (const failure of failures) {
+      if (!failure.error.dependent) errors.push(copy failure.error);
     }
     index = index + 1;
   }

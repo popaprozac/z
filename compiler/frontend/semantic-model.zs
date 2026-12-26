@@ -51,6 +51,16 @@ export struct ModuleResolveError {
   // For a fault in the type a generic's caller chose: what the body does here.
   // An instance reports the error at that call, with this as a note.
   instanceNote: String = "";
+  // It follows from an error elsewhere, so it is not reported.
+  dependent: boolean = false;
+  // The error as a header's reader worded it, places included; empty for none.
+  worded: String = "";
+}
+
+// The error that leaves a declaration out of its module, by offset.
+export struct DeclarationFailure {
+  offset: usize;
+  error: ModuleResolveError;
 }
 
 export function moduleResolutionError(
@@ -100,6 +110,8 @@ export struct ResolvedModule {
   // `export { ... } from` entries (reexportSymbol): exports of this module
   // that are not names in it, so no lookup of `symbols` sees them.
   reexports: Array<ModuleSymbol>;
+  // The names it would have, were it not for an error in what declares each.
+  failedNames: Array<String> = Array<String>();
   semanticEvidence: ModuleSemanticEvidence;
 }
 
@@ -196,6 +208,8 @@ export struct ErrorReport {
   // Counts each error the type check met, reported or not: a count that moved
   // while something was checked means it holds one.
   failures: usize = 0;
+  // The statement being checked has an error already.
+  inKnownError: boolean = false;
 }
 
 // Records the first error in the statement, field, or parameter being checked,
@@ -205,8 +219,8 @@ export function reportUnresolved(error: ModuleResolveError, inout report: ErrorR
   for (const offset of report.unresolved) {
     if (offset == report.place) return;
   }
-  report.errors.push(error);
   report.unresolved.push(report.place);
+  if (!error.dependent) report.errors.push(error);
 }
 
 export struct ModuleSemanticEvidence {
