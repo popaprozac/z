@@ -243,11 +243,8 @@ positions disappear from the Z signature and are reinserted in their original
 ABI order. Status calls use a generated C11 adapter that invokes the native
 function once with that same argument plan and constructs `Result<void, E>`.
 The standalone native driver
-discovers the adjacent contract and reads C and Objective-C headers itself; it
-invokes `z-foreign-adapter` for C++ headers. A locally
-bootstrapped `z` prefers the packaged
-adapter beside its own executable, then falls back to `PATH`. Broader contracts
-still use the Stage-0 compiler.
+discovers the adjacent contract and reads the header itself, with `clang`.
+Broader contracts still use the Stage-0 compiler.
 
 ## Declaration dictionary
 

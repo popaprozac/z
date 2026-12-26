@@ -203,31 +203,11 @@ function baseName(in path: String): String {
   return copy path;
 }
 
-function adjacentForeignAdapter(in executablePath: String): String {
-  const directory = directoryName(executablePath);
-  const adjacent = normalizedModulePath(
-    `${directory}/z-foreign-adapter`
-  );
-  if (fs.exists(adjacent)) return adjacent;
-  const adjacentWindows = normalizedModulePath(
-    `${directory}/z-foreign-adapter.exe`
-  );
-  if (fs.exists(adjacentWindows)) return adjacentWindows;
-  return "z-foreign-adapter";
-}
-
-// This compiler, which reads C headers itself.
+// This compiler, which reads the headers itself.
 function compilerProgram(): String {
   return match (attempt process.executablePath()) {
     success(path) => path;
     failure(_) => "z";
-  };
-}
-
-function foreignAdapterProgram(): String {
-  return match (attempt process.executablePath()) {
-    success(executablePath) => adjacentForeignAdapter(executablePath);
-    failure(_) => "z-foreign-adapter";
   };
 }
 
@@ -1432,66 +1412,6 @@ export function evictForeignCaches(inout cache: SourceCache): void {
   if (machineRoot.byteLength > 0) evictMachineCache(inout cache, machineRoot);
 }
 
-function runForeignAdapter(
-  in adapterProgram: String,
-  in modulePath: String,
-  in moduleSource: String,
-  in header: String,
-  line: usize,
-  column: usize,
-  in config: NativeProjectConfig,
-  in artifactPath: String
-): void throws String {
-  let adapterArguments = Array<String>();
-  adapterArguments.push(copy modulePath);
-  adapterArguments.push(copy header);
-  adapterArguments.push(copy artifactPath);
-  // The adapter takes these settings rather than reading z.json, so headers
-  // see exactly the directories this driver resolved, `platforms` included.
-  for (const includeDirectory of config.includeDirectories) {
-    adapterArguments.push("--include");
-    adapterArguments.push(copy includeDirectory);
-  }
-  for (const define of config.defines) {
-    adapterArguments.push("--define");
-    adapterArguments.push(copy define);
-  }
-  match (in config.platform) {
-    some(platform) => match (in config.minimumVersion) {
-      some(version) => {
-        adapterArguments.push("--deployment-target");
-        adapterArguments.push(copy platform);
-        adapterArguments.push(copy version);
-      }
-      none => {}
-    }
-    none => {}
-  }
-  const adapterOutcome = attempt process.run(
-    adapterProgram,
-    adapterArguments
-  );
-  const adapterStatus = match (adapterOutcome) {
-    success(status) => status;
-    failure(message) => throw sourceDiagnostic(
-      modulePath,
-      line,
-      column,
-      `could not launch z-foreign-adapter for "${header}": ${message}`,
-      moduleSource
-    );
-  };
-  if (adapterStatus != 0) {
-    throw sourceDiagnostic(
-      modulePath,
-      line,
-      column,
-      `foreign adapter failed for "${header}" with exit code ${adapterStatus}`,
-      moduleSource
-    );
-  }
-}
-
 // Writes the header's artifact in `staged`, or as the project's own when that
 // is "".
 function readHeader(
@@ -1511,23 +1431,10 @@ function readHeader(
   in staged: String,
   in artifactPath: String
 ): void throws String {
-  if (language.cPlusPlus) {
-    const outputPath = staged.byteLength > 0 ? `${staged}/contract.zfdcl` : copy artifactPath;
-    try runForeignAdapter(
-      adapterProgram,
-      modulePath,
-      moduleSource,
-      header,
-      line,
-      column,
-      config,
-      outputPath
-    );
-    return;
-  }
   const projectForeign = directoryName(artifactPath);
   const directory = staged.byteLength > 0 ? copy staged : stagedDirectory(projectForeign);
   if (directory.byteLength == 0) throw `could not create a directory in "${projectForeign}"`;
+  let place = ContractPlace({});
   const read = attempt readClangHeader(
     modulePath,
     moduleName,
@@ -1539,12 +1446,14 @@ function readHeader(
     contractPath,
     contractSource,
     adapterProgram,
-    `${directory}/contract.zfdcl`
+    `${directory}/contract.zfdcl`,
+    inout place
   );
   match (read) {
     success => {}
     failure(message) => {
       if (staged.byteLength == 0) removeStaged(directory);
+      if (place.line > 0) throw sourceDiagnostic(contractPath, place.line, place.column, message, contractSource);
       throw sourceDiagnostic(modulePath, line, column, message, moduleSource);
     }
   }
@@ -1664,8 +1573,8 @@ function loadCurrentContract(
   let resolvedHeader = resolvedForeignHeader(modulePath, header, config);
   if (!fs.exists(resolvedHeader)) resolvedHeader = "";
   const language = headerLanguage(header, resolvedHeader, inout cache.sdkDirectory);
-  // What reads the header: this compiler, or the adapter for C++.
-  const adapterProgram = language.cPlusPlus ? foreignAdapterProgram() : compilerProgram();
+  // What reads the header.
+  const adapterProgram = compilerProgram();
   // The machine-wide entry the import is read from, or "" for the project's
   // own artifact.
   let entry = "";

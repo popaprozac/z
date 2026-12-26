@@ -138,16 +138,15 @@ incremental compilation: a changed source still reloads and rebuilds the graph.
 The current debug profile uses Clang `-O0`; `--release` uses `-O2 -DNDEBUG`.
 
 For the first function-only scalar/status tier, the driver discovers the same
-optional adjacent or include-directory `.zd` shapes as Stage 0. It reads C and
-Objective-C headers itself: `c-reader.zs` runs `clang` twice, for the macros
-and for the declarations, and `c-header.zs`, `c-macros.zs` and `objc-header.zs`
-write what they find as a versioned declaration stream. C++ headers, whose
-names end in `.hpp`, `.hh`, `.hxx` or `.h++`, take the packaged
-`z-foreign-adapter` beside its own executable, or the one on `PATH`, which
-writes the same stream. A header is Objective-C when its name ends in
+optional adjacent or include-directory `.zd` shapes as Stage 0. It reads the
+headers itself: `c-reader.zs` runs `clang` twice, for the macros and for the
+declarations, and `c-header.zs`, `c-macros.zs`, `cxx-header.zs` and
+`objc-header.zs` write what they find as a versioned declaration stream. A
+header is C++ when its name ends in `.hpp`, `.hh`, `.hxx` or `.h++`. It is
+Objective-C, or Objective-C++, when its name ends in
 `-Swift.h`, the macOS SDK has a framework with its first path component's name,
 or one of its lines starts with `@interface`, `@protocol`, `@class` or
-`#import`; any other is C. Header-derived types,
+`#import`. Any other is C. Header-derived types,
 constants, records, plain value-ABI functions, and Objective-C declarations
 remain usable without an empty sidecar; when a `.zd` is present the driver
 normalizes its extra facts in Z. The driver supplies only checked callables to
@@ -155,10 +154,9 @@ native semantic analysis. Artifacts live under the owning
 project's `.z-cache/foreign`, or in a machine-wide cache that projects read in
 place; their driver identity includes the importing
 module, header, contract contents, include directories, and target settings.
-Each artifact records every file that clang read for it, so a cache hit runs
-neither clang nor the adapter, while changes in transitive headers invalidate
-the evidence. A contract that disagrees with its header is reported at its own
-line in the `.zd`. A missing adapter, malformed producer stream, unsupported
+Each artifact records every file that clang read for it, so a cache hit doesn't
+run clang, while changes in transitive headers invalidate the evidence. A contract that disagrees with its header is reported at its own
+line in the `.zd`. A malformed producer stream, unsupported
 declaration category, or unimplemented contract fact fails at the boundary. An
 absent `.zd` fails only when source uses a C function whose pointer, ownership,
 error, or other semantics prevent safe inference. Version 6 of the producer

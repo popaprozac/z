@@ -8315,28 +8315,6 @@ test("builds and caches a foreign-header project through the standalone native d
       },
     }, null, 2)}\n`,
   );
-  // The compiler reads a C header itself; a C++ one takes the adapter.
-  const withoutAdapter = { encoding: "utf8", env: { ...process.env, PATH: "/usr/bin:/bin" } } as const;
-  const cHeaderCheck = spawnSync(driver, ["check", foreignProjectSource], withoutAdapter);
-  assert.equal(cHeaderCheck.status, 0, cHeaderCheck.stderr);
-  const cppProject = resolve(directory, "foreign-cpp-project");
-  mkdirSync(cppProject);
-  writeFileSync(resolve(cppProject, "answer.hpp"), "inline int z_cpp_answer() { return 42; }\n");
-  const cppSource = resolve(cppProject, "main.zs");
-  writeFileSync(cppSource, 'import native from "./answer.hpp";\nfunction main(): i32 { return native.z_cpp_answer() - 42; }\n');
-  writeFileSync(
-    resolve(cppProject, "z.json"),
-    `${JSON.stringify({ target: { name: "foreign-cpp-project", entry: "main.zs" } })}\n`,
-  );
-  const missingForeignAdapter = spawnSync(driver, ["check", cppSource], withoutAdapter);
-  assert.equal(missingForeignAdapter.status, 1);
-  assert.match(
-    missingForeignAdapter.stderr,
-    /:1:1: error: could not launch z-foreign-adapter for "\.\/answer\.hpp":/,
-  );
-  const adjacentAdapter = resolve(directory, "z-foreign-adapter");
-  writeFileSync(adjacentAdapter, `#!${process.execPath}\nimport ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))};\n`);
-  chmodSync(adjacentAdapter, 0o755);
   const foreignProjectCheck = spawnSync(
     driver,
     ["check", foreignProjectSource],
@@ -8635,18 +8613,6 @@ test("builds and caches a foreign-header project through the standalone native d
   );
   assert.equal(statSync(builtForeignApplication).mtimeMs, 0);
 
-  // A helper-only update must invalidate the outer executable cache even when
-  // neither the Z driver binary nor the application/header sources changed.
-  const buildCpp = () => {
-    const built = spawnSync(driver, ["build", cppProject], { encoding: "utf8", env: foreignAdapterEnvironment });
-    assert.equal(built.status, 0, built.stderr);
-    return built.stdout;
-  };
-  buildCpp();
-  assert.match(buildCpp(), /cache hit:/);
-  writeFileSync(adjacentAdapter, readFileSync(adjacentAdapter, "utf8") + "// updated producer entry\n");
-  assert.doesNotMatch(buildCpp(), /cache hit:/);
-
   writeFileSync(
     foreignProjectDependency,
     `${readFileSync(foreignProjectDependency, "utf8")}\n`,
@@ -8689,7 +8655,6 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   const source = resolve(project, "main.zs");
   const program = `${headers.map((header, index) => `import header${index} from "${header}";`).join("\n")}\nfunction main(): i32 { return 0; }\n`;
   writeFileSync(source, program);
-  // No adapter on PATH or beside the driver could have read these.
   const result = spawnSync(driver, ["check", source], {
     encoding: "utf8",
     env: { ...process.env, Z_CACHE_DIR: "off" },
@@ -8928,12 +8893,187 @@ __attribute__((objc_subclassing_restricted))
   }
 }, 300_000);
 
-// The next tests count how often a header is read by counting runs of the
-// adapter, so their headers are C++: the compiler reads the others itself.
+test("reads C++ headers as the TypeScript reader does", () => {
+  const { directory, driver } = standaloneDriver();
+  mkdirSync(resolve(directory, "cpp-reader-project"));
+  const project = realpathSync(resolve(directory, "cpp-reader-project"));
+  writeFileSync(resolve(project, "yard.hpp"), `#pragma once
+#include <stddef.h>
+#include <stdint.h>
+typedef unsigned int yard_id;
+typedef enum yard_color { YARD_RED, YARD_BLUE = 4 } yard_color;
+typedef struct { float x, y; } yard_pair;
+enum class Mode : uint8_t { fast, slow };
+static const int yard_static = 5;
+#define YARD_LIMIT 12
+extern "C" int yard_c(int value);
+struct Bare { int one; Bare *next; };
+struct Empty {};
+class Hidden { int secret; };
+
+/* “quoted”, before every offset that follows */
+namespace yard {
+using Count = int;
+typedef int Total;
+struct Box { int width, height; };
+struct Crate { Box box; Mode mode; Total total; yard_id id; Count count; };
+struct Derived : Box { int depth; };
+struct Outer { struct Inner { int deep; }; Inner inner; int top; };
+class Session {
+public:
+  explicit Session(int id);
+  Session(int id, const char *name);
+  template <typename T> Session(T *value);
+  Session(const Session &) = delete;
+  Session &operator=(const Session &) = delete;
+  Session(Session &&) noexcept;
+  Session &operator=(Session &&) noexcept;
+  ~Session();
+  int id() const;
+  int id();
+  int lvalue() const &;
+  int take() &&;
+  int quick() const noexcept;
+  void put(const Box &box);
+  void put(Box box, int count = 4);
+  void put(const int32_t value, size_t length);
+  void format(const char *format, ...);
+  void give(Session &&other);
+  void look(const Session &other) const;
+  void pointer(const Session *other);
+  void array(int values[4]);
+  Session &self();
+  Box bounds() const;
+  yard_color color() const;
+  Mode mode() const;
+  bool operator==(const Session &other) const;
+  static int count();
+  static Session open(int id);
+  static int count(int);
+  [[deprecated("use “open”")]] static Session make(int id);
+  __attribute__((availability(macos, introduced = 12.0))) int modern() const;
+  static const int limit = 3;
+  struct Token { int value; };
+  Token token() const;
+  friend int peek(const Session &session);
+protected:
+  int guarded();
+private:
+  int secret();
+public:
+  int late();
+};
+class Copied {
+public:
+  Copied(int value);
+  Copied(const Copied &);
+  Copied &operator=(const Copied &);
+  ~Copied();
+  int value() const;
+};
+class Untold { public: Untold(); ~Untold(); };
+int measure(const Box &box);
+int measure(Box *box);
+Box make(int width, int height);
+void consume(Session &&session);
+void each(void (*done)(int, Box), int value);
+template <typename T> T identity(T value) { return value; }
+inline double uses() { return identity(4.5) + identity(Total(2)); }
+int variadic(const char *format, ...);
+namespace deep {
+struct Box { int only; };
+int measure(Box box);
+int measure(yard::Box box);
+Count counted(Count count);
+namespace { int anonymous(int a); }
+}
+inline namespace v2 { struct Versioned { int v; }; int version(Versioned value); }
+}
+namespace yard { int reopened(Box box); }
+int yard_global(yard::Box box);
+int yard_global(yard::deep::Box box);
+`);
+  const contract = (body: string) => `declare module "yard.hpp" {\n${body}\n}\n`;
+  const session = "export type yard.Session {\n move;\n deinit;\n thread { transfer; deinit; }\n}";
+  const copied = "@thread(main) export type yard.Copied {\n copy;\n deinit;\n}";
+  writeFileSync(resolve(project, "yard.hpp.zd"), contract(`${session}\n${copied}`));
+  // What Swift writes: a module's namespace, and helpers outside it. A static
+  // method is a variable whose type has a call operator.
+  writeFileSync(resolve(project, "ZShelf-Swift.hpp"), `namespace swift { class String; struct Helper { int no; }; int helper(int a); }
+namespace ZShelf {
+class Book;
+namespace _impl { class _impl_Book { public: static int size(int a); }; }
+class Book final {
+public:
+  ~Book();
+  Book(const Book &);
+  Book &operator=(const Book &);
+  Book(Book &&) { }
+  int pages() const;
+  void turn(int by);
+  static inline struct _impl_open { Book operator()(int pages) const; int value; } open;
+private:
+  Book();
+};
+struct Page { int number; };
+int count(const Book &book);
+}
+`);
+  const headers = [
+    "./yard.hpp",
+    "./ZShelf-Swift.hpp",
+    ...["move-only.hpp", "document-lease.hpp"].map((name) => resolve(projectRoot, "tests/fixtures", name)),
+  ];
+  if (process.platform === "darwin") {
+    writeFileSync(resolve(project, "mixed.hpp"), `#import <Foundation/Foundation.h>
+namespace geo { struct Point { double x, y; }; typedef int Step; int measure(Point point); }
+NS_ASSUME_NONNULL_BEGIN
+@interface Pane : NSObject
+@property (nonatomic) geo::Point origin;
+- (instancetype)initWithPoint:(geo::Point)point NS_DESIGNATED_INITIALIZER;
+- (void)move:(geo::Step)step to:(const geo::Point &)point;
+- (void)take:(geo::Point &&)point;
+- (void)run:(void (^)(geo::Point point))handler;
+@end
+NS_ASSUME_NONNULL_END
+`);
+    headers.push("./mixed.hpp");
+  }
+  assertReadersAgree(driver, project, headers);
+
+  // A contract may only promise what the class can do.
+  const contractSource = resolve(project, "contract.zs");
+  writeFileSync(contractSource, 'import yard from "./yard.hpp";\nfunction main(): i32 { return 0; }\n');
+  for (const [body, message] of [
+    ["export type yard.Session { copy; deinit; }",
+      /yard\.hpp\.zd:2:13: error: foreign type "yard\.Session" declares copy, but Clang cannot prove that capability\n2 \| export type yard\.Session/],
+    [`${session}\nexport type yard.Copied { copy; move; deinit; }`, /yard\.hpp\.zd:7:13: error: foreign type "yard\.Copied" declares move/],
+    ["export type yard.Untold { move; deinit; }", /2:13: error: foreign type "yard\.Untold" declares move/],
+    ["export type yard.Nope { move; deinit; }", /2:13: error: declaration names unknown foreign value type "yard\.Nope"/],
+  ] as const) {
+    writeFileSync(resolve(project, "yard.hpp.zd"), contract(body));
+    const checked = spawnSync(driver, ["check", contractSource], { encoding: "utf8" });
+    assert.equal(checked.status, 1);
+    assert.match(checked.stderr, message);
+  }
+}, 300_000);
+
+// The next tests count how often a header is read, by putting a `clang` of
+// their own on PATH. Only the first of the two runs that read a header has
+// `-MF`: its file goes in `log`, and `before` is shell that then runs first.
+function writeRecordingClang(path: string, log: string, before: string): void {
+  const clang = spawnSync("which", ["clang"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(
+    path,
+    `#!/bin/sh\nfor argument; do if [ "$previous" = -MF ]; then\nprintf '%s\\n' "$argument" >> ${JSON.stringify(log)}\n${before}\nfi; previous=$argument; done\n`
+      + `exec ${JSON.stringify(clang)} "$@"\n`,
+  );
+  chmodSync(path, 0o755);
+}
+
 test("reuses a foreign-header contract across runs until a recorded input changes", () => {
   const { directory, driver } = standaloneDriver();
-  // A driver of its own, so the adapter beside it is this test's wrapper,
-  // which records each launch.
+  // A driver of its own, which this test touches.
   const root = resolve(directory, "foreign-stamp");
   const bin = resolve(root, "bin");
   const pathTools = resolve(root, "path-tools");
@@ -8946,27 +9086,20 @@ test("reuses a foreign-header contract across runs until a recorded input change
   chmodSync(localDriver, 0o755);
   cpSync(resolve(directory, "stdlib"), resolve(bin, "stdlib"), { recursive: true });
   const launchLog = resolve(root, "launches.log");
-  // While this file exists, the next launch edits a header it is about to read.
+  // While this file exists, the next read edits the header it is about to read.
   const editFlag = resolve(root, "edit-during-run");
-  const writeAdapter = (path: string, label: string) => {
-    writeFileSync(
-      path,
-      `#!/bin/sh\nprintf '${label}\\n' >> ${JSON.stringify(launchLog)}\n`
-        + `if [ -f ${JSON.stringify(editFlag)} ]; then rm ${JSON.stringify(editFlag)}; `
-        + `printf 'int stamp_late(void);\\n' >> ${JSON.stringify(resolve(edited, "types.h"))}; fi\n`
-        + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
-    );
-    chmodSync(path, 0o755);
-  };
+  writeRecordingClang(
+    resolve(pathTools, "clang"),
+    launchLog,
+    `if [ -f ${JSON.stringify(editFlag)} ]; then rm ${JSON.stringify(editFlag)}; `
+      + `printf 'int stamp_late(void);\\n' >> ${JSON.stringify(resolve(edited, "types.h"))}; fi`,
+  );
   const launches = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n") : [];
   // On a filesystem with coarse timestamps, an input written just before a
-  // check could share the time the driver reads before starting the adapter,
+  // check could share the time the driver notes before reading the header,
   // which withholds the stamp.
   const past = new Date("2001-01-01T00:00:00Z");
   const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
-  const adjacentAdapter = resolve(bin, "z-foreign-adapter");
-  writeAdapter(adjacentAdapter, "adjacent");
-  writeAdapter(resolve(pathTools, "z-foreign-adapter"), "path");
   const writeSource = (projectDirectory: string, body: string) => writeFileSync(
     resolve(projectDirectory, "main.zs"),
     `import native from "./api.hpp";\nfunction main(): i32 { return ${body}; }\n`,
@@ -8981,7 +9114,7 @@ test("reuses a foreign-header contract across runs until a recorded input change
     );
     settle(resolve(projectDirectory, "types.h"), resolve(projectDirectory, "api.hpp"));
   }
-  settle(adjacentAdapter, resolve(pathTools, "z-foreign-adapter"));
+  settle(localDriver, resolve(pathTools, "clang"));
   const environment: Record<string, string | undefined> = {
     ...process.env,
     PATH: `${clangTools}${delimiter}${pathTools}${delimiter}${process.env.PATH ?? ""}`,
@@ -9009,8 +9142,8 @@ test("reuses a foreign-header contract across runs until a recorded input change
   runCheck(1);
   const stamp = stampOf(project);
   assert.ok(existsSync(stamp));
-  // An unchanged project reuses the artifact without starting the adapter,
-  // even when the module changes.
+  // An unchanged project reuses the artifact without reading the header, even
+  // when the module changes.
   runCheck(1);
   writeSource(project, "native.stamp_value() + native.stamp_extra()");
   assert.match(runCheck(1, 1).stderr, /stamp_extra/);
@@ -9033,67 +9166,64 @@ test("reuses a foreign-header contract across runs until a recorded input change
     : "/";
   runCheck(4);
   runCheck(4);
-  const realClang = spawnSync("which", ["clang"], { encoding: "utf8" }).stdout.trim();
   const clangWrapper = resolve(clangTools, "clang");
-  writeFileSync(clangWrapper, `#!/bin/sh\nexec ${JSON.stringify(realClang)} "$@"\n`);
+  writeFileSync(clangWrapper, `#!/bin/sh\nexec ${JSON.stringify(resolve(pathTools, "clang"))} "$@"\n`);
   chmodSync(clangWrapper, 0o755);
   runCheck(5);
   runCheck(5);
 
-  // And a touched adapter, or a different one.
+  // And a touched compiler, which is what reads the header.
   const earlier = new Date("2000-01-01T00:00:00Z");
-  utimesSync(adjacentAdapter, earlier, earlier);
+  utimesSync(localDriver, earlier, earlier);
   runCheck(6);
-  rmSync(adjacentAdapter);
-  runCheck(7);
-  runCheck(7);
-  assert.deepEqual(launches(), [...Array(6).fill("adjacent"), "path"]);
+  runCheck(6);
 
   // A corrupt or missing stamp is a miss.
   writeFileSync(stamp, "corrupt\n");
-  runCheck(8);
+  runCheck(7);
   assert.notEqual(readFileSync(stamp, "utf8"), "corrupt\n");
   rmSync(stamp);
-  runCheck(9);
+  runCheck(8);
   assert.ok(existsSync(stamp));
-  runCheck(9);
+  runCheck(8);
 
-  // A header edited while the adapter runs leaves no usable stamp, so the
-  // next run starts the adapter again.
+  // A header edited while it is read leaves no usable stamp, so the next run
+  // reads it again.
   writeFileSync(editFlag, "");
-  runCheck(10, 0, edited);
+  runCheck(9, 0, edited);
   assert.equal(existsSync(editFlag), false);
   assert.equal(readFileSync(stampOf(edited), "utf8"), "");
-  runCheck(11, 0, edited);
+  runCheck(10, 0, edited);
   assert.notEqual(readFileSync(stampOf(edited), "utf8"), "");
-  runCheck(11, 0, edited);
+  runCheck(10, 0, edited);
 }, 300_000);
 
-// A driver of its own whose adjacent adapter records each launch, a stand-in
-// SDK outside every project, and projects that import from it.
+// A driver of its own, a `clang` that records each header read, a stand-in SDK
+// outside every project, and projects that import from it.
 function machineCacheFixture(name: string) {
   const { directory, driver } = standaloneDriver();
   const root = resolve(directory, name);
   const bin = resolve(root, "bin");
+  const tools = resolve(root, "tools");
   const sdk = resolve(root, "sdk");
   const machine = resolve(root, "machine");
-  for (const path of [bin, sdk]) mkdirSync(path, { recursive: true });
+  for (const path of [bin, tools, sdk]) mkdirSync(path, { recursive: true });
   const localDriver = resolve(bin, "z");
   copyFileSync(driver, localDriver);
   chmodSync(localDriver, 0o755);
   cpSync(resolve(directory, "stdlib"), resolve(bin, "stdlib"), { recursive: true });
   const launchLog = resolve(root, "launches.log");
-  // While `barrier` exists, each launch waits there until two have started.
+  // While `barrier` exists, each read waits there until two have started. The
+  // next read moves a compiler left at `replacement` over the running one.
   const barrier = resolve(root, "barrier");
-  const adapter = resolve(bin, "z-foreign-adapter");
-  writeFileSync(
-    adapter,
-    `#!/bin/sh\nprintf '%s\\n' "$3" >> ${JSON.stringify(launchLog)}\n`
-      + `if [ -d ${JSON.stringify(barrier)} ]; then : > ${JSON.stringify(barrier)}/$$; n=0; `
+  const replacement = resolve(root, "replacement");
+  writeRecordingClang(
+    resolve(tools, "clang"),
+    launchLog,
+    `if [ -d ${JSON.stringify(barrier)} ]; then : > ${JSON.stringify(barrier)}/$$; n=0; `
       + `while [ "$(ls ${JSON.stringify(barrier)} | wc -l)" -lt 2 ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; fi\n`
-      + `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve(projectRoot, "compiler/src/foreign-adapter-cli.ts"))} "$@"\n`,
+      + `if [ -f ${JSON.stringify(replacement)} ]; then mv ${JSON.stringify(replacement)} ${JSON.stringify(localDriver)}; fi`,
   );
-  chmodSync(adapter, 0o755);
   // The angle-bracket include is searched in the importing module's
   // directory before the SDK.
   writeFileSync(resolve(sdk, "machine.hpp"), "#include <machine-types.h>\nMACHINE_INT machine_value(void);\n");
@@ -9102,7 +9232,15 @@ function machineCacheFixture(name: string) {
   // See the stamp test: inputs written just before a check would withhold its stamp.
   const past = new Date("2001-01-01T00:00:00Z");
   const settle = (...paths: string[]) => { for (const path of paths) utimesSync(path, past, past); };
-  settle(adapter, ...["machine.hpp", "machine-types.h", "other.hpp"].map((file) => resolve(sdk, file)));
+  settle(localDriver, resolve(tools, "clang"), ...["machine.hpp", "machine-types.h", "other.hpp"].map((file) => resolve(sdk, file)));
+  // Another build of the compiler: the same program with a `label` after it.
+  const built = readFileSync(localDriver);
+  const rebuild = (label = "", path = localDriver) => {
+    rmSync(path, { force: true });
+    writeFileSync(path, Buffer.concat([built, Buffer.from(label)]));
+    chmodSync(path, 0o755);
+    settle(path);
+  };
   const project = (projectName: string, body = "native.machine_value()", header = "machine.hpp", headerText?: string) => {
     const projectDirectory = resolve(root, projectName);
     mkdirSync(projectDirectory, { recursive: true });
@@ -9120,8 +9258,12 @@ function machineCacheFixture(name: string) {
     );
     return projectDirectory;
   };
-  const environment: Record<string, string | undefined> = { ...process.env, Z_CACHE_DIR: machine };
-  // Where each launch was told to write.
+  const environment: Record<string, string | undefined> = {
+    ...process.env,
+    PATH: `${tools}${delimiter}${process.env.PATH ?? ""}`,
+    Z_CACHE_DIR: machine,
+  };
+  // Where each read listed the header's dependencies.
   const outputs = () => existsSync(launchLog) ? readFileSync(launchLog, "utf8").trim().split("\n") : [];
   const launches = () => outputs().length;
   const runCheck = (projectDirectory: string, expectedLaunches: number, env = environment) => {
@@ -9129,7 +9271,7 @@ function machineCacheFixture(name: string) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(launches(), expectedLaunches);
   };
-  // Every name in a cache directory but the eviction marker and the adapters'
+  // Every name in a cache directory but the eviction marker and the compilers'
   // hashes, so leftover staging directories show.
   const entries = (cache = machine) => {
     const foreign = resolve(cache, "foreign");
@@ -9148,7 +9290,7 @@ function machineCacheFixture(name: string) {
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.on("close", (status) => done({ status, stderr }));
   });
-  return { root, sdk, machine, barrier, localDriver, adapter, environment, project, settle, outputs, launches, runCheck, checkAsync, entries, entryFiles };
+  return { root, sdk, machine, barrier, replacement, localDriver, rebuild, environment, project, settle, outputs, launches, runCheck, checkAsync, entries, entryFiles };
 }
 
 const machineEntryFiles = ["contract.zfdcl", "contract.zfdcl.deps", "contract.zfdcl.meta", "contract.zfdcl.stamp"];
@@ -9175,9 +9317,8 @@ test("shares a foreign-header contract between projects through the machine-wide
   const f = machineCacheFixture("machine-cache");
   const { sdk, machine, environment, project, settle, runCheck, entries, entryFiles } = f;
 
-  // A cold check publishes an entry; a project elsewhere then starts no
-  // adapter. Both read the entry in place and keep no copy, the adapter's own
-  // included.
+  // A cold check publishes an entry; a project elsewhere then reads no header.
+  // Both read the entry in place and keep no copy.
   const a = project("a");
   runCheck(a, 1);
   assert.deepEqual(entryFiles(), machineEntryFiles);
@@ -9186,7 +9327,6 @@ test("shares a foreign-header contract between projects through the machine-wide
   for (const reader of [a, b]) {
     runCheck(reader, 1);
     assert.deepEqual(projectSuffixes(reader), [recordSuffixes]);
-    assert.equal(existsSync(resolve(reader, ".z-cache/foreign/shared")), false);
   }
 
   // A header in the importing module's directory that the SDK's include
@@ -9197,7 +9337,6 @@ test("shares a foreign-header contract between projects through the machine-wide
   settle(resolve(shadowed, "machine-types.h"));
   runCheck(shadowed, 2);
   assert.deepEqual(projectSuffixes(shadowed), [artifactSuffixes]);
-  assert.equal(readdirSync(resolve(shadowed, ".z-cache/foreign/shared")).length, 1);
   runCheck(shadowed, 2);
   const local = project("local", "native.local_value()", "./local.hpp");
   writeFileSync(resolve(local, "local.hpp"), "int local_value(void);\n");
@@ -9232,8 +9371,8 @@ test("shares a foreign-header contract between projects through the machine-wide
   assert.deepEqual(entryFiles(homeCache), machineEntryFiles);
   runCheck(project("home-two"), 7, homeEnvironment);
 
-  // The cache can be deleted at any time, at the cost of one adapter run for
-  // each entry: other projects read the new one.
+  // The cache can be deleted at any time, at the cost of reading each entry's
+  // header once more: other projects read the new one.
   rmSync(machine, { recursive: true });
   runCheck(b, 8);
   assert.deepEqual(entryFiles(), machineEntryFiles);
@@ -9261,7 +9400,7 @@ test("loads a machine-wide entry again when another run replaced it", () => {
   f.runCheck(f.project("restored"), 3);
 }, 300_000);
 
-test("keeps what the machine-wide cache refused in the project, with the adapter's copy", () => {
+test("keeps what the machine-wide cache refused in the project", () => {
   const f = machineCacheFixture("machine-cache-refused");
   const project = f.project("refused", "other() + native.machine_shadow()");
   // The SDK's header includes this one.
@@ -9276,8 +9415,7 @@ test("keeps what the machine-wide cache refused in the project, with the adapter
   f.runCheck(project, 2);
   assert.deepEqual(f.entries(), []);
   assert.deepEqual(projectSuffixes(project), [artifactSuffixes, artifactSuffixes]);
-  assert.equal(readdirSync(resolve(project, ".z-cache/foreign/shared")).length, 1);
-  // The second import runs where the first one's copy is.
+  // The second import goes straight to the project.
   assert.deepEqual(
     f.outputs().map((path) => path.startsWith(realpathSync(project))),
     [false, true],
@@ -9307,48 +9445,41 @@ test("runs and builds a project whose foreign contract is read in place", () => 
   assert.equal(f.launches(), 2);
 }, 300_000);
 
-test("reads a machine-wide entry by the adapter's contents, wherever it is", () => {
-  const f = machineCacheFixture("machine-cache-adapter");
+test("reads a machine-wide entry by the compiler's contents, wherever it is", () => {
+  const f = machineCacheFixture("machine-cache-compiler");
   const a = f.project("a");
   f.runCheck(a, 1);
   const [entry] = f.entries();
-  const contents = readFileSync(f.adapter, "utf8");
-  const adapterRecords = () => readdirSync(resolve(f.machine, "foreign")).filter((name) => name.endsWith(".adapter")).sort();
-  const [ownRecord] = adapterRecords();
+  const compilerRecords = () => readdirSync(resolve(f.machine, "foreign")).filter((name) => name.endsWith(".adapter")).sort();
+  const [ownRecord] = compilerRecords();
   const removeMarkers = () => rmSync(resolve(f.machine, "foreign/.evicted"), { force: true });
 
-  // A warm run does not read the adapter: it still works with one that
+  // A warm run does not read the compiler: it still works with one that
   // nobody may read.
-  chmodSync(f.adapter, 0o111);
+  chmodSync(f.localDriver, 0o111);
   f.runCheck(a, 1);
-  chmodSync(f.adapter, 0o755);
+  chmodSync(f.localDriver, 0o755);
 
-  // The same bytes built again, or installed beside another driver.
-  const rebuild = (path: string, text: string) => {
-    rmSync(path, { force: true });
-    writeFileSync(path, text);
-    chmodSync(path, 0o755);
-    f.settle(path);
-  };
-  rebuild(f.adapter, contents);
+  // The same bytes built again, or installed elsewhere.
+  f.rebuild();
   f.runCheck(a, 1);
   f.runCheck(f.project("rebuilt"), 1);
   const otherBin = resolve(f.root, "other-bin");
   cpSync(resolve(f.root, "bin"), otherBin, { recursive: true });
-  const otherAdapter = resolve(otherBin, "z-foreign-adapter");
-  f.settle(otherAdapter);
+  const otherDriver = resolve(otherBin, "z");
+  f.settle(otherDriver);
   const otherCheck = (project: string, launches: number) => {
-    const result = spawnSync(resolve(otherBin, "z"), ["check", resolve(project, "main.zs")], { encoding: "utf8", env: f.environment });
+    const result = spawnSync(otherDriver, ["check", resolve(project, "main.zs")], { encoding: "utf8", env: f.environment });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(f.launches(), launches);
   };
   otherCheck(f.project("other-driver"), 1);
   otherCheck(a, 1);
   assert.deepEqual(f.entries(), [entry]);
-  assert.equal(adapterRecords().length, 2);
+  assert.equal(compilerRecords().length, 2);
 
-  // Other bytes make another entry, and each installed adapter's stays.
-  rebuild(otherAdapter, `${contents}# another build\n`);
+  // Other bytes make another entry, and each installed compiler's stays.
+  f.rebuild("another build", otherDriver);
   removeMarkers();
   otherCheck(a, 2);
   const [other] = f.entries().filter((name) => name !== entry);
@@ -9367,32 +9498,24 @@ test("reads a machine-wide entry by the adapter's contents, wherever it is", () 
   assert.ok(f.entries().includes(entry!));
   assert.ok(!f.entries().includes(other!));
   assert.equal(f.entries().length, 3);
-  assert.deepEqual(adapterRecords(), [ownRecord]);
+  assert.deepEqual(compilerRecords(), [ownRecord]);
 
   // A project whose entry was evicted publishes it again.
-  rebuild(f.adapter, `${contents}# a newer build\n`);
+  f.rebuild("a newer build");
   removeMarkers();
   f.runCheck(f.project("newer"), 5);
   assert.equal(f.entries().length, 1);
-  rebuild(f.adapter, contents);
+  f.rebuild();
   f.runCheck(a, 6);
   f.runCheck(f.project("older"), 6);
 }, 300_000);
 
-test("publishes nothing from an adapter replaced while it runs", () => {
+test("publishes nothing from a compiler replaced while it runs", () => {
   const f = machineCacheFixture("machine-cache-replaced");
-  const contents = readFileSync(f.adapter, "utf8");
-  // This adapter puts another in its place, with an old time, and goes on.
-  const next = resolve(f.root, "next-adapter");
-  writeFileSync(next, contents);
-  chmodSync(next, 0o755);
-  f.settle(next);
-  const replacing = contents.replace("\nexec ", `\nif [ -f ${JSON.stringify(next)} ]; then mv ${JSON.stringify(next)} ${JSON.stringify(f.adapter)}; fi\nexec `);
-  assert.notEqual(replacing, contents);
-  writeFileSync(f.adapter, replacing);
-  f.settle(f.adapter);
+  f.rebuild("the next build", f.replacement);
   const project = f.project("replaced");
   f.runCheck(project, 1);
+  assert.equal(existsSync(f.replacement), false);
   assert.deepEqual(f.entries(), []);
   f.runCheck(project, 2);
   assert.equal(f.entries().length, 1);
@@ -9463,7 +9586,7 @@ test("shares a declared foreign-header contract between projects whose .zd text 
   };
 
   // The entry leaves out the publisher's `.zd`; a project elsewhere with the
-  // same text starts no adapter and records its own.
+  // same text reads no header and records its own.
   const a = declared("declared-a", contract);
   runCheck(a, 1);
   assert.deepEqual(entryFiles(), machineEntryFiles);
@@ -9494,7 +9617,7 @@ test("publishes one machine-wide entry when cold checks race", async () => {
     rmSync(f.barrier, { recursive: true });
     assert.deepEqual(entryFiles(), machineEntryFiles);
   };
-  // Both adapters run at once, so both checks publish.
+  // Both read the header at once, so both checks publish.
   await checkBoth(project("first"), project("second"));
   assert.equal(f.launches(), 2);
   runCheck(project("third"), 2);
@@ -9521,13 +9644,12 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   }
   const stampPath = (entry: string) => resolve(foreign, entry, "contract.zfdcl.stamp");
 
-  // Another build of the adapter leaves the first entry unmatchable.
+  // Another build of the compiler leaves the first entry unmatchable.
   const a = project("a");
   runCheck(a, 1);
   const [rebuilt] = entries();
-  const oldAdapter = fileStamp(f.adapter);
-  writeFileSync(f.adapter, `${readFileSync(f.adapter, "utf8")}# another build\n`);
-  settle(f.adapter);
+  const oldCompiler = fileStamp(f.localDriver);
+  f.rebuild("another build");
   const other = project("other", "native.other_value()", "other.hpp");
   runCheck(other, 2);
   const [current] = entries().filter((name) => name !== rebuilt);
@@ -9551,17 +9673,17 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
     if (old) settle(resolve(foreign, name));
     return name;
   };
-  // The first format had the adapter's file stamp in place of its hash.
-  const firstFormat = (text: string, adapterStamp: string) => {
+  // The first format had the reader's file stamp in place of its hash.
+  const firstFormat = (text: string, compilerStamp: string) => {
     const older = text.replace("zfdcl-stamp-v2 ", "zfdcl-stamp-v1 ")
-      .replace(/\nadapter [0-9a-f]{64}\n/, `\n${adapterStamp} ${realpathSync(f.adapter)}\n`);
-    assert.ok(older.includes(adapterStamp));
+      .replace(/\nadapter [0-9a-f]{64}\n/, `\n${compilerStamp} ${realpathSync(f.localDriver)}\n`);
+    assert.ok(older.includes(compilerStamp));
     return older;
   };
   const evicted = [
     rebuilt!,
-    plant(hexName("first format, other adapter", 64), firstFormat(stamp, oldAdapter)),
-    plant(hexName("first format, missing header", 64), firstFormat(missing, fileStamp(f.adapter))),
+    plant(hexName("first format, other compiler", 64), firstFormat(stamp, oldCompiler)),
+    plant(hexName("first format, missing header", 64), firstFormat(missing, fileStamp(f.localDriver))),
     plant(hexName("missing header", 64), missing),
     plant(hexName("other clang", 64), stamp.replace(/\tclang=\d+/, "\tclang=1")),
     temporary(".staged-abcDEF", "contract.zfdcl"),
@@ -9570,7 +9692,7 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   ];
   const kept = [
     current!,
-    plant(hexName("first format", 64), firstFormat(stamp, fileStamp(f.adapter))),
+    plant(hexName("first format", 64), firstFormat(stamp, fileStamp(f.localDriver))),
     // The user can select that developer directory again.
     plant(hexName("other xcode-select", 64), stamp.replace(/\txcode-select=[^\n]*/, "\txcode-select=1 2 3")),
     // Stamps this compiler cannot parse.
@@ -9598,12 +9720,12 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   kept.push(late!);
   assert.deepEqual(entries(), [...evicted, ...kept].sort());
 
-  // Nor, once a day has passed, by a run that starts no adapter: one that is
+  // Nor, once a day has passed, by a run that reads no header: one that is
   // warm, or one that takes a machine-wide entry.
   settle(marker);
   runCheck(other, 3);
   runCheck(project("other-again", "native.other_value()", "other.hpp"), 3);
-  // Nor by z lsp, even when it starts the adapter.
+  // Nor by z lsp, even when it reads one.
   const live = realpathSync(project("live", "native.live_value()", "live.hpp"));
   const uri = `file://${resolve(live, "main.zs")}`;
   const server = startLanguageServer(f.localDriver, f.environment as NodeJS.ProcessEnv);
@@ -9631,7 +9753,7 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   assert.deepEqual(entries(), [...evicted, ...kept].sort());
   settle(marker);
 
-  // The next run that starts the adapter evicts, a failed check included.
+  // The next run that reads a header evicts, a failed check included.
   const failing = project("failing", "native.locked_value() + missing", "locked.hpp");
   const failed = spawnSync(f.localDriver, ["check", resolve(failing, "main.zs")], { encoding: "utf8", env: f.environment });
   assert.equal(failed.status, 1, failed.stderr);
@@ -9641,19 +9763,21 @@ test("evicts machine-wide entries whose recorded inputs changed, at most once a 
   assert.ok(Date.now() - statSync(marker).mtimeMs < 3_600_000);
 }, 300_000);
 
-test("evicts a project's stale artifacts and the adapter copies no artifact names", () => {
+test("evicts a project's stale artifacts and the copies no artifact names", () => {
   const f = machineCacheFixture("project-cache-eviction");
   const off = { ...f.environment, Z_CACHE_DIR: "off" };
   const project = f.project("evicting");
   f.runCheck(project, 1, off);
   const foreign = resolve(project, ".z-cache/foreign");
+  // Earlier compilers kept copies of what they read here.
   const shared = resolve(foreign, "shared");
+  mkdirSync(shared);
   const own = readdirSync(foreign).find((name) => name.endsWith(".zfdcl"))!;
   const stamp = readFileSync(resolve(foreign, `${own}.stamp`), "utf8");
   const missing = stamp.replace(resolve(f.sdk, "machine.hpp"), resolve(f.sdk, "gone.hpp"));
   assert.notEqual(missing, stamp);
   const siblings = ["", ".deps", ".meta"];
-  // An artifact with a metadata key, and an adapter copy, of its own.
+  // An artifact with a metadata key, and a copy, of its own.
   const plant = (label: string, text: string | undefined, files = siblings, old = true) => {
     const artifact = resolve(foreign, `${hexName(label, 16)}.zfdcl`);
     for (const suffix of files) copyFileSync(resolve(foreign, `${own}${suffix}`), `${artifact}${suffix}`);
@@ -9677,7 +9801,7 @@ test("evicts a project's stale artifacts and the adapter copies no artifact name
     ...plant("interrupted", undefined, [".deps"]),
     interrupted(".staged-abcDEF", "contract.zfdcl.entry"),
   ];
-  const running = plant("adapter running", undefined);
+  const running = plant("being read", undefined);
   const started = running[0]! + ".started";
   writeFileSync(started, "started\n");
   const kept = [
@@ -9717,9 +9841,8 @@ test("evicts a project's stale artifacts and the adapter copies no artifact name
   f.runCheck(project, 3, off);
   assert.deepEqual(present(evicted), []);
   assert.deepEqual(present(kept), kept);
-  // This project's own artifact and its copy still serve it.
+  // This project's own artifact still serves it.
   f.runCheck(project, 3, off);
-  assert.ok(existsSync(resolve(shared, `${readFileSync(resolve(foreign, `${own}.meta`), "utf8").trim()}.json`)));
 }, 300_000);
 
 test("evicts a project's copies of machine-wide entries", () => {
@@ -9732,9 +9855,9 @@ test("evicts a project's copies of machine-wide entries", () => {
   const [record] = projectArtifacts(project);
   const foreign = resolve(project, ".z-cache/foreign");
   const contract = resolve(f.machine, "foreign", entry!, "contract.zfdcl");
-  // A project's own artifact is stamped with the adapter's file stamp.
+  // A project's own artifact is stamped with the compiler's file stamp.
   const stamp = readFileSync(`${record!.path}.stamp`, "utf8")
-    .replace(/\nadapter [0-9a-f]{64}\n/, `\n${fileStamp(f.adapter)} ${realpathSync(f.adapter)}\n`);
+    .replace(/\nadapter [0-9a-f]{64}\n/, `\n${fileStamp(f.localDriver)} ${realpathSync(f.localDriver)}\n`);
   assert.match(stamp, /^zfdcl-stamp-v2 /);
   mkdirSync(resolve(foreign, "shared"));
   const plant = (label: string, key: string, old = true, version = "v2") => {
@@ -9750,7 +9873,7 @@ test("evicts a project's copies of machine-wide entries", () => {
   const key = readFileSync(`${contract}.meta`, "utf8").trim();
   const copied = [...plant("copy", key), ...plant("copy with the first stamp format", key, true, "v1")];
   const recent = plant("recent copy", hexName("recent", 64), false);
-  // No entry holds this one, so it still saves the adapter work.
+  // No entry holds this one, so it still saves reading its header.
   const other = plant("another contract", hexName("another", 64));
   const evict = (launches: number, source: string, header: string) => {
     f.settle(resolve(foreign, ".evicted"));
@@ -9786,7 +9909,7 @@ test("evicts from both header caches in runs that race", async () => {
     for (const suffix of ["", ".deps", ".meta"]) copyFileSync(resolve(machineForeign, current!, `contract.zfdcl${suffix}`), `${artifact}${suffix}`);
     f.settle(`${artifact}.deps`);
   }
-  // Makes every run start the adapter, then publish and evict at once.
+  // Makes every run read the header, then publish and evict at once.
   writeFileSync(resolve(f.sdk, "machine-types.h"), "#define MACHINE_INT int\nint machine_extra(void);\n");
   f.settle(resolve(f.sdk, "machine-types.h"), resolve(machineForeign, ".evicted"), resolve(projectForeign, ".evicted"));
   mkdirSync(f.barrier);

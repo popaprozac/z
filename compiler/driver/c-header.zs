@@ -19,6 +19,17 @@ import {
   withoutQualifiers
 } from "./c-spelling.zs";
 import { ClangNode } from "./clang-nodes.zs";
+import {
+  CxxScopes,
+  dottedName,
+  lastPlace,
+  nameIn,
+  namedPart,
+  outerPath,
+  pathParts,
+  scopePath,
+  standardInteger
+} from "./cxx-names.zs";
 import { HeaderSources } from "./header-sources.zs";
 
 // Where a declaration is written. Line 0 means clang doesn't say.
@@ -36,9 +47,47 @@ export struct CConstant {
   source: CSource;
 }
 
+// What a C++ class allows of its values, and on which threads.
+export struct CxxLifecycle {
+  copies: boolean = false;
+  moves: boolean = false;
+  cleansUp: boolean = false;
+  transfers: boolean = false;
+  shares: boolean = false;
+  cleansUpAnywhere: boolean = false;
+}
+
+export struct CxxParameter {
+  name: String;
+  // The type as C++ spells it, and what it resolves to.
+  spelling: String;
+  resolved: String;
+  // Its Z type when it is a number or a boolean.
+  scalar: String;
+}
+
+export struct CxxMember {
+  // `constructor`, `static` or `method`.
+  role: String;
+  name: String;
+  native: String;
+  returned: String;
+  scalar: String;
+  signature: String;
+  variadic: boolean = false;
+  // How a method takes its object: `in`, `inout` or `move`.
+  receiver: String = "";
+  node: usize;
+  parameters: Array<CxxParameter>;
+}
+
 export struct CNamedType {
   kind: String;
   name: String;
+  // How Z names it within the module, and how the header does. They differ
+  // from `name` in a C++ namespace: `geometry.Point` and `geometry::Point`.
+  qualified: String;
+  native: String;
   // The Z type of a scalar, or of an enum's values.
   underlying: String = "";
   flags: boolean = false;
@@ -49,10 +98,14 @@ export struct CNamedType {
   // The enum or record that a typedef names, and the typedef itself.
   definition: usize = 0;
   node: usize;
+  lifecycle: CxxLifecycle = CxxLifecycle({});
+  members: Array<CxxMember> = Array<CxxMember>();
 }
 
 struct CFunction {
   name: String;
+  // The namespace as Z names it.
+  path: String;
   signatures: Array<String>;
   nodes: Array<usize>;
 }
@@ -64,9 +117,14 @@ export struct CHeader {
   // The name the importing module gives the header.
   moduleName: String;
   // Records whose `.zd` contract gives them a cleanup function.
-  resources: Array<String>;
+  resources: Array<String> = Array<String>();
+  cPlusPlus: boolean = false;
+  // The Swift module that wrote a C++ header, whose namespace is the module's.
+  swiftModule: String = "";
+  scopes: CxxScopes = CxxScopes({});
   typedefs: Typedefs = Typedefs({});
   types: Array<CNamedType> = Array<CNamedType>();
+  // By each name that Z or the header gives a type.
   typeIndices: Map<String, usize> = Map<String, usize>();
   constants: Array<CConstant> = Array<CConstant>();
   constantIndices: Map<String, usize> = Map<String, usize>();
@@ -131,11 +189,12 @@ function ownedEnum(in header: CHeader, in enumsById: Map<String, usize>, index: 
   return header.nodes.length;
 }
 
-function collectTypedefs(inout header: CHeader): void {
+export function collectTypedefs(inout header: CHeader): void {
   const missing = header.nodes.length;
   let records = Map<String, usize>();
   let enums = Map<String, usize>();
   let enumsById = Map<String, usize>();
+  let ownedEnums = Map<String, usize>();
   let index: usize = 0;
   while (index < missing) {
     const kind = copy header.nodes[index].kind;
@@ -151,6 +210,13 @@ function collectTypedefs(inout header: CHeader): void {
       const name = copy header.nodes[index].name;
       const target = resolvedType(header.nodes[index]);
       setTypedef(inout header.typedefs, name, target);
+      const owned = ownedEnum(header, enumsById, index);
+      if (owned < missing) {
+        const known = indexOf(ownedEnums, name, owned);
+        if (known == owned || header.nodes[owned].children > header.nodes[known].children) {
+          ownedEnums.set(name, owned);
+        }
+      }
     }
     index = index + 1;
   }
@@ -175,10 +241,16 @@ function collectTypedefs(inout header: CHeader): void {
     let enumNode = missing;
     if (enumName.byteLength > 0) {
       enumNode = indexOf(enums, enumName, missing);
-      if (enumNode == missing) enumNode = ownedEnum(header, enumsById, index);
+      if (enumNode == missing) enumNode = indexOf(ownedEnums, name, missing);
     }
     const scalar = typedefTypeName(name, target, header.longWidth, header.pointerWidth);
-    let type_ = CNamedType({ kind: "", name: copy name, node: index });
+    let type_ = CNamedType({
+      kind: "",
+      name: copy name,
+      qualified: copy name,
+      native: copy name,
+      node: index,
+    });
     if (recordNode < missing) {
       type_.kind = "record";
       type_.definition = recordNode;
@@ -194,12 +266,107 @@ function collectTypedefs(inout header: CHeader): void {
       type_.kind = "scalar";
       type_.underlying = scalar;
     }
-    if (type_.kind.byteLength > 0 && !header.typeIndices.has(name)) {
-      header.typeIndices.set(name, header.types.length);
-      header.types.push(type_);
+    if (type_.kind.byteLength > 0) {
+      const known = indexOf(header.typeIndices, name, header.types.length);
+      if (known == header.types.length) {
+        header.typeIndices.set(name, known);
+        header.types.push(type_);
+      } else if (definitionSize(header, type_) > definitionSize(header, header.types[known])) {
+        // C++ allows a name once in each namespace and class.
+        header.types[known] = type_;
+      }
     }
     index = index + 1;
   }
+}
+
+function definitionSize(in header: CHeader, in type_: CNamedType): usize {
+  return type_.kind == "scalar" ? 0 : header.nodes[type_.definition].children;
+}
+
+// Finds types by the names that Z and the header give them. With `shortNames`,
+// also by a name alone when only one namespace has it.
+export function indexTypes(inout header: CHeader, shortNames: boolean): void {
+  let indices = Map<String, usize>();
+  let uses = Map<String, usize>();
+  let index: usize = 0;
+  while (index < header.types.length) {
+    const name = copy header.types[index].name;
+    indices.set(copy header.types[index].native, index);
+    indices.set(copy header.types[index].qualified, index);
+    const used = indexOf(uses, name, 0);
+    uses.set(name, used + 1);
+    index = index + 1;
+  }
+  index = 0;
+  while (shortNames && index < header.types.length) {
+    const name = copy header.types[index].name;
+    if (indexOf(uses, name, 0) == 1) indices.set(name, index);
+    index = index + 1;
+  }
+  header.typeIndices = indices;
+}
+
+// The type that `name` means in the namespace `path`, or the number of types.
+function namedType(in header: CHeader, in name: String, in path: String): usize {
+  const missing = header.types.length;
+  let found = indexOf(header.typeIndices, name, missing);
+  let outer = copy path;
+  while (found == missing && outer.byteLength > 0) {
+    const inner = nameIn(outer, name);
+    found = indexOf(header.typeIndices, inner, missing);
+    outer = outerPath(outer);
+  }
+  return found;
+}
+
+// A type as a declaration in the namespace `path` spells it, with the names of
+// the header's own types complete.
+export function qualifiedSpelling(in header: CHeader, in spelling: String, in path: String): String {
+  const declared = declaredSpelling(spelling);
+  if (!header.cPlusPlus) return declared;
+  const plain = plainSpelling(spelling);
+  const name = namedPart(plain);
+  if (name.byteLength == 0 || header.typeIndices.has(name)) return declared;
+  let full = standardInteger(name);
+  if (full.byteLength == 0 || !header.typeIndices.has(full)) {
+    full = "";
+    let outer = copy path;
+    while (full.byteLength == 0 && outer.byteLength > 0) {
+      const inner = nameIn(outer, name);
+      if (header.typeIndices.has(inner)) full = inner;
+      outer = outerPath(outer);
+    }
+  }
+  if (full.byteLength == 0) return declared;
+  match (lastPlace(declared, name)) {
+    some(start) => {
+      const rest = declared.copyBytes(start + name.byteLength, declared.byteLength);
+      return `${declared.copyBytes(0, start)}${full}${rest}`;
+    }
+    none => { return declared; }
+  }
+}
+
+// The namespace of a node as the importing module names it.
+export function modulePath(in header: CHeader, index: usize): String {
+  const path = scopePath(header.scopes, index);
+  if (header.swiftModule.byteLength == 0) return path;
+  const inner = `${header.swiftModule}::`;
+  return textAfter(path, inner);
+}
+
+// Whether a C++ value can be given away but not copied.
+export function onlyMoves(in type_: CNamedType): boolean {
+  return type_.kind == "value" && type_.lifecycle.moves && !type_.lifecycle.copies;
+}
+
+// Whether the header declares the node for others. Swift's C++ headers have
+// helpers outside their module's namespace.
+export function isPublic(in header: CHeader, index: usize): boolean {
+  if (header.swiftModule.byteLength == 0) return true;
+  const path = scopePath(header.scopes, index);
+  return path == header.swiftModule || path.startsWith(`${header.swiftModule}::`);
 }
 
 function listed(in names: Array<String>, in name: String): boolean {
@@ -229,13 +396,14 @@ export function isUsableValue(in header: CHeader, index: usize): boolean {
 }
 
 // Drops the records in which no field has a Z type.
-function dropUnusableRecords(inout header: CHeader): void {
+export function dropUnusableRecords(inout header: CHeader): void {
   let kept = Array<CNamedType>();
   for (const type_ of header.types) {
     if (type_.kind != "record") {
       kept.push(copy type_);
       continue;
     }
+    const path = modulePath(header, type_.definition);
     let usable: usize = 0;
     let fields: usize = 0;
     let field = type_.definition + 1;
@@ -244,9 +412,13 @@ function dropUnusableRecords(inout header: CHeader): void {
         fields = fields + 1;
         const spelling = withoutQualifiers(header.nodes[field].written);
         const builtin = builtinTypeName(spelling, header.longWidth);
+        const known = namedType(header, spelling, path);
         if (
           header.nodes[field].name.byteLength > 0
-          && (header.typeIndices.has(spelling) || (builtin.byteLength > 0 && builtin != "void"))
+          && (
+            (builtin.byteLength > 0 && builtin != "void")
+            || (known < header.types.length && header.types[known].kind != "value")
+          )
         ) usable = usable + 1;
       }
       field = header.nodes[field].end;
@@ -256,20 +428,19 @@ function dropUnusableRecords(inout header: CHeader): void {
     record.partial = record.layout == "struct" && usable < fields;
     kept.push(record);
   }
-  header.typeIndices = Map<String, usize>();
-  let index: usize = 0;
-  while (index < kept.length) {
-    header.typeIndices.set(copy kept[index].name, index);
-    index = index + 1;
-  }
   header.types = kept;
+  indexTypes(inout header, false);
 }
 
 // The Z type of a constant, or an empty string when Z has none for it.
 function constantTypeName(in header: CHeader, in node: ClangNode): String {
   const name = withoutQualifiers(node.written);
   const index = indexOf(header.typeIndices, name, header.types.length);
-  if (index < header.types.length && header.types[index].kind != "record") {
+  if (
+    index < header.types.length
+    && header.types[index].kind != "record"
+    && header.types[index].kind != "value"
+  ) {
     return `${header.moduleName}.${name}`;
   }
   const resolved = resolvedType(node);
@@ -307,7 +478,7 @@ function collectUnnamedEnums(inout header: CHeader, parent: usize): void {
   }
 }
 
-function collectConstants(inout header: CHeader): void {
+export function collectConstants(inout header: CHeader): void {
   let typeIndex: usize = 0;
   while (typeIndex < header.types.length) {
     if (header.types[typeIndex].kind == "enum") {
@@ -317,7 +488,7 @@ function collectConstants(inout header: CHeader): void {
         if (header.nodes[member].kind == "EnumConstantDecl") {
           const constant = CConstant({
             name: copy header.nodes[member].name,
-            typeName: `${header.moduleName}.${header.types[typeIndex].name}`,
+            typeName: `${header.moduleName}.${header.types[typeIndex].qualified}`,
             sourceKind: "enum",
             source: nodeSource(header.nodes[member]),
           });
@@ -332,7 +503,11 @@ function collectConstants(inout header: CHeader): void {
   // `static const` values defined in the header itself.
   let index: usize = 0;
   while (index < header.nodes.length) {
-    if (header.nodes[index].kind == "VarDecl" && header.nodes[index].storage == "static") {
+    if (
+      header.nodes[index].kind == "VarDecl"
+      && header.nodes[index].storage == "static"
+      && scopePath(header.scopes, index).byteLength == 0
+    ) {
       const constantType = textAfter(header.nodes[index].written, "const ");
       const typeName = constantTypeName(header, header.nodes[index]);
       if (constantType.byteLength > 0 && typeName.byteLength > 0) {
@@ -422,7 +597,7 @@ export function appendThread(
   else output.append("0");
 }
 
-function appendType(inout output: TextBuffer, in header: CHeader, index: usize): void {
+function appendType(inout output: TextBuffer, inout header: CHeader, index: usize): void {
   const type_ = copy header.types[index];
   let fields = Array<usize>();
   if (type_.kind == "record") {
@@ -438,9 +613,9 @@ function appendType(inout output: TextBuffer, in header: CHeader, index: usize):
   appendNumber(inout output, index);
   appendText(inout output, type_.kind);
   appendText(inout output, type_.name);
-  appendText(inout output, type_.name);
-  appendText(inout output, `${header.moduleName}.${type_.name}`);
-  appendText(inout output, type_.name);
+  appendText(inout output, type_.qualified);
+  appendText(inout output, `${header.moduleName}.${type_.qualified}`);
+  appendText(inout output, type_.native);
   if (type_.kind == "record") {
     output.append("1");
     appendText(inout output, type_.canonicalRecord);
@@ -449,14 +624,20 @@ function appendType(inout output: TextBuffer, in header: CHeader, index: usize):
   }
   appendText(inout output, type_.underlying);
   appendFlag(inout output, type_.flags);
-  appendText(inout output, type_.layout);
+  if (type_.kind == "record") appendText(inout output, type_.layout);
+  else appendNumber(inout output, 0);
   const source = nodeSource(header.nodes[type_.node]);
   appendSource(inout output, source);
   appendNumber(inout output, fields.length);
-  // A C++ value's copy, move and cleanup, its thread facts, its thread and its
-  // members. C has none.
-  output.append("0000000");
-  appendNumber(inout output, 0);
+  appendFlag(inout output, type_.lifecycle.copies);
+  appendFlag(inout output, type_.lifecycle.moves);
+  appendFlag(inout output, type_.lifecycle.cleansUp);
+  appendFlag(inout output, type_.lifecycle.transfers);
+  appendFlag(inout output, type_.lifecycle.shares);
+  appendFlag(inout output, type_.lifecycle.cleansUpAnywhere);
+  const file = source.line > 0 ? copy source.file : "";
+  appendThread(inout output, inout header, type_.node, file);
+  appendNumber(inout output, type_.members.length);
   output.append("\n");
   let position: usize = 0;
   while (position < fields.length) {
@@ -469,6 +650,63 @@ function appendType(inout output: TextBuffer, in header: CHeader, index: usize):
     appendText(inout output, spelling);
     const fieldSource = nodeSource(header.nodes[field]);
     appendSource(inout output, fieldSource);
+    output.append("\n");
+    position = position + 1;
+  }
+  position = 0;
+  while (position < type_.members.length) {
+    appendMember(inout output, inout header, type_.members[position], index, position);
+    position = position + 1;
+  }
+}
+
+// A C++ class's constructor or method.
+function appendMember(
+  inout output: TextBuffer,
+  inout header: CHeader,
+  in member: CxxMember,
+  typeIndex: usize,
+  index: usize
+): void {
+  const source = nodeSource(header.nodes[member.node]);
+  const file = source.line > 0 ? copy source.file : "";
+  const availability = declarationAvailability(inout header.sources, header.nodes, member.node, file);
+  output.append("X");
+  appendNumber(inout output, typeIndex);
+  appendNumber(inout output, index);
+  appendText(inout output, member.role);
+  appendText(inout output, member.name);
+  appendText(inout output, member.native);
+  appendText(inout output, member.returned);
+  appendName(inout output, member.scalar);
+  appendFlag(inout output, member.variadic);
+  appendText(inout output, member.signature);
+  appendSource(inout output, source);
+  appendThread(inout output, inout header, member.node, file);
+  appendText(inout output, member.receiver);
+  appendNumber(inout output, member.parameters.length);
+  appendNumber(inout output, availability.length);
+  output.append("\n");
+  let position: usize = 0;
+  for (const parameter of member.parameters) {
+    output.append("Y");
+    appendNumber(inout output, typeIndex);
+    appendNumber(inout output, index);
+    appendNumber(inout output, position);
+    appendName(inout output, parameter.name);
+    appendText(inout output, parameter.spelling);
+    appendName(inout output, parameter.scalar);
+    appendText(inout output, parameter.resolved);
+    output.append("\n");
+    position = position + 1;
+  }
+  position = 0;
+  for (const item of availability) {
+    output.append("U");
+    appendNumber(inout output, typeIndex);
+    appendNumber(inout output, index);
+    appendNumber(inout output, position);
+    appendAvailability(inout output, item);
     output.append("\n");
     position = position + 1;
   }
@@ -508,6 +746,7 @@ function appendOverload(
   index: usize
 ): void {
   const signature = copy header.nodes[index].written;
+  const path = scopePath(header.scopes, index);
   const parameters = functionParameters(header.nodes, index);
   const source = nodeSource(header.nodes[index]);
   const file = source.line > 0 ? copy source.file : "";
@@ -516,13 +755,14 @@ function appendOverload(
   appendNumber(inout output, functionIndex);
   appendNumber(inout output, overloadIndex);
   appendText(inout output, header.nodes[index].name);
-  appendText(inout output, header.nodes[index].name);
+  const fullName = nameIn(path, header.nodes[index].name);
+  appendText(inout output, fullName);
   const returned = returnSpelling(signature);
-  const returnType = declaredSpelling(returned);
+  const returnType = qualifiedSpelling(header, returned, path);
   appendText(inout output, returnType);
   if (header.nodes[index].canonical.byteLength > 0) {
     const canonical = returnSpelling(header.nodes[index].canonical);
-    const spelling = declaredSpelling(canonical);
+    const spelling = qualifiedSpelling(header, canonical, path);
     output.append("1");
     appendText(inout output, spelling);
   } else {
@@ -539,9 +779,9 @@ function appendOverload(
   let position: usize = 0;
   while (position < parameters.length) {
     const parameter = parameters[position];
-    const native = declaredSpelling(header.nodes[parameter].written);
+    const native = qualifiedSpelling(header, header.nodes[parameter].written, path);
     const canonical = header.nodes[parameter].canonical.byteLength > 0
-      ? Option.some(declaredSpelling(header.nodes[parameter].canonical))
+      ? Option.some(qualifiedSpelling(header, header.nodes[parameter].canonical, path))
       : handleSpelling(header.typedefs, header.nodes[parameter].written);
     const written = match (in canonical) { some(text) => copy text; none => copy native; };
     const resolved = resolvedParameterSpelling(header.typedefs, written);
@@ -572,23 +812,27 @@ function appendOverload(
   }
 }
 
-function collectFunctions(in nodes: Array<ClangNode>): Array<CFunction> {
+function collectFunctions(in header: CHeader): Array<CFunction> {
   let functions = Array<CFunction>();
   let indices = Map<String, usize>();
   let index: usize = 0;
-  while (index < nodes.length) {
-    if (nodes[index].kind == "FunctionDecl" && nodes[index].name.byteLength > 0) {
-      const at = indexOf(indices, nodes[index].name, functions.length);
+  while (index < header.nodes.length) {
+    const node = view header.nodes[index];
+    if (node.kind == "FunctionDecl" && node.name.byteLength > 0 && isPublic(header, index)) {
+      const path = modulePath(header, index);
+      const native = nameIn(path, node.name);
+      const at = indexOf(indices, native, functions.length);
       if (at == functions.length) {
-        indices.set(copy nodes[index].name, at);
+        indices.set(native, at);
         functions.push(CFunction({
-          name: copy nodes[index].name,
+          name: copy node.name,
+          path: path,
           signatures: Array<String>(),
           nodes: Array<usize>(),
         }));
       }
-      if (!listed(functions[at].signatures, nodes[index].written)) {
-        functions[at].signatures.push(copy nodes[index].written);
+      if (!listed(functions[at].signatures, node.written)) {
+        functions[at].signatures.push(copy node.written);
         functions[at].nodes.push(index);
       }
     }
@@ -611,24 +855,28 @@ export function appendDeclarations(
   appendText(inout output, "clang");
   appendName(inout output, framework);
   appendFlag(inout output, objectiveC);
-  // Not C++.
-  output.append("0");
+  appendFlag(inout output, header.cPlusPlus);
   appendNumber(inout output, header.longWidth);
   output.append("\n");
   let index: usize = 0;
   while (index < header.types.length) {
-    appendType(inout output, header, index);
+    appendType(inout output, inout header, index);
     index = index + 1;
   }
   appendConstants(inout output, header);
-  const functions = collectFunctions(header.nodes);
+  const functions = collectFunctions(header);
   index = 0;
   while (index < functions.length) {
     output.append("F");
     appendNumber(inout output, index);
     appendText(inout output, functions[index].name);
-    appendNumber(inout output, 0);
-    appendText(inout output, functions[index].name);
+    const parts = pathParts(functions[index].path);
+    appendNumber(inout output, parts.length);
+    for (const part of parts) {
+      appendText(inout output, part);
+    }
+    const qualified = dottedName(functions[index].path, functions[index].name);
+    appendText(inout output, qualified);
     appendNumber(inout output, functions[index].nodes.length);
     output.append("\n");
     let overload: usize = 0;

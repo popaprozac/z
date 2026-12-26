@@ -3,8 +3,9 @@
 import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
 import { nativeSpellingHasWord, trimmedNativeSpelling } from "../frontend/foreign-contracts.zs";
-import { CHeader, isUsableValue } from "./c-header.zs";
+import { CHeader, isUsableValue, onlyMoves } from "./c-header.zs";
 import { builtinTypeName, plainSpelling, skipSpaces, withoutQualifiers, wordEnd } from "./c-spelling.zs";
+import { namedPart } from "./cxx-names.zs";
 
 export struct ObjCType {
   // How native code spells it.
@@ -217,13 +218,13 @@ function blockName(
     some(parts) => parts;
     none => { return ""; }
   };
-  const returned = objcType(header, classes, receiver, parts[0], "");
+  const returned = objcType(header, classes, receiver, parts[0], "", false);
   if (returned.name.byteLength == 0) return "";
   let output = TextBuffer();
   output.append("(");
   let index: usize = 1;
   while (index < parts.length) {
-    const parameter = objcType(header, classes, receiver, parts[index], "");
+    const parameter = objcType(header, classes, receiver, parts[index], "", true);
     if (parameter.name.byteLength == 0) return "";
     if (index > 1) output.append(", ");
     output.append(`argument${index}: ${parameter.name}`);
@@ -278,18 +279,21 @@ function blockNative(in written: String, in block: String): String {
 }
 
 // The Z type of a value that isn't an object, or an empty string.
-function valueName(in header: CHeader, in spelling: String): String {
+function valueName(in header: CHeader, in spelling: String, parameter: boolean): String {
   const plain = plainSpelling(spelling);
   if (plain == "const char *") return "cstring";
-  const name = withoutQualifiers(plain);
-  const builtin = builtinTypeName(name, header.longWidth);
+  // C++ lends a parameter's value, or gives it away when it can only move.
+  const lent = parameter && plain.endsWith("&");
+  const name = lent ? namedPart(plain) : withoutQualifiers(plain);
+  const builtin = lent ? "" : builtinTypeName(name, header.longWidth);
   if (builtin.byteLength > 0) return builtin;
   const index = match (header.typeIndices.get(name)) {
     some(known) => known;
     none => { return ""; }
   };
+  if (lent && plain.endsWith("&&") && !onlyMoves(header.types[index])) return "";
   if (header.types[index].kind == "scalar") return copy header.types[index].underlying;
-  return isUsableValue(header, index) ? `${header.moduleName}.${name}` : "";
+  return lent || isUsableValue(header, index) ? `${header.moduleName}.${header.types[index].qualified}` : "";
 }
 
 // The type that clang spells `written`, which resolves to `canonical` unless
@@ -299,7 +303,8 @@ export function objcType(
   in classes: Map<String, usize>,
   in receiver: String,
   in written: String,
-  in canonical: String
+  in canonical: String,
+  parameter: boolean
 ): ObjCType {
   // Only Swift tells a completion handler's `_Nullable_result` apart.
   const spelling = replacedWord(written, "_Nullable_result", "_Nullable");
@@ -323,9 +328,9 @@ export function objcType(
     const className = pointedName(candidate);
     if (className.byteLength > 0 && classes.has(className)) return objectType(header, className, nullable);
   }
-  const name = valueName(header, spelling);
+  const name = valueName(header, spelling, parameter);
   if (name.byteLength > 0 || !alternative) return ObjCType({ native: spelling, name: name });
-  const resolvedName = valueName(header, resolved);
+  const resolvedName = valueName(header, resolved, parameter);
   return ObjCType({ native: resolved, name: resolvedName });
 }
 
