@@ -1,0 +1,4 @@
+{
+  "package": { "name": "framework", "version": "0.1.0" },
+  "library": { "entry": "src/api.zs" }
+}

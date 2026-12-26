@@ -12,7 +12,7 @@ import { TextBuffer } from "std/text";
 import { parseForeignContracts } from "../frontend/foreign-contracts.zs";
 import { Token, TokenKind, keywordKind, tokenize } from "../frontend/lexer.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
-import { iterationModulePath, iterationModuleSource, normalizedModulePath } from "../frontend/module-paths.zs";
+import { canonicalModulePath, iterationModulePath, iterationModuleSource, normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
 import { functionSymbolIndexAt, moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
@@ -3335,7 +3335,7 @@ function canonicalDocumentPath(in uri: String): Option<String> {
     some(value) => value;
     none => return Option<String>.none;
   };
-  return match (attempt fs.realPath(path)) {
+  return match (attempt canonicalModulePath(path)) {
     success(canonical) => Option.some(canonical);
     failure(_) => Option<String>.none;
   };

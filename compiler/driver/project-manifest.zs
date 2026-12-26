@@ -3,6 +3,7 @@ import { TextBuffer } from "std/text";
 import { compilerHostPlatform } from "./host-platform.zs";
 import { runPkgConfig } from "./pkg-config.zs";
 import {
+  canonicalModulePath,
   directoryName,
   normalizedModulePath,
 } from "../frontend/module-paths.zs";
@@ -1119,7 +1120,7 @@ function resolveDirectories(
     if (!fs.isDirectory(candidate)) {
       throw `${manifestPath}:1:1: error: z.json ${field} path "${candidate}" is not a directory`;
     }
-    const canonical = try fs.realPath(candidate);
+    const canonical = try canonicalModulePath(candidate);
     if (!containsString(resolved, canonical)) resolved.push(canonical);
   }
   return resolved;
@@ -1690,7 +1691,7 @@ function validateProjectConfigRecursive(
     if (!fs.exists(candidate) || fs.isDirectory(candidate)) {
       throw `${manifestPath}:1:1: error: z.json imports.${sourceImport.specifier} source "${candidate}" does not exist`;
     }
-    const canonical = try fs.realPath(candidate);
+    const canonical = try canonicalModulePath(candidate);
     sourceImports.push(NativeSourceImport({
       specifier: copy sourceImport.specifier,
       path: move canonical,
@@ -1738,7 +1739,7 @@ function validateProjectConfigRecursive(
     if (!fs.exists(entryCandidate) || fs.isDirectory(entryCandidate)) {
       throw `${manifestPath}:1:1: error: package export "${packageName}" source "${entryCandidate}" does not exist`;
     }
-    const canonicalEntry = try fs.realPath(entryCandidate);
+    const canonicalEntry = try canonicalModulePath(entryCandidate);
     try appendResolvedSourceImport(
       inout config,
       packageName,
@@ -1762,7 +1763,7 @@ function validateProjectConfigRecursive(
       if (!fs.exists(exportCandidate) || fs.isDirectory(exportCandidate)) {
         throw `${manifestPath}:1:1: error: package export "${publicSpecifier}" source "${exportCandidate}" does not exist`;
       }
-      const canonicalExport = try fs.realPath(exportCandidate);
+      const canonicalExport = try canonicalModulePath(exportCandidate);
       try appendResolvedSourceImport(
         inout config,
         publicSpecifier,
@@ -1796,7 +1797,7 @@ function validateProjectConfigRecursive(
     if (!fs.exists(dependencyManifestCandidate) || fs.isDirectory(dependencyManifestCandidate)) {
       throw `${manifestPath}:1:1: error: z.json dependencies.${dependency.name}.path must contain a z.json manifest: "${dependencyDirectory}"`;
     }
-    const dependencyManifestPath = try fs.realPath(dependencyManifestCandidate);
+    const dependencyManifestPath = try canonicalModulePath(dependencyManifestCandidate);
     if (containsString(active, dependencyManifestPath)) {
       throw `${manifestPath}:1:1: error: circular path dependency involving "${dependency.name}"`;
     }
@@ -2016,7 +2017,7 @@ function parseGeneratedModuleDeclaration(
       `generated module "${specifier}" source "${candidate}" does not exist`
     );
   }
-  const canonical = try fs.realPath(candidate);
+  const canonical = try canonicalModulePath(candidate);
   for (const imported of config.sourceImports) {
     if (imported.specifier == specifier) {
       throw jsonError(
@@ -2244,7 +2245,7 @@ function parseGeneratedCallAdapter(
   }
   if (!foundArgument) throw jsonError(cursor, "call adapter argument is required");
   if (!foundAdapter) throw jsonError(cursor, "call adapter adapter is required");
-  const canonicalSource = try fs.realPath(candidate);
+  const canonicalSource = try canonicalModulePath(candidate);
   return NativeGeneratedCallAdapter({
     sourcePath: canonicalSource,
     sourceHash,
@@ -2301,7 +2302,7 @@ export function applyGeneratedBuildOverlay(
   if (!fs.exists(normalized) || fs.isDirectory(normalized)) {
     throw `generated build overlay "${normalized}" does not exist`;
   }
-  const canonical = try fs.realPath(normalized);
+  const canonical = try canonicalModulePath(normalized);
   const overlayDirectory = directoryName(canonical);
   const source = try fs.readText(canonical);
   let cursor = JsonCursor({ path: copy canonical, source, offset: 0 });
@@ -2410,7 +2411,7 @@ export function loadProjectConfig(
   while (true) {
     const candidate = normalizedModulePath(`${directory}/z.json`);
     if (fs.exists(candidate)) {
-      const canonical = try fs.realPath(candidate);
+      const canonical = try canonicalModulePath(candidate);
       const source = try fs.readText(canonical);
       let config = try parseProjectManifest(canonical, directory, source);
       try validateProjectConfig(inout config);
