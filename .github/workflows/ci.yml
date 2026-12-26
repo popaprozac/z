@@ -246,6 +246,11 @@ jobs:
           grep -q "Z says 42" "$RUNNER_TEMP/run.txt"
           (cd tests/fixtures && "$z" test test-numeric-context.zs)
 
+          # Each package uses its own internal declarations, so a file has to be
+          # found inside its package, whichever slashes the system answers with.
+          (cd tests/fixtures/native-package-project && "$z" check framework && "$z" run application | tr -d '\r' | tee "$RUNNER_TEMP/packages.txt")
+          grep -qx "total 42" "$RUNNER_TEMP/packages.txt"
+
           # Main's work runs inside a loop that owns the main thread: a Win32
           # message loop on Windows, the wake descriptor and drainMain on Linux.
           (cd tests/fixtures && timeout 60 "$z" run native-main-host-loop.zs | tr -d '\r' | tee "$RUNNER_TEMP/host-loop.txt")

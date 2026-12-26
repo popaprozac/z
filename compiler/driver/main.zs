@@ -26,6 +26,7 @@ import {
   parseForeignContracts,
 } from "../frontend/foreign-contracts.zs";
 import {
+  canonicalModulePath,
   directoryName,
   iterationModulePath,
   normalizedModulePath,
@@ -863,7 +864,7 @@ function buildManifestProject(
   if (!input.projectMode) {
     throw "project build expects a directory or z.json manifest; use `z build <entry.zs> <output>` for the compatibility file build";
   }
-  const canonicalEntry = try fs.realPath(input.entryPath);
+  const canonicalEntry = try canonicalModulePath(input.entryPath);
   let preliminaryConfig = try loadProjectConfig(canonicalEntry);
   match (in generatedPath) {
     some(path) => try applyGeneratedBuildOverlay(inout preliminaryConfig, path);
@@ -1127,7 +1128,7 @@ function runCacheMetadata(
     some(path) => appendCacheField(
       inout inputs,
       "generated-overlay",
-      try fs.realPath(path)
+      try canonicalModulePath(path)
     );
     none => appendCacheField(inout inputs, "generated-overlay", "");
   }
@@ -1206,7 +1207,7 @@ function runCacheMetadata(
   }
   match (in generatedPath) {
     some(path) => {
-      const canonical = try fs.realPath(path);
+      const canonical = try canonicalModulePath(path);
       try appendFileCacheEvidence(
         inout output,
         inout inputs,
@@ -1389,7 +1390,7 @@ function buildCacheMatches(
   ) return false;
   let canonicalGeneratedPath = "";
   match (in generatedPath) {
-    some(path) => canonicalGeneratedPath = try fs.realPath(path);
+    some(path) => canonicalGeneratedPath = try canonicalModulePath(path);
     none => {}
   }
   const cached = attempt fs.readText(metadataPath);

@@ -7,6 +7,7 @@ import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
 import { prepareCheckedModules } from "../frontend/lowering-ir.zs";
 import { addIterationModule, parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
 import {
+  canonicalModulePath,
   importedModulePath,
   directoryName,
   isLocalModuleHeader,
@@ -154,7 +155,7 @@ function loadModule(
   inout declarationErrors: Array<ModuleResolveError>
 ): void throws String {
   const normalized = normalizedModulePath(path);
-  const canonical = try fs.realPath(normalized);
+  const canonical = try canonicalModulePath(normalized);
   if (loaded.has(canonical)) return;
   loaded.add(copy canonical);
 
@@ -280,8 +281,6 @@ function loadModule(
     const foreignKey = `${canonical}\n${header}`;
     if (!loadedForeign.has(foreignKey)) {
       loadedForeign.add(copy foreignKey);
-      // Keyed like the graph: parsed.path is normalized, while realPath
-      // answers with backslashes on Windows.
       const foreignModule = try loadForeignModuleContract(
         parsed.path,
         moduleSource.source,
@@ -350,7 +349,7 @@ export function loadCachedProject(
   forgetStamps(inout cache);
   cache.unsharedEntries = Set<String>();
   const normalizedEntry = normalizedModulePath(entryPath);
-  const canonicalEntry = try fs.realPath(normalizedEntry);
+  const canonicalEntry = try canonicalModulePath(normalizedEntry);
   let config = try loadProjectConfig(canonicalEntry);
   match (in generatedPath) {
     some(path) => try applyGeneratedBuildOverlay(inout config, path);
@@ -523,7 +522,7 @@ export function loadProjectDeclarations(
 ): NativeProjectDeclarations throws String {
   let cache = SourceCache({});
   const normalizedEntry = normalizedModulePath(entryPath);
-  const canonicalEntry = try fs.realPath(normalizedEntry);
+  const canonicalEntry = try canonicalModulePath(normalizedEntry);
   let config = try loadProjectConfig(canonicalEntry);
   match (in generatedPath) {
     some(path) => try applyGeneratedBuildOverlay(inout config, path);

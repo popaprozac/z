@@ -1,0 +1,4 @@
+{
+  "dependencies": { "framework": { "path": "../framework" } },
+  "target": { "name": "application", "entry": "main.zs" }
+}

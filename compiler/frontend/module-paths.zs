@@ -1,3 +1,4 @@
+import fs from "std/fs";
 import { TextBuffer } from "std/text";
 
 function isSlash(byte: u8): boolean {
@@ -159,6 +160,13 @@ export function normalizedModulePath(in path: String): String {
     index = index + 1;
   }
   return output.finish();
+}
+
+// The real path of a file or directory, spelled like every module path. On
+// Windows fs.realPath answers with backslashes, which match no other path here.
+export function canonicalModulePath(in path: String): String throws String {
+  const canonical = try fs.realPath(path);
+  return normalizedModulePath(canonical);
 }
 
 export function importedModulePath(in importer: String, in header: String): String {
