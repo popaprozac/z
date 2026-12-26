@@ -239,6 +239,8 @@ export struct Statement {
   // `if comptime (...)`: the condition is known at compile time, and only
   // the live branch is lowered (comptime.zs).
   compileTime: boolean = false;
+  // Why the statement did not parse. It then holds only the names it declares.
+  syntaxError: Option<ParserError> = Option<ParserError>.none;
 }
 
 export struct StatementArena {
@@ -471,6 +473,9 @@ export struct Program {
   // Module conditional chains, an outer chain before those inside it.
   // Their branches' items sit in the lists above until loading prunes them.
   conditionals: Array<ModuleConditional> = Array<ModuleConditional>();
+  // The errors in bodies, in the order they were read. They stay when loading
+  // prunes the branch that holds them.
+  syntaxErrors: Array<SyntaxError> = Array<SyntaxError>();
 }
 
 export struct ParserError {
@@ -478,6 +483,12 @@ export struct ParserError {
   offset: usize;
   line: usize;
   column: usize;
+}
+
+// The error in a statement that did not parse, and the statement's offset.
+export struct SyntaxError {
+  statement: usize;
+  error: ParserError;
 }
 
 function snapshot(in token: Token): Token {
@@ -697,6 +708,7 @@ function parseAttributes(in tokens: Array<Token>, inout current: usize): Attribu
       const conditionEnd = try parenthesizedExpressionEnd(tokens, current, "`@if` condition");
       let nodes = Array<Statement>();
       const condition = try projectExpressionRange(tokens, conditionStart, conditionEnd, inout nodes);
+      try requireParsed(nodes);
       current = conditionEnd + 1;
       result.condition = Attribute({ value: "if", token: copy at });
       result.conditionExpression = Option.some(condition);
@@ -1074,6 +1086,7 @@ function parseParameters(
     let defaultNodes = Array<Statement>();
     if (takeIf(tokens, inout current, TokenKind.equal)) {
       const value = try scanParameterDefault(tokens, inout current, inout defaultNodes);
+      try requireParsed(defaultNodes);
       defaultValue = Option.some(value);
     }
     parameters.push(Parameter({
@@ -2339,6 +2352,10 @@ function parsePostfixTree(
       optionalAccess = true;
     }
     if (memberAccess) {
+      // `names.` and then a line that begins a statement: the name is missing.
+      if (startsStatement(tokens[current].kind) && tokens[current].line > tokens[current - 1].line) {
+        throw fail(tokens[current - 1], "expected a member name after `.`");
+      }
       if (!isAsciiMemberName(tokens[current])) throw fail(tokens[current], "expected a member name");
       const property = snapshot(tokens[current]);
       current = current + 1;
@@ -2699,7 +2716,12 @@ function scanExpression(
       && brackets == 0
       && braces == 0
       && templates == 0
-    ) throw fail(start, `expected \`;\` after ${description}`);
+    ) {
+      if (current > startIndex && tokens[current - 1].kind == TokenKind.dot) {
+        throw fail(tokens[current - 1], "expected a member name after `.`");
+      }
+      throw fail(start, `expected \`;\` after ${description}`);
+    }
     if (kind == TokenKind.leftParen) parentheses = parentheses + 1;
     else if (kind == TokenKind.rightParen && parentheses > 0) parentheses = parentheses - 1;
     else if (kind == TokenKind.leftBracket) brackets = brackets + 1;
@@ -2761,6 +2783,155 @@ function skipProjectedStatement(
   if (ignored.assignment) return;
 }
 
+function startsStatement(kind: TokenKind): boolean {
+  return kind == TokenKind.constKeyword || kind == TokenKind.letKeyword || kind == TokenKind.ifKeyword
+    || kind == TokenKind.whileKeyword || kind == TokenKind.forKeyword || kind == TokenKind.matchKeyword
+    || kind == TokenKind.returnKeyword || kind == TokenKind.throwKeyword || kind == TokenKind.breakKeyword
+    || kind == TokenKind.continueKeyword || kind == TokenKind.unsafeKeyword;
+}
+
+// Where parsing goes on after the statement at `first` failed at `errorOffset`:
+// after its `;` or its block, at a line that begins a statement, or at the `}`
+// of the block around it.
+function nextStatementAfterError(in tokens: Array<Token>, first: usize, errorOffset: usize): usize {
+  let index = first;
+  let braces: usize = 0;
+  while (tokens[index].kind != TokenKind.eof) {
+    const kind = tokens[index].kind;
+    const reached = tokens[index].offset >= errorOffset;
+    if (reached && index > first && braces == 0 && startsStatement(kind)
+      && tokens[index].line > tokens[index - 1].line) return index;
+    if (kind == TokenKind.semicolon && reached && braces == 0) return index + 1;
+    if (kind == TokenKind.leftBrace) braces = braces + 1;
+    if (kind == TokenKind.rightBrace) {
+      if (braces == 0) return index;
+      braces = braces - 1;
+      const next = tokens[index + 1].kind;
+      if (reached && braces == 0 && tokens[index + 1].line > tokens[index].line
+        && next != TokenKind.dot && next != TokenKind.elseKeyword) return index + 1;
+    }
+    index = index + 1;
+  }
+  return index;
+}
+
+// Stands in for the statement at `first`, which did not parse: it declares the
+// same names, and leaves the block where the statement would.
+function pushFailedStatement(
+  in tokens: Array<Token>,
+  first: usize,
+  error: ParserError,
+  inout nodes: Array<Statement>
+): usize {
+  const start = snapshot(tokens[first]);
+  const declares = start.kind == TokenKind.constKeyword || start.kind == TokenKind.letKeyword;
+  let kind = StatementKind.blockStatement;
+  if (start.kind == TokenKind.returnKeyword) kind = StatementKind.returnStatement;
+  if (start.kind == TokenKind.throwKeyword) kind = StatementKind.throwStatement;
+  if (start.kind == TokenKind.breakKeyword) kind = StatementKind.breakStatement;
+  if (start.kind == TokenKind.continueKeyword) kind = StatementKind.continueStatement;
+  let name = snapshot(tokens[first]);
+  name.text = "";
+  let typeAnnotation = Option<TypeReference>.none;
+  let names = Array<ArrayBinding>();
+  if (declares && tokens[first + 1].kind == TokenKind.identifier) {
+    kind = StatementKind.variableStatement;
+    name = snapshot(tokens[first + 1]);
+    if (tokens[first + 2].kind == TokenKind.colon) {
+      let current = first + 3;
+      let pendingGreater: usize = 0;
+      match (attempt parseType(tokens, inout current, inout pendingGreater)) {
+        success(type) => typeAnnotation = Option.some(type);
+        failure(_) => {}
+      }
+    }
+  } else if (declares && (tokens[first + 1].kind == TokenKind.leftBrace || tokens[first + 1].kind == TokenKind.leftBracket)) {
+    kind = StatementKind.destructureStatement;
+    let index = first + 2;
+    while (tokens[index].kind == TokenKind.identifier || tokens[index].kind == TokenKind.colon
+      || tokens[index].kind == TokenKind.comma) {
+      if (tokens[index].kind == TokenKind.identifier && tokens[index + 1].kind != TokenKind.colon) {
+        names.push(ArrayBinding({
+          kind: ArrayBindingKind.binding,
+          bindingName: copy tokens[index].text,
+          offset: tokens[index].offset,
+          line: tokens[index].line,
+          column: tokens[index].column,
+          bindingOffset: tokens[index].offset,
+          bindingLine: tokens[index].line,
+          bindingColumn: tokens[index].column,
+        }));
+      }
+      index = index + 1;
+    }
+  }
+  const index = nodes.length;
+  nodes.push(Statement({
+    kind,
+    mutableBinding: start.kind == TokenKind.letKeyword,
+    name: copy name.text,
+    nameOffset: name.offset,
+    nameLine: name.line,
+    nameColumn: name.column,
+    typeAnnotation,
+    expression: Option<ExpressionSyntax>.none,
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings: Array<ObjectBinding>(),
+    arrayBindings: names,
+    children: Array<usize>(),
+    offset: start.offset,
+    line: start.line,
+    column: start.column,
+    syntaxError: Option.some(error),
+  }));
+  return index;
+}
+
+// The earliest error among the statements that did not parse.
+function firstSyntaxError(in nodes: Array<Statement>): Option<ParserError> {
+  let first = Option<ParserError>.none;
+  let found = false;
+  let offset: usize = 0;
+  for (const node of nodes) {
+    match (in node.syntaxError) {
+      some(error) => if (!found || error.offset < offset) {
+        found = true;
+        offset = error.offset;
+        first = Option.some(copy error);
+      }
+      none => {}
+    }
+  }
+  return first;
+}
+
+// Outside a body an error still ends the parse, one in a block of the
+// expression too.
+function requireParsed(in nodes: Array<Statement>): void throws ParserError {
+  match (firstSyntaxError(nodes)) {
+    some(error) => throw error;
+    none => {}
+  }
+}
+
+// The body of a declaration. The errors in its statements are added to `errors`.
+function parseBody(
+  in tokens: Array<Token>,
+  inout current: usize,
+  in description: String,
+  inout errors: Array<SyntaxError>
+): StatementArena throws ParserError {
+  let nodes = Array<Statement>();
+  const roots = try parseProjectedBlock(tokens, inout current, description, inout nodes);
+  for (const node of nodes) {
+    match (in node.syntaxError) {
+      some(error) => errors.push(SyntaxError({ statement: node.offset, error: copy error }));
+      none => {}
+    }
+  }
+  return StatementArena({ nodes, roots });
+}
+
 function parseProjectedBlock(
   in tokens: Array<Token>,
   inout current: usize,
@@ -2771,13 +2942,24 @@ function parseProjectedBlock(
   try expectKind(tokens, inout current, TokenKind.leftBrace, description);
   let statements = Array<usize>();
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
-    const statement = try parseProjectedStatement(tokens, inout current, inout nodes);
-    match (statement) {
-      some(value) => statements.push(value);
-      none => {}
+    const first = current;
+    const parsed = attempt parseProjectedStatement(tokens, inout current, inout nodes);
+    match (parsed) {
+      success(statement) => match (statement) {
+        some(value) => statements.push(value);
+        none => {}
+      }
+      failure(error) => {
+        current = nextStatementAfterError(tokens, first, error.offset);
+        statements.push(pushFailedStatement(tokens, first, error, inout nodes));
+      }
     }
   }
-  if (tokens[current].kind == TokenKind.eof) throw fail(start, `unterminated ${description}`);
+  if (tokens[current].kind == TokenKind.eof) {
+    // A statement that failed may be why the `}` was not found.
+    try requireParsed(nodes);
+    throw fail(start, `unterminated ${description}`);
+  }
   try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` after a statement block");
   return statements;
 }
@@ -3623,7 +3805,8 @@ function parseFunctionDeclaration(
   asynchronous: boolean,
   isStatic: boolean,
   visibility: Visibility,
-  signatureOnly: boolean
+  signatureOnly: boolean,
+  inout errors: Array<SyntaxError>
 ): FunctionDeclaration throws ParserError {
   let pendingGreater: usize = 0;
   const start = try expect(tokens, inout current, TokenKind.functionKeyword, "a function declaration");
@@ -3685,14 +3868,7 @@ function parseFunctionDeclaration(
     rawColumn = rawBody.column;
     try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` ending a raw native body");
   } else {
-    let bodyNodes = Array<Statement>();
-    const bodyRoots = try parseProjectedBlock(
-      tokens,
-      inout current,
-      `the body of ${name.text}`,
-      inout bodyNodes
-    );
-    body = StatementArena({ nodes: bodyNodes, roots: bodyRoots });
+    body = try parseBody(tokens, inout current, `the body of ${name.text}`, inout errors);
   }
   return FunctionDeclaration({
     name: name.text.copyBytes(0, name.text.byteLength),
@@ -3723,19 +3899,14 @@ function parseFunctionDeclaration(
 
 function parseTestDeclaration(
   in tokens: Array<Token>,
-  inout current: usize
+  inout current: usize,
+  inout errors: Array<SyntaxError>
 ): FunctionDeclaration throws ParserError {
   const start = try expect(tokens, inout current, TokenKind.identifier, "`test`");
   if (start.text != "test") throw fail(start, "expected a test declaration");
   const displayName = try expect(tokens, inout current, TokenKind.string, "a test name string after `test`");
   if (displayName.text.byteLength == 0) throw fail(displayName, "a test name cannot be empty");
-  let bodyNodes = Array<Statement>();
-  const bodyRoots = try parseProjectedBlock(
-    tokens,
-    inout current,
-    "a test body",
-    inout bodyNodes
-  );
+  const body = try parseBody(tokens, inout current, "a test body", inout errors);
   return FunctionDeclaration({
     name: `__z_test_${start.offset}`,
     testDeclaration: true,
@@ -3763,7 +3934,7 @@ function parseTestDeclaration(
     })),
     executorAffinity: "",
     threadContract: "",
-    body: StatementArena({ nodes: bodyNodes, roots: bodyRoots }),
+    body,
     offset: start.offset,
     line: start.line,
     column: start.column,
@@ -3774,7 +3945,8 @@ function parseConstructor(
   in tokens: Array<Token>,
   inout current: usize,
   in ownerName: String,
-  visibility: Visibility
+  visibility: Visibility,
+  inout errors: Array<SyntaxError>
 ): ConstructorDeclaration throws ParserError {
   let pendingGreater: usize = 0;
   const start = try expect(tokens, inout current, TokenKind.constructorKeyword, "a constructor declaration");
@@ -3786,14 +3958,7 @@ function parseConstructor(
     const error = try parseType(tokens, inout current, inout pendingGreater);
     errorType = Option.some(error);
   }
-  let bodyNodes = Array<Statement>();
-  const bodyRoots = try parseProjectedBlock(
-    tokens,
-    inout current,
-    `the constructor body of ${ownerName}`,
-    inout bodyNodes
-  );
-  const body = StatementArena({ nodes: bodyNodes, roots: bodyRoots });
+  const body = try parseBody(tokens, inout current, `the constructor body of ${ownerName}`, inout errors);
   return ConstructorDeclaration({
     visibility,
     parameters,
@@ -3812,7 +3977,8 @@ function parseAggregateDeclaration(
   kind: DeclarationKind,
   nativeCLayout: boolean,
   aggregateReadonly: boolean,
-  in description: String
+  in description: String,
+  inout errors: Array<SyntaxError>
 ): AggregateDeclaration throws ParserError {
   let pendingGreater: usize = 0;
   const start = try expect(tokens, inout current, keyword, description);
@@ -3865,7 +4031,7 @@ function parseAggregateDeclaration(
     if (tokens[current].kind == TokenKind.constructorKeyword) {
       try rejectThreadAttribute(memberAttributes.thread, "a constructor; the type's attribute decides where it runs");
       try rejectCondition(memberAttributes, "a constructor; choose platform code inside it with `if comptime`");
-      let parsed = try parseConstructor(tokens, inout current, name.text, visibility);
+      let parsed = try parseConstructor(tokens, inout current, name.text, visibility, inout errors);
       parsed.overloaded = overloaded;
       constructors.push(parsed);
       continue;
@@ -3883,14 +4049,7 @@ function parseAggregateDeclaration(
           "a deinit runs anywhere only as `@thread(any) deinit`; mark the type `@thread(main)` for main-thread cleanup");
         cleanupThreadContract = "thread.any";
       }
-      let bodyNodes = Array<Statement>();
-      const bodyRoots = try parseProjectedBlock(
-        tokens,
-        inout current,
-        `the deinit body of ${name.text}`,
-        inout bodyNodes
-      );
-      const body = StatementArena({ nodes: bodyNodes, roots: bodyRoots });
+      const body = try parseBody(tokens, inout current, `the deinit body of ${name.text}`, inout errors);
       deinitializer = Option.some(DeinitDeclaration({
         threadContract: move cleanupThreadContract,
         body,
@@ -3916,7 +4075,8 @@ function parseAggregateDeclaration(
     const asynchronous = takeIf(tokens, inout current, TokenKind.asyncKeyword);
     if (tokens[current].kind == TokenKind.functionKeyword) {
       if (fieldReadonly) throw fail(tokens[current], "`readonly` applies to stored fields, not methods");
-      let method = try parseFunctionDeclaration(tokens, inout current, false, asynchronous, isStatic, visibility, false);
+      let method = try parseFunctionDeclaration(tokens, inout current, false, asynchronous, isStatic, visibility, false,
+        inout errors);
       applyFunctionThread(inout method, memberAttributes.thread, false);
       method.condition = copy memberAttributes.conditionExpression;
       method.overrideMethod = isOverride;
@@ -3981,6 +4141,7 @@ function parseAggregateDeclaration(
         "a field default value",
         inout defaultNodes
       );
+      try requireParsed(defaultNodes);
       defaultValue = Option.some(value);
     } else {
       try expectKind(tokens, inout current, TokenKind.semicolon, "`;` after a field declaration");
@@ -4024,7 +4185,8 @@ function parseAggregateDeclaration(
 
 function parseTraitDeclaration(
   in tokens: Array<Token>,
-  inout current: usize
+  inout current: usize,
+  inout errors: Array<SyntaxError>
 ): TraitDeclaration throws ParserError {
   let pendingGreater: usize = 0;
   const start = try expect(tokens, inout current, TokenKind.traitKeyword, "a trait declaration");
@@ -4045,7 +4207,8 @@ function parseTraitDeclaration(
       asynchronous,
       false,
       Visibility.publicVisibility,
-      true
+      true,
+      inout errors
     );
     applyFunctionThread(inout method, methodAttributes.thread, false);
     methods.push(method);
@@ -4171,7 +4334,28 @@ function moduleIfError(in token: Token): ParserError {
   return fail(token, "module scope holds declarations, not statements: choose declarations with `@if(...)`, or move a run-time `if` into a function");
 }
 
+// A file's declarations. An error in a statement of a body is kept in the
+// program and the parse goes on; any other ends it, with the file's first.
 export function parseProgram(in tokens: Array<Token>): Program throws ParserError {
+  let errors = Array<SyntaxError>();
+  const outcome = attempt parseDeclarations(tokens, inout errors);
+  match (outcome) {
+    success(program) => {
+      let parsed = move program;
+      parsed.syntaxErrors = errors;
+      return parsed;
+    }
+    failure(error) => {
+      if (errors.length > 0) throw copy errors[0].error;
+      throw error;
+    }
+  }
+}
+
+function parseDeclarations(
+  in tokens: Array<Token>,
+  inout errors: Array<SyntaxError>
+): Program throws ParserError {
   let declarations = Array<Declaration>();
   let imports = Array<ImportDeclaration>();
   let reexports = Array<ImportDeclaration>();
@@ -4335,6 +4519,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         "a module constant initializer",
         inout statementNodes
       );
+      try requireParsed(statementNodes);
       declarations.push(Declaration({
         kind: DeclarationKind.constantDeclaration,
         name: name.text.copyBytes(0, name.text.byteLength),
@@ -4374,7 +4559,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
       if (packageVisible) throw fail(tokens[current], "tests cannot be internal");
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a test declaration");
       if (asynchronous) throw fail(tokens[current], "async tests are not implemented yet");
-      let functionDeclaration = try parseTestDeclaration(tokens, inout current);
+      let functionDeclaration = try parseTestDeclaration(tokens, inout current, inout errors);
       if (attributes.thread.value == "any") throw fail(attributes.thread.token, "a test can only run on the main thread: `@thread(main)`");
       applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault);
       declarations.push(Declaration({
@@ -4397,7 +4582,8 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         asynchronous,
         false,
         Visibility.publicVisibility,
-        false
+        false,
+        inout errors
       );
       applyOptimizationMark(inout functionDeclaration, optimization);
       applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault && !nativeCModifier);
@@ -4428,7 +4614,8 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         DeclarationKind.structDeclaration,
         nativeCModifier,
         aggregateReadonly,
-        "a struct declaration"
+        "a struct declaration",
+        inout errors
       );
       aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault && !nativeCModifier);
       aggregate.nativeCName = copy attributes.abi.cName;
@@ -4453,7 +4640,8 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
         DeclarationKind.classDeclaration,
         false,
         aggregateReadonly,
-        "a class declaration"
+        "a class declaration",
+        inout errors
       );
       aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
       const declaration = Declaration({
@@ -4471,7 +4659,7 @@ export function parseProgram(in tokens: Array<Token>): Program throws ParserErro
     } else if (kind == TokenKind.traitKeyword) {
       if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
       if (asynchronous) throw fail(tokens[current], "a trait declaration cannot be async");
-      let traitDeclaration = try parseTraitDeclaration(tokens, inout current);
+      let traitDeclaration = try parseTraitDeclaration(tokens, inout current, inout errors);
       traitDeclaration.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
       const declaration = Declaration({
         kind: DeclarationKind.traitDeclaration,

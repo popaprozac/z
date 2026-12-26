@@ -5,6 +5,8 @@ import { Arena } from "std/memory";
 import { stringStartsWith } from "./semantic-type-shapes.zs";
 import {
   ImportDeclaration,
+  ParserError,
+  Program,
   parseProgram,
 } from "./parser.zs";
 import {
@@ -46,12 +48,28 @@ export function parseModule(
   in source: ModuleSource
 ): ParsedModule throws ModuleResolveError {
   const module = try parseModuleSyntax(source);
+  const errors = moduleSyntaxErrors(module);
+  if (errors.length > 0) throw copy errors[0];
   try validateParsedModule(module);
   return module;
 }
 
-// A module as parsed, before its declarations are checked against each other:
-// a lexer or parser error has no module to continue with.
+// The errors in the statements of `module` that did not parse.
+export function moduleSyntaxErrors(in module: ParsedModule): Array<ModuleResolveError> {
+  let errors = Array<ModuleResolveError>();
+  for (const found of module.program.syntaxErrors) {
+    errors.push(parserError(module.path, found.error));
+  }
+  return errors;
+}
+
+function parserError(in path: String, in error: ParserError): ModuleResolveError {
+  return moduleResolutionError(ModuleResolveErrorKind.parser, path, error.message, error.line, error.column);
+}
+
+// A module as parsed, before its declarations are checked against each other.
+// Its program holds the errors in bodies; after any other lexer or parser
+// error there is no module to continue with.
 export function parseModuleSyntax(
   in source: ModuleSource
 ): ParsedModule throws ModuleResolveError {
@@ -73,20 +91,15 @@ export function parseModuleSyntax(
   const programOutcome = attempt parseProgram(tokens);
   let program = match (programOutcome) {
     success(program) => program;
-    failure(error) => {
-      const line = error.line;
-      const column = error.column;
-      throw moduleResolutionError(
-        ModuleResolveErrorKind.parser,
-        source.path,
-        error.message,
-        line,
-        column
-      );
-    }
+    failure(error) => throw parserError(source.path, error);
   };
-  try pruneModuleConditionals(inout program, source.path, source.targetPlatform, source.targetArchitecture);
-  try pruneTargetBranches(inout program, source.path, source.targetPlatform, source.targetArchitecture);
+  match (attempt pruneProgram(inout program, source)) {
+    success => {}
+    failure(error) => {
+      if (program.syntaxErrors.length > 0) throw parserError(source.path, program.syntaxErrors[0].error);
+      throw error;
+    }
+  }
   return ParsedModule({
     // Entries and imports are found by normalized path; Windows paths arrive with backslashes.
     path: normalizedModulePath(source.path),
@@ -97,6 +110,12 @@ export function parseModuleSyntax(
     packageSpecifiers: copy source.packageSpecifiers,
     program,
   });
+}
+
+// Keeps the branches of `@if` that this target takes.
+function pruneProgram(inout program: Program, in source: ModuleSource): void throws ModuleResolveError {
+  try pruneModuleConditionals(inout program, source.path, source.targetPlatform, source.targetArchitecture);
+  try pruneTargetBranches(inout program, source.path, source.targetPlatform, source.targetArchitecture);
 }
 
 // Its declarations' names are distinct, and package-internal ones have a

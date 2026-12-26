@@ -16,6 +16,7 @@ import {
   buildResolvedModules,
   findEntryModule,
   isStandardValueExport,
+  moduleSyntaxErrors,
   parseModuleSources,
   resolveModuleOrder,
 } from "./module-graph.zs";
@@ -18644,6 +18645,12 @@ function inferStatement(
         if (arena.nodes[index].children.length == 0) {
           recoverFlow(modules, moduleIndex, arena, index, declared, inout bindings);
         }
+        // The value of a local may be what did not parse.
+        let position = declared;
+        while (position < bindings.length) {
+          bindings[position].initialization = NativeInitializationState.initialized;
+          position = position + 1;
+        }
       }
       const written = writtenType(arena, index, evidence.report);
       if (written.byteLength == 0) markFailed(declared, inout bindings);
@@ -23060,7 +23067,8 @@ export function checkParsedModules(
   let reports = Array<ErrorReport>();
   for (const module of parsed) {
     const index = reports.length;
-    let report = ErrorReport({ collects: true });
+    let report = ErrorReport({ collects: true, errors: moduleSyntaxErrors(module) });
+    for (const found of module.program.syntaxErrors) { report.unresolved.push(found.statement); }
     match (attempt validateModuleTypes(module, modules, index, inout report)) {
       success => declared.push(true);
       failure(error) => {

@@ -37,6 +37,8 @@ counts.zs:5:17: error: unknown name missing
 
 - A statement reports one error. An `if` or a loop reports one for its header,
   and its body is checked all the same.
+- In a body, a statement that does not parse reports its syntax error, and the
+  check goes on with the statement after it.
 - What follows from an error already reported is not reported. A local whose
   declaration has an error has no known type, so a statement that uses it
   reports nothing. One declared with a type, as `count` above, keeps it.
@@ -46,8 +48,9 @@ counts.zs:5:17: error: unknown name missing
 - A command prints the first 20 errors and how many are left. The language
   server publishes them all.
 
-A syntax error, and one in an import or a header's contract, still stops the
-check. So does one that only lowering finds, once no other is left.
+A syntax error outside a body, and one in an import or a header's contract,
+still stops the check. So does one that only lowering finds, once no other is
+left.
 
 The bootstrap reserves these code families:
 
