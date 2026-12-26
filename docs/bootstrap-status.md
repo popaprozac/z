@@ -27,9 +27,8 @@ There are three separate milestones, not a time limit on Stage 0:
 | Developers can use native `z` for every supported language feature | In progress: the native driver runs real programs, but some features still require Stage 0 |
 | The compiler/toolchain no longer contains TypeScript implementation dependencies | Not complete: Stage 0 remains the parity authority, and Swift preparation still uses TypeScript tools |
 
-The compiler reads C, Objective-C, and C++ headers itself. Bootstrapping still
-packages `z-foreign-adapter`, Stage 0's reader built with Bun's standalone
-compilation, beside `z`, which no longer runs it. Ordinary generated Z applications do not embed that compiler runtime.
+The compiler reads C, Objective-C, and C++ headers itself, with the `clang` it
+finds. Ordinary generated Z applications do not embed the compiler's runtime.
 
 Retiring Stage 0 from active feature development is a parity and release
 checkpoint, not something that happens automatically after self-compilation.

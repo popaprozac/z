@@ -43,9 +43,7 @@ hostToolchainTest("cleans Foundation resources and synchronized storage in nativ
     const bootstrapped = currentBootstrap();
     if (bootstrapped) {
       copyFileSync(bootstrapped.z, driver);
-      copyFileSync(bootstrapped.adapter, resolve(directory, "z-foreign-adapter"));
       chmodSync(driver, 0o755);
-      chmodSync(resolve(directory, "z-foreign-adapter"), 0o755);
       cpSync(resolve(projectRoot, "stdlib"), resolve(directory, "stdlib"), { recursive: true });
     } else {
       command(process.execPath, [resolve(projectRoot, "scripts/bootstrap-native.ts"), driver], undefined, 420_000);

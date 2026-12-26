@@ -9147,13 +9147,6 @@ test("bootstraps a fixed-point native z executable for local use", () => {
   assert.equal(existsSync(`${executable}.pending`), false);
   assert.equal(existsSync(`${executable}.c.pending`), false);
   assert.equal(existsSync(resolve(directory, "stdlib/json.zs")), true);
-  const foreignAdapter = resolve(
-    directory,
-    process.platform === "win32"
-      ? "z-foreign-adapter.exe"
-      : "z-foreign-adapter",
-  );
-  assert.equal(existsSync(foreignAdapter), true);
   exerciseModuleHeaderBuilds([executable], true);
 
   const typedScalarConstant = spawnSync(
@@ -9657,9 +9650,7 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     assert.equal(result.status, 1, attribute);
     assert.ok(result.stderr.includes(`${mainThreadTestFile}:${message}`), result.stderr);
   }
-  // Beside a header import: the foreign adapter reads the module's imports
-  // only, so the rest may use syntax Stage 0 does not parse.
-  // The adapter reads C++ headers.
+  // Beside a header import.
   writeFileSync(resolve(directory, "answer.hpp"), "#define Z_ANSWER 42\n");
   const headerTestFile = resolve(directory, "main-thread-header-test.zs");
   writeFileSync(headerTestFile, [
@@ -9692,10 +9683,6 @@ test("bootstraps a fixed-point native z executable for local use", () => {
   const usage = spawnSync(executable, [], { encoding: "utf8" });
   assert.equal(usage.status, 2);
   assert.match(usage.stderr, /^usage: z /);
-
-  const adapterUsage = spawnSync(foreignAdapter, [], { encoding: "utf8" });
-  assert.equal(adapterUsage.status, 2);
-  assert.match(adapterUsage.stderr, /^usage: z-foreign-adapter /);
 
   const foreignProject = resolve(directory, "foreign-project");
   mkdirSync(foreignProject);

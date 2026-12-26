@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import type { ImportDeclaration } from "./ast.ts";
 import { DiagnosticError } from "./diagnostics.ts";
-import { apiNoteInputs, apiNotesFreshness, readApiNotes, type ApiNotes, type PointerNote } from "./foreign-api-notes.ts";
+import { apiNotesFreshness, readApiNotes, type ApiNotes, type PointerNote } from "./foreign-api-notes.ts";
 import { normalizeForeignContracts } from "./foreign-contracts.ts";
 import { parseForeignDeclarationContracts, type ForeignValueContract } from "./foreign-declarations.ts";
 import {
@@ -259,18 +259,12 @@ export function resolveForeignFunctionDeclarationStream(
   fileName: string,
   projectIncludeDirectories: readonly string[] = [],
   deploymentTarget: DeploymentTarget | null = null,
-  producerIdentity = "",
-  defines: readonly string[] = [],
 ): string {
   const resolved = resolveImportedHeaders(
     [declaration],
     fileName,
     projectIncludeDirectories,
     deploymentTarget,
-    {},
-    {},
-    producerIdentity,
-    defines,
   ).get(declaration.moduleName);
   if (!resolved) {
     throw new Error(
@@ -280,168 +274,6 @@ export function resolveForeignFunctionDeclarationStream(
   return encodeForeignFunctionDeclarationStream(resolved.header.declarations, targetIntegerWidths().long);
 }
 
-export interface ForeignDeclarationFingerprint {
-  readonly value: string;
-  readonly dependencies: readonly string[];
-}
-
-function parseClangDependencies(
-  source: string,
-  includeDirectories: readonly string[],
-): readonly string[] {
-  const separator = source.indexOf(":");
-  if (separator < 0) return [];
-  const body = source
-    .slice(separator + 1)
-    .replace(/\\\r?\n/g, " ");
-  const tokens: string[] = [];
-  let current = "";
-  let escaped = false;
-  for (const character of body) {
-    if (escaped) {
-      current += character;
-      escaped = false;
-      continue;
-    }
-    if (character === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (/\s/.test(character)) {
-      if (current.length > 0) tokens.push(current);
-      current = "";
-      continue;
-    }
-    current += character;
-  }
-  if (current.length > 0) tokens.push(current);
-  return [...new Set(tokens.flatMap((path) => {
-    if (path === emptyClangInput) return [];
-    const candidates = path.startsWith("/")
-      ? [path]
-      : [
-          ...includeDirectories.map((directory) => resolve(directory, path)),
-          resolve(path),
-        ];
-    const found = candidates.find((candidate) => existsSync(candidate));
-    return found ? [resolve(found)] : [];
-  }))];
-}
-
-export function fingerprintForeignFunctionDeclarations(
-  declaration: ImportDeclaration,
-  fileName: string,
-  projectIncludeDirectories: readonly string[] = [],
-  deploymentTarget: DeploymentTarget | null = null,
-  dependencyOutputPath?: string,
-  defines: readonly string[] = [],
-): ForeignDeclarationFingerprint {
-  const sourceDirectory = resolve(dirname(fileName));
-  const declarationDirectory = resolve(dirname(declaration.location.fileName ?? fileName));
-  const includeDirectories = [
-    ...new Set([
-      declarationDirectory,
-      sourceDirectory,
-      ...projectIncludeDirectories.map((directory) => resolve(directory)),
-    ]),
-  ];
-  const headerDirectory = includeDirectories.find(
-    (directory) => existsSync(resolve(directory, declaration.header)),
-  ) ?? includeDirectories[0];
-  const localHeader = resolve(headerDirectory, declaration.header);
-  const framework = discoverFramework(declaration.header);
-  const objectiveC = Boolean(framework)
-    || isSwiftCompatibilityHeader(declaration.header)
-    || (
-      existsSync(localHeader)
-      && /(?:^|\n)\s*(?:@interface|@protocol|@class|#import\b)/.test(
-        readFileSync(localHeader, "utf8"),
-      )
-    );
-  const cPlusPlus = isCPlusPlusHeader(declaration.header);
-  const language = objectiveC
-    ? cPlusPlus ? "objective-c++" : "objective-c"
-    : cPlusPlus ? "c++" : "c";
-  const clangArguments = [
-    "-x", language,
-    ...(cPlusPlus ? ["-std=c++20"] : []),
-    ...(objectiveC ? ["-fobjc-arc"] : []),
-    ...deploymentTargetFlags(deploymentTarget),
-    ...defines.map((define) => `-D${define}`),
-    ...includeDirectories.flatMap((directory) => ["-I", directory]),
-    // Clang looks up -include in its working directory before -I: name the
-    // resolved header, and search an SDK header from the importing module.
-    "-working-directory", declarationDirectory,
-    "-include", existsSync(localHeader) ? localHeader : declaration.header,
-    "-E",
-    "-P",
-    // Macro-only edits and Clang's predefined toolchain macros also affect
-    // declaration evidence, even when no declaration expands those macros.
-    "-dD",
-    emptyClangInput,
-  ];
-  const command = objectiveC ? "xcrun" : "clang";
-  const fingerprintArguments = objectiveC
-    ? ["clang", ...clangArguments]
-    : clangArguments;
-  const commandArguments = dependencyOutputPath
-    ? [
-        ...fingerprintArguments.slice(0, -1),
-        "-MD",
-        "-MF",
-        dependencyOutputPath,
-        fingerprintArguments[fingerprintArguments.length - 1]!,
-      ]
-    : fingerprintArguments;
-  const result = runWithBufferedStdoutOrSpill(
-    command,
-    commandArguments,
-    objectiveC ? 512 * 1024 * 1024 : 64 * 1024 * 1024,
-  );
-  if (result.error) {
-    throw new DiagnosticError(
-      fileName,
-      declaration.location,
-      `could not run Clang dependency fingerprint for header ${JSON.stringify(declaration.header)}: ${result.error.message}`,
-    );
-  }
-  if (result.status !== 0) {
-    const lines = result.stderr.trim().split("\n");
-    const detail = lines.find((line) => line.includes("error:"))
-      ?? lines[0]
-      ?? "Clang could not preprocess the header";
-    throw new DiagnosticError(
-      fileName,
-      declaration.location,
-      `could not fingerprint header ${JSON.stringify(declaration.header)}: ${detail}`,
-    );
-  }
-  const fingerprint = createHash("sha256")
-    .update(command)
-    .update("\0")
-    .update(fingerprintArguments.join("\0"))
-    .update("\0")
-    .update(result.stdout);
-  const dependencies = dependencyOutputPath && existsSync(dependencyOutputPath)
-    ? parseClangDependencies(
-        readFileSync(dependencyOutputPath, "utf8"),
-        includeDirectories,
-      )
-    : [];
-  if (dependencyOutputPath) rmSync(dependencyOutputPath, { force: true });
-  // The wire format carries source locations: identical preprocessed tokens
-  // are not sufficient when a header moves or gains comments/blank lines.
-  for (const path of dependencies) {
-    fingerprint.update("\0").update(path).update("\0").update(readFileSync(path));
-  }
-  const notes = apiNoteInputs(declaration, headerDirectory);
-  fingerprint.update("\0").update(JSON.stringify(notes));
-  return {
-    value: fingerprint.digest("hex"),
-    dependencies: [...new Set([...dependencies, ...notes.map(({ path }) => path)])],
-  };
-}
-
 function resolveImportedHeaders(
   declarations: readonly ImportDeclaration[],
   fileName: string,
@@ -449,8 +281,6 @@ function resolveImportedHeaders(
   deploymentTarget: DeploymentTarget | null = null,
   projectApiNotes: Readonly<Record<string, ApiNotes>> = {},
   declarationOverrides: Readonly<Record<string, { readonly source: string; readonly fileName: string }>> = {},
-  producerIdentity = "",
-  defines: readonly string[] = [],
 ): ReadonlyMap<string, {
   readonly declaration: ImportDeclaration;
   readonly header: ImportedHeader;
@@ -482,7 +312,7 @@ function resolveImportedHeaders(
       declarationOverride ? `${declarationOverride.fileName}:${declarationOverride.source}` : ""
     }`;
     const targetKey = deploymentTarget ? `${deploymentTarget.platform}:${deploymentTarget.minimumVersion}` : "host-default";
-    const cacheKey = `${declarationIncludeDirectories.join("\0")}\0${declaration.header}\0${headerFreshness}\0${notesFreshness}\0${framework ?? language}\0${targetKey}\0${defines.join("\0")}\0${producerIdentity}`;
+    const cacheKey = `${declarationIncludeDirectories.join("\0")}\0${declaration.header}\0${headerFreshness}\0${notesFreshness}\0${framework ?? language}\0${targetKey}`;
     let cachedHeader = headerCache.get(cacheKey);
     if (!cachedHeader) {
       const namespace = `__z_foreign_cache_${createHash("sha256")
@@ -499,7 +329,6 @@ function resolveImportedHeaders(
         deploymentTarget,
         generatedNotes,
         declarationOverride,
-        defines,
       );
       cachedHeader = {
         namespace,
@@ -533,7 +362,6 @@ function readHeader(
   deploymentTarget: DeploymentTarget | null,
   generatedNotes: ApiNotes | null,
   declarationOverride: { readonly source: string; readonly fileName: string } | null,
-  defines: readonly string[] = [],
 ): ImportedHeader {
   const clangLanguage = objectiveC ? cPlusPlus ? "objective-c++" : "objective-c" : cPlusPlus ? "c++" : "c";
   const swiftCxxNamespace = cPlusPlus ? swiftCompatibilityNamespace(declaration.header) : null;
@@ -544,7 +372,6 @@ function readHeader(
     ...(cPlusPlus ? ["-std=c++20"] : []),
     ...(objectiveC ? ["-fobjc-arc"] : []),
     ...deploymentTargetFlags(deploymentTarget),
-    ...defines.map((define) => `-D${define}`),
     ...includeDirectories.flatMap((directory) => ["-I", directory]),
     // Clang looks up -include in its working directory before -I: search an
     // SDK header from the importing module (local headers are named resolved).

@@ -48,7 +48,7 @@ import {
   test,
   utimesSync,
   writeFileSync,
-  writeForeignDeclarationArtifact,
+  foreignDeclarationStream,
 } from "./support/bootstrap.ts";
 import type {
   ForeignFunctionDeclaration,
@@ -131,47 +131,8 @@ test("shares one foreign header identity across linked module aliases", () => {
   assert.equal(analysis.semanticInfo.warnings.length, 0);
 });
 
-test("regenerates cached foreign declarations after a protocol upgrade", () => {
-  const directory = mkdtempSync("/tmp/z-foreign-adapter-protocol-");
-  const sourcePath = resolve(directory, "main.zs");
-  const headerPath = resolve(directory, "native.h");
-  const dependencyPath = resolve(directory, "native-dependency.h");
-  const artifactPath = resolve(directory, "native.zfdcl");
-  writeFileSync(dependencyPath, "#define Z_NATIVE_VALUE 42\n");
-  writeFileSync(
-    headerPath,
-    '#include "native-dependency.h"\nint z_native_value(void);\n',
-  );
-  writeFileSync(
-    sourcePath,
-    'import native from "./native.h";\nfunction main(): i32 { return native.z_native_value(); }\n',
-  );
-
-  writeForeignDeclarationArtifact(sourcePath, "./native.h", artifactPath);
-  const current = readFileSync(artifactPath, "utf8");
-  assert.match(current, /^ZFDCL0000000000000013\n/);
-  const dependencies = readFileSync(`${artifactPath}.deps`, "utf8")
-    .split("\0")
-    .filter(Boolean);
-  assert.ok(dependencies.includes(headerPath));
-  assert.ok(dependencies.includes(dependencyPath));
-
-  writeFileSync(
-    artifactPath,
-    current.replace(
-      /^ZFDCL0000000000000013\n/,
-      "ZFDCL000000000000000d\n",
-    ),
-  );
-  writeForeignDeclarationArtifact(sourcePath, "./native.h", artifactPath);
-  assert.match(
-    readFileSync(artifactPath, "utf8"),
-    /^ZFDCL0000000000000013\n/,
-  );
-});
-
 test("uses an explicit project manifest for headers imported by external source modules", () => {
-  const directory = mkdtempSync("/tmp/z-foreign-adapter-project-");
+  const directory = mkdtempSync("/tmp/z-foreign-project-");
   const projectDirectory = resolve(directory, "application");
   const sharedDirectory = resolve(directory, "shared");
   const includeDirectory = resolve(projectDirectory, "include");
@@ -181,7 +142,6 @@ test("uses an explicit project manifest for headers imported by external source 
   const entryPath = resolve(projectDirectory, "main.zs");
   const sourcePath = resolve(sharedDirectory, "native-value.zs");
   const manifestPath = resolve(projectDirectory, "z.json");
-  const artifactPath = resolve(projectDirectory, "native.zfdcl");
   writeFileSync(entryPath, "function main(): i32 { return 0; }\n");
   writeFileSync(
     sourcePath,
@@ -196,20 +156,14 @@ test("uses an explicit project manifest for headers imported by external source 
     manifestPath,
     `${JSON.stringify({
       target: {
-        name: "foreign-adapter-project",
+        name: "foreign-project",
         entry: "main.zs",
         includeDirectories: ["include"],
       },
     }, null, 2)}\n`,
   );
 
-  writeForeignDeclarationArtifact(
-    sourcePath,
-    "native.h",
-    artifactPath,
-    manifestPath,
-  );
-  assert.match(readFileSync(artifactPath, "utf8"), /z_native_value/);
+  assert.match(foreignDeclarationStream(sourcePath, "native.h", manifestPath), /z_native_value/);
 });
 
 test("compiles the shimless curl application without performing its network request", () => {

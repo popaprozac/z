@@ -258,17 +258,16 @@ The bootstrap command asks the trusted Stage 0 seed to emit generation one,
 strict-compiles it, then asks that native compiler to build generation two in
 release mode. It refuses publication unless generation-two C is byte-identical
 to the seed emission. The resulting executable is named `z`, retains its
-generated `.c` sidecar for inspection, and packages a standalone
-`z-foreign-adapter` plus the source-backed standard library beside it. `z`
-finds the library relative to its own executable path, so modules such as
+generated `.c` sidecar for inspection, and has the source-backed standard
+library beside it. `z` finds the library relative to its own executable path
+and reads native headers with the `clang` it finds, so modules such as
 `std/json`, ordinary commands, and native-header imports do not require Bun on
 `PATH`.
 
 This is a reproducible local bootstrap procedure, not a versioned compiler
-distribution. Bun remains necessary to create the first generation and package
-the adapter, Stage 0's header reader. `z` doesn't run it: it reads headers with
-the `clang` it finds. A future release will
-ship trusted platform artifacts so end users do not perform this seed ceremony.
+distribution. Bun remains necessary to create the first generation. A future
+release will ship trusted platform artifacts so end users do not perform this
+seed ceremony.
 
 The bootstrapped native command accepts the same project-directory forms for
 `check`, `run`, and `build`, alongside its explicit artifact surface:

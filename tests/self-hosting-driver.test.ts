@@ -37,7 +37,7 @@ import type {
 import { createHash } from "node:crypto";
 import { exerciseGeneratedAdapterLinking } from "./support/generated-adapter-linking.ts";
 import { sharedTemporaryDirectory } from "./support/temporary-directories.ts";
-import { moduleImports } from "../compiler/src/foreign-adapter.ts";
+import { moduleImports } from "../compiler/src/foreign-declaration-stream.ts";
 import { resolveForeignFunctionDeclarationStream } from "../compiler/src/foreign.ts";
 import { attributeMisuse } from "./support/attribute-misuse.ts";
 
@@ -1132,8 +1132,7 @@ function buildStandaloneDriver() {
   const directory = sharedTemporaryDirectory("/tmp/z-self-host-native-compiler-");
   const driver = resolve(directory, "z-native");
   // Copy the bootstrap's z when it was built from these sources: its C is
-  // Stage 0's emission, so it is the driver this would build. Only z, not its
-  // adjacent adapter: these tests use compiler/bin's adapter on PATH.
+  // Stage 0's emission, so it is the driver this would build.
   const bootstrapped = currentBootstrap();
   let driverEmission: { readonly stdout: string };
   if (bootstrapped) {
@@ -1157,11 +1156,7 @@ function buildStandaloneDriver() {
   }
   // An installed z has its standard library beside it; std/json is source.
   cpSync(resolve(projectRoot, "stdlib"), resolve(directory, "stdlib"), { recursive: true });
-  const foreignAdapterEnvironment = {
-    ...process.env,
-    PATH: `${resolve(projectRoot, "compiler/bin")}${delimiter}${process.env.PATH ?? ""}`,
-  };
-  return { driverSource, driverEmission, directory, driver, foreignAdapterEnvironment };
+  return { driverSource, driverEmission, directory, driver };
 }
 
 test("emits and compiles the standalone native driver", () => {
@@ -1177,7 +1172,7 @@ test("emits and compiles the standalone native driver", () => {
 }, 300_000);
 
 test("builds a library and plain fixtures through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   exerciseGeneratedAdapterLinking([driver]);
   const sharedRootProject = resolve(directory, "shared-root-project");
   mkdirSync(sharedRootProject);
@@ -1263,7 +1258,7 @@ test("builds a library and plain fixtures through the standalone native driver",
   assert.equal(stage0Variadic.stdout, variadicExpected);
   const variadicProgram = resolve(directory, "variadic");
   const variadicBuild = spawnSync(driver, ["build", variadicFixture, variadicProgram], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(variadicBuild.status, 0, variadicBuild.stderr);
   // Each loop iteration's template temporary is destroyed exactly once.
@@ -1298,7 +1293,7 @@ test("builds a library and plain fixtures through the standalone native driver",
     ].join("\n"));
     const stage0Rejection = spawnSync(process.execPath, [cli, "check", variadicRejection], { encoding: "utf8" });
     const nativeRejection = spawnSync(driver, ["check", variadicRejection], {
-      encoding: "utf8", env: foreignAdapterEnvironment,
+      encoding: "utf8",
     });
     for (const [tier, result] of [["stage0", stage0Rejection], ["native", nativeRejection]] as const) {
       assert.equal(result.status, 1, `${tier}: ${statement}`);
@@ -1312,7 +1307,7 @@ test("builds a library and plain fixtures through the standalone native driver",
 }, 300_000);
 
 test("runs the parity fixtures identically through Stage 0 and the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const parityRuns = [
     "tests/fixtures/native-ownership-lifetimes.zs",
     "tests/fixtures/native-view-results.zs",
@@ -1695,7 +1690,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     const stage0Run = spawnSync(process.execPath, [cli, "run", path], { encoding: "utf8", timeout: 120_000 });
     assert.equal(stage0Run.status, 0, `${entry} stage0: ${stage0Run.stderr}`);
     const nativeRun = spawnSync(driver, ["run", path], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(nativeRun.status, 0, `${entry} native: ${nativeRun.stderr}`);
     assert.equal(nativeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), stage0Run.stdout, entry);
@@ -1707,7 +1702,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   writeFileSync(sometimesLeaves, loopExitSource.replace("if (item == null) break;", "if (item == null) { if (index > 2) break; }"));
   const stage0Sometimes = spawnSync(process.execPath, [cli, "check", sometimesLeaves], { encoding: "utf8", timeout: 60_000 });
   const nativeSometimes = spawnSync(driver, ["check", sometimesLeaves], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   for (const [tier, result] of [["stage0", stage0Sometimes], ["native", nativeSometimes]] as const) {
     assert.equal(result.status, 1, `${tier}: ${result.stderr}`);
@@ -1719,7 +1714,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // function at each instance's types (once an internal compiler error).
   // Stage 0 has no synchronous TaskScope owner, so this runs natively only.
   const genericClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-async-closure-await.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
   assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
@@ -1729,7 +1724,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // a stored callable, beside a branch that propagates, and as a method (once
   // C that clang rejected). Stage 0 has no synchronous TaskScope owner.
   const tailSuccessRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-tail-success.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(tailSuccessRun.status, 0, tailSuccessRun.stderr);
   assert.equal(tailSuccessRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
@@ -1737,7 +1732,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // An async frame awaits a function value held in a parameter or local,
   // generic or not. Stage 0 refuses named async function values here.
   const functionValueRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-frame-function-values.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(functionValueRun.status, 0, functionValueRun.stderr);
   assert.equal(functionValueRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "last 4\n12\nhi!!\n11\nok failed no input\n");
@@ -1780,7 +1775,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // its layout named that function type undeclared. Stage 0 has no generic
   // trait values.
   const genericSignatureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-signature-function-types/generic.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(genericSignatureRun.status, 0, genericSignatureRun.stderr);
   assert.equal(genericSignatureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "count 4\n");
@@ -1813,7 +1808,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // Each owned error payload is released once, under the sanitizers.
   const closureTryProgram = resolve(directory, "closure-try-await");
   const closureTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-closure-try-await.zs"), closureTryProgram], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(closureTryBuild.status, 0, closureTryBuild.stderr);
   const sanitizedClosureTry = resolve(directory, "closure-try-await-sanitized");
@@ -1841,7 +1836,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // leaked it). Stage 0 refuses owned nested await results.
   const nestedTryProgram = resolve(directory, "nested-try-await");
   const nestedTryBuild = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-async-nested-try-await.zs"), nestedTryProgram], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(nestedTryBuild.status, 0, nestedTryBuild.stderr);
   const sanitizedNestedTry = resolve(directory, "nested-try-await-sanitized");
@@ -1928,7 +1923,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   const genericTailProgram = resolve(directory, "generic-tail-await-cleanup");
   const genericTailBuild = spawnSync(driver, ["build",
     resolve(projectRoot, "tests/fixtures/native-generic-tail-await-cleanup/main.zs"), genericTailProgram], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(genericTailBuild.status, 0, genericTailBuild.stderr);
   const sanitizedGenericTail = resolve(directory, "generic-tail-await-cleanup-sanitized");
@@ -1966,7 +1961,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(selfAwaitStage0.stdout, selfAwaitOutput);
   const selfAwaitProgram = resolve(directory, "generic-async-method-self-await");
   const selfAwaitBuild = spawnSync(driver, ["build", selfAwaitSource, selfAwaitProgram], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(selfAwaitBuild.status, 0, selfAwaitBuild.stderr);
   const sanitizedSelfAwait = resolve(directory, "generic-async-method-self-await-sanitized");
@@ -1984,7 +1979,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // local after the lifted closure still find its type (once an internal
   // compiler error). Stage 0's C for this shape does not compile.
   const annotatedClosureRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-annotated-async-block-closure.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(annotatedClosureRun.status, 0, annotatedClosureRun.stderr);
   assert.equal(annotatedClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "kept\n");
@@ -1993,7 +1988,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   // copies (each copyable specialization once refused the move). Stage 0
   // refuses the copyable ones.
   const genericMoveRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-move-copyable.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(genericMoveRun.status, 0, genericMoveRun.stderr);
   assert.equal(genericMoveRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
@@ -2770,7 +2765,7 @@ int main(int count, char **paths) {
 }, 300_000);
 
 test("awaits channel receives natively", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
   // Native only: a receive cancelled while it waits or after its item
   // arrived leaves the item in the channel.
@@ -2865,7 +2860,7 @@ test("awaits channel receives natively", () => {
   for (const [name, input] of [["channel-appkit", fixture], ["channel-appkit-elapsed", elapsed]]) {
     const program = resolve(directory, name);
     const built = spawnSync(driver, ["build", input, program], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(built.status, 0, built.stderr);
     const counted = resolve(directory, `${name}-counted.m`);
@@ -2973,7 +2968,7 @@ test("awaits channel sends natively", () => {
 }, 600_000);
 
 test("makes oneshot channels natively", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
   // Native only: Stage 0 has no oneshot channel.
   const run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-oneshot-channel.zs")], {
@@ -3062,7 +3057,7 @@ test("makes oneshot channels natively", () => {
   for (const [name, input] of [["oneshot-appkit", fixture], ["oneshot-appkit-elapsed", elapsed]]) {
     const program = resolve(directory, name);
     const built = spawnSync(driver, ["build", input, program], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(built.status, 0, built.stderr);
     const counted = resolve(directory, `${name}-counted.m`);
@@ -3083,13 +3078,13 @@ test("makes oneshot channels natively", () => {
 
 test("waits in Apple's main run loop when a program imports foreign code", () => {
   if (process.platform !== "darwin") return;
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   // With no AppKit loop, a main-queue block and a main-run-loop timer send
   // the values main awaits; a delay and a worker's hop and send still wake
   // it.
   const program = resolve(directory, "main-run-loop-wait");
   const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-main-run-loop-wait.zs"), program], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(built.status, 0, built.stderr);
   const sanitized = resolve(directory, "main-run-loop-wait-sanitized");
@@ -3106,7 +3101,7 @@ test("waits in Apple's main run loop when a program imports foreign code", () =>
   // When a delay is main's only wait, a queued main-queue block runs before
   // the delay ends; one queued after main's last wait never runs.
   const delayRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-main-run-loop-delay.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(delayRun.status, 0, delayRun.stderr);
   assert.equal(delayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "main-queue block ran\ndelay done\n");
@@ -3117,7 +3112,7 @@ test("waits in Apple's main run loop when a program imports foreign code", () =>
   writeFileSync(hopDrop, 'import AppKit from "AppKit/AppKit.h";\n'
     + readFileSync(resolve(projectRoot, "tests/fixtures/native-taskscope-drop-main-hop.zs"), "utf8"));
   const hopDropRun = spawnSync(driver, ["run", hopDrop], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(hopDropRun.status, 0, hopDropRun.stderr);
   assert.equal(hopDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
@@ -3146,7 +3141,7 @@ test("waits in Apple's main run loop when a program imports foreign code", () =>
   ].join("\n"));
   writeFileSync(resolve(library, "z.json"), JSON.stringify({ target: { kind: "static-library", name: "answers", entry: "library.zs" } }));
   const libraryBuild = spawnSync(driver, ["build", library], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(libraryBuild.status, 0, libraryBuild.stderr);
   const consumer = resolve(library, "consumer.c");
@@ -3188,7 +3183,7 @@ test("resolves a dependency two levels up from the working directory through the
 }, 120_000);
 
 test("runs native-only fixtures and reports tier limits through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   // A move of one local leaves another scope's local of the same name to its own cleanup.
   const repeatedRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-repeated-local-cleanup.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -3521,7 +3516,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // Under AppKit's run loop, including a scope dropped by its own job while
     // a run-loop wake drives the scope's executor.
     const appKitDropRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-taskscope-drop-appkit.zs")], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(appKitDropRun.status, 0, appKitDropRun.stderr);
     assert.equal(appKitDropRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
@@ -3690,20 +3685,20 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // An Array of one header's C struct is an Array of the other's: Stage 0
   // says "expected Array<b.ZPoint>, found Array<a.ZPoint>".
   const sharedHeaderArrayRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/arrays.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(sharedHeaderArrayRun.status, 0, sharedHeaderArrayRun.stderr);
   assert.equal(sharedHeaderArrayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "3 3 9.5\n");
   // The same for a shared C handle, whose C name follows its type.
   const sharedHandleRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/handles/main.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(sharedHandleRun.status, 0, sharedHandleRun.stderr);
   assert.equal(sharedHandleRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "1 1 6 1 11\nlive 0\n");
   // One C record that two imports release differently stays two types.
   const releaseMismatch = resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity/release-mismatch/main.zs");
   const releaseMismatchCheck = spawnSync(driver, ["check", releaseMismatch], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(releaseMismatchCheck.status, 1, releaseMismatchCheck.stderr);
   assert.ok(releaseMismatchCheck.stderr.includes(`${releaseMismatch}:8:25: error: expected b.ZRes, found a.ZRes`), releaseMismatchCheck.stderr);
@@ -3712,14 +3707,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // each owner closes its own once.
   const lentHandles = resolve(projectRoot, "tests/fixtures/foreign-lent-handles");
   const lentHandleRun = spawnSync(driver, ["run", resolve(lentHandles, "main.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(lentHandleRun.status, 0, lentHandleRun.stderr);
   assert.equal(lentHandleRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "2 21 5\ncanvas 4 4\nfound 7\nclosed 12 1\n");
   // A handle or record made inside a header call's arguments is released once,
   // after the call, and the statement keeps its order.
   const madeHandles = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/foreign-handle-temporaries/main.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(madeHandles.status, 0, madeHandles.stderr);
   assert.equal(madeHandles.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
@@ -3729,13 +3724,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // An alias of a generic instance supplies its type arguments to a method
   // call, as it did to a field: the call had no types, or no async frame.
   const aliasMethods = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-alias-methods.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(aliasMethods.status, 0, aliasMethods.stderr);
   assert.equal(aliasMethods.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "b 4 5\n5 7\n");
   // A value made for a call runs in its own place among the arguments.
   const argumentOrder = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-argument-order.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(argumentOrder.status, 0, argumentOrder.stderr);
   assert.equal(argumentOrder.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "").replaceAll("\n", " "), [
@@ -3760,7 +3755,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       `function main(): i32 {\n${body}\n  return 0;\n}\n`,
     ].join("\n"));
     const refused = spawnSync(driver, ["check", source], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(refused.status, 1, body);
     assert.ok(refused.stderr.includes(message!), refused.stderr);
@@ -3772,7 +3767,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["overload-duplicate.zs", "error[Z0603]: overloads of measure can't be told apart: both take (b.ZPoint)"],
   ]) {
     const rejected = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/foreign-shared-header-identity", file!)], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(rejected.status, 1, rejected.stderr);
     assert.ok(rejected.stderr.includes(message!), rejected.stderr);
@@ -5451,7 +5446,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ]) {
     writeFileSync(directCallback, directCallbackProgram(body));
     const result = spawnSync(driver, ["check", directCallback], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(result.status, 1, `${body}: ${result.stderr}`);
     assert.match(result.stderr, environmentCallback, body);
@@ -5460,14 +5455,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   writeFileSync(directCallback, directCallbackProgram(
     "function main(): i32 { let operation = multiply; return callbacks.z_apply_i32(6, 7, operation) + callbacks.z_apply_i32(6, 7, multiply) - 84; }"));
   const directCallbackRun = spawnSync(driver, ["run", directCallback], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(directCallbackRun.status, 0, directCallbackRun.stderr);
   // A closure written in a call from main-thread code runs on that thread when
   // C calls it during the call or its contract says `thread caller`, so it may
   // use main-thread state. No other closure may.
   const mainCallbackRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/callbacks-main-thread.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(mainCallbackRun.status, 0, mainCallbackRun.stderr);
   assert.equal(mainCallbackRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
@@ -5492,7 +5487,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       function main(): i32 { start(new Counter({ count: 0 })); return 0; }
     `);
     const refused = spawnSync(driver, ["check", directCallback], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(refused.status, 1, `${name}: ${refused.stderr}`);
     assert.match(refused.stderr, /error\[Z0711\]: (?:method "Counter\.read"|function "zero") requires thread\.main executor context/, name);
@@ -5501,14 +5496,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // enums, and its context anywhere, including through a typedef such as
   // GLib's gpointer; the adapter takes the header's exact signature.
   const callbackArgumentsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(callbackArgumentsRun.status, 0, callbackArgumentsRun.stderr);
   assert.equal(callbackArgumentsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "42 1 208 1020 -2 24\n");
   // A `_Nonnull` handle needs no check in Z; NULL from C stops the program
   // before the closure runs.
   const nonNullRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-nonnull.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.notEqual(nonNullRun.status, 0, nonNullRun.stderr);
   assert.equal(nonNullRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "18\n");
@@ -5518,12 +5513,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // erases, as GCallback does; a release may take more than its context, as
   // GClosureNotify does.
   const typeLinesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-type-lines.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(typeLinesRun.status, 0, typeLinesRun.stderr);
   assert.equal(typeLinesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "52 151\n42\n8 9 1 2\n");
   const typeLineTrapRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-type-line-trap.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.notEqual(typeLineTrapRun.status, 0, typeLineTrapRun.stderr);
   assert.equal(typeLineTrapRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "40\n");
@@ -5545,7 +5540,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     writeFileSync(resolve(typeLineProject, "native-c-callback-type-lines.h.zd"),
       `declare module "native-c-callback-type-lines.h" {\n  export function z_tl_button_get(): _ { borrowed; }\n  ${declaration}\n}\n`);
     const result = spawnSync(driver, ["check", resolve(typeLineProject, "main.zs")], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(result.status, 1, `${declaration}: ${result.stderr}`);
     assert.match(result.stderr, message, declaration);
@@ -5554,7 +5549,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // Declarations of one C function chosen by a string argument, as GObject
   // signals: the literal picks the instance and handler types.
   const signalRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-callback-signal-overloads.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(signalRun.status, 0, signalRun.stderr);
   assert.equal(signalRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "14 23 2\n");
@@ -5583,7 +5578,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     writeFileSync(resolve(signalProject, "main.zs"),
       `import native from "./${signalHeader}";\nfunction main(): i32 {\n  const button = native.z_so_button();\n  ${call}\n  return 0;\n}\n`);
     const result = spawnSync(driver, ["check", resolve(signalProject, "main.zs")], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(result.status, 1, `${call}: ${result.stderr}`);
     assert.match(result.stderr, message, call);
@@ -5601,7 +5596,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ] as const) {
     writeFileSync(callbackEscape, `import native from "${callbackArgumentsHeader}";\nfunction main(): i32 {\n  ${body}\n  return 0;\n}\n`);
     const result = spawnSync(driver, ["check", callbackEscape], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(result.status, 1, `${body}: ${result.stderr}`);
     assert.match(result.stderr, message, body);
@@ -5788,7 +5783,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       ["tests/fixtures/native-objc-class-body-enum-payloads.zs", "warm 4\nlength 5\ndeinit 5 3\n"],
     ]) {
       const blockRun = spawnSync(driver, ["run", resolve(projectRoot, fixture)], {
-        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
       });
       assert.equal(blockRun.status, 0, `${fixture}: ${blockRun.stderr}`);
       assert.equal(blockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, fixture);
@@ -5805,7 +5800,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
     const requiredBlockCheck = spawnSync(driver, ["check", requiredBlock], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(requiredBlockCheck.status, 1, requiredBlockCheck.stderr);
     assert.ok(requiredBlockCheck.stderr.includes(
@@ -5824,7 +5819,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
     const nullableTemplateCheck = spawnSync(driver, ["check", nullableTemplate], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(nullableTemplateCheck.status, 1, nullableTemplateCheck.stderr);
     assert.ok(nullableTemplateCheck.stderr.includes(
@@ -5844,7 +5839,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "",
       ].join("\n"));
       const targetCheck = spawnSync(driver, ["check", instanceofTarget], {
-        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
       });
       assert.equal(targetCheck.status, 1, `${target}: ${targetCheck.stderr}`);
       assert.ok(targetCheck.stderr.includes(
@@ -5854,7 +5849,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // Z Notes builds natively, and its headless smokes match Stage 0.
     const notes = resolve(projectRoot, "examples/applications/z-notes");
     const notesBuild = spawnSync(driver, ["build", resolve(notes, "main.zs"), resolve(directory, "z-notes")], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(notesBuild.status, 0, notesBuild.stderr);
     for (const [smoke, expected, database] of [
@@ -5864,7 +5859,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ] as const) {
       if (database) rmSync(resolve(projectRoot, database), { force: true });
       const smokeRun = spawnSync(driver, ["run", resolve(notes, smoke)], {
-        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
       });
       if (database) rmSync(resolve(projectRoot, database), { force: true });
       assert.equal(smokeRun.status, 0, `${smoke}: ${smokeRun.stderr}`);
@@ -5888,7 +5883,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "",
       ].join("\n"));
       const actionCheck = spawnSync(driver, ["check", actionTypo], {
-        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
       });
       assert.equal(actionCheck.status, 1, actionCheck.stderr);
       assert.ok(actionCheck.stderr.includes(`error[Z0814]: ${message}`), actionCheck.stderr);
@@ -5906,7 +5901,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
     const validateButtonCheck = spawnSync(driver, ["check", validateButton], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(validateButtonCheck.status, 1, validateButtonCheck.stderr);
     assert.ok(validateButtonCheck.stderr.includes(
@@ -5914,7 +5909,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ), validateButtonCheck.stderr);
     // A selector comparison is a boolean, so expect() takes it inline.
     const selectorExpect = spawnSync(driver, ["test", resolve(projectRoot, "tests/fixtures/native-objc-selector-expect.zs")], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(selectorExpect.status, 0, selectorExpect.stderr);
     assert.ok(selectorExpect.stdout.includes("test result: ok. 1 passed; 0 failed"), selectorExpect.stdout);
@@ -5943,7 +5938,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
     const adapterCallCheck = spawnSync(driver, ["check", adapterCall], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(adapterCallCheck.status, 1, adapterCallCheck.stderr);
     assert.ok(adapterCallCheck.stderr.includes(
@@ -6008,7 +6003,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       writeFileSync(classBound, 'import AppKit from "AppKit/AppKit.h";\nimport { thread } from "std/thread";\n'
         + `${members}\nfunction main(): i32 { return 0; }\n`);
       const refused = spawnSync(driver, ["check", classBound], {
-        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
       });
       assert.equal(refused.status, 1, members);
       assert.ok(refused.stderr.includes(message), refused.stderr);
@@ -6054,7 +6049,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     for (const [statement, message] of bindErrors) {
       writeFileSync(bindReject, bindProgram(statement));
       const result = spawnSync(driver, ["check", bindReject], {
-        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
       });
       assert.equal(result.status, 1, `${statement}: ${result.stderr}`);
       assert.match(result.stderr, message, statement);
@@ -6075,7 +6070,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
     const halfBind = spawnSync(driver, ["check", bindReject], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(halfBind.status, 1, halfBind.stderr);
     assert.match(halfBind.stderr, /:9:46: error\[Z0810\]: Half does not implement Objective-C protocol ZBindSource/);
@@ -6093,7 +6088,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
     const unsafeBind = spawnSync(driver, ["check", bindReject], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(unsafeBind.status, 1, unsafeBind.stderr);
     assert.match(unsafeBind.stderr,
@@ -6112,7 +6107,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "",
       ].join("\n"));
       const stray = spawnSync(driver, ["check", bindReject], {
-        encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
       });
       assert.equal(stray.status, status, stray.stderr);
       if (status === 1) assert.match(stray.stderr,
@@ -6121,7 +6116,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // A completion handler projected as an awaited value: an Objective-C
     // object has no owner across the frames in between yet.
     const completionCheck = spawnSync(driver, ["check", resolve(projectRoot, "tests/fixtures/objc-object-completion.zs")], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(completionCheck.status, 1, completionCheck.stderr);
     assert.match(completionCheck.stderr,
@@ -6357,7 +6352,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ];
   for (const [entry, message] of tierLimits) {
     const result = spawnSync(driver, ["check", resolve(projectRoot, entry)], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(result.status, 1, `${entry}: ${result.stderr}`);
     assert.match(result.stderr, message, entry);
@@ -6366,7 +6361,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // Emitted C is also valid C++20, so a C++ header import compiles the
   // program as C++ (this header is not valid C).
   const cppHeaderRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-cpp-header/main.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(cppHeaderRun.status, 0, cppHeaderRun.stderr);
   assert.equal(cppHeaderRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "total=42\n");
@@ -6378,7 +6373,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     [resolve(projectRoot, "examples/interop/cpp/cpp-selective-interop.zs"), "selective cpp=42, adjusted=40\n"],
   ]) {
     const run = spawnSync(driver, ["run", entry], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(run.status, 0, `${entry}: ${run.stderr}`);
     assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, entry);
@@ -6399,7 +6394,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.ok(cppNamespaceSource.includes(from), from);
     writeFileSync(cppNamespaceVariant, cppNamespaceSource.replace(from, to));
     const rejection = spawnSync(driver, ["check", cppNamespaceVariant], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(rejection.status, 1, `${to}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${cppNamespaceVariant}:${message}`), `${to}: ${rejection.stderr}`);
@@ -6409,7 +6404,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
 }, 300_000);
 
 test("follows Stage 0 on C++ values through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const foreignValuesEntry = resolve(projectRoot, "examples/interop/cpp/foreign-values.zs");
   const foreignValuesSource = readFileSync(foreignValuesEntry, "utf8")
     .replace("../../../tests/fixtures/foreign-values.hpp", resolve(projectRoot, "tests/fixtures/foreign-values.hpp"));
@@ -6426,7 +6421,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     if (to.startsWith("class ")) variantSource = variantSource.replace("NativeOwner({", "new NativeOwner({");
     writeFileSync(foreignValuesVariant, variantSource);
     const run = spawnSync(driver, ["run", foreignValuesVariant], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     if (expected.endsWith("\n")) {
       assert.equal(run.status, 0, `${to}: ${run.stderr}`);
@@ -6439,7 +6434,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   // A conditional move of Z-cleanup + move-only C++ storage clears the Z
   // liveness flag and C++-moves the value (Stage 0 cannot compile this one).
   const mixedMove = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-cpp-move-mixed.zs")], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(mixedMove.status, 0, mixedMove.stderr);
   assert.equal(mixedMove.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "taken=53 kept=1 moves=1 live=0\n");
@@ -6461,7 +6456,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     ["tests/fixtures/native-cpp-class-body-passes.zs", /^made 40 41 true false\ndeinit 50 51 false\nlive=0\n$/],
   ] as const) {
     const run = spawnSync(driver, ["run", resolve(projectRoot, entry)], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(run.status, 0, `${entry}: ${run.stderr}`);
     assert.match(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, entry);
@@ -6476,7 +6471,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   ]) {
     writeFileSync(moveOnlyProbe, `import native from ${JSON.stringify(resolve(projectRoot, "tests/fixtures/move-only.hpp"))};\n${body}`);
     const checked = spawnSync(driver, ["check", moveOnlyProbe], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(checked.status, 1, `${body}: ${checked.stderr}`);
     assert.ok(checked.stderr.includes(`${moveOnlyProbe}:${message}`), `${body}: ${checked.stderr}`);
@@ -6499,7 +6494,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
   ]) {
     writeFileSync(valueContractPath, `declare module "move-only.hpp" {\n  export type zcpp.UniqueValue {\n    ${facts}\n  }\n}\n`);
     const checked = spawnSync(driver, ["check", valueContractEntry], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     if (message.length === 0) {
       assert.equal(checked.status, 0, `${facts}: ${checked.stderr}`);
@@ -6519,7 +6514,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     "examples/language/control-flow/result.zs",
   ]) {
     const emitted = spawnSync(driver, ["emit", resolve(projectRoot, entry)], {
-      encoding: "utf8", env: foreignAdapterEnvironment, maxBuffer: 64 * 1024 * 1024, timeout: 120_000, killSignal: "SIGKILL",
+      encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(emitted.status, 0, `${entry}: ${emitted.stderr}`);
     for (const language of [["-x", "c", "-std=c11"], ["-x", "c++", "-std=c++20", "-Wc99-designator"]]) {
@@ -6898,7 +6893,7 @@ test("validates generated dispatch and foreign declaration streams through the s
 }, 300_000);
 
 test("lowers native callback contexts through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const nativeCallbackExample = resolve(
     projectRoot,
     "examples/applications/message-router/native-callback.zs",
@@ -6908,7 +6903,6 @@ test("lowers native callback contexts through the standalone native driver", () 
     ["run", nativeCallbackExample],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -6937,7 +6931,6 @@ test("lowers native callback contexts through the standalone native driver", () 
     ["run", anyThreadCallbackExample],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -6949,7 +6942,6 @@ test("lowers native callback contexts through the standalone native driver", () 
   // cache, and parallel test files run fixtures there too.
   const anyThreadCallbackC = spawnSync(driver, ["emit", anyThreadCallbackExample], {
     encoding: "utf8",
-    env: foreignAdapterEnvironment,
   }).stdout;
   assert.match(anyThreadCallbackC, /_c_escape_box_storage/);
   assert.match(anyThreadCallbackC, /z_foreign_thread_enter\(/);
@@ -6970,7 +6962,6 @@ test("lowers native callback contexts through the standalone native driver", () 
     ["run", borrowedContextExample],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedContextRun.status, 0, borrowedContextRun.stderr);
@@ -6980,7 +6971,6 @@ test("lowers native callback contexts through the standalone native driver", () 
   );
   const borrowedContextC = spawnSync(driver, ["emit", borrowedContextExample], {
     encoding: "utf8",
-    env: foreignAdapterEnvironment,
   }).stdout;
   assert.match(
     borrowedContextC,
@@ -7016,7 +7006,6 @@ function main(): i32 {
       ["run", refused],
       {
         encoding: "utf8",
-        env: foreignAdapterEnvironment,
       },
     );
     assert.equal(refusedRun.status, 1, name);
@@ -7754,7 +7743,7 @@ test("builds C export libraries through the standalone native driver", () => {
 }, 300_000);
 
 test("builds runtime exports and reports lowering boundaries through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const releaseOnlyRuntimeProject = resolve(
     directory,
     "release-only-runtime-project",
@@ -7829,7 +7818,6 @@ test("builds runtime exports and reports lowering boundaries through the standal
     ["check", synchronizedRuntimeProject],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -8165,7 +8153,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
   const foreignImportCheck = spawnSync(
     driver,
     ["check", foreignImport],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
+    { encoding: "utf8" },
   );
   assert.equal(foreignImportCheck.status, 0, foreignImportCheck.stderr);
   assert.match(foreignImportCheck.stdout, /checked 1 Z modules/);
@@ -8193,7 +8181,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
   const uncontractedUseCheck = spawnSync(
     driver,
     ["check", uncontractedUse],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
+    { encoding: "utf8" },
   );
   assert.equal(
     uncontractedUseCheck.status,
@@ -8219,7 +8207,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
   const uncontractedPointerUseCheck = spawnSync(
     driver,
     ["check", uncontractedPointerUse],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
+    { encoding: "utf8" },
   );
   assert.equal(uncontractedPointerUseCheck.status, 1);
   assert.match(
@@ -8229,7 +8217,7 @@ test("builds runtime exports and reports lowering boundaries through the standal
 }, 300_000);
 
 test("builds and caches a foreign-header project through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const foreignProject = resolve(directory, "foreign-project");
   mkdirSync(foreignProject, { recursive: true });
   const foreignProjectSource = resolve(foreignProject, "main.zs");
@@ -8320,7 +8308,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["check", foreignProjectSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(foreignProjectCheck.status, 0, foreignProjectCheck.stderr);
@@ -8346,7 +8333,7 @@ test("builds and caches a foreign-header project through the standalone native d
     "}",
     "",
   ].join("\n"));
-  const floatMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  const floatMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8" });
   assert.equal(floatMacroCheck.status, 1, floatMacroCheck.stderr);
   assert.ok(floatMacroCheck.stderr.includes(
     `${macroSource}:3:42: error: native contract for "macros.h" has no checked value "Z_UNDEFINED"`,
@@ -8358,7 +8345,7 @@ test("builds and caches a foreign-header project through the standalone native d
     "}",
     "",
   ].join("\n"));
-  const integerMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+  const integerMacroCheck = spawnSync(driver, ["check", macroSource], { encoding: "utf8" });
   assert.equal(integerMacroCheck.status, 0, integerMacroCheck.stderr);
   // A completion handler's `_Nullable_result` (WebKit's WK_NULLABLE_RESULT)
   // may be nil. It used to be imported as a non-null object.
@@ -8382,7 +8369,7 @@ test("builds and caches a foreign-header project through the standalone native d
       "function main(): i32 { return 0; }",
       "",
     ].join("\n"));
-    const check = spawnSync(driver, ["check", nullableResultSource], { encoding: "utf8", env: foreignAdapterEnvironment });
+    const check = spawnSync(driver, ["check", nullableResultSource], { encoding: "utf8" });
     assert.equal(check.status, message === "" ? 0 : 1, `${kept}: ${check.stderr}`);
     assert.ok(check.stderr.includes(message === "" ? "" : `${nullableResultSource}${message}`), `${kept}: ${check.stderr}`);
   }
@@ -8422,7 +8409,7 @@ test("builds and caches a foreign-header project through the standalone native d
   const externalForeignCheck = spawnSync(
     driver,
     ["check", externalProject],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
+    { encoding: "utf8" },
   );
   assert.equal(
     externalForeignCheck.status,
@@ -8451,7 +8438,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["check", foreignProjectSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(cachedForeignCheck.status, 0, cachedForeignCheck.stderr);
@@ -8467,7 +8453,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["check", foreignProjectSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -8502,7 +8487,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["check", foreignProjectSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -8521,7 +8505,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["run", foreignProjectSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(firstForeignRun.status, 42, firstForeignRun.stderr);
@@ -8536,7 +8519,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["run", foreignProjectSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(cachedForeignRun.status, 42, cachedForeignRun.stderr);
@@ -8575,7 +8557,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["run", foreignProjectSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -8592,7 +8573,7 @@ test("builds and caches a foreign-header project through the standalone native d
   const firstForeignBuild = spawnSync(
     driver,
     ["build", foreignProject],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
+    { encoding: "utf8" },
   );
   assert.equal(firstForeignBuild.status, 0, firstForeignBuild.stderr);
   assert.match(firstForeignBuild.stdout, /build\/foreign-project/);
@@ -8604,7 +8585,7 @@ test("builds and caches a foreign-header project through the standalone native d
   const cachedForeignBuild = spawnSync(
     driver,
     ["build", foreignProject],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
+    { encoding: "utf8" },
   );
   assert.equal(cachedForeignBuild.status, 0, cachedForeignBuild.stderr);
   assert.match(
@@ -8620,7 +8601,7 @@ test("builds and caches a foreign-header project through the standalone native d
   const headerInvalidatedForeignBuild = spawnSync(
     driver,
     ["build", foreignProject],
-    { encoding: "utf8", env: foreignAdapterEnvironment },
+    { encoding: "utf8" },
   );
   assert.equal(
     headerInvalidatedForeignBuild.status,
@@ -8636,7 +8617,6 @@ test("builds and caches a foreign-header project through the standalone native d
     ["build", foreignProjectSource, foreignApplication],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(foreignBuild.status, 0, foreignBuild.stderr);
@@ -9928,7 +9908,7 @@ test("evicts from both header caches in runs that race", async () => {
 // Members of C enums with no typedef, such as Carbon's key codes, are typed
 // constants: each has the type Clang gives it.
 test("imports members of enums without a typedef through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "foreign-anonymous-enum-project");
   mkdirSync(project);
   writeFileSync(resolve(project, "anon.h"), [
@@ -9960,12 +9940,12 @@ test("imports members of enums without a typedef through the standalone native d
     "}",
     "",
   ].join("\n"));
-  const run = spawnSync(driver, ["run", source], { encoding: "utf8", env: foreignAdapterEnvironment });
+  const run = spawnSync(driver, ["run", source], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "42 43 7 2147483648 3 1 true\n");
   const local = resolve(project, "local.zs");
   writeFileSync(local, 'import native from "anon.h";\nfunction main(): i32 { return native.Z_LOCAL; }\n');
-  const localCheck = spawnSync(driver, ["check", local], { encoding: "utf8", env: foreignAdapterEnvironment });
+  const localCheck = spawnSync(driver, ["check", local], { encoding: "utf8" });
   assert.equal(localCheck.status, 1, localCheck.stderr);
   assert.ok(localCheck.stderr.includes(
     `${local}:2:38: error: native contract for "anon.h" has no checked value "Z_LOCAL"`,
@@ -9973,18 +9953,18 @@ test("imports members of enums without a typedef through the standalone native d
 }, 300_000);
 
 test("checks header-only, scalar-pointer, and union headers through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const headerOnlyProject = resolve(directory, "header-only-project");
   const callableMethodContext = spawnSync(driver, [
     "run",
     resolve(projectRoot, "tests/fixtures/self-host-callable-method-context/main.zs"),
-  ], { encoding: "utf8", env: foreignAdapterEnvironment });
+  ], { encoding: "utf8" });
   assert.equal(callableMethodContext.status, 0, callableMethodContext.stderr);
   assert.match(callableMethodContext.stdout, /compiled 2 Z modules/);
   const signatureOnly = spawnSync(driver, [
     "run",
     resolve(projectRoot, "tests/fixtures/self-host-signature-header/main.zs"),
-  ], { encoding: "utf8", env: foreignAdapterEnvironment });
+  ], { encoding: "utf8" });
   assert.equal(signatureOnly.status, 0, signatureOnly.stderr);
   assert.match(signatureOnly.stdout, /compiled 2 Z modules/);
   mkdirSync(headerOnlyProject);
@@ -10037,7 +10017,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["run", headerOnlySource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(firstHeaderOnlyRun.status, 0, firstHeaderOnlyRun.stderr);
@@ -10055,7 +10034,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["run", headerOnlySource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(cachedHeaderOnlyRun.status, 0, cachedHeaderOnlyRun.stderr);
@@ -10074,7 +10052,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["run", headerOnlySource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -10109,7 +10086,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["run", headerOnlySource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(
@@ -10156,7 +10132,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["run", scalarPointerSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(scalarPointerRun.status, 0, scalarPointerRun.stderr);
@@ -10198,7 +10173,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["check", scalarPointerSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(constScalarOutput.status, 1);
@@ -10218,7 +10192,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["check", scalarPointerSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(scalarCapabilityMismatch.status, 1);
@@ -10258,7 +10231,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["run", unionSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(unionRun.status, 0, unionRun.stderr);
@@ -10292,7 +10264,6 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     ["check", unionSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(consumingUnionMatch.status, 1);
@@ -10316,7 +10287,6 @@ function main(): i32 {
     ["check", unionSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(unionConstruction.status, 1);
@@ -10340,7 +10310,6 @@ function main(): i32 {
     ["check", unionSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(viewRecordConstruction.status, 1);
@@ -10375,7 +10344,6 @@ function main(): i32 {
     ["check", unionSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(invalidatedUnionView.status, 1);
@@ -10387,7 +10355,7 @@ function main(): i32 {
 }, 300_000);
 
 test("passes foreign records and borrowed resources through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const recordProject = resolve(directory, "foreign-record-project");
   mkdirSync(recordProject);
   const recordSource = resolve(recordProject, "main.zs");
@@ -10429,7 +10397,6 @@ test("passes foreign records and borrowed resources through the standalone nativ
     ["run", recordSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(recordRun.status, 31, recordRun.stderr);
@@ -10461,7 +10428,7 @@ test("passes foreign records and borrowed resources through the standalone nativ
     resolve(projectRoot, "tests/fixtures/field-hygiene.h"), "utf8",
   ));
   const fieldHygieneRun = spawnSync(driver, ["run", fieldHygieneSource], {
-    encoding: "utf8", env: foreignAdapterEnvironment,
+    encoding: "utf8",
   });
   assert.equal(fieldHygieneRun.status, 0, fieldHygieneRun.stderr);
   const emittedFieldHygiene = readFileSync(
@@ -10511,7 +10478,6 @@ test("passes foreign records and borrowed resources through the standalone nativ
     ["run", resourceSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(resourceRun.status, 124, resourceRun.stderr);
@@ -10550,7 +10516,6 @@ function main(): i32 {
     ["check", resourceSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedEscapeCheck.status, 1);
@@ -10579,7 +10544,6 @@ function main(): i32 {
     ["check", resourceSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedStorageCheck.status, 1);
@@ -10604,7 +10568,6 @@ function main(): i32 {
     ["check", resourceSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(resourceUseAfterMove.status, 1);
@@ -10644,7 +10607,6 @@ function main(): i32 {
     ["check", recordSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(unsupportedUnionCheck.status, 1);
@@ -10655,7 +10617,7 @@ function main(): i32 {
 }, 300_000);
 
 test("enforces owned foreign handle contracts through the standalone native driver", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const handleProject = resolve(directory, "foreign-handle-project");
   mkdirSync(handleProject);
   const handleSource = resolve(handleProject, "main.zs");
@@ -10686,7 +10648,6 @@ test("enforces owned foreign handle contracts through the standalone native driv
     ["run", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(handleRun.status, 0, handleRun.stderr);
@@ -10761,7 +10722,6 @@ test("enforces owned foreign handle contracts through the standalone native driv
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(unknownFixedParameter.status, 1);
@@ -10782,7 +10742,6 @@ test("enforces owned foreign handle contracts through the standalone native driv
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(mismatchedFixedCallbackParameter.status, 1);
@@ -10803,7 +10762,6 @@ test("enforces owned foreign handle contracts through the standalone native driv
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(scalarNullOnlyParameter.status, 1);
@@ -10825,7 +10783,6 @@ test("enforces owned foreign handle contracts through the standalone native driv
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(mismatchedTextView.status, 1);
@@ -10856,7 +10813,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(ownerMoveWithLiveChild.status, 1);
@@ -10886,7 +10842,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(invalidationWithLiveChild.status, 1);
@@ -10916,7 +10871,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(invalidationAfterViewScope.status, 0, invalidationAfterViewScope.stderr);
@@ -10940,7 +10894,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(invalidationWithLiveText.status, 1);
@@ -10966,7 +10919,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(handleUseAfterMove.status, 1);
@@ -10990,7 +10942,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedHandleReturn.status, 1);
@@ -11020,7 +10971,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedHandleStorage.status, 1);
@@ -11046,7 +10996,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedHandleCapture.status, 1);
@@ -11072,7 +11021,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedHandleConsume.status, 1);
@@ -11096,7 +11044,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedNullableLift.status, 1);
@@ -11118,7 +11065,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(invalidNullableLift.status, 1);
@@ -11152,7 +11098,6 @@ function main(): i32 {
     ["run", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(borrowedOnlyHandle.status, 0, borrowedOnlyHandle.stderr);
@@ -11193,7 +11138,6 @@ function main(): i32 {
     ["check", handleSource],
     {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     },
   );
   assert.equal(invalidHandleRelease.status, 1);
@@ -11833,9 +11777,9 @@ test("keeps the main executor running while main waits for an async call nativel
 
 test("hops `await` of main-only Objective-C and C calls to thread.main natively", () => {
   if (process.platform !== "darwin") return;
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const fixtures = resolve(projectRoot, "tests/fixtures");
-  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8", env: foreignAdapterEnvironment });
+  const native = (...args: string[]) => spawnSync(driver, args, { encoding: "utf8" });
 
   // Clang's `swift_attr("@UIActor")` and the `.zd` `@thread(main)` both mark
   // a C function or Objective-C method main-only; `await` runs it there.
@@ -12070,7 +12014,7 @@ test("names the C side of `@abi(c)` declarations and gives C-only functions an e
 }, 300_000);
 
 test("shares reference-counted handles natively", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "shared-handle-project");
   mkdirSync(project);
   const source = resolve(project, "main.zs");
@@ -12090,7 +12034,6 @@ test("shares reference-counted handles natively", () => {
   );
   const run = spawnSync(driver, ["run", source], {
     encoding: "utf8",
-    env: foreignAdapterEnvironment,
   });
   assert.equal(run.status, 0, run.stderr);
   // Reference counts after a sunk floating result, an adopted full one, and a
@@ -12127,7 +12070,6 @@ test("shares reference-counted handles natively", () => {
     writeFileSync(contractPath, contract);
     const check = spawnSync(driver, ["check", source], {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     });
     assert.equal(check.status, 1, check.stdout);
     assert.match(check.stderr, expected);
@@ -12135,7 +12077,7 @@ test("shares reference-counted handles natively", () => {
 }, 300_000);
 
 test("owns typedef handles with untyped releases and keyword-named native parameters natively", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "typedef-handle-project");
   mkdirSync(project);
   const source = resolve(project, "main.zs");
@@ -12155,7 +12097,6 @@ test("owns typedef handles with untyped releases and keyword-named native parame
   );
   const run = spawnSync(driver, ["run", source], {
     encoding: "utf8",
-    env: foreignAdapterEnvironment,
   });
   assert.equal(run.status, 0, run.stderr);
   // Every created handle is released: 3 texts through `const void *`, 2 buffers
@@ -12192,7 +12133,6 @@ test("owns typedef handles with untyped releases and keyword-named native parame
     writeFileSync(contractPath, contract);
     const check = spawnSync(driver, ["check", source], {
       encoding: "utf8",
-      env: foreignAdapterEnvironment,
     });
     assert.equal(check.status, 1, check.stdout);
     assert.match(check.stderr, expected);
@@ -12200,7 +12140,7 @@ test("owns typedef handles with untyped releases and keyword-named native parame
 }, 300_000);
 
 test("resolves header imports from the importing module, not the working directory, natively", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   // Clang looks up `-include` in its working directory before any -I path, so
   // these same-named headers beside the compiler's cwd used to win.
   const workingDirectory = resolve(directory, "module-relative-headers");
@@ -12222,16 +12162,15 @@ test("resolves header imports from the importing module, not the working directo
   const run = spawnSync(driver, ["run", "project/main.zs"], {
     cwd: workingDirectory,
     encoding: "utf8",
-    env: foreignAdapterEnvironment,
   });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.split("\n").at(-2), "module 7");
 }, 300_000);
 
 test("reads native handle addresses with usize.addressOf natively", () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const native = (command: string, file: string) => spawnSync(driver, [command, file], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   const printed = (stdout: string) => stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
   // A borrowed C handle, owned `.zd` hotkey handles (directly, through an `in`
@@ -12290,7 +12229,7 @@ test("reads native handle addresses with usize.addressOf natively", () => {
 }, 300_000);
 
 test("runs only the requested tests when one project runs several at once natively", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "parallel-tests");
   mkdirSync(project, { recursive: true });
   writeFileSync(resolve(project, "z.json"), JSON.stringify({ target: { name: "parallel-tests", entry: "one.test.zs" } }));
@@ -12304,7 +12243,7 @@ test("runs only the requested tests when one project runs several at once native
   // program another had just written and report its tests as passed.
   const runs = await Promise.all(["one", "two", "one", "two", "one", "two"].map((name) =>
     new Promise<{ name: string; status: number | null; output: string }>((done) => {
-      const child = spawn(driver, ["test", `${name}.test.zs`], { cwd: project, env: foreignAdapterEnvironment });
+      const child = spawn(driver, ["test", `${name}.test.zs`], { cwd: project });
       let output = "";
       child.stdout.on("data", (chunk) => { output += chunk; });
       child.stderr.on("data", (chunk) => { output += chunk; });
@@ -13522,7 +13461,7 @@ test("shows a function type's thread in front of it in native type names", () =>
 
 test("reads `@thread(main)` in declaration files in both compilers", () => {
   if (process.platform !== "darwin") return;
-  const { driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { driver } = standaloneDriver();
   const fixtures = resolve(projectRoot, "tests/fixtures");
   const directory = mkdtempSync("/tmp/z-declaration-thread-");
   try {
@@ -13532,7 +13471,7 @@ test("reads `@thread(main)` in declaration files in both compilers", () => {
     const affinity = readFileSync(resolve(fixtures, "executor-affinity.h.zd"), "utf8");
     const selector = readFileSync(resolve(fixtures, "objc-selector.h.zd"), "utf8");
     const nativeCheck = (input: string) => spawnSync(driver, ["check", input], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     // The attribute marks a type, an Objective-C method, and a C function main-only.
     const offMain: [string, string][] = [
@@ -13587,7 +13526,7 @@ test("reads `@thread(main)` in declaration files in both compilers", () => {
 // including a generic member instantiated from another module, and calls in
 // generic code, whose member is chosen once for every instance.
 test("checks and runs overloaded functions through the standalone native driver", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const program = resolve(directory, "overloading");
   const build = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-overloading/main.zs"), program], {
     encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
@@ -13876,7 +13815,7 @@ test("checks and runs overloaded functions through the standalone native driver"
   ]);
 
   // Hover and definition follow the member a call reached, or a value chose.
-  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  const server = startLanguageServer(driver);
   try {
     await server.request("initialize", { processId: null, capabilities: {} });
     server.notify("initialized", {});
@@ -13947,11 +13886,11 @@ test("checks and runs overloaded functions through the standalone native driver"
 // requirements, static methods as values, effects, thread attributes, and
 // owned arguments.
 test("checks and runs overloaded methods and constructors through the standalone native driver", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   const program = resolve(directory, "overloading-methods");
   const fixture = resolve(projectRoot, "tests/fixtures/native-overloading-methods/main.zs");
   const build = spawnSync(driver, ["build", fixture, program], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(build.status, 0, build.stderr);
   const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
@@ -14121,7 +14060,7 @@ test("checks and runs overloaded methods and constructors through the standalone
     const path = resolve(directory, `overloading-method-error-${label}.zs`);
     writeFileSync(path, `${source}\n`);
     const check = spawnSync(driver, ["check", path], {
-      encoding: "utf8", env: foreignAdapterEnvironment, timeout: 60_000, killSignal: "SIGKILL",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
     });
     assert.equal(check.status, 1, `${source}\n${check.stderr}`);
     for (const line of expected) {
@@ -14348,7 +14287,7 @@ function main(): i32 { return 0; }
 }, 300_000);
 
 // `z lsp` over stdio: requests resolve by id, notifications queue in order.
-function startLanguageServer(driver: string, environment: NodeJS.ProcessEnv) {
+function startLanguageServer(driver: string, environment: NodeJS.ProcessEnv = process.env) {
   const server = spawn(driver, ["lsp"], { env: environment, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   server.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
@@ -14416,7 +14355,7 @@ function lspPosition(text: string, needle: string, occurrence = 1, offset = 0) {
 }
 
 test("answers z lsp hover, definition, and diagnostics from the native check", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   rmSync(resolve(directory, "language-server"), { recursive: true, force: true });
   mkdirSync(resolve(directory, "language-server"), { recursive: true });
   // Canonical, as the server reports paths it was not given.
@@ -14472,11 +14411,11 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
   const stage0 = spawnSync(process.execPath, [cli, "check", shapesPath], { encoding: "utf8", timeout: 60_000 });
   assert.notEqual(stage0.status, 0, stage0.stdout);
   const native = spawnSync(driver, ["check", mainPath], {
-    encoding: "utf8", env: foreignAdapterEnvironment, timeout: 120_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(native.status, 0, native.stderr);
 
-  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  const server = startLanguageServer(driver);
   try {
     const initialized = await server.request("initialize", { processId: null, capabilities: {} });
     assert.equal(initialized.result.capabilities.hoverProvider, true);
@@ -14684,7 +14623,7 @@ test("notes where a used value moved through z check and z lsp", async () => {
 }, 300_000);
 
 test("checks a z.json package with native platforms through z lsp", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   rmSync(resolve(directory, "language-server-package"), { recursive: true, force: true });
   mkdirSync(resolve(directory, "language-server-package/src"), { recursive: true });
   const project = realpathSync(resolve(directory, "language-server-package"));
@@ -14715,7 +14654,7 @@ test("checks a z.json package with native platforms through z lsp", async () => 
   const contractPath = resolve(project, "src/clock.h.zd");
   const contract = 'declare module "clock.h" {\n  export function z_lsp_clock(): _;\n}\n';
   writeFileSync(contractPath, contract);
-  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  const server = startLanguageServer(driver);
   try {
     await server.request("initialize", { processId: null, capabilities: {} });
     // A `.zd` open alone, with no same-named module, is read by the package's check.
@@ -14745,7 +14684,7 @@ test("checks a z.json package with native platforms through z lsp", async () => 
 }, 300_000);
 
 test("hovers and goes to annotated locals and parameters through z lsp", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   rmSync(resolve(directory, "language-server-locals"), { recursive: true, force: true });
   mkdirSync(resolve(directory, "language-server-locals"), { recursive: true });
   const project = realpathSync(resolve(directory, "language-server-locals"));
@@ -14775,7 +14714,7 @@ test("hovers and goes to annotated locals and parameters through z lsp", async (
     "",
   ].join("\n");
   writeFileSync(mainPath, main);
-  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  const server = startLanguageServer(driver);
   try {
     await server.request("initialize", { processId: null, capabilities: {} });
     const uri = `file://${mainPath}`;
@@ -14811,7 +14750,7 @@ test("hovers and goes to annotated locals and parameters through z lsp", async (
 }, 300_000);
 
 test("hovers types from modules the file does not import by their declared names through z lsp", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   rmSync(resolve(directory, "language-server-hidden-types"), { recursive: true, force: true });
   mkdirSync(resolve(directory, "language-server-hidden-types"), { recursive: true });
   const project = realpathSync(resolve(directory, "language-server-hidden-types"));
@@ -14841,7 +14780,7 @@ test("hovers types from modules the file does not import by their declared names
     "",
   ].join("\n");
   writeFileSync(mainPath, main);
-  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  const server = startLanguageServer(driver);
   try {
     await server.request("initialize", { processId: null, capabilities: {} });
     const uri = `file://${mainPath}`;
@@ -14881,7 +14820,7 @@ function decodedTokens(text: string, data: number[], legend: { tokenTypes: strin
 }
 
 test("colors names from the native check through z lsp", async () => {
-  const { directory, driver, foreignAdapterEnvironment } = standaloneDriver();
+  const { directory, driver } = standaloneDriver();
   rmSync(resolve(directory, "language-server-tokens"), { recursive: true, force: true });
   mkdirSync(resolve(directory, "language-server-tokens"), { recursive: true });
   const project = realpathSync(resolve(directory, "language-server-tokens"));
@@ -14957,7 +14896,7 @@ test("colors names from the native check through z lsp", async () => {
   writeFileSync(mainPath, main);
   const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
   assert.notEqual(stage0.status, 0, stage0.stdout);
-  const server = startLanguageServer(driver, foreignAdapterEnvironment);
+  const server = startLanguageServer(driver);
   try {
     const initialized = await server.request("initialize", { processId: null, capabilities: {} });
     const legend = initialized.result.capabilities.semanticTokensProvider.legend;

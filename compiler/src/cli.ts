@@ -15,7 +15,7 @@ import {
   type NativeArtifact,
 } from "./compiler.ts";
 import { DiagnosticError, formatDiagnostic } from "./diagnostics.ts";
-import { writeForeignDeclarationArtifact } from "./foreign-adapter.ts";
+import { foreignDeclarationStream } from "./foreign-declaration-stream.ts";
 import { parseGenericType } from "./generic-types.ts";
 import { lex, type Token } from "./lexer.ts";
 import { loadSourceModuleBatch, type SourceModuleBatch } from "./modules.ts";
@@ -130,10 +130,9 @@ if (!command || !inputArgument || !["build", "check", "emit", "metadata", "run",
           "self-host-foreign requires a header specifier and output .zfdcl path",
         );
       }
-      writeForeignDeclarationArtifact(
-        inputPath,
-        trailingArguments[0],
+      writeFileSync(
         resolve(trailingArguments[1]),
+        foreignDeclarationStream(inputPath, trailingArguments[0]),
       );
     } else if (command === "test") {
       if (trailingArguments.length > 0) {
