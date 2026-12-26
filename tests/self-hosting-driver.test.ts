@@ -2595,6 +2595,27 @@ test("gives up a thrown or yielded value once natively", () => {
   }
 }, 300_000);
 
+test("replaces files that are open elsewhere natively", () => {
+  const { directory, driver } = standaloneDriver();
+  // The fixture works in the current directory and cleans up. CI also runs it
+  // on Windows, which refuses to replace a file while it is open.
+  const work = realpathSync(mkdtempSync(resolve(directory, "fs-replace-")));
+  const program = resolve(work, "fixture");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-fs-replace-busy.zs"), program], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const run = spawnSync(program, [], { cwd: work, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, [
+    "new file held: now first",
+    "old file held: now second",
+    "directory in the way: failed",
+    "source kept: second, cleanup: true",
+    "",
+  ].join("\n"));
+}, 300_000);
+
 test("lists and deletes files and directories natively", () => {
   const { directory, driver } = standaloneDriver();
   const strict = ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror"];

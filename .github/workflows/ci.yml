@@ -301,6 +301,16 @@ jobs:
           EXPECTED
           grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/fs.txt" | diff "$RUNNER_TEMP/fs-expected.txt" -
 
+          # Windows refuses to replace a file while something else has it open.
+          (cd tests/fixtures && timeout 60 "$z" run native-fs-replace-busy.zs | tr -d '\r' | tee "$RUNNER_TEMP/replace.txt")
+          cat > "$RUNNER_TEMP/replace-expected.txt" <<'EXPECTED'
+          new file held: now first
+          old file held: now second
+          directory in the way: failed
+          source kept: second, cleanup: true
+          EXPECTED
+          grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/replace.txt" | diff "$RUNNER_TEMP/replace-expected.txt" -
+
           cd examples/interop/c/z-export
           "$z" build .
           clang -std=c11 -Wall -Wextra -Werror -I build consumer.c -L build -lzmath -o build/consumer
