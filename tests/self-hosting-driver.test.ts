@@ -14338,6 +14338,50 @@ function main(): i32 { return 0; }
   assert.ok(check.stderr.includes(`${input}:2:1: error[Z0814]: a native subclass must be marked \`@thread(main)\``), check.stderr);
 }, 300_000);
 
+test("reads class properties and asks for a class method's call natively", () => {
+  if (process.platform !== "darwin") return;
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "class-members");
+  mkdirSync(project, { recursive: true });
+  const properties = resolve(project, "properties.zs");
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-objc-class-properties.zs"), properties);
+  const run = spawnSync(driver, ["run", properties], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(run.stdout.endsWith("true true\nfalse false false\n"), run.stdout);
+
+  const refused: [string, string, string?][] = [
+    ["show(AppKit.NSDate.date)", "8:22: error: AppKit.NSDate.date is a class method and has to be called",
+      "call it: AppKit.NSDate.date()"],
+    ["const now = AppKit.NSDate.date", "8:29: error: AppKit.NSDate.date is a class method and has to be called",
+      "call it: AppKit.NSDate.date()"],
+    ["show(AppKit.NSDate.dateWithTimeIntervalSinceNow)",
+      "8:22: error: AppKit.NSDate.dateWithTimeIntervalSinceNow is a class method and has to be called",
+      "call it: AppKit.NSDate.dateWithTimeIntervalSinceNow(...)"],
+    ["show(AppKit.NSDate.dat)", "8:22: error: type AppKit.NSDate has no class property dat"],
+    ["const text = Panel.description", "8:22: error: Panel.description is a class method and has to be called",
+      "call it: Panel.description()"],
+    ["const text = Panel.descriptoin", "8:22: error: type Panel has no class property descriptoin"],
+  ];
+  refused.forEach(([statement, message, help], index) => {
+    const input = resolve(project, `refused-${index}.zs`);
+    writeFileSync(input, `import AppKit from "AppKit/AppKit.h";
+@thread(main)
+class Panel extends AppKit.NSView {
+  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 10, 10)); }
+}
+function show(date: AppKit.NSDate): void {}
+@thread(main) function main(): i32 {
+  ${statement};
+  return 0;
+}
+`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, `${statement}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(`${input}:${message}`), `${statement}: ${check.stderr}`);
+    if (help) assert.ok(check.stderr.includes(`help: ${help}\n`), `${statement}: ${check.stderr}`);
+  });
+}, 300_000);
+
 // `z lsp` over stdio: requests resolve by id, notifications queue in order.
 function startLanguageServer(driver: string, environment: NodeJS.ProcessEnv = process.env) {
   const server = spawn(driver, ["lsp"], { env: environment, stdio: ["pipe", "pipe", "pipe"] });
