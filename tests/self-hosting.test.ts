@@ -9985,6 +9985,8 @@ test("bootstraps a fixed-point native z executable for local use", () => {
       objcEmission,
       /typedef struct Z_ObjCOwned \{\s+__unsafe_unretained id value;/,
     );
+    // Clang would add its own claim and release around a named call's result.
+    assert.doesNotMatch(objcEmission, /\bobjc_(?:retain|release)\(/);
     assert.match(
       objcEmission,
       /\.payload = \{ \.success = z_stage1_objc_owned\(\[NativeOwner sharedOwner\]\)/,

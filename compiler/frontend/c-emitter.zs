@@ -33435,12 +33435,15 @@ function programUsesAsyncThreadAwait(
   return false;
 }
 
+// Bridge casts move the count in and out of the storage: ARC gives the result
+// of a runtime function called by name, such as objc_retain, its own claim and
+// release, which can free the object.
 function appendObjCOwnedStorageRuntime(inout output: TextBuffer): void {
-  output.append("extern id objc_retain(id value);\nextern void objc_release(id value);\nextern void objc_storeStrong(id __strong *location, id value);\n\n");
+  output.append("extern void objc_storeStrong(id __strong *location, id value);\n\n");
   output.append("typedef struct Z_ObjCOwned {\n  __unsafe_unretained id value;\n} Z_ObjCOwned;\n\n");
-  output.append("static inline __attribute__((unused)) Z_ObjCOwned z_stage1_objc_owned(id value) {\n  return (Z_ObjCOwned){ .value = objc_retain(value) };\n}\n\n");
+  output.append("static inline __attribute__((unused)) Z_ObjCOwned z_stage1_objc_owned(id value) {\n  return (Z_ObjCOwned){ .value = (__bridge id)(__bridge_retained void *)value };\n}\n\n");
   output.append("static inline __attribute__((unused)) id z_stage1_objc_borrow(const Z_ObjCOwned *value) {\n  return value == NULL ? nil : value->value;\n}\n\n");
-  output.append("static inline __attribute__((unused)) id z_stage1_objc_take(Z_ObjCOwned *value) {\n  if (value == NULL || value->value == nil) return nil;\n  id result = value->value;\n  objc_release(value->value);\n  value->value = nil;\n  return result;\n}\n\n");
+  output.append("static inline __attribute__((unused)) id z_stage1_objc_take(Z_ObjCOwned *value) {\n  if (value == NULL || value->value == nil) return nil;\n  void *owned = (__bridge void *)value->value;\n  value->value = nil;\n  return (__bridge_transfer id)owned;\n}\n\n");
   output.append("static inline __attribute__((unused)) void z_stage1_objc_store_strong(void *destination, id value) {\n  if (destination == NULL) abort();\n  objc_storeStrong((id __strong *)destination, value);\n}\n\n");
   output.append("static inline __attribute__((unused)) Z_ObjCOwned z_stage1_objc_owned_copy(Z_ObjCOwned value) {\n  return z_stage1_objc_owned(value.value);\n}\n\n");
   output.append("static inline __attribute__((unused)) void z_stage1_objc_owned_deinit(Z_ObjCOwned *value) {\n  (void)z_stage1_objc_take(value);\n}\n\n");
