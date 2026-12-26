@@ -4967,7 +4967,9 @@ behind `Mutex<T>` or an executor contract.
 one atomic same-filesystem directory-entry replacement. On success the source
 path disappears and an existing destination names the source contents. It
 throws a typed `String` OS failure rather than silently copying across
-filesystems. Atomic replacement prevents a partial-file observer; callers that
+filesystems. On Windows, where a virus scanner or another program can hold a
+file open for a moment, the native compiler retries a refused replacement for
+about a second before it throws. Atomic replacement prevents a partial-file observer; callers that
 need persistence across abrupt power loss still require a future explicit
 durability/synchronization API.
 
