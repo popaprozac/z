@@ -144,17 +144,17 @@ parameters and fields, maps supplied by the compiler library for symbol lookup,
 and owned `String` values for source/native names. No part requires executing
 TypeScript objects or embedding a Clang node in semantic analysis.
 
-The eventual self-hosted compiler may invoke a small toolchain adapter process
-or stable C API to obtain `ForeignModuleDeclarations`. The Z compiler then owns
-contract normalization and receives the same normalized FIIR regardless of
-whether declarations came from Clang, a Swift interface reader, package
-metadata, or a versioned cache. No Clang node, TypeScript object identity, or
-API-note JSON shape crosses into the type checker.
+The native compiler runs `clang` and reads its output to obtain
+`ForeignModuleDeclarations`. It then owns contract normalization and receives
+the same normalized FIIR regardless of whether declarations came from Clang, a
+Swift interface reader, package metadata, or a versioned cache. No Clang node,
+TypeScript object identity, or API-note JSON shape crosses into the type
+checker.
 
 That gives self-hosting a concrete seam:
 
 ```text
-toolchain adapter process/C API
+clang
     -> raw declaration stream
 Z-owned metadata readers
     -> ownership/nullability/callback facts
@@ -163,8 +163,8 @@ Z-owned normalizer
 Z sema and native backends
 ```
 
-The first adapter seam is now executable. The real Clang header producer can
-frame functions, scalar typedefs, nominal enum types, typed native constants,
+That seam is a file format. The Clang header reader can frame functions,
+scalar typedefs, nominal enum types, typed native constants,
 record layouts/fields, and the first Objective-C declaration graph as a
 versioned `ZFDCL` raw-declaration stream. Version 19 carries scalar
 alias/underlying identity, enum identity/underlying type and flag-enum status,
@@ -203,11 +203,10 @@ equivalence within the same producer contract. AppKit `NSRect` can therefore
 flow into WebKit `CGRect`, while unrelated records that only share a layout do
 not become interchangeable.
 
-The same producer/decoder seam is now exposed across standalone processes.
-Stage 0's internal command and the `z-foreign-adapter` executable share one
-header-addressed producer. The native driver has its own, in
-[`c-reader.zs`](../compiler/driver/c-reader.zs), which writes the same
-artifact; the rest of this section describes the driver. It finds the adjacent
+The native driver's reader is
+[`c-reader.zs`](../compiler/driver/c-reader.zs). Stage 0 has its own, whose
+`self-host-foreign` command writes the same stream, and the tests compare the
+two. The rest of this section describes the driver. It finds the adjacent
 `.zd`, reads the header with `clang` or an artifact it kept from the project's
 `.z-cache/foreign` or a machine-wide cache, and performs contract normalization
 itself. `clang` gets the include directories, preprocessor definitions, and

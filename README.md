@@ -41,8 +41,8 @@ Self-hosting is underway. TypeScript remains the bootstrap seed and production
 CLI, but the standalone Z driver can already discover, compile, and rebuild its
 own 39-module source graph to byte-identical C without Bun in the recursive
 compilation path. `bun run bootstrap` turns that fixed-point proof into a local
-native executable named `z` and packages its foreign-metadata adapter beside
-it, together with source-backed standard-library modules such as `std/json`.
+native executable named `z` with source-backed standard-library modules such as
+`std/json` beside it.
 The native compiler currently accepts the deliberately constrained Z
 subset used by its frontend and demonstrated native applications; Stage 0
 remains authoritative for the complete language. A versioned trusted bootstrap
@@ -235,11 +235,11 @@ interop, Objective-C, Swift, self-hosting, and async tiers. See
 The `.test.zs` suffix shown above is an optional organization convention; tests
 are ordinary top-level declarations and may live beside the source they cover.
 
-`bun run bootstrap` additionally produces `.z-cache/bootstrap/z` and an
-adjacent standalone foreign-metadata adapter. That native toolchain runs its
-supported `check`, `test`, `emit`, `build`, and cached `run` paths without Bun on
-`PATH`; Bun remains the trusted local seed and powers the development language
-server until versioned native toolchain artifacts are distributed.
+`bun run bootstrap` additionally produces `.z-cache/bootstrap/z`. That native
+toolchain runs its supported `check`, `test`, `emit`, `build`, and cached `run`
+paths without Bun on `PATH`; Bun remains the trusted local seed and powers the
+development language server until versioned native toolchain artifacts are
+distributed.
 
 Install the development editor extension for VS Code and Cursor:
 

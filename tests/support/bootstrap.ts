@@ -31,7 +31,7 @@ import {
 } from "../../compiler/src/foreign-api-notes.ts";
 import { normalizeForeignContracts } from "../../compiler/src/foreign-contracts.ts";
 import { encodeForeignFunctionDeclarationStream } from "../../compiler/src/foreign-declaration-protocol.ts";
-import { writeForeignDeclarationArtifact } from "../../compiler/src/foreign-adapter.ts";
+import { foreignDeclarationStream } from "../../compiler/src/foreign-declaration-stream.ts";
 import { resolveForeignFunctionDeclarationStreams } from "../../compiler/src/foreign.ts";
 import { buildStage0ModuleGraph } from "../../compiler/src/native-semantic-parity.ts";
 import { NativeFrontendDiagnosticError } from "../../compiler/src/native-frontend-diagnostics.ts";
@@ -120,7 +120,7 @@ export {
   test,
   utimesSync,
   writeFileSync,
-  writeForeignDeclarationArtifact,
+  foreignDeclarationStream,
 };
 
 const projectRoot = resolve(dirnameFromImportMeta(), "../..");
@@ -195,11 +195,11 @@ function test(
 // its recorded inputs match this checkout: a test that needs a native driver
 // built from these sources can copy it instead of building one. `c` is its C,
 // byte for byte what Stage 0 emits for compiler/driver/main.zs.
-function currentBootstrap(): { z: string; c: string; adapter: string } | undefined {
+function currentBootstrap(): { z: string; c: string } | undefined {
   const directory = resolve(projectRoot, ".z-cache/bootstrap");
-  const found = { z: resolve(directory, "z"), c: resolve(directory, "z.c"), adapter: resolve(directory, "z-foreign-adapter") };
+  const found = { z: resolve(directory, "z"), c: resolve(directory, "z.c") };
   const inputs = resolve(directory, "z.inputs");
-  if (![found.z, found.c, found.adapter, inputs].every((path) => existsSync(path))) return undefined;
+  if (![found.z, found.c, inputs].every((path) => existsSync(path))) return undefined;
   return readFileSync(inputs, "utf8").trim() === bootstrapInputDigest(projectRoot) ? found : undefined;
 }
 

@@ -207,7 +207,7 @@ driver-generated C must match the seed-generated C byte for byte, and the
 second-generation executable must compile an independent multi-module project.
 The same integration builds a temporary static C library and links it through
 native `z.json` settings. `bun run bootstrap` packages the resulting native
-`z`, its inspectable generated C, and the standalone foreign adapter together.
+`z`, its inspectable generated C, and the standard library together.
 This is a recursive compiler fixed point; signing, versioning, and distributing
 trusted platform artifacts and replacing the broader production CLI are
 separate release steps.

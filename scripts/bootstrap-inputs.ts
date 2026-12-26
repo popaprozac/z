@@ -2,11 +2,10 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-// A digest of everything a bootstrapped z is built from: Stage 0 (the seed and
-// the packaged foreign adapter), the native compiler, the standard library
-// beside it, this bootstrap, and the Bun that runs and packages Stage 0. The
-// bootstrap records it beside z, so a reader can tell that z was built from
-// the checkout as it is now.
+// A digest of everything a bootstrapped z is built from: Stage 0, which emits
+// the seed, the native compiler, the standard library beside it, this
+// bootstrap, and the Bun that runs Stage 0. The bootstrap records it beside z,
+// so a reader can tell that z was built from the checkout as it is now.
 export function bootstrapInputDigest(projectRoot: string): string {
   const hash = createHash("sha256");
   hash.update(`bun ${Bun.version}\0`);
