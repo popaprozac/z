@@ -784,9 +784,10 @@ const { path: localPath } = record;
 A cleanup-free struct may be destructured directly. Destructuring a named
 cleanup-bearing struct requires `copy record` to preserve the source or
 `move record` to consume it. Selected fields become independent bindings and
-unselected owned fields are destroyed. Private fields are accessible only from
-the declaring type. The current tier rejects custom-`deinit` or foreign RAII
-struct storage, and nested, object-rest, default, and parameter patterns.
+unselected owned fields are destroyed. A pattern names each field once, and
+private fields are accessible only from the declaring type. The current tier
+rejects custom-`deinit` or foreign RAII struct storage, and nested, object-rest,
+default, and parameter patterns.
 The fixed-point native compiler implements the same rule for recursively
 copyable Z-owned fields, including `String`, `Array<T>`, structs, and enums. It
 evaluates the source once, clears every transferred slot, and destroys the
@@ -4805,7 +4806,8 @@ const text = output.finish();
 checked half-open byte range and requires both offsets to be UTF-8 boundaries;
 `appendAscii` accepts only the ASCII range. `appendCodePoint` accepts a checked
 Unicode scalar value, rejects surrogate and out-of-range values, and encodes it
-as UTF-8. The explicit import keeps this specialized construction API out of
+as UTF-8. `byteLength` and `isEmpty` read what it holds so far. The explicit
+import keeps this specialized construction API out of
 the language prelude.
 
 ## JSON values

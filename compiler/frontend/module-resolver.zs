@@ -265,6 +265,7 @@ import {
   matchError,
   requireObjectDestructureCleanup,
   requireVisibleField,
+  requireVisibleFieldAt,
 } from "./semantic-pattern-validation.zs";
 import {
   binaryOperatorType,
@@ -397,6 +398,7 @@ import {
   FieldDeclaration,
   FunctionDeclaration,
   nativeCSpelling,
+  ObjectBinding,
   Parameter,
   ParameterMode,
   ReceiverMode,
@@ -497,6 +499,106 @@ function typeIsAggregate(
       || modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.classSymbol;
     none => false;
   };
+}
+
+// Whether every member a value of `typeName` has is known here, so that naming
+// another is an error. A type from a header may have more than its contract
+// shows, or no contract at all: the Stage 0 CLI runs this frontend without
+// them. What a type parameter has is up to its argument. What a generic type or
+// an array holds does not matter.
+function membersAreKnown(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in typeName: String
+): boolean {
+  if (typeName.byteLength == 0) return false;
+  match (fixedArrayShape(typeName)) {
+    some(_) => return true;
+    none => {}
+  }
+  match (nativeFunctionSignature(typeName)) {
+    some(_) => return true;
+    none => {}
+  }
+  const base = match (genericTypeShape(typeName)) {
+    some(generic) => copy generic.base;
+    none => copy typeName;
+  };
+  if (typeMentionsActiveTypeParameter(bindings, base)) return false;
+  // A C++ namespace can be imported by name: `desktop.Lease`.
+  const root = qualifiedTypeBase(base);
+  if (isStandardImport(module, root)) return true;
+  if (isUnresolvedExternalType(modules, moduleIndex, base) || isUnresolvedExternalType(modules, moduleIndex, root)) {
+    return false;
+  }
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader.byteLength == 0;
+    none => true;
+  };
+}
+
+// The built-in type `typeName` is an alias of, with that type's members, or
+// `typeName` itself. `?.` reads what an Option holds, so that counts too.
+function builtinTypeName(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): String {
+  if (stringStartsWith(typeName, "view ")) {
+    const target = typeName.copyBytes(5, typeName.byteLength);
+    const actual = builtinTypeName(modules, moduleIndex, target);
+    return `view ${actual}`;
+  }
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  match (genericTypeShape(actual)) {
+    some(option) => if (option.base == "Option" && option.arguments.length == 1) {
+      const payload = builtinTypeName(modules, moduleIndex, option.arguments[0]);
+      return `Option<${payload}>`;
+    }
+    none => {}
+  }
+  if (actual == typeName) return actual;
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(_) => copy typeName;
+    none => actual;
+  };
+}
+
+function shownTypeName(in typeName: String): String {
+  const signature = nativeFunctionDisplayType(typeName);
+  return signature.byteLength > 0 ? copy signature : copy typeName;
+}
+
+// The type of the field that the entry at `position` of an object pattern
+// takes from a `sourceType`, empty when `sourceType` has no such field.
+function patternFieldType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in entries: Array<ObjectBinding>,
+  position: usize,
+  in sourceType: String
+): String throws ModuleResolveError {
+  let earlier: usize = 0;
+  while (earlier < position) {
+    if (entries[earlier].fieldName == entries[position].fieldName) {
+      throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+        `object pattern repeats field "${entries[position].fieldName}"`,
+        entries[position].fieldLine, entries[position].fieldColumn, entries[position].fieldName.byteLength);
+    }
+    earlier = earlier + 1;
+  }
+  match (aggregateFieldShape(modules, moduleIndex, sourceType, entries[position].fieldName)) {
+    some(field) => {
+      try requireVisibleFieldAt(module, modules, moduleIndex, bindings, field,
+        entries[position].fieldLine, entries[position].fieldColumn);
+      return copy field.typeName;
+    }
+    none => return "";
+  }
 }
 
 function aggregateClassAliasFieldBindingName(
@@ -2405,6 +2507,19 @@ function importedStandardType(
         binding.localName == localName
         && binding.importedName == importedName
       ) return true;
+    }
+  }
+  return false;
+}
+
+// Whether `root` is what this module calls a standard module, or a type it
+// imports from one under its own name: `objc`, `Map`.
+function isStandardImport(in module: ParsedModule, in root: String): boolean {
+  for (const declaration of module.program.imports) {
+    if (!stringStartsWith(declaration.header, "std/")) continue;
+    if (!declaration.selective && declaration.moduleName == root) return true;
+    for (const binding of declaration.bindings) {
+      if (binding.localName == root && binding.importedName == root) return true;
     }
   }
   return false;
@@ -12253,7 +12368,7 @@ function inferExpressionNodeKind(
       }
     }
     try requireNamespaceValueRead(module, modules, moduleIndex, tree, index, bindings);
-    const receiverType = try inferExpressionNodeType(
+    let receiverType = try inferExpressionNodeType(
       module,
       modules,
       moduleIndex,
@@ -12264,6 +12379,7 @@ function inferExpressionNodeKind(
       inout evidence
     );
     try requireSettledExpressionType(module, tree, children[0], receiverType);
+    receiverType = builtinTypeName(modules, moduleIndex, receiverType);
     if (!node.optionalAccess) try requireNonnullableMemberReceiver(module, modules, moduleIndex, tree, children[0], receiverType);
     recordExpressionResolution(
       modules,
@@ -12438,7 +12554,8 @@ function inferExpressionNodeKind(
       recordExpressionResolution(modules, moduleIndex, tree, index, lengthType, inout evidence);
       return lengthType;
     }
-    if (receiverValueType == "String" && (memberName == "byteLength" || memberName == "isEmpty")) {
+    if ((receiverValueType == "String" || receiverValueType == "TextBuffer")
+      && (memberName == "byteLength" || memberName == "isEmpty")) {
       const propertyValueType = memberName == "byteLength" ? "usize" : "boolean";
       const propertyType = memberAccessType(tree, index, propertyValueType, inout evidence);
       recordExpressionResolution(modules, moduleIndex, tree, index, propertyType, inout evidence);
@@ -12677,11 +12794,13 @@ function inferExpressionNodeKind(
     }
     if (hasKnownAggregate(modules, moduleIndex, receiverValueType)
       || typeIsNativeObjCReference(modules, moduleIndex, receiverValueType)
-      || typeIsZTrait(modules, moduleIndex, receiverValueType)) {
+      || typeIsZTrait(modules, moduleIndex, receiverValueType)
+      || membersAreKnown(module, modules, moduleIndex, bindings, receiverValueType)) {
+      const shownType = shownTypeName(receiverValueType);
       throw resolutionError(
         ModuleResolveErrorKind.unknownMember,
         module.path,
-        `type ${receiverValueType} has no field ${memberName}`,
+        `type ${shownType} has no field ${memberName}`,
         node.line,
         node.column
       );
@@ -16081,6 +16200,7 @@ function inferExpressionNodeKind(
         inout evidence
       );
       try requireSettledExpressionType(module, tree, receiverIndex, ownerType);
+      ownerType = builtinTypeName(modules, moduleIndex, ownerType);
       if (!optionalMethodCall) try requireNonnullableMemberReceiver(module, modules, moduleIndex, tree, receiverIndex, ownerType);
       recordExpressionResolution(
         modules,
@@ -16547,6 +16667,24 @@ function inferExpressionNodeKind(
             tree.nodes[calleeIndex].line,
             tree.nodes[calleeIndex].column
           );
+        }
+        match (genericTypeShape(ownerType)) {
+          some(task) => if (task.base == "Task" && methodName == "cancel") {
+            const argumentNodes = callArgumentNodes(children);
+            if (argumentNodes.length != 0) throw resolutionError(
+              ModuleResolveErrorKind.typeMismatch, module.path, "Task.cancel expects no arguments", node.line, node.column
+            );
+            // It joins the task, so the handle is used up, as by await.
+            try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType, false,
+              inout bindings);
+            return "Task<void>";
+          }
+          none => {}
+        }
+        if (methodName == "add" && importedStandardType(module, ownerType, "std/hash", "Hasher")) {
+          try inferUnclassifiedCallArguments(module, modules, moduleIndex, arena, tree, children,
+            inout bindings, inout evidence);
+          return "void";
         }
         if (
           ownerType == "TaskControl"
@@ -18207,41 +18345,8 @@ function inferExpressionNodeKind(
                 tree.nodes[calleeIndex].column
               );
             }
-            // So does every other value the checker knows in full: an
-            // Option, a Result, a Z enum, a number, a boolean, void, a fixed
-            // array, a function value. Any other receiver is left to the
-            // lowering: a foreign type's members may be absent here (the
-            // Stage 0 CLI runs this frontend without foreign contracts).
-            let closedSurface = isNumericTypeName(ownerType) || ownerType == "boolean" || ownerType == "void";
-            match (genericTypeShape(ownerType)) {
-              some(shape) => {
-                if (shape.base == "Option" || shape.base == "Result") closedSurface = true;
-                // objc.Adapter<P> only carries a protocol object to native
-                // code; its protocol methods are not callable from Z.
-                if (qualifiedTypeMember(shape.base) == "Adapter" && shape.arguments.length == 1) closedSurface = true;
-              }
-              none => {}
-            }
-            match (fixedArrayShape(ownerType)) {
-              some(_) => closedSurface = true;
-              none => {}
-            }
-            match (nativeFunctionSignature(ownerType)) {
-              some(_) => closedSurface = true;
-              none => {}
-            }
-            match (inferredTypeSymbolLocation(modules, moduleIndex, ownerType)) {
-              some(location) => {
-                if (
-                  modules[location.moduleIndex].symbols[location.symbolIndex].kind == ModuleSymbolKind.enumSymbol
-                  && modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader.byteLength == 0
-                ) closedSurface = true;
-              }
-              none => {}
-            }
-            if (!staticMethod && closedSurface) {
-              let shownType = nativeFunctionDisplayType(ownerType);
-              if (shownType.byteLength == 0) shownType = copy ownerType;
+            if (!staticMethod && membersAreKnown(module, modules, moduleIndex, bindings, ownerType)) {
+              const shownType = shownTypeName(ownerType);
               throw resolutionError(
                 ModuleResolveErrorKind.unknownMember,
                 module.path,
@@ -19203,11 +19308,21 @@ function checkStatement(
       }
       return true;
     }
+    let entry: usize = 0;
     for (const binding of arena.nodes[index].objectBindings) {
-      let fieldType = "";
-      match (aggregateFieldShape(modules, moduleIndex, sourceType, binding.fieldName)) {
-        some(field) => fieldType = field.typeName.copyBytes(0, field.typeName.byteLength);
-        none => {}
+      const fieldType = try patternFieldType(module, modules, moduleIndex, bindings,
+        arena.nodes[index].objectBindings, entry, sourceType);
+      entry = entry + 1;
+      if (fieldType.byteLength == 0 && membersAreKnown(module, modules, moduleIndex, bindings, sourceType)) {
+        const shownType = shownTypeName(sourceType);
+        if (!typeIsAggregate(module, modules, moduleIndex, sourceType)) {
+          throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+            `object destructuring requires a struct or class, found ${shownType}`,
+            arena.nodes[index].line, arena.nodes[index].column, 1);
+        }
+        throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0220", module.path,
+          `${shownType} has no field "${binding.fieldName}"`,
+          binding.fieldLine, binding.fieldColumn, binding.fieldName.byteLength);
       }
       const bindingOffset = binding.bindingOffset;
       const bindingLine = binding.bindingLine;
@@ -20402,8 +20517,12 @@ function checkLoopHeader(
       );
     }
   }
+  let entry: usize = 0;
   for (const binding of arena.nodes[index].objectBindings) {
-    const fieldType = iterationObjectFieldType(
+    const elementField = try patternFieldType(module, modules, moduleIndex, bindings,
+      arena.nodes[index].objectBindings, entry, elementType);
+    entry = entry + 1;
+    const fieldType = elementField.byteLength > 0 ? copy elementField : iterationObjectFieldType(
       modules,
       moduleIndex,
       iterableType,
