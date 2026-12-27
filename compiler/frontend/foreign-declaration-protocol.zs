@@ -649,7 +649,7 @@ function appendType(
     throw "foreign declaration stream contains an out-of-order type";
   }
   const kind = try readText(inout cursor);
-  if (kind != "enum" && kind != "record" && kind != "scalar" && kind != "value") {
+  if (kind != "enum" && kind != "record" && kind != "scalar" && kind != "value" && kind != "interface") {
     throw "foreign declaration stream contains an unsupported named type";
   }
   const exportName = try readText(inout cursor);
@@ -685,7 +685,7 @@ function appendType(
       && layout != "struct"
       && layout != "union"
     )
-    || (kind != "value" && valueFacts)
+    || (kind != "value" && kind != "interface" && valueFacts)
   ) {
     throw "foreign declaration stream contains invalid named-type details";
   }
@@ -764,7 +764,7 @@ function appendCxxMember(
   const memberIndex = try readHexUsize(inout cursor);
   if (
     typeIndex + 1 != module.types.length
-    || module.types[typeIndex].kind != "value"
+    || (module.types[typeIndex].kind != "value" && module.types[typeIndex].kind != "interface")
     || memberIndex >= module.types[typeIndex].memberCount
     || module.types[typeIndex].memberStart + memberIndex != module.cxxMembers.length
   ) {

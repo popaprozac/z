@@ -311,6 +311,13 @@ jobs:
           EXPECTED
           grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/replace.txt" | diff "$RUNNER_TEMP/replace-expected.txt" -
 
+          # Windows' own COM objects, through its C headers.
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd tests/fixtures/native-com-windows && timeout 60 "$z" run . | tr -d '\r' | tee "$RUNNER_TEMP/com.txt")
+            printf '!first, !café 😀 4 1 true\nrunning true stream false\nno prefix -2147221010\n' > "$RUNNER_TEMP/com-expected.txt"
+            grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/com.txt" | diff "$RUNNER_TEMP/com-expected.txt" -
+          fi
+
           cd examples/interop/c/z-export
           "$z" build .
           clang -std=c11 -Wall -Wextra -Werror -I build consumer.c -L build -lzmath -o build/consumer

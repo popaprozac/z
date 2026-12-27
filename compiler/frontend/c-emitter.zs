@@ -46,7 +46,10 @@ import {
   ModuleObjCSubclassEntry,
   ModuleObjCSubclassPlan,
   ModuleSemanticEvidence,
+  comRelease,
+  followsComRules,
 } from "./semantic-model.zs";
+import { appendComFunction, appendComLifecycle, appendComQuery, appendComText, comCallsUseText } from "./com-emitter.zs";
 import { stringStartsWith } from "./semantic-type-shapes.zs";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from "./channel-shapes.zs";
@@ -5829,11 +5832,28 @@ function appendTraitNarrowedMove(
   output.append(").vtable = NULL; _z_narrowed; })");
 }
 
+// A COM object that `instanceof` narrowed moves as the interface it gave.
+function appendQueryTake(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): void {
+  const read = view declaration.expressions[index];
+  output.append(`Z_${read.handleNarrowedType}_take(&${read.querySlot}, (${read.handleNarrowedType})(`);
+  appendAsyncFrameBindingName(inout output, declaration, read.value);
+  output.append("))");
+}
+
 function appendExpression(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   index: usize
 ): void throws String {
+  if (declaration.expressions[index].querySlot.byteLength > 0
+    && declaration.expressions[index].kind != LoweredExpressionKind.handleInstanceOf) {
+    output.append(declaration.expressions[index].querySlot);
+    return;
+  }
   if (declaration.expressions[index].kind == LoweredExpressionKind.traitValue) {
     try appendTraitValue(inout output, declaration, index);
     return;
@@ -5843,9 +5863,13 @@ function appendExpression(
     || declaration.expressions[index].kind == LoweredExpressionKind.handleCheck) {
     const handle = view declaration.expressions[index];
     if (handle.children.length != 1) throw "native C emission received a malformed handle conversion";
-    if (handle.kind == LoweredExpressionKind.handleInstanceOf) output.append(`Z_${handle.value}_is`);
-    if (handle.kind == LoweredExpressionKind.handleCheck) output.append(`Z_${handle.value}_check`);
-    output.append(`((${handle.value})(`);
+    if (handle.querySlot.byteLength > 0) output.append(`Z_${handle.value}_query(&${handle.querySlot}, `);
+    else {
+      if (handle.kind == LoweredExpressionKind.handleInstanceOf) output.append(`Z_${handle.value}_is`);
+      if (handle.kind == LoweredExpressionKind.handleCheck) output.append(`Z_${handle.value}_check`);
+      output.append("(");
+    }
+    output.append(`(${handle.value})(`);
     try appendExpression(inout output, declaration, handle.children[0]);
     output.append(")");
     if (handle.kind == LoweredExpressionKind.handleCheck) {
@@ -7144,12 +7168,15 @@ function appendExpression(
     const cppMove = labelsContain(declaration.expressions[index].labels, "cpp-move");
     const leavesTrait = declaration.expressions[operand].kind == LoweredExpressionKind.localValue
       && declaration.expressions[operand].traitNarrowedImplementor.byteLength > 0;
+    const leavesQuery = declaration.expressions[operand].kind == LoweredExpressionKind.localValue
+      && declaration.expressions[operand].querySlot.byteLength > 0;
     if (declaration.expressions[index].value.byteLength > 0) {
       output.append("(");
       output.append(declaration.expressions[index].value);
       output.append(" = false, ");
       if (cppMove) output.append("std::move(");
       if (leavesTrait) appendTraitNarrowedMove(inout output, declaration, operand);
+      else if (leavesQuery) appendQueryTake(inout output, declaration, operand);
       else try appendExpression(inout output, declaration, operand);
       if (cppMove) output.append(")");
       output.append(")");
@@ -7157,6 +7184,7 @@ function appendExpression(
     }
     if (cppMove) output.append("std::move(");
     if (leavesTrait) appendTraitNarrowedMove(inout output, declaration, operand);
+    else if (leavesQuery) appendQueryTake(inout output, declaration, operand);
     else try appendExpression(inout output, declaration, operand);
     if (cppMove) output.append(")");
     return;
@@ -10347,6 +10375,32 @@ function appendEnumMatchArmStart(
 }
 
 function appendStatement(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize,
+  depth: usize
+): void throws String {
+  if (declaration.statements[index].querySlots.length == 0) {
+    try appendStatementItself(inout output, declaration, index, depth);
+    return;
+  }
+  const ends = declaration.statements[index].querySlotsEnd;
+  if (ends) {
+    appendIndent(inout output, depth);
+    output.append("{\n");
+  }
+  for (const slot of declaration.statements[index].querySlots) {
+    appendIndent(inout output, depth);
+    output.append(`${slot.type} ${slot.name} __attribute__((cleanup(Z_${slot.type}_drop))) = NULL;\n`);
+  }
+  try appendStatementItself(inout output, declaration, index, depth);
+  if (ends) {
+    appendIndent(inout output, depth);
+    output.append("}\n");
+  }
+}
+
+function appendStatementItself(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   index: usize,
@@ -34415,9 +34469,16 @@ function emitLoweredC(
     output.append(";\n");
   }
   if (program.foreignResources.length > 0) output.append("\n");
+  for (const resource of program.foreignResources) {
+    if (resource.releaseName != comRelease) continue;
+    appendComLifecycle(inout output);
+    break;
+  }
   // Callback adapters, which come with the types, ask too.
   for (const resource of program.foreignResources) {
-    if (resource.testExpression.byteLength > 0) {
+    if (resource.testExpression.byteLength > 0 && resource.releaseName == comRelease) {
+      appendComQuery(inout output, resource.storageName, resource.testExpression);
+    } else if (resource.testExpression.byteLength > 0) {
       // A handle type that extends another: its declaration says how to ask.
       output.append(`static inline __attribute__((unused)) bool Z_${resource.storageName}_is(${resource.storageName} z_value) {\n`);
       output.append(`  return z_value != NULL && (${resource.testExpression});\n}\n\n`);
@@ -34575,7 +34636,20 @@ function emitLoweredC(
   try appendThreadTaskRuntime(inout output, program);
   appendEmbeddedBytesDefinitions(inout output, program);
   try appendModuleConstants(inout output, program);
+  if (comCallsUseText(program.foreignFunctions)) appendComText(inout output);
   for (const foreign of program.foreignFunctions) {
+    if (followsComRules(foreign.comCall)) {
+      let parameterTypes = Array<String>();
+      for (const type of foreign.parameterTypes) {
+        parameterTypes.push(try cType(type));
+      }
+      const returned = match (in foreign.returnType) {
+        some(type) => try cType(type);
+        none => `Z_${foreign.resultType}`;
+      };
+      appendComFunction(inout output, foreign, returned, parameterTypes);
+      continue;
+    }
     const errorType = try cType(foreign.errorType);
     output.append("static __attribute__((unused)) Z_");
     output.append(foreign.resultType);

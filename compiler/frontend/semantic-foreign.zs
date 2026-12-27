@@ -772,6 +772,7 @@ function foreignFunctionSignature(
     invalidatesParameters,
     invalidatesLifetimes,
     foreignResultAcquire: copy contract.resultAcquire,
+    comCall: copy contract.comCall,
     returnType: localObjCTypeName(
       contracts,
       indices,
@@ -1240,6 +1241,26 @@ function cxxMethodSignatures(
   return methods;
 }
 
+// The methods of a COM interface, which only borrow the object.
+function interfaceMethodSignatures(
+  in type: NativeForeignTypeContract,
+  in contracts: NativeForeignContractSet,
+  in indices: ForeignNameIndices,
+  in namespace: String
+): Array<ModuleMethodSignature> {
+  let methods = Array<ModuleMethodSignature>();
+  for (const method of type.methods) {
+    methods.push(ModuleMethodSignature({
+      name: copy method.name,
+      staticMethod: false,
+      visibility: "public",
+      receiverMode: "in",
+      signature: foreignFunctionSignature(method, contracts, indices, namespace),
+    }));
+  }
+  return methods;
+}
+
 // Constructors and static methods of a C++ value type are reachable through
 // the type's path: `T(args)` and `T.method(args)` call them directly.
 function pushCxxValueCallables(
@@ -1341,7 +1362,7 @@ function foreignTypeSignature(
     fields,
     methods: type.kind == "value"
       ? cxxMethodSignatures(type, contracts, indices, namespace)
-      : Array<ModuleMethodSignature>(),
+      : interfaceMethodSignatures(type, contracts, indices, namespace),
     variants,
     customDeinit: type.resourceRelease.byteLength > 0,
     customConstructor: type.resourceRelease.byteLength > 0,

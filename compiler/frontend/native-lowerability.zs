@@ -37,7 +37,7 @@ import { iteratorElementType, symbolIsZTrait, transparentTypeName, typeSymbolLoc
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import { aggregateFieldShape } from "./semantic-member-lookups.zs";
 import { collectionHasLength, iterationElementType } from "./semantic-intrinsics.zs";
-import { isNativeObjectiveCStringType } from "./semantic-expression-types.zs";
+import { isNativeObjectiveCStringType, verifiedForeignNumericUnderlyingType } from "./semantic-expression-types.zs";
 import {
   ModuleCallResolution,
   ModuleFunctionSignature,
@@ -2681,6 +2681,9 @@ function validateNativeExpressionTree(
           );
         }
         const actualType = transparentTypeName(graph.modules, moduleIndex, interpolationType);
+        // A number that a header names, such as a status, is written as one.
+        const number = verifiedForeignNumericUnderlyingType(graph.modules, moduleIndex, actualType);
+        if (nativeTemplateInterpolationTypeSupported(number)) continue;
         // A non-null NSString is copied out as a fresh String the template
         // frees; ARC releases a temporary one, so it needs no storage.
         if (isNativeObjectiveCStringType(graph.modules, moduleIndex, actualType)) continue;

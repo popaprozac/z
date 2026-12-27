@@ -60,6 +60,7 @@ import {
   ModuleResolveNote,
   ModuleGraph,
   ModuleCallResolution,
+  ModuleComCall,
   ModuleDefaultArguments,
   ModuleForeignArgument,
   ModuleForeignUnionMatch,
@@ -77,6 +78,8 @@ import {
   ModuleTypeSignature,
   ResolvedModule,
   parameterDefaultHelperName,
+  comRelease,
+  followsComRules,
 } from "./semantic-model.zs";
 import {
   arrayElementType,
@@ -578,6 +581,9 @@ export struct LoweredExpression {
   objectiveCNarrowedClass: String = "";
   // The same for a C handle: the storage name of the proved type.
   handleNarrowedType: String = "";
+  // A narrowed read of a COM object, or the test that narrowed it: the C
+  // variable that keeps the pointer the object gave for the proved interface.
+  querySlot: String = "";
   // A read of a trait-value local that `instanceof` narrowed: the implementor
   // it proved, read in place in the trait value's box (a struct) or as its
   // reference (a class). The local's storage keeps the trait value.
@@ -671,6 +677,13 @@ export enum LoweredStatementKind {
   yieldStatement,
 }
 
+// Where generated C keeps the pointer that a COM object gave for another of
+// its interfaces, with the reference that came with it.
+export struct LoweredQuerySlot {
+  name: String;
+  type: String;
+}
+
 export struct LoweredStatement {
   kind: LoweredStatementKind;
   mutableBinding: boolean;
@@ -696,6 +709,9 @@ export struct LoweredStatement {
   cppPayload: boolean = false;
   // C emission of `for await` in a frame: the awaited step (index + 1).
   streamAwait: usize = 0;
+  // Declared ahead of this statement. They end with it, or with its block.
+  querySlots: Array<LoweredQuerySlot> = Array<LoweredQuerySlot>();
+  querySlotsEnd: boolean = false;
 }
 
 export struct LoweredCleanup {
@@ -801,6 +817,9 @@ export struct LoweredForeignFunction {
   parameterModes: Array<String>;
   arguments: Array<ModuleForeignArgument>;
   successValues: Array<String>;
+  comCall: ModuleComCall = ModuleComCall({});
+  // What a call that cannot fail returns.
+  returnType: Option<LoweredType> = Option<LoweredType>.none;
 }
 
 export struct LoweredForeignResource {
@@ -6876,6 +6895,41 @@ function copyCleanup(in cleanup: LoweredCleanup): LoweredCleanup {
   });
 }
 
+// Whether an expression reads a COM object that `instanceof` narrowed.
+function narrowsComObject(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, index: usize
+): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
+    const narrowed = evidenceResolutionAt(evidence, narrowedReadKey(tree.nodes[index].offset));
+    if (narrowed >= evidence.expressionResolutions.length) return false;
+    const typeName = copy evidence.expressionResolutions[narrowed].typeName;
+    const proved = match (loweredHandleType(program, importedTypes, typeName)) {
+      some(type) => type;
+      none => return false;
+    };
+    for (const imported of importedTypes) {
+      if (imported.targetName == proved.name && imported.resourceRelease == comRelease) return true;
+    }
+    return false;
+  }
+  for (const child of tree.nodes[index].children) {
+    if (narrowsComObject(program, importedTypes, evidence, tree, child)) return true;
+  }
+  return false;
+}
+
+// The number behind a header's name for one, such as `HRESULT`, or "".
+function importedNumberType(in importedTypes: Array<LoweredImportedType>, in typeName: String): String {
+  for (const imported of importedTypes) {
+    if (imported.localName == typeName && imported.kind == LoweredTypeKind.foreignEnumType
+      && (isIntegerTypeName(imported.underlyingType) || imported.underlyingType == "f64")) return copy imported.underlyingType;
+  }
+  return "";
+}
+
 function treeIsRetainedReference(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -9738,6 +9792,157 @@ function markUnconvertedTraitInstanceChecks(inout functions: Array<LoweredFuncti
   }
 }
 
+struct NarrowedObject {
+  name: String;
+  type: String;
+}
+
+struct QueryPlace {
+  statement: usize;
+  ends: boolean;
+}
+
+// Whether an expression reads the object `narrowed` as the interface it was
+// proved to have, or is the test that proves it.
+function namesNarrowedObject(
+  in expressions: Array<LoweredExpression>, index: usize, in narrowed: NarrowedObject
+): boolean {
+  if (expressions[index].handleNarrowedType == narrowed.type && expressions[index].value == narrowed.name) return true;
+  if (expressions[index].kind != LoweredExpressionKind.handleInstanceOf
+    || expressions[index].value != narrowed.type || expressions[index].children.length != 1) return false;
+  const asked = expressions[index].children[0];
+  return expressions[asked].children.length == 0 && expressions[asked].value == narrowed.name;
+}
+
+function collectNarrowedUses(
+  in expressions: Array<LoweredExpression>, index: usize, in narrowed: NarrowedObject, inout uses: Array<usize>
+): void {
+  if (namesNarrowedObject(expressions, index, narrowed)) uses.push(index);
+  for (const child of expressions[index].children) {
+    collectNarrowedUses(expressions, child, narrowed, inout uses);
+  }
+}
+
+function collectStatementNarrowedUses(
+  in declaration: LoweredFunction, statement: usize, in narrowed: NarrowedObject, nested: boolean, inout uses: Array<usize>
+): void {
+  match (in declaration.statements[statement].expression) {
+    some(expression) => collectNarrowedUses(declaration.expressions, expression, narrowed, inout uses);
+    none => {}
+  }
+  match (in declaration.statements[statement].secondExpression) {
+    some(expression) => collectNarrowedUses(declaration.expressions, expression, narrowed, inout uses);
+    none => {}
+  }
+  if (!nested) return;
+  for (const child of declaration.statements[statement].children) {
+    collectStatementNarrowedUses(declaration, child, narrowed, true, inout uses);
+  }
+}
+
+// The statements of a list that use a narrowed object, themselves or within.
+function narrowedStatements(
+  in declaration: LoweredFunction, in statements: Array<usize>, in narrowed: NarrowedObject
+): Array<usize> {
+  let found = Array<usize>();
+  for (const statement of statements) {
+    let uses = Array<usize>();
+    collectStatementNarrowedUses(declaration, statement, narrowed, true, inout uses);
+    if (uses.length > 0) found.push(statement);
+  }
+  return found;
+}
+
+// The statement that a slot is declared ahead of: in the innermost block that
+// holds the test and every read, so the object is let go as early as it can be.
+function queryPlace(in declaration: LoweredFunction, in roots: Array<usize>, in narrowed: NarrowedObject): QueryPlace {
+  let list = copy roots;
+  let place = QueryPlace({ statement: declaration.statements.length, ends: false });
+  while (list.length > 0) {
+    const holders = narrowedStatements(declaration, list, narrowed);
+    if (holders.length == 0) return place;
+    place = QueryPlace({ statement: holders[0], ends: false });
+    if (holders.length > 1) return place;
+    const kind = declaration.statements[holders[0]].kind;
+    place.ends = kind == LoweredStatementKind.ifStatement || kind == LoweredStatementKind.whileStatement
+      || kind == LoweredStatementKind.forStatement || kind == LoweredStatementKind.matchStatement
+      || kind == LoweredStatementKind.expressionStatement || kind == LoweredStatementKind.returnStatement
+      || kind == LoweredStatementKind.assignmentStatement;
+    let next = holders[0];
+    while (declaration.statements[next].kind != LoweredStatementKind.blockStatement) {
+      let own = Array<usize>();
+      collectStatementNarrowedUses(declaration, next, narrowed, false, inout own);
+      const within = narrowedStatements(declaration, declaration.statements[next].children, narrowed);
+      if (own.length > 0 || within.length != 1) return place;
+      next = within[0];
+    }
+    list = copy declaration.statements[next].children;
+  }
+  return place;
+}
+
+// Every object that one body narrows to one of `interfaces`.
+function narrowedObjects(in declaration: LoweredFunction, in interfaces: Set<String>): Array<NarrowedObject> {
+  let narrowed = Array<NarrowedObject>();
+  let known = Set<String>();
+  for (const expression of declaration.expressions) {
+    const key = `${expression.handleNarrowedType} ${expression.value}`;
+    if (!interfaces.has(expression.handleNarrowedType) || known.has(key)) continue;
+    known.add(key);
+    narrowed.push(NarrowedObject({ name: copy expression.value, type: copy expression.handleNarrowedType }));
+  }
+  return narrowed;
+}
+
+// Gives each COM object that `instanceof` narrows its place for the pointer
+// the object answers with. A closure's body is a function of its own.
+function placeComQueries(in resources: Array<LoweredForeignResource>, inout functions: Array<LoweredFunction>): void {
+  let interfaces = Set<String>();
+  let imported = false;
+  for (const resource of resources) {
+    if (resource.releaseName != comRelease) continue;
+    interfaces.add(copy resource.storageName);
+    imported = true;
+  }
+  if (!imported) return;
+  let position: usize = 0;
+  while (position < functions.length) {
+    const narrowed = narrowedObjects(functions[position], interfaces);
+    let bodies = Array<Array<usize>>();
+    if (narrowed.length > 0) {
+      bodies.push(copy functions[position].roots);
+      for (const expression of functions[position].expressions) {
+        if (expression.statements.length > 0) bodies.push(copy expression.statements);
+      }
+    }
+    let count: usize = 0;
+    for (const body of bodies) {
+      for (const object of narrowed) {
+        const place = queryPlace(functions[position], body, object);
+        if (place.statement >= functions[position].statements.length) continue;
+        const slot = `_z_query_${count}`;
+        count = count + 1;
+        let uses = Array<usize>();
+        for (const root of body) {
+          collectStatementNarrowedUses(functions[position], root, object, true, inout uses);
+        }
+        for (const use of uses) {
+          functions[position].expressions[use].querySlot = copy slot;
+        }
+        // One that outlives the statement keeps the others there with it.
+        const alone = functions[position].statements[place.statement].querySlots.length == 0;
+        const ends = functions[position].statements[place.statement].querySlotsEnd;
+        functions[position].statements[place.statement].querySlotsEnd = place.ends && (alone || ends);
+        functions[position].statements[place.statement].querySlots.push(LoweredQuerySlot({
+          name: slot,
+          type: copy object.type,
+        }));
+      }
+    }
+    position = position + 1;
+  }
+}
+
 function markCxxMovedLocals(inout functions: Array<LoweredFunction>): void {
   let functionIndex: usize = 0;
   while (functionIndex < functions.length) {
@@ -10154,6 +10359,17 @@ function wrapOwnedStorageZType(
   return wrapImplicitOwnedTransfer(tree, input, value, inout output);
 }
 
+// The generated function that makes a header call whose result isn't what C
+// returns, or "" for a direct call. An interface's methods share its symbol.
+function foreignWrapperName(in resolution: ModuleCallResolution): String {
+  if (
+    resolution.kind != "foreign"
+    || (resolution.foreignSuccessValues.length == 0 && !followsComRules(resolution.comCall))
+  ) return "";
+  const name = `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`;
+  return resolution.comCall.slot.byteLength > 0 ? `${name}_${resolution.comCall.slot}` : copy name;
+}
+
 function resolvedCallTarget(
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
@@ -10168,12 +10384,8 @@ function resolvedCallTarget(
     return Option<String>.none;
   }
   const resolution = view evidence.callResolutions[resolutionIndex];
-  if (
-    resolution.kind == "foreign"
-    && resolution.foreignSuccessValues.length > 0
-  ) return Option.some(
-    `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`
-  );
+  const wrapper = foreignWrapperName(resolution);
+  if (wrapper.byteLength > 0) return Option.some(wrapper);
   return Option.some(resolution.targetName.copyBytes(
     0,
     resolution.targetName.byteLength
@@ -10834,11 +11046,8 @@ function resolvedForeignCallTarget(
   }
   const resolution = view evidence.callResolutions[resolutionIndex];
   if (resolution.kind != "foreign") return Option<String>.none;
-  if (resolution.foreignSuccessValues.length > 0) {
-    return Option.some(
-      `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`
-    );
-  }
+  const wrapper = foreignWrapperName(resolution);
+  if (wrapper.byteLength > 0) return Option.some(wrapper);
   return Option.some(resolution.targetName.copyBytes(
     0,
     resolution.targetName.byteLength
@@ -10859,9 +11068,10 @@ function resolvedForeignArguments(
     return Array<ModuleForeignArgument>();
   }
   const resolution = view evidence.callResolutions[resolutionIndex];
+  const wrapper = foreignWrapperName(resolution);
   if (
     resolution.kind != "foreign"
-    || resolution.foreignSuccessValues.length > 0
+    || wrapper.byteLength > 0
   ) return Array<ModuleForeignArgument>();
   let arguments = Array<ModuleForeignArgument>();
   for (const argument of resolution.foreignArguments) {
@@ -10950,10 +11160,29 @@ function collectForeignLowering(
       }
     }
     if (resolution.objectiveCSelector.byteLength > 0) continue;
-    if (resolution.foreignSuccessValues.length == 0) continue;
-    const wrapperName =
-      `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`;
-    if (containsForeignWrapper(functions, wrapperName)) continue;
+    const wrapperName = foreignWrapperName(resolution);
+    if (wrapperName.byteLength == 0 || containsForeignWrapper(functions, wrapperName)) continue;
+    if (resolution.errorType.byteLength == 0 && !resolution.comCall.status && followsComRules(resolution.comCall)) {
+      let types = Array<LoweredType>();
+      for (const parameterType of resolution.parameterTypes) {
+        types.push(try lowerModuleTypeName(program, importedTypes, parameterType));
+      }
+      const returned = try lowerModuleTypeName(program, importedTypes, resolution.returnType);
+      functions.push(LoweredForeignFunction({
+        header: copy resolution.foreignHeader,
+        nativeName: copy resolution.targetName,
+        wrapperName,
+        resultType: "",
+        errorType: copy returned,
+        parameterTypes: types,
+        parameterModes: copy resolution.parameterModes,
+        arguments: Array<ModuleForeignArgument>(),
+        successValues: Array<String>(),
+        comCall: copy resolution.comCall,
+        returnType: Option.some(returned),
+      }));
+      continue;
+    }
     if (resolution.errorType.byteLength == 0) {
       throw "native foreign status lowering requires an error type";
     }
@@ -11024,6 +11253,7 @@ function collectForeignLowering(
       parameterModes,
       arguments,
       successValues,
+      comCall: copy resolution.comCall,
     }));
   }
 }
@@ -15928,6 +16158,8 @@ function lowerExpressionNode(
           none => {}
         }
       }
+      const number = importedNumberType(importedTypes, typeName);
+      if (number.byteLength > 0) typeName = number;
       // Evidence may retain the source spelling of a transparent scalar alias.
       let aliasDepth: usize = 0;
       while (aliasDepth < program.typeAliases.length) {
@@ -23854,6 +24086,7 @@ function lowerExpressionExpected(
         const returnsTry = bodyKind == "expression" && !closureAsynchronous
           && bodyInput < tree.nodes.length && (expressionTreeContainsTry(tree, bodyInput)
             || expressionTreeContainsMatch(tree, bodyInput)
+            || narrowsComObject(program, importedTypes, evidence, tree, bodyInput)
             || (signature.errorType.byteLength > 0 && signature.returnType == "void"));
         if ((bodyKind == "block" || returnsTry) && !liftedAwait) {
           let labels = Array<String>();
@@ -45587,6 +45820,7 @@ function fillExpressionDefaultArguments(
       };
       if (entryIndex < entries.length) {
         const entry = view entries[entryIndex];
+        if (entry.passesReceiver) passReceiver(inout tree, index);
         let position: usize = 0;
         while (position < entry.helpers.length) {
           const argument = tree.nodes.length;
@@ -45613,6 +45847,26 @@ function fillExpressionDefaultArguments(
     index = index + 1;
   }
   syntax.tree = Option.some(tree);
+}
+
+// A COM method's object becomes its first argument, and the callee is left
+// without a receiver, as no parsed member expression is.
+function passReceiver(inout tree: ExpressionTree, index: usize): void {
+  const callee = tree.nodes[index].children[0];
+  if (tree.nodes[callee].children.length == 0) return;
+  let children = Array<usize>(callee, tree.nodes[callee].children[0]);
+  let labels = Array<String>("");
+  let child: usize = 1;
+  while (child < tree.nodes[index].children.length) {
+    children.push(tree.nodes[index].children[child]);
+    child = child + 1;
+  }
+  for (const label of tree.nodes[index].labels) {
+    labels.push(copy label);
+  }
+  tree.nodes[index].children = children;
+  if (tree.nodes[index].labels.length > 0) tree.nodes[index].labels = labels;
+  tree.nodes[callee].children = Array<usize>();
 }
 
 function treeOmitsDefaults(in syntax: ExpressionSyntax, in calls: Map<usize, usize>): boolean {
@@ -46783,6 +47037,7 @@ function lowerModulesIncludingTests(
   markCxxMovedLocals(inout functions);
   markCxxEnumStorage(cxxValueNames, cxxMoveOnlyNames, structs, inout enums, inout arrays, inout maps, inout functions);
   markUnconvertedTraitInstanceChecks(inout functions);
+  placeComQueries(foreignResources, inout functions);
   try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
   appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({

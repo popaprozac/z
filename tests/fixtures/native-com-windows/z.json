@@ -1,0 +1,9 @@
+{
+  "target": {
+    "name": "com-windows",
+    "entry": "main.zs",
+    "platforms": {
+      "windows": { "link": { "libraries": ["ole32", "uuid"] } }
+    }
+  }
+}

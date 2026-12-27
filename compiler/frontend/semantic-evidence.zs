@@ -560,6 +560,7 @@ export function recordCallResolution(
     foreignSuccessValues: Array<String>(),
     foreignArguments: Array<ModuleForeignArgument>(),
     foreignResultAcquire: copy signature.foreignResultAcquire,
+    comCall: copy signature.comCall,
   }));
   if (!evidence.callResolutionIndices.has(offset)) {
     evidence.callResolutionIndices.set(offset, resolutionIndex);

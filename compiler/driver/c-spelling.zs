@@ -1,6 +1,6 @@
 // How C spells types, as clang prints them.
 
-import { Map } from "std/collections";
+import { Map, Set } from "std/collections";
 import { TextBuffer } from "std/text";
 import {
   bareNativeSpelling,
@@ -14,6 +14,8 @@ import {
 export struct Typedefs {
   indices: Map<String, usize> = Map<String, usize>();
   targets: Array<String> = Array<String>();
+  // The names that mean wchar_t, whose own target is the integer behind it.
+  wide: Set<String> = Set<String>();
 }
 
 function typedefIndex(in typedefs: Typedefs, in name: String): usize {
@@ -36,6 +38,15 @@ export function setTypedef(inout typedefs: Typedefs, in name: String, target: St
 export function typedefTarget(in typedefs: Typedefs, in name: String): String {
   const index = typedefIndex(typedefs, name);
   return index < typedefs.targets.length ? copy typedefs.targets[index] : "";
+}
+
+function isWideCharacter(in typedefs: Typedefs, in name: String): boolean {
+  return name == "wchar_t" || typedefs.wide.has(name);
+}
+
+// Notes that `name` was declared as another name for wchar_t.
+export function noteWideTypedef(inout typedefs: Typedefs, in name: String, in written: String): void {
+  if (isWideCharacter(typedefs, written)) typedefs.wide.add(copy name);
 }
 
 export function isSpace(byte: u8): boolean {
@@ -166,8 +177,9 @@ function pointersOnly(in text: String, start: usize): boolean {
   return true;
 }
 
-// A spelling with the typedef it names replaced by its target, repeatedly.
-function resolvedSpelling(in typedefs: Typedefs, in spelling: String): String {
+// A spelling with the typedef it names replaced by its target, repeatedly. With
+// `wide`, a pointer to wchar_t stays one, whichever integer holds a character.
+function resolvedSpelling(in typedefs: Typedefs, in spelling: String, wide: boolean): String {
   let current = trimmedNativeSpelling(spelling, 0, spelling.byteLength);
   let depth: usize = 0;
   while (depth < 16) {
@@ -182,6 +194,9 @@ function resolvedSpelling(in typedefs: Typedefs, in spelling: String): String {
     const end = wordEnd(current, start);
     if (end == start || !pointersOnly(current, end)) return current;
     const name = current.copyBytes(start, end);
+    if (wide && end < current.byteLength && isWideCharacter(typedefs, name)) {
+      return `${current.copyBytes(0, start)}wchar_t${current.copyBytes(end, current.byteLength)}`;
+    }
     const target = typedefTarget(typedefs, name);
     if (target.byteLength == 0) return current;
     const replaced = `${current.copyBytes(0, start)}${target}${current.copyBytes(end, current.byteLength)}`;
@@ -192,9 +207,11 @@ function resolvedSpelling(in typedefs: Typedefs, in spelling: String): String {
 }
 
 // What a parameter's type resolves to, or each part of a callback's signature.
+// A COM call takes `wide` text.
 export function resolvedParameterSpelling(
   in typedefs: Typedefs,
-  in spelling: String
+  in spelling: String,
+  wide: boolean
 ): String {
   const bare = bareNativeSpelling(spelling);
   const signature = nativeCallbackSpellings(bare);
@@ -202,14 +219,14 @@ export function resolvedParameterSpelling(
     some(parts) => {
       if (parts[0].byteLength > 0) {
         let output = TextBuffer();
-        const returned = resolvedSpelling(typedefs, parts[0]);
+        const returned = resolvedSpelling(typedefs, parts[0], wide);
         output.append(returned);
         output.append(" (*)(");
         if (parts.length == 1) output.append("void");
         let index: usize = 1;
         while (index < parts.length) {
           if (index > 1) output.append(", ");
-          const parameter = resolvedSpelling(typedefs, parts[index]);
+          const parameter = resolvedSpelling(typedefs, parts[index], wide);
           output.append(parameter);
           index = index + 1;
         }
@@ -219,14 +236,14 @@ export function resolvedParameterSpelling(
     }
     none => {}
   }
-  return resolvedSpelling(typedefs, spelling);
+  return resolvedSpelling(typedefs, spelling, wide);
 }
 
 // Whether a type is a pointer to a C struct, through any typedef. An
 // Objective-C object is one too, but its nullability is part of its Z type.
 export function pointsToStruct(in typedefs: Typedefs, in spelling: String): boolean {
   const plain = plainSpelling(spelling);
-  const resolved = resolvedSpelling(typedefs, plain);
+  const resolved = resolvedSpelling(typedefs, plain, false);
   const target = withoutQualifiers(resolved);
   return target.startsWith("struct ") && target.endsWith(" *") && !target.startsWith("struct objc_");
 }
@@ -234,7 +251,7 @@ export function pointsToStruct(in typedefs: Typedefs, in spelling: String): bool
 // C text behind a pointer to a typedef of `char`, such as `const gchar *`.
 // Clang resolves a typedef only when nothing stands around it.
 export function textSpelling(in typedefs: Typedefs, in spelling: String): Option<String> {
-  const resolved = resolvedSpelling(typedefs, spelling);
+  const resolved = resolvedSpelling(typedefs, spelling, false);
   if (resolved != "const char *" && resolved != "char *") return Option.none;
   return resolved == spelling ? Option<String>.none : Option.some(resolved);
 }

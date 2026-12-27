@@ -969,6 +969,68 @@ errors, conditional C ownership transfer, instance block contracts,
 ownership-bearing callback values, and native cancellation hooks still require
 richer metadata.
 
+## COM objects
+
+The native compiler reads a COM interface from its C header alone, with no
+`.zd` lines. An interface is a struct whose one field, `lpVtbl`, points to a
+table of functions that starts with `QueryInterface`, `AddRef` and `Release`.
+The table's other functions are its methods:
+
+```zs
+import WebView2 from "WebView2.h";
+
+function openStart(in web: WebView2.ICoreWebView2): String throws WebView2.HRESULT {
+  try web.Navigate("https://zlang.dev");
+  const settings = try web.get_Settings();
+  try settings.put_IsStatusBarEnabled(false);
+  return try web.get_Source();
+}
+```
+
+- **Ownership.** An object is a shared handle: a copy calls `AddRef`, and an
+  owner's end calls `Release`. Z owns each object a call gives, and lends each
+  one it passes. The three counting functions can't be called from Z.
+- **Failure.** A method that returns `HRESULT` throws a negative one. Z drops
+  every other code, `S_FALSE` included.
+- **Results.** The last parameter of such a method is its result when it points
+  to storage the call fills in: a number, an enum, a struct, an object, or text.
+  An object or a text that comes back as null after success throws `E_POINTER`
+  (`-2147467261`), so neither is ever null in Z.
+- **Text.** An `LPCWSTR` parameter takes a `String`, converted to UTF-16 for the
+  call. An `LPWSTR *` result becomes a `String`, and `CoTaskMemFree` frees C's
+  copy.
+- **`BOOL`** is `boolean`.
+
+A function that returns `HRESULT`, such as `CreateItemMoniker`, follows the same
+rules. One that a `.zd` line describes follows the line instead.
+
+`instanceof` calls `QueryInterface`, for any interface whose `IID_` constant the
+header declares. Inside the block the name is the object's answer, which may be
+another pointer, with a reference that ends with the block:
+
+```zs
+if (web instanceof WebView2.ICoreWebView2_3) try web.TrySuspend(handler);
+```
+
+An interface extends the one whose whole table its own starts with, so an
+`ICoreWebView2_3` passes wherever an `ICoreWebView2` is expected without a
+check. A name holds one interface at a time: to use an object through two that
+don't extend each other, give it a second name.
+
+The header doesn't say everything, and a `.zd` file can't yet add to what Z
+reads from an interface:
+
+- Z leaves out a method it can't call safely, and the rest of the interface
+  stays usable. That covers buffers of characters or bytes, `BSTR` and
+  `VARIANT`, a second output, and an output before the last parameter.
+- A header doesn't tell an array of numbers or structs from a single one. Don't
+  call a method whose last parameter is such an array: Z passes room for one.
+- An object parameter can't be null.
+- An object can't be sent to another thread, or held by an `async` function
+  that waits.
+- A program that also imports a C++ header has no COM methods, for the tables
+  exist only in C.
+
 ## Direct Objective-C imports versus `std/objc`
 
 For APIs that require a genuine native subclass, both compilers now have a bounded stateful
