@@ -1,0 +1,9 @@
+declare module "native-c-local-names.h" {
+  export function z_cn_moded(value: _, mode: _ { fixed Z_CN_LIMIT; }): _;
+  export function z_cn_each(in visit: _, context: _): _ {
+    callback visit {
+      context context;
+      invoked once;
+    }
+  }
+}

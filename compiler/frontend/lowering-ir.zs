@@ -513,9 +513,12 @@ export struct LoweredExpression {
   // On a named function reference, the one-based offset of a name of an
   // overload set, whose chosen member the module's evidence records.
   callTargetOffset: usize = 0;
-  // The callee is a header's function. A Z function of the same name in the
-  // calling module is another function.
-  headerFunction: boolean = false;
+  // The value is the name of a function called here, and not a local's: a
+  // header's (foreignValue) or a static method's (localValue).
+  functionName: boolean = false;
+  // A local of the body has this foreignValue's name, which C would read here
+  // in its place: the emitter reaches the header's through another name.
+  hiddenByLocal: boolean = false;
   // A contextually typed named callback still needs its module-local alias
   // resolved, even though there is no source call expression at this use.
   namedFunctionReference: boolean = false;
@@ -10310,10 +10313,10 @@ function lowerObjectiveCMessageCall(
     }
     children.push(pushExpression(
       inout output,
-      LoweredExpressionKind.localValue,
+      LoweredExpressionKind.foreignValue,
       receiverNativeType,
       Array<usize>(),
-      Array<String>()
+      Array<String>("class")
     ));
     labels.push("class");
   } else if (callKind == "objcSuper" || callKind == "objcSuperInitializer") {
@@ -20945,10 +20948,10 @@ function lowerExpressionNode(
         }
         children.push(pushExpression(
           inout output,
-          LoweredExpressionKind.localValue,
+          LoweredExpressionKind.foreignValue,
           receiverNativeType,
           Array<usize>(),
-          Array<String>()
+          Array<String>("class")
         ));
         labels.push("class");
       } else {
@@ -21495,6 +21498,7 @@ function lowerExpressionNode(
         Array<usize>(),
         Array<String>()
       );
+      output[callee].functionName = true;
     } else if (standardTarget.byteLength > 0) {
       callee = pushExpression(
         inout output,
@@ -21506,12 +21510,12 @@ function lowerExpressionNode(
     } else if (foreignTarget.byteLength > 0) {
       callee = pushExpression(
         inout output,
-        LoweredExpressionKind.localValue,
+        LoweredExpressionKind.foreignValue,
         foreignTarget,
         Array<usize>(),
         Array<String>()
       );
-      output[callee].headerFunction = true;
+      output[callee].functionName = true;
     } else if (
       tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
     ) {
@@ -21867,7 +21871,7 @@ function lowerExpressionNode(
         if (nativeArgument.kind == "fixed") {
           nativeChildren.push(pushExpression(
             inout output,
-            LoweredExpressionKind.localValue,
+            LoweredExpressionKind.foreignValue,
             nativeArgument.value,
             Array<usize>(),
             Array<String>()
@@ -22218,10 +22222,10 @@ function lowerExpressionNode(
           let propertyChildren = Array<usize>();
           propertyChildren.push(pushExpression(
             inout output,
-            LoweredExpressionKind.localValue,
+            LoweredExpressionKind.foreignValue,
             nativeOwner,
             Array<usize>(),
-            Array<String>()
+            Array<String>("class")
           ));
           let propertyLabels = Array<String>();
           propertyLabels.push("class");
@@ -38277,7 +38281,6 @@ function rewriteModuleCallTargets(
       if (
         lowered.expressions[callee].kind == LoweredExpressionKind.localValue
         && lowered.expressions[callee].callTargetOffset == 0
-        && !lowered.expressions[callee].headerFunction
       ) {
         for (const declaration of program.functions) {
           const genericTarget = `${declaration.name}__Function_`;
@@ -38315,6 +38318,48 @@ function rewriteModuleCallTargets(
           }
         }
       }
+    }
+    index = index + 1;
+  }
+  markHiddenHeaderNames(inout lowered);
+}
+
+// The name a label may declare: a pattern's `bind:field=name`, or a plain one.
+function labelBindingName(in label: String): String {
+  const separator = forFieldBindingSeparator(label);
+  if (separator >= label.byteLength) return copy label;
+  return label.copyBytes(separator + 1, label.byteLength);
+}
+
+// `const answer = lib.answer();`: one C name for a local and for what the
+// header declares. A label may be a type or a field instead of a local, which
+// only gives the header's name a second one it did not need.
+function markHiddenHeaderNames(inout lowered: LoweredFunction): void {
+  let usesHeader = false;
+  for (const expression of lowered.expressions) {
+    if (expression.kind == LoweredExpressionKind.foreignValue) usesHeader = true;
+  }
+  if (!usesHeader) return;
+  let names = Set<String>();
+  for (const parameter of lowered.parameters) {
+    names.add(copy parameter.name);
+  }
+  for (const statement of lowered.statements) {
+    names.add(copy statement.name);
+    for (const label of statement.labels) {
+      names.add(labelBindingName(label));
+    }
+  }
+  for (const expression of lowered.expressions) {
+    for (const label of expression.labels) {
+      names.add(labelBindingName(label));
+    }
+  }
+  let index: usize = 0;
+  while (index < lowered.expressions.length) {
+    if (lowered.expressions[index].kind == LoweredExpressionKind.foreignValue) {
+      const name = copy lowered.expressions[index].value;
+      if (names.has(name)) lowered.expressions[index].hiddenByLocal = true;
     }
     index = index + 1;
   }
