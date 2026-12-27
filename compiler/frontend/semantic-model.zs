@@ -511,7 +511,7 @@ export struct ModuleCallResolution {
   objectiveCAsyncResultParameter: Option<usize> = Option<usize>.none;
   objectiveCAsyncErrorParameter: Option<usize> = Option<usize>.none;
   // The callee's foreignResultAcquire.
-  foreignResultAcquire: boolean = false;
+  foreignResultAcquire: String = "";
 }
 
 export struct ModuleForeignArgument {
@@ -729,7 +729,7 @@ export readonly class ModuleTypeSignature {
   // A shared (reference-counted) handle: the C function that takes another
   // reference, and the one that takes a floating reference. Empty otherwise.
   foreignResourceShare: String;
-  foreignResourceSink: String;
+  foreignResourceClaim: String;
   foreignDiscriminantMember: String;
   foreignDiscriminantType: String;
   foreignUnionVariants: Array<ModuleForeignUnionVariantSignature>;
@@ -772,7 +772,7 @@ export function moduleTypeSignatureWithMethods(
     foreignText: signature.foreignText,
     foreignResourceRelease: copy signature.foreignResourceRelease,
     foreignResourceShare: copy signature.foreignResourceShare,
-    foreignResourceSink: copy signature.foreignResourceSink,
+    foreignResourceClaim: copy signature.foreignResourceClaim,
     foreignDiscriminantMember: copy signature.foreignDiscriminantMember,
     foreignDiscriminantType: copy signature.foreignDiscriminantType,
     foreignUnionVariants: copy signature.foreignUnionVariants,
@@ -823,9 +823,9 @@ export struct ModuleFunctionSignature {
   invalidatesLifetimes: Array<String>;
   returnType: String;
   errorType: String;
-  // A borrowed foreign result of a shared handle type: the call takes Z's
-  // own reference to it.
-  foreignResultAcquire: boolean = false;
+  // A foreign result of a shared handle type that came without a reference:
+  // the call takes Z's own, by "share" or "claim".
+  foreignResultAcquire: String = "";
 }
 
 export struct ModuleGraph {

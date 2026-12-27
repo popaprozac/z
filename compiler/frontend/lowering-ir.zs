@@ -796,10 +796,10 @@ export struct LoweredForeignResource {
   nativeTypeName: String;
   releaseName: String;
   handle: boolean;
-  // A shared handle: a copy calls retainName; a borrowed result calls
-  // sinkName when declared, else retainName.
+  // A shared handle: a copy and a borrowed result call retainName; an
+  // unclaimed result calls claimName.
   retainName: String = "";
-  sinkName: String = "";
+  claimName: String = "";
 }
 
 export struct LoweredObjCProtocolMethod {
@@ -925,7 +925,7 @@ function collectForeignResources(
       ),
       handle: imported.kind == LoweredTypeKind.foreignHandleType,
       retainName: imported.resourceShare.copyBytes(0, imported.resourceShare.byteLength),
-      sinkName: imported.resourceSink.copyBytes(0, imported.resourceSink.byteLength),
+      claimName: imported.resourceClaim.copyBytes(0, imported.resourceClaim.byteLength),
     }));
   }
 }
@@ -1217,7 +1217,7 @@ function foreignHandleStorageName(in signature: ModuleTypeSignature): String {
   const nativeName = signature.foreignCanonicalNativeName.byteLength > 0
     ? copy signature.foreignCanonicalNativeName : copy signature.foreignNativeName;
   if (signature.foreignResourceRelease.byteLength == 0) return safeForeignHandleName(nativeName);
-  const owned = `${nativeName}_${signature.foreignResourceRelease}_${signature.foreignResourceShare}_${signature.foreignResourceSink}`;
+  const owned = `${nativeName}_${signature.foreignResourceRelease}_${signature.foreignResourceShare}_${signature.foreignResourceClaim}`;
   return safeForeignHandleName(owned);
 }
 
@@ -1241,9 +1241,9 @@ struct LoweredImportedType {
   cxxMoveOnly: boolean = false;
   // Any C++ value type (copyable or move-only).
   cxxValue: boolean = false;
-  // A shared handle's `share` and `sink` functions.
+  // A shared handle's `share` and `claim` functions.
   resourceShare: String = "";
-  resourceSink: String = "";
+  resourceClaim: String = "";
 }
 
 struct LoweredGenericStructField {
@@ -22092,11 +22092,12 @@ function lowerExpressionNode(
       children,
       callLabels
     );
-    // A borrowed result of a shared handle type: take Z's own reference.
+    // A result of a shared handle type that came without a reference for the
+    // caller: take Z's own.
     const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, index);
     if (
       resolutionIndex < evidence.callResolutions.length
-      && evidence.callResolutions[resolutionIndex].foreignResultAcquire
+      && evidence.callResolutions[resolutionIndex].foreignResultAcquire.byteLength > 0
     ) {
       let handleType = copy evidence.callResolutions[resolutionIndex].returnType;
       if (stringEndsWithBytes(handleType, " | null")) {
@@ -22104,7 +22105,7 @@ function lowerExpressionNode(
       }
       const lowered = try lowerModuleTypeName(program, importedTypes, handleType);
       let acquireLabels = Array<String>();
-      acquireLabels.push("acquire");
+      if (evidence.callResolutions[resolutionIndex].foreignResultAcquire == "claim") acquireLabels.push("claim");
       let acquireChildren = Array<usize>();
       acquireChildren.push(call);
       return pushExpression(
@@ -40916,9 +40917,9 @@ function importedTypesForModule(
                 0,
                 signature.foreignResourceShare.byteLength
               ),
-              resourceSink: signature.foreignResourceSink.copyBytes(
+              resourceClaim: signature.foreignResourceClaim.copyBytes(
                 0,
-                signature.foreignResourceSink.byteLength
+                signature.foreignResourceClaim.byteLength
               ),
             }));
           } else if (

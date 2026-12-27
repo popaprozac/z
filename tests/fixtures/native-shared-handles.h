@@ -4,7 +4,7 @@
 #include <stdlib.h>
 
 /* GObject's shape: a reference-counted object whose constructors may return
-   a floating reference, with take, release, and sink functions that accept
+   a floating reference, with take, release, and claim functions that accept
    any object through `void *`, as g_object_ref, g_object_unref, and
    g_object_ref_sink accept gpointer. */
 typedef struct ZSharedObject ZSharedObject;
@@ -76,6 +76,13 @@ static inline int z_shared_drop_kept(void) {
   z_shared_unref(z_shared_kept);
   z_shared_kept = NULL;
   return 1;
+}
+
+/* A getter whose object no one has claimed yet: it is for the container. */
+static ZSharedObject z_shared_static = { 1, 1, 8 };
+static inline ZSharedObject *z_shared_held(void) { return &z_shared_static; }
+static inline int z_shared_held_references(void) {
+  return z_shared_static.floating ? z_shared_static.references : -1;
 }
 
 static inline int z_shared_value(ZSharedObject *object) {

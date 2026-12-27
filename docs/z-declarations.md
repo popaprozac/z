@@ -276,7 +276,7 @@ Broader contracts still use the Stage-0 compiler.
 | `borrowed;` in a function result block | Return runtime-owned C resource storage without cleanup | C value resources and exact header-derived opaque pointer identities become lexical non-escaping views: no fields, collections, enum payloads, captures, returns, consuming calls, or owned `Option` lifting. A shared handle instead becomes an owned value that takes its own reference |
 | `borrowed from owner;` in a function result block | Return a non-owning C pointer whose lifetime is tied to one input handle | `owner` must name a non-null immutable `in` pointer parameter. Z may preserve the result as `view T` or `Option<view T>` while preventing the owner from moving or dying first |
 | `share retain;` in an `export type` block | Make `T *` a reference-counted handle that a copy shares by taking a reference | `retain` takes one pointer, typed or `void *`; the type also names its release with `deinit` |
-| `sink take;` in an `export type` block | Take a floating reference when a `borrowed;` result arrives | Requires `share`; without it a borrowed result takes a reference with `share` |
+| `claim take;` in an `export type` block | Take a new object that no one owns yet when an `unclaimed;` result arrives | Requires `share`; `take` has the pointer rules of `share` |
 | `project field: view cstring { borrowed from lifetime; }` in an `export type` block | Expose one otherwise-hidden `const char *` record field as a non-null borrowed text view | Clang proves the field and pointer shape; the declaration names the native lifetime that keeps its bytes valid |
 | `project field: view cstring \| null { borrowed from lifetime; }` in an `export type` block | Expose one otherwise-hidden nullable `const char *` field | Access produces `view cstring | null`; null must be narrowed and persistence requires `String.from(view)` |
 | `invalidates owner;` in a function contract block | Declare that the native call may invalidate outstanding views derived from one input handle | `owner` must name a non-null immutable `in` pointer parameter. The call is rejected while any such view is live; the native ABI remains the original `T *`, not `T **` |
@@ -478,11 +478,11 @@ releases its own:
 declare module "gtk/gtk.h" {
   export type GtkWidget {
     share g_object_ref;
-    sink g_object_ref_sink;
+    claim g_object_ref_sink;
     deinit g_object_unref;
   }
   export function gtk_label_new(str: _): _ {
-    borrowed;
+    unclaimed;
   }
   export function gtk_widget_get_parent(in widget: _): _ | null {
     borrowed;
@@ -494,9 +494,8 @@ declare module "gtk/gtk.h" {
 - `share` names the function that takes another reference. Z calls it for
   each copy.
 - `deinit` names the release. Z calls it when an owner is dropped.
-- `sink` is optional. It names the function that takes a floating reference,
-  as `g_object_ref_sink` does: a floating reference becomes the caller's own,
-  and any other gets a new reference.
+- `claim` is optional. It names the function that takes a new object no one
+  owns yet, as `g_object_ref_sink` does. GTK calls such an object floating.
 - Each takes one pointer, either the handle's own C type or an untyped
   `void *` such as GLib's `gpointer`. A result is ignored.
 
@@ -506,14 +505,18 @@ result of a shared type declares it:
 | Result fact | C convention | Z behavior |
 | --- | --- | --- |
 | `owned;` | The caller owns a reference ("transfer full") | Z adopts it |
-| `borrowed;` | Another owner holds the reference ("transfer none"), including a floating reference | Z takes its own, with `sink` when the type declares it, else `share` |
+| `borrowed;` | Another owner holds the reference ("transfer none"), as a getter's result does | Z takes its own with `share` |
+| `unclaimed;` | A new object whose one reference is for whoever takes it first, as a GTK widget constructor's result is ("transfer none" and floating) | Z takes it with the type's `claim`, which the type must name |
+
+A getter can return an object that is still unclaimed. That object is for its
+container to take, so the getter's result is `borrowed;`.
 
 A shared result without one of them is an error, and so is `deinit` on the
 result, since the type names the release. An `in` parameter borrows the
 handle for the call without taking a reference. A C struct that holds a shared
 type by value, as an object holds its parent, hides that field.
 
-A shared type accepts only `share`, `sink`, `deinit`, and `@thread(main)`. A
+A shared type accepts only `share`, `claim`, `deinit`, and `@thread(main)`. A
 shared handle cannot yet be produced through an `out` parameter or held in an
 async function's frame.
 
@@ -647,7 +650,7 @@ These are semantic mappings, not textual rewrites:
 | C mutable `T *` input | `inout value: _` | Exclusive mutable call borrow |
 | C `T **` output | `out value: _` plus optional `deinit` | Definitely initialized owned result |
 | C opaque returned handle | Return `_ \| null { deinit close; }` | Nullable owned handle with deterministic cleanup |
-| C reference-counted object (GObject) | `export type T { share ref; sink ref_sink; deinit unref; }` plus `owned;` or `borrowed;` results | Copyable owned handle: each copy takes a reference, each owner releases one |
+| C reference-counted object (GObject) | `export type T { share ref; claim ref_sink; deinit unref; }` plus `owned;`, `borrowed;`, or `unclaimed;` results | Copyable owned handle: each copy takes a reference, each owner releases one |
 | C pointer typedef handle (`CFStringRef`, `CGContextRef`) | Return `_ \| null { deinit CFRelease; }` | The typedef names the Z handle; other spellings of the same C pointer type, including `T *` outputs, are the same handle |
 | C borrowed opaque handle | Return `_ \| null { borrowed; }` | Exact header-derived pointer identity as a nullable local view; null-check and pass to `in`, but do not store, capture, return, consume, or lift into owned `Option` storage |
 | C child pointer borrowed from a handle | Return `_ \| null { borrowed from owner; }` | Owner-provenanced nullable view; it may be forwarded as `Option<view T>`, while the owner remains immovable and live for every use |
@@ -792,7 +795,7 @@ on raylib's `Texture` therefore governs signatures spelled `Texture2D` or
 `TextureCubemap`; conflicting alias contracts are rejected. Two header imports
 that reach one C struct, enum, or handle name one type, so a value made through
 one import passes to the other's functions. A record resource or handle stays
-two types unless both contracts name the same `deinit`, `share`, and `sink`
+two types unless both contracts name the same `deinit`, `share`, and `claim`
 functions. In the native compiler a header function's `in` parameter still
 borrows a handle of either type for the call, since the call neither keeps nor
 frees it:

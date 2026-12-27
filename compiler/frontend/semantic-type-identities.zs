@@ -975,7 +975,7 @@ export function symbolTypeIdentity(
         const nativeName = signature.foreignCanonicalNativeName.byteLength > 0
           ? copy signature.foreignCanonicalNativeName : copy signature.foreignNativeName;
         if (signature.foreignResourceRelease.byteLength > 0) {
-          return `@foreign:${signature.foreignKind}:${nativeName}:${signature.foreignResourceRelease}:${signature.foreignResourceShare}:${signature.foreignResourceSink}`;
+          return `@foreign:${signature.foreignKind}:${nativeName}:${signature.foreignResourceRelease}:${signature.foreignResourceShare}:${signature.foreignResourceClaim}`;
         }
         return `@foreign:${signature.foreignKind}:${nativeName}`;
       }
