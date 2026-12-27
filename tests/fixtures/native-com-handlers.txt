@@ -1,0 +1,16 @@
+visiting view://café 1
+visiting view://inner 3
+visiting view://nested 3
+visiting view://blocked 4
+blocked -2147023673
+closed true 4
+thrown -5
+refused -2147024809
+once 1
+script 0 "1 + 1 é" true true
+script -2147024809 "" false false
+not run -2147024809
+captured
+no capture -2147467259
+created 0
+objects left 0

@@ -13427,12 +13427,12 @@ test("calls COM objects from their C header alone natively", () => {
     assert.equal(result.status, 0, result.stderr || `${result.signal}`);
     return lines(result.stdout);
   };
-  // Every object and text that a call gave is let go: the last line counts them.
-  assert.deepEqual(run("native-com-objects.zs"), [
-    "page://app/café/😀 at 1", "dev tools true true", "zoom 1.5 dark true 640x480", "visits 1 true false",
-    "window 1", "first page://app/next", "second page://app/next", "objects 2", "shared true objects 3",
-    "refused -2147024809", "nothing -2147467261", "thrown -2147024809", "no page -2147024809", "left 0 0",
-  ]);
+  // Every object and text that a call gave is let go, and every closure an
+  // object kept: the last line counts them.
+  for (const name of ["native-com-objects", "native-com-handlers"]) {
+    const expected = readFileSync(resolve(projectRoot, `tests/fixtures/${name}.txt`), "utf8");
+    assert.deepEqual(run(`${name}.zs`), lines(expected), name);
+  }
   // A new object, then an old one, which doesn't have the newer interface.
   assert.deepEqual(run("native-com-queries.zs"), [
     "newer true false", "printed 2 7", "borrowed Quill false, early Quill!, kept Quill!",
@@ -13470,6 +13470,34 @@ test("calls COM objects from their C header alone natively", () => {
     assert.match(check.stderr, expected, body);
   }
 
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-com-handlers.h"), resolve(project, "page.h"));
+  const misused: Array<[string, RegExp]> = [
+    ["try view.add_Visiting((sender) => {});", /expected 2 closure parameter\(s\), found 1/],
+    ["const name = `a ${1}`; try view.add_Visiting((sender, args) => { const seen = name.byteLength; });",
+      /a borrowed capturing closure cannot become a function value; use move/],
+    ["try view.add_Closed( (sender, args) => { const unknown = args.lpVtbl; });",
+      /cannot access a member through nullable receiver/],
+    ["try view.add_Visiting(view);", /expected \(.*\) => void throws com\.HRESULT, found com\.IView/],
+  ];
+  for (const [body, expected] of misused) {
+    writeFileSync(source, main("in view: com.IView", body));
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${body}\n${check.stdout}`);
+    assert.match(check.stderr, expected, body);
+  }
+  writeFileSync(source, `import com from "./page.h";
+function use(): void throws com.HRESULT {
+  const view = try com.CreateView();
+  try view.add_Visiting((sender, args) => {});
+  try com.VisitElsewhere(view);
+}
+function main(): i32 { match (attempt use()) { success => return 0; failure(status) => return 1; } }
+`);
+  const elsewhere = spawnSync(driver, ["run", source], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(elsewhere.status, 0);
+  assert.match(elsewhere.stderr, /the closure given to com\.IView\.add_Visiting was called on another thread than the one that gave it/);
+
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-com-objects.h"), resolve(project, "page.h"));
   writeFileSync(source, main("", ""));
   for (const [line, expected] of [
     ["export function IPage.get_Settings(settings: _): _ | null;", /"IPage\.get_Settings" is a COM method; Z takes its rules from the header/],

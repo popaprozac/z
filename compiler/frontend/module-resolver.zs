@@ -9711,6 +9711,16 @@ function inferSignatureCallType(
       }
     }
   }
+  // And one that a COM call wraps in an object, which only this thread may use.
+  if (callerExecutor.byteLength > 0) {
+    for (const handler of signature.comCall.handlers) {
+      if (handler.argument >= argumentNodes.length) continue;
+      const closure = view tree.nodes[argumentNodes[handler.argument]];
+      if (closure.kind == ExpressionKind.closureExpression) {
+        addValueBinding(inout bindings, `__z_native_inherited_callback_executor_${closure.offset}`, callerExecutor);
+      }
+    }
+  }
   let substitutions = copyValueBindings(initialSubstitutions);
   let explicitTypeArguments = false;
   match (explicitCallTypeArguments(tree, calleeIndex)) {

@@ -2,6 +2,7 @@
 // COM's own reference counting, its text, and its status codes.
 
 import { LoweredForeignFunction } from "./lowering-ir.zs";
+import { ModuleComHandler } from "./semantic-model.zs";
 import { TextBuffer } from "std/text";
 
 // What an interface's release, share and calls need. The macros work on every
@@ -118,8 +119,149 @@ export function comCallsUseText(in functions: Array<LoweredForeignFunction>): bo
     for (const kind of function_.comCall.arguments) {
       if (kind == "text") return true;
     }
+    for (const handler of function_.comCall.handlers) {
+      for (const parameter of handler.parameters) {
+        if (parameterKind(parameter) == "text") return true;
+      }
+    }
   }
   return false;
+}
+
+export function comCallsUseHandlers(in functions: Array<LoweredForeignFunction>): boolean {
+  for (const function_ of functions) {
+    if (function_.comCall.handlers.length > 0) return true;
+  }
+  return false;
+}
+
+// The two halves of a handler's `kind:C type`.
+function kindEnd(in parameter: String): usize {
+  let index: usize = 0;
+  while (index < parameter.byteLength && parameter.byteAt(index) != 58) {
+    index = index + 1;
+  }
+  return index;
+}
+
+function parameterKind(in parameter: String): String {
+  return parameter.copyBytes(0, kindEnd(parameter));
+}
+
+// `closure` is the C type of the closure's value.
+export function comHandlerName(in handler: ModuleComHandler, in closure: String): String {
+  return `${closure}_as_${handler.interfaceName}`;
+}
+
+// The object that C holds in place of a closure. The last owner's Release drops
+// the closure. A call takes a reference of its own, for a closure may remove
+// itself. Only the thread that gave the closure may call or drop it.
+export function appendComHandler(
+  inout output: TextBuffer,
+  in handler: ModuleComHandler,
+  in closure: String,
+  in returned: String,
+  in entry: String
+): void {
+  const name = comHandlerName(handler, closure);
+  const object = view handler.interfaceName;
+  output.append(`typedef struct ${name} {
+  ${object} object;
+  uint32_t owners;
+  uint64_t thread;
+  const char *method;
+  ${closure} closure;
+} ${name};
+
+static __attribute__((unused)) void ${name}_here(const ${name} *self, const char *use) {
+  if (self->thread == z_this_thread()) return;
+  fprintf(stderr, "Z runtime error: the closure given to %s was %s on another thread than the one that gave it\\n", self->method, use);
+  abort();
+}
+
+static __attribute__((unused)) HRESULT ${name}_query(${object} *object, const IID *asked, void **answer) {
+  if (answer == NULL) return (HRESULT)0x80004003u;
+  const bool known = `);
+  let index: usize = 0;
+  while (index < handler.identities.length) {
+    if (index > 0) output.append(" || ");
+    output.append(`memcmp(asked, &${handler.identities[index]}, sizeof(*asked)) == 0`);
+    index = index + 1;
+  }
+  if (index == 0) output.append("asked == NULL");
+  output.append(`;
+  *answer = known ? object : NULL;
+  if (!known) return (HRESULT)0x80004002u;
+  (void)z_com_share(object);
+  return 0;
+}
+
+static __attribute__((unused)) ULONG ${name}_share(${object} *object) {
+  return (ULONG)__atomic_add_fetch(&((${name} *)(void *)object)->owners, 1, __ATOMIC_RELAXED);
+}
+
+static __attribute__((unused)) ULONG ${name}_release(${object} *object) {
+  ${name} *self = (${name} *)(void *)object;
+  const uint32_t owners = __atomic_sub_fetch(&self->owners, 1, __ATOMIC_ACQ_REL);
+  if (owners > 0) return (ULONG)owners;
+  ${name}_here(self, "released");
+  ${closure}_deinit(&self->closure);
+  free(self);
+  return 0;
+}
+
+static __attribute__((unused)) HRESULT ${name}_invoke(${object} *object`);
+  index = 0;
+  while (index < handler.parameters.length) {
+    const parameter = view handler.parameters[index];
+    output.append(`, ${parameter.copyBytes(kindEnd(parameter) + 1, parameter.byteLength)} argument_${index}`);
+    index = index + 1;
+  }
+  output.append(`) {
+  ${name} *self = (${name} *)(void *)object;
+  ${entry}${name}_here(self, "called");
+`);
+  index = 0;
+  while (index < handler.parameters.length) {
+    if (parameterKind(handler.parameters[index]) == "object") {
+      output.append(`  if (argument_${index} == NULL) {
+    fprintf(stderr, "Z runtime error: the closure given to %s was called without its argument ${index + 1}\\n", self->method);
+    abort();
+  }
+`);
+    }
+    index = index + 1;
+  }
+  output.append(`  (void)z_com_share(object);
+  const ${returned} result = ${closure}_call(self->closure`);
+  index = 0;
+  while (index < handler.parameters.length) {
+    const kind = parameterKind(handler.parameters[index]);
+    if (kind == "text") output.append(`, z_com_string(argument_${index} == NULL ? L"" : argument_${index})`);
+    else if (kind == "boolean") output.append(`, argument_${index} != 0`);
+    else output.append(`, argument_${index}`);
+    index = index + 1;
+  }
+  output.append(`);
+  (void)z_com_release(object);
+  return result.tag == ${returned}Tag_failure ? result.payload.failure : 0;
+}
+
+static __typeof__(*((${object} *)NULL)->lpVtbl) ${name}_table = {
+  .QueryInterface = ${name}_query,
+  .AddRef = ${name}_share,
+  .Release = ${name}_release,
+  .Invoke = ${name}_invoke,
+};
+
+static __attribute__((unused)) ${object} *${name}_new(${closure} closure, const char *method) {
+  ${name} *self = (${name} *)malloc(sizeof(*self));
+  if (self == NULL) abort();
+  *self = (${name}){ { &${name}_table }, 1, z_this_thread(), method, closure };
+  return &self->object;
+}
+
+`);
 }
 
 // One call, as a function of the values Z passes. `returned` is its C return
@@ -151,10 +293,15 @@ export function appendComFunction(
     }
     index = index + 1;
   }
+  for (const handler of call.handlers) {
+    const place = handler.argument + first;
+    const made = comHandlerName(handler, parameterTypes[place]);
+    output.append(`  ${handler.interfaceName} *handler_${place} = ${made}_new(parameter_${place}, "${foreign.nativeName}");\n`);
+  }
   const outputs = call.status && call.result.byteLength > 0;
   if (outputs) output.append(`  ${call.resultType} result;\n  memset(&result, 0, sizeof(result));\n`);
   output.append("  ");
-  const holdsReturn = call.status || (hasText && call.result.byteLength > 0);
+  const holdsReturn = call.status || ((hasText || call.handlers.length > 0) && call.result.byteLength > 0);
   if (call.status) output.append("const HRESULT status = ");
   else if (holdsReturn) output.append(`const ${returned} returned = `);
   else if (call.result.byteLength > 0) output.append("return ");
@@ -163,7 +310,8 @@ export function appendComFunction(
   index = 0;
   while (index < call.arguments.length) {
     if (index + first > 0) output.append(", ");
-    output.append(call.arguments[index] == "text" ? "text_" : "parameter_");
+    if (call.arguments[index] == "text") output.append("text_");
+    else output.append(call.arguments[index] == "handler" ? "handler_" : "parameter_");
     output.append(`${index + first}`);
     index = index + 1;
   }
@@ -174,6 +322,7 @@ export function appendComFunction(
   index = 0;
   while (index < call.arguments.length) {
     if (call.arguments[index] == "text") output.append(`  free(text_${index + first});\n`);
+    if (call.arguments[index] == "handler") output.append(`  (void)z_com_release(handler_${index + first});\n`);
     index = index + 1;
   }
   if (!call.status) {
