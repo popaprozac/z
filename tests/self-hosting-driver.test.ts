@@ -6630,6 +6630,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.match(result.stderr, message, call);
     assert.doesNotMatch(result.stderr, /internal compiler error/, call);
   }
+  // C text spelled through a typedef of `char`, and structs that hold a shared
+  // object by value, as GLib declares both.
+  const objectRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-object-headers.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(objectRun.status, 0, objectRun.stderr);
+  assert.equal(
+    objectRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "seen 1\n4 5\nobject obj\n",
+  );
   // The borrowed handle lives for one invocation: it cannot be stored or
   // captured by an escaping closure.
   const callbackArgumentsHeader = resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.h");
@@ -9771,6 +9781,9 @@ typedef z_flags z_more_flags;
 extern int z_counter;
 ZOpaque *z_open(const char *name, z_more_flags flags);
 const ZOpaque *_Nullable z_find(ZOpaque *_Nonnull owner, size_t index);
+typedef char z_text;
+typedef struct ZLabel { const z_text *text; } ZLabel;
+const z_text *z_name(ZOpaque *_Nullable value, const z_text *fallback);
 void z_close(ZOpaque *value);
 int z_each(ZOpaque *value, z_visit visit, void *context, z_release release);
 void z_sort(void *items, size_t count, int (*compare)(const void *, const void *));

@@ -222,6 +222,14 @@ export function resolvedParameterSpelling(
   return resolvedSpelling(typedefs, spelling);
 }
 
+// C text behind a pointer to a typedef of `char`, such as `const gchar *`.
+// Clang resolves a typedef only when nothing stands around it.
+export function textSpelling(in typedefs: Typedefs, in spelling: String): Option<String> {
+  const resolved = resolvedSpelling(typedefs, spelling);
+  if (resolved != "const char *" && resolved != "char *") return Option.none;
+  return resolved == spelling ? Option<String>.none : Option.some(resolved);
+}
+
 // The struct pointer behind a typedef such as `CFStringRef`, or behind a
 // pointer to one. Clang resolves only the outermost typedef by itself.
 export function handleSpelling(in typedefs: Typedefs, in spelling: String): Option<String> {

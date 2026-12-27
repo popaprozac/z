@@ -15,6 +15,7 @@ import {
   returnSpelling,
   setTypedef,
   textAfter,
+  textSpelling,
   typedefTypeName,
   withoutQualifiers
 } from "./c-spelling.zs";
@@ -646,7 +647,9 @@ function appendType(inout output: TextBuffer, inout header: CHeader, index: usiz
     appendNumber(inout output, index);
     appendNumber(inout output, position);
     appendText(inout output, header.nodes[field].name);
-    const spelling = plainSpelling(header.nodes[field].written);
+    const written = plainSpelling(header.nodes[field].written);
+    const text = textSpelling(header.typedefs, written);
+    const spelling = match (in text) { some(resolved) => copy resolved; none => copy written; };
     appendText(inout output, spelling);
     const fieldSource = nodeSource(header.nodes[field]);
     appendSource(inout output, fieldSource);
@@ -737,6 +740,19 @@ export function functionParameters(in nodes: Array<ClangNode>, index: usize): Ar
   return parameters;
 }
 
+// What a type clang spells `written` resolves to. Clang says nothing about a
+// typedef behind a pointer, which may be C text or a struct.
+function canonicalSpelling(in header: CHeader, in written: String, in canonical: String, in path: String): Option<String> {
+  const stated = canonical.byteLength > 0 ? copy canonical : copy written;
+  const text = textSpelling(header.typedefs, stated);
+  match (in text) {
+    some(resolved) => return Option.some(copy resolved);
+    none => {}
+  }
+  if (canonical.byteLength > 0) return Option.some(qualifiedSpelling(header, canonical, path));
+  return handleSpelling(header.typedefs, written);
+}
+
 // One declaration of a function. C allows several, spelled differently.
 function appendOverload(
   inout output: TextBuffer,
@@ -760,15 +776,9 @@ function appendOverload(
   const returned = returnSpelling(signature);
   const returnType = qualifiedSpelling(header, returned, path);
   appendText(inout output, returnType);
-  if (header.nodes[index].canonical.byteLength > 0) {
-    const canonical = returnSpelling(header.nodes[index].canonical);
-    const spelling = qualifiedSpelling(header, canonical, path);
-    output.append("1");
-    appendText(inout output, spelling);
-  } else {
-    const handle = handleSpelling(header.typedefs, returned);
-    appendOptional(inout output, handle);
-  }
+  const returnedCanonical = returnSpelling(header.nodes[index].canonical);
+  const resolvedReturn = canonicalSpelling(header, returned, returnedCanonical, path);
+  appendOptional(inout output, resolvedReturn);
   appendFlag(inout output, header.nodes[index].variadic);
   appendText(inout output, signature);
   appendSource(inout output, source);
@@ -780,9 +790,7 @@ function appendOverload(
   while (position < parameters.length) {
     const parameter = parameters[position];
     const native = qualifiedSpelling(header, header.nodes[parameter].written, path);
-    const canonical = header.nodes[parameter].canonical.byteLength > 0
-      ? Option.some(qualifiedSpelling(header, header.nodes[parameter].canonical, path))
-      : handleSpelling(header.typedefs, header.nodes[parameter].written);
+    const canonical = canonicalSpelling(header, header.nodes[parameter].written, header.nodes[parameter].canonical, path);
     const written = match (in canonical) { some(text) => copy text; none => copy native; };
     const resolved = resolvedParameterSpelling(header.typedefs, written);
     output.append("P");

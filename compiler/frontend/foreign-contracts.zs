@@ -27,7 +27,7 @@ import {
   nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
-import { Map } from "std/collections";
+import { Map, Set } from "std/collections";
 import { TextBuffer } from "std/text";
 
 // Native .zd slice: inferred scalar/record, value-resource, opaque-handle,
@@ -4106,6 +4106,28 @@ function appendBorrowedHandleType(
   else types.push(move handle);
 }
 
+// A type that a contract makes a handle is a pointer in Z. A struct that holds
+// one by value, as a C object holds its parent, hides that field like any other
+// that Z cannot represent.
+function hideHandleFields(inout types: Array<NativeForeignTypeContract>): void {
+  let handles = Set<String>();
+  for (const type of types) {
+    if (type.kind == "handle") handles.add(copy type.name);
+  }
+  let index: usize = 0;
+  while (index < types.length) {
+    let kept = Array<NativeForeignFieldContract>();
+    for (const field of types[index].fields) {
+      if (!handles.has(field.typeName)) kept.push(copy field);
+    }
+    if (kept.length < types[index].fields.length) {
+      types[index].fields = move kept;
+      if (types[index].layout == "struct" && types[index].resourceRelease.byteLength == 0) types[index].viewOnly = true;
+    }
+    index = index + 1;
+  }
+}
+
 function collectBorrowedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
@@ -5530,6 +5552,7 @@ export function normalizeForeignContractsAt(
   try collectBorrowedHandleTypes(contracts, declarations, inout types, inout place);
   try collectCallbackHandleTypes(contracts, declarations, inout types, inout place);
   try collectParameterHandleTypes(contracts, declarations, inout types, inout place);
+  hideHandleFields(inout types);
   try attachFieldProjectionContracts(contracts, declarations, inout types, inout place);
   // Carbon alone has some 22,000 constants, so look their types up by name
   // rather than scanning every type for each one. The first match wins.
