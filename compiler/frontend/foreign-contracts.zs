@@ -56,10 +56,22 @@ export struct RawForeignContractParameter {
   handleType: String = "";
 }
 
+// `project input: Slice<u8> { data bytes; length count; }`: a pointer and its
+// length are one Z argument.
+export struct RawForeignBufferProjection {
+  name: String;
+  mutable: boolean;
+  data: String;
+  length: String;
+  line: usize;
+  column: usize;
+}
+
 export struct RawForeignFunctionContract {
   name: String;
   parameters: Array<RawForeignContractParameter>;
   callbacks: Array<RawForeignCallbackContract>;
+  buffers: Array<RawForeignBufferProjection> = Array<RawForeignBufferProjection>();
   asyncCallback: String = "";
   asyncBindings: Array<String> = Array<String>();
   asyncReturnBinding: String = "";
@@ -172,6 +184,10 @@ export struct NativeForeignParameterContract {
   literal: String = "";
   // The C++ integer type a call gives this argument; see exactCxxInteger.
   cxxType: String = "";
+  // For a byte buffer's pointer and length: the C type each is passed as, and
+  // for the length, the pointer's position.
+  bufferType: String = "";
+  bufferIndex: usize = 0;
 }
 
 export struct NativeForeignFunctionContract {
@@ -862,6 +878,109 @@ function parseCCallbackTypeLine(
   });
 }
 
+// `[inout] name: Slice<u8> { data pointer; length count; }`, after `project`.
+function parseBufferProjection(
+  inout cursor: ForeignContractCursor,
+  in functionName: String,
+  in earlier: Array<RawForeignBufferProjection>
+): RawForeignBufferProjection throws String {
+  const line = cursor.tokens[cursor.index].line;
+  const column = cursor.tokens[cursor.index].column;
+  if (atText(cursor, "in")) {
+    throw contractError(cursor, "a Slice is already borrowed; omit `in`");
+  }
+  const mutable = atText(cursor, "inout");
+  if (mutable) cursor.index = cursor.index + 1;
+  const name = try expectIdentifier(inout cursor, "the name callers see for the byte buffer");
+  for (const buffer of earlier) {
+    if (buffer.name == name) {
+      throw contractError(cursor, `foreign function "${functionName}" cannot declare byte buffer "${name}" more than once`);
+    }
+  }
+  try expectText(inout cursor, ":");
+  try expectText(inout cursor, "Slice");
+  try expectText(inout cursor, "<");
+  if (!atText(cursor, "u8")) {
+    throw contractError(cursor, "a native byte buffer is a `Slice<u8>`; other element types are not supported");
+  }
+  cursor.index = cursor.index + 1;
+  try expectText(inout cursor, ">");
+  try expectText(inout cursor, "{");
+  let data = "";
+  let length = "";
+  while (!atText(cursor, "}")) {
+    const fact = try takeFact(inout cursor);
+    if (fact == "data") {
+      if (data.byteLength > 0) throw contractError(cursor, `byte buffer "${name}" cannot declare data more than once`);
+      data = try expectNativeName(inout cursor, "a native pointer parameter name after data");
+    } else if (fact == "length") {
+      if (length.byteLength > 0) throw contractError(cursor, `byte buffer "${name}" cannot declare length more than once`);
+      length = try expectNativeName(inout cursor, "a native length parameter name after length");
+    } else {
+      throw contractError(cursor, `expected "data" or "length" in byte buffer "${name}", found "${fact}"`);
+    }
+    try expectText(inout cursor, ";");
+  }
+  try expectText(inout cursor, "}");
+  if (data.byteLength == 0 || length.byteLength == 0) {
+    throw contractErrorAt(cursor, line, column,
+      `byte buffer "${name}" requires both \`data <parameter>;\` and \`length <parameter>;\``);
+  }
+  return RawForeignBufferProjection({ name, mutable, data, length, line, column });
+}
+
+function checkBufferProjections(
+  in cursor: ForeignContractCursor,
+  in functionName: String,
+  in parameters: Array<RawForeignContractParameter>,
+  in buffers: Array<RawForeignBufferProjection>
+): void throws String {
+  let used = Set<String>();
+  for (const buffer of buffers) {
+    let dataFound = false;
+    let lengthFound = false;
+    for (const parameter of parameters) {
+      const isData = parameter.name == buffer.data;
+      const isLength = parameter.name == buffer.length;
+      if (!isData && !isLength) {
+        if (parameter.name == buffer.name) {
+          throw contractErrorAt(cursor, buffer.line, buffer.column,
+            `byte buffer "${buffer.name}" on "${functionName}" has the name of another parameter`);
+        }
+        continue;
+      }
+      if ((isData && isLength) || used.has(parameter.name)) {
+        throw contractErrorAt(cursor, buffer.line, buffer.column,
+          `parameter "${parameter.name}" of "${functionName}" can be only one part of one byte buffer`);
+      }
+      used.add(copy parameter.name);
+      let capability = "value";
+      if (isData) {
+        dataFound = true;
+        capability = buffer.mutable ? "inout" : "in";
+      } else lengthFound = true;
+      if (
+        parameter.capability != capability
+        || parameter.nullable
+        || parameter.nullOnly
+        || parameter.fixedValue.byteLength > 0
+        || parameter.release.byteLength > 0
+        || parameter.literal.byteLength > 0
+        || parameter.handleType.byteLength > 0
+      ) {
+        const written = capability == "value" ? `${parameter.name}: _` : `${capability} ${parameter.name}: _`;
+        throw contractErrorAt(cursor, parameter.line, parameter.column,
+          `byte buffer "${buffer.name}" requires its parameter to be written \`${written}\``);
+      }
+    }
+    if (!dataFound || !lengthFound) {
+      const missing = dataFound ? copy buffer.length : copy buffer.data;
+      throw contractErrorAt(cursor, buffer.line, buffer.column,
+        `byte buffer "${buffer.name}" names unknown parameter "${missing}" of "${functionName}"`);
+    }
+  }
+}
+
 function parseFunction(
   inout cursor: ForeignContractCursor,
   in lifetimes: Array<String>,
@@ -893,6 +1012,7 @@ function parseFunction(
   let invalidates = Array<String>();
   let resultRelease = "";
   let callbacks = Array<RawForeignCallbackContract>();
+  let buffers = Array<RawForeignBufferProjection>();
   let asyncCallback = "";
   let asyncBindings = Array<String>();
   let asyncReturnBinding = "";
@@ -919,10 +1039,16 @@ function parseFunction(
         try expectText(inout cursor, ";");
         continue;
       }
+      if (atText(cursor, "project")) {
+        cursor.index = cursor.index + 1;
+        const buffer = try parseBufferProjection(inout cursor, name, buffers);
+        buffers.push(buffer);
+        continue;
+      }
       if (!atText(cursor, "success")) {
         throw contractError(
           cursor,
-          "only success and invalidates facts are implemented in the first native status tier"
+          "a native status contract takes only success, project, and invalidates facts"
         );
       }
       cursor.index = cursor.index + 1;
@@ -1149,10 +1275,15 @@ function parseFunction(
           try expectText(inout cursor, ";");
           continue;
         }
+        if (fact == "project") {
+          const buffer = try parseBufferProjection(inout cursor, name, buffers);
+          buffers.push(buffer);
+          continue;
+        }
         if (fact != "owned" && fact != "borrowed" && fact != "unclaimed") {
           throw contractError(
             cursor,
-            `native result fact must be "owned", "borrowed", "unclaimed", "invalidates", or "deinit", found "${fact}"`
+            `native result fact must be "owned", "borrowed", "unclaimed", "project", "invalidates", or "deinit", found "${fact}"`
           );
         }
         if (resultOwnership.byteLength > 0) {
@@ -1239,6 +1370,7 @@ function parseFunction(
         && resultRelease.byteLength == 0
         && invalidates.length == 0
         && callbacks.length == 0
+        && buffers.length == 0
       ) {
         throw contractErrorAt(
           cursor,
@@ -1342,10 +1474,12 @@ function parseFunction(
       );
     }
   }
+  try checkBufferProjections(cursor, name, parameters, buffers);
   return RawForeignFunctionContract({
     name,
     parameters,
     callbacks,
+    buffers,
     asyncCallback,
     asyncBindings,
     asyncReturnBinding,
@@ -5101,6 +5235,65 @@ function contractParameterIndex(
   throw `native callback fact names unknown function parameter "${name}"`;
 }
 
+// The pointer or the length of a byte buffer, or none for another parameter.
+// The pointer is what callers see: a slice, whose length C is given beside it.
+function nativeBufferParameter(
+  in declarations: RawForeignModuleDeclarations,
+  in contract: RawForeignFunctionContract,
+  in name: String,
+  rawParameterIndex: usize
+): Option<NativeForeignParameterContract> throws String {
+  const native = view declarations.parameters[rawParameterIndex];
+  for (const buffer of contract.buffers) {
+    if (name == buffer.data) {
+      const pointer = callbackRawResolvedType(native);
+      const compact = compactNativeType(pointer);
+      const constant = compact == "constvoid*" || compact == "constchar*"
+        || compact == "constunsignedchar*" || compact == "constsignedchar*";
+      if (
+        !constant && compact != "void*" && compact != "char*"
+        && compact != "unsignedchar*" && compact != "signedchar*"
+      ) {
+        throw `byte buffer "${buffer.name}" of "${contract.name}" requires a pointer to bytes or void, found ${native.nativeType}`;
+      }
+      if (buffer.mutable && constant) {
+        throw `inout byte buffer "${buffer.name}" of "${contract.name}" requires a pointer C may write through, found ${native.nativeType}`;
+      }
+      return Option.some(NativeForeignParameterContract({
+        name: copy buffer.name,
+        capability: buffer.mutable ? "inout" : "value",
+        abiMode: "bufferData",
+        typeName: "Slice<u8>",
+        nullOnly: false,
+        fixedValue: "",
+        bufferType: pointer,
+      }));
+    }
+    if (name == buffer.length) {
+      const scalar = attempt scalarTypeNameWithCanonical(declarations, native.nativeType, native.canonicalNativeType);
+      const typeName = match (scalar) {
+        success(found) => found;
+        failure(_) => "";
+      };
+      if (!isIntegerTypeName(typeName) && typeName != "usize" && typeName != "isize") {
+        throw `the length of byte buffer "${buffer.name}" of "${contract.name}" requires a C integer, found ${native.nativeType}`;
+      }
+      const cxxType = exactCxxInteger(declarations, native, typeName);
+      return Option.some(NativeForeignParameterContract({
+        name: copy name,
+        capability: "value",
+        abiMode: "bufferLength",
+        typeName,
+        nullOnly: false,
+        fixedValue: "",
+        cxxType,
+        bufferIndex: try contractParameterIndex(contract.parameters, buffer.data),
+      }));
+    }
+  }
+  return Option<NativeForeignParameterContract>.none;
+}
+
 function nativeCallbackIndexForParameter(
   in callbacks: Array<NativeForeignCallbackContract>,
   parameterIndex: usize
@@ -5436,6 +5629,10 @@ function validateObjCMethodContract(
     throw `declaration does not match an Objective-C method "${contract.name}" with parameters (${names})`;
   }
   if (count != 1) throw `declaration is ambiguous across Objective-C selectors for "${contract.name}"`;
+  for (const buffer of contract.buffers) {
+    place = ContractPlace({ line: buffer.line, column: buffer.column });
+    throw `byte buffer "${buffer.name}" is on the Objective-C method "${contract.name}"; only functions take byte buffers yet`;
+  }
   for (const callback of contract.callbacks) {
     let known = false;
     for (const parameter of contract.parameters) {
@@ -6794,6 +6991,14 @@ export function normalizeForeignContractsAt(
         none => {}
       }
       const declared = view contract.parameters[parameterIndex];
+      match (try nativeBufferParameter(declarations, contract, declared.name, rawParameterIndex)) {
+        some(parameter) => {
+          parameters.push(move parameter);
+          parameterIndex = parameterIndex + 1;
+          continue;
+        }
+        none => {}
+      }
       if (declared.literal.byteLength > 0) {
         const textType = attempt foreignValueTypeName(
           declarations,
@@ -7257,6 +7462,18 @@ export function normalizeForeignContractsAt(
         cxxType,
       }));
       parameterIndex = parameterIndex + 1;
+    }
+    if (contract.buffers.length > 0) {
+      // Such a call goes through a generated function that takes only the
+      // arguments a caller writes.
+      if (declarations.overloads[overloadIndex].variadic) {
+        throw `"${contract.name}" takes any number of C arguments, which cannot be combined with a byte buffer yet`;
+      }
+      for (const parameter of parameters) {
+        if (stringStartsWith(parameter.abiMode, "callback")) {
+          throw `callback "${parameter.name}" of "${contract.name}" cannot be combined with a byte buffer yet`;
+        }
+      }
     }
     let nativeReturnType = "";
     let borrowedHandleResult = false;

@@ -1,0 +1,10 @@
+made 1
+sum 10 42 10 5
+counts 10 3 4
+empty 0 -1 -1
+once 7, then 3
+written 9 9 17 16 4
+read 4: 10
+read 2: 2 3
+failed 3
+too large

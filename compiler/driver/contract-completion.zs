@@ -84,7 +84,18 @@ function inTypeTest(in cursor: Cursor): boolean {
 
 // What the block around the marker is about: the word it opens after.
 function blockWord(in cursor: Cursor): String {
-  const open = cursor.enclosing[cursor.at];
+  return blockWordAt(cursor, cursor.enclosing[cursor.at]);
+}
+
+// Whether the marker is in a function's `project` block, which describes a
+// byte buffer; a type's describes a field.
+function inByteBuffer(in cursor: Cursor): boolean {
+  if (blockWord(cursor) != "project") return false;
+  const outer = blockWordAt(cursor, cursor.enclosing[cursor.enclosing[cursor.at]]);
+  return outer == "function" || outer == "throws";
+}
+
+function blockWordAt(in cursor: Cursor, open: usize): String {
   if (open >= cursor.tokens.length || cursor.tokens[open].kind != TokenKind.leftBrace) return "";
   let index = open;
   while (index > 0) {
@@ -112,13 +123,14 @@ function offerFacts(in cursor: Cursor, inout matches: Matches): void {
   else if (block == "type" && childTypeBlock(cursor, cursor.enclosing[cursor.at])) words = Array<String>("when");
   else if (block == "type") {
     words = Array<String>("copy", "move", "deinit", "share", "claim", "thread", "project", "discriminant");
-  } else if (block == "function") words = Array<String>("owned", "borrowed", "unclaimed", "deinit", "invalidates", "callback", "async");
-  else if (block == "throws") words = Array<String>("success", "invalidates", "callback");
+  } else if (block == "function") words = Array<String>("owned", "borrowed", "unclaimed", "deinit", "project", "invalidates", "callback", "async");
+  else if (block == "throws") words = Array<String>("success", "project", "invalidates", "callback");
   else if (block == "callback") words = Array<String>("target", "type", "context", "deinit", "thread", "invoked");
   else if (block == "async") words = Array<String>("return", "throw");
   else if (block == "thread") words = Array<String>("transfer", "share", "deinit");
   else if (block == "discriminant") words = Array<String>("variant", "fallback");
   else if (block == "variant") words = Array<String>("member", "when");
+  else if (inByteBuffer(cursor)) words = Array<String>("data", "length");
   else if (block == "project") words = Array<String>("borrowed");
   else if (block == "parameter") words = Array<String>("fixed", "deinit");
   else {
@@ -148,6 +160,9 @@ function factDetail(in word: String): String {
   if (word == "unclaimed") return "a new object no one owns yet, such as GTK's floating ones; Z claims it";
   if (word == "invalidates") return "ends the views of a parameter or lifetime";
   if (word == "fixed") return "a constant the compiler passes";
+  if (word == "project") return "one value for what C keeps in several places";
+  if (word == "data") return "the parameter that points to the bytes";
+  if (word == "length") return "the parameter that counts them";
   if (word == "success") return "a status that is not an error";
   if (word == "callback") return "how a function parameter is called";
   if (word == "async") return "awaited through its completion callback";
@@ -371,7 +386,8 @@ export function contractCompletions(
     return copy matches.items;
   }
   if (before == "callback" || before == "async" || before == "context" || before == "target"
-    || (before == "deinit" && block == "callback")) {
+    || (before == "deinit" && block == "callback")
+    || ((before == "data" || before == "length") && inByteBuffer(cursor))) {
     offerParameters(cursor, false, inout matches);
     return copy matches.items;
   }

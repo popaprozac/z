@@ -8,6 +8,7 @@ import {
   NativeForeignObjCInterfaceContract,
   NativeForeignObjCMethodContract,
   NativeForeignObjCProtocolContract,
+  NativeForeignParameterContract,
   NativeForeignTypeContract,
 } from "./foreign-contracts.zs";
 import {
@@ -680,6 +681,15 @@ function objcProtocolTypeSignature(
   });
 }
 
+// The compiler gives C this argument itself: a constant, a callback's context
+// or release, or the length of a byte buffer.
+function hiddenFromCallers(in parameter: NativeForeignParameterContract): boolean {
+  return parameter.fixedValue.byteLength > 0
+    || parameter.abiMode == "callbackContext"
+    || parameter.abiMode == "callbackRelease"
+    || parameter.abiMode == "bufferLength";
+}
+
 function foreignFunctionSignature(
   in contract: NativeForeignFunctionContract,
   in contracts: NativeForeignContractSet,
@@ -692,11 +702,7 @@ function foreignFunctionSignature(
   let nativeToVisible = Array<usize>();
   let visibleIndex: usize = 0;
   for (const parameter of contract.parameters) {
-    if (
-      parameter.fixedValue.byteLength > 0
-      || parameter.abiMode == "callbackContext"
-      || parameter.abiMode == "callbackRelease"
-    ) {
+    if (hiddenFromCallers(parameter)) {
       nativeToVisible.push(contract.parameters.length);
       continue;
     }
@@ -797,12 +803,7 @@ function visibleSourceForNativeParameter(
   let source: usize = 0;
   let index: usize = 0;
   while (index < nativeParameter && index < contract.parameters.length) {
-    const parameter = view contract.parameters[index];
-    if (
-      parameter.fixedValue.byteLength == 0
-      && parameter.abiMode != "callbackContext"
-      && parameter.abiMode != "callbackRelease"
-    ) source = source + 1;
+    if (!hiddenFromCallers(contract.parameters[index])) source = source + 1;
     index = index + 1;
   }
   return source;
@@ -897,6 +898,22 @@ function foreignArgumentPlan(
           callbackParameter: copy contract.parameters[callback.parameterIndex].name,
         }));
       }
+      nativeIndex = nativeIndex + 1;
+      continue;
+    }
+    if (parameter.abiMode == "bufferData" || parameter.abiMode == "bufferLength") {
+      const length = parameter.abiMode == "bufferLength";
+      const data = length ? parameter.bufferIndex : nativeIndex;
+      arguments.push(ModuleForeignArgument({
+        kind: copy parameter.abiMode,
+        source: visibleSourceForNativeParameter(contract, data),
+        value: length ? copy parameter.typeName : copy parameter.bufferType,
+        mode: copy contract.parameters[data].capability,
+        thread: "",
+        cxxType: copy parameter.cxxType,
+        callbackFunction: copy contract.name,
+        callbackParameter: copy contract.parameters[data].name,
+      }));
       nativeIndex = nativeIndex + 1;
       continue;
     }

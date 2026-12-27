@@ -301,7 +301,7 @@ Broader contracts still use the Stage-0 compiler.
 | `type @thread(main) (in value: NativeObject) => void;` | Assert the callback signature erased by `SEL` | Concrete types and passing capabilities are checked; the callback signature itself comes from native documentation. `@thread(main)` is a requirement, not scheduling or a delivery guarantee |
 | `context option CONSTANT;` | Name the separate native option used to install the opaque callback context | Constant must exist, match the native option type, and differ from the callback option |
 | `owner handle;` | Tie a callback connection to one borrowed native owner parameter | Z prevents the owner from moving or deinitializing while the connection is live |
-| `project input: Slice<u8> { data data; length length; }` in a function body | Replace a native byte pointer plus `size_t` length with one named borrowed `Slice<u8>` argument | Read-only projections require const native storage; `project inout` requires mutable native storage and explicit `inout` at the Z call site |
+| `project input: Slice<u8> { data data; length length; }` in a function body | Replace a native byte pointer plus its length with one named borrowed `Slice<u8>` argument | `in` on the pointer says C only reads the bytes; `project inout` requires a pointer that isn't `const`, and explicit `inout` at the Z call site. A length narrower than 64 bits is checked at each call |
 | `project bytes: Slice<u8> { data buffer; length size * count; }` in a callback body | Project native callback byte parameters into one named borrowed `Slice<u8>` callback argument | Every named callback parameter and its native type are checked against the typedef |
 | `failure N;` in a callback body | Return numeric native value `N` if the Z callback throws | Checked against the nested callback's native return type, not the enclosing foreign function return |
 | `failure CONSTANT;` in a callback body | Return a header-defined native failure value if the Z callback throws | The constant must exist and be compatible with the callback return type; the thrown Z payload is destroyed at the boundary |
@@ -617,7 +617,7 @@ future contract extensions.
 Callers pass stored fixed arrays, `Array<u8>`, or existing `Slice<u8>` values
 without spelling `in`; a slice is intrinsically borrowed. The declaration's
 `in data` describes the native pointer contract. The length disappears from the
-safe call and is derived from the slice. Lowering remains a direct native call:
+safe call and is derived from the slice, which is made once. Nothing is copied:
 
 ```c
 vendor_hash(input.data, input.length);
@@ -635,11 +635,28 @@ export function vendor_fill(inout data: _, length: _): _ {
 ```
 
 The resulting `vendor_fill(inout destination: Slice<u8>)` requires mutable
-stored Z storage and explicit `inout destination` at the call site. Read-only
-projections require a const native byte pointer; mutable projections require a
-non-const native byte pointer. The current tier supports `u8` and one `size_t`
-length for ordinary calls. Retained pointers, other element types, and
-multi-factor ordinary lengths remain separate reviewed contracts.
+stored Z storage and explicit `inout destination` at the call site. The pointer
+may be to `char`, `signed char`, `unsigned char`, or `void`; a mutable
+projection requires one that isn't `const`.
+
+`in data: _` is a promise when the header leaves out `const`, as Windows'
+`BCryptHashData(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG)` does: it says that C
+only reads the bytes. Z can't check it, and a wrong one lets C change bytes that
+Z lent as read-only.
+
+The length may be any C integer. Z checks a type narrower than 64 bits, such as
+`int` or `DWORD`, at each call, and a slice with more bytes than the type can
+say stops the program:
+
+```text
+Z runtime error: "input" given to vendor_hash has more bytes than its C length can say
+```
+
+An empty slice may give C a null pointer with a length of zero. Retained
+pointers, other element types, multi-factor ordinary lengths, Objective-C
+methods, and functions that also take a callback or variadic arguments remain
+separate reviewed contracts.
+Stage 0 accepts only `size_t` lengths, and requires `const` on what C reads.
 
 ## Why `fixed SQLITE_TRANSIENT` exists
 

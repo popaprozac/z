@@ -6629,6 +6629,68 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(calledOnce.status, 0, calledOnce.stderr);
+  // A `project` line makes C's pointer and length one slice: read or written,
+  // with any integer length, beside handles, constants, outputs, and errors.
+  const byteBuffers = resolve(projectRoot, "tests/fixtures/native-byte-buffers");
+  const byteBuffersRun = spawnSync(driver, ["run", `${byteBuffers}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(byteBuffersRun.status, 0, byteBuffersRun.stderr);
+  assert.equal(byteBuffersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${byteBuffers}.txt`, "utf8"));
+  const bufferProject = resolve(directory, "byte-buffers");
+  mkdirSync(bufferProject);
+  const bufferHeader = readFileSync(`${byteBuffers}.h`, "utf8");
+  const bufferContract = readFileSync(`${byteBuffers}.h.zd`, "utf8");
+  const useBuffers = (command: string, body: string, contract = bufferContract, header = bufferHeader) => {
+    writeFileSync(resolve(bufferProject, "native-byte-buffers.h"), header);
+    writeFileSync(resolve(bufferProject, "native-byte-buffers.h.zd"), contract);
+    writeFileSync(resolve(bufferProject, "main.zs"),
+      `import native from "./native-byte-buffers.h";\nfunction main(): i32 {\n  ${body}\n  return 0;\n}\n`);
+    return spawnSync(driver, [command, resolve(bufferProject, "main.zs")], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+  };
+  // C can't be told the length of a slice that its integer type can't hold.
+  const tooLong = useBuffers("run", "let bytes = Array<u8>();\n  bytes.appendRepeated(1, 256);\n  native.zbuf_tiny(bytes);");
+  assert.notEqual(tooLong.status, 0);
+  assert.match(tooLong.stderr, /Z runtime error: "input" given to zbuf_tiny has more bytes than its C length can say/);
+  const longest = useBuffers("run", "let bytes = Array<u8>();\n  bytes.appendRepeated(1, 255);\n  native.zbuf_tiny(bytes);");
+  assert.equal(longest.status, 0, longest.stderr);
+  for (const [body, message] of [
+    ["const bytes: u8[2] = [1, 2];\n  native.zbuf_sum(bytes, 2);", /"zbuf_sum" expects 1 argument\(s\), found 2/],
+    ["let bytes: u8[2] = [1, 2];\n  native.zbuf_fill(bytes, 3);", /"zbuf_fill" requires inout <mutable binding> for parameter 1/],
+    ["const bytes: u8[2] = [1, 2];\n  native.zbuf_fill(inout bytes, 3);", /inout argument "bytes" requires a mutable let binding/],
+    ["const words: i32[2] = [1, 2];\n  native.zbuf_sum(words);", /expected Slice<u8>/],
+  ] as const) {
+    const refused = useBuffers("check", body);
+    assert.equal(refused.status, 1, body);
+    assert.match(refused.stderr, message, body);
+  }
+  const otherHeader = `${bufferHeader}
+int zbuf_words(const int *data, size_t length);
+int zbuf_each(const unsigned char *data, size_t length, void (*done)(void));
+int zbuf_log(const unsigned char *data, size_t length, ...);
+`;
+  const sum = "project input: Slice<u8> { data data; length length; }";
+  for (const [written, changed, message] of [
+    [sum, "project in input: Slice<u8> { data data; length length; }", /a Slice is already borrowed; omit `in`/],
+    [sum, "project input: Slice<f32> { data data; length length; }", /a native byte buffer is a `Slice<u8>`/],
+    [sum, "project input: Slice<u8> { data data; }", /requires both `data <parameter>;` and `length <parameter>;`/],
+    [sum, "project input: Slice<u8> { data data; length missing; }", /names unknown parameter "missing" of "zbuf_sum"/],
+    [sum, "project input: Slice<u8> { data data; length data; }", /can be only one part of one byte buffer/],
+    [sum, "project inout input: Slice<u8> { data data; length length; }", /requires its parameter to be written `inout data: _`/],
+    ["zbuf_sum(in data: _, length: _): _ {\n    project input", "zbuf_sum(inout data: _, length: _): _ {\n    project inout input",
+      /requires a pointer C may write through, found const unsigned char \*/],
+    ["export function zbuf_sum(", "export function zbuf_words(", /requires a pointer to bytes or void, found const int \*/],
+    ["export function zbuf_sum(in data: _, length: _)", "export function zbuf_each(in data: _, length: _, in done: _)",
+      /callback "done" of "zbuf_each" cannot be combined with a byte buffer yet/],
+    ["export function zbuf_sum(", "export function zbuf_log(", /"zbuf_log" takes any number of C arguments, which cannot be combined with a byte buffer yet/],
+  ] as const) {
+    assert.ok(bufferContract.includes(written), written);
+    const refused = useBuffers("check", "return 0;", bufferContract.replace(written, changed), otherHeader);
+    assert.equal(refused.status, 1, changed);
+    assert.match(refused.stderr, message, changed);
+  }
   // A C callback with a context receives opaque handles as borrowed views,
   // enums, and its context anywhere, including through a typedef such as
   // GLib's gpointer; the adapter takes the header's exact signature.
@@ -10218,6 +10280,8 @@ __attribute__((objc_subclassing_restricted))
       /2:17: error: an async Objective-C projection currently supports zero or one callback value, found 2/],
     [`export function ZDock.later(value: _): _ { ${once} }`, /2:53: error: callback contract names unknown parameter "done" on "ZDock\.later"/],
     ["export function ZDock.later(move value: _): _;", /2:34: error: Objective-C parameter "value" cannot use move with native type "int"/],
+    ["export function ZDock.sizeFor(in name: _, size: _): _ { project text: Slice<u8> { data name; length size; } }",
+      /2:65: error: byte buffer "text" is on the Objective-C method "ZDock\.sizeFor"; only functions take byte buffers yet/],
     ["@thread(main) export type ZDocks;", /2:27: error: declaration names unknown foreign type "ZDocks"/],
   ] as const) {
     writeFileSync(resolve(project, "dock.h.zd"), `declare module "dock.h" {\n${contract}\n}\n`);
@@ -16821,6 +16885,13 @@ test("completes names, members, imports, and contracts through z lsp", async () 
     assert.deepEqual(await child("when z_image_wid|"), ["z_image_width"]);
     assert.deepEqual(await child("when z_image_width(thi|"), ["this"]);
     assert.deepEqual(await contractLabels(contract("  export function z_image_width(in image: _): void throws _ {\n    call|\n  }")), ["callback"]);
+    // A byte buffer: its line, its two facts, and the parameters they name.
+    const buffer = (line: string, result = "_") => contractLabels(contract(
+      `  export function z_image_width(in image: _, count: _): ${result} {\n    ${line}\n  }`));
+    assert.deepEqual(await buffer("proj|"), ["project"]);
+    assert.deepEqual(await buffer("proj|", "void throws _"), ["project"]);
+    assert.deepEqual(await buffer("project input: Slice<u8> { | }"), ["data", "length"]);
+    assert.deepEqual(await buffer("project input: Slice<u8> { data image; length | }", "void throws _"), ["image", "count"]);
 
     // A contract no module imports still says what its words mean.
     const opened = contract([
