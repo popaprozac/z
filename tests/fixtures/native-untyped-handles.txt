@@ -1,0 +1,10 @@
+no session
+session 107
+closed session 107
+destroyed key 257
+closed algorithm 256 0 -2
+257 bits
+failed 7
+closed algorithm 256 0 -2
+close 0
+5

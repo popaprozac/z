@@ -6645,6 +6645,39 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(integerTypesRun.status, 0, integerTypesRun.stderr);
   assert.equal(integerTypesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${integerTypes}.txt`, "utf8"));
+  // Handles that are all `void *` to C, whose release may take fixed numbers,
+  // and UTF-16 text, with and without a declaration.
+  const untypedHandles = resolve(projectRoot, "tests/fixtures/native-untyped-handles");
+  const untypedHandlesRun = spawnSync(driver, ["run", `${untypedHandles}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(untypedHandlesRun.status, 0, untypedHandlesRun.stderr);
+  assert.equal(untypedHandlesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${untypedHandles}.txt`, "utf8"));
+  const handleProject = resolve(directory, "untyped-handles");
+  mkdirSync(handleProject);
+  const handleHeader = readFileSync(`${untypedHandles}.h`, "utf8");
+  const handleContract = readFileSync(`${untypedHandles}.h.zd`, "utf8");
+  const closed = "export function ZCryptClose(move algorithm: _, flags: _ { fixed 0; }, level: _ { fixed -2; }): _;";
+  const opened = 'const session = native.ZNetOpen("a", 1);\n  if (session == null) return 1;';
+  for (const [written, changed, body, message] of [
+    ["", "", `${opened}\n  native.ZCryptBits(session);`, /expected .*ZCryptKey, found .*ZNetSession/],
+    [closed, "", "", /native handle deinit "ZCryptClose" takes 3 arguments; Z passes the handle first, so fix each other one: export function ZCryptClose\(move algorithm: _, flags: _ \{ fixed 0; \}, level: _ \{ fixed 0; \}\): _;/],
+    [closed, closed.replace("move algorithm", "in algorithm"), "", /"ZCryptOpen" releases its result with "ZCryptClose", which must consume one ZCryptAlgorithm/],
+    ["fixed -2", "fixed 40000", "", /fixed number 40000 does not fit parameter "level", which is short/],
+    ["fixed 0; }, level", "fixed -1; }, level", "", /fixed number -1 does not fit parameter "flags", which is unsigned long/],
+    ["provider: null", "provider: _ { fixed 0; }", "", /fixed number 0 requires a C integer; parameter "provider" is LPCWSTR/],
+  ] as const) {
+    assert.ok(handleContract.includes(written), written);
+    writeFileSync(resolve(handleProject, "native-untyped-handles.h"), handleHeader);
+    writeFileSync(resolve(handleProject, "native-untyped-handles.h.zd"), handleContract.replace(written, changed));
+    writeFileSync(resolve(handleProject, "main.zs"),
+      `import native from "./native-untyped-handles.h";\nfunction main(): i32 {\n  ${body}\n  return 0;\n}\n`);
+    const refused = spawnSync(driver, ["check", resolve(handleProject, "main.zs")], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(refused.status, 1, changed || body);
+    assert.match(refused.stderr, message, changed || body);
+  }
   const bufferProject = resolve(directory, "byte-buffers");
   mkdirSync(bufferProject);
   const bufferHeader = readFileSync(`${byteBuffers}.h`, "utf8");
@@ -10061,7 +10094,9 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   assert.equal(result.status, 0, result.stderr);
   const foreign = resolve(project, ".z-cache/foreign");
   // Windows spells a path either way, and only the length is recorded.
-  const spelled = (text: string) => text.replaceAll("\\", "/");
+  // Only the native reader says that a function returns a named `void *`.
+  const spelled = (text: string) => text.replaceAll("\\", "/")
+    .replace(/^(O.*)1000000000000000(?:6void \*|cconst void \*)/gm, (_, line: string) => `${line}0`);
   const read = new Map(readdirSync(foreign).filter((name) => name.endsWith(".zfdcl")).map((name) => {
     // Only the native reader says which classes any thread may use.
     const text = spelled(readFileSync(resolve(foreign, name), "utf8"))

@@ -314,7 +314,7 @@ jobs:
           # Objects in COM's shape, written in C, whose text is UTF-16 on Windows,
           # byte buffers whose lengths C keeps in several integer types, and C's
           # `long`, whose width depends on the platform.
-          for program in native-com-objects native-com-handlers native-byte-buffers native-integer-types; do
+          for program in native-com-objects native-com-handlers native-byte-buffers native-integer-types native-untyped-handles; do
             (cd tests/fixtures && timeout 60 "$z" run $program.zs | tr -d '\r' | tee "$RUNNER_TEMP/$program.txt")
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/$program.txt" | diff <(tr -d '\r' < "tests/fixtures/$program.txt") -
           done
@@ -324,6 +324,12 @@ jobs:
             (cd tests/fixtures/native-com-windows && timeout 60 "$z" run . | tr -d '\r' | tee "$RUNNER_TEMP/com.txt")
             printf '!first, !café 😀 4 1 true\nrunning true stream false\nno prefix -2147221010\n' > "$RUNNER_TEMP/com-expected.txt"
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/com.txt" | diff "$RUNNER_TEMP/com-expected.txt" -
+
+            # And its plain functions: SHA-256 of "abc", an algorithm that doesn't
+            # exist, and the error kept for a file that doesn't.
+            (cd tests/fixtures/native-windows-calls && timeout 60 "$z" run . | tr -d '\r' | tee "$RUNNER_TEMP/calls.txt")
+            printf '186 120 173\nfailed -1073741275\n0 2\n' > "$RUNNER_TEMP/calls-expected.txt"
+            grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/calls.txt" | diff "$RUNNER_TEMP/calls-expected.txt" -
           fi
 
           cd examples/interop/c/z-export

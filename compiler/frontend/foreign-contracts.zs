@@ -190,6 +190,8 @@ export struct NativeForeignParameterContract {
   bufferIndex: usize = 0;
   // For a pointer to one of C's `long` types: that type (distinctPointeeType).
   pointeeType: String = "";
+  // UTF-16 text: C gets a converted copy of Z's (isWideText).
+  wideText: boolean = false;
 }
 
 export struct NativeForeignFunctionContract {
@@ -257,6 +259,8 @@ export struct NativeForeignTypeContract {
   threadShare: boolean = false;
   threadDeinit: boolean = false;
   members: Array<NativeForeignCxxMemberContract> = Array<NativeForeignCxxMemberContract>();
+  // What the release takes after the handle, as C text: `, 0`.
+  releaseArguments: String = "";
   // A shared handle (`share`, optionally `claim`): a copy and a borrowed
   // result take a reference with resourceShare; an unclaimed result is taken
   // with resourceClaim.
@@ -639,10 +643,7 @@ function parseParameter(
             `foreign parameter "${name}" cannot declare fixed more than once`
           );
         }
-        fixedValue = try expectNativeName(
-          inout cursor,
-          "a native constant after `fixed`"
-        );
+        fixedValue = try parseStatusValue(inout cursor);
         try expectText(inout cursor, ";");
         continue;
       }
@@ -747,7 +748,7 @@ function parseStatusValue(
   if (cursor.tokens[cursor.index].kind != TokenKind.number) {
     throw contractError(
       cursor,
-      "expected an integer status value or header constant"
+      "expected an integer or header constant"
     );
   }
   const token = cursor.tokens[cursor.index].text.copyBytes(
@@ -760,7 +761,7 @@ function parseStatusValue(
     if (byte < 48 || byte > 57) {
       throw contractError(
         cursor,
-        "the first native status tier requires a decimal integer"
+        "expected a decimal integer"
       );
     }
     index = index + 1;
@@ -3176,6 +3177,30 @@ function exactCxxInteger(
   return spelling == "int" ? "" : spelling;
 }
 
+// Windows calls text that ends in a zero `LPCWSTR` or `PCWSTR`. `LPCWCH` is the
+// same C type, for text that may not end in one.
+export function namesWideText(in nativeType: String): boolean {
+  const name = withoutLeadingConst(nativeType);
+  return name == "LPCWSTR" || name == "PCWSTR";
+}
+
+function isWideText(in parameter: RawForeignParameter): boolean {
+  const resolved = resolvedParameterType(parameter);
+  return namesWideText(parameter.nativeType) && compactNativeType(resolved) == "constwchar_t*";
+}
+
+function wideTextParameter(in name: String, in capability: String): NativeForeignParameterContract {
+  return NativeForeignParameterContract({
+    name: copy name,
+    capability: copy capability,
+    abiMode: "value",
+    typeName: "cstring",
+    nullOnly: false,
+    fixedValue: "",
+    wideText: true,
+  });
+}
+
 // A header parameter: a C++ `const T &` lends `T` (Z `in`); other spellings
 // are values. Mutable and rvalue references are a later tier.
 function foreignInferredParameter(
@@ -4078,9 +4103,10 @@ function typedefHandleCanonical(
   return canonicalNativeType.copyBytes(0, canonicalNativeType.byteLength);
 }
 
-// A typedef of an untyped pointer, such as CFTypeRef (`const void *`). Only a
-// type block makes one a handle, and only that spelling names it: any other
-// `void *` is something else.
+// A typedef of an untyped pointer, such as CFTypeRef (`const void *`) or
+// Windows' HINTERNET. A type block, or a function that names its release, makes
+// one a handle, and only that spelling names it: any other `void *` is
+// something else.
 function untypedHandleTypedef(in nativeType: String, in canonicalNativeType: String): boolean {
   return pointerStarCount(nativeType) == 0
     && (canonicalNativeType == "const void *" || canonicalNativeType == "void *");
@@ -4152,7 +4178,7 @@ function validateHandleRelease(
   // discards that status on an implicit deinit path. Stage 0 validates the
   // consumed pointer identity without requiring a void return, so native
   // metadata must preserve the same contract.
-  if (overload.parameterCount != 1) {
+  if (overload.parameterCount == 0 || (overload.parameterCount != 1 && role != "deinit")) {
     throw `native handle ${role} "${release}" must take one pointer value`;
   }
   const parameter = view declarations.parameters[overload.parameterStart];
@@ -4192,26 +4218,77 @@ function validateReleaseConsumes(
   in declarations: RawForeignModuleDeclarations,
   in producer: String,
   in nativeType: String,
-  in release: String
+  in release: String,
+  returned: boolean
 ): void throws String {
   const releaseIndex = try findRawFunction(declarations, release);
   const overload = view declarations.overloads[declarations.functions[releaseIndex].overloadStart];
-  if (overload.parameterCount != 1) return;
   const parameter = view declarations.parameters[overload.parameterStart];
   const canonical = optionalNativeType(parameter.canonicalNativeType);
   const released = canonical.byteLength > 0 ? bareNativeSpelling(canonical) : bareNativeSpelling(parameter.nativeType);
-  if (released == "void *" || released == "const void *") return;
+  const untyped = released == "void *" || released == "const void *";
+  let declared = false;
   for (const contract of contracts.functions) {
-    if (contract.name == release && contract.parameters.length == 1 && contract.parameters[0].capability == "move") return;
+    if (contract.name != release || contract.parameters.length == 0) continue;
+    if (contract.parameters[0].capability == "move") return;
+    declared = true;
   }
-  const name = match (in parameter.name) {
-    some(written) => copy written;
-    none => "handle";
-  };
-  throw `"${producer}" releases its result with "${release}", which must consume one ${bareNativeSpelling(nativeType)}; declare its parameter \`move\` to state that it does: export function ${release}(move ${name}: _): _;`;
+  // Z code can't call these without a declaration.
+  if (!declared && (untyped || !returned)) return;
+  if (untyped && parameter.nativeType != nativeType) return;
+  throw `"${producer}" releases its result with "${release}", which must consume one ${bareNativeSpelling(nativeType)}; declare its parameter \`move\` to state that it does: ${releaseDeclaration(declarations, release)}`;
+}
+
+// What a release takes after the handle, as Windows'
+// `BCryptCloseAlgorithmProvider(handle, 0)` does. Z runs it with no caller to
+// ask, so its declaration fixes every one.
+function fixedReleaseArguments(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  in release: String
+): String throws String {
+  const releaseIndex = try findRawFunction(declarations, release);
+  const overload = view declarations.overloads[declarations.functions[releaseIndex].overloadStart];
+  let arguments = "";
+  let index: usize = 1;
+  while (index < overload.parameterCount) {
+    let value = "";
+    for (const contract of contracts.functions) {
+      if (contract.name != release || index >= contract.parameters.length) continue;
+      if (contract.parameters[index].fixedValue.byteLength == 0) continue;
+      value = try fixedArgument(contract.parameters[index], declarations, overload.parameterStart + index);
+    }
+    if (value.byteLength == 0) {
+      throw `native handle deinit "${release}" takes ${overload.parameterCount} arguments; Z passes the handle first, so fix each other one: ${releaseDeclaration(declarations, release)}`;
+    }
+    arguments = `${arguments}, ${value}`;
+    index = index + 1;
+  }
+  return arguments;
+}
+
+// The line that declares `release` as consuming the handle.
+function releaseDeclaration(in declarations: RawForeignModuleDeclarations, in release: String): String {
+  let parameters = "";
+  for (const function_ of declarations.functions) {
+    if (function_.qualifiedName != release) continue;
+    const overload = view declarations.overloads[function_.overloadStart];
+    let index: usize = 0;
+    while (index < overload.parameterCount) {
+      const name = match (in declarations.parameters[overload.parameterStart + index].name) {
+        some(written) => copy written;
+        none => index == 0 ? "handle" : `argument${index}`;
+      };
+      if (index == 0) parameters = `move ${name}: _`;
+      else parameters = `${parameters}, ${name}: _ { fixed 0; }`;
+      index = index + 1;
+    }
+  }
+  return `export function ${release}(${parameters}): _;`;
 }
 
 function appendOwnedHandleType(
+  in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
   in nativeType: String,
   in canonicalNativeType: String,
@@ -4219,7 +4296,11 @@ function appendOwnedHandleType(
   inout types: Array<NativeForeignTypeContract>
 ): void throws String {
   const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
-  if (pointerStarCount(nativeType) != 1 && typedefCanonical.byteLength == 0) {
+  if (
+    pointerStarCount(nativeType) != 1
+    && typedefCanonical.byteLength == 0
+    && !untypedHandleTypedef(nativeType, canonicalNativeType)
+  ) {
     throw `owned native handle ${nativeType} requires a pointer to a C struct`;
   }
   match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
@@ -4232,13 +4313,15 @@ function appendOwnedHandleType(
     none => {}
   }
   try validateHandleRelease(declarations, nativeType, canonicalNativeType, release, "deinit");
-  try recordHandleType(nativeType, canonicalNativeType, release, inout types);
+  const arguments = try fixedReleaseArguments(contracts, declarations, release);
+  try recordHandleType(nativeType, canonicalNativeType, release, arguments, inout types);
 }
 
 function recordHandleType(
   in nativeType: String,
   in canonicalNativeType: String,
   in release: String,
+  in releaseArguments: String,
   inout types: Array<NativeForeignTypeContract>
 ): void throws String {
   const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
@@ -4263,6 +4346,7 @@ function recordHandleType(
     text: isTextPointer(nativeType) || isTextPointer(canonicalNativeType),
     underlyingType: "",
     layout: "opaque",
+    releaseArguments: copy releaseArguments,
     resourceRelease: release.copyBytes(0, release.byteLength),
     fields: Array<NativeForeignFieldContract>(),
     viewOnly: false,
@@ -4371,12 +4455,7 @@ function collectSharedHandleTypes(
     if (contract.claim.byteLength > 0) {
       try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.claim, "claim");
     }
-    if (untypedHandleTypedef(nativeType, canonicalNativeType)) {
-      try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.release, "deinit");
-      try recordHandleType(nativeType, canonicalNativeType, contract.release, inout types);
-    } else {
-      try appendOwnedHandleType(declarations, nativeType, canonicalNativeType, contract.release, inout types);
-    }
+    try appendOwnedHandleType(contracts, declarations, nativeType, canonicalNativeType, contract.release, inout types);
     match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
       some(index) => {
         types[index].resourceShare = contract.share.copyBytes(0, contract.share.byteLength);
@@ -4607,6 +4686,7 @@ function settleChildHandleType(
     place = ContractPlace({ line: contract.line, column: contract.column });
   }
   const release = copy types[parentIndex].resourceRelease;
+  const releaseArguments = copy types[parentIndex].releaseArguments;
   const share = copy types[parentIndex].resourceShare;
   const claim = copy types[parentIndex].resourceClaim;
   const affinity = copy types[parentIndex].executorAffinity;
@@ -4622,7 +4702,7 @@ function settleChildHandleType(
       index = found;
     }
     none => {
-      try recordHandleType(nativeType, canonicalNativeType, release, inout types);
+      try recordHandleType(nativeType, canonicalNativeType, release, releaseArguments, inout types);
       index = match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
         some(found) => found;
         none => throw `native handle ${nativeType} was not recorded`;
@@ -4630,6 +4710,7 @@ function settleChildHandleType(
     }
   }
   types[index].resourceRelease = release;
+  types[index].releaseArguments = releaseArguments;
   types[index].resourceShare = share;
   types[index].resourceClaim = claim;
   types[index].executorAffinity = affinity;
@@ -4725,9 +4806,17 @@ function spellOutNamedOutput(
   inout nativeType: String,
   inout canonicalNativeType: String
 ): void {
+  const resolved = callbackRawResolvedType(raw);
+  // `BCRYPT_KEY_HANDLE *`: Clang doesn't resolve a name behind a pointer.
+  if (pointerStarCount(nativeType) == 1 && pointerStarCount(canonicalNativeType) != 2) {
+    const compact = compactNativeType(resolved);
+    if (compact == "void**") canonicalNativeType = "void * *";
+    if (compact == "constvoid**") canonicalNativeType = "const void * *";
+    return;
+  }
   if (pointerStarCount(nativeType) != 0 || pointerStarCount(canonicalNativeType) != 1) return;
   nativeType = copy canonicalNativeType;
-  canonicalNativeType = callbackRawResolvedType(raw);
+  canonicalNativeType = resolved;
 }
 
 function collectOwnedHandleTypes(
@@ -4756,6 +4845,7 @@ function collectOwnedHandleTypes(
       let releasedCanonical = copy returnCanonical;
       releasedHandleSpelling(contracts, declarations, inout released, inout releasedCanonical);
       try appendOwnedHandleType(
+        contracts,
         declarations,
         released,
         releasedCanonical,
@@ -4767,7 +4857,8 @@ function collectOwnedHandleTypes(
         declarations,
         contract.name,
         released,
-        contract.resultRelease
+        contract.resultRelease,
+        true
       );
     }
     let parameterIndex: usize = 0;
@@ -4802,11 +4893,20 @@ function collectOwnedHandleTypes(
         }
         releasedHandleSpelling(contracts, declarations, inout producedType, inout producedCanonical);
         try appendOwnedHandleType(
+          contracts,
           declarations,
           producedType,
           producedCanonical,
           parameter.release,
           inout types
+        );
+        try validateReleaseConsumes(
+          contracts,
+          declarations,
+          contract.name,
+          producedType,
+          parameter.release,
+          false
         );
       }
       parameterIndex = parameterIndex + 1;
@@ -5020,6 +5120,59 @@ function fixedConstantMatchesParameter(
     failure(_) => return false;
   }
   return constantName == parameterName;
+}
+
+// The C text of a fixed number, or "" when `typeName` can't hold it.
+function fixedNumberText(in value: String, in typeName: String): String {
+  const negative = value.byteAt(0) == 45;
+  const signed = typeName.byteAt(0) == 105;
+  const maximum: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+  let magnitude: u64 = 0;
+  let index: usize = negative ? 1 : 0;
+  while (index < value.byteLength) {
+    const digit = u64(value.byteAt(index) - 48);
+    if (magnitude > (maximum - digit) / 10) return "";
+    magnitude = magnitude * 10 + digit;
+    index = index + 1;
+  }
+  let width: u64 = 64;
+  if (typeName == "i8" || typeName == "u8") width = 8;
+  if (typeName == "i16" || typeName == "u16") width = 16;
+  if (typeName == "i32" || typeName == "u32") width = 32;
+  let limit = maximum >> (64 - width);
+  if (signed) limit = limit >> 1;
+  if (negative && signed) limit = limit + 1;
+  if (negative && !signed) limit = 0;
+  if (magnitude > limit) return "";
+  // C has no literal for the smallest number, and none above i64's largest
+  // without a suffix.
+  if (magnitude > maximum >> 1) return negative ? "(-9223372036854775807 - 1)" : `${magnitude}u`;
+  return negative && magnitude > 0 ? `-${magnitude}` : `${magnitude}`;
+}
+
+// What C receives for a `fixed` parameter: a number, or a header's constant.
+function fixedArgument(
+  in parameter: RawForeignContractParameter,
+  in declarations: RawForeignModuleDeclarations,
+  rawParameterIndex: usize
+): String throws String {
+  const raw = view declarations.parameters[rawParameterIndex];
+  if (isDecimalStatusValue(parameter.fixedValue)) {
+    const typeName = testScalarTypeName(declarations, raw.nativeType, raw.canonicalNativeType);
+    if (!isIntegerTypeName(typeName) && typeName != "usize" && typeName != "isize") {
+      throw `fixed number ${parameter.fixedValue} requires a C integer; parameter "${parameter.name}" is ${raw.nativeType}`;
+    }
+    const text = fixedNumberText(parameter.fixedValue, typeName);
+    if (text.byteLength == 0) {
+      throw `fixed number ${parameter.fixedValue} does not fit parameter "${parameter.name}", which is ${raw.nativeType}`;
+    }
+    return text;
+  }
+  const constantIndex = try findRawConstant(declarations, parameter.fixedValue);
+  if (!fixedConstantMatchesParameter(declarations, constantIndex, rawParameterIndex)) {
+    throw `fixed foreign constant "${parameter.fixedValue}" has type ${declarations.constants[constantIndex].typeName}, expected ${raw.nativeType} for parameter "${parameter.name}"`;
+  }
+  return copy declarations.constants[constantIndex].nativeName;
 }
 
 function foreignTypeContractDeclarationIndex(
@@ -7220,32 +7373,25 @@ export function normalizeForeignContractsAt(
         continue;
       }
       if (contract.parameters[parameterIndex].fixedValue.byteLength > 0) {
-        const constantIndex = try findRawConstant(
-          declarations,
-          contract.parameters[parameterIndex].fixedValue
-        );
-        if (!fixedConstantMatchesParameter(
-          declarations,
-          constantIndex,
-          rawParameterIndex
-        )) {
-          throw `fixed foreign constant "${contract.parameters[parameterIndex].fixedValue}" has type ${declarations.constants[constantIndex].typeName}, expected ${declarations.parameters[rawParameterIndex].nativeType} for parameter "${contract.parameters[parameterIndex].name}"`;
-        }
         parameters.push(NativeForeignParameterContract({
-          name: contract.parameters[parameterIndex].name.copyBytes(
-            0,
-            contract.parameters[parameterIndex].name.byteLength
-          ),
+          name: copy contract.parameters[parameterIndex].name,
           capability: "value",
           abiMode: "value",
           typeName: "",
           nullOnly: false,
-          fixedValue: declarations.constants[constantIndex]
-            .nativeName.copyBytes(
-              0,
-              declarations.constants[constantIndex].nativeName.byteLength
-            ),
+          fixedValue: try fixedArgument(contract.parameters[parameterIndex], declarations, rawParameterIndex),
         }));
+        parameterIndex = parameterIndex + 1;
+        continue;
+      }
+      if (
+        isWideText(declarations.parameters[rawParameterIndex])
+        && (contract.parameters[parameterIndex].capability == "in" || contract.parameters[parameterIndex].capability == "value")
+        && !contract.parameters[parameterIndex].nullable
+        && contract.callbacks.length == 0
+      ) {
+        // shortcut: not beside a closure, until generated functions take closures
+        parameters.push(wideTextParameter(contract.parameters[parameterIndex].name, contract.parameters[parameterIndex].capability));
         parameterIndex = parameterIndex + 1;
         continue;
       }
@@ -7867,6 +8013,15 @@ export function normalizeForeignContractsAt(
     let representable = true;
     let parameterIndex: usize = 0;
     while (parameterIndex < overload.parameterCount) {
+      if (isWideText(declarations.parameters[overload.parameterStart + parameterIndex])) {
+        const name = match (in declarations.parameters[overload.parameterStart + parameterIndex].name) {
+          some(written) => copy written;
+          none => `argument${parameterIndex}`;
+        };
+        inferredParameters.push(wideTextParameter(name, "value"));
+        parameterIndex = parameterIndex + 1;
+        continue;
+      }
       const inferred = attempt foreignInferredParameter(
         declarations,
         types,
