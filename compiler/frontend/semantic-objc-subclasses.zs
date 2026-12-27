@@ -770,7 +770,7 @@ export function prepareNativeObjCSubclassTypes(
         foreignText: signature.foreignText,
         foreignResourceRelease: copy signature.foreignResourceRelease,
         foreignResourceShare: copy signature.foreignResourceShare,
-        foreignResourceSink: copy signature.foreignResourceSink,
+        foreignResourceClaim: copy signature.foreignResourceClaim,
         foreignDiscriminantMember: copy signature.foreignDiscriminantMember,
         foreignDiscriminantType: copy signature.foreignDiscriminantType,
         foreignUnionVariants: copy signature.foreignUnionVariants,

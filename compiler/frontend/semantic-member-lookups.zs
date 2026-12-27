@@ -821,7 +821,7 @@ export function rebaseModuleFunctionSignature(
     classIdentityParameterIndices,
     invalidatesParameters,
     invalidatesLifetimes,
-    foreignResultAcquire: signature.foreignResultAcquire,
+    foreignResultAcquire: copy signature.foreignResultAcquire,
     returnType: rebaseTypeName(
       modules,
       fromModuleIndex,

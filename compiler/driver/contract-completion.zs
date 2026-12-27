@@ -85,8 +85,8 @@ function offerFacts(in cursor: Cursor, inout matches: Matches): void {
   let words = Array<String>();
   if (block == "module") words = Array<String>("export", "lifetime");
   else if (block == "type") {
-    words = Array<String>("copy", "move", "deinit", "share", "sink", "thread", "project", "discriminant");
-  } else if (block == "function") words = Array<String>("owned", "borrowed", "deinit", "invalidates", "callback", "async");
+    words = Array<String>("copy", "move", "deinit", "share", "claim", "thread", "project", "discriminant");
+  } else if (block == "function") words = Array<String>("owned", "borrowed", "unclaimed", "deinit", "invalidates", "callback", "async");
   else if (block == "throws") words = Array<String>("success", "invalidates", "callback");
   else if (block == "callback") words = Array<String>("target", "type", "context", "deinit", "thread", "invoked");
   else if (block == "async") words = Array<String>("return", "throw");
@@ -119,6 +119,7 @@ function factDetail(in word: String): String {
   if (word == "_") return "the type the header declares";
   if (word == "owned") return "the caller owns the result";
   if (word == "borrowed") return "the library keeps the result; `from` names what it lives as long as";
+  if (word == "unclaimed") return "a new object no one owns yet, such as GTK's floating ones; Z claims it";
   if (word == "invalidates") return "ends the views of a parameter or lifetime";
   if (word == "fixed") return "a constant the compiler passes";
   if (word == "success") return "a status that is not an error";
@@ -128,7 +129,7 @@ function factDetail(in word: String): String {
   if (word == "invoked") return "once or repeatedly";
   if (word == "context") return "the parameter passed back to the callback";
   if (word == "share") return "threads may share it, or the function that takes a reference";
-  if (word == "sink") return "the function that takes a floating reference";
+  if (word == "claim") return "the function that takes an unclaimed result";
   if (word == "deinit") return "the function that releases it";
   return "contract keyword";
 }
@@ -378,7 +379,7 @@ function offerHeaderNames(
     return true;
   }
   const none = Set<String>();
-  if (before == "deinit" || before == "share" || before == "sink") {
+  if (before == "deinit" || before == "share" || before == "claim") {
     offerFunctions(header, path, none, true, inout matches);
     return true;
   }

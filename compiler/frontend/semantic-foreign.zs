@@ -571,7 +571,7 @@ function objcInterfaceTypeSignature(
     foreignUnderlyingType: "",
     foreignResourceRelease: "",
     foreignResourceShare: "",
-    foreignResourceSink: "",
+    foreignResourceClaim: "",
     foreignObjCSuperName: superName,
     foreignObjCSubclassingRestricted: interface_.subclassingRestricted,
     foreignObjCAvailability: availability,
@@ -649,7 +649,7 @@ function objcProtocolTypeSignature(
     foreignUnderlyingType: "",
     foreignResourceRelease: "",
     foreignResourceShare: "",
-    foreignResourceSink: "",
+    foreignResourceClaim: "",
     foreignObjCProtocolName: protocol.nativeName.copyBytes(
       0,
       protocol.nativeName.byteLength
@@ -767,7 +767,7 @@ function foreignFunctionSignature(
     viewParameter,
     invalidatesParameters,
     invalidatesLifetimes,
-    foreignResultAcquire: contract.resultAcquire,
+    foreignResultAcquire: copy contract.resultAcquire,
     returnType: localObjCTypeName(
       contracts,
       indices,
@@ -1368,7 +1368,7 @@ function foreignTypeSignature(
       type.resourceRelease.byteLength
     ),
     foreignResourceShare: type.resourceShare.copyBytes(0, type.resourceShare.byteLength),
-    foreignResourceSink: type.resourceSink.copyBytes(0, type.resourceSink.byteLength),
+    foreignResourceClaim: type.resourceClaim.copyBytes(0, type.resourceClaim.byteLength),
     foreignDiscriminantMember: type.discriminantMember.copyBytes(
       0,
       type.discriminantMember.byteLength

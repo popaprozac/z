@@ -10,7 +10,7 @@ function references(in object: Shared.ZSharedObject): i32 {
 }
 
 function run(): void {
-  // A floating reference is sunk, a full one adopted, and a borrowed one
+  // An unclaimed object is claimed, an owned one adopted, and a borrowed one
   // gets Z's own reference beside its container's.
   const floating = Shared.z_shared_new_floating(1);
   const full = Shared.z_shared_new_full(2);
@@ -36,8 +36,16 @@ function run(): void {
   console.log(`${Shared.z_shared_value(in objects[1])} ${references(in kept)} ${Shared.z_shared_live_count()}`);
 }
 
+function hold(): void {
+  const held = Shared.z_shared_held();
+  console.log(`held ${references(in held)}`);
+}
+
 function main(): i32 {
   run();
+  // A borrowed object that is still unclaimed stays so: it is not Z's to take.
+  hold();
+  console.log(`left ${Shared.z_shared_held_references()}`);
   console.log(`live ${Shared.z_shared_live_count()}`);
   return 0;
 }

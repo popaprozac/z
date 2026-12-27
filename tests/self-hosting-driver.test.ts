@@ -7622,7 +7622,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     ["move;\n    deinit;\n  }\n  export type zcpp.UniqueValue {\n    move;\n    deinit;", '6:15: error[Z0801]: foreign type "zcpp.UniqueValue" is declared more than once'],
     ["move;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare deterministic deinit'],
     ["deinit;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare copy or move'],
-    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "sink", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
+    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "claim", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
     ["move;\n    deinit;\n    thread {\n      transfer;\n      share;\n    }", '7:7: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract cannot declare both transfer and share; share already implies transfer'],
     ["move;\n    deinit;\n    thread {\n      deinit;\n    }", '5:5: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract requires transfer or share'],
   ]) {
@@ -9917,7 +9917,7 @@ typedef struct ZAccent { int size; /* é */ int width; } ZAccent;
     "./forms.h",
     "./old.h",
     "./accents.h",
-    ...["foreign-functions-only.h", "native-shared-handles.h", "native-typedef-handles.h", "native-union.h", "value-resource.h"].map(
+    ...["foreign-functions-only.h", "native-callback-shared-handles.h", "native-typedef-handles.h", "native-union.h", "value-resource.h"].map(
       (name) => resolve(projectRoot, "tests/fixtures", name).replaceAll("\\", "/"),
     ),
     "stdio.h",
@@ -13220,12 +13220,12 @@ test("shares reference-counted handles natively", () => {
     encoding: "utf8",
   });
   assert.equal(run.status, 0, run.stderr);
-  // Reference counts after a sunk floating result, an adopted full one, and a
-  // borrowed one; then copies; then the container's release. `live 0`: every
-  // reference Z took was released.
+  // Reference counts after a claimed result, an adopted full one, and a
+  // borrowed one; then copies; then the container's release; then a borrowed
+  // object no one has claimed. `live 0`: every reference Z took was released.
   assert.equal(
-    run.stdout.split("\n").slice(-7).join("\n"),
-    "1 1 2\n3 2 3\nmissing\nfound 3 4\n3 3 3\nlive 0\n",
+    run.stdout.split("\n").slice(-9).join("\n"),
+    "1 1 2\n3 2 3\nmissing\nfound 3 4\n3 3 3\nheld 2\nleft 1\nlive 0\n",
   );
 
   const contractPath = resolve(project, "native-shared-handles.h.zd");
@@ -13233,17 +13233,21 @@ test("shares reference-counted handles natively", () => {
   for (const [contract, expected] of [
     [
       contractSource.replace(
-        "  export function z_shared_new_floating(value: _): _ {\n    borrowed;\n  }",
+        "  export function z_shared_new_floating(value: _): _ {\n    unclaimed;\n  }",
         "  export function z_shared_new_floating(value: _): _;",
       ),
-      /native shared handle producer "z_shared_new_floating" must declare owned or borrowed result ownership/,
+      /native shared handle producer "z_shared_new_floating" must declare owned, borrowed, or unclaimed result ownership/,
+    ],
+    [
+      contractSource.replace("    claim z_shared_ref_sink;\n", ""),
+      /"z_shared_new_floating" returns an unclaimed ZSharedObject, but the type names no `claim` function/,
     ],
     [
       contractSource.replace("    owned;", "    deinit z_shared_unref;"),
-      /foreign function "z_shared_new_full" returns shared ZSharedObject, which its type releases; replace `deinit z_shared_unref;` with `owned;` or `borrowed;`/,
+      /foreign function "z_shared_new_full" returns shared ZSharedObject, which its type releases; replace `deinit z_shared_unref;` with `owned;`, `borrowed;`, or `unclaimed;`/,
     ],
     [
-      contractSource.replace("    sink z_shared_ref_sink;", "    sink z_shared_ref_sink;\n    copy;"),
+      contractSource.replace("    claim z_shared_ref_sink;", "    claim z_shared_ref_sink;\n    copy;"),
       /shared foreign type "ZSharedObject" copies by share and cannot also declare copy or move/,
     ],
     [

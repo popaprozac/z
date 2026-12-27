@@ -7167,12 +7167,12 @@ function appendExpression(
     const operand = declaration.expressions[index].children[0];
     output.append("Z_");
     output.append(declaration.expressions[index].value);
-    // A borrowed shared-handle result takes its reference with the type's
-    // sink; every other retain takes another reference.
+    // An unclaimed shared-handle result is taken with the type's claim;
+    // every other retain takes another reference.
     if (
       declaration.expressions[index].labels.length == 1
-      && declaration.expressions[index].labels[0] == "acquire"
-    ) output.append("_acquire(");
+      && declaration.expressions[index].labels[0] == "claim"
+    ) output.append("_claim(");
     else output.append("_retain(");
     try appendExpression(inout output, declaration, operand);
     output.append(")");
@@ -34448,16 +34448,13 @@ function emitLoweredC(
     output.append(resource.releaseName);
     output.append("(*self);\n}\n\n");
     if (resource.retainName.byteLength == 0) continue;
-    // A shared handle: a copy takes a reference, and a borrowed result takes
-    // one with the type's sink (a floating reference becomes Z's own).
-    let acquireName = resource.sinkName.copyBytes(0, resource.sinkName.byteLength);
-    if (acquireName.byteLength == 0) {
-      acquireName = resource.retainName.copyBytes(0, resource.retainName.byteLength);
-    }
+    // A shared handle: a copy and a borrowed result take a reference, and an
+    // unclaimed result becomes Z's own.
     output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_retain(${resource.storageName} value) {\n`);
     output.append(`  if (value != NULL) (void)${resource.retainName}(value);\n  return value;\n}\n\n`);
-    output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_acquire(${resource.storageName} value) {\n`);
-    output.append(`  if (value != NULL) (void)${acquireName}(value);\n  return value;\n}\n\n`);
+    if (resource.claimName.byteLength == 0) continue;
+    output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_claim(${resource.storageName} value) {\n`);
+    output.append(`  if (value != NULL) (void)${resource.claimName}(value);\n  return value;\n}\n\n`);
   }
   for (const declaration of program.fixedArrays) {
     if (!loweredTypeNeedsDeinit(program, declaration.elementType)) continue;
