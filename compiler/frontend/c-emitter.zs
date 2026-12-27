@@ -5735,6 +5735,10 @@ function appendNarrowedReadCast(
   in declaration: LoweredFunction,
   index: usize
 ): boolean {
+  if (declaration.expressions[index].handleNarrowedType.byteLength > 0) {
+    output.append(`((${declaration.expressions[index].handleNarrowedType})`);
+    return true;
+  }
   if (declaration.expressions[index].objectiveCNarrowedClass.byteLength == 0) return false;
   output.append("((");
   output.append(declaration.expressions[index].objectiveCNarrowedClass);
@@ -5810,6 +5814,23 @@ function appendExpression(
 ): void throws String {
   if (declaration.expressions[index].kind == LoweredExpressionKind.traitValue) {
     try appendTraitValue(inout output, declaration, index);
+    return;
+  }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.handleCast
+    || declaration.expressions[index].kind == LoweredExpressionKind.handleInstanceOf
+    || declaration.expressions[index].kind == LoweredExpressionKind.handleCheck) {
+    const handle = view declaration.expressions[index];
+    if (handle.children.length != 1) throw "native C emission received a malformed handle conversion";
+    if (handle.kind == LoweredExpressionKind.handleInstanceOf) output.append(`Z_${handle.value}_is`);
+    if (handle.kind == LoweredExpressionKind.handleCheck) output.append(`Z_${handle.value}_check`);
+    output.append(`((${handle.value})(`);
+    try appendExpression(inout output, declaration, handle.children[0]);
+    output.append(")");
+    if (handle.kind == LoweredExpressionKind.handleCheck) {
+      output.append(", ");
+      appendCStringLiteral(inout output, handle.labels[0]);
+    }
+    output.append(")");
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.traitInstanceOf) {
@@ -8915,9 +8936,9 @@ function appendBorrowedTemporaryInitializers(
           == LoweredExpressionKind.structValue
         || declaration.expressions[declaration.expressions[index].children[0]].kind
           == LoweredExpressionKind.traitValue))
+    && !labelsContain(declaration.expressions[index].labels, "cleanup-free")
     && !(declaration.expressions[index].labels.length == 1
       && (declaration.expressions[index].labels[0] == "discarded"
-        || declaration.expressions[index].labels[0] == "cleanup-free"
         || declaration.expressions[index].labels[0] == "class"
         || declaration.expressions[index].labels[0] == "foreign"))
   ) {
@@ -17307,7 +17328,7 @@ function appendTypedForeignCallbackAdapter(
   }
   position = 1;
   while (position < entries.length) {
-    if (entries[position].byteAt(0) == 110) {
+    if (entries[position].byteAt(0) == 110 || entries[position].byteAt(0) == 78) {
       output.append(`if (native_argument${position} == NULL) { fputs("Z runtime error: a C callback received NULL for a non-null handle\\n", stderr); abort(); }\n  `);
     }
     position = position + 1;
@@ -17327,7 +17348,9 @@ function appendTypedForeignCallbackAdapter(
   while (position < entries.length) {
     if (entries[position].byteAt(0) != 99) {
       const type = try cType(declaration.parameters[parameter].type);
-      output.append(`, (${type})native_argument${position}`);
+      const kind = entries[position].byteAt(0);
+      if (kind == 78 || kind == 80) output.append(`, Z_${type}_check((${type})native_argument${position}, "a C callback")`);
+      else output.append(`, (${type})native_argument${position}`);
       parameter = parameter + 1;
     }
     position = position + 1;
@@ -34362,6 +34385,17 @@ function emitLoweredC(
     output.append(";\n");
   }
   if (program.foreignResources.length > 0) output.append("\n");
+  // Callback adapters, which come with the types, ask too.
+  for (const resource of program.foreignResources) {
+    if (resource.testExpression.byteLength > 0) {
+      // A handle type that extends another: its declaration says how to ask.
+      output.append(`static inline __attribute__((unused)) bool Z_${resource.storageName}_is(${resource.storageName} z_value) {\n`);
+      output.append(`  return z_value != NULL && (${resource.testExpression});\n}\n\n`);
+      output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_check(${resource.storageName} value, const char *source) {\n`);
+      output.append(`  if (value != NULL && !Z_${resource.storageName}_is(value)) {\n`);
+      output.append(`    fprintf(stderr, "Z runtime error: %s gave an object that is not a ${resource.typeName}\\n", source);\n    abort();\n  }\n  return value;\n}\n\n`);
+    }
+  }
   appendWeakRuntime(inout output);
   try appendTypeDefinitions(inout output, program);
   if (program.objectiveCSubclasses.length > 0) {
@@ -34438,6 +34472,7 @@ function emitLoweredC(
   }
   for (const resource of program.foreignResources) {
     if (resource.releaseName.byteLength == 0) continue;
+    const released = resource.releasedAs.byteLength > 0 ? `(${resource.releasedAs})` : "";
     output.append("static inline __attribute__((unused)) void Z_");
     output.append(resource.storageName);
     output.append("_deinit(");
@@ -34446,15 +34481,15 @@ function emitLoweredC(
     if (resource.handle) output.append("  if (self == NULL || *self == NULL) return;\n");
     output.append("  ");
     output.append(resource.releaseName);
-    output.append("(*self);\n}\n\n");
+    output.append(`(${released}*self);\n}\n\n`);
     if (resource.retainName.byteLength == 0) continue;
     // A shared handle: a copy and a borrowed result take a reference, and an
     // unclaimed result becomes Z's own.
     output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_retain(${resource.storageName} value) {\n`);
-    output.append(`  if (value != NULL) (void)${resource.retainName}(value);\n  return value;\n}\n\n`);
+    output.append(`  if (value != NULL) (void)${resource.retainName}(${released}value);\n  return value;\n}\n\n`);
     if (resource.claimName.byteLength == 0) continue;
     output.append(`static inline __attribute__((unused)) ${resource.storageName} Z_${resource.storageName}_claim(${resource.storageName} value) {\n`);
-    output.append(`  if (value != NULL) (void)${resource.claimName}(value);\n  return value;\n}\n\n`);
+    output.append(`  if (value != NULL) (void)${resource.claimName}(${released}value);\n  return value;\n}\n\n`);
   }
   for (const declaration of program.fixedArrays) {
     if (!loweredTypeNeedsDeinit(program, declaration.elementType)) continue;

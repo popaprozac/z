@@ -3010,10 +3010,18 @@ const text: String = body;
 The proof must hold on every continuing path. A check whose branches both
 continue does not by itself narrow the binding after the `if`.
 
+A C handle is asked the same way when its declaration file says how
+(see [Handles that extend another](z-declarations.md#handles-that-extend-another)).
+The type on the right must extend the handle's own, and null is false:
+
+```zs
+if (child instanceof gtk.GtkButton) gtk.gtk_button_set_label(child, "Save");
+```
+
 This first tier is intentionally not a general reflection operator: besides
-Objective-C classes and Z classes that extend one, `instanceof` accepts only Z
-trait values (see Trait values). Z class hierarchies, Objective-C protocols,
-and primitive type categories are not accepted by `instanceof` yet.
+these, `instanceof` accepts only Z trait values (see Trait values). Z class
+hierarchies, Objective-C protocols, and primitive type categories are not
+accepted by `instanceof` yet.
 
 `while` and `for...of` may also produce values. A required `else` block handles
 natural exhaustion, including a loop that executes zero times. `select` supplies

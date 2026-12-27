@@ -1143,10 +1143,74 @@ function foreignHandlePointers(
   return spellings;
 }
 
+// The handle type `name` extends, as this module names it, or "".
+export function foreignHandleParent(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String
+): String {
+  const transparent = transparentTypeName(modules, moduleIndex, name);
+  const location = match (typeSymbolLocation(modules, moduleIndex, transparent)) {
+    some(found) => found;
+    none => return "";
+  };
+  return match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+    some(signature) => signature.foreignKind == "handle" && signature.foreignHandleParent.byteLength > 0
+      ? rebaseTypeName(modules, location.moduleIndex, moduleIndex, signature.foreignHandleParent) : "";
+    none => "";
+  };
+}
+
+// Whether the handle type `actual` is `expected` or extends it. The header's
+// declaration file has no cycle.
+export function foreignHandleExtends(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in actual: String,
+  in expected: String
+): boolean {
+  let current = copy actual;
+  while (current.byteLength > 0) {
+    if (equivalentTypes(modules, moduleIndex, current, expected)) return true;
+    current = foreignHandleParent(modules, moduleIndex, current);
+  }
+  return false;
+}
+
+// Whether a handle of type `actual` goes where `expected` is wanted because
+// its type extends that one: the same pointer, which stays borrowed, and
+// possibly null, if it was.
+export function foreignHandleWidens(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in expected: String,
+  in actual: String
+): boolean {
+  let wanted = transparentTypeName(modules, moduleIndex, expected);
+  let given = transparentTypeName(modules, moduleIndex, actual);
+  const wantedTarget = nullableTargetType(wanted);
+  const givenTarget = nullableTargetType(given);
+  if (givenTarget.byteLength > 0) {
+    if (wantedTarget.byteLength == 0) return false;
+    given = copy givenTarget;
+  }
+  if (wantedTarget.byteLength > 0) wanted = copy wantedTarget;
+  const wantedView = stringStartsWith(wanted, "view ");
+  if (wantedView != stringStartsWith(given, "view ")) return false;
+  if (wantedView) {
+    const wantedHandle = wanted.copyBytes(5, wanted.byteLength);
+    const givenHandle = given.copyBytes(5, given.byteLength);
+    wanted = copy wantedHandle;
+    given = copy givenHandle;
+  }
+  const parent = foreignHandleParent(modules, moduleIndex, given);
+  return parent.byteLength > 0 && foreignHandleExtends(modules, moduleIndex, parent, wanted);
+}
+
 // Whether a header function's `in` parameter takes `actual`, a handle another
 // import may free differently: the call neither keeps nor frees it, so only
-// the C type has to match. A nullable argument still needs a nullable
-// parameter.
+// the C type has to match, its own or one it extends. A nullable argument
+// still needs a nullable parameter.
 export function lendsForeignHandle(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -1157,13 +1221,16 @@ export function lendsForeignHandle(
   const parameter = nullable.byteLength > 0 ? copy nullable : copy expected;
   const argument = stringStartsWith(actual, "view ")
     ? actual.copyBytes(5, actual.byteLength) : copy actual;
-  const lent = foreignHandlePointers(modules, moduleIndex, argument, false);
-  if (lent.length == 0) return false;
   const accepted = foreignHandlePointers(modules, moduleIndex, parameter, true);
-  for (const wanted of accepted) {
-    for (const spelling of lent) {
-      if (spelling == wanted) return true;
+  let current = copy argument;
+  while (current.byteLength > 0) {
+    const lent = foreignHandlePointers(modules, moduleIndex, current, false);
+    for (const wanted of accepted) {
+      for (const spelling of lent) {
+        if (spelling == wanted) return true;
+      }
     }
+    current = foreignHandleParent(modules, moduleIndex, current);
   }
   return false;
 }

@@ -730,6 +730,10 @@ export readonly class ModuleTypeSignature {
   // reference, and the one that takes a floating reference. Empty otherwise.
   foreignResourceShare: String;
   foreignResourceClaim: String;
+  // A handle that `extends` another: that type's name in its own module, and
+  // the C expression over `z_value` that asks an object whether it is one.
+  foreignHandleParent: String;
+  foreignHandleTest: String;
   foreignDiscriminantMember: String;
   foreignDiscriminantType: String;
   foreignUnionVariants: Array<ModuleForeignUnionVariantSignature>;
@@ -773,6 +777,8 @@ export function moduleTypeSignatureWithMethods(
     foreignResourceRelease: copy signature.foreignResourceRelease,
     foreignResourceShare: copy signature.foreignResourceShare,
     foreignResourceClaim: copy signature.foreignResourceClaim,
+    foreignHandleParent: copy signature.foreignHandleParent,
+    foreignHandleTest: copy signature.foreignHandleTest,
     foreignDiscriminantMember: copy signature.foreignDiscriminantMember,
     foreignDiscriminantType: copy signature.foreignDiscriminantType,
     foreignUnionVariants: copy signature.foreignUnionVariants,

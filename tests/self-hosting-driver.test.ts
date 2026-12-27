@@ -13264,6 +13264,93 @@ test("shares reference-counted handles natively", () => {
   }
 }, 300_000);
 
+test("lets a C handle type extend another, and asks the object on the way down natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "handle-extends-project");
+  mkdirSync(project);
+  const source = resolve(project, "main.zs");
+  for (const fixtureName of [
+    "native-handle-extends.zs",
+    "native-handle-extends.h",
+    "native-handle-extends.h.zd",
+  ]) {
+    writeFileSync(
+      resolve(project, fixtureName.endsWith(".zs") ? "main.zs" : fixtureName),
+      readFileSync(resolve(projectRoot, "tests/fixtures", fixtureName), "utf8"),
+    );
+  }
+  writeFileSync(
+    resolve(project, "z.json"),
+    `${JSON.stringify({ target: { name: "handle-extends-project", entry: "main.zs" } })}\n`,
+  );
+  const run = spawnSync(driver, ["run", source], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  // The last object alive is the one the container keeps.
+  assert.deepEqual(run.stdout.split("\n").filter((line) => !line.startsWith("compiled ")), [
+    "11 1", "button 1, toggle 1, label 30", "2 0", "3 3 3", "61 33 20 -10", "4 3 3",
+    "kept a button 3", "not a button", "nothing", "5 2", "7 8", "visited 3", "1 live", "",
+  ]);
+
+  // The object is asked once for each result, each `instanceof`, and each
+  // callback, and never on the way up.
+  const main = (body: string): string =>
+    `import console from "std/console";\nimport ui from "./native-handle-extends.h";\nfunction run(): void {\n${body}\n}\nfunction main(): i32 { run(); return 0; }\n`;
+  const runs: Array<[string, number, RegExp]> = [
+    ["  const button = ui.button_new(1);\n  ui.part_resize(button, 2);\n  const part: ui.Part = button;\n"
+      + "  console.log(`${part instanceof ui.Button} ${ui.part_question_count()}`);", 0, /^true 2$/m],
+    ["  const button = ui.button_impostor();\n  ui.button_press(button);", 134,
+      /Z runtime error: button_impostor gave an object that is not a Button/],
+    ["  const label = ui.label_new(1);\n  ui.part_visit(label, (visited): void => ui.button_press(visited));", 134,
+      /Z runtime error: a C callback gave an object that is not a Button/],
+  ];
+  for (const [body, status, output] of runs) {
+    writeFileSync(source, main(body));
+    const result = spawnSync(driver, ["run", source], { encoding: "utf8" });
+    if (status === 0) assert.equal(result.status, 0, result.stderr);
+    else assert.notEqual(result.status, 0, result.stdout);
+    assert.match(result.stdout + result.stderr, output);
+  }
+
+  const refused: Array<[string, RegExp]> = [
+    ["  const label = ui.label_new(1);\n  ui.button_press(label);", /Label/],
+    ["  const label = ui.label_new(1);\n  const button: ui.Button = label;\n  ui.button_press(button);", /Label/],
+    ["  const label = ui.label_new(1);\n  if (label instanceof ui.Part) return;",
+      /every ui\.Label is a ui\.Part; instanceof has nothing to check/],
+    ["  const label = ui.label_new(1);\n  if (label instanceof ui.Button) return;",
+      /instanceof expects a type that extends ui\.Label on the right/],
+    ["  const part: ui.Part = ui.label_new(1);\n  if (part instanceof ui.Plain) return;",
+      /nothing can ask an object whether it is a ui\.Plain: its declaration has no `when` test/],
+  ];
+  for (const [body, expected] of refused) {
+    writeFileSync(source, main(body));
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${body}\n${check.stdout}`);
+    assert.match(check.stderr, expected);
+  }
+
+  writeFileSync(source, main("  console.log(`${ui.part_live_count()}`);"));
+  const contractPath = resolve(project, "native-handle-extends.h.zd");
+  const contractSource = readFileSync(contractPath, "utf8");
+  for (const [from, to, expected] of [
+    ["extends Part {\n    when part_is_a(this, button_type());", "extends Panel {\n    when part_is_a(this, button_type());",
+      /"Button" extends "Panel", which/],
+    ["when part_is_a(this, button_type());", "when part_is_a(this, button_kind());", /button_kind/],
+    ["when part_is_a(this, button_type());", "when part_is_a(this);", /part_is_a/],
+    ["when part_kind(this) == PART_LABEL;", "when part_kind(this) == PART_WINDOW;", /PART_WINDOW/],
+    ["when part_kind(this) == PART_LABEL;", "share part_ref;", /when/],
+    ["export function button_new(width: _): Button", "export function button_new(width: _): Plain",
+      /"button_new" returns a Part, and nothing can ask it whether it is a Plain: that type has no `when` test/],
+    ["export function part_live_count(): _;", "export function part_live_count(): Button;",
+      /"part_live_count" does not return an object, so not a Button/],
+  ] as const) {
+    assert.ok(contractSource.includes(from), from);
+    writeFileSync(contractPath, contractSource.replace(from, to));
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${to}\n${check.stdout}`);
+    assert.match(check.stderr, expected);
+  }
+}, 300_000);
+
 test("asks a loop condition that can throw before every pass natively", () => {
   const { driver } = standaloneDriver();
   const run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/throwing-loop-conditions.zs")], {
@@ -16458,6 +16545,13 @@ test("completes names, members, imports, and contracts through z lsp", async () 
     assert.deepEqual(await contractLabels(contract("  export function z_image_width(in |: _): _;")), ["image"]);
     assert.deepEqual(await contractLabels(contract("  export function z_image_make(width: _): _ {\n    ow|\n  }")), ["owned"]);
     assert.deepEqual(await contractLabels(contract("  export type ZImage {\n    de|\n  }")), ["deinit"]);
+    // A type that extends another: the word, the types, the test, and what it asks.
+    assert.deepEqual(await contractLabels(contract("  export type ZTexture |")), ["extends"]);
+    assert.deepEqual(await contractLabels(contract("  export type ZTexture extends ZIm|")), ["ZImage"]);
+    const child = (test: string) => contractLabels(contract(`  export type ZTexture extends ZImage {\n    ${test}\n  }`));
+    assert.deepEqual(await child("|"), ["when"]);
+    assert.deepEqual(await child("when z_image_wid|"), ["z_image_width"]);
+    assert.deepEqual(await child("when z_image_width(thi|"), ["this"]);
     assert.deepEqual(await contractLabels(contract("  export function z_image_width(in image: _): void throws _ {\n    call|\n  }")), ["callback"]);
 
     // A contract no module imports still says what its words mean.

@@ -228,6 +228,14 @@ function cleanedUpRecords(in contracts: RawForeignContractSet): Array<String> {
   return names;
 }
 
+function childTypes(in contracts: RawForeignContractSet): Array<String> {
+  let names = Array<String>();
+  for (const contract of contracts.types) {
+    if (contract.parent.byteLength > 0) names.push(copy contract.name);
+  }
+  return names;
+}
+
 function clangArguments(
   in modulePath: String,
   in included: String,
@@ -385,6 +393,7 @@ function headerDeclarations(
     pointerWidth: macros.pointerWidth,
     moduleName: copy moduleName,
   });
+  declared.children = childTypes(contracts);
   let output = TextBuffer();
   if (language.cPlusPlus) {
     declared.cPlusPlus = true;
