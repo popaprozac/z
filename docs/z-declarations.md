@@ -277,6 +277,9 @@ Broader contracts still use the Stage-0 compiler.
 | `borrowed from owner;` in a function result block | Return a non-owning C pointer whose lifetime is tied to one input handle | `owner` must name a non-null immutable `in` pointer parameter. Z may preserve the result as `view T` or `Option<view T>` while preventing the owner from moving or dying first |
 | `share retain;` in an `export type` block | Make `T *` a reference-counted handle that a copy shares by taking a reference | `retain` takes one pointer, typed or `void *`; the type also names its release with `deinit` |
 | `claim take;` in an `export type` block | Take a new object that no one owns yet when an `unclaimed;` result arrives | Requires `share`; `take` has the pointer rules of `share` |
+| `export type Child extends Parent;` | Say that every `Child *` is also a `Parent *` | Both are handles. The child is freed, shared, and claimed as the parent is, so its block names none of these; C has no way to state this, so it is reviewed metadata |
+| `when test(this);` in an `export type Child extends Parent` block | Say how to ask an object whether it is a `Child` | A call of the header's functions, or two compared with `==`; `this` is the object. Clang's types are checked |
+| `Child` as a function's result type | Name a narrower type than C does, as GTK's constructors return `GtkWidget *` | `Child` must extend the header's type and have a `when` test; Z asks each object that arrives and stops the program if it is not one |
 | `project field: view cstring { borrowed from lifetime; }` in an `export type` block | Expose one otherwise-hidden `const char *` record field as a non-null borrowed text view | Clang proves the field and pointer shape; the declaration names the native lifetime that keeps its bytes valid |
 | `project field: view cstring \| null { borrowed from lifetime; }` in an `export type` block | Expose one otherwise-hidden nullable `const char *` field | Access produces `view cstring | null`; null must be narrowed and persistence requires `String.from(view)` |
 | `invalidates owner;` in a function contract block | Declare that the native call may invalidate outstanding views derived from one input handle | `owner` must name a non-null immutable `in` pointer parameter. The call is rejected while any such view is live; the native ABI remains the original `T *`, not `T **` |
@@ -520,6 +523,60 @@ A shared type accepts only `share`, `claim`, `deinit`, and `@thread(main)`. A
 shared handle cannot yet be produced through an `out` parameter or held in an
 async function's frame.
 
+## Handles that extend another
+
+Many C libraries have one kind of object inside another: every `GtkButton` is
+a `GtkWidget`, every `CFStringRef` a `CFTypeRef`, every `uv_tcp_t` a
+`uv_handle_t`. C has only casts for this. A declaration states it, and says
+how to ask an object what it is:
+
+```zs
+declare module "gtk/gtk.h" {
+  export type GtkWidget {
+    share g_object_ref;
+    claim g_object_ref_sink;
+    deinit g_object_unref;
+  }
+  export type GtkButton extends GtkWidget {
+    when g_type_check_instance_is_a(this, gtk_button_get_type());
+  }
+  export function gtk_button_new(): GtkButton {
+    unclaimed;
+  }
+}
+```
+
+A `GtkButton` then goes wherever a `GtkWidget` is wanted. The other way is
+always a question to the object, asked with `instanceof`:
+
+```zs
+if (child instanceof gtk.GtkButton) {
+  gtk.gtk_button_set_label(child, "Save");
+}
+```
+
+- The parent is a handle: a type with `share`, or one whose functions declare
+  how it is freed. A typedef of an untyped pointer, such as `CFTypeRef`
+  (`const void *`), is one when its block has `share`. The child is freed,
+  shared, and claimed the same way, and runs on the same thread, so its block
+  states none of that.
+- The test after `when` is a call of the header's functions, or two values
+  compared with `==`. It may use `this`, the header's integer and enum
+  constants, and nothing else. `CFGetTypeID(this) == CFStringGetTypeID()` and
+  `uv_handle_get_type(this) == UV_TCP` are tests.
+- Null is never any type, so `instanceof` also proves that a nullable handle
+  is there.
+- A type with no `when` can still go up to its parent. Nothing can go down to
+  it, because Z has no way to ask.
+- When C shows a type's struct and it starts with a different struct than the
+  parent's, the declaration is an error.
+
+A function's result may name a type that extends the one in the header, as
+`gtk_button_new` does above. So may a callback's `type` line. Z asks each
+object that arrives, and stops the program with the function's name when the
+answer is no. A result's type must have a `when` test. A callback's may leave
+it out, and is then trusted.
+
 ## Ordinary byte buffers
 
 A native pointer and its adjacent length are one logical value in safe Z:
@@ -651,6 +708,7 @@ These are semantic mappings, not textual rewrites:
 | C `T **` output | `out value: _` plus optional `deinit` | Definitely initialized owned result |
 | C opaque returned handle | Return `_ \| null { deinit close; }` | Nullable owned handle with deterministic cleanup |
 | C reference-counted object (GObject) | `export type T { share ref; claim ref_sink; deinit unref; }` plus `owned;`, `borrowed;`, or `unclaimed;` results | Copyable owned handle: each copy takes a reference, each owner releases one |
+| C object that starts with another (GTK widgets, CoreFoundation types, libuv handles) | `export type Child extends Parent { when is_child(this); }` | The child goes where the parent is wanted; `value instanceof Child` asks the object |
 | C pointer typedef handle (`CFStringRef`, `CGContextRef`) | Return `_ \| null { deinit CFRelease; }` | The typedef names the Z handle; other spellings of the same C pointer type, including `T *` outputs, are the same handle |
 | C borrowed opaque handle | Return `_ \| null { borrowed; }` | Exact header-derived pointer identity as a nullable local view; null-check and pass to `in`, but do not store, capture, return, consume, or lift into owned `Option` storage |
 | C child pointer borrowed from a handle | Return `_ \| null { borrowed from owner; }` | Owner-provenanced nullable view; it may be forwarded as `Option<view T>`, while the owner remains immovable and live for every use |
@@ -662,8 +720,8 @@ These are semantic mappings, not textual rewrites:
 | C sentinel/policy argument | Parameter `{ fixed CONSTANT; }` | Argument omitted from the Z call |
 | C call-only callback | `in operation: _` plus callback/context pairing when needed | Nonescaping borrowed closure |
 | C callback parameter that points to an opaque struct | Inferred from the callback's C signature; no `.zd` entry | Borrowed handle view for one invocation: `view T \| null`, or `view T` when Clang marks it `_Nonnull` (checked on entry) |
-| C callback handle nullability | `type (in item: _, data: _) => _;` in the callback block: `_` non-null, `_ \| null` nullable | Native only: the header's arity and types, refined for nullability only |
-| C callback type erased to `void (*)(void)` (GLib's `GCallback`) | `type (in button: GtkButton, data: _) => gboolean;`, with the context named as in `context` | Native only: the stated signature, unchecked against the header; the adapter is passed cast to the header's type |
+| C callback handle nullability | `type (in item: _, data: _) => _;` in the callback block: `_` non-null, `_ \| null` nullable | Native only: the header's arity and types, refined for nullability, or for a handle type that extends the header's (checked on entry when it has a `when` test) |
+| C callback type erased to `void (*)(void)` (GLib's `GCallback`) | `type (in button: GtkButton, data: _) => gboolean;`, with the context named as in `context` | Native only: the stated signature, unchecked against the header, except that a handle type with a `when` test is checked on entry; the adapter is passed cast to the header's type |
 | C release callback with more than the context (`GClosureNotify`) | `deinit destroy_data;` as usual | Extra parameters are accepted and ignored |
 | C pointer to an opaque struct that takes NULL | `in context: _ \| null` | Native only: a borrowed handle or `null` |
 | C function whose types depend on a string argument (`g_signal_connect_data`'s signal name) | One declaration per string, with the string as the parameter's type: `detailed_signal: "clicked"` | Native only: the call's string literal chooses the declaration it is checked against |

@@ -9,6 +9,7 @@ import {
 import {
   extendsTypeParameter,
   equivalentTypes,
+  foreignHandleWidens,
   isUnresolvedExternalType,
   objectiveCClassExtends,
   rebaseTypeName,
@@ -556,6 +557,7 @@ export function requireExpressionType(
     expected,
     actualClass
   )) return;
+  if (foreignHandleWidens(modules, moduleIndex, expected, actual)) return;
   const adapterExpected = transparentTypeName(modules, moduleIndex, expected);
   const adapterActual = transparentTypeName(modules, moduleIndex, actual);
   if (nativeObjectiveCAdapterAssignable(adapterExpected, adapterActual)) return;

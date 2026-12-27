@@ -330,7 +330,7 @@
         }
       }, {
         "name": "meta.declaration.type-lifecycle.foreign.z",
-        "match": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?=\\s*\\{)",
+        "match": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?=\\s*\\{|\\s+extends\\b)",
         "captures": {
           "1": { "name": "storage.type.declaration.z" },
           "2": { "name": "entity.name.type.z" }
@@ -383,6 +383,9 @@
           "1": { "name": "keyword.control.declaration.discriminant.z" },
           "2": { "name": "constant.other.native.z" }
         }
+      }, {
+        "name": "keyword.control.declaration.discriminant.z",
+        "match": "\\bwhen(?=\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\()"
       }, {
         "name": "meta.declaration.union-fallback.foreign.z",
         "match": "\\b(fallback)\\s+([A-Za-z_][A-Za-z0-9_]*)(?=\\s*;)",

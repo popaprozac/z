@@ -771,6 +771,8 @@ export function prepareNativeObjCSubclassTypes(
         foreignResourceRelease: copy signature.foreignResourceRelease,
         foreignResourceShare: copy signature.foreignResourceShare,
         foreignResourceClaim: copy signature.foreignResourceClaim,
+        foreignHandleParent: copy signature.foreignHandleParent,
+        foreignHandleTest: copy signature.foreignHandleTest,
         foreignDiscriminantMember: copy signature.foreignDiscriminantMember,
         foreignDiscriminantType: copy signature.foreignDiscriminantType,
         foreignUnionVariants: copy signature.foreignUnionVariants,

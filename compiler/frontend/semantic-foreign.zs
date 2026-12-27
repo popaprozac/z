@@ -572,6 +572,8 @@ function objcInterfaceTypeSignature(
     foreignResourceRelease: "",
     foreignResourceShare: "",
     foreignResourceClaim: "",
+    foreignHandleParent: "",
+    foreignHandleTest: "",
     foreignObjCSuperName: superName,
     foreignObjCSubclassingRestricted: interface_.subclassingRestricted,
     foreignObjCAvailability: availability,
@@ -650,6 +652,8 @@ function objcProtocolTypeSignature(
     foreignResourceRelease: "",
     foreignResourceShare: "",
     foreignResourceClaim: "",
+    foreignHandleParent: "",
+    foreignHandleTest: "",
     foreignObjCProtocolName: protocol.nativeName.copyBytes(
       0,
       protocol.nativeName.byteLength
@@ -1369,6 +1373,8 @@ function foreignTypeSignature(
     ),
     foreignResourceShare: type.resourceShare.copyBytes(0, type.resourceShare.byteLength),
     foreignResourceClaim: type.resourceClaim.copyBytes(0, type.resourceClaim.byteLength),
+    foreignHandleParent: localForeignTypeName(indices, namespace, type.parent),
+    foreignHandleTest: copy type.test,
     foreignDiscriminantMember: type.discriminantMember.copyBytes(
       0,
       type.discriminantMember.byteLength

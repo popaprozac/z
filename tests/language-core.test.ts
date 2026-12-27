@@ -5157,6 +5157,7 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.equal(foreignPattern("meta.declaration.module.foreign.z").captures[2].name, "storage.type.module.z");
   assert.equal(foreignPattern("meta.declaration.type-lifecycle.foreign.z").captures[1].name, "storage.type.declaration.z");
   assert.equal(foreignPattern("meta.declaration.type-lifecycle.foreign.z").captures[2].name, "entity.name.type.z");
+  assert.equal("type GtkButton extends GtkWidget {".match(new RegExp(foreignPattern("meta.declaration.type-lifecycle.foreign.z").match))?.[2], "GtkButton");
   assert.equal(foreignPattern("meta.declaration.type-capability.foreign.z").captures[1].name, "storage.modifier.capability.z");
   assert.equal(foreignPattern("meta.declaration.thread-contract.foreign.z").captures[1].name, "keyword.control.declaration.thread.z");
   assert.equal(foreignPattern("meta.declaration.thread-capability.foreign.z").captures[1].name, "storage.modifier.capability.thread.z");

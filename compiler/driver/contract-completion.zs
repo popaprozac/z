@@ -59,6 +59,29 @@ function declaredNames(in cursor: Cursor, in kind: String): Set<String> {
   return names;
 }
 
+// Whether `open` is the block of an `export type Child extends Parent`.
+function childTypeBlock(in cursor: Cursor, open: usize): boolean {
+  let index = open;
+  while (index > 0 && index < cursor.tokens.length) {
+    index = index - 1;
+    if (cursor.tokens[index].kind == TokenKind.exportKeyword) return false;
+    if (cursor.tokens[index].text == "extends") return true;
+  }
+  return false;
+}
+
+// Whether the marker is in the test after such a block's `when`.
+function inTypeTest(in cursor: Cursor): boolean {
+  let index = cursor.at;
+  while (index > 0) {
+    index = index - 1;
+    const kind = cursor.tokens[index].kind;
+    if (kind == TokenKind.semicolon || kind == TokenKind.leftBrace || kind == TokenKind.rightBrace) return false;
+    if (cursor.tokens[index].text == "when") return childTypeBlock(cursor, cursor.enclosing[index]);
+  }
+  return false;
+}
+
 // What the block around the marker is about: the word it opens after.
 function blockWord(in cursor: Cursor): String {
   const open = cursor.enclosing[cursor.at];
@@ -83,7 +106,10 @@ function blockWord(in cursor: Cursor): String {
 function offerFacts(in cursor: Cursor, inout matches: Matches): void {
   const block = blockWord(cursor);
   let words = Array<String>();
-  if (block == "module") words = Array<String>("export", "lifetime");
+  if (textBefore(cursor, cursor.at, 2) == "type" && textBefore(cursor, cursor.at, 3) == "export") {
+    words = Array<String>("extends");
+  } else if (block == "module") words = Array<String>("export", "lifetime");
+  else if (block == "type" && childTypeBlock(cursor, cursor.enclosing[cursor.at])) words = Array<String>("when");
   else if (block == "type") {
     words = Array<String>("copy", "move", "deinit", "share", "claim", "thread", "project", "discriminant");
   } else if (block == "function") words = Array<String>("owned", "borrowed", "unclaimed", "deinit", "invalidates", "callback", "async");
@@ -131,6 +157,8 @@ function factDetail(in word: String): String {
   if (word == "share") return "threads may share it, or the function that takes a reference";
   if (word == "claim") return "the function that takes an unclaimed result";
   if (word == "deinit") return "the function that releases it";
+  if (word == "extends") return "each of these is also one of the type after it";
+  if (word == "when") return "how to ask an object whether it is one, or the constant that selects a variant";
   return "contract keyword";
 }
 
@@ -379,6 +407,17 @@ function offerHeaderNames(
     return true;
   }
   const none = Set<String>();
+  if (before == "extends") {
+    offerTypes(header, path, none, inout matches);
+    return true;
+  }
+  if (inTypeTest(cursor)) {
+    if (before != "when" && before != "==" && before != "(" && before != ",") return true;
+    offer(inout matches, "this", KEYWORD, "the object that is asked", "", "0-this");
+    offerFunctions(header, path, none, false, inout matches);
+    offerConstants(header, inout matches);
+    return true;
+  }
   if (before == "deinit" || before == "share" || before == "claim") {
     offerFunctions(header, path, none, true, inout matches);
     return true;

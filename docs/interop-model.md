@@ -732,7 +732,9 @@ callback handler {
 
 The adapter has that signature and is passed cast to the header's type. The
 claim is unchecked, like an Objective-C selector's signature, so it belongs in
-reviewed `.zd` metadata. A release callback must return void and take one
+reviewed `.zd` metadata. The exception is a handle type whose declaration has a
+`when` test: the adapter asks the object, and stops the program if it is
+something else. A release callback must return void and take one
 `void *` context; other parameters, such as `GClosureNotify`'s `GClosure *`,
 are accepted and ignored by an adapter with the header's exact signature.
 Stage 0 does not apply a C callback's `type` line.

@@ -1058,7 +1058,11 @@ export function narrowValueBindingToInstance(
   while (index > 0) {
     index = index - 1;
     if (bindings[index].name != name) continue;
-    replaceBindingType(inout bindings, index, typeName, true);
+    // Of the values `instanceof` checks, only a C handle can be a view, and it
+    // stays borrowed.
+    const borrowed = bindingNameHasPrefix(bindings[index].typeName, "view ");
+    const narrowed = borrowed ? `view ${typeName}` : copy typeName;
+    replaceBindingType(inout bindings, index, narrowed, true);
     return;
   }
 }

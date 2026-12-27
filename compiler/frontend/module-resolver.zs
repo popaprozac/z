@@ -279,6 +279,7 @@ import {
 } from "./semantic-operators.zs";
 import {
   lendsForeignHandle,
+  foreignHandleExtends,
   ModuleSymbolLocation,
   equivalentTypes,
   rebaseTypeName,
@@ -6092,6 +6093,60 @@ function requireInstanceTypeArguments(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `instanceof needs the type arguments of ${target}, as in ${target}<...>`,
       tree.nodes[targetIndex].line, tree.nodes[targetIndex].column);
+  }
+}
+
+// The C handle type of a value that may be null or borrowed, or "".
+function heldHandleType(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): String {
+  let held = transparentTypeName(modules, moduleIndex, typeName);
+  const target = nullableTargetType(held);
+  if (target.byteLength > 0) held = copy target;
+  if (stringStartsWith(held, "view ")) {
+    const viewed = held.copyBytes(5, held.byteLength);
+    held = copy viewed;
+  }
+  return match (typeSymbolLocation(modules, moduleIndex, held)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignKind == "handle" ? copy held : "";
+      none => "";
+    }
+    none => "";
+  };
+}
+
+// `widget instanceof gtk.GtkButton` asks the object, so the type must extend
+// what the value is known to be, and its declaration file must say how to ask.
+function requireHandleInstanceTarget(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  targetIndex: usize,
+  in held: String
+): void throws ModuleResolveError {
+  const line = tree.nodes[targetIndex].line;
+  const column = tree.nodes[targetIndex].column;
+  const heldDisplay = sourceTypeDisplayName(modules, moduleIndex, held);
+  const name = typeExpressionName(tree, targetIndex);
+  const target = name.byteLength > 0 ? heldHandleType(modules, moduleIndex, name) : "";
+  if (target.byteLength > 0 && foreignHandleExtends(modules, moduleIndex, held, target)) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `every ${heldDisplay} is a ${name}; instanceof has nothing to check`, line, column);
+  }
+  if (target.byteLength == 0 || !foreignHandleExtends(modules, moduleIndex, target, held)) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `instanceof expects a type that extends ${heldDisplay} on the right`, line, column);
+  }
+  const test = match (typeSymbolLocation(modules, moduleIndex, target)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => copy signature.foreignHandleTest;
+      none => "";
+    }
+    none => "";
+  };
+  if (test.byteLength == 0) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `nothing can ask an object whether it is a ${name}: its declaration has no \`when\` test`, line, column);
   }
 }
 
@@ -12995,6 +13050,14 @@ function inferExpressionNodeKind(
         recordExpressionResolution(modules, moduleIndex, tree, index, "boolean", inout evidence);
         return "boolean";
       }
+      const handle = heldHandleType(modules, moduleIndex, left);
+      if (handle.byteLength > 0) {
+        try requireHandleInstanceTarget(module, modules, moduleIndex, tree, children[1], handle);
+        recordInstanceTarget(modules, moduleIndex, tree, children[1], inout evidence);
+        recordExpressionResolution(modules, moduleIndex, tree, children[0], left, inout evidence);
+        recordExpressionResolution(modules, moduleIndex, tree, index, "boolean", inout evidence);
+        return "boolean";
+      }
       if (
         left.byteLength > 0
         && !isNativeObjectiveCObjectType(modules, moduleIndex, left)
@@ -13003,7 +13066,7 @@ function inferExpressionNodeKind(
         throw resolutionError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `instanceof expects an Objective-C object on the left, found ${left}`,
+          `instanceof expects an Objective-C object or a C object on the left, found ${left}`,
           tree.nodes[children[0]].line,
           tree.nodes[children[0]].column
         );

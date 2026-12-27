@@ -61,6 +61,8 @@ export struct RawForeignFunctionContract {
   asyncReturnBinding: String = "";
   asyncThrowBinding: String = "";
   returnKind: String;
+  // The narrower handle type the result is (`: GtkButton`), or "" for `_`.
+  returnTypeName: String = "";
   returnNullable: boolean;
   successValues: Array<String>;
   resultOwnership: String;
@@ -113,6 +115,20 @@ export struct RawForeignTypeContract {
   // yet (`claim g_object_ref_sink;`). Empty for every other type.
   share: String = "";
   claim: String = "";
+  // `extends GtkWidget`: the handle type this one is a kind of, and the
+  // `when` test that asks an object whether it is one. Empty when not written.
+  parent: String = "";
+  test: Array<RawForeignTypeTestTerm> = Array<RawForeignTypeTestTerm>();
+}
+
+// One term of `when f(this, g()) == LIMIT;`, before its operands: `==` has
+// two, a call has `operands`, and `this` and a constant have none.
+export struct RawForeignTypeTestTerm {
+  kind: String;
+  name: String;
+  operands: usize;
+  line: usize;
+  column: usize;
 }
 
 export struct RawForeignFieldProjection {
@@ -225,6 +241,10 @@ export struct NativeForeignTypeContract {
   resourceClaim: String = "";
   // A handle that points to plain `char`, in whatever spelling: C text.
   text: boolean = false;
+  // `extends`: the handle type this one is a kind of, and the C expression
+  // over `z_value` that asks an object whether it is one, or "" when nothing can.
+  parent: String = "";
+  test: String = "";
 }
 
 // One representable constructor, static method, or method overload.
@@ -498,10 +518,19 @@ function parseInferredType(
 
 function parseReturnType(
   inout cursor: ForeignContractCursor,
-  inout returnKind: String
+  inout returnKind: String,
+  inout returnTypeName: String
 ): boolean throws String {
   if (!atText(cursor, "view")) {
-    return try parseInferredType(inout cursor);
+    if (atText(cursor, "_")) return try parseInferredType(inout cursor);
+    returnTypeName = try expectNativeName(
+      inout cursor,
+      "`_` as the header-derived type, or the name of a type that extends it"
+    );
+    if (!atText(cursor, "|")) return false;
+    cursor.index = cursor.index + 1;
+    try expectText(inout cursor, "null");
+    return true;
   }
   cursor.index = cursor.index + 1;
   const target = try expectIdentifier(
@@ -843,6 +872,7 @@ function parseFunction(
   try expectText(inout cursor, ")");
   try expectText(inout cursor, ":");
   let returnKind = "inferred";
+  let returnTypeName = "";
   let returnNullable = false;
   let successValues = Array<String>();
   let resultOwnership = "";
@@ -902,7 +932,7 @@ function parseFunction(
       );
     }
   } else {
-    returnNullable = try parseReturnType(inout cursor, inout returnKind);
+    returnNullable = try parseReturnType(inout cursor, inout returnKind, inout returnTypeName);
     if (atText(cursor, "{")) {
       cursor.index = cursor.index + 1;
       while (!atText(cursor, "}")) {
@@ -1308,6 +1338,7 @@ function parseFunction(
     asyncReturnBinding,
     asyncThrowBinding,
     returnKind,
+    returnTypeName,
     returnNullable,
     successValues,
     resultOwnership,
@@ -1462,6 +1493,105 @@ function parseUnionDiscriminant(
   }
 }
 
+// `export type GtkButton extends GtkWidget { when is_button(this); }`, from
+// `extends` on. The parent says who owns the object, so the block has only the
+// test, and a type with no way to ask ends in `;`.
+function parseChildType(
+  inout cursor: ForeignContractCursor,
+  in name: String,
+  line: usize,
+  column: usize
+): RawForeignTypeContract throws String {
+  cursor.index = cursor.index + 1;
+  const parent = try parseQualifiedName(inout cursor);
+  let test = Array<RawForeignTypeTestTerm>();
+  if (atText(cursor, ";")) cursor.index = cursor.index + 1;
+  else {
+    try expectText(inout cursor, "{");
+    while (!atText(cursor, "}")) {
+      if (!atText(cursor, "when")) {
+        throw contractError(
+          cursor,
+          `foreign type "${name}" takes its ownership from "${parent}", so its block has only \`when\`; found "${cursor.tokens[cursor.index].text}"`
+        );
+      }
+      if (test.length > 0) {
+        throw contractError(cursor, `foreign type "${name}" cannot declare when more than once`);
+      }
+      cursor.index = cursor.index + 1;
+      try parseTypeTest(inout cursor, inout test);
+      try expectText(inout cursor, ";");
+    }
+    cursor.index = cursor.index + 1;
+  }
+  return RawForeignTypeContract({
+    name: copy name,
+    executorAffinity: "",
+    movable: false,
+    release: "",
+    discriminantMember: "",
+    variants: Array<RawForeignUnionVariant>(),
+    fallback: "",
+    fieldProjections: Array<RawForeignFieldProjection>(),
+    line,
+    column,
+    parent,
+    test,
+  });
+}
+
+function parseTypeTest(
+  inout cursor: ForeignContractCursor,
+  inout terms: Array<RawForeignTypeTestTerm>
+): void throws String {
+  let left = Array<RawForeignTypeTestTerm>();
+  try parseTypeTestOperand(inout cursor, inout left);
+  if (atText(cursor, "==")) {
+    terms.push(RawForeignTypeTestTerm({
+      kind: "equal",
+      name: "",
+      operands: 2,
+      line: cursor.tokens[cursor.index].line,
+      column: cursor.tokens[cursor.index].column,
+    }));
+    cursor.index = cursor.index + 1;
+    for (const term of left) { terms.push(copy term); }
+    try parseTypeTestOperand(inout cursor, inout terms);
+    return;
+  }
+  for (const term of left) { terms.push(copy term); }
+}
+
+// `this`, a constant's name, or a call of the header's function.
+function parseTypeTestOperand(
+  inout cursor: ForeignContractCursor,
+  inout terms: Array<RawForeignTypeTestTerm>
+): void throws String {
+  const line = cursor.tokens[cursor.index].line;
+  const column = cursor.tokens[cursor.index].column;
+  if (atText(cursor, "this")) {
+    cursor.index = cursor.index + 1;
+    terms.push(RawForeignTypeTestTerm({ kind: "this", name: "", operands: 0, line, column }));
+    return;
+  }
+  const name = try parseQualifiedName(inout cursor);
+  if (!atText(cursor, "(")) {
+    terms.push(RawForeignTypeTestTerm({ kind: "constant", name, operands: 0, line, column }));
+    return;
+  }
+  cursor.index = cursor.index + 1;
+  let operands: usize = 0;
+  let given = Array<RawForeignTypeTestTerm>();
+  while (!atText(cursor, ")")) {
+    if (operands > 0) try expectText(inout cursor, ",");
+    try parseTypeTestOperand(inout cursor, inout given);
+    operands = operands + 1;
+  }
+  cursor.index = cursor.index + 1;
+  terms.push(RawForeignTypeTestTerm({ kind: "call", name, operands, line, column }));
+  for (const term of given) { terms.push(copy term); }
+}
+
 function parseType(
   inout cursor: ForeignContractCursor,
   in executorAffinity: String
@@ -1474,6 +1604,17 @@ function parseType(
   const line = cursor.tokens[cursor.index].line;
   const column = cursor.tokens[cursor.index].column;
   const name = try parseQualifiedName(inout cursor);
+  if (atText(cursor, "extends")) {
+    if (executorAffinity.byteLength > 0) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `foreign type "${name}" takes its thread from the type it extends; mark that one instead`
+      );
+    }
+    return try parseChildType(inout cursor, name, line, column);
+  }
   if (atText(cursor, ";")) {
     if (executorAffinity.byteLength == 0) {
       throw contractError(
@@ -2262,6 +2403,8 @@ export function nativeSpellingHasWord(in spelling: String, in word: String): boo
 struct NativeCallbackSignatures {
   written: Array<String>;
   resolved: Array<String>;
+  // The handle type a type line names for the C argument at each index, or "".
+  named: Array<String> = Array<String>();
 }
 
 function nativeCallbackSignatures(
@@ -2529,6 +2672,7 @@ function typedCallbackSignatures(
 ): NativeCallbackSignatures throws String {
   let written = Array<String>();
   let resolved = Array<String>();
+  let named = Array<String>("");
   if (erased) {
     if (line.returnType == "_") {
       throw `the callback type for "${nativeType}" must name its return type, because the header erases its signature`;
@@ -2547,6 +2691,7 @@ function typedCallbackSignatures(
         }
         written.push("void *");
         resolved.push("void *");
+        named.push("");
         contexts = contexts + 1;
         index = index + 1;
         continue;
@@ -2561,6 +2706,7 @@ function typedCallbackSignatures(
           if (line.parameterModes[index] != "in") {
             throw `callback parameter "${parameterName}" borrows a handle; write \`in ${parameterName}\``;
           }
+          named.push(copy types[handleIndex].name);
           const handleNative = types[handleIndex].nativeName.copyBytes(0, types[handleIndex].nativeName.byteLength);
           written.push(nullable ? handleNative.copyBytes(0, handleNative.byteLength) : `${handleNative} _Nonnull`);
           resolved.push(types[handleIndex].canonicalNativeName.byteLength > 0
@@ -2575,6 +2721,7 @@ function typedCallbackSignatures(
           const spelling = try typeLineNativeSpelling(declarations, base, false);
           written.push(copy spelling);
           resolved.push(spelling);
+          named.push("");
         }
       }
       index = index + 1;
@@ -2582,7 +2729,7 @@ function typedCallbackSignatures(
     if (contexts != 1) {
       throw `the callback type for "${nativeType}" must list the context "${contextName}" once`;
     }
-    return NativeCallbackSignatures({ written, resolved });
+    return NativeCallbackSignatures({ written, resolved, named });
   }
   if (line.parameterTypes.length + 1 != signatures.written.length) {
     throw `the callback type lists ${line.parameterTypes.length} parameters; the header's "${compactNativeType(nativeType)}" takes ${signatures.written.length - 1}`;
@@ -2597,9 +2744,8 @@ function typedCallbackSignatures(
   while (index < line.parameterTypes.length) {
     const typeName = view line.parameterTypes[index];
     const parameterName = view names[index];
-    if (typeName != "_" && typeName != "_ | null") {
-      throw `callback parameter "${parameterName}" is \`_\` or \`_ | null\`; its header states the type`;
-    }
+    const nullable = isNullableTypeName(typeName);
+    const base = nullable ? nullableTargetType(typeName) : copy typeName;
     const headerWritten = view signatures.written[index + 1];
     const bare = bareNativeSpelling(headerWritten);
     const headerResolved = bareNativeSpelling(signatures.resolved[index + 1]);
@@ -2607,11 +2753,15 @@ function typedCallbackSignatures(
     const handleCanonical = withoutLeadingConst(headerResolved);
     const handleName = handleSourceTypeName(types, handleType, handleCanonical, false);
     const handle = callbackPointerCandidate(headerResolved) && handleName.byteLength > 0;
+    if (base != "_" && !(handle && handleTypeExtends(types, base, handleName))) {
+      throw `callback parameter "${parameterName}" is \`_\` or \`_ | null\`, as its header states the type, or names a handle type that extends the header's`;
+    }
+    named.push(base == "_" ? "" : copy base);
     if (handle) {
       if (line.parameterModes[index] != "in") {
         throw `callback parameter "${parameterName}" borrows a handle; write \`in ${parameterName}\``;
       }
-      written.push(typeName == "_" ? `${bare} _Nonnull` : bare.copyBytes(0, bare.byteLength));
+      written.push(nullable ? bare.copyBytes(0, bare.byteLength) : `${bare} _Nonnull`);
     } else {
       if (typeName != "_") throw `only a handle callback parameter can be \`_ | null\`, found "${parameterName}"`;
       if (line.parameterModes[index] != "value") {
@@ -2622,7 +2772,7 @@ function typedCallbackSignatures(
     resolved.push(copy signatures.resolved[index + 1]);
     index = index + 1;
   }
-  return NativeCallbackSignatures({ written, resolved });
+  return NativeCallbackSignatures({ written, resolved, named });
 }
 
 // A callback's release takes its context as one `void *` and returns void.
@@ -2762,10 +2912,21 @@ function nativeCallbackShape(
       const nonNull = nativeSpellingHasWord(writtenSpelling, "_Nonnull");
       const handleType = withoutLeadingConst(written);
       const handleCanonical = withoutLeadingConst(resolved);
-      const handle = handleSourceTypeName(types, handleType, handleCanonical, !nonNull);
+      let handle = handleSourceTypeName(types, handleType, handleCanonical, !nonNull);
+      let tested = false;
+      if (position < signatures.named.length && signatures.named[position].byteLength > 0) {
+        const typeName = view signatures.named[position];
+        handle = nonNull ? copy typeName : `${typeName} | null`;
+        match (handleTypeIndexByName(types, typeName)) {
+          some(index) => tested = types[index].test.byteLength > 0;
+          none => {}
+        }
+      }
       if (handle.byteLength > 0) {
         zParameterType = `view ${handle}`;
-        kind = nonNull ? "n" : "p";
+        // Capitals: the object is asked whether it is one.
+        if (tested) kind = nonNull ? "N" : "P";
+        else kind = nonNull ? "n" : "p";
       } else if (callbackPointerCandidate(resolved) && callbackPointerToRecord(declarations, written, resolved)) {
         throw `native callback "${nativeType}" passes "${written}", a pointer to a C record Z imports as a value; a callback receives a record pointer only when a contract makes the record a handle`;
       }
@@ -3737,6 +3898,14 @@ function typedefHandleCanonical(
   return canonicalNativeType.copyBytes(0, canonicalNativeType.byteLength);
 }
 
+// A typedef of an untyped pointer, such as CFTypeRef (`const void *`). Only a
+// type block makes one a handle, and only that spelling names it: any other
+// `void *` is something else.
+function untypedHandleTypedef(in nativeType: String, in canonicalNativeType: String): boolean {
+  return pointerStarCount(nativeType) == 0
+    && (canonicalNativeType == "const void *" || canonicalNativeType == "void *");
+}
+
 // Spellings name one handle when they share a C type: `thing_ref` and
 // `struct thing *` after `typedef struct thing *thing_ref`.
 function normalizedHandleTypeIndex(
@@ -3883,8 +4052,20 @@ function appendOwnedHandleType(
     none => {}
   }
   try validateHandleRelease(declarations, nativeType, canonicalNativeType, release, "deinit");
+  try recordHandleType(nativeType, canonicalNativeType, release, inout types);
+}
+
+function recordHandleType(
+  in nativeType: String,
+  in canonicalNativeType: String,
+  in release: String,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
   let name = nativeType.copyBytes(0, nativeType.byteLength);
-  if (typedefCanonical.byteLength == 0) name = try opaqueHandleName(nativeType);
+  if (typedefCanonical.byteLength == 0 && !untypedHandleTypedef(nativeType, canonicalNativeType)) {
+    name = try opaqueHandleName(nativeType);
+  }
   let replaceIndex = types.length;
   let typeIndex: usize = 0;
   while (typeIndex < types.length) {
@@ -3923,7 +4104,66 @@ function sharedHandleSpelling(
   if (nativeType == `${name} *`) return true;
   if (nativeType != name) return false;
   const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
-  return typedefCanonical.byteLength > 0;
+  return typedefCanonical.byteLength > 0 || untypedHandleTypedef(nativeType, canonicalNativeType);
+}
+
+// How the header's functions write the pointer named `name`. False when none
+// takes or returns one.
+function findHandleSpelling(
+  in declarations: RawForeignModuleDeclarations,
+  in name: String,
+  inout nativeType: String,
+  inout canonicalNativeType: String
+): boolean {
+  for (const overload of declarations.overloads) {
+    const canonical = optionalNativeType(overload.returnCanonicalNativeType);
+    if (sharedHandleSpelling(name, overload.returnNativeType, canonical)) {
+      nativeType = overload.returnNativeType.copyBytes(0, overload.returnNativeType.byteLength);
+      canonicalNativeType = canonical;
+      return true;
+    }
+  }
+  for (const parameter of declarations.parameters) {
+    const canonical = optionalNativeType(parameter.canonicalNativeType);
+    if (sharedHandleSpelling(name, parameter.nativeType, canonical)) {
+      nativeType = parameter.nativeType.copyBytes(0, parameter.nativeType.byteLength);
+      canonicalNativeType = canonical;
+      return true;
+    }
+  }
+  // Every function may only look at one.
+  for (const parameter of declarations.parameters) {
+    const spelling = withoutLeadingConst(parameter.nativeType);
+    const written = optionalNativeType(parameter.canonicalNativeType);
+    const canonical = withoutLeadingConst(written);
+    if (sharedHandleSpelling(name, spelling, canonical)) {
+      nativeType = copy spelling;
+      canonicalNativeType = copy canonical;
+      return true;
+    }
+  }
+  return false;
+}
+
+// A child no function takes or returns by its own name, which a header still
+// declares: every GTK constructor returns a GtkWidget, and nothing takes a
+// GtkSeparator.
+function findDeclaredHandleSpelling(
+  in declarations: RawForeignModuleDeclarations,
+  in name: String,
+  inout nativeType: String,
+  inout canonicalNativeType: String
+): boolean {
+  if (findHandleSpelling(declarations, name, inout nativeType, inout canonicalNativeType)) return true;
+  const index = match (foreignRecordTypeIndex(declarations, name)) {
+    some(found) => found;
+    none => return false;
+  };
+  if (declarations.types[index].nativeName != name) return false;
+  nativeType = `${name} *`;
+  const canonical = optionalNativeType(declarations.types[index].canonicalNativeName);
+  canonicalNativeType = canonical.byteLength > 0 ? `struct ${canonical} *` : "";
+  return true;
 }
 
 // `export type T { share retain; claim take; deinit release; }` makes `T *`
@@ -3940,25 +4180,7 @@ function collectSharedHandleTypes(
     if (contract.share.byteLength == 0) continue;
     let nativeType = "";
     let canonicalNativeType = "";
-    for (const overload of declarations.overloads) {
-      const canonical = optionalNativeType(overload.returnCanonicalNativeType);
-      if (sharedHandleSpelling(contract.name, overload.returnNativeType, canonical)) {
-        nativeType = overload.returnNativeType.copyBytes(0, overload.returnNativeType.byteLength);
-        canonicalNativeType = canonical;
-        break;
-      }
-    }
-    if (nativeType.byteLength == 0) {
-      for (const parameter of declarations.parameters) {
-        const canonical = optionalNativeType(parameter.canonicalNativeType);
-        if (sharedHandleSpelling(contract.name, parameter.nativeType, canonical)) {
-          nativeType = parameter.nativeType.copyBytes(0, parameter.nativeType.byteLength);
-          canonicalNativeType = canonical;
-          break;
-        }
-      }
-    }
-    if (nativeType.byteLength == 0) {
+    if (!findHandleSpelling(declarations, contract.name, inout nativeType, inout canonicalNativeType)) {
       throw `shared foreign type "${contract.name}" is not a pointer any function in the header takes or returns`;
     }
     match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
@@ -3969,7 +4191,12 @@ function collectSharedHandleTypes(
     if (contract.claim.byteLength > 0) {
       try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.claim, "claim");
     }
-    try appendOwnedHandleType(declarations, nativeType, canonicalNativeType, contract.release, inout types);
+    if (untypedHandleTypedef(nativeType, canonicalNativeType)) {
+      try validateHandleRelease(declarations, nativeType, canonicalNativeType, contract.release, "deinit");
+      try recordHandleType(nativeType, canonicalNativeType, contract.release, inout types);
+    } else {
+      try appendOwnedHandleType(declarations, nativeType, canonicalNativeType, contract.release, inout types);
+    }
     match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
       some(index) => {
         types[index].resourceShare = contract.share.copyBytes(0, contract.share.byteLength);
@@ -3986,6 +4213,287 @@ function collectSharedHandleTypes(
   }
 }
 
+// What one side of a type test is in C. `scalar` is its number type, or "" for
+// `this`, and `next` the term after it.
+struct TypeTestPart {
+  text: String;
+  scalar: String;
+  next: usize;
+}
+
+// The number type C gives a value of `nativeType`, or "" when it is none.
+function testScalarTypeName(
+  in declarations: RawForeignModuleDeclarations,
+  in nativeType: String,
+  in canonicalNativeType: Option<String>
+): String {
+  match (foreignEnumTypeIndex(declarations, nativeType)) {
+    some(index) => return copy declarations.types[index].underlyingType;
+    none => {}
+  }
+  return match (attempt scalarTypeNameWithCanonical(declarations, nativeType, canonicalNativeType)) {
+    success(name) => name;
+    failure(_) => "";
+  };
+}
+
+// The C text of the term at `index` and its operands. `this` is `z_value`, cast
+// to the pointer the function takes: GLib asks a `GTypeInstance *`, not the
+// widget it is part of.
+function typeTestPart(
+  in contract: RawForeignTypeContract,
+  in declarations: RawForeignModuleDeclarations,
+  index: usize,
+  inout place: ContractPlace
+): TypeTestPart throws String {
+  const term = copy contract.test[index];
+  place = ContractPlace({ line: term.line, column: term.column });
+  if (term.kind == "equal") {
+    const left = try typeTestPart(contract, declarations, index + 1, inout place);
+    const right = try typeTestPart(contract, declarations, left.next, inout place);
+    place = ContractPlace({ line: term.line, column: term.column });
+    if (left.scalar.byteLength == 0 || right.scalar.byteLength == 0) {
+      throw `the test of "${contract.name}" compares numbers; ask a function about \`this\``;
+    }
+    return TypeTestPart({ text: `${left.text} == ${right.text}`, scalar: "boolean", next: right.next });
+  }
+  if (term.kind == "this") return TypeTestPart({ text: "z_value", scalar: "", next: index + 1 });
+  if (term.kind == "constant") {
+    const constant = try findRawConstant(declarations, term.name);
+    const typeName = copy declarations.constants[constant].typeName;
+    let scalar = testScalarTypeName(declarations, typeName, Option<String>.none);
+    // An enum's constant names its type as the header reader does.
+    for (const type of declarations.types) {
+      if (type.kind == "enum" && type.typeName == typeName) scalar = copy type.underlyingType;
+    }
+    if (scalar.byteLength == 0) throw `the test of "${contract.name}" uses "${term.name}", which is not a number`;
+    return TypeTestPart({ text: copy declarations.constants[constant].nativeName, scalar, next: index + 1 });
+  }
+  const function_ = try findRawFunction(declarations, term.name);
+  if (declarations.functions[function_].overloadCount != 1) {
+    throw `the test of "${contract.name}" calls "${term.name}", which has more than one overload`;
+  }
+  const overload = copy declarations.overloads[declarations.functions[function_].overloadStart];
+  if (overload.variadic || overload.parameterCount != term.operands) {
+    throw `"${term.name}" takes ${overload.parameterCount} arguments, and the test of "${contract.name}" gives it ${term.operands}`;
+  }
+  const result = testScalarTypeName(declarations, overload.returnNativeType, overload.returnCanonicalNativeType);
+  if (result.byteLength == 0) {
+    throw `the test of "${contract.name}" calls "${term.name}", which returns ${overload.returnNativeType}; it must return a number`;
+  }
+  let text = `${overload.nativeName}(`;
+  let next = index + 1;
+  let operand: usize = 0;
+  while (operand < term.operands) {
+    const parameter = copy declarations.parameters[overload.parameterStart + operand];
+    const given = try typeTestPart(contract, declarations, next, inout place);
+    if (operand > 0) text = `${text}, `;
+    if (given.scalar.byteLength == 0) {
+      const canonical = optionalNativeType(parameter.canonicalNativeType);
+      const pointer = canonical.byteLength > 0 ? copy canonical : copy parameter.nativeType;
+      let object = pointerStarCount(pointer) == 1;
+      if (object) {
+        const pointee = try removeTrailingPointer(pointer);
+        const spelling = bareNativeSpelling(pointee);
+        const scalar = testScalarTypeName(declarations, spelling, Option<String>.none);
+        object = scalar.byteLength == 0;
+      }
+      if (!object) {
+        throw `"${term.name}" takes ${parameter.nativeType} here, and \`this\` is a pointer to an object`;
+      }
+      text = `${text}(${parameter.nativeType})${given.text}`;
+    } else {
+      const wanted = testScalarTypeName(declarations, parameter.nativeType, parameter.canonicalNativeType);
+      if (wanted.byteLength == 0) {
+        throw `"${term.name}" takes ${parameter.nativeType} here, and the test of "${contract.name}" gives it a number`;
+      }
+      text = `${text}${given.text}`;
+    }
+    next = given.next;
+    operand = operand + 1;
+  }
+  place = ContractPlace({ line: term.line, column: term.column });
+  return TypeTestPart({ text: `${text})`, scalar: result, next });
+}
+
+// Whether the header shows that the struct `name` starts with one that is not
+// `parent`. A struct it hides, or whose first field is no struct, says nothing.
+function startsWithOtherStruct(
+  in declarations: RawForeignModuleDeclarations,
+  in name: String,
+  in parent: String
+): boolean {
+  let current = copy name;
+  let steps: usize = 0;
+  while (steps < declarations.types.length) {
+    const index = match (foreignRecordTypeIndex(declarations, current)) {
+      some(found) => found;
+      none => return false;
+    };
+    if (declarations.types[index].fieldCount == 0) return false;
+    current = copy declarations.fields[declarations.types[index].fieldStart].typeName;
+    match (foreignRecordTypeIndex(declarations, current)) {
+      some(first) => {
+        if (declarations.types[first].qualifiedName == parent) return false;
+        match (foreignRecordTypeIndex(declarations, parent)) {
+          some(wanted) => if (wanted == first) return false;
+          none => {}
+        }
+      }
+      none => return steps > 0;
+    }
+    steps = steps + 1;
+  }
+  return false;
+}
+
+// `export type GtkButton extends GtkWidget { when ...; }`. A child is owned as
+// its parent is, so it waits until the parent's facts are known: a shared
+// parent's from its own block, another's from the functions that return it.
+// `last` reports the ones that are left.
+function collectChildHandleTypes(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  last: boolean,
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
+): void throws String {
+  let settled = true;
+  while (settled) {
+    settled = false;
+    for (const contract of contracts.types) {
+      if (contract.parent.byteLength == 0) continue;
+      place = ContractPlace({ line: contract.line, column: contract.column });
+      let parentIndex = types.length;
+      let index: usize = 0;
+      let known = false;
+      while (index < types.length) {
+        if (types[index].kind == "handle" && types[index].name == contract.parent) parentIndex = index;
+        if (types[index].name == contract.name && types[index].parent.byteLength > 0) known = true;
+        index = index + 1;
+      }
+      if (known || parentIndex == types.length) continue;
+      if (types[parentIndex].parent.byteLength == 0) {
+        let waits = !last && types[parentIndex].resourceShare.byteLength == 0;
+        for (const other of contracts.types) {
+          if (other.name == contract.parent && other.parent.byteLength > 0) waits = true;
+        }
+        if (waits) continue;
+      }
+      try settleChildHandleType(contract, declarations, parentIndex, inout types, inout place);
+      settled = true;
+    }
+  }
+  if (!last) return;
+  for (const contract of contracts.types) {
+    if (contract.parent.byteLength == 0) continue;
+    let known = false;
+    for (const type of types) {
+      if (type.name == contract.name && type.parent.byteLength > 0) known = true;
+    }
+    if (known) continue;
+    place = ContractPlace({ line: contract.line, column: contract.column });
+    for (const other of contracts.types) {
+      if (other.name == contract.parent && other.parent.byteLength > 0) {
+        throw `foreign type "${contract.name}" extends "${contract.parent}", which extends it in turn`;
+      }
+    }
+    throw `foreign type "${contract.name}" extends "${contract.parent}", which is not an object this file gives Z a pointer to`;
+  }
+}
+
+function settleChildHandleType(
+  in contract: RawForeignTypeContract,
+  in declarations: RawForeignModuleDeclarations,
+  parentIndex: usize,
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
+): void throws String {
+  let nativeType = "";
+  let canonicalNativeType = "";
+  if (!findDeclaredHandleSpelling(declarations, contract.name, inout nativeType, inout canonicalNativeType)) {
+    throw `foreign type "${contract.name}" is not a struct or a pointer to one in the header`;
+  }
+  if (startsWithOtherStruct(declarations, contract.name, contract.parent)) {
+    throw `foreign type "${contract.name}" cannot extend "${contract.parent}": the header's struct starts with another one`;
+  }
+  let test = "";
+  if (contract.test.length > 0) {
+    const part = try typeTestPart(contract, declarations, 0, inout place);
+    if (part.scalar != "boolean" && !isIntegerTypeName(part.scalar)) {
+      throw `the test of "${contract.name}" must be a yes or no, or a comparison`;
+    }
+    test = copy part.text;
+    place = ContractPlace({ line: contract.line, column: contract.column });
+  }
+  const release = copy types[parentIndex].resourceRelease;
+  const share = copy types[parentIndex].resourceShare;
+  const claim = copy types[parentIndex].resourceClaim;
+  const affinity = copy types[parentIndex].executorAffinity;
+  let index = types.length;
+  match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+    some(found) => {
+      if (types[found].name != contract.name) {
+        throw `foreign type "${contract.name}" is the same type in C as "${types[found].name}"; declare one of them`;
+      }
+      if (types[found].resourceRelease.byteLength > 0 && types[found].resourceRelease != release) {
+        throw `foreign type "${contract.name}" extends "${contract.parent}", so the same function must release both`;
+      }
+      index = found;
+    }
+    none => {
+      try recordHandleType(nativeType, canonicalNativeType, release, inout types);
+      index = match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
+        some(found) => found;
+        none => throw `native handle ${nativeType} was not recorded`;
+      };
+    }
+  }
+  types[index].resourceRelease = release;
+  types[index].resourceShare = share;
+  types[index].resourceClaim = claim;
+  types[index].executorAffinity = affinity;
+  types[index].parent = copy contract.parent;
+  types[index].test = test;
+}
+
+// Whether the handle type `child` extends `parent`, directly or not.
+function handleTypeExtends(in types: Array<NativeForeignTypeContract>, in child: String, in parent: String): boolean {
+  let current = copy child;
+  let steps: usize = 0;
+  while (current.byteLength > 0 && steps <= types.length) {
+    const next = match (handleTypeIndexByName(types, current)) {
+      some(index) => copy types[index].parent;
+      none => "";
+    };
+    if (next == parent) return next.byteLength > 0;
+    current = copy next;
+    steps = steps + 1;
+  }
+  return false;
+}
+
+// `export function gtk_button_new(): GtkButton`: C says GtkWidget, so Z checks
+// what comes back, and the type needs a test to do that with.
+function requireNarrowerResult(
+  in contract: RawForeignFunctionContract,
+  in types: Array<NativeForeignTypeContract>,
+  in declared: String
+): void throws String {
+  const object = match (handleTypeIndexByName(types, declared)) { some(_) => true; none => false; };
+  if (!object) throw `"${contract.name}" does not return an object, so not a ${contract.returnTypeName}`;
+  if (!handleTypeExtends(types, contract.returnTypeName, declared)) {
+    throw `"${contract.name}" returns a ${declared}, which ${contract.returnTypeName} does not extend`;
+  }
+  const test = match (handleTypeIndexByName(types, contract.returnTypeName)) {
+    some(index) => copy types[index].test;
+    none => "";
+  };
+  if (test.byteLength == 0) {
+    throw `"${contract.name}" returns a ${declared}, and nothing can ask it whether it is a ${contract.returnTypeName}: that type has no \`when\` test`;
+  }
+}
+
 function sharedHandleTypeIndex(
   in types: Array<NativeForeignTypeContract>,
   in nativeType: String,
@@ -3996,6 +4504,38 @@ function sharedHandleTypeIndex(
     none => {}
   }
   return Option<usize>.none;
+}
+
+// A handle whose type extends another is released as the first one it extends,
+// which is what the release function takes. Any other is released as itself.
+function releasedHandleSpelling(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  inout nativeType: String,
+  inout canonicalNativeType: String
+): void {
+  let first = "";
+  for (const type of contracts.types) {
+    if (type.parent.byteLength > 0 && sharedHandleSpelling(type.name, nativeType, canonicalNativeType)) {
+      first = copy type.parent;
+    }
+  }
+  let steps: usize = 0;
+  while (first.byteLength > 0 && steps < contracts.types.length) {
+    let next = "";
+    for (const type of contracts.types) {
+      if (type.name == first) next = copy type.parent;
+    }
+    if (next.byteLength == 0) break;
+    first = copy next;
+    steps = steps + 1;
+  }
+  if (first.byteLength == 0) return;
+  let spelling = "";
+  let canonical = "";
+  if (!findHandleSpelling(declarations, first, inout spelling, inout canonical)) return;
+  nativeType = copy spelling;
+  canonicalNativeType = copy canonical;
 }
 
 function collectOwnedHandleTypes(
@@ -4020,10 +4560,13 @@ function collectOwnedHandleTypes(
         some(index) => throw `foreign function "${contract.name}" returns shared ${types[index].name}, which its type releases; replace \`deinit ${contract.resultRelease};\` with \`owned;\`, \`borrowed;\`, or \`unclaimed;\``;
         none => {}
       }
+      let released = copy overload.returnNativeType;
+      let releasedCanonical = copy returnCanonical;
+      releasedHandleSpelling(contracts, declarations, inout released, inout releasedCanonical);
       try appendOwnedHandleType(
         declarations,
-        overload.returnNativeType,
-        returnCanonical,
+        released,
+        releasedCanonical,
         contract.resultRelease,
         inout types
       );
@@ -4031,7 +4574,7 @@ function collectOwnedHandleTypes(
         contracts,
         declarations,
         contract.name,
-        overload.returnNativeType,
+        released,
         contract.resultRelease
       );
     }
@@ -4054,7 +4597,7 @@ function collectOwnedHandleTypes(
         if (pointerStarCount(raw.nativeType) != 2 && !typedefOutput) {
           throw `owned native handle output "${parameter.name}" requires a C pointer-to-pointer`;
         }
-        const producedType = try removeTrailingPointer(raw.nativeType);
+        let producedType = try removeTrailingPointer(raw.nativeType);
         let producedCanonical = "";
         if (rawCanonical.byteLength > 0) {
           producedCanonical = try removeTrailingPointer(rawCanonical);
@@ -4063,6 +4606,7 @@ function collectOwnedHandleTypes(
           some(index) => throw `owned native handle output "${parameter.name}" of "${contract.name}" produces shared ${types[index].name}, which outputs cannot produce in this tier; return it instead`;
           none => {}
         }
+        releasedHandleSpelling(contracts, declarations, inout producedType, inout producedCanonical);
         try appendOwnedHandleType(
           declarations,
           producedType,
@@ -5559,10 +6103,12 @@ export function normalizeForeignContractsAt(
   try validateValueLifecycleContracts(contracts, declarations, inout place);
   try validateResourceContracts(contracts, declarations, types, inout place);
   try collectSharedHandleTypes(contracts, declarations, inout types, inout place);
+  try collectChildHandleTypes(contracts, declarations, false, inout types, inout place);
   try collectOwnedHandleTypes(contracts, declarations, inout types, inout place);
   try collectBorrowedHandleTypes(contracts, declarations, inout types, inout place);
   try collectCallbackHandleTypes(contracts, declarations, inout types, inout place);
   try collectParameterHandleTypes(contracts, declarations, inout types, inout place);
+  try collectChildHandleTypes(contracts, declarations, true, inout types, inout place);
   hideHandleFields(inout types);
   try attachFieldProjectionContracts(contracts, declarations, inout types, inout place);
   // Carbon alone has some 22,000 constants, so look their types up by name
@@ -6052,7 +6598,12 @@ export function normalizeForeignContractsAt(
         }
         none => {}
       }
-      const scalarPointer = resolvedScalarPointerShape(
+      const untypedCanonical = optionalNativeType(declarations.parameters[rawParameterIndex].canonicalNativeType);
+      const heldName = handleSourceTypeName(
+        types, declarations.parameters[rawParameterIndex].nativeType, untypedCanonical, false);
+      const untypedHandle = heldName.byteLength > 0
+        && untypedHandleTypedef(declarations.parameters[rawParameterIndex].nativeType, untypedCanonical);
+      const scalarPointer = untypedHandle ? Option<NativeScalarPointerShape>.none : resolvedScalarPointerShape(
         declarations,
         declarations.parameters[rawParameterIndex].nativeType,
         declarations.parameters[rawParameterIndex].canonicalNativeType
@@ -6430,6 +6981,15 @@ export function normalizeForeignContractsAt(
           }
           none => {}
         }
+      }
+    }
+    if (contract.returnTypeName.byteLength > 0) {
+      const nullableTarget = nullableTargetType(nativeReturnType);
+      const declared = nullableTarget.byteLength > 0 ? copy nullableTarget : copy nativeReturnType;
+      if (contract.returnTypeName != declared) {
+        try requireNarrowerResult(contract, types, declared);
+        nativeReturnType = contract.returnNullable ? `${contract.returnTypeName} | null` : copy contract.returnTypeName;
+        resultAcquire = `check${resultAcquire}`;
       }
     }
     let returnType = nativeReturnType.copyBytes(

@@ -405,6 +405,16 @@ export enum LoweredExpressionKind {
   objectiveCDataCopy,
   objectiveCDataBorrow,
   objectiveCInstanceOf,
+  // A C handle as a type its own extends: the same pointer, cast. value: the
+  // storage name of that type.
+  handleCast,
+  // `instanceof` on a C handle: asks the object. value: the storage name of
+  // the type asked for.
+  handleInstanceOf,
+  // A header result whose declaration names a narrower type than C does:
+  // checked, and the program stops if it is not one. value: that type's
+  // storage name; labels: the function.
+  handleCheck,
   objectiveCStringFromZ,
   objectiveCStringToZ,
   objectiveCProtocolAdapter,
@@ -566,6 +576,8 @@ export struct LoweredExpression {
   // A read of a local that `instanceof` narrowed: the proved class, which
   // the read is cast to. The local's storage keeps its declared type.
   objectiveCNarrowedClass: String = "";
+  // The same for a C handle: the storage name of the proved type.
+  handleNarrowedType: String = "";
   // A read of a trait-value local that `instanceof` narrowed: the implementor
   // it proved, read in place in the trait value's box (a struct) or as its
   // reference (a class). The local's storage keeps the trait value.
@@ -800,6 +812,12 @@ export struct LoweredForeignResource {
   // unclaimed result calls claimName.
   retainName: String = "";
   claimName: String = "";
+  // A handle type that extends another: the C type its release, share and claim
+  // functions take, which is the first one's; the C expression over `z_value`
+  // that asks an object whether it is one; and its name in Z.
+  releasedAs: String = "";
+  testExpression: String = "";
+  typeName: String = "";
 }
 
 export struct LoweredObjCProtocolMethod {
@@ -910,7 +928,19 @@ function collectForeignResources(
       present = true;
     }
     if (present) continue;
+    let releasedAs = "";
+    let parent = copy imported.handleParent;
+    while (parent.byteLength > 0) {
+      let next = "";
+      for (const other of importedTypes) {
+        if (other.localName != parent) continue;
+        releasedAs = copy other.nativeTypeName;
+        next = copy other.handleParent;
+      }
+      parent = copy next;
+    }
     resources.push(LoweredForeignResource({
+      releasedAs,
       storageName: imported.targetName.copyBytes(
         0,
         imported.targetName.byteLength
@@ -926,6 +956,9 @@ function collectForeignResources(
       handle: imported.kind == LoweredTypeKind.foreignHandleType,
       retainName: imported.resourceShare.copyBytes(0, imported.resourceShare.byteLength),
       claimName: imported.resourceClaim.copyBytes(0, imported.resourceClaim.byteLength),
+      testExpression: copy imported.handleTest,
+      // Its own name: each file that imports the header picks the one before it.
+      typeName: qualifiedTypeMember(imported.localName),
     }));
   }
 }
@@ -1244,6 +1277,10 @@ struct LoweredImportedType {
   // A shared handle's `share` and `claim` functions.
   resourceShare: String = "";
   resourceClaim: String = "";
+  // A handle type that extends another: that one, and the test its declaration
+  // gives.
+  handleParent: String = "";
+  handleTest: String = "";
 }
 
 struct LoweredGenericStructField {
@@ -9291,6 +9328,110 @@ function holdForeignTemporary(
     type.name, Array<usize>(owned), Array<String>("foreign"));
 }
 
+// The C handle type a type name stands for, also when it may be null or is
+// borrowed: every one of them is the handle's own pointer.
+function loweredHandleType(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in typeName: String
+): Option<LoweredType> {
+  let held = resolvedLocalTypeAlias(program, typeName);
+  if (stringEndsWithBytes(held, " | null")) {
+    const target = held.copyBytes(0, held.byteLength - 7);
+    held = copy target;
+  }
+  const viewed = viewedTypeName(held);
+  if (stringStartsWith(viewed, "cstring")) return Option<LoweredType>.none;
+  return match (attempt lowerModuleTypeName(program, importedTypes, viewed)) {
+    success(type) => type.kind == LoweredTypeKind.foreignHandleType ? Option.some(type) : Option<LoweredType>.none;
+    failure(_) => Option<LoweredType>.none;
+  };
+}
+
+function namesHandleType(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in typeName: String
+): boolean {
+  return match (loweredHandleType(program, importedTypes, typeName)) {
+    some(_) => true;
+    none => false;
+  };
+}
+
+// The handle type of the expression at `input` when that type extends the one
+// `expectedTypeName` names: C needs a cast between their pointers.
+function widenedHandleSource(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in expectedTypeName: String
+): Option<LoweredType> {
+  const source = tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
+    && tree.nodes[input].children.length == 1
+    ? tree.nodes[input].children[0]
+    : input;
+  // A read that `instanceof` narrowed has the type it proved.
+  const narrowed = tree.nodes[source].kind == ExpressionKind.identifierExpression
+    ? evidenceResolutionAt(evidence, narrowedReadKey(tree.nodes[source].offset))
+    : evidence.expressionResolutions.length;
+  let actualName = "";
+  if (narrowed < evidence.expressionResolutions.length) {
+    actualName = copy evidence.expressionResolutions[narrowed].typeName;
+  } else {
+    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, source)) {
+      some(name) => actualName = name;
+      none => return Option<LoweredType>.none;
+    }
+  }
+  const actual = match (loweredHandleType(program, importedTypes, actualName)) {
+    some(type) => type;
+    none => return Option<LoweredType>.none;
+  };
+  let extending = false;
+  for (const imported of importedTypes) {
+    if (imported.handleParent.byteLength > 0 && imported.targetName == actual.name) extending = true;
+  }
+  if (!extending) return Option<LoweredType>.none;
+  const expected = match (loweredHandleType(program, importedTypes, expectedTypeName)) {
+    some(type) => type;
+    none => return Option<LoweredType>.none;
+  };
+  return expected.name == actual.name ? Option<LoweredType>.none : Option.some(actual);
+}
+
+// A stored handle lent to a Z function's `in` parameter, which takes the
+// address of a handle of its own type. One that is read as another type, for
+// it was widened or narrowed, has no such place: the caller keeps the cast
+// pointer in one for the call. `value` otherwise.
+function lendConvertedHandle(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  argumentInput: usize,
+  in parameterTypeName: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  const widened = match (widenedHandleSource(program, importedTypes, evidence, tree, argumentInput, parameterTypeName)) {
+    some(_) => true;
+    none => false;
+  };
+  if (!widened && output[value].handleNarrowedType.byteLength == 0) return value;
+  const parameterType = match (loweredHandleType(program, importedTypes, parameterTypeName)) {
+    some(type) => type;
+    none => return value;
+  };
+  const converted = output[value].kind == LoweredExpressionKind.handleCast ? value
+    : pushExpression(inout output, LoweredExpressionKind.handleCast, parameterType.name,
+      Array<usize>(value), Array<String>());
+  return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary, parameterType.name,
+    Array<usize>(converted), Array<String>("foreign", "cleanup-free"));
+}
+
 // `fill(inout values, 7)` where the parameter is a Slice and `values` an
 // array: the array's storage is lent as a Slice the caller holds for the
 // call, so the callee writes the array's own elements. Any other `inout`
@@ -9864,6 +10005,19 @@ function importedTypeHoldsCxx(
   return false;
 }
 
+// Whether another handle type extends this one, so a value stored as it may
+// be a pointer to that one.
+function handleTypeIsExtended(in importedTypes: Array<LoweredImportedType>, in type: LoweredType): boolean {
+  if (type.kind != LoweredTypeKind.foreignHandleType) return false;
+  for (const imported of importedTypes) {
+    if (imported.targetName != type.name) continue;
+    for (const child of importedTypes) {
+      if (child.handleParent == imported.localName) return true;
+    }
+  }
+  return false;
+}
+
 function wrapOwnedStorageType(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -9873,6 +10027,20 @@ function wrapOwnedStorageType(
   value: usize,
   inout output: Array<LoweredExpression>
 ): usize {
+  if (output[value].kind != LoweredExpressionKind.handleCast && handleTypeIsExtended(importedTypes, payloadType)) {
+    if (moduleTypeSharesOnTransfer(program, importedTypes, payloadType)
+      && expressionBorrowsStoredReference(tree, input)
+      && tree.nodes[input].kind != ExpressionKind.conditionalExpression
+      && output[value].kind != LoweredExpressionKind.retainValue) {
+      const borrowed = pushExpression(inout output, LoweredExpressionKind.handleCast, payloadType.name,
+        Array<usize>(value), Array<String>());
+      return pushExpression(inout output, LoweredExpressionKind.retainValue, payloadType.name,
+        Array<usize>(borrowed), Array<String>());
+    }
+    const owned = wrapOwnedStorageZType(program, importedTypes, tree, input, payloadType, value, inout output);
+    return pushExpression(inout output, LoweredExpressionKind.handleCast, payloadType.name,
+      Array<usize>(owned), Array<String>());
+  }
   const cxxMove = moduleTypeIsCxxMoveOnly(program, importedTypes, payloadType, 0);
   if (cxxMove && moduleTypeNeedsCleanup(program, importedTypes, payloadType)) {
     // Z cleanup and a move-only C++ member: the Z move (with its liveness
@@ -9918,8 +10086,9 @@ function wrapOwnedStorageZType(
   if (!moduleTypeNeedsCleanup(program, importedTypes, payloadType)) {
     return value;
   }
-  // A conversion already moved or retained its implementor.
-  if (output[value].kind == LoweredExpressionKind.traitValue) return value;
+  // A conversion already moved or retained its implementor, or its handle.
+  if (output[value].kind == LoweredExpressionKind.traitValue
+    || output[value].kind == LoweredExpressionKind.handleCast) return value;
   if (tree.nodes[input].kind == ExpressionKind.conditionalExpression
     && tree.nodes[input].children.length == 3
     && output[value].kind == LoweredExpressionKind.conditionalValue
@@ -15579,6 +15748,8 @@ function lowerExpressionNode(
         output[read].traitNarrowedObject = true;
       } else if (proved.kind == LoweredTypeKind.foreignObjCType) {
         output[read].objectiveCNarrowedClass = copy proved.name;
+      } else if (proved.kind == LoweredTypeKind.foreignHandleType) {
+        output[read].handleNarrowedType = copy proved.name;
       } else if (proved.kind == LoweredTypeKind.structType || proved.kind == LoweredTypeKind.classType) {
         // Only a trait value narrows to a Z struct or class.
         output[read].traitNarrowedImplementor = copy proved.name;
@@ -16328,6 +16499,12 @@ function lowerExpressionNode(
         importedTypes,
         targetSourceName
       );
+      if (targetType.kind == LoweredTypeKind.foreignHandleType) {
+        const read = try lowerExpression(program, importedTypes, evidence, tree, leftInput, inout output);
+        const held = try holdForeignTemporary(program, importedTypes, evidence, tree, leftInput, read, inout output);
+        return pushExpression(inout output, LoweredExpressionKind.handleInstanceOf, targetType.name,
+          Array<usize>(held), Array<String>());
+      }
       if (
         targetType.kind != LoweredTypeKind.foreignObjCType
         || targetType.name == "id"
@@ -21290,6 +21467,12 @@ function lowerExpressionNode(
           value = try lowerExpression(program, importedTypes, evidence, tree, argumentInput, inout output);
           value = lendTraitView(program, importedTypes, evidence, tree, argumentInput,
             parameterTypes[argument - 1], value, inout output);
+        } else if (parameterTypes.length >= argument && parameterModes.length >= argument
+          && parameterModes[argument - 1] == "in" && expressionBorrowsStoredReference(tree, argumentInput)
+          && namesHandleType(program, importedTypes, parameterTypes[argument - 1])) {
+          value = try lowerExpression(program, importedTypes, evidence, tree, argumentInput, inout output);
+          value = lendConvertedHandle(program, importedTypes, evidence, tree, argumentInput,
+            parameterTypes[argument - 1], value, inout output);
         } else if (parameterTypes.length >= argument) value = try lowerExpressionExpected(
           program,
           importedTypes,
@@ -21671,7 +21854,16 @@ function lowerExpressionNode(
       if (foreignTarget.byteLength > 0 && expectedArgument == "cstring"
         && tree.nodes[argumentInput].kind == ExpressionKind.conditionalExpression
         && expressionIsText(program, importedTypes, evidence, tree, argumentInput)) expectedArgument = "String";
-      if (parameterTypes.length >= argument && !borrowedPlace) value = try lowerExpressionExpected(
+      // A header borrows a handle as its own type, which is what a temporary
+      // one is released as; the call then casts it.
+      let headerHandle = Option<LoweredType>.none;
+      if (foreignTarget.byteLength > 0 && parameterTypes.length >= argument && parameterModes.length >= argument
+        && (parameterModes[argument - 1] == "in" || parameterModes[argument - 1] == "inValue")) {
+        headerHandle = widenedHandleSource(program, importedTypes, evidence, tree, argumentInput,
+          parameterTypes[argument - 1]);
+      }
+      const ownHandle = match (in headerHandle) { some(_) => true; none => false; };
+      if (parameterTypes.length >= argument && !borrowedPlace && !ownHandle) value = try lowerExpressionExpected(
         program,
         importedTypes,
         evidence,
@@ -21719,6 +21911,10 @@ function lowerExpressionNode(
       if (borrowedPlace && parameterTypes.length >= argument && parameterModes[argument - 1] == "in") {
         value = lendTraitView(program, importedTypes, evidence, tree, argumentInput,
           parameterTypes[argument - 1], value, inout output);
+        if (foreignTarget.byteLength == 0) {
+          value = lendConvertedHandle(program, importedTypes, evidence, tree, argumentInput,
+            parameterTypes[argument - 1], value, inout output);
+        }
       }
       if (parameterTypes.length >= argument) {
         const expectedTypeName = resolvedLocalTypeAlias(program, parameterTypes[argument - 1]);
@@ -21772,6 +21968,13 @@ function lowerExpressionNode(
       if (foreignTarget.byteLength > 0 && parameterModes.length >= argument
         && (parameterModes[argument - 1] == "in" || parameterModes[argument - 1] == "inValue")) {
         value = try holdForeignTemporary(program, importedTypes, evidence, tree, argumentInput, value, inout output);
+      }
+      if (ownHandle) {
+        match (loweredHandleType(program, importedTypes, parameterTypes[argument - 1])) {
+          some(parameterType) => value = pushExpression(inout output, LoweredExpressionKind.handleCast,
+            parameterType.name, Array<usize>(value), Array<String>());
+          none => {}
+        }
       }
       // An explicit `in path` lends what the path names, which may be a view.
       const borrowedInput = tree.nodes[argumentInput].kind == ExpressionKind.argumentReferenceExpression
@@ -22099,15 +22302,25 @@ function lowerExpressionNode(
       resolutionIndex < evidence.callResolutions.length
       && evidence.callResolutions[resolutionIndex].foreignResultAcquire.byteLength > 0
     ) {
-      let handleType = copy evidence.callResolutions[resolutionIndex].returnType;
-      if (stringEndsWithBytes(handleType, " | null")) {
-        handleType = handleType.copyBytes(0, handleType.byteLength - 7);
+      const lowered = match (loweredHandleType(program, importedTypes,
+        evidence.callResolutions[resolutionIndex].returnType)) {
+        some(type) => type;
+        none => throw "native lowering lost the type of a handle result";
+      };
+      let acquire = copy evidence.callResolutions[resolutionIndex].foreignResultAcquire;
+      let result = call;
+      if (stringStartsWith(acquire, "check")) {
+        // Its declaration names a narrower type than C does: ask the object.
+        result = pushExpression(inout output, LoweredExpressionKind.handleCheck, lowered.name,
+          Array<usize>(call), Array<String>(copy evidence.callResolutions[resolutionIndex].targetName));
+        const rest = acquire.copyBytes(5, acquire.byteLength);
+        acquire = copy rest;
+        if (acquire.byteLength == 0) return result;
       }
-      const lowered = try lowerModuleTypeName(program, importedTypes, handleType);
       let acquireLabels = Array<String>();
-      if (evidence.callResolutions[resolutionIndex].foreignResultAcquire == "claim") acquireLabels.push("claim");
+      if (acquire == "claim") acquireLabels.push("claim");
       let acquireChildren = Array<usize>();
-      acquireChildren.push(call);
+      acquireChildren.push(result);
       return pushExpression(
         inout output,
         LoweredExpressionKind.retainValue,
@@ -23199,6 +23412,23 @@ function lowerExpressionExpected(
         return pushTraitValue(traitType, implementor, "owned", owned, inout output);
       }
       none => {}
+    }
+    none => {}
+  }
+  // A C handle where a type its own extends is expected: the same pointer,
+  // moved or shared as its own type first.
+  match (widenedHandleSource(program, importedTypes, evidence, tree, index, expectedTypeName)) {
+    some(actual) => {
+      const inner = try lowerExpression(program, importedTypes, evidence, tree, index, inout output);
+      const lent = stringStartsWith(expectedTypeName, "view ");
+      const owned = lent ? inner
+        : wrapOwnedStorageType(program, importedTypes, tree, index, actual, inner, inout output);
+      const expected = match (loweredHandleType(program, importedTypes, expectedTypeName)) {
+        some(type) => type;
+        none => return owned;
+      };
+      return pushExpression(inout output, LoweredExpressionKind.handleCast, expected.name,
+        Array<usize>(owned), Array<String>());
     }
     none => {}
   }
@@ -40921,6 +41151,8 @@ function importedTypesForModule(
                 0,
                 signature.foreignResourceClaim.byteLength
               ),
+              handleParent: copy signature.foreignHandleParent,
+              handleTest: copy signature.foreignHandleTest,
             }));
           } else if (
             symbol.kind == ModuleSymbolKind.structSymbol

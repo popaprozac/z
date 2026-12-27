@@ -120,6 +120,9 @@ export struct CHeader {
   moduleName: String;
   // Records whose `.zd` contract gives them a cleanup function.
   resources: Array<String> = Array<String>();
+  // Types whose `.zd` contract says that they extend another. One stays also
+  // when the header only names its struct.
+  children: Array<String> = Array<String>();
   cPlusPlus: boolean = false;
   // The Swift module that wrote a C++ header, whose namespace is the module's.
   swiftModule: String = "";
@@ -256,6 +259,11 @@ export function collectTypedefs(inout header: CHeader): void {
     if (recordNode < missing) {
       type_.kind = "record";
       type_.definition = recordNode;
+      type_.layout = layout;
+      type_.canonicalRecord = record;
+    } else if (record.byteLength > 0 && listed(header.children, name)) {
+      type_.kind = "record";
+      type_.definition = index;
       type_.layout = layout;
       type_.canonicalRecord = record;
     } else if (enumNode < missing) {
@@ -426,7 +434,7 @@ export function dropUnusableRecords(inout header: CHeader): void {
       }
       field = header.nodes[field].end;
     }
-    if (usable == 0 && !isResource(header, type_)) continue;
+    if (usable == 0 && !isResource(header, type_) && !listed(header.children, type_.name)) continue;
     let record = copy type_;
     record.partial = record.layout == "struct" && usable < fields;
     kept.push(record);

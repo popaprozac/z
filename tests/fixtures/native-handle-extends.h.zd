@@ -1,0 +1,41 @@
+declare module "native-handle-extends.h" {
+  export type Part {
+    share part_ref;
+    claim part_claim;
+    deinit part_unref;
+  }
+  export type Button extends Part {
+    when part_is_a(this, button_type());
+  }
+  export type Toggle extends Button {
+    when part_kind(this) == PART_TOGGLE;
+  }
+  export type Label extends Part {
+    when part_kind(this) == PART_LABEL;
+  }
+  export type Plain extends Part;
+
+  export function button_new(width: _): Button { unclaimed; }
+  export function toggle_new(width: _): Toggle { unclaimed; }
+  export function label_new(width: _): Label { unclaimed; }
+  export function button_impostor(): Button { unclaimed; }
+  export function button_missing(): Button | null { unclaimed; }
+  export function part_width(in part: _): _;
+  export function part_resize(in part: _, width: _): _;
+  export function part_references(in part: _): _;
+  export function part_keep(in part: _): _;
+  export function part_current(): _ | null { borrowed; }
+  export function part_close(move part: _): _;
+  export function button_press(in button: _): _;
+  export function button_presses(in button: _): _;
+  export function toggle_on(in toggle: _): _;
+  export function part_live_count(): _;
+  export function part_question_count(): _;
+  export function part_visit(in part: _, in visit: _, data: _): _ {
+    callback visit {
+      context data;
+      invoked repeatedly;
+      type (in part: Button, data: _) => void;
+    }
+  }
+}
