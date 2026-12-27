@@ -1,0 +1,14 @@
+declare module "native-integer-types.h" {
+  export function zint_open(left: _, reserved: null, out reader: _ | null { deinit zint_close; }): void throws _ {
+    success 0;
+  }
+  export function zint_close(move reader: _): _;
+  export function zint_read(in reader: _, inout to: _, room: _, out count: _): void throws _ {
+    success 0;
+    project inout buffer: Slice<u8> { data to; length room; }
+  }
+  export function zint_half(value: _, out half: _): _;
+  export function zint_twice(inout value: _): _;
+  export function zint_check(in value: _): void throws _ { success 0; }
+  export function zint_same(in value: _, in count: _): _;
+}

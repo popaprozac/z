@@ -31577,6 +31577,30 @@ function appendByteBufferChecks(inout output: TextBuffer, in foreign: LoweredFor
   }
 }
 
+// The numbers C reads or fills as its own type, and then back into Z's. A
+// failed call may leave an output unwritten, so it starts at zero.
+function appendForeignNumbers(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
+  for (const argument of foreign.arguments) {
+    if (argument.kind != "integerPointer") continue;
+    const first = argument.mode == "out" ? "0" : `(${argument.value})*parameter_${argument.source}`;
+    output.append(`  ${argument.value} number_${argument.source} = ${first};\n`);
+  }
+}
+
+function appendForeignNumberResults(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
+  for (const argument of foreign.arguments) {
+    if (argument.kind != "integerPointer" || argument.mode == "in") continue;
+    output.append(`  *parameter_${argument.source} = number_${argument.source};\n`);
+  }
+}
+
+function fillsForeignNumber(in foreign: LoweredForeignFunction): boolean {
+  for (const argument of foreign.arguments) {
+    if (argument.kind == "integerPointer" && argument.mode != "in") return true;
+  }
+  return false;
+}
+
 function appendCheckedFloatingConversion(
   inout output: TextBuffer,
   in source: String,
@@ -34779,6 +34803,12 @@ function emitLoweredC(
       const parameterType = try cType(
         foreign.parameterTypes[parameterIndex]
       );
+      // A number C only reads may be a Z `const`.
+      if (
+        parameterIndex < foreign.parameterModes.length
+        && foreign.parameterModes[parameterIndex] == "in"
+        && loweredTypeIsCScalar(foreign.parameterTypes[parameterIndex])
+      ) output.append("const ");
       output.append(parameterType);
       if (
         parameterIndex < foreign.parameterModes.length
@@ -34797,9 +34827,12 @@ function emitLoweredC(
     if (foreign.parameterTypes.length == 0) output.append("void");
     output.append(") {\n");
     try appendByteBufferChecks(inout output, foreign);
+    appendForeignNumbers(inout output, foreign);
+    const holdsReturn = returned.byteLength > 0 && returned != "void" && fillsForeignNumber(foreign);
     if (returned.byteLength == 0) output.append(`  ${errorType} status = `);
     else {
-      output.append(returned == "void" ? "  " : "  return ");
+      if (holdsReturn) output.append(`  ${returned} returned = `);
+      else output.append(returned == "void" ? "  " : "  return ");
       match (in foreign.returnType) {
         // A handle's type leaves out C's `const`.
         some(type) => { if (type.kind == LoweredTypeKind.foreignHandleType) output.append(`(${returned})`); }
@@ -34816,6 +34849,8 @@ function emitLoweredC(
           output.append(foreign.arguments[argumentIndex].value);
         } else if (isByteBufferPart(foreign.arguments[argumentIndex])) {
           try appendByteBufferPart(inout output, foreign.arguments[argumentIndex]);
+        } else if (foreign.arguments[argumentIndex].kind == "integerPointer") {
+          output.append(`&number_${foreign.arguments[argumentIndex].source}`);
         } else {
           const cxxType = view foreign.arguments[argumentIndex].cxxType;
           if (cxxType.byteLength > 0) output.append(`(${cxxType})`);
@@ -34833,11 +34868,13 @@ function emitLoweredC(
         parameterIndex = parameterIndex + 1;
       }
     }
+    output.append(");\n");
+    appendForeignNumberResults(inout output, foreign);
     if (returned.byteLength > 0) {
-      output.append(");\n}\n\n");
+      output.append(holdsReturn ? "  return returned;\n}\n\n" : "}\n\n");
       continue;
     }
-    output.append(");\n  if (");
+    output.append("  if (");
     let successIndex: usize = 0;
     while (successIndex < foreign.successValues.length) {
       if (successIndex > 0) output.append(" || ");

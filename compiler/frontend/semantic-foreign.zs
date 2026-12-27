@@ -939,6 +939,10 @@ function foreignArgumentPlan(
     } else if (parameter.abiMode == "callbackDirect") {
       kind = "callbackDirect";
       value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
+    } else if (parameter.pointeeType.byteLength > 0 && contract.callbacks.length == 0) {
+      // shortcut: a call that also gives C a closure passes Z's own pointer, until generated functions take closures
+      kind = "integerPointer";
+      value = copy parameter.pointeeType;
     }
     arguments.push(ModuleForeignArgument({
       kind,

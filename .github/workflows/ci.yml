@@ -312,8 +312,9 @@ jobs:
           grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/replace.txt" | diff "$RUNNER_TEMP/replace-expected.txt" -
 
           # Objects in COM's shape, written in C, whose text is UTF-16 on Windows,
-          # and byte buffers whose lengths C keeps in several integer types.
-          for program in native-com-objects native-com-handlers native-byte-buffers; do
+          # byte buffers whose lengths C keeps in several integer types, and C's
+          # `long`, whose width depends on the platform.
+          for program in native-com-objects native-com-handlers native-byte-buffers native-integer-types; do
             (cd tests/fixtures && timeout 60 "$z" run $program.zs | tr -d '\r' | tee "$RUNNER_TEMP/$program.txt")
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/$program.txt" | diff <(tr -d '\r' < "tests/fixtures/$program.txt") -
           done

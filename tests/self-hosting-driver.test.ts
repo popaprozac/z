@@ -6723,6 +6723,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(byteBuffersRun.status, 0, byteBuffersRun.stderr);
   assert.equal(byteBuffersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${byteBuffers}.txt`, "utf8"));
+  // C's `long` types, named or behind a pointer: as a status, a number C reads
+  // or fills, and beside a handle filled through a named pointer type.
+  const integerTypes = resolve(projectRoot, "tests/fixtures/native-integer-types");
+  const integerTypesRun = spawnSync(driver, ["run", `${integerTypes}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(integerTypesRun.status, 0, integerTypesRun.stderr);
+  assert.equal(integerTypesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${integerTypes}.txt`, "utf8"));
   const bufferProject = resolve(directory, "byte-buffers");
   mkdirSync(bufferProject);
   const bufferHeader = readFileSync(`${byteBuffers}.h`, "utf8");

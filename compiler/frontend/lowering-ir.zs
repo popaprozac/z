@@ -10363,11 +10363,13 @@ function wrapOwnedStorageZType(
   return wrapImplicitOwnedTransfer(tree, input, value, inout output);
 }
 
-// Whether C is given a slice as a pointer and a length: a generated function
-// takes the slice once and checks that the length fits C's type.
-function givesByteBuffer(in resolution: ModuleCallResolution): boolean {
+// Whether C's arguments aren't the ones Z passes. For a slice given as a
+// pointer and a length, a generated function takes the slice once and checks
+// that the length fits; for a number C fills as its own type, it holds that
+// number.
+function adaptsArguments(in resolution: ModuleCallResolution): boolean {
   for (const argument of resolution.foreignArguments) {
-    if (argument.kind == "bufferLength") return true;
+    if (argument.kind == "bufferLength" || argument.kind == "integerPointer") return true;
   }
   return false;
 }
@@ -10378,7 +10380,7 @@ function foreignWrapperName(in resolution: ModuleCallResolution): String {
   if (
     resolution.kind != "foreign"
     || (resolution.foreignSuccessValues.length == 0 && !followsComRules(resolution.comCall)
-      && !givesByteBuffer(resolution))
+      && !adaptsArguments(resolution))
   ) return "";
   const name = `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`;
   return resolution.comCall.slot.byteLength > 0 ? `${name}_${resolution.comCall.slot}` : copy name;
@@ -11212,7 +11214,7 @@ function collectForeignLowering(
     if (wrapperName.byteLength == 0 || containsForeignWrapper(functions, wrapperName)) continue;
     if (
       resolution.errorType.byteLength == 0
-      && (givesByteBuffer(resolution) || (!resolution.comCall.status && followsComRules(resolution.comCall)))
+      && (adaptsArguments(resolution) || (!resolution.comCall.status && followsComRules(resolution.comCall)))
     ) {
       let types = Array<LoweredType>();
       for (const parameterType of resolution.parameterTypes) {
