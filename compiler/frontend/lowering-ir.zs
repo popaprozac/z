@@ -27202,9 +27202,6 @@ function rewriteCallableBlockReturns(
       statements[statementIndex].kind
         == LoweredStatementKind.returnStatement
     ) {
-      if (returnType.kind == LoweredTypeKind.voidType) {
-        statements[statementIndex].expression = Option<usize>.none;
-      }
       // Cleanup edges materialize a return temporary. Its type belongs to
       // the callable, never the function containing the closure expression.
       statements[statementIndex].type = Option.some(LoweredType({

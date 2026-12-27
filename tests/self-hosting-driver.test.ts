@@ -6571,6 +6571,32 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(refused.status, 1, `${name}: ${refused.stderr}`);
     assert.match(refused.stderr, /error\[Z0711\]: (?:method "Counter\.read"|function "zero") requires thread\.main executor context/, name);
   }
+  // `return f();` in a closure that returns nothing calls `f`, then lets go of
+  // what the closure owns (native dropped the call before).
+  const returnedCallsProgram = resolve(directory, "closure-returned-calls");
+  const returnedCallsBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-closure-returned-calls.zs"), returnedCallsProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(returnedCallsBuild.status, 0, returnedCallsBuild.stderr);
+  const sanitizedReturnedCalls = resolve(directory, "closure-returned-calls-sanitized");
+  const sanitizedReturnedCallsBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${returnedCallsProgram}.c`, "-o", sanitizedReturnedCalls,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedReturnedCallsBuild.status, 0, sanitizedReturnedCallsBuild.stderr);
+  for (const program of [returnedCallsProgram, sanitizedReturnedCalls]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.trimEnd().replaceAll("\n", " | "), [
+      "said captured 1 | after the if",
+      "said local 1 | dropped local 1 | said local 2 | dropped local 2",
+      "kept argument | dropped argument",
+      "checked 1 | refused 2",
+      "said found 1 | said nothing",
+      "said yes | said no | said nested",
+      "line 1 is number 1 | line 2 is number 2",
+    ].join(" | "));
+  }
   // A callback that isn't `thread any` belongs to the thread that gave it, and
   // C calling or releasing it from another one stops the program there.
   const callbackThreads = resolve(projectRoot, "tests/fixtures/native-callback-threads");
