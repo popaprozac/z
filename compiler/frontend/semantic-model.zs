@@ -723,6 +723,8 @@ export readonly class ModuleTypeSignature {
   foreignCanonicalNativeName: String;
   foreignUnderlyingType: String;
   foreignFlags: boolean;
+  // A handle that points to `char`: C text.
+  foreignText: boolean;
   foreignResourceRelease: String;
   // A shared (reference-counted) handle: the C function that takes another
   // reference, and the one that takes a floating reference. Empty otherwise.
@@ -767,6 +769,7 @@ export function moduleTypeSignatureWithMethods(
     foreignCanonicalNativeName: copy signature.foreignCanonicalNativeName,
     foreignUnderlyingType: copy signature.foreignUnderlyingType,
     foreignFlags: signature.foreignFlags,
+    foreignText: signature.foreignText,
     foreignResourceRelease: copy signature.foreignResourceRelease,
     foreignResourceShare: copy signature.foreignResourceShare,
     foreignResourceSink: copy signature.foreignResourceSink,

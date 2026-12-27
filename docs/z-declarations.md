@@ -269,7 +269,7 @@ Broader contracts still use the Stage-0 compiler.
 | `in name: _` | Read-only, call-scoped borrow | Typically `const T *`, `const T &`, or a call-only callback |
 | `inout name: _` | Exclusive mutable borrow | Typically `T *` or `T &`; caller spells `inout value` |
 | `out name: _` | Callee initializes caller storage | Typically an output pointer such as `T *`/`T **`; unreadable until initialized |
-| `move name: _` | Transfer ownership into the native call | C by-value resource, C++ rvalue/owned parameter, or escaping callback, when the full contract proves it |
+| `move name: _` | Transfer ownership into the native call | C by-value resource, C++ rvalue/owned parameter, or escaping callback, when the full contract proves it. A shared handle passed without `move` gives the call a reference of its own, and the caller keeps its one |
 | `view cstring` | Borrowed native text tied to the supported input owner | Copies explicitly when converted to owned Z `String` |
 | `deinit release;` | Associate owned storage with its exact cleanup operation | Meaning depends on whether it appears on a result, output, callback, or type |
 | `owned;` in a function result block | Return a new unique C value-resource owner, or a shared handle reference the caller owns | The return must be a record classified by `export type`, or a shared handle; Z schedules its named cleanup |

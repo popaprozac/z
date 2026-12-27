@@ -513,6 +513,9 @@ export struct LoweredExpression {
   // On a named function reference, the one-based offset of a name of an
   // overload set, whose chosen member the module's evidence records.
   callTargetOffset: usize = 0;
+  // The callee is a header's function. A Z function of the same name in the
+  // calling module is another function.
+  headerFunction: boolean = false;
   // A contextually typed named callback still needs its module-local alias
   // resolved, even though there is no source call expression at this use.
   namedFunctionReference: boolean = false;
@@ -8899,6 +8902,7 @@ function rewriteParameterValues(
     if (
       expressions[expressionIndex].kind == LoweredExpressionKind.localValue
       && !expressionHasLabel(expressions[expressionIndex], "closure-parameter")
+      && !expressionHasLabel(expressions[expressionIndex], "closure-local")
     ) {
       for (const parameter of parameters) {
         if (
@@ -9352,7 +9356,7 @@ function viewedTypeName(in name: String): String {
   return copy name;
 }
 
-// A String a call returns, passed where C text is expected: the caller owns
+// A String made for a call, passed where C text is expected: the caller owns
 // it, lends its bytes to the C call, and destroys it after the call.
 function lendReturnedText(
   in tree: ExpressionTree,
@@ -9360,14 +9364,37 @@ function lendReturnedText(
   value: usize,
   inout output: Array<LoweredExpression>
 ): usize {
-  if (tree.nodes[argumentInput].kind != ExpressionKind.callExpression) return value;
   if (heldByPreludeLocal(output, value)) return value;
   if (output[value].kind == LoweredExpressionKind.borrowedTemporary
     || output[value].kind == LoweredExpressionKind.cstringProjection) return value;
+  if (tree.nodes[argumentInput].kind != ExpressionKind.callExpression) {
+    if (!makesUnownedText(tree, argumentInput)
+      || !unownedTextIsFresh(tree, argumentInput, value, output)) return value;
+    ownConditionalTextArms(tree, argumentInput, value, inout output);
+  }
   return pushExpression(
     inout output, LoweredExpressionKind.borrowedTemporary,
     "String", Array<usize>(value), Array<String>()
   );
+}
+
+// Whether an expression is a String. The checker types what `copy` and `move`
+// take, not the two themselves.
+function expressionIsText(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize
+): boolean {
+  if (tree.nodes[input].kind == ExpressionKind.unaryExpression && tree.nodes[input].children.length == 1
+    && (tree.nodes[input].value == "copy" || tree.nodes[input].value == "move")) {
+    return expressionIsText(program, importedTypes, evidence, tree, tree.nodes[input].children[0]);
+  }
+  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input)) {
+    some(typeName) => typeName == "String";
+    none => false;
+  };
 }
 
 // A literal has no storage to borrow (in C++ a compound literal is a
@@ -11646,22 +11673,27 @@ function threadClosureCapture(
 
 // Walk executable roots, not the flattened expression arena: another closure's
 // body and a shadowing declaration belong to different invocation scopes.
+// The names a callable reads from outside it, or with `ownLocals`, the uses
+// of the locals it declares.
 function collectCallableExpressionUses(
   in expressions: Array<LoweredExpression>,
   in statements: Array<LoweredStatement>,
   index: usize,
   in locals: Array<String>,
   inout uses: Array<usize>,
-  walkStatements: boolean
+  walkStatements: boolean,
+  ownLocals: boolean
 ): void throws String {
   const expression = view expressions[index];
   // `this` is a use like a parameter's; no local can shadow it.
   if (expression.kind == LoweredExpressionKind.localValue
     || expression.kind == LoweredExpressionKind.parameterValue
     || expression.kind == LoweredExpressionKind.receiverValue) {
+    let own = false;
     for (const name of locals) {
-      if (name == expression.value) return;
+      if (name == expression.value) own = true;
     }
+    if (own != ownLocals) return;
     for (const previous of uses) {
       if (previous == index) return;
     }
@@ -11672,11 +11704,11 @@ function collectCallableExpressionUses(
   if (expression.kind == LoweredExpressionKind.optionalChain
     && expression.children.length == 2 && expression.labels.length > 2) {
     try collectCallableExpressionUses(expressions, statements,
-      expression.children[0], locals, inout uses, walkStatements);
+      expression.children[0], locals, inout uses, walkStatements, ownLocals);
     let memberLocals = copy locals;
     memberLocals.push(copy expression.labels[2]);
     try collectCallableExpressionUses(expressions, statements,
-      expression.children[1], memberLocals, inout uses, walkStatements);
+      expression.children[1], memberLocals, inout uses, walkStatements, ownLocals);
     return;
   }
   let child: usize = 0;
@@ -11685,13 +11717,13 @@ function collectCallableExpressionUses(
       && !expression.closureBlockBody)) child = 1;
   while (child < expression.children.length) {
     try collectCallableExpressionUses(expressions, statements,
-      expression.children[child], locals, inout uses, walkStatements);
+      expression.children[child], locals, inout uses, walkStatements, ownLocals);
     child = child + 1;
   }
   if (walkStatements && expression.kind != LoweredExpressionKind.closureValue) {
     let nestedLocals = copy locals;
     try collectCallableStatementUses(expressions, statements,
-      expression.statements, inout nestedLocals, inout uses);
+      expression.statements, inout nestedLocals, inout uses, ownLocals);
   }
 }
 
@@ -11700,25 +11732,26 @@ function collectCallableStatementUses(
   in statements: Array<LoweredStatement>,
   in roots: Array<usize>,
   inout locals: Array<String>,
-  inout uses: Array<usize>
+  inout uses: Array<usize>,
+  ownLocals: boolean
 ): void throws String {
   for (const root of roots) {
     const statement = view statements[root];
     match (in statement.expression) {
       some(index) => try collectCallableExpressionUses(
-        expressions, statements, index, locals, inout uses, true);
+        expressions, statements, index, locals, inout uses, true, ownLocals);
       none => {}
     }
     match (in statement.secondExpression) {
       some(index) => try collectCallableExpressionUses(
-        expressions, statements, index, locals, inout uses, true);
+        expressions, statements, index, locals, inout uses, true, ownLocals);
       none => {}
     }
     if (statement.kind == LoweredStatementKind.localStatement) {
       locals.push(copy statement.name);
       // Local statements can own lowering-generated continuation statements.
       try collectCallableStatementUses(expressions, statements,
-        statement.children, inout locals, inout uses);
+        statement.children, inout locals, inout uses, ownLocals);
     } else {
       let nestedLocals = copy locals;
       if (statement.kind == LoweredStatementKind.forStatement) {
@@ -11736,7 +11769,7 @@ function collectCallableStatementUses(
         }
       }
       try collectCallableStatementUses(expressions, statements,
-        statement.children, inout nestedLocals, inout uses);
+        statement.children, inout nestedLocals, inout uses, ownLocals);
     }
   }
 }
@@ -11757,7 +11790,7 @@ function collectCallableBlockCaptures(
   let uses = Array<usize>();
   let locals = copy parameterNames;
   try collectCallableStatementUses(expressions, statements, roots,
-    inout locals, inout uses);
+    inout locals, inout uses, false);
   return try resolveCallableCaptures(program, importedTypes, evidence,
     ownerName, expressions, uses, statements, statementStart, useOffset, hints);
 }
@@ -14603,6 +14636,21 @@ function isPointerViewTypeName(in typeName: String): boolean {
     && !stringStartsWith(typeName, "view cstring");
 }
 
+// A view of a C handle holds the handle itself, so an `in` parameter is lent
+// the address of that storage; a view of a Z value is already a pointer.
+function viewStoresHandle(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in typeName: String
+): boolean {
+  if (!isPointerViewTypeName(typeName)) return false;
+  const viewed = viewedTypeName(typeName);
+  return match (attempt lowerModuleTypeName(program, importedTypes, viewed)) {
+    success(type) => type.kind == LoweredTypeKind.foreignHandleType;
+    failure(_) => false;
+  };
+}
+
 // A view result is returned as a pointer only for a Z struct target, as in
 // Stage 0. A foreign record or handle view keeps its native value ABI.
 function isZStructViewTypeName(
@@ -15729,6 +15777,7 @@ function lowerExpressionNode(
           typeName = move viewed;
         }
       }
+      if (typeName == "view cstring") typeName = "cstring";
       const formatted = try formattedValueLabel(program, importedTypes, typeName);
       if (formatted.byteLength > 0) {
         labels.push(formatted);
@@ -16136,6 +16185,7 @@ function lowerExpressionNode(
         || operandType.kind == LoweredTypeKind.f32Type
         || operandType.kind == LoweredTypeKind.f64Type
         || operandType.kind == LoweredTypeKind.cstringType
+        || operandType.kind == LoweredTypeKind.foreignHandleType
         || (
           operandType.kind == LoweredTypeKind.fixedArrayType
           && !moduleTypeNeedsCleanup(program, importedTypes, operandType)
@@ -21325,6 +21375,7 @@ function lowerExpressionNode(
           argumentMode == "in"
           && output[value].labels.length > 0
           && stringStartsWith(output[value].labels[0], "view ")
+          && !viewStoresHandle(program, importedTypes, output[value].labels[0])
         ) argumentMode = "view";
         // An explicit `in path` lends what the path names, which may be a view.
         if (
@@ -21340,7 +21391,8 @@ function lowerExpressionNode(
             tree.nodes[argumentInput].children[0]
           )) {
             some(argumentType) => {
-              if (stringStartsWith(argumentType, "view ")) argumentMode = "view";
+              if (stringStartsWith(argumentType, "view ")
+                && !viewStoresHandle(program, importedTypes, argumentType)) argumentMode = "view";
             }
             none => {}
           }
@@ -21459,6 +21511,7 @@ function lowerExpressionNode(
         Array<usize>(),
         Array<String>()
       );
+      output[callee].headerFunction = true;
     } else if (
       tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
     ) {
@@ -21609,13 +21662,18 @@ function lowerExpressionNode(
         // A foreign call's argument plan makes a callback's value itself.
         && (foreignTarget.byteLength > 0 || !expressionNamesFunction(evidence, tree, argumentInput))
         && expressionBorrowsStoredReference(tree, argumentInput);
+      // Both arms of a conditional are one String, lent to C as a whole.
+      let expectedArgument = parameterTypes.length >= argument ? copy parameterTypes[argument - 1] : "";
+      if (foreignTarget.byteLength > 0 && expectedArgument == "cstring"
+        && tree.nodes[argumentInput].kind == ExpressionKind.conditionalExpression
+        && expressionIsText(program, importedTypes, evidence, tree, argumentInput)) expectedArgument = "String";
       if (parameterTypes.length >= argument && !borrowedPlace) value = try lowerExpressionExpected(
         program,
         importedTypes,
         evidence,
         tree,
         argumentInput,
-        parameterTypes[argument - 1],
+        expectedArgument,
         inout output
       );
       else if (
@@ -21711,15 +21769,16 @@ function lowerExpressionNode(
         && (parameterModes[argument - 1] == "in" || parameterModes[argument - 1] == "inValue")) {
         value = try holdForeignTemporary(program, importedTypes, evidence, tree, argumentInput, value, inout output);
       }
+      // An explicit `in path` lends what the path names, which may be a view.
+      const borrowedInput = tree.nodes[argumentInput].kind == ExpressionKind.argumentReferenceExpression
+        && tree.nodes[argumentInput].children.length == 1
+        ? tree.nodes[argumentInput].children[0]
+        : argumentInput;
       if (
         callLabels.length >= argument
         && callLabels[argument - 1] == "in"
       ) {
-        // An explicit `in path` lends what the path names, which may be a view.
-        const borrowedInput = tree.nodes[argumentInput].kind == ExpressionKind.argumentReferenceExpression
-          && tree.nodes[argumentInput].children.length == 1
-          ? tree.nodes[argumentInput].children[0]
-          : argumentInput;
+        let storedHandle = false;
         match (evidenceResolvedExpressionTypeName(
           program,
           importedTypes,
@@ -21728,7 +21787,8 @@ function lowerExpressionNode(
           borrowedInput
         )) {
           some(argumentType) => {
-            if (stringStartsWith(argumentType, "view ")) {
+            storedHandle = foreignTarget.byteLength == 0 && viewStoresHandle(program, importedTypes, argumentType);
+            if (stringStartsWith(argumentType, "view ") && !storedHandle) {
               callLabels[argument - 1] = "view";
             } else if (foreignTarget.byteLength > 0 && parameterTypes.length >= argument) {
               // C takes a struct it shows by address, and a handle already is one.
@@ -21743,6 +21803,7 @@ function lowerExpressionNode(
         }
         if (
           callLabels[argument - 1] == "in"
+          && !storedHandle
           && (
             output[value].resultView
             || (output[value].labels.length > 0
@@ -21755,25 +21816,10 @@ function lowerExpressionNode(
         && parameterTypes.length >= argument
         && parameterTypes[argument - 1] == "cstring"
       ) {
-        let requiresProjection = output[value].kind
-          == LoweredExpressionKind.stringValue
-          || tree.nodes[argumentInput].kind
-            == ExpressionKind.stringExpression
-          || tree.nodes[argumentInput].kind
-            == ExpressionKind.templateExpression;
-        match (evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          argumentInput
-        )) {
-          some(argumentType) => {
-            if (argumentType == "String") requiresProjection = true;
-          }
-          none => {}
-        }
-        if (requiresProjection) {
+        if (output[value].kind == LoweredExpressionKind.stringValue
+          || tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
+          || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression
+          || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)) {
           value = lendReturnedText(tree, argumentInput, value, inout output);
           let projectionChildren = Array<usize>();
           projectionChildren.push(value);
@@ -21790,21 +21836,9 @@ function lowerExpressionNode(
       if (foreignTarget.byteLength > 0 && argument > parameterTypes.length) {
         // A C variadic argument is passed by value; a String is lent to the
         // call as a cstring, and a template's String is destroyed after it.
-        let lentText = tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
-          || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression;
-        match (evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          argumentInput
-        )) {
-          some(argumentType) => {
-            if (argumentType == "String") lentText = true;
-          }
-          none => {}
-        }
-        if (lentText) {
+        if (tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
+          || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression
+          || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)) {
           value = try lendTemporaryArgument(program, importedTypes, tree, argumentInput, value, inout output);
           value = lendReturnedText(tree, argumentInput, value, inout output);
           value = pushExpression(
@@ -22036,6 +22070,13 @@ function lowerExpressionNode(
             || resultType == "view cstring"
             || resultType == "view cstring | null"
           ) resultMode = "foreignCString";
+          else if (viewStoresHandle(program, importedTypes, resultType)) {
+            // Its handle type can be one another function's result releases,
+            // whose C type is not `const`; a view never writes through it.
+            const viewed = viewedTypeName(resultType);
+            const handle = try lowerModuleTypeName(program, importedTypes, viewed);
+            if (moduleTypeNeedsCleanup(program, importedTypes, handle)) resultMode = `borrowedHandle:${handle.name}`;
+          }
         }
         none => {}
       }
@@ -23754,7 +23795,7 @@ function lowerExpressionExpected(
         const emptyStatements = Array<LoweredStatement>();
         const emptyLocals = Array<String>();
         try collectCallableExpressionUses(output, emptyStatements, body,
-          emptyLocals, inout bodyUses, false);
+          emptyLocals, inout bodyUses, false, false);
         let callableParameter: usize = 0;
         while (callableParameter < parameterNames.length) {
           for (const use of bodyUses) {
@@ -28232,7 +28273,16 @@ function completeClosureBlockBody(
   let parameterUses = Array<usize>();
   let parameterLocals = Array<String>();
   try collectCallableStatementUses(expressions, statements,
-    loweredStatements, inout parameterLocals, inout parameterUses);
+    loweredStatements, inout parameterLocals, inout parameterUses, false);
+  // A local the closure declares can have the name of a parameter of the
+  // function around it, which that function's reads go through a pointer for.
+  let declaredLocals = Array<String>();
+  let localUses = Array<usize>();
+  try collectCallableStatementUses(expressions, statements,
+    loweredStatements, inout declaredLocals, inout localUses, true);
+  for (const use of localUses) {
+    expressions[use].labels.push("closure-local");
+  }
   while (parameter < expressions[expressionIndex].closureParameterCount) {
     const parameterName = expressions[expressionIndex].labels[
       3 + parameter
@@ -28478,7 +28528,7 @@ function markEnclosingParameterEnvironment(
   const environment = copy expressions[closure].children;
   for (const stored of environment) {
     let uses = Array<usize>();
-    try collectCallableExpressionUses(expressions, statements, stored, emptyLocals, inout uses, false);
+    try collectCallableExpressionUses(expressions, statements, stored, emptyLocals, inout uses, false, false);
     for (const use of uses) {
       // The innermost closure's parameter of a name is the one in scope.
       let mode = "";
@@ -28532,7 +28582,7 @@ function completeNativeClosureBlocks(
       let uses = Array<usize>();
       const body = expressions[expressionIndex].children[0];
       try collectCallableExpressionUses(expressions, statements,
-        body, parameterNames, inout uses, true);
+        body, parameterNames, inout uses, true, false);
       let hints = Array<LoweredClosureCapture>();
       for (const inheritedParameter of enclosingContext.parameters) {
         hints.push(copy inheritedParameter);
@@ -38227,6 +38277,7 @@ function rewriteModuleCallTargets(
       if (
         lowered.expressions[callee].kind == LoweredExpressionKind.localValue
         && lowered.expressions[callee].callTargetOffset == 0
+        && !lowered.expressions[callee].headerFunction
       ) {
         for (const declaration of program.functions) {
           const genericTarget = `${declaration.name}__Function_`;

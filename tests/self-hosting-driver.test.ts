@@ -6650,6 +6650,30 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "called with 1", "called with 1", "ignored", "ignored", "named with 1", "after 1", "kept 2", "given 3", "still 2",
     "closed during the call 0", "closed after it 0", "closed at the end 1", "true false", "",
   ].join("\n"));
+  // What crosses between Z and C keeps its owner, text reaches C as text, and a
+  // Z name never stands in for a C one or for another Z one.
+  const edgeRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-ownership-and-text.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(edgeRun.status, 0, edgeRun.stderr);
+  assert.equal(edgeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "references 1 label", "shown 1 1", "name! name! made! name", "10 5", "10 4", "5 3 10", "one and owned text", "2",
+    "now outside", "nested inside", "inside 1", "inside 2", "",
+  ].join("\n"));
+  const edgeHeader = resolve(projectRoot, "tests/fixtures/native-c-ownership-and-text.h");
+  const edgeMistake = resolve(directory, "c-ownership-mistake.zs");
+  for (const [body, message] of [
+    ["const told = native.z_co_name();\n  const own = copy told;",
+      /error: a borrowed native\.char cannot be copied: only the pointer would be; lend it with `in`, or copy C text with String\.from/],
+    ['const text: String = "text";\n  const again = String.from(text);',
+      /error: String\.from copies C text, a pointer to plain `char`, found "String"; copy a String with `copy`/],
+    ["const again = String.from(native.z_co_object());", /error: String\.from copies C text, a pointer to plain `char`, found "native\.ZCoObject"/],
+  ] as const) {
+    writeFileSync(edgeMistake, `import native from ${JSON.stringify(edgeHeader)};\nfunction main(): i32 {\n  ${body}\n  return 0;\n}\n`);
+    const result = spawnSync(driver, ["check", edgeMistake], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 1, `${body}: ${result.stderr}`);
+    assert.match(result.stderr, message, body);
+  }
   // The borrowed handle lives for one invocation: it cannot be stored or
   // captured by an escaping closure.
   const callbackArgumentsHeader = resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.h");

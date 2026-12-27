@@ -163,6 +163,7 @@ function nativeTemplateInterpolationTypeSupported(in name: String): boolean {
   return name == "String"
     || name == "view String"
     || name == "cstring"
+    || name == "view cstring"
     || name == "boolean"
     || isIntegerTypeName(name)
     || name == "f64";

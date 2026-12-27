@@ -596,6 +596,10 @@ export function recordForeignCallFacts(
     ) {
       evidence.callResolutions[resolutionIndex].foreignHeader =
         symbol.foreignHeader.copyBytes(0, symbol.foreignHeader.byteLength);
+      // A call checked twice, as an argument whose type picks its callee's
+      // shape is, still has one plan.
+      evidence.callResolutions[resolutionIndex].foreignSuccessValues = Array<String>();
+      evidence.callResolutions[resolutionIndex].foreignArguments = Array<ModuleForeignArgument>();
       for (const successValue of symbol.foreignSuccessValues) {
         evidence.callResolutions[resolutionIndex].foreignSuccessValues.push(
           successValue.copyBytes(0, successValue.byteLength)
@@ -628,7 +632,9 @@ export function recordForeignCallFacts(
               argument.source
             ] == "in"
             && argument.mode == "value";
-          if (!intrinsicCStringBorrow) {
+          // C's `move` parameter owns what it is given, as a Z function's
+          // by-value one does: a shared handle passed on takes a reference.
+          if (!intrinsicCStringBorrow && argument.mode != "move") {
             evidence.callResolutions[resolutionIndex].parameterModes[
               argument.source
             ] = argument.mode.copyBytes(0, argument.mode.byteLength);

@@ -7818,6 +7818,9 @@ function appendExpression(
     const foreignCString = declaration.expressions[index].value
       == "foreignCString";
     if (foreignCString) output.append("((const char *)(");
+    const resultMode = view declaration.expressions[index].value;
+    const borrowedHandle = stringStartsWith(resultMode, "borrowedHandle:");
+    if (borrowedHandle) output.append(`((${resultMode.copyBytes(15, resultMode.byteLength)})(`);
     const callee = declaration.expressions[index].children[0];
     if (
       declaration.expressions[callee].kind
@@ -7997,7 +8000,7 @@ function appendExpression(
       argument = argument + 1;
     }
     output.append(")");
-    if (foreignCString) output.append("))");
+    if (foreignCString || borrowedHandle) output.append("))");
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.functionCall) {
