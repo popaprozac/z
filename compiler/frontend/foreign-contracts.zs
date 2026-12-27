@@ -16,6 +16,7 @@ import {
 } from "./lexer.zs";
 import {
   ModuleComCall,
+  ModuleComHandler,
   ModuleFunctionSignature,
   ModuleTypeParameterConstraint,
   ModuleObjCSelectorCallbackSignature,
@@ -6135,6 +6136,91 @@ function resolvedParameterType(in parameter: RawForeignParameter): String {
   };
 }
 
+function statusTypeName(in types: Array<NativeForeignTypeContract>): String {
+  return match (normalizedForeignTypeIndex(types, "HRESULT")) {
+    some(_) => "HRESULT";
+    none => "i32";
+  };
+}
+
+// The type of the closure that `interfaceName` stands for, when Invoke is the
+// interface's only method, or "". `handler` gets what generated C needs.
+function comHandlerType(
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  in interfaceName: String,
+  inout types: Array<NativeForeignTypeContract>,
+  inout handler: ModuleComHandler
+): String throws String {
+  let index: usize = 0;
+  while (index < declarations.types.length
+    && (declarations.types[index].kind != "interface" || declarations.types[index].qualifiedName != interfaceName)) {
+    index = index + 1;
+  }
+  if (index == declarations.types.length || declarations.types[index].memberCount != 1) return "";
+  const invoke = view declarations.cxxMembers[declarations.types[index].memberStart];
+  if (invoke.name != "Invoke" || invoke.returnNativeType != "HRESULT") return "";
+  handler.interfaceName = copy declarations.types[index].nativeName;
+  const names = Array<String>("IUnknown", copy handler.interfaceName);
+  for (const answered of names) {
+    const known = interfaces.get(answered);
+    const place: usize = match (in known) {
+      some(found) => found;
+      none => types.length;
+    };
+    if (place < types.length && types[place].test.byteLength > 0) handler.identities.push(copy types[place].test);
+  }
+  let modes = Array<String>();
+  let parameterTypes = Array<String>();
+  // What comes with a failed status is missing.
+  let afterStatus = false;
+  let position: usize = 0;
+  while (position < invoke.parameterCount) {
+    const parameter = view declarations.cxxMemberParameters[invoke.parameterStart + position];
+    const resolved = resolvedParameterType(parameter);
+    const object = pointedInterface(types, interfaces, resolved);
+    let typeName = "";
+    let kind = "value";
+    if (compactNativeType(resolved) == "constwchar_t*") {
+      typeName = "String";
+      kind = "text";
+    } else if (isWindowsBoolean(parameter.nativeType)) {
+      typeName = "boolean";
+      kind = "boolean";
+    } else if (parameter.nativeType == "HRESULT") {
+      typeName = statusTypeName(types);
+      afterStatus = true;
+    } else if (object.byteLength > 0) {
+      // An event without details passes null for them, as a bare IUnknown.
+      kind = afterStatus || object == "IUnknown" ? "maybe" : "object";
+      typeName = kind == "maybe" ? `view ${object} | null` : `view ${object}`;
+    } else {
+      const handle = passedHandleName(parameter.nativeType, resolved, inout types);
+      if (handle.byteLength > 0) typeName = `view ${handle} | null`;
+      else typeName = try foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
+    }
+    handler.parameters.push(`${kind}:${parameter.nativeType}`);
+    parameterTypes.push(typeName);
+    modes.push("value");
+    position = position + 1;
+  }
+  const signature = ModuleFunctionSignature({
+    asynchronous: false,
+    executorAffinity: "",
+    threadContract: "",
+    typeParameters: Array<String>(),
+    typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
+    parameterModes: modes,
+    parameterTypes,
+    viewParameter: Option<usize>.none,
+    invalidatesParameters: Array<usize>(),
+    invalidatesLifetimes: Array<String>(),
+    returnType: "void",
+    errorType: statusTypeName(types),
+  });
+  return nativeFunctionTypeName(signature);
+}
+
 function comParameter(
   in declarations: RawForeignModuleDeclarations,
   in interfaces: Map<String, usize>,
@@ -6156,9 +6242,18 @@ function comParameter(
     kind = "text";
   } else if (isWindowsBoolean(parameter.nativeType)) typeName = "boolean";
   else {
-    typeName = pointedInterface(types, interfaces, resolved);
-    if (typeName.byteLength == 0) typeName = passedHandleName(parameter.nativeType, resolved, inout types);
-    if (typeName.byteLength > 0) capability = "in";
+    const object = pointedInterface(types, interfaces, resolved);
+    let handler = ModuleComHandler({
+      argument: position, interfaceName: "", identities: Array<String>(), parameters: Array<String>(),
+    });
+    if (object.byteLength > 0) typeName = try comHandlerType(declarations, interfaces, object, inout types, inout handler);
+    if (typeName.byteLength > 0) {
+      kind = "handler";
+      call.handlers.push(handler);
+    } else if (object.byteLength > 0) typeName = object;
+    else typeName = passedHandleName(parameter.nativeType, resolved, inout types);
+    if (typeName.byteLength > 0 && kind != "handler") capability = "in";
+    else if (kind == "handler") capability = "move";
     else typeName = try foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
   }
   call.arguments.push(kind);
@@ -6217,15 +6312,11 @@ function comFunction(
     mapped.push(try comParameter(declarations, interfaces, parameters[parameterStart + index], index, inout types, inout call));
     index = index + 1;
   }
-  const named = match (normalizedForeignTypeIndex(types, "HRESULT")) {
-    some(_) => "HRESULT";
-    none => "i32";
-  };
   return NativeForeignFunctionContract({
     name: copy name,
     nativeName: copy nativeName,
     returnType,
-    errorType: status ? Option.some(copy named) : Option<String>.none,
+    errorType: status ? Option.some(statusTypeName(types)) : Option<String>.none,
     successValues: Array<String>(),
     parameters: mapped,
     callbacks: Array<NativeForeignCallbackContract>(),

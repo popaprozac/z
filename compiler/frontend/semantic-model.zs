@@ -522,6 +522,19 @@ export struct ModuleCallResolution {
 export const comRelease: String = "z_com_release";
 export const comShare: String = "z_com_share";
 
+// A closure that C calls as an object: the object's interface has one method,
+// Invoke, and its own reference count keeps the closure.
+export struct ModuleComHandler {
+  // Which argument the closure is, after the object.
+  argument: usize;
+  // The interface's C name, and the constants of what the object says it is.
+  interfaceName: String;
+  identities: Array<String>;
+  // `kind:C type` for each argument of Invoke. The kinds are `value`,
+  // `boolean`, `text`, `object`, and `maybe` for an object that may be null.
+  parameters: Array<String>;
+}
+
 // How generated C makes a call that follows COM's rules: through the object's
 // table, with text as UTF-16, and with the last parameter as the result.
 export struct ModuleComCall {
@@ -529,8 +542,9 @@ export struct ModuleComCall {
   slot: String = "";
   // It returns an HRESULT, and a negative one is thrown.
   status: boolean = false;
-  // `value` or `text`, for each argument after the object.
+  // `value`, `text` or `handler`, for each argument after the object.
   arguments: Array<String> = Array<String>();
+  handlers: Array<ModuleComHandler> = Array<ModuleComHandler>();
   // What it gives: `value`, `boolean`, `text`, `object`, or "" for nothing.
   result: String = "";
   // The C type of the variable that receives an output parameter.

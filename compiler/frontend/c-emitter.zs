@@ -49,7 +49,16 @@ import {
   comRelease,
   followsComRules,
 } from "./semantic-model.zs";
-import { appendComFunction, appendComLifecycle, appendComQuery, appendComText, comCallsUseText } from "./com-emitter.zs";
+import {
+  appendComFunction,
+  appendComHandler,
+  appendComLifecycle,
+  appendComQuery,
+  appendComText,
+  comCallsUseHandlers,
+  comCallsUseText,
+  comHandlerName,
+} from "./com-emitter.zs";
 import { stringStartsWith } from "./semantic-type-shapes.zs";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from "./channel-shapes.zs";
@@ -27870,6 +27879,7 @@ function appendAsyncNativeEntry(inout output: TextBuffer, in program: LoweredPro
 
 // Whether C holds a closure that only the thread that gave it may use.
 function programUsesThreadBoundForeignCallbacks(in program: LoweredProgram): boolean {
+  if (comCallsUseHandlers(program.foreignFunctions)) return true;
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (expression.kind == LoweredExpressionKind.foreignCallbackValue && !foreignCallbackIsAnyThread(expression)) return true;
@@ -34637,11 +34647,27 @@ function emitLoweredC(
   appendEmbeddedBytesDefinitions(inout output, program);
   try appendModuleConstants(inout output, program);
   if (comCallsUseText(program.foreignFunctions)) appendComText(inout output);
+  let comHandlers = Array<String>();
   for (const foreign of program.foreignFunctions) {
     if (followsComRules(foreign.comCall)) {
       let parameterTypes = Array<String>();
       for (const type of foreign.parameterTypes) {
         parameterTypes.push(try cType(type));
+      }
+      const receiver: usize = foreign.comCall.slot.byteLength > 0 ? 1 : 0;
+      for (const handler of foreign.comCall.handlers) {
+        const place = handler.argument + receiver;
+        const name = comHandlerName(handler, parameterTypes[place]);
+        if (containsName(comHandlers, name)) continue;
+        comHandlers.push(name);
+        let closureResult = "";
+        for (const type of program.functionTypes) {
+          if (type.name == foreign.parameterTypes[place].name) closureResult = try cType(type.returnType);
+        }
+        let entry = TextBuffer();
+        appendAsyncNativeEntry(inout entry, program);
+        const entryText = entry.finish();
+        appendComHandler(inout output, handler, parameterTypes[place], closureResult, entryText);
       }
       const returned = match (in foreign.returnType) {
         some(type) => try cType(type);

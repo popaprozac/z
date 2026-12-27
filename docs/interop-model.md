@@ -1009,13 +1009,39 @@ header declares. Inside the block the name is the object's answer, which may be
 another pointer, with a reference that ends with the block:
 
 ```zs
-if (web instanceof WebView2.ICoreWebView2_3) try web.TrySuspend(handler);
+if (web instanceof WebView2.ICoreWebView2_3) try web.TrySuspend((status, suspended) => {});
 ```
 
 An interface extends the one whose whole table its own starts with, so an
 `ICoreWebView2_3` passes wherever an `ICoreWebView2` is expected without a
 check. A name holds one interface at a time: to use an object through two that
 don't extend each other, give it a second name.
+
+### Event handlers
+
+An interface whose only method is `Invoke` is a handler. Where a method or a
+function takes one, Z takes a closure and builds the object around it:
+
+```zs
+const token = try web.add_NavigationStarting((sender, args) => {
+  const address = try args.get_Uri();
+  if (address != "https://zlang.dev/") try args.put_Cancel(true);
+});
+try web.ExecuteScript("document.title", (status, title) => console.log(title));
+try web.remove_NavigationStarting(token);
+```
+
+- **Lifetime.** The closure lives until the object lets go of the handler. A
+  closure that captures the object it listens to keeps that object alive with
+  itself. Use `sender` instead.
+- **Failure.** An `HRESULT` that the closure throws goes back to the object that
+  called it.
+- **Objects** are lent for the call; `copy` one to keep it. One that follows a
+  status, or that the header calls a plain `IUnknown`, may be missing and has
+  the type `T | null`. Any other that comes as null stops the program.
+- **Text** comes as a `String`. Null text comes as an empty one.
+- **Threads.** Only the thread that gave the closure may call it or let go of
+  it. Another one stops the program with the method's name.
 
 The header doesn't say everything, and a `.zd` file can't yet add to what Z
 reads from an interface:
@@ -1025,7 +1051,8 @@ reads from an interface:
   `VARIANT`, a second output, and an output before the last parameter.
 - A header doesn't tell an array of numbers or structs from a single one. Don't
   call a method whose last parameter is such an array: Z passes room for one.
-- An object parameter can't be null.
+- An object parameter can't be null, and a handler can't be left out.
+- A handler can't allow other threads.
 - An object can't be sent to another thread, or held by an `async` function
   that waits.
 - A program that also imports a C++ header has no COM methods, for the tables

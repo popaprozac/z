@@ -311,6 +311,12 @@ jobs:
           EXPECTED
           grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/replace.txt" | diff "$RUNNER_TEMP/replace-expected.txt" -
 
+          # Objects in COM's shape, written in C, whose text is UTF-16 on Windows.
+          for program in native-com-objects native-com-handlers; do
+            (cd tests/fixtures && timeout 60 "$z" run $program.zs | tr -d '\r' | tee "$RUNNER_TEMP/$program.txt")
+            grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/$program.txt" | diff <(tr -d '\r' < "tests/fixtures/$program.txt") -
+          done
+
           # Windows' own COM objects, through its C headers.
           if [ "$RUNNER_OS" = Windows ]; then
             (cd tests/fixtures/native-com-windows && timeout 60 "$z" run . | tr -d '\r' | tee "$RUNNER_TEMP/com.txt")

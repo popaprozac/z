@@ -1,0 +1,14 @@
+page://app/café/😀 at 1
+dev tools true true
+zoom 1.5 dark true 640x480
+visits 1 true false
+window 1
+first page://app/next
+second page://app/next
+objects 2
+shared true objects 3
+refused -2147024809
+nothing -2147467261
+thrown -2147024809
+no page -2147024809
+left 0 0
