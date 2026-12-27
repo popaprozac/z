@@ -5290,6 +5290,7 @@ function lowerModuleTypeName(
   // Collection element identities have already been lowered. Recover Weak<T>
   // from that identity just as for the other intrinsic storage shapes. Exact
   // source/imported declarations above still win over the generated spelling.
+  if (name == "id") return LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: "id" });
   if (name.byteLength > 5 && name.copyBytes(name.byteLength - 5, name.byteLength) == "_weak") {
     const targetName = name.copyBytes(0, name.byteLength - 5);
     // An Objective-C target's identity may be `id` or an encoded protocol.
