@@ -15,9 +15,12 @@ import {
   tokenize,
 } from "./lexer.zs";
 import {
+  ModuleComCall,
   ModuleFunctionSignature,
   ModuleTypeParameterConstraint,
   ModuleObjCSelectorCallbackSignature,
+  comRelease,
+  comShare,
 } from "./semantic-model.zs";
 import {
   isNullableTypeName,
@@ -189,6 +192,7 @@ export struct NativeForeignFunctionContract {
   // How Z takes its own reference to a result of a shared handle type it was
   // not given one with: "share" for `borrowed;`, "claim" for `unclaimed;`.
   resultAcquire: String = "";
+  comCall: ModuleComCall = ModuleComCall({});
   // "thread.main" when the header or `.zd` contract says it runs only on main.
   executorAffinity: String = "";
 }
@@ -245,6 +249,8 @@ export struct NativeForeignTypeContract {
   // over `z_value` that asks an object whether it is one, or "" when nothing can.
   parent: String = "";
   test: String = "";
+  // A COM interface's methods.
+  methods: Array<NativeForeignFunctionContract> = Array<NativeForeignFunctionContract>();
 }
 
 // One representable constructor, static method, or method overload.
@@ -2278,6 +2284,8 @@ export function trimmedNativeSpelling(in text: String, start: usize, end: usize)
 
 // `R (*)(A, B)` as written: the return spelling, then each parameter's, split
 // at top-level commas. A literal `(void)` list has no parameters.
+// What follows the list, such as Windows' `__attribute__((stdcall))`, is not
+// part of it.
 export function nativeCallbackSpellings(in nativeType: String): Option<Array<String>> {
   let index: usize = 0;
   while (index < nativeType.byteLength) {
@@ -2309,27 +2317,24 @@ export function nativeCallbackSpellings(in nativeType: String): Option<Array<Str
       index = index + 1;
       continue;
     }
-    let end = nativeType.byteLength;
-    while (end > cursor && nativeType.byteAt(end - 1) == 32) {
-      end = end - 1;
-    }
-    if (end <= cursor + 1 || nativeType.byteAt(end - 1) != 41) return Option<Array<String>>.none;
     let spellings = Array<String>();
     spellings.push(trimmedNativeSpelling(nativeType, 0, index));
     let start = cursor + 1;
     let depth: usize = 0;
     let position = start;
-    while (position < end - 1) {
+    while (position < nativeType.byteLength) {
       const byte = nativeType.byteAt(position);
+      if (byte == 41 && depth == 0) break;
       if (byte == 40) depth = depth + 1;
-      else if (byte == 41 && depth > 0) depth = depth - 1;
+      else if (byte == 41) depth = depth - 1;
       else if (byte == 44 && depth == 0) {
         spellings.push(trimmedNativeSpelling(nativeType, start, position));
         start = position + 1;
       }
       position = position + 1;
     }
-    const last = trimmedNativeSpelling(nativeType, start, end - 1);
+    if (position >= nativeType.byteLength) return Option<Array<String>>.none;
+    const last = trimmedNativeSpelling(nativeType, start, position);
     if (spellings.length > 1 || (last.byteLength > 0 && last != "void")) spellings.push(last);
     return Option.some(spellings);
   }
@@ -5977,6 +5982,292 @@ function normalizedObjCProtocols(
   return protocols;
 }
 
+function withoutPointer(in nativeType: String): String {
+  const length = nativeType.byteLength;
+  if (length < 2 || nativeType.byteAt(length - 1) != 42) return "";
+  const end = nativeType.byteAt(length - 2) == 32 ? length - 2 : length - 1;
+  return nativeType.copyBytes(0, end);
+}
+
+// Every interface of a header is a shared handle: COM counts its owners.
+function collectInterfaceTypes(
+  in declarations: RawForeignModuleDeclarations,
+  inout types: Array<NativeForeignTypeContract>
+): Map<String, usize> {
+  let interfaces = Map<String, usize>();
+  for (const declaration of declarations.types) {
+    if (declaration.kind != "interface") continue;
+    interfaces.set(copy declaration.nativeName, types.length);
+    types.push(NativeForeignTypeContract({
+      kind: "handle",
+      name: copy declaration.qualifiedName,
+      nativeName: `${declaration.nativeName} *`,
+      canonicalNativeName: `struct ${declaration.nativeName} *`,
+      underlyingType: "",
+      layout: "opaque",
+      resourceRelease: copy comRelease,
+      resourceShare: copy comShare,
+      fields: Array<NativeForeignFieldContract>(),
+      viewOnly: false,
+      discriminantMember: "",
+      variants: Array<NativeForeignUnionVariant>(),
+      fallback: "",
+      parent: copy declaration.underlyingType,
+      // An object is asked for an interface by its identity, such as IID_IUnknown.
+      test: copy declaration.layout,
+    }));
+  }
+  return interfaces;
+}
+
+// The header and COM's own rules say everything about an interface, so a
+// contract line for one has nothing to change.
+function refuseInterfaceContracts(
+  in contracts: RawForeignContractSet,
+  in interfaces: Map<String, usize>,
+  inout place: ContractPlace
+): void throws String {
+  for (const contract of contracts.types) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
+    if (interfaces.has(contract.name)) {
+      throw `"${contract.name}" is a COM interface; Z takes its rules from the header, and a contract cannot change them`;
+    }
+  }
+  for (const contract of contracts.functions) {
+    place = ContractPlace({ line: contract.line, column: contract.column });
+    let dot: usize = 0;
+    while (dot < contract.name.byteLength && contract.name.byteAt(dot) != 46) {
+      dot = dot + 1;
+    }
+    const owner = contract.name.copyBytes(0, dot);
+    if (dot < contract.name.byteLength && interfaces.has(owner)) {
+      throw `"${contract.name}" is a COM method; Z takes its rules from the header, and a contract cannot change them`;
+    }
+  }
+}
+
+// The interface a resolved type points to, or "".
+function pointedInterface(in types: Array<NativeForeignTypeContract>, in interfaces: Map<String, usize>, in resolved: String): String {
+  const pointed = withoutPointer(resolved);
+  const unqualified = withoutLeadingConst(pointed);
+  if (!stringStartsWith(unqualified, "struct ")) return "";
+  const name = unqualified.copyBytes(7, unqualified.byteLength);
+  const known = interfaces.get(name);
+  const place: usize = match (in known) {
+    some(index) => index;
+    none => types.length;
+  };
+  return place < types.length ? copy types[place].name : "";
+}
+
+// A pointer that Z can only pass on, such as HWND: its name, or "".
+function passedHandleName(
+  in nativeType: String,
+  in resolved: String,
+  inout types: Array<NativeForeignTypeContract>
+): String {
+  const handle = typedefHandleCanonical(nativeType, resolved);
+  if (handle.byteLength == 0) return "";
+  const recorded = attempt appendBorrowedHandleType(nativeType, resolved, inout types);
+  match (recorded) {
+    success => {}
+    failure(_) => return "";
+  }
+  return handleSourceTypeName(types, nativeType, resolved, false);
+}
+
+// BOOL, as Windows' own headers or MinGW's spell it. It is an `int` in C.
+function isWindowsBoolean(in nativeType: String): boolean {
+  return nativeType == "BOOL" || nativeType == "WINBOOL";
+}
+
+struct ComResult {
+  typeName: String = "";
+  kind: String = "";
+  nativeType: String = "";
+}
+
+// What the last parameter of a COM call gives back, when it is an output: the
+// type it points to is not `const`, and a pointer to an interface is an input.
+// shortcut: a header doesn't say that a last pointer is an array, so one of
+// numbers or structs reads as a single value. Contracts for methods would.
+function comResult(
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  in parameter: RawForeignParameter,
+  inout types: Array<NativeForeignTypeContract>
+): Option<ComResult> {
+  const resolved = resolvedParameterType(parameter);
+  if (stringStartsWith(resolved, "const ")) return Option.none;
+  const output = withoutPointer(resolved);
+  const single = pointedInterface(types, interfaces, resolved);
+  if (output.byteLength == 0 || output == "void" || single.byteLength > 0) {
+    return Option.none;
+  }
+  const written = withoutPointer(parameter.nativeType);
+  const nativeType = written.byteLength > 0 ? copy written : copy output;
+  // One character or byte is the start of a buffer that the caller owns.
+  if (output == "wchar_t" || output == "char" || output == "signed char" || output == "unsigned char") return Option.none;
+  if (compactNativeType(output) == "wchar_t*") {
+    // A BSTR is freed another way.
+    if (written.byteLength == 0 || written == "BSTR") return Option.none;
+    return Option.some(ComResult({ typeName: "String", kind: "text", nativeType }));
+  }
+  if (isWindowsBoolean(nativeType)) return Option.some(ComResult({ typeName: "boolean", kind: "boolean", nativeType }));
+  const object = pointedInterface(types, interfaces, output);
+  if (object.byteLength > 0) return Option.some(ComResult({ typeName: object, kind: "object", nativeType }));
+  const handle = passedHandleName(nativeType, output, inout types);
+  if (handle.byteLength > 0) {
+    return Option.some(ComResult({ typeName: `view ${handle}`, kind: "object", nativeType }));
+  }
+  const canonical = Option.some(copy output);
+  const mapped = attempt foreignValueTypeName(declarations, types, nativeType, canonical);
+  return match (mapped) {
+    success(typeName) => Option.some(ComResult({ typeName, kind: "value", nativeType }));
+    failure(_) => Option<ComResult>.none;
+  };
+}
+
+function resolvedParameterType(in parameter: RawForeignParameter): String {
+  return match (in parameter.resolvedNativeType) {
+    some(text) => copy text;
+    none => copy parameter.nativeType;
+  };
+}
+
+function comParameter(
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  in parameter: RawForeignParameter,
+  position: usize,
+  inout types: Array<NativeForeignTypeContract>,
+  inout call: ModuleComCall
+): NativeForeignParameterContract throws String {
+  const name = match (in parameter.name) {
+    some(written) => copy written;
+    none => `argument${position}`;
+  };
+  const resolved = resolvedParameterType(parameter);
+  let typeName = "";
+  let capability = "value";
+  let kind = "value";
+  if (compactNativeType(resolved) == "constwchar_t*") {
+    typeName = "cstring";
+    kind = "text";
+  } else if (isWindowsBoolean(parameter.nativeType)) typeName = "boolean";
+  else {
+    typeName = pointedInterface(types, interfaces, resolved);
+    if (typeName.byteLength == 0) typeName = passedHandleName(parameter.nativeType, resolved, inout types);
+    if (typeName.byteLength > 0) capability = "in";
+    else typeName = try foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
+  }
+  call.arguments.push(kind);
+  return NativeForeignParameterContract({
+    name,
+    capability: copy capability,
+    abiMode: capability == "in" ? "inValue" : "value",
+    typeName,
+    nullOnly: false,
+    fixedValue: "",
+  });
+}
+
+// A call that follows COM's rules: a negative HRESULT is thrown, and the last
+// parameter, when it is an output, is the result.
+function comFunction(
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  in name: String,
+  in nativeName: String,
+  in slot: String,
+  in returned: String,
+  in returnedCanonical: Option<String>,
+  parameterStart: usize,
+  parameterCount: usize,
+  in parameters: Array<RawForeignParameter>,
+  inout types: Array<NativeForeignTypeContract>
+): NativeForeignFunctionContract throws String {
+  const status = returned == "HRESULT";
+  let call = ModuleComCall({ slot: copy slot, status });
+  let count = parameterCount;
+  let returnType = "void";
+  if (status) {
+    if (count > 0) {
+      const result = comResult(declarations, interfaces, parameters[parameterStart + count - 1], inout types);
+      match (result) {
+        some(output) => {
+          returnType = copy output.typeName;
+          call.result = copy output.kind;
+          call.resultType = copy output.nativeType;
+          count = count - 1;
+        }
+        none => {}
+      }
+    }
+  } else if (isWindowsBoolean(returned)) {
+    returnType = "boolean";
+    call.result = "boolean";
+  } else {
+    returnType = try foreignValueTypeName(declarations, types, returned, returnedCanonical);
+    if (returnType != "void") call.result = "value";
+  }
+  let mapped = Array<NativeForeignParameterContract>();
+  let index: usize = 0;
+  while (index < count) {
+    mapped.push(try comParameter(declarations, interfaces, parameters[parameterStart + index], index, inout types, inout call));
+    index = index + 1;
+  }
+  const named = match (normalizedForeignTypeIndex(types, "HRESULT")) {
+    some(_) => "HRESULT";
+    none => "i32";
+  };
+  return NativeForeignFunctionContract({
+    name: copy name,
+    nativeName: copy nativeName,
+    returnType,
+    errorType: status ? Option.some(copy named) : Option<String>.none,
+    successValues: Array<String>(),
+    parameters: mapped,
+    callbacks: Array<NativeForeignCallbackContract>(),
+    borrowedFromParameter: Option<usize>.none,
+    invalidatesParameters: Array<usize>(),
+    invalidatesLifetimes: Array<String>(),
+    comCall: call,
+  });
+}
+
+// The methods of each interface, its parents' included. One that takes or
+// gives something Z has no type for is left out.
+function collectInterfaceMethods(
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  inout types: Array<NativeForeignTypeContract>
+): void {
+  for (const declaration of declarations.types) {
+    if (declaration.kind != "interface") continue;
+    let methods = Array<NativeForeignFunctionContract>();
+    let index: usize = 0;
+    while (index < declaration.memberCount) {
+      const member = view declarations.cxxMembers[declaration.memberStart + index];
+      index = index + 1;
+      if (member.variadic) continue;
+      const method = attempt comFunction(declarations, interfaces, member.name, member.nativeName, member.nativeName,
+        member.returnNativeType, member.returnCanonicalNativeType, member.parameterStart, member.parameterCount,
+        declarations.cxxMemberParameters, inout types);
+      match (method) {
+        success(contract) => methods.push(contract);
+        failure(_) => {}
+      }
+    }
+    const known = interfaces.get(declaration.nativeName);
+    const place: usize = match (in known) {
+      some(found) => found;
+      none => types.length;
+    };
+    if (place < types.length) types[place].methods = methods;
+  }
+}
+
 export function normalizeForeignContracts(
   contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
@@ -6100,6 +6391,9 @@ export function normalizeForeignContractsAt(
     types[cxxValueIndex].members = move members;
     cxxValueIndex = cxxValueIndex + 1;
   }
+  const interfaces = collectInterfaceTypes(declarations, inout types);
+  collectInterfaceMethods(declarations, interfaces, inout types);
+  try refuseInterfaceContracts(contracts, interfaces, inout place);
   try validateValueLifecycleContracts(contracts, declarations, inout place);
   try validateResourceContracts(contracts, declarations, types, inout place);
   try collectSharedHandleTypes(contracts, declarations, inout types, inout place);
@@ -7119,6 +7413,16 @@ export function normalizeForeignContractsAt(
       declaration.overloadStart + overloadOffset
     ];
     overloadOffset = overloadOffset + 1;
+    if (overload.returnNativeType == "HRESULT" && !declarations.cPlusPlus && !overload.variadic) {
+      const call = attempt comFunction(declarations, interfaces, declaration.qualifiedName, overload.nativeName, "",
+        overload.returnNativeType, overload.returnCanonicalNativeType, overload.parameterStart, overload.parameterCount,
+        declarations.parameters, inout types);
+      match (call) {
+        success(contract) => overloads.push(contract);
+        failure(_) => {}
+      }
+      continue;
+    }
     let inferredParameters = Array<NativeForeignParameterContract>();
     let representable = true;
     let parameterIndex: usize = 0;

@@ -11,6 +11,7 @@ import {
   declaredSpelling,
   handleSpelling,
   plainSpelling,
+  noteWideTypedef,
   pointsToStruct,
   resolvedParameterSpelling,
   returnSpelling,
@@ -97,6 +98,10 @@ export struct CNamedType {
   canonicalRecord: String = "";
   // Whether a struct has a field without a Z type.
   partial: boolean = false;
+  // The COM interface that this one extends, and the constant that identifies
+  // this one, or empty strings.
+  parent: String = "";
+  identity: String = "";
   // The enum or record that a typedef names, and the typedef itself.
   definition: usize = 0;
   node: usize;
@@ -215,6 +220,8 @@ export function collectTypedefs(inout header: CHeader): void {
       const name = copy header.nodes[index].name;
       const target = resolvedType(header.nodes[index]);
       setTypedef(inout header.typedefs, name, target);
+      const written = copy header.nodes[index].written;
+      noteWideTypedef(inout header.typedefs, name, written);
       const owned = ownedEnum(header, enumsById, index);
       if (owned < missing) {
         const known = indexOf(ownedEnums, name, owned);
@@ -272,7 +279,9 @@ export function collectTypedefs(inout header: CHeader): void {
       type_.flags = hasChild(header.nodes, enumNode, "FlagEnumAttr");
       type_.underlying = builtinTypeName(header.nodes[enumNode].underlying, header.longWidth);
       if (type_.underlying.byteLength == 0) type_.underlying = "i32";
-    } else if (scalar.byteLength > 0 && scalar != "void") {
+    } else if (scalar.byteLength > 0 && scalar != "void" && name != "boolean") {
+      // Windows' rpcndr.h names a type `boolean`. It means Z's, and as a type
+      // of its own it would take the name from every C `bool`.
       type_.kind = "scalar";
       type_.underlying = scalar;
     }
@@ -633,10 +642,11 @@ function appendType(inout output: TextBuffer, inout header: CHeader, index: usiz
   } else {
     output.append("0");
   }
-  appendText(inout output, type_.underlying);
+  if (type_.kind == "interface") appendText(inout output, type_.parent);
+  else appendText(inout output, type_.underlying);
   appendFlag(inout output, type_.flags);
   if (type_.kind == "record") appendText(inout output, type_.layout);
-  else appendNumber(inout output, 0);
+  else appendText(inout output, type_.identity);
   const source = nodeSource(header.nodes[type_.node]);
   appendSource(inout output, source);
   appendNumber(inout output, fields.length);
@@ -802,7 +812,7 @@ function appendOverload(
     const native = qualifiedSpelling(header, header.nodes[parameter].written, path);
     const canonical = canonicalSpelling(header, header.nodes[parameter].written, header.nodes[parameter].canonical, path);
     const written = match (in canonical) { some(text) => copy text; none => copy native; };
-    const resolved = resolvedParameterSpelling(header.typedefs, written);
+    const resolved = resolvedParameterSpelling(header.typedefs, written, returnType == "HRESULT");
     output.append("P");
     appendNumber(inout output, functionIndex);
     appendNumber(inout output, overloadIndex);

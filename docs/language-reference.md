@@ -3018,6 +3018,10 @@ The type on the right must extend the handle's own, and null is false:
 if (child instanceof gtk.GtkButton) gtk.gtk_button_set_label(child, "Save");
 ```
 
+A COM object is asked for any interface its header gives an identity, and the
+name then holds the object's answer
+(see [COM objects](interop-model.md#com-objects)).
+
 This first tier is intentionally not a general reflection operator: besides
 these, `instanceof` accepts only Z trait values (see Trait values). Z class
 hierarchies, Objective-C protocols, and primitive type categories are not

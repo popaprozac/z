@@ -12,6 +12,7 @@ import { isSpace, wordEnd } from "./c-spelling.zs";
 import { readClangNodes } from "./clang-nodes.zs";
 import { collectCxxDeclarations } from "./cxx-header.zs";
 import { collectScopes } from "./cxx-names.zs";
+import { collectInterfaces } from "./com-interfaces.zs";
 import { sha256, stringBytes } from "./content-hash.zs";
 import { compilerHostPlatform } from "./host-platform.zs";
 import { appendObjectiveC, collectObjectiveC } from "./objc-header.zs";
@@ -403,6 +404,7 @@ function headerDeclarations(
   } else {
     declared.resources = cleanedUpRecords(contracts);
     collectDeclarations(inout declared);
+    collectInterfaces(inout declared);
   }
   if (!language.objectiveC) {
     collectMacros(inout declared, inout macros);

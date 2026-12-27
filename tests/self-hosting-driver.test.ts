@@ -13416,6 +13416,72 @@ test("lets a C handle type extend another, and asks the object on the way down n
   }
 }, 300_000);
 
+test("calls COM objects from their C header alone natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const lines = (output: string): string[] =>
+    output.split("\n").filter((line) => line.length > 0 && !/^(compiled|cache hit) /.test(line));
+  const run = (fixtureName: string): string[] => {
+    const result = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures", fixtureName)], {
+      encoding: "utf8", timeout: 120_000,
+    });
+    assert.equal(result.status, 0, result.stderr || `${result.signal}`);
+    return lines(result.stdout);
+  };
+  // Every object and text that a call gave is let go: the last line counts them.
+  assert.deepEqual(run("native-com-objects.zs"), [
+    "page://app/café/😀 at 1", "dev tools true true", "zoom 1.5 dark true 640x480", "visits 1 true false",
+    "window 1", "first page://app/next", "second page://app/next", "objects 2", "shared true objects 3",
+    "refused -2147024809", "nothing -2147467261", "thrown -2147024809", "no page -2147024809", "left 0 0",
+  ]);
+  // A new object, then an old one, which doesn't have the newer interface.
+  assert.deepEqual(run("native-com-queries.zs"), [
+    "newer true false", "printed 2 7", "borrowed Quill false, early Quill!, kept Quill!",
+    "condition true pair Quill!/Quill! closures true", "maybe Quill! none", "counted 2 searched 2",
+    "chosen 5 1 replaced Quill! Quill!", "left 0 0",
+    "newer false false", "printed 2 7", "borrowed old, early too old, kept nothing",
+    "condition false pair not both closures false", "maybe none none", "counted 0 searched 0",
+    "chosen 2 1 replaced kept", "left 0 0",
+  ]);
+
+  const project = resolve(directory, "com-project");
+  mkdirSync(project);
+  const source = resolve(project, "main.zs");
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-com-objects.h"), resolve(project, "page.h"));
+  const main = (parameters: string, body: string): string =>
+    `import com from "./page.h";\nfunction use(${parameters}): void throws com.HRESULT { ${body} }\nfunction main(): i32 { return 0; }\n`;
+  const refused: Array<[string, string, RegExp]> = [
+    ["in page: com.IPage", "page.Release();", /has no method Release/],
+    ["in page: com.IPage", "page.get_Zoom();", /throwing call requires/],
+    ["in page: com.IPage", "try page.put_Settings(page);", /expected com\.IPageSettings, found com\.IPage/],
+    ["in settings: com.IPageSettings2", "const is = settings instanceof com.IPageSettings;",
+      /every com\.IPageSettings2 is a com\.IPageSettings; instanceof has nothing to check/],
+    ["in page: com.IPage", "const is = page instanceof com.IPageBuffers;",
+      /nothing can ask an object whether it is a com\.IPageBuffers: the header has no IID for it/],
+    ["in buffers: com.IPageBuffers", "try buffers.CopyTitle();", /has no method CopyTitle/],
+    ["in buffers: com.IPageBuffers", "try buffers.CopyPixels(4);", /has no method CopyPixels/],
+    ["in buffers: com.IPageBuffers", "try buffers.get_Name();", /has no method get_Name/],
+    ["in buffers: com.IPageBuffers", "try buffers.GetSize();", /has no method GetSize/],
+    ["", "try com.CopyPageTitle();", /no checked function "CopyPageTitle"/],
+  ];
+  for (const [parameters, body, expected] of refused) {
+    writeFileSync(source, main(parameters, body));
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${body}\n${check.stdout}`);
+    assert.match(check.stderr, expected, body);
+  }
+
+  writeFileSync(source, main("", ""));
+  for (const [line, expected] of [
+    ["export function IPage.get_Settings(settings: _): _ | null;", /"IPage\.get_Settings" is a COM method; Z takes its rules from the header/],
+    ["export type IPage extends IUnknown;", /"IPage" is a COM interface; Z takes its rules from the header/],
+  ] as const) {
+    writeFileSync(resolve(project, "page.h.zd"), `declare module "page.h" {\n  ${line}\n}\n`);
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${line}\n${check.stdout}`);
+    assert.match(check.stderr, expected, line);
+  }
+}, 300_000);
+
 test("asks a loop condition that can throw before every pass natively", () => {
   const { driver } = standaloneDriver();
   const run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/throwing-loop-conditions.zs")], {

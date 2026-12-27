@@ -394,6 +394,8 @@ import {
   codedModuleResolutionError,
   moduleResolutionError,
   parameterDefaultHelperName,
+  comRelease,
+  followsComRules,
 } from "./semantic-model.zs";
 import {
   AggregateDeclaration,
@@ -6114,6 +6116,17 @@ function heldHandleType(in modules: Array<ResolvedModule>, moduleIndex: usize, i
   };
 }
 
+function isComInterface(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  if (typeName.byteLength == 0) return false;
+  return match (typeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignResourceRelease == comRelease;
+      none => false;
+    }
+    none => false;
+  };
+}
+
 // `widget instanceof gtk.GtkButton` asks the object, so the type must extend
 // what the value is known to be, and its declaration file must say how to ask.
 function requireHandleInstanceTarget(
@@ -6133,7 +6146,9 @@ function requireHandleInstanceTarget(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `every ${heldDisplay} is a ${name}; instanceof has nothing to check`, line, column);
   }
-  if (target.byteLength == 0 || !foreignHandleExtends(modules, moduleIndex, target, held)) {
+  // A COM object may have interfaces that don't extend each other.
+  const interfaces = isComInterface(modules, moduleIndex, held) && isComInterface(modules, moduleIndex, target);
+  if (target.byteLength == 0 || (!interfaces && !foreignHandleExtends(modules, moduleIndex, target, held))) {
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `instanceof expects a type that extends ${heldDisplay} on the right`, line, column);
   }
@@ -6144,6 +6159,10 @@ function requireHandleInstanceTarget(
     }
     none => "";
   };
+  if (test.byteLength == 0 && interfaces) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `nothing can ask an object whether it is a ${name}: the header has no IID for it`, line, column);
+  }
   if (test.byteLength == 0) {
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `nothing can ask an object whether it is a ${name}: its declaration has no \`when\` test`, line, column);
@@ -7658,6 +7677,78 @@ function recordCxxMethodCall(
     }
     resolution = resolution + 1;
   }
+}
+
+// A COM method is a header call whose first argument is the object: lowering
+// moves the receiver there (passReceiver).
+function recordComMethodCall(
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in receiverType: String,
+  in header: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  const node = view tree.nodes[callIndex];
+  let resolution: usize = 0;
+  while (resolution < evidence.callResolutions.length) {
+    if (evidence.callResolutions[resolution].offset == node.offset
+      && evidence.callResolutions[resolution].kind == "method") {
+      let modes = Array<String>("inValue");
+      let types = Array<String>(copy receiverType);
+      let index: usize = 0;
+      while (index < evidence.callResolutions[resolution].parameterTypes.length) {
+        const type = copy evidence.callResolutions[resolution].parameterTypes[index];
+        const mode = copy evidence.callResolutions[resolution].parameterModes[index];
+        // C takes an object as the pointer it is.
+        modes.push(mode == "in" && type != "cstring" ? "inValue" : mode);
+        types.push(type);
+        index = index + 1;
+      }
+      evidence.callResolutions[resolution].kind = "foreign";
+      evidence.callResolutions[resolution].parameterModes = modes;
+      evidence.callResolutions[resolution].parameterTypes = types;
+      evidence.callResolutions[resolution].foreignHeader = copy header;
+    }
+    resolution = resolution + 1;
+  }
+  for (const recorded of evidence.defaultArguments) {
+    if (recorded.endOffset == node.endOffset) return;
+  }
+  evidence.defaultArguments.push(ModuleDefaultArguments({
+    endOffset: node.endOffset,
+    helpers: Array<String>(),
+    types: Array<String>(),
+    passesReceiver: true,
+  }));
+}
+
+// Whether lowering has moved this call's receiver to its arguments.
+function receiverIsPassed(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind != ExpressionKind.callExpression || tree.nodes[index].children.length < 2) return false;
+  const callee = tree.nodes[index].children[0];
+  return tree.nodes[callee].kind == ExpressionKind.memberExpression && tree.nodes[callee].children.length == 0;
+}
+
+// The call as it was written, for a generic body that is checked again.
+function withReceiverAsWritten(in tree: ExpressionTree, index: usize): ExpressionTree {
+  let written = copy tree;
+  const callee = written.nodes[index].children[0];
+  written.nodes[callee].children.push(written.nodes[index].children[1]);
+  let children = Array<usize>(callee);
+  let child: usize = 2;
+  while (child < tree.nodes[index].children.length) {
+    children.push(tree.nodes[index].children[child]);
+    child = child + 1;
+  }
+  let labels = Array<String>();
+  child = 1;
+  while (child < tree.nodes[index].labels.length) {
+    labels.push(copy tree.nodes[index].labels[child]);
+    child = child + 1;
+  }
+  written.nodes[index].children = children;
+  written.nodes[index].labels = labels;
+  return written;
 }
 
 function isCxxValueTypeCallee(
@@ -9362,6 +9453,8 @@ function inferSignatureCallType(
     true
   );
   const argumentCount = argumentNodes.length;
+  // A COM method lends its arguments to C as a header's function does.
+  const passesToC = callKind == "foreign" || followsComRules(signature.comCall);
   // A call by a declaration's own name may leave off trailing parameters that
   // declare defaults; a call through a function value passes every one.
   const omitsDefaults = !signature.variadic
@@ -10193,7 +10286,7 @@ function inferSignatureCallType(
           0,
           argumentTypes[parameterIndex].byteLength
         );
-      } else if (callKind == "foreign" && isNullableTypeName(expected)) {
+      } else if (passesToC && isNullableTypeName(expected)) {
         // A borrowed handle passes where C takes the handle or NULL.
         const nullableTarget = nullableTargetType(expected);
         if (equivalentTypes(modules, moduleIndex, nullableTarget, viewTarget)) {
@@ -10205,7 +10298,7 @@ function inferSignatureCallType(
       }
     }
     if (
-      callKind == "foreign"
+      passesToC
       && signature.parameterModes[parameterIndex] == "in"
       && lendsForeignHandle(modules, moduleIndex, expected, argumentTypes[parameterIndex])
     ) {
@@ -10213,7 +10306,7 @@ function inferSignatureCallType(
       continue;
     }
     if (
-      callKind == "foreign"
+      passesToC
       && requiredExpected == "cstring"
       && argumentTypes[parameterIndex] == "String"
     ) {
@@ -11448,6 +11541,10 @@ function inferExpressionNodeKind(
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
+  if (receiverIsPassed(tree, index)) {
+    const written = withReceiverAsWritten(tree, index);
+    return try inferExpressionNodeKind(module, modules, moduleIndex, arena, written, index, inout bindings, inout evidence);
+  }
   const node = view tree.nodes[index];
   const kind = node.kind;
   const value = view node.value;
@@ -18315,6 +18412,11 @@ function inferExpressionNodeKind(
             );
             if (method.cppNativeName.byteLength > 0) {
               recordCxxMethodCall(tree, index, method, inout evidence);
+            }
+            if (followsComRules(method.signature.comCall)) {
+              const header = view modules[method.ownerModuleIndex].symbols[method.ownerSymbolIndex].foreignHeader;
+              const receiverType = heldHandleType(modules, moduleIndex, ownerType);
+              recordComMethodCall(tree, index, receiverType, header, inout evidence);
             }
             if (method.objectiveCSelector.byteLength > 0) {
               recordResolvedObjCCallFacts(

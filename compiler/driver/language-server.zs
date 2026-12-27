@@ -790,12 +790,21 @@ function resolutionMarkdown(
   in names: Array<String>,
   in displayName: String
 ): String {
+  let modes = Array<String>();
+  let types = Array<String>();
+  // The record of a COM method starts with the object it is called on.
+  let index: usize = resolution.comCall.slot.byteLength > 0 ? 1 : 0;
+  while (index < resolution.parameterTypes.length) {
+    modes.push(index < resolution.parameterModes.length ? copy resolution.parameterModes[index] : "");
+    types.push(copy resolution.parameterTypes[index]);
+    index = index + 1;
+  }
   let output = TextBuffer();
   if (resolution.asynchronous) output.append("async ");
   output.append("function ");
   output.append(displayName);
   output.append("(");
-  output.append(parameterList(graph, moduleIndex, resolution.parameterModes, names, resolution.parameterTypes));
+  output.append(parameterList(graph, moduleIndex, modes, names, types));
   output.append("): ");
   output.append(sourceTypeDisplayName(graph.modules, moduleIndex, resolution.returnType));
   if (resolution.errorType.byteLength > 0) {

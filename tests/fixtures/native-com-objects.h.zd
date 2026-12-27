@@ -1,0 +1,3 @@
+declare module "native-com-objects.h" {
+  export function page_is_window(in window: _): _;
+}

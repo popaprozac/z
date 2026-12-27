@@ -822,6 +822,7 @@ export function rebaseModuleFunctionSignature(
     invalidatesParameters,
     invalidatesLifetimes,
     foreignResultAcquire: copy signature.foreignResultAcquire,
+    comCall: copy signature.comCall,
     returnType: rebaseTypeName(
       modules,
       fromModuleIndex,
@@ -1459,6 +1460,7 @@ export function methodCallableSignature(
     classIdentityParameterIndices.push(parameter);
   }
   return ModuleFunctionSignature({
+    comCall: copy method.signature.comCall,
     borrowedEnvironment: method.signature.borrowedEnvironment,
     nonEscapingParameters: copy method.signature.nonEscapingParameters,
     asynchronous: method.signature.asynchronous,

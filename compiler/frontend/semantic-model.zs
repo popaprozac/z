@@ -150,6 +150,8 @@ export struct ModuleDefaultArguments {
   endOffset: usize;
   helpers: Array<String>;
   types: Array<String>;
+  // A COM method: lowering passes its receiver as the first argument.
+  passesReceiver: boolean = false;
 }
 
 // The hidden function that evaluates a parameter's default: named by the
@@ -512,6 +514,31 @@ export struct ModuleCallResolution {
   objectiveCAsyncErrorParameter: Option<usize> = Option<usize>.none;
   // The callee's foreignResultAcquire.
   foreignResultAcquire: String = "";
+  comCall: ModuleComCall = ModuleComCall({});
+}
+
+// COM's own counting, as generated C defines it (appendComLifecycle). Every
+// interface, and only an interface, is released this way.
+export const comRelease: String = "z_com_release";
+export const comShare: String = "z_com_share";
+
+// How generated C makes a call that follows COM's rules: through the object's
+// table, with text as UTF-16, and with the last parameter as the result.
+export struct ModuleComCall {
+  // The table's function, or "" for a plain function.
+  slot: String = "";
+  // It returns an HRESULT, and a negative one is thrown.
+  status: boolean = false;
+  // `value` or `text`, for each argument after the object.
+  arguments: Array<String> = Array<String>();
+  // What it gives: `value`, `boolean`, `text`, `object`, or "" for nothing.
+  result: String = "";
+  // The C type of the variable that receives an output parameter.
+  resultType: String = "";
+}
+
+export function followsComRules(in call: ModuleComCall): boolean {
+  return call.status || call.slot.byteLength > 0;
 }
 
 export struct ModuleForeignArgument {
@@ -835,6 +862,7 @@ export struct ModuleFunctionSignature {
   // A foreign result of a shared handle type that came without a reference:
   // the call takes Z's own, by "share" or "claim".
   foreignResultAcquire: String = "";
+  comCall: ModuleComCall = ModuleComCall({});
 }
 
 export struct ModuleGraph {
