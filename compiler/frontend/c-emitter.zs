@@ -1,5 +1,6 @@
 // C-family text emission from the typed native lowering IR.
 
+import { Set } from "std/collections";
 import { TextBuffer } from "std/text";
 import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, loopStepsStoredIterator,
   LoweredArray,
@@ -219,6 +220,30 @@ function nativeCIntegerType(in name: String): String throws String {
   return try integerCType(name);
 }
 
+// Another name at file scope for each header function, constant or class that a
+// local hides where it is used. C++ names the function by its scope, which keeps
+// its overloads. The conditional gives an array constant's pointer type.
+function appendHiddenHeaderNames(inout output: TextBuffer, in program: LoweredProgram): void {
+  let written = Set<String>();
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (!expression.hiddenByLocal || written.has(expression.value)) continue;
+      written.add(copy expression.value);
+      const name = view expression.value;
+      if (expression.functionName) {
+        output.append(`#if defined(__cplusplus)\n#define z_header_${name} ::${name}\n#else\n`);
+        output.append(`static __attribute__((unused)) __typeof__(${name}) *const z_header_${name} = ${name};\n#endif\n`);
+      } else if (labelsContain(expression.labels, "class")) {
+        output.append(`@compatibility_alias z_header_${name} ${name};\n`);
+      } else {
+        output.append("static inline __attribute__((unused))\n#if defined(__cplusplus)\nauto\n#else\n");
+        output.append(`__typeof__(0 ? (${name}) : (${name}))\n#endif\n`);
+        output.append(`z_header_${name}(void) { return ${name}; }\n`);
+      }
+    }
+  }
+}
+
 function isCReservedWord(in name: String): boolean {
   return name == "Class"
     || name == "SEL"
@@ -276,7 +301,21 @@ function isCReservedWord(in name: String): boolean {
     || name == "_Thread_local";
 }
 
-function appendCBindingName(
+// `LIMIT`, `OK`: how C headers name macros, which C replaces wherever the name
+// is written, a local's declaration included.
+function isMacroStyleName(in name: String): boolean {
+  let letters = false;
+  let index: usize = 0;
+  while (index < name.byteLength) {
+    const byte = name.byteAt(index);
+    if (byte >= 97 && byte <= 122) return false;
+    if (byte >= 65 && byte <= 90) letters = true;
+    index = index + 1;
+  }
+  return letters;
+}
+
+function appendCSymbolName(
   inout output: TextBuffer,
   in name: String
 ): void {
@@ -294,11 +333,18 @@ function appendCBindingName(
   output.append(name);
 }
 
+// A local's or parameter's name. A function's or type's own name goes through
+// appendCSymbolName: other places write it as it is.
+function appendCBindingName(inout output: TextBuffer, in name: String): void {
+  if (isMacroStyleName(name)) output.append("z_");
+  appendCSymbolName(inout output, name);
+}
+
 function appendFunctionParameterName(
   inout output: TextBuffer, in declaration: LoweredFunction, in name: String
 ): void {
   // Raw bodies are opaque native source and their helpers have no receiver.
-  if (declaration.rawLanguage.byteLength > 0 && name == "self") {
+  if (declaration.rawLanguage.byteLength > 0 && (name == "self" || isMacroStyleName(name))) {
     output.append(name);
   } else appendCBindingName(inout output, name);
 }
@@ -610,7 +656,7 @@ function appendMutexWithLockHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_mutex_with_lock_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -621,7 +667,7 @@ function appendObjCAutoreleasePoolHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_objc_pool_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -632,7 +678,7 @@ function appendCallableHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_callable_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -644,7 +690,7 @@ function appendDirectCallbackHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_c_direct_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -688,7 +734,7 @@ function appendObjCBlockArgumentHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_objc_block_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -699,7 +745,7 @@ function appendObjCBlockArgumentTypeName(
   expressionIndex: usize
 ): void {
   output.append("ZStage1ObjCBlock_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -989,7 +1035,7 @@ function appendTaskScopeScheduleHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_task_scope_schedule_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -1021,7 +1067,7 @@ function appendAsyncCallableAwaitHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_async_callable_await_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -1031,7 +1077,7 @@ function appendPersistentAsyncParentName(
   in declaration: LoweredFunction
 ): void {
   output.append("z_stage1_async_parent_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
 }
 
 struct PersistentAsyncParentShape {
@@ -3806,7 +3852,7 @@ function appendThreadSpawnHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_thread_spawn_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -3817,7 +3863,7 @@ function appendThreadMainCallHelperName(
   expressionIndex: usize
 ): void {
   output.append("z_stage1_thread_main_call_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
 }
@@ -4524,7 +4570,7 @@ function appendModuleConstants(
   for (const declaration of program.constants) {
     if (declaration.type.kind == LoweredTypeKind.stringType) {
       output.append("static __attribute__((unused)) const Z_String ");
-      appendCBindingName(inout output, declaration.name);
+      appendCSymbolName(inout output, declaration.name);
       output.append(" = { .data = ");
       appendCStringLiteral(inout output, declaration.value);
       output.append(", .length = sizeof(");
@@ -4534,7 +4580,7 @@ function appendModuleConstants(
     }
     if (declaration.type.kind == LoweredTypeKind.cstringType) {
       output.append("static __attribute__((unused)) const char * const ");
-      appendCBindingName(inout output, declaration.name);
+      appendCSymbolName(inout output, declaration.name);
       output.append(" = ");
       appendCStringLiteral(inout output, declaration.value);
       output.append(";\n");
@@ -4542,7 +4588,7 @@ function appendModuleConstants(
     }
     if (declaration.type.kind == LoweredTypeKind.staticBytesType) {
       output.append("static __attribute__((unused)) const Z_StaticBytes ");
-      appendCBindingName(inout output, declaration.name);
+      appendCSymbolName(inout output, declaration.name);
       output.append(" = { .data = ");
       output.append(declaration.value);
       output.append(", .length = ");
@@ -4554,11 +4600,11 @@ function appendModuleConstants(
       output.append("#if defined(_WIN32)\nstatic __attribute__((unused)) Z_");
       output.append(declaration.type.name);
       output.append(" ");
-      appendCBindingName(inout output, declaration.name);
+      appendCSymbolName(inout output, declaration.name);
       output.append(" = { .native = SRWLOCK_INIT, .value = NULL, .state = 0 };\n#else\nstatic __attribute__((unused)) Z_");
       output.append(declaration.type.name);
       output.append(" ");
-      appendCBindingName(inout output, declaration.name);
+      appendCSymbolName(inout output, declaration.name);
       output.append(" = { .native = PTHREAD_MUTEX_INITIALIZER, .value = NULL, .state = 0 };\n#endif\n");
       continue;
     }
@@ -4566,7 +4612,7 @@ function appendModuleConstants(
     const nativeType = try cType(declaration.type);
     output.append(nativeType);
     output.append(" ");
-    appendCBindingName(inout output, declaration.name);
+    appendCSymbolName(inout output, declaration.name);
     output.append(" = ");
     const literalType = try loweredIntrinsicIdentity(declaration.type);
     appendNumericLiteral(inout output, declaration.value, literalType);
@@ -5706,6 +5752,10 @@ function appendBindingRead(
     appendTraitNarrowedRead(inout output, declaration, index, false);
     return;
   }
+  if (declaration.expressions[index].functionName) {
+    appendCSymbolName(inout output, declaration.expressions[index].value);
+    return;
+  }
   const narrowed = appendNarrowedReadCast(inout output, declaration, index);
   appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
   if (narrowed) output.append(")");
@@ -5943,7 +5993,7 @@ function appendExpression(
       output.append("(");
     }
     output.append("z_stage1_callable_");
-    appendCBindingName(inout output, declaration.name);
+    appendCSymbolName(inout output, declaration.name);
     output.append("_");
     output.append(`${index}`);
     if (
@@ -8676,7 +8726,15 @@ function appendExpression(
     declaration.expressions[index].kind
       == LoweredExpressionKind.foreignValue
   ) {
+    if (declaration.expressions[index].hiddenByLocal) output.append("z_header_");
     output.append(declaration.expressions[index].value);
+    if (
+      declaration.expressions[index].hiddenByLocal
+      && !declaration.expressions[index].functionName
+      && !labelsContain(declaration.expressions[index].labels, "class")
+    ) {
+      output.append("()");
+    }
     return;
   }
   if (
@@ -11201,7 +11259,7 @@ function appendFunctionSignature(
   output.append(returnType);
   output.append(" ");
   if (throwingMain) output.append("z_stage1_main_result");
-  else appendCBindingName(inout output, declaration.name);
+  else appendCSymbolName(inout output, declaration.name);
   output.append("(");
   if (
     declaration.name == "main"
@@ -11955,9 +12013,9 @@ function appendDerivedJsonDecode(
   );
   for (const reachableIndex of reachable) {
     output.append("static bool z_json_derived_decode_");
-    appendCBindingName(inout output, declaration.name);
+    appendCSymbolName(inout output, declaration.name);
     output.append("_");
-    appendCBindingName(
+    appendCSymbolName(
       inout output,
       program.structs[reachableIndex].name
     );
@@ -11969,9 +12027,9 @@ function appendDerivedJsonDecode(
   for (const reachableIndex of reachable) {
     const reachableTarget = view program.structs[reachableIndex];
     output.append("static bool z_json_derived_decode_");
-    appendCBindingName(inout output, declaration.name);
+    appendCSymbolName(inout output, declaration.name);
     output.append("_");
-    appendCBindingName(inout output, reachableTarget.name);
+    appendCSymbolName(inout output, reachableTarget.name);
     output.append("(Z_JsonDerivedReader *reader, Z_");
     output.append(reachableTarget.name);
     output.append(" *decoded) {\n  Z_");
@@ -12066,9 +12124,9 @@ function appendDerivedJsonDecode(
           output.append("          Z_");
           output.append(element.name);
           output.append(" _z_json_item = {}; if (!z_json_derived_decode_");
-          appendCBindingName(inout output, declaration.name);
+          appendCSymbolName(inout output, declaration.name);
           output.append("_");
-          appendCBindingName(inout output, element.name);
+          appendCSymbolName(inout output, element.name);
           output.append("(reader, &_z_json_item)) goto _z_json_key_failure; Z_");
           output.append(type.name);
           output.append("_push(&value.");
@@ -12078,9 +12136,9 @@ function appendDerivedJsonDecode(
         output.append("          z_json_derived_whitespace(reader); if (reader->offset < reader->length && reader->data[reader->offset] == ']') { (void)z_json_derived_advance(reader); break; } if (!z_json_derived_expect(reader, ',', \"expected ',' or ']' in JSON array\")) goto _z_json_key_failure; } }\n");
       } else if (type.kind == LoweredTypeKind.structType) {
         output.append("        if (!z_json_derived_decode_");
-        appendCBindingName(inout output, declaration.name);
+        appendCSymbolName(inout output, declaration.name);
         output.append("_");
-        appendCBindingName(inout output, type.name);
+        appendCSymbolName(inout output, type.name);
         output.append("(reader, &value.");
         output.append(storageField);
         output.append(")) goto _z_json_key_failure;\n");
@@ -12174,9 +12232,9 @@ function appendDerivedJsonDecode(
   output.append("  ");
   output.append(targetType);
   output.append(" value = {};\n  if (!z_json_derived_decode_");
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("_");
-  appendCBindingName(inout output, target.name);
+  appendCSymbolName(inout output, target.name);
   output.append("(&reader, &value)) goto _z_json_failure;\n");
   output.append("  if (!z_json_derived_finish(&reader)) goto _z_json_value_failure;\n");
   output.append("  return (");
@@ -12345,9 +12403,9 @@ function derivedJsonEncodeHelperName(
 ): String {
   let name = TextBuffer();
   name.append("z_json_derived_encode_");
-  appendCBindingName(inout name, declaration.name);
+  appendCSymbolName(inout name, declaration.name);
   name.append("_");
-  appendCBindingName(inout name, target);
+  appendCSymbolName(inout name, target);
   return name.finish();
 }
 
@@ -12776,7 +12834,7 @@ function executableAsyncParentShape(
 function yieldFrameName(in declaration: LoweredFunction): String {
   let name = TextBuffer();
   name.append("_z_stage1_yield_");
-  appendCBindingName(inout name, declaration.name);
+  appendCSymbolName(inout name, declaration.name);
   return name.finish();
 }
 
@@ -14966,7 +15024,7 @@ function appendFrameCollectionLoop(
 function generatorFrameName(in declaration: LoweredFunction): String {
   let name = TextBuffer();
   name.append("_z_stage1_generator_");
-  appendCBindingName(inout name, declaration.name);
+  appendCSymbolName(inout name, declaration.name);
   return name.finish();
 }
 
@@ -17837,7 +17895,7 @@ function appendCallableOwnerHelpers(
           output.append("_start(void *context, Z_AsyncExecutor *executor");
           try appendYieldFrameParameters(inout output, functionType.parameters);
           output.append(") {\n  (void)context;\n  return _z_stage1_yield_");
-          appendCBindingName(inout output, expression.value);
+          appendCSymbolName(inout output, expression.value);
           output.append("_start(executor");
           appendYieldFrameArguments(inout output, program, functionType.parameters);
           output.append(");\n}\n");
@@ -18086,7 +18144,7 @@ function appendCallableOwnerHelpers(
             if (functionType.returnType.kind != LoweredTypeKind.voidType) {
               output.append("  frame->result = ");
             } else output.append("  ");
-            appendCBindingName(inout output, expression.value);
+            appendCSymbolName(inout output, expression.value);
             output.append("(");
             let storedParameter: usize = 0;
             while (storedParameter < functionType.parameters.length) {
@@ -19429,7 +19487,7 @@ function appendCallableOwnerHelpers(
             }
           } else output.append("  ");
           if (expression.kind == LoweredExpressionKind.directFunctionValue) {
-            appendCBindingName(inout output, expression.value);
+            appendCSymbolName(inout output, expression.value);
             output.append("(");
             parameter = 0;
             while (parameter < functionType.parameters.length) {
@@ -19836,7 +19894,7 @@ function appendCallableOwnerHelpers(
           const successResult = `(${returnType}){ .tag = Z_${functionType.returnType.name}Tag_success`;
           if (voidSuccess) output.append("(");
           else if (addsSuccess) output.append(`${successResult}, .payload = { .success = `);
-          appendCBindingName(inout output, expression.value);
+          appendCSymbolName(inout output, expression.value);
           output.append("(");
           parameter = 0;
           while (parameter < functionType.parameters.length) {
@@ -21233,7 +21291,7 @@ function appendAsyncMethodAwaitHelpers(
         }
         output.append(") {\n  ");
         if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("return ");
-        appendCBindingName(inout output, program.functions[calleeFrame].name);
+        appendCSymbolName(inout output, program.functions[calleeFrame].name);
         output.append("(receiver");
         blockingParameter = 0;
         while (blockingParameter < functionType.parameters.length) {
@@ -27614,7 +27672,7 @@ function appendTestRunner(
     output.append("  Z_");
     output.append(declaration.returnType.name);
     output.append(` _z_test_result_${testIndex} = `);
-    appendCBindingName(inout output, declaration.name);
+    appendCSymbolName(inout output, declaration.name);
     output.append("();\n");
     output.append(`  if (_z_test_result_${testIndex}.tag == Z_`);
     output.append(declaration.returnType.name);
@@ -28237,7 +28295,7 @@ function appendNativeCExportDefinition(
       output.append("return ");
     }
   }
-  appendCBindingName(inout output, declaration.name);
+  appendCSymbolName(inout output, declaration.name);
   output.append("(");
   let first = true;
   let parameterIndex: usize = 0;
@@ -32735,7 +32793,7 @@ function appendObjCProtocolBlockTypeName(
   parameterIndex: usize
 ): void {
   output.append("ZStage1ObjCProtocolBlock_");
-  appendCBindingName(inout output, adapter.name);
+  appendCSymbolName(inout output, adapter.name);
   output.append(`_${methodIndex}_${parameterIndex}`);
 }
 
@@ -32746,7 +32804,7 @@ function appendObjCProtocolBlockCallName(
   parameterIndex: usize
 ): void {
   output.append("z_stage1_objc_protocol_block_call_");
-  appendCBindingName(inout output, adapter.name);
+  appendCSymbolName(inout output, adapter.name);
   output.append(`_${methodIndex}_${parameterIndex}`);
 }
 
@@ -33673,6 +33731,7 @@ function emitLoweredC(
     output.append(header);
     output.append("\"\n");
   }
+  appendHiddenHeaderNames(inout output, program);
   if (program.objectiveCSubclasses.length > 0) {
     output.append("#import <Foundation/Foundation.h>\n#import <objc/runtime.h>\n");
     for (const plan of program.objectiveCSubclasses) {

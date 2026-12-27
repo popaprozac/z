@@ -6660,6 +6660,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "references 1 label", "shown 1 1", "name! name! made! name", "10 5", "10 4", "5 3 10", "one and owned text", "2",
     "now outside", "nested inside", "inside 1", "inside 2", "",
   ].join("\n"));
+  // `lib.answer` is the header's, whatever the body names its own values.
+  const namesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-local-names.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(namesRun.status, 0, namesRun.stderr);
+  assert.equal(namesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "locals 42 42 3 7", "parameters 89 821 43", "loop 1 12", "loop 2 13", "pattern 1 2 2", "closures 50 86 47", "capitals z.dev 5", "later 43 85 6", "",
+  ].join("\n"));
   const edgeHeader = resolve(projectRoot, "tests/fixtures/native-c-ownership-and-text.h");
   const edgeMistake = resolve(directory, "c-ownership-mistake.zs");
   for (const [body, message] of [
@@ -6749,6 +6757,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       // on the left; and a capture narrowed to such a class. Each was refused,
       // though an imported object in the same place was not.
       ["tests/fixtures/native-objc-subclass-properties.zs", "true renamed false\ntrue false false\n4 false\n"],
+      // A local with the name of a class the body sends a message to.
+      ["tests/fixtures/native-objc-local-names.zs", "true true 3\n"],
       // A type parameter that an Objective-C class bounds: no type met such a
       // bound, and the body could call methods on it but not read properties.
       ["tests/fixtures/native-objc-class-bounds.zs", [
