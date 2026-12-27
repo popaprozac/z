@@ -133,6 +133,63 @@ function reexportsType(in modules: Array<ResolvedModule>, owner: usize, in name:
   };
 }
 
+// The types of a C, C++ or Objective-C header are symbols of the module that
+// imports it (`native.Point`). Without a header, nothing is known of the name.
+function headerHasType(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in header: String,
+  in name: String
+): boolean {
+  if (header.byteLength == 0) return true;
+  const index = moduleSymbolIndex(modules[moduleIndex], name);
+  return index < modules[moduleIndex].symbols.length
+    && isTypeSymbolKind(modules[moduleIndex].symbols[index].kind);
+}
+
+// Whether two or more C++ namespaces below `path` declare `name`, so the short
+// name means none of them.
+export function headerTypeIsAmbiguous(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in header: String,
+  in path: String,
+  in name: String
+): boolean {
+  const prefix = `${path}.`;
+  const suffix = `.${name}`;
+  let matches: usize = 0;
+  for (const symbol of modules[moduleIndex].symbols) {
+    if (
+      (symbol.kind == ModuleSymbolKind.structSymbol || symbol.kind == ModuleSymbolKind.enumSymbol)
+      && symbol.foreignHeader == header
+      && symbol.name.byteLength > prefix.byteLength + suffix.byteLength
+      && stringStartsWith(symbol.name, prefix)
+      && symbol.name.copyBytes(symbol.name.byteLength - suffix.byteLength, symbol.name.byteLength) == suffix
+    ) matches = matches + 1;
+  }
+  return matches > 1;
+}
+
+// Why `name` names no type: its header says so, or nothing declares it.
+function unknownTypeMessage(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String
+): String {
+  const base = qualifiedTypeBase(name);
+  const index = moduleSymbolIndex(modules[moduleIndex], base);
+  if (index >= modules[moduleIndex].symbols.length) return `unknown type ${name}`;
+  const header = view modules[moduleIndex].symbols[index].foreignHeader;
+  if (header.byteLength == 0) return `unknown type ${name}`;
+  const member = qualifiedTypeMember(name);
+  if (member.byteLength == 0) return `native contract for "${header}" has no checked type "${name}"`;
+  if (headerTypeIsAmbiguous(modules, moduleIndex, header, base, member)) {
+    return `native type "${member}" is ambiguous across C++ namespaces`;
+  }
+  return `native contract for "${header}" has no checked type "${member}"`;
+}
+
 function hasTypeName(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -154,7 +211,7 @@ function hasTypeName(
         if (symbol.kind == ModuleSymbolKind.importedSymbol) {
           return match (in symbol.targetModule) {
             some(target) => false;
-            none => true;
+            none => headerHasType(modules, moduleIndex, symbol.foreignHeader, name);
           };
         }
         return false;
@@ -165,7 +222,7 @@ function hasTypeName(
           modules[moduleIndex],
           member
         ) || reexportsType(modules, target, member);
-        none => true;
+        none => headerHasType(modules, moduleIndex, symbol.foreignHeader, name);
       };
     }
     if (isTypeSymbolKind(symbol.kind)) return true;
@@ -176,7 +233,7 @@ function hasTypeName(
         modules[moduleIndex],
         symbol.importedName
       );
-      none => true;
+      none => headerHasType(modules, moduleIndex, symbol.foreignHeader, name);
     };
   }
   return false;
@@ -709,10 +766,11 @@ function validateTypeReferenceMode(
 ): void throws ModuleResolveError {
   for (const reference of type.references) {
     if (hasTypeName(modules, moduleIndex, typeBindings, reference.name)) continue;
+    const message = unknownTypeMessage(modules, moduleIndex, reference.name);
     let error = validationError(
       ModuleResolveErrorKind.unknownType,
       module.path,
-      `unknown type ${reference.name}`,
+      message,
       reference.line,
       reference.column
     );

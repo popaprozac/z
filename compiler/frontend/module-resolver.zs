@@ -319,6 +319,7 @@ import {
   fixedArrayShape,
 } from "./semantic-type-shapes.zs";
 import {
+  headerTypeIsAmbiguous,
   traitRequirementMethods,
   typeHasMainExecutorLifecycle,
   moduleTypeFailures,
@@ -7539,19 +7540,7 @@ function missingForeignMember(
   column: usize
 ): ModuleResolveError {
   const header = view modules[moduleIndex].symbols[namespaceIndex].foreignHeader;
-  const prefix = `${path}.`;
-  const suffix = `.${memberName}`;
-  let matches: usize = 0;
-  for (const symbol of modules[moduleIndex].symbols) {
-    if (
-      (symbol.kind == ModuleSymbolKind.structSymbol || symbol.kind == ModuleSymbolKind.enumSymbol)
-      && symbol.foreignHeader == header
-      && symbol.name.byteLength > prefix.byteLength + suffix.byteLength
-      && stringStartsWith(symbol.name, prefix)
-      && symbol.name.copyBytes(symbol.name.byteLength - suffix.byteLength, symbol.name.byteLength) == suffix
-    ) matches = matches + 1;
-  }
-  if (matches > 1) return resolutionError(
+  if (headerTypeIsAmbiguous(modules, moduleIndex, header, path, memberName)) return resolutionError(
     ModuleResolveErrorKind.typeMismatch,
     module.path,
     `native type "${memberName}" is ambiguous across C++ namespaces`,

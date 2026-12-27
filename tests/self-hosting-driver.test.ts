@@ -6674,6 +6674,37 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(result.status, 1, `${body}: ${result.stderr}`);
     assert.match(result.stderr, message, body);
   }
+  // A type the header does not have is an error where it is written, wherever
+  // that is; so is one of its functions used as a type.
+  const missingType = resolve(directory, "c-missing-type.zs");
+  writeFileSync(missingType, [
+    `import native from ${JSON.stringify(edgeHeader)};`,
+    `import { z_co_object } from ${JSON.stringify(edgeHeader)};`,
+    "type Alias = native.Missing;",
+    "struct Holder { value: native.Missing; }",
+    "enum Choice { one native.Missing, none }",
+    "function take(value: native.Missing): void {}",
+    "function give(): Array<native.Missing> { return []; }",
+    "function local(): void { const value: native.Missing = 1; }",
+    "function wrong(value: z_co_object): void {}",
+    "function main(): i32 { return 0; }",
+    "",
+  ].join("\n"));
+  const missingTypeCheck = spawnSync(driver, ["check", missingType], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(missingTypeCheck.status, 1, missingTypeCheck.stderr);
+  const missingTypeMessage = (name: string) => `error: native contract for "${edgeHeader}" has no checked type "${name}"`;
+  assert.deepEqual(missingTypeCheck.stderr.split("\n").filter((line) => line.includes(": error: "))
+    .map((line) => line.replace(/^.*c-missing-type\.zs:/, "")), [
+    `3:14: ${missingTypeMessage("Missing")}`,
+    `4:24: ${missingTypeMessage("Missing")}`,
+    `5:19: ${missingTypeMessage("Missing")}`,
+    `6:22: ${missingTypeMessage("Missing")}`,
+    `7:24: ${missingTypeMessage("Missing")}`,
+    `8:39: ${missingTypeMessage("Missing")}`,
+    `9:23: ${missingTypeMessage("z_co_object")}`,
+  ]);
   // The borrowed handle lives for one invocation: it cannot be stored or
   // captured by an escaping closure.
   const callbackArgumentsHeader = resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.h");
@@ -7480,6 +7511,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["labels.Point({ id: 4 })", 'labels.Point({ id: "x" })', "7:36: error: expected i32, found String"],
     ["const point: shapes.geometry.Point", "const point: shapes.labels.Point", "6:59: error: expected shapes.labels.Point, found shapes.geometry.Point"],
     ["shapes.geometry.inner.depth(1)", "shapes.geometry.missing(1)", '12:32: error: native contract for "shapes.hpp" has no checked function "geometry.missing"'],
+    ["const point: shapes.geometry.Point", "const point: shapes.geometry.Missing", '6:16: error: native contract for "shapes.hpp" has no checked type "geometry.Missing"'],
+    ["const point: shapes.geometry.Point", "const point: g.Missing", '6:16: error: native contract for "shapes.hpp" has no checked type "Missing"'],
+    ["const point: shapes.geometry.Point", "const point: shapes.Point", '6:16: error: native type "Point" is ambiguous across C++ namespaces'],
   ]) {
     assert.ok(cppNamespaceSource.includes(from), from);
     writeFileSync(cppNamespaceVariant, cppNamespaceSource.replace(from, to));
