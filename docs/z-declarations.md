@@ -284,7 +284,7 @@ Broader contracts still use the Stage-0 compiler.
 | `project field: view cstring \| null { borrowed from lifetime; }` in an `export type` block | Expose one otherwise-hidden nullable `const char *` field | Access produces `view cstring | null`; null must be narrowed and persistence requires `String.from(view)` |
 | `invalidates owner;` in a function contract block | Declare that the native call may invalidate outstanding views derived from one input handle | `owner` must name a non-null immutable `in` pointer parameter. The call is rejected while any such view is live; the native ABI remains the original `T *`, not `T **` |
 | `invalidates lifetime;` in a function contract block | Declare that the call may replace runtime-owned storage represented by a declared foreign lifetime | The name must come from `lifetime name;`; the call is rejected while any projected view carrying that lifetime remains live, with no runtime check or ABI change |
-| `fixed CONSTANT;` | Hide one native ABI parameter and always pass a header constant | Z call omits that argument; generated native code inserts the constant in place |
+| `fixed CONSTANT;` or `fixed 0;` | Hide one native ABI parameter and always pass a header constant or a decimal number | Z call omits that argument; generated native code inserts the value in place. A number must fit the C integer |
 | `void throws _` | Project an integer or integer-backed native enum status into Z's error channel | Native return type remains ABI-exact and allocation-free; enum errors retain their imported enum type |
 | `success N;` | Treat numeric status `N` as successful `void` completion | Every other integer or enum status becomes the typed error value |
 | `success CONSTANT;` | Treat a header-defined integer or enum constant as successful completion | The constant must exist and match the native return type; generated C preserves its symbolic spelling |
@@ -450,15 +450,39 @@ released—but its owner is determined by location:
 `deinit` does not guess ownership. The surrounding result, output, native value,
 or escaping callback contract must establish an owner first.
 
-A handle's release takes the handle's own C type or an untyped pointer. A
-typed release is declared with its parameter `move`
+A handle's release takes the handle's own C type or an untyped pointer, and may
+take more after it when its declaration fixes every one, since Z calls it with
+no caller to ask:
+
+```zs
+declare module "bcrypt.h" {
+  export function BCryptOpenAlgorithmProvider(
+    out phAlgorithm: _ | null { deinit BCryptCloseAlgorithmProvider; },
+    in pszAlgId: _,
+    pszImplementation: null,
+    dwFlags: _
+  ): void throws _ { success 0; }
+  export function BCryptCloseAlgorithmProvider(move hAlgorithm: _, dwFlags: _ { fixed 0; }): _;
+}
+```
+
+A typedef of `void *`, as `BCRYPT_ALG_HANDLE` is, becomes a handle when a
+function returns or fills one and names its release. The typedef's name is then
+the type, so Z refuses one such handle where a function takes another, which C
+accepts. One type has one release: declare a second close function for the same
+typedef in a C wrapper. Z only knows null as a failure, so a function that
+returns another value for one, as `CreateFileW` returns `INVALID_HANDLE_VALUE`,
+gives a handle that looks valid; compare it in C.
+
+A typed release is declared with its parameter `move`
 (`export function vendor_close(move handle: _): _;`): that states it consumes
 the handle, which its C signature alone cannot, since a reader such as
 `int vendor_read(Vendor *handle)` has the same shape. `deinit` naming a typed
 function not declared that way is an error.
 `const void *` takes any handle, as `CFRelease(CFTypeRef)` does; `void *`, as
-`free` takes, accepts only a handle whose pointee is not `const`. An untyped
-release is named by `deinit` only and is not itself declared, because no single
+`free` takes, accepts only a handle whose pointee is not `const`. A release
+that takes a plain `void *` is named by `deinit` only and is not itself
+declared, because no single
 Z type fits its parameter:
 
 ```zs
@@ -557,7 +581,7 @@ if (child instanceof gtk.GtkButton) {
 
 - The parent is a handle: a type with `share`, or one whose functions declare
   how it is freed. A typedef of an untyped pointer, such as `CFTypeRef`
-  (`const void *`), is one when its block has `share`. The child is freed,
+  (`const void *`), can be one too. The child is freed,
   shared, and claimed the same way, and runs on the same thread, so its block
   states none of that.
 - The test after `when` is a call of the header's functions, or two values
@@ -711,8 +735,10 @@ Generated native code still calls the exact C ABI:
 sqlite3_bind_text(statement, 1, title.data, -1, SQLITE_TRANSIENT);
 ```
 
-`fixed` is therefore not a default Z value. It is a compiler-verified,
-header-defined ABI argument that disappears from the safe source surface.
+`fixed` is therefore not a default Z value. It is a compiler-verified ABI
+argument that disappears from the safe source surface. A decimal number does the
+same for an argument the header gives no name, such as flags that must be 0:
+`dwFlags: _ { fixed 0; }`.
 
 ## Native-language mapping
 
@@ -735,7 +761,9 @@ These are semantic mappings, not textual rewrites:
 | C integer or integer-backed enum status, or a typedef of one | `void throws _ { success N; }` or `success CONSTANT;` | `try`/`attempt` and `Result<void, E>`; enum failures preserve their native enum type |
 | C variadic function selected by an enum option | Repeated contracts with `option: ENUM_MEMBER` and explicit trailing types | Closed, type-checked Z overloads that still lower to the original C call |
 | C variadic `long` | Declaration-only `clong` | Target-width integer checking at the Z surface plus exact `long` ABI lowering |
-| C sentinel/policy argument | Parameter `{ fixed CONSTANT; }` | Argument omitted from the Z call |
+| C sentinel/policy argument, or one that is always the same number | Parameter `{ fixed CONSTANT; }` or `{ fixed 0; }` | Argument omitted from the Z call |
+| C handle that is a named `void *` (Windows' `HINTERNET`, `BCRYPT_ALG_HANDLE`) | Return `_ \| null { deinit close; }`, or `out handle: _ \| null { deinit close; }` | An owned handle named by the typedef. C takes any of them for any other; Z doesn't |
+| UTF-16 text a C function reads (`LPCWSTR`, `PCWSTR`) | None needed, or `in text: _` | A `String` or `cstring`, converted for the length of the call. `LPCWCH` is not text: it may not end in a zero |
 | C call-only callback | `in operation: _` plus callback/context pairing when needed | Nonescaping borrowed closure |
 | C callback parameter that points to an opaque struct | Inferred from the callback's C signature; no `.zd` entry | Borrowed handle view for one invocation: `view T \| null`, or `view T` when Clang marks it `_Nonnull` (checked on entry) |
 | C callback handle nullability | `type (in item: _, data: _) => _;` in the callback block: `_` non-null, `_ \| null` nullable | Native only: the header's arity and types, refined for nullability, or for a handle type that extends the header's (checked on entry when it has a `when` test) |

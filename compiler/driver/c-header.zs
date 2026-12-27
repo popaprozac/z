@@ -3,6 +3,7 @@
 
 import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
+import { namesWideText } from "../frontend/foreign-contracts.zs";
 import { normalizedModulePath } from "../frontend/module-paths.zs";
 import { CAvailability, declarationAvailability, runsOnMain } from "./c-availability.zs";
 import {
@@ -19,6 +20,7 @@ import {
   textAfter,
   textSpelling,
   typedefTypeName,
+  untypedSpelling,
   withoutQualifiers
 } from "./c-spelling.zs";
 import { ClangNode } from "./clang-nodes.zs";
@@ -774,6 +776,11 @@ function canonicalSpelling(in header: CHeader, in written: String, in canonical:
     some(resolved) => return Option.some(copy resolved);
     none => {}
   }
+  const untyped = untypedSpelling(header.typedefs, stated);
+  match (in untyped) {
+    some(resolved) => return Option.some(copy resolved);
+    none => {}
+  }
   if (canonical.byteLength > 0) return Option.some(qualifiedSpelling(header, canonical, path));
   return handleSpelling(header.typedefs, written);
 }
@@ -817,7 +824,8 @@ function appendOverload(
     const native = qualifiedSpelling(header, header.nodes[parameter].written, path);
     const canonical = canonicalSpelling(header, header.nodes[parameter].written, header.nodes[parameter].canonical, path);
     const written = match (in canonical) { some(text) => copy text; none => copy native; };
-    const resolved = resolvedParameterSpelling(header.typedefs, written, returnType == "HRESULT");
+    const wide = returnType == "HRESULT" || namesWideText(native);
+    const resolved = resolvedParameterSpelling(header.typedefs, written, wide);
     output.append("P");
     appendNumber(inout output, functionIndex);
     appendNumber(inout output, overloadIndex);

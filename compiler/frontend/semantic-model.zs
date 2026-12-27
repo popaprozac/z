@@ -782,6 +782,8 @@ export readonly class ModuleTypeSignature {
   // A handle that points to `char`: C text.
   foreignText: boolean;
   foreignResourceRelease: String;
+  // What the release takes after the handle, as C text: `, 0`.
+  foreignReleaseArguments: String;
   // A shared (reference-counted) handle: the C function that takes another
   // reference, and the one that takes a floating reference. Empty otherwise.
   foreignResourceShare: String;
@@ -833,6 +835,7 @@ export function moduleTypeSignatureWithMethods(
     foreignFlags: signature.foreignFlags,
     foreignText: signature.foreignText,
     foreignResourceRelease: copy signature.foreignResourceRelease,
+    foreignReleaseArguments: copy signature.foreignReleaseArguments,
     foreignResourceShare: copy signature.foreignResourceShare,
     foreignResourceClaim: copy signature.foreignResourceClaim,
     foreignHandleParent: copy signature.foreignHandleParent,

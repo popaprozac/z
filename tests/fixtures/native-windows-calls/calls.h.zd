@@ -1,0 +1,27 @@
+declare module "./calls.h" {
+  export function BCryptOpenAlgorithmProvider(
+    out phAlgorithm: _ | null { deinit BCryptCloseAlgorithmProvider; },
+    in pszAlgId: _,
+    pszImplementation: null,
+    dwFlags: _
+  ): void throws _ { success 0; }
+  export function BCryptCloseAlgorithmProvider(move hAlgorithm: _, dwFlags: _ { fixed 0; }): _;
+  export function BCryptCreateHash(
+    in hAlgorithm: _,
+    out phHash: _ | null { deinit BCryptDestroyHash; },
+    pbHashObject: null,
+    cbHashObject: _ { fixed 0; },
+    pbSecret: null,
+    cbSecret: _ { fixed 0; },
+    dwFlags: _ { fixed 0; }
+  ): void throws _ { success 0; }
+  export function BCryptHashData(in hHash: _, in pbInput: _, cbInput: _, dwFlags: _ { fixed 0; }): void throws _ {
+    success 0;
+    project input: Slice<u8> { data pbInput; length cbInput; }
+  }
+  export function BCryptFinishHash(in hHash: _, inout pbOutput: _, cbOutput: _, dwFlags: _ { fixed 0; }): void throws _ {
+    success 0;
+    project inout output: Slice<u8> { data pbOutput; length cbOutput; }
+  }
+  export function BCryptDestroyHash(move hHash: _): _;
+}

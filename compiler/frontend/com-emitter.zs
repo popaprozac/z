@@ -116,6 +116,9 @@ static __attribute__((unused)) Z_String z_com_string(const wchar_t *wide) {
 export function comCallsUseText(in functions: Array<LoweredForeignFunction>): boolean {
   for (const function_ of functions) {
     if (function_.comCall.result == "text") return true;
+    for (const argument of function_.arguments) {
+      if (argument.kind == "wideText") return true;
+    }
     for (const kind of function_.comCall.arguments) {
       if (kind == "text") return true;
     }

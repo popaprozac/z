@@ -829,6 +829,8 @@ export struct LoweredForeignResource {
   storageName: String;
   nativeTypeName: String;
   releaseName: String;
+  // What the release takes after the handle, as C text: `, 0`.
+  releaseArguments: String = "";
   handle: boolean;
   // A shared handle: a copy and a borrowed result call retainName; an
   // unclaimed result calls claimName.
@@ -944,7 +946,7 @@ function collectForeignResources(
     let present = false;
     for (const resource of resources) {
       if (resource.storageName != imported.targetName) continue;
-      if (resource.releaseName != imported.resourceRelease) {
+      if (resource.releaseName != imported.resourceRelease || resource.releaseArguments != imported.releaseArguments) {
         throw `native resource ${imported.targetName} has conflicting cleanup functions`;
       }
       present = true;
@@ -975,6 +977,7 @@ function collectForeignResources(
         0,
         imported.resourceRelease.byteLength
       ),
+      releaseArguments: copy imported.releaseArguments,
       handle: imported.kind == LoweredTypeKind.foreignHandleType,
       retainName: imported.resourceShare.copyBytes(0, imported.resourceShare.byteLength),
       claimName: imported.resourceClaim.copyBytes(0, imported.resourceClaim.byteLength),
@@ -1296,6 +1299,8 @@ struct LoweredImportedType {
   cxxMoveOnly: boolean = false;
   // Any C++ value type (copyable or move-only).
   cxxValue: boolean = false;
+  // What a handle's release takes after the handle, as C text.
+  releaseArguments: String = "";
   // A shared handle's `share` and `claim` functions.
   resourceShare: String = "";
   resourceClaim: String = "";
@@ -10366,10 +10371,10 @@ function wrapOwnedStorageZType(
 // Whether C's arguments aren't the ones Z passes. For a slice given as a
 // pointer and a length, a generated function takes the slice once and checks
 // that the length fits; for a number C fills as its own type, it holds that
-// number.
+// number; for UTF-16 text, it holds the converted copy.
 function adaptsArguments(in resolution: ModuleCallResolution): boolean {
   for (const argument of resolution.foreignArguments) {
-    if (argument.kind == "bufferLength" || argument.kind == "integerPointer") return true;
+    if (argument.kind == "bufferLength" || argument.kind == "integerPointer" || argument.kind == "wideText") return true;
   }
   return false;
 }
@@ -41436,6 +41441,7 @@ function importedTypesForModule(
               variants: Array<LoweredVariant>(),
               payloadBearing: false,
               underlyingType: "",
+              releaseArguments: copy signature.foreignReleaseArguments,
               resourceShare: signature.foreignResourceShare.copyBytes(
                 0,
                 signature.foreignResourceShare.byteLength

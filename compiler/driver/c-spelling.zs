@@ -207,7 +207,7 @@ function resolvedSpelling(in typedefs: Typedefs, in spelling: String, wide: bool
 }
 
 // What a parameter's type resolves to, or each part of a callback's signature.
-// A COM call takes `wide` text.
+// A COM call takes `wide` text, as does a parameter Windows names as text.
 export function resolvedParameterSpelling(
   in typedefs: Typedefs,
   in spelling: String,
@@ -276,6 +276,14 @@ export function handleSpelling(in typedefs: Typedefs, in spelling: String): Opti
   const star = skipSpaces(structure, structEnd);
   if (star + 1 != structure.byteLength || structure.byteAt(star) != 42) return Option.none;
   return Option.some(indirect ? `${target}*` : copy target);
+}
+
+// The `void *` behind a typedef such as Windows' `HINTERNET`, which names
+// `LPVOID`: Clang resolves a result's typedef by one step only.
+export function untypedSpelling(in typedefs: Typedefs, in spelling: String): Option<String> {
+  const resolved = resolvedSpelling(typedefs, spelling, false);
+  if (resolved == spelling || (resolved != "void *" && resolved != "const void *")) return Option.none;
+  return Option.some(resolved);
 }
 
 export function returnSpelling(in signature: String): String {

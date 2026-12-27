@@ -575,6 +575,7 @@ function objcInterfaceTypeSignature(
     ),
     foreignUnderlyingType: "",
     foreignResourceRelease: "",
+    foreignReleaseArguments: "",
     foreignResourceShare: "",
     foreignResourceClaim: "",
     foreignHandleParent: "",
@@ -656,6 +657,7 @@ function objcProtocolTypeSignature(
     ),
     foreignUnderlyingType: "",
     foreignResourceRelease: "",
+    foreignReleaseArguments: "",
     foreignResourceShare: "",
     foreignResourceClaim: "",
     foreignHandleParent: "",
@@ -943,6 +945,8 @@ function foreignArgumentPlan(
       // shortcut: a call that also gives C a closure passes Z's own pointer, until generated functions take closures
       kind = "integerPointer";
       value = copy parameter.pointeeType;
+    } else if (parameter.wideText) {
+      kind = "wideText";
     }
     arguments.push(ModuleForeignArgument({
       kind,
@@ -1424,6 +1428,7 @@ function foreignTypeSignature(
       0,
       type.resourceRelease.byteLength
     ),
+    foreignReleaseArguments: copy type.releaseArguments,
     foreignResourceShare: type.resourceShare.copyBytes(0, type.resourceShare.byteLength),
     foreignResourceClaim: type.resourceClaim.copyBytes(0, type.resourceClaim.byteLength),
     foreignHandleParent: localForeignTypeName(indices, namespace, type.parent),

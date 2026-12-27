@@ -31594,9 +31594,23 @@ function appendForeignNumberResults(inout output: TextBuffer, in foreign: Lowere
   }
 }
 
-function fillsForeignNumber(in foreign: LoweredForeignFunction): boolean {
+// UTF-16 copies of Z's text, for the length of the call.
+function appendForeignText(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
   for (const argument of foreign.arguments) {
-    if (argument.kind == "integerPointer" && argument.mode != "in") return true;
+    if (argument.kind == "wideText") output.append(`  wchar_t *text_${argument.source} = z_com_wide(parameter_${argument.source});\n`);
+  }
+}
+
+function appendForeignTextRelease(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
+  for (const argument of foreign.arguments) {
+    if (argument.kind == "wideText") output.append(`  free(text_${argument.source});\n`);
+  }
+}
+
+// Whether something is left to do between C's return and Z's.
+function finishesForeignCall(in foreign: LoweredForeignFunction): boolean {
+  for (const argument of foreign.arguments) {
+    if (argument.kind == "wideText" || (argument.kind == "integerPointer" && argument.mode != "in")) return true;
   }
   return false;
 }
@@ -34692,7 +34706,7 @@ function emitLoweredC(
     if (resource.handle) output.append("  if (self == NULL || *self == NULL) return;\n");
     output.append("  ");
     output.append(resource.releaseName);
-    output.append(`(${released}*self);\n}\n\n`);
+    output.append(`(${released}*self${resource.releaseArguments});\n}\n\n`);
     if (resource.retainName.byteLength == 0) continue;
     // A shared handle: a copy and a borrowed result take a reference, and an
     // unclaimed result becomes Z's own.
@@ -34828,7 +34842,8 @@ function emitLoweredC(
     output.append(") {\n");
     try appendByteBufferChecks(inout output, foreign);
     appendForeignNumbers(inout output, foreign);
-    const holdsReturn = returned.byteLength > 0 && returned != "void" && fillsForeignNumber(foreign);
+    appendForeignText(inout output, foreign);
+    const holdsReturn = returned.byteLength > 0 && returned != "void" && finishesForeignCall(foreign);
     if (returned.byteLength == 0) output.append(`  ${errorType} status = `);
     else {
       if (holdsReturn) output.append(`  ${returned} returned = `);
@@ -34851,6 +34866,8 @@ function emitLoweredC(
           try appendByteBufferPart(inout output, foreign.arguments[argumentIndex]);
         } else if (foreign.arguments[argumentIndex].kind == "integerPointer") {
           output.append(`&number_${foreign.arguments[argumentIndex].source}`);
+        } else if (foreign.arguments[argumentIndex].kind == "wideText") {
+          output.append(`text_${foreign.arguments[argumentIndex].source}`);
         } else {
           const cxxType = view foreign.arguments[argumentIndex].cxxType;
           if (cxxType.byteLength > 0) output.append(`(${cxxType})`);
@@ -34870,6 +34887,7 @@ function emitLoweredC(
     }
     output.append(");\n");
     appendForeignNumberResults(inout output, foreign);
+    appendForeignTextRelease(inout output, foreign);
     if (returned.byteLength > 0) {
       output.append(holdsReturn ? "  return returned;\n}\n\n" : "}\n\n");
       continue;
