@@ -4,18 +4,14 @@ import fs from "std/fs";
 // Lists and deletes inside one directory it creates in the current directory,
 // and prints the same on every system. Native only.
 
-// Creates a name the older fs functions can't create everywhere: an accented
-// one, which they pass to Windows in the wrong encoding, or one that isn't
-// valid Unicode, which macOS refuses.
+// Creates a name that isn't valid Unicode, which macOS refuses.
 @raw(c)
-function createNamed(accented: boolean): boolean {
+function createUnnameable(): boolean {
 #if defined(_WIN32)
-  HANDLE file = CreateFileW(
-    accented ? L"z-fs-list-and-delete/caf\u00e9.txt" : L"z-fs-list-and-delete/odd/\xd800",
-    GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  HANDLE file = CreateFileW(L"z-fs-list-and-delete/odd/\xd800", GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
   return file != INVALID_HANDLE_VALUE && CloseHandle(file) != 0;
 #else
-  FILE *file = fopen(accented ? "z-fs-list-and-delete/caf\xc3\xa9.txt" : "z-fs-list-and-delete/odd/\xff", "wb");
+  FILE *file = fopen("z-fs-list-and-delete/odd/\xff", "wb");
   return file != NULL && fclose(file) == 0;
 #endif
 }
@@ -70,7 +66,7 @@ function run(): void throws String {
   try fs.writeText(`${root}/Z.txt`, "Z");
   try fs.writeText(`${root}/.hidden`, "");
   try fs.writeText(`${root}/caff.txt`, "");
-  if (!createNamed(true)) throw "could not create the accented file";
+  try fs.writeText(`${root}/café.txt`, "");
   try fs.createDirectories(deep);
   console.log(`names in byte order: list ${listed(root)}`);
 
@@ -94,7 +90,7 @@ function run(): void throws String {
   console.log(`after refusals: list ${listed(odd)}`);
 
   // list can't return the name as a String; deleteTree doesn't need to.
-  const unnameable = createNamed(false);
+  const unnameable = createUnnameable();
   if (unnameable && listed(odd) != "failed") throw "list returned a name that is not valid Unicode";
   console.log(`odd name: deleteTree ${deletedTree(odd)}`);
 

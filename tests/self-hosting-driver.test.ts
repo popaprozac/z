@@ -6678,6 +6678,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(refused.status, 1, changed || body);
     assert.match(refused.stderr, message, changed || body);
   }
+  // Paths and arguments outside ASCII, from a directory whose name is too.
+  const unicodePaths = resolve(directory, "mein café 日本 😀");
+  cpSync(resolve(projectRoot, "tests/fixtures/native-unicode-paths"), unicodePaths, { recursive: true });
+  const unicodeRun = spawnSync(driver, ["run", "main.zs"], {
+    cwd: unicodePaths, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(unicodeRun.status, 0, unicodeRun.stderr);
+  assert.equal(unicodeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(resolve(unicodePaths, "main.txt"), "utf8"));
   const bufferProject = resolve(directory, "byte-buffers");
   mkdirSync(bufferProject);
   const bufferHeader = readFileSync(`${byteBuffers}.h`, "utf8");
@@ -10206,18 +10214,16 @@ typedef struct ZAccent { int size; /* é */ int width; } ZAccent;
   ];
   const source = assertReadersAgree(driver, project, headers);
 
-  // The driver doesn't open such a path on Windows yet.
-  const accent = process.platform === "win32" ? "e" : "é";
-  const accentedProject = resolve(directory, `c-reader-projet-${accent}`);
+  const accentedProject = resolve(directory, "c-reader-projet-é");
   mkdirSync(accentedProject);
   const accentedSource = resolve(accentedProject, "main.zs");
-  writeFileSync(resolve(accentedProject, `caf${accent}.h`), `typedef struct Naïve { int size; } Naïve;
+  writeFileSync(resolve(accentedProject, "café.h"), `typedef struct Naïve { int size; } Naïve;
 typedef unsigned Größe;
 enum Café { Z_UN = 1 };
 #define Z_DEUX 2
 int z_use(Naïve *value, Größe size, enum Café which, int (*visité)(Naïve *value, void *donnée), void *donnée);
 `);
-  writeFileSync(accentedSource, `import types from "./caf${accent}.h";\nfunction main(): i32 { return types.Z_DEUX - types.Z_UN - 1; }\n`);
+  writeFileSync(accentedSource, `import types from "./café.h";\nfunction main(): i32 { return types.Z_DEUX - types.Z_UN - 1; }\n`);
   const accented = spawnSync(driver, ["check", accentedSource], { encoding: "utf8" });
   assert.equal(accented.status, 0, accented.stderr);
 

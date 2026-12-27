@@ -32,7 +32,12 @@ function programStep(operation: i32, byte: u8): cstring {
   }
   if (operation == 2) {
 #if defined(_WIN32)
-    stream = _popen(command, "rb");
+    const int units = MultiByteToWideChar(CP_UTF8, 0, command, -1, NULL, 0);
+    wchar_t *wide = (wchar_t *)malloc((size_t)units * sizeof(wchar_t));
+    if (wide == NULL) abort();
+    (void)MultiByteToWideChar(CP_UTF8, 0, command, -1, wide, units);
+    stream = _wpopen(wide, L"rb");
+    free(wide);
 #else
     stream = popen(command, "r");
 #endif

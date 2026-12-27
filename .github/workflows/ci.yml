@@ -271,6 +271,12 @@ jobs:
           EXPECTED
           grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/arguments.txt" | diff "$RUNNER_TEMP/arguments-expected.txt" -
 
+          # Paths, arguments, and a header outside any one encoding, in a
+          # directory whose own name is.
+          cp -R tests/fixtures/native-unicode-paths "$RUNNER_TEMP/mein café 日本 😀"
+          (cd "$RUNNER_TEMP/mein café 日本 😀" && timeout 60 "$z" run main.zs | tr -d '\r' | tee "$RUNNER_TEMP/unicode.txt")
+          grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/unicode.txt" | diff <(tr -d '\r' < tests/fixtures/native-unicode-paths/main.txt) -
+
           # Main's work runs inside a loop that owns the main thread: a Win32
           # message loop on Windows, the wake descriptor and drainMain on Linux.
           (cd tests/fixtures && timeout 60 "$z" run native-main-host-loop.zs | tr -d '\r' | tee "$RUNNER_TEMP/host-loop.txt")
